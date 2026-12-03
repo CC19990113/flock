@@ -1,0 +1,922 @@
+use crate::antigravity::{create_conversation, get_conversation};
+use crate::state::HubState;
+use flock_core::{
+    now_unix_ms, ChatMessage, DeliveryRecord, DeliveryStatus, FlockError, HarnessKind,
+    PeerEndpoint, PeerProfile, Result, RunState, SendMessageRequest, SendMessageResponse,
+    SessionStrategy, TargetRoute, WsUiEvent,
+};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::time::{sleep_until, Instant};
+use uuid::Uuid;
+
+const ECHO_GUARD_WINDOW_MS: i64 = 60_000;
+
+pub async fn validate_and_enqueue(
+    state: &Arc<HubState>,
+    req: SendMessageRequest,
+) -> Result<SendMessageResponse> {
+    if req.targets.is_empty() {
+        return Err(FlockError::InvalidRequest(
+            "targets must contain at least one TargetRoute".to_string(),
+        ));
+    }
+    let has_attachments = req
+        .attachments
+        .as_ref()
+        .is_some_and(|atts| !atts.is_empty());
+    if req.content.trim().is_empty() && !has_attachments {
+        return Err(FlockError::InvalidRequest(
+            "message content cannot be empty".to_string(),
+        ));
+    }
+
+    let from_peer = req
+        .from_peer
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("human")
+        .to_string();
+    let is_human = from_peer == "human";
+
+    let caller_profile = if !is_human {
+        let p = state.store.get_peer(&from_peer)?;
+        if let Some(ref caller) = p {
+            if !caller.permissions.can_initiate {
+                return Err(FlockError::PermissionDenied(format!(
+                    "peer '{from_peer}' is not allowed to initiate calls (can_initiate=false)"
+                )));
+            }
+        }
+        p
+    } else {
+        None
+    };
+
+    let room = state.store.ensure_room(req.room_id.as_deref(), None)?;
+
+    // Compute autonomous hop count
+    let hop_count = if is_human {
+        0
+    } else if let Some(ref parent_id) = req.reply_to {
+        state
+            .store
+            .get_message(parent_id)?
+            .map(|m| m.hop_count.saturating_add(1))
+            .unwrap_or(1)
+    } else {
+        let recent = state.store.list_room_messages(&room.id, 1)?;
+        match recent.last() {
+            Some(last) if last.from_peer != "human" => last.hop_count.saturating_add(1),
+            _ => 1,
+        }
+    };
+
+    let recent_msgs = if !is_human {
+        state.store.list_room_messages(&room.id, 12)?
+    } else {
+        Vec::new()
+    };
+    let now_ms = now_unix_ms();
+    let normalized_content = req.content.trim();
+
+    // Validate every target before writing anything
+    let mut validated_targets: Vec<(TargetRoute, PeerProfile, Option<String>)> =
+        Vec::with_capacity(req.targets.len());
+
+    for target in &req.targets {
+        let target_peer = state
+            .store
+            .get_peer(&target.peer_id)?
+            .ok_or_else(|| FlockError::NotFound(format!("unknown target peer '{}'", target.peer_id)))?;
+
+        if !target_peer.permissions.can_be_called {
+            return Err(FlockError::PermissionDenied(format!(
+                "target peer '{}' has can_be_called=false",
+                target.peer_id
+            )));
+        }
+
+        if !is_human {
+            if let Some(ref allowed) = target_peer.permissions.allowed_callers {
+                if !allowed.iter().any(|c| c == &from_peer) {
+                    return Err(FlockError::PermissionDenied(format!(
+                        "peer '{from_peer}' is not in allowed_callers of '{}'",
+                        target.peer_id
+                    )));
+                }
+            }
+        }
+
+        match &target.session_strategy {
+            SessionStrategy::New { .. } if !target_peer.permissions.allow_new_session => {
+                return Err(FlockError::PermissionDenied(format!(
+                    "target peer '{}' disallows creating new sessions",
+                    target.peer_id
+                )));
+            }
+            SessionStrategy::Existing { .. } if !target_peer.permissions.allow_reuse_session => {
+                return Err(FlockError::PermissionDenied(format!(
+                    "target peer '{}' disallows reusing existing sessions",
+                    target.peer_id
+                )));
+            }
+            _ => {}
+        }
+
+        if !is_human {
+            let max_hops = caller_profile
+                .as_ref()
+                .map(|c| {
+                    c.permissions
+                        .max_autonomous_hops
+                        .min(target_peer.permissions.max_autonomous_hops)
+                })
+                .unwrap_or(target_peer.permissions.max_autonomous_hops);
+            if hop_count > max_hops {
+                return Err(FlockError::HopLimitExceeded {
+                    hops: hop_count,
+                    max_hops,
+                });
+            }
+        }
+
+        let resolved_session = resolve_initial_session(
+            state,
+            &target_peer,
+            &target.session_strategy,
+            &room.id,
+            req.reply_to.as_deref(),
+        )
+        .await?;
+
+        // Echo guard for autonomous peers
+        if !is_human {
+            if from_peer == target.peer_id {
+                match &target.session_strategy {
+                    SessionStrategy::Auto => {
+                        return Err(FlockError::EchoGuard(format!(
+                            "peer '{from_peer}' cannot self-send with Auto session strategy"
+                        )));
+                    }
+                    SessionStrategy::Existing { session_id }
+                        if req.from_session.as_deref() == Some(session_id.as_str()) =>
+                    {
+                        return Err(FlockError::EchoGuard(format!(
+                            "peer '{from_peer}' cannot send to its own session '{session_id}'"
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+
+            if !normalized_content.is_empty() {
+                let is_echo = recent_msgs.iter().any(|m| {
+                    (now_ms - m.created_at) <= ECHO_GUARD_WINDOW_MS
+                        && m.content.trim() == normalized_content
+                        && (m.from_peer == from_peer || m.from_peer == target.peer_id)
+                });
+                if is_echo {
+                    return Err(FlockError::EchoGuard(format!(
+                        "duplicate or echoed message between '{from_peer}' and '{}' suppressed",
+                        target.peer_id
+                    )));
+                }
+            }
+        }
+
+        validated_targets.push((target.clone(), target_peer, resolved_session));
+    }
+
+    let message = ChatMessage {
+        id: format!("msg-{}", Uuid::new_v4()),
+        room_id: room.id.clone(),
+        from_peer: from_peer.clone(),
+        from_session: req.from_session.clone(),
+        content: req.content,
+        reply_to: req.reply_to,
+        hop_count,
+        attachments: req.attachments.unwrap_or_default(),
+        created_at: now_ms,
+    };
+    state.store.insert_message(&message)?;
+    state.broadcast_ui(WsUiEvent::MessageCreated(message.clone()));
+
+    let mut deliveries = Vec::with_capacity(validated_targets.len());
+    for (target, _peer, resolved_session) in validated_targets {
+        let delivery = DeliveryRecord {
+            id: format!("del-{}", Uuid::new_v4()),
+            message_id: message.id.clone(),
+            room_id: room.id.clone(),
+            from_peer: from_peer.clone(),
+            target_peer: target.peer_id,
+            target_session: resolved_session,
+            session_strategy: target.session_strategy,
+            status: DeliveryStatus::Queued,
+            attempts: 0,
+            last_error: None,
+            debounce_until: None,
+            created_at: now_ms,
+            updated_at: now_ms,
+            delivered_at: None,
+        };
+        state.store.insert_delivery(&delivery)?;
+        state.broadcast_ui(WsUiEvent::DeliveryUpdated(delivery.clone()));
+        deliveries.push(delivery);
+    }
+
+    state.queue_notify.notify_one();
+
+    Ok(SendMessageResponse {
+        message_id: message.id,
+        room_id: room.id,
+        deliveries,
+    })
+}
+
+async fn resolve_initial_session(
+    state: &Arc<HubState>,
+    peer: &PeerProfile,
+    strategy: &SessionStrategy,
+    room_id: &str,
+    reply_to: Option<&str>,
+) -> Result<Option<String>> {
+    match strategy {
+        SessionStrategy::Existing { session_id } => Ok(Some(session_id.clone())),
+        SessionStrategy::New { .. } => Ok(None),
+        SessionStrategy::Auto => {
+            if !peer.permissions.allow_reuse_session {
+                return Ok(None);
+            }
+
+            // 1. Reply-to affinity: if replying to a specific message from `peer`, route back to its `from_session`
+            if let Some(parent_id) = reply_to {
+                if let Some(parent) = state.store.get_message(parent_id)? {
+                    if parent.from_peer == peer.id {
+                        if let Some(sid) = parent.from_session.filter(|s| !s.trim().is_empty()) {
+                            return Ok(Some(sid));
+                        }
+                    }
+                }
+            }
+
+            // 2. Room history affinity: newest message in this room originating from `peer`
+            let room_msgs = state.store.list_room_messages(room_id, 50)?;
+            if let Some(sid) = room_msgs
+                .iter()
+                .rev()
+                .find(|m| m.from_peer == peer.id)
+                .and_then(|m| m.from_session.as_ref())
+                .filter(|s| !s.trim().is_empty())
+                .cloned()
+            {
+                return Ok(Some(sid));
+            }
+
+            // 3. Room delivery affinity: any prior delivery in this room targeting `peer`
+            let recent_deliveries = state.store.list_deliveries(None, 200)?;
+            if let Some(sid) = recent_deliveries
+                .iter()
+                .find(|d| d.room_id == room_id && d.target_peer == peer.id)
+                .and_then(|d| d.target_session.as_ref())
+                .filter(|s| !s.trim().is_empty())
+                .cloned()
+            {
+                return Ok(Some(sid));
+            }
+
+            let sessions = state.store.list_sessions(Some(&peer.id))?;
+
+            // 4. For Antigravity, strongly prefer sessions actively listening via `wait-inbox`
+            if peer.harness_kind == HarnessKind::Antigravity {
+                let waiters = state.agy_inbox.waiter_session_ids().await;
+                if !waiters.is_empty() {
+                    if let Some(idle_waiter) = waiters.iter().find(|wid| {
+                        sessions
+                            .iter()
+                            .any(|s| &s.session_id == *wid && s.run_state == RunState::Idle)
+                    }) {
+                        return Ok(Some(idle_waiter.clone()));
+                    }
+                    return Ok(Some(waiters[0].clone()));
+                }
+            }
+
+            // 5. Fallback: Prefer Idle, then Busy/WaitingApproval, then any non-Offline session
+            if let Some(idle) = sessions.iter().find(|s| s.run_state == RunState::Idle) {
+                return Ok(Some(idle.session_id.clone()));
+            }
+            if let Some(active) = sessions.iter().find(|s| s.run_state != RunState::Offline) {
+                return Ok(Some(active.session_id.clone()));
+            }
+            if peer.harness_kind == HarnessKind::Antigravity {
+                if let Some(entry) = state.agy_registry.any_entry().await {
+                    return Ok(Some(entry.conversation_id));
+                }
+            }
+            Ok(None)
+        }
+    }
+}
+
+pub fn spawn_queue_worker(state: Arc<HubState>) {
+    tokio::spawn(async move {
+        if let Ok(recovered) = state.store.recover_deliveries_on_boot() {
+            for d in recovered {
+                state.broadcast_ui(WsUiEvent::DeliveryUpdated(d));
+            }
+        }
+
+        loop {
+            let next_deadline = match run_queue_tick(&state).await {
+                Ok(deadline) => deadline,
+                Err(e) => {
+                    tracing::error!("queue tick error: {e}");
+                    None
+                }
+            };
+
+            let poll_interval = Duration::from_millis(500);
+            let sleep_target = match next_deadline {
+                Some(dl) => dl.min(Instant::now() + poll_interval),
+                None => Instant::now() + poll_interval,
+            };
+
+            tokio::select! {
+                _ = state.queue_notify.notified() => {}
+                _ = sleep_until(sleep_target) => {}
+            }
+        }
+    });
+}
+
+/// Evaluates all pending deliveries and returns the earliest `Instant` at which a `Debouncing`
+/// batch should be re-evaluated for dispatch.
+pub async fn run_queue_tick(state: &Arc<HubState>) -> Result<Option<Instant>> {
+    let paused = state.store.is_paused()?;
+    let pending = state.store.list_pending_deliveries()?;
+    if pending.is_empty() {
+        return Ok(None);
+    }
+
+    if paused {
+        for d in pending {
+            if d.status == DeliveryStatus::Debouncing || d.status == DeliveryStatus::Queued {
+                if let Some(updated) = state.store.update_delivery(
+                    &d.id,
+                    DeliveryStatus::WaitingIdle,
+                    None,
+                    None,
+                    None,
+                    Some(None),
+                    None,
+                )? {
+                    state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated));
+                }
+            }
+        }
+        return Ok(None);
+    }
+
+    // Best-effort refresh of Antigravity session states for pending deliveries
+    refresh_antigravity_states(state, &pending).await;
+
+    let now_ms = now_unix_ms();
+
+    // Group by (target_peer, session_key)
+    let mut groups: BTreeMap<(String, String), Vec<DeliveryRecord>> = BTreeMap::new();
+    for mut d in pending {
+        if d.target_session.is_none() && matches!(d.session_strategy, SessionStrategy::Auto) {
+            if let Ok(Some(peer)) = state.store.get_peer(&d.target_peer) {
+                let reply_to = state
+                    .store
+                    .get_message(&d.message_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|m| m.reply_to);
+                if let Ok(Some(resolved)) = resolve_initial_session(
+                    state,
+                    &peer,
+                    &d.session_strategy,
+                    &d.room_id,
+                    reply_to.as_deref(),
+                )
+                .await
+                {
+                    if let Ok(Some(updated)) = state.store.update_delivery(
+                        &d.id,
+                        d.status,
+                        Some(&resolved),
+                        None,
+                        None,
+                        None,
+                        None,
+                    ) {
+                        d = updated;
+                    } else {
+                        d.target_session = Some(resolved);
+                    }
+                }
+            }
+        }
+        let session_key = d
+            .target_session
+            .clone()
+            .unwrap_or_else(|| "__new__".to_string());
+        groups
+            .entry((d.target_peer.clone(), session_key))
+            .or_default()
+            .push(d);
+    }
+
+    let mut earliest_deadline_ms: Option<i64> = None;
+
+    for ((peer_id, session_key), deliveries) in groups {
+        let Some(peer) = state.store.get_peer(&peer_id)? else {
+            for d in deliveries {
+                if let Some(updated) = state.store.update_delivery(
+                    &d.id,
+                    DeliveryStatus::Failed,
+                    None,
+                    Some(d.attempts + 1),
+                    Some(Some("unknown target peer")),
+                    Some(None),
+                    None,
+                )? {
+                    state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated));
+                }
+            }
+            continue;
+        };
+
+        let is_idle = is_target_idle(state, &peer, &session_key).await?;
+        if !is_idle {
+            // Busy / WaitingApproval / Offline -> reset any Debouncing back to WaitingIdle!
+            for d in deliveries {
+                if d.status != DeliveryStatus::WaitingIdle || d.debounce_until.is_some() {
+                    if let Some(updated) = state.store.update_delivery(
+                        &d.id,
+                        DeliveryStatus::WaitingIdle,
+                        None,
+                        None,
+                        None,
+                        Some(None),
+                        None,
+                    )? {
+                        state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated));
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Target is IDLE: move Queued/WaitingIdle -> Debouncing, or dispatch ready Debouncing batch
+        let debounce_ms = peer.permissions.debounce_ms as i64;
+        let mut debouncing_batch: Vec<DeliveryRecord> = Vec::new();
+        let mut group_deadline_ms: Option<i64> = None;
+
+        for d in deliveries {
+            match d.status {
+                DeliveryStatus::Queued | DeliveryStatus::WaitingIdle => {
+                    let dl = now_ms + debounce_ms;
+                    if let Some(updated) = state.store.update_delivery(
+                        &d.id,
+                        DeliveryStatus::Debouncing,
+                        None,
+                        None,
+                        None,
+                        Some(Some(dl)),
+                        None,
+                    )? {
+                        state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated.clone()));
+                        group_deadline_ms = Some(group_deadline_ms.map_or(dl, |m| m.max(dl)));
+                        debouncing_batch.push(updated);
+                    }
+                }
+                DeliveryStatus::Debouncing => {
+                    let dl = d.debounce_until.unwrap_or(now_ms + debounce_ms);
+                    group_deadline_ms = Some(group_deadline_ms.map_or(dl, |m| m.max(dl)));
+                    debouncing_batch.push(d);
+                }
+                _ => {}
+            }
+        }
+
+        let Some(deadline_ms) = group_deadline_ms else {
+            continue;
+        };
+
+        if now_ms >= deadline_ms && !debouncing_batch.is_empty() {
+            // Mark all deliveries in this batch Dispatched synchronously before spawning task
+            let mut dispatched = Vec::with_capacity(debouncing_batch.len());
+            for d in debouncing_batch {
+                if let Some(updated) = state.store.update_delivery(
+                    &d.id,
+                    DeliveryStatus::Dispatched,
+                    None,
+                    Some(d.attempts + 1),
+                    None,
+                    Some(None),
+                    None,
+                )? {
+                    state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated.clone()));
+                    dispatched.push(updated);
+                }
+            }
+
+            if !dispatched.is_empty() {
+                let state_clone = Arc::clone(state);
+                let peer_clone = peer.clone();
+                let sk_clone = session_key.clone();
+                tokio::spawn(async move {
+                    dispatch_batch(state_clone, peer_clone, sk_clone, dispatched).await;
+                });
+            }
+        } else {
+            earliest_deadline_ms = Some(earliest_deadline_ms.map_or(deadline_ms, |m| m.min(deadline_ms)));
+        }
+    }
+
+    Ok(earliest_deadline_ms.map(|dl| {
+        let remaining_ms = (dl - now_unix_ms()).max(1) as u64;
+        Instant::now() + Duration::from_millis(remaining_ms)
+    }))
+}
+
+async fn refresh_antigravity_states(state: &Arc<HubState>, pending: &[DeliveryRecord]) {
+    let mut seen = HashSet::new();
+    for d in pending {
+        if d.target_peer != "antigravity" {
+            continue;
+        }
+        let Some(ref sid) = d.target_session else {
+            continue;
+        };
+        if !seen.insert(sid.clone()) {
+            continue;
+        }
+        let entry = match state.agy_registry.get(sid).await {
+            Some(e) => Some(e),
+            None => state.agy_registry.any_entry().await,
+        };
+        if let Some(entry) = entry {
+            if let Ok(sess) = get_conversation(&state.http_client, &entry, sid).await {
+                let prev = state
+                    .store
+                    .get_session("antigravity", sid)
+                    .ok()
+                    .flatten()
+                    .map(|s| s.run_state);
+                let _ = state.store.upsert_session(&sess);
+                if prev != Some(sess.run_state) {
+                    state.broadcast_ui(WsUiEvent::SessionUpdated(sess));
+                }
+            }
+        }
+    }
+}
+
+async fn is_target_idle(
+    state: &Arc<HubState>,
+    peer: &PeerProfile,
+    session_key: &str,
+) -> Result<bool> {
+    if matches!(peer.endpoint, PeerEndpoint::Remote { .. }) {
+        return Ok(true);
+    }
+
+    let ws_connected = state.adapters.read().await.contains_key(&peer.id);
+
+    if session_key == "__new__" {
+        if !peer.permissions.allow_new_session {
+            return Ok(false);
+        }
+        return match peer.harness_kind {
+            HarnessKind::Antigravity => {
+                Ok(!state.agy_registry.is_empty().await
+                    || !state.agy_inbox.waiter_session_ids().await.is_empty())
+            }
+            HarnessKind::DshDesktop => Ok(ws_connected),
+            _ => Ok(ws_connected),
+        };
+    }
+
+    let session = state.store.get_session(&peer.id, session_key)?;
+    match peer.harness_kind {
+        HarnessKind::DshDesktop => {
+            if !ws_connected {
+                return Ok(false);
+            }
+            Ok(session.is_some_and(|s| s.run_state == RunState::Idle))
+        }
+        HarnessKind::Antigravity => {
+            if let Some(s) = session {
+                return Ok(s.run_state == RunState::Idle);
+            }
+            // If wait-inbox is actively listening for this session ID, treat as Idle
+            Ok(state.agy_inbox.has_waiter(session_key).await)
+        }
+        _ => {
+            if ws_connected {
+                Ok(session.is_some_and(|s| s.run_state == RunState::Idle))
+            } else {
+                Ok(false)
+            }
+        }
+    }
+}
+
+async fn dispatch_batch(
+    state: Arc<HubState>,
+    peer: PeerProfile,
+    session_key: String,
+    batch: Vec<DeliveryRecord>,
+) {
+    let mut messages = Vec::with_capacity(batch.len());
+    for d in &batch {
+        if let Ok(Some(m)) = state.store.get_message(&d.message_id) {
+            messages.push(m);
+        }
+    }
+    if messages.is_empty() {
+        mark_batch_failed(&state, &batch, "messages missing from store").await;
+        return;
+    }
+
+    let prompt_text = format_batched_prompt(&messages);
+    let first_msg = &messages[0];
+    let first_delivery = &batch[0];
+
+    let result: Result<Option<String>> = match &peer.endpoint {
+        PeerEndpoint::Remote { url, auth_ref: _ } => {
+            let endpoint = format!("{}/api/v1/messages", url.trim_end_matches('/'));
+            let req_body = json!({
+                "from_peer": first_msg.from_peer,
+                "from_session": first_msg.from_session,
+                "room_id": first_msg.room_id,
+                "targets": [{
+                    "peer_id": peer.id,
+                    "session_strategy": first_delivery.session_strategy,
+                }],
+                "content": prompt_text,
+            });
+            match state
+                .http_client
+                .post(&endpoint)
+                .json(&req_body)
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await
+            {
+                Ok(r) if r.status().is_success() => Ok(first_delivery.target_session.clone()),
+                Ok(r) => Err(FlockError::Internal(format!(
+                    "remote peer HTTP {}",
+                    r.status()
+                ))),
+                Err(e) => Err(FlockError::Internal(format!("remote peer failed: {e}"))),
+            }
+        }
+        PeerEndpoint::Local => match peer.harness_kind {
+            HarnessKind::Antigravity => {
+                dispatch_antigravity(
+                    &state,
+                    &peer,
+                    &session_key,
+                    first_delivery,
+                    &messages,
+                    &prompt_text,
+                )
+                .await
+            }
+            _ => {
+                dispatch_ws_adapter(
+                    &state,
+                    &peer.id,
+                    &session_key,
+                    first_delivery,
+                    first_msg,
+                    &prompt_text,
+                )
+                .await
+            }
+        },
+    };
+
+    match result {
+        Ok(delivered_session) => {
+            let now = now_unix_ms();
+            for d in &batch {
+                if let Ok(Some(updated)) = state.store.update_delivery(
+                    &d.id,
+                    DeliveryStatus::Delivered,
+                    delivered_session.as_deref(),
+                    None,
+                    Some(None),
+                    Some(None),
+                    Some(Some(now)),
+                ) {
+                    state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated));
+                }
+            }
+            state.broadcast_peer_update(&peer.id).await;
+        }
+        Err(e) => {
+            mark_batch_failed(&state, &batch, &e.to_string()).await;
+            state.broadcast_peer_update(&peer.id).await;
+        }
+    }
+}
+
+async fn dispatch_ws_adapter(
+    state: &Arc<HubState>,
+    peer_id: &str,
+    session_key: &str,
+    first_delivery: &DeliveryRecord,
+    first_msg: &ChatMessage,
+    prompt_text: &str,
+) -> Result<Option<String>> {
+    let target_session = if session_key != "__new__" {
+        session_key.to_string()
+    } else {
+        let (title, cwd) = match &first_delivery.session_strategy {
+            SessionStrategy::New { title, cwd } => (title.clone(), cwd.clone()),
+            _ => (None, None),
+        };
+        let created = state
+            .send_rpc(
+                peer_id,
+                "create_session",
+                json!({
+                    "title": title,
+                    "cwd": cwd,
+                }),
+                Duration::from_secs(10),
+            )
+            .await?;
+        extract_session_id(&created).ok_or_else(|| {
+            FlockError::Internal("create_session RPC response missing session_id".to_string())
+        })?
+    };
+
+    state
+        .send_rpc(
+            peer_id,
+            "inject_prompt",
+            json!({
+                "session_id": target_session,
+                "text": prompt_text,
+                "request_id": Uuid::new_v4().to_string(),
+                "room_id": first_msg.room_id,
+                "message_id": first_msg.id,
+                "from_peer": first_msg.from_peer,
+            }),
+            Duration::from_secs(15),
+        )
+        .await?;
+
+    Ok(Some(target_session))
+}
+
+async fn dispatch_antigravity(
+    state: &Arc<HubState>,
+    peer: &PeerProfile,
+    session_key: &str,
+    first_delivery: &DeliveryRecord,
+    messages: &[ChatMessage],
+    prompt_text: &str,
+) -> Result<Option<String>> {
+    if session_key != "__new__" {
+        if state.agy_inbox.has_waiter(session_key).await {
+            state
+                .agy_inbox
+                .push_messages(session_key, messages.to_vec())
+                .await;
+            return Ok(Some(session_key.to_string()));
+        }
+
+        // If nobody is listening on `wait-inbox` for `session_key` and strategy is Auto/New,
+        // open a visible Antigravity conversation instead of silently dropping into an unlistened inbox.
+        if matches!(
+            first_delivery.session_strategy,
+            SessionStrategy::Auto | SessionStrategy::New { .. }
+        ) && peer.permissions.allow_new_session
+        {
+            if let Some(entry) = state.agy_registry.any_entry().await {
+                let room_title = format!("Flock: {}", messages[0].room_id);
+                let title = match &first_delivery.session_strategy {
+                    SessionStrategy::New { title, .. } => title.as_deref().or(Some(room_title.as_str())),
+                    _ => Some(room_title.as_str()),
+                };
+                let conv_id =
+                    create_conversation(&state.http_client, &entry, title, prompt_text).await?;
+                return Ok(Some(conv_id));
+            }
+        }
+
+        tracing::warn!(
+            session = %session_key,
+            "dispatch_antigravity: no active wait-inbox listener; buffering into session inbox"
+        );
+        state
+            .agy_inbox
+            .push_messages(session_key, messages.to_vec())
+            .await;
+        return Ok(Some(session_key.to_string()));
+    }
+
+    let entry = state.agy_registry.any_entry().await.ok_or_else(|| {
+        FlockError::Internal(
+            "no Antigravity language server registered in memory; run `flock agy register-env`"
+                .to_string(),
+        )
+    })?;
+    let title = match &first_delivery.session_strategy {
+        SessionStrategy::New { title, .. } => title.as_deref(),
+        _ => None,
+    };
+    let conv_id = create_conversation(&state.http_client, &entry, title, prompt_text).await?;
+    Ok(Some(conv_id))
+}
+
+async fn mark_batch_failed(state: &Arc<HubState>, batch: &[DeliveryRecord], err: &str) {
+    for d in batch {
+        if let Ok(Some(updated)) = state.store.update_delivery(
+            &d.id,
+            DeliveryStatus::Failed,
+            None,
+            None,
+            Some(Some(err)),
+            Some(None),
+            None,
+        ) {
+            state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated));
+        }
+    }
+}
+
+fn extract_session_id(val: &Value) -> Option<String> {
+    val.get("session_id")
+        .or_else(|| val.get("sessionId"))
+        .or_else(|| val.pointer("/session/session_id"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+}
+
+pub fn format_batched_prompt(messages: &[ChatMessage]) -> String {
+    let format_sender = |m: &ChatMessage| -> String {
+        match m.from_session.as_deref().filter(|s| !s.trim().is_empty()) {
+            Some(sid) => format!("@{} (session: {sid})", m.from_peer),
+            None => format!("@{}", m.from_peer),
+        }
+    };
+
+    if messages.len() == 1 {
+        let m = &messages[0];
+        let mut out = format!(
+            "[Flock message from {} in room {} (message_id: {})]\n{}",
+            format_sender(m),
+            m.room_id,
+            m.id,
+            m.content
+        );
+        if !m.attachments.is_empty() {
+            out.push_str("\n\nAttachments:");
+            for att in &m.attachments {
+                out.push_str(&format!("\n- {}", att.name));
+                if let Some(ref uri) = att.uri {
+                    out.push_str(&format!(" ({uri})"));
+                }
+            }
+        }
+        return out;
+    }
+
+    let room_id = &messages[0].room_id;
+    let mut out = format!(
+        "[Flock batch: {} messages in room {}]",
+        messages.len(),
+        room_id
+    );
+    for (idx, m) in messages.iter().enumerate() {
+        out.push_str(&format!(
+            "\n\n--- Message {} from {} (message_id: {}) ---\n{}",
+            idx + 1,
+            format_sender(m),
+            m.id,
+            m.content
+        ));
+        if !m.attachments.is_empty() {
+            out.push_str("\nAttachments:");
+            for att in &m.attachments {
+                out.push_str(&format!("\n- {}", att.name));
+                if let Some(ref uri) = att.uri {
+                    out.push_str(&format!(" ({uri})"));
+                }
+            }
+        }
+    }
+    out
+}

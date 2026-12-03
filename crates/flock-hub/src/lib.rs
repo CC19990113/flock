@@ -1,0 +1,102 @@
+pub mod antigravity;
+pub mod error;
+pub mod mcp;
+pub mod queue;
+pub mod routes;
+pub mod state;
+pub mod ws;
+
+use axum::{
+    extract::Request,
+    http::{header::ACCEPT, HeaderValue, Method},
+    middleware::{self, Next},
+    response::Response,
+    routing::{get, post, put},
+    Router,
+};
+use std::sync::Arc;
+use tokio::net::TcpListener;
+use tower_http::cors::{Any, CorsLayer};
+
+pub use queue::spawn_queue_worker;
+pub use state::{HarnessManager, HubState, LiveHarnessManager};
+
+/// Ensures simple HTTP MCP clients (e.g. curl without `Accept: application/json, text/event-stream`)
+/// still satisfy rmcp StreamableHttpService's strict Accept check on POST.
+async fn normalize_mcp_accept_header(mut req: Request, next: Next) -> Response {
+    if req.method() == Method::POST {
+        let needs_rewrite = match req.headers().get(ACCEPT).and_then(|v| v.to_str().ok()) {
+            None => true,
+            Some(v) => {
+                let lower = v.to_ascii_lowercase();
+                lower.contains("*/*")
+                    || !(lower.contains("application/json") && lower.contains("text/event-stream"))
+            }
+        };
+        if needs_rewrite {
+            req.headers_mut().insert(
+                ACCEPT,
+                HeaderValue::from_static("application/json, text/event-stream"),
+            );
+        }
+    }
+    next.run(req).await
+}
+
+pub fn build_router(state: Arc<HubState>) -> Router {
+    let mcp_service = mcp::build_mcp_service(Arc::clone(&state));
+    let mcp_router = Router::new()
+        .route_service("/mcp", mcp_service)
+        .layer(middleware::from_fn(normalize_mcp_accept_header));
+
+    let cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods(Any)
+        .allow_headers(Any);
+
+    Router::new()
+        .route("/healthz", get(routes::healthz))
+        .route("/api/v1/status", get(routes::status))
+        .route("/api/v1/peers", get(routes::list_peers))
+        .route(
+            "/api/v1/peers/{id}",
+            put(routes::upsert_peer).delete(routes::delete_peer),
+        )
+        .route("/api/v1/peers/{id}/sessions", get(routes::list_peer_sessions))
+        .route("/api/v1/rooms", get(routes::list_rooms))
+        .route(
+            "/api/v1/rooms/{id}/messages",
+            get(routes::get_room_messages).post(routes::post_room_message),
+        )
+        .route("/api/v1/messages", post(routes::post_message))
+        .route("/api/v1/deliveries", get(routes::list_deliveries))
+        .route("/api/v1/deliveries/{id}/cancel", post(routes::cancel_delivery))
+        .route("/api/v1/control/pause", post(routes::control_pause))
+        .route("/api/v1/control/resume", post(routes::control_resume))
+        .route("/api/v1/harnesses", get(routes::harnesses_detect))
+        .route("/api/v1/harnesses/apply", post(routes::harnesses_apply))
+        .route(
+            "/api/v1/harnesses/rollback",
+            post(routes::harnesses_rollback),
+        )
+        .route("/api/v1/harnesses/doctor", get(routes::harnesses_doctor))
+        .route(
+            "/api/v1/adapters/antigravity/register-env",
+            post(routes::register_antigravity_env),
+        )
+        .route(
+            "/api/v1/adapters/antigravity/wait-inbox",
+            get(routes::wait_antigravity_inbox),
+        )
+        .route("/ws/adapter/{peer_id}", get(ws::ws_adapter_handler))
+        .route("/ws/ui", get(ws::ws_ui_handler))
+        .with_state(state)
+        .merge(mcp_router)
+        .layer(cors)
+}
+
+pub async fn serve(listener: TcpListener, state: Arc<HubState>) -> std::io::Result<()> {
+    spawn_queue_worker(Arc::clone(&state));
+    let router = build_router(state);
+    axum::serve(listener, router).await
+}

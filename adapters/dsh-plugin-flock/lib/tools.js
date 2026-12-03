@@ -1,0 +1,304 @@
+/**
+ * Native DSH tools registered into `ctx.tools` for Flock multi-agent communication.
+ *
+ * Registers:
+ * - `flock_roster`
+ * - `flock_list_sessions`
+ * - `flock_send` (extracts `from_session` from `exec.agent` so replies route back)
+ * - `flock_room_history`
+ *
+ * @module dsh-plugin-flock/tools
+ */
+import { sessionIdOf } from "./services.js";
+import { resolveFlockHttpUrl } from "./ws-client.js";
+async function requestJson(fetchImpl, url, init) {
+    const response = await fetchImpl(url, init);
+    const text = await response.text();
+    if (!response.ok) {
+        throw new Error(`Flock HTTP ${response.status} ${response.statusText}: ${text || url}`);
+    }
+    if (!text)
+        return null;
+    return JSON.parse(text);
+}
+function normalizeTargets(raw) {
+    if (!Array.isArray(raw) || raw.length === 0) {
+        throw new Error('targets must be a non-empty array');
+    }
+    return raw.map((entry) => {
+        if (typeof entry === 'string') {
+            return { peer_id: entry, session_strategy: { kind: 'auto' } };
+        }
+        if (typeof entry !== 'object' || entry === null) {
+            throw new Error('each target must be an object with peer_id');
+        }
+        const obj = entry;
+        const peerId = typeof obj.peer_id === 'string' ? obj.peer_id.trim() : '';
+        if (!peerId)
+            throw new Error('target.peer_id must be a non-empty string');
+        const strategy = obj.session_strategy;
+        if (strategy === undefined || strategy === null || strategy === 'auto') {
+            return { peer_id: peerId, session_strategy: { kind: 'auto' } };
+        }
+        if (typeof strategy === 'object') {
+            const s = strategy;
+            const kind = typeof s.kind === 'string' ? s.kind.toLowerCase() : '';
+            if (kind === 'new') {
+                return {
+                    peer_id: peerId,
+                    session_strategy: {
+                        kind: 'new',
+                        ...(typeof s.title === 'string' ? { title: s.title } : {}),
+                        ...(typeof s.cwd === 'string' ? { cwd: s.cwd } : {}),
+                    },
+                };
+            }
+            if (kind === 'existing' || typeof s.session_id === 'string') {
+                const sid = typeof s.session_id === 'string' ? s.session_id : '';
+                if (!sid)
+                    throw new Error('session_strategy.existing requires session_id');
+                return { peer_id: peerId, session_strategy: { kind: 'existing', session_id: sid } };
+            }
+        }
+        return { peer_id: peerId, session_strategy: { kind: 'auto' } };
+    });
+}
+export function createFlockToolDefinitions(options = {}) {
+    const httpUrl = resolveFlockHttpUrl(options.httpUrl);
+    const peerId = options.peerId ?? 'dsh';
+    const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+    const rosterTool = {
+        name: 'flock_roster',
+        description: 'List all peer harnesses registered in Flock (e.g. antigravity, dsh), their online state, capabilities, permissions, and whether Flock global pause is active.',
+        parameters: {
+            type: 'object',
+            properties: {},
+            additionalProperties: false,
+        },
+        output: {
+            schema: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                    global_paused: { type: 'boolean' },
+                    peers: { type: 'array' },
+                },
+                required: ['global_paused', 'peers'],
+            },
+            render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+        },
+        execute: async (_args, exec) => {
+            const data = (await requestJson(fetchImpl, `${httpUrl}/api/v1/status`, {
+                method: 'GET',
+                signal: exec.signal,
+            }));
+            const peers = Array.isArray(data?.peers) ? data.peers : [];
+            const globalPaused = Boolean(data?.paused);
+            return { global_paused: globalPaused, peers };
+        },
+    };
+    const listSessionsTool = {
+        name: 'flock_list_sessions',
+        description: 'List active/known sessions for a Flock peer (such as antigravity or dsh), including session_id, title, workspace_path, and run_state (idle, busy, waiting_approval, offline).',
+        parameters: {
+            type: 'object',
+            properties: {
+                peer_id: {
+                    type: 'string',
+                    description: 'Target peer identifier (e.g. "antigravity" or "dsh").',
+                },
+            },
+            required: ['peer_id'],
+            additionalProperties: false,
+        },
+        output: {
+            schema: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                    peer_id: { type: 'string' },
+                    sessions: { type: 'array' },
+                },
+                required: ['peer_id', 'sessions'],
+            },
+            render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+        },
+        execute: async (args, exec) => {
+            const targetPeer = typeof args.peer_id === 'string' ? args.peer_id.trim() : '';
+            if (!targetPeer)
+                throw new Error('peer_id is required');
+            const data = await requestJson(fetchImpl, `${httpUrl}/api/v1/peers/${encodeURIComponent(targetPeer)}/sessions`, {
+                method: 'GET',
+                signal: exec.signal,
+            });
+            const sessions = Array.isArray(data)
+                ? data
+                : Array.isArray(data?.sessions)
+                    ? data.sessions
+                    : [];
+            return { peer_id: targetPeer, sessions };
+        },
+    };
+    const sendTool = {
+        name: 'flock_send',
+        description: 'Send a non-blocking message to one or more Flock peer targets (e.g. antigravity). Automatically attaches this DSH session ID so replies route back to this window.',
+        parameters: {
+            type: 'object',
+            properties: {
+                targets: {
+                    type: 'array',
+                    description: 'Recipient target routes, e.g. [{ "peer_id": "antigravity", "session_strategy": { "kind": "auto" } }].',
+                    items: {
+                        type: 'object',
+                        properties: {
+                            peer_id: { type: 'string' },
+                            session_strategy: { type: 'object' },
+                        },
+                        required: ['peer_id'],
+                    },
+                },
+                content: {
+                    type: 'string',
+                    description: 'Message text to deliver to the target peer(s).',
+                },
+                room_id: {
+                    type: 'string',
+                    description: 'Optional room ID to post into; omit to let Flock resolve/create one.',
+                },
+                reply_to: {
+                    type: 'string',
+                    description: 'Optional message ID this message replies to.',
+                },
+            },
+            required: ['targets', 'content'],
+            additionalProperties: false,
+        },
+        output: {
+            schema: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                    message_id: { type: 'string' },
+                    room_id: { type: 'string' },
+                    deliveries: { type: 'array' },
+                },
+                required: ['message_id', 'room_id', 'deliveries'],
+            },
+            render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+        },
+        execute: async (args, exec) => {
+            const content = typeof args.content === 'string' ? args.content : '';
+            if (!content.trim())
+                throw new Error('content must be a non-empty string');
+            const targets = normalizeTargets(args.targets);
+            const roomId = typeof args.room_id === 'string' && args.room_id.trim().length > 0
+                ? args.room_id.trim()
+                : undefined;
+            const replyTo = typeof args.reply_to === 'string' && args.reply_to.trim().length > 0
+                ? args.reply_to.trim()
+                : undefined;
+            const fromSession = sessionIdOf(exec.agent);
+            const payload = {
+                from_peer: peerId,
+                ...(fromSession !== undefined ? { from_session: fromSession } : {}),
+                ...(roomId !== undefined ? { room_id: roomId } : {}),
+                targets,
+                content,
+                ...(replyTo !== undefined ? { reply_to: replyTo } : {}),
+            };
+            const targetUrl = roomId !== undefined
+                ? `${httpUrl}/api/v1/rooms/${encodeURIComponent(roomId)}/messages`
+                : `${httpUrl}/api/v1/messages`;
+            const res = (await requestJson(fetchImpl, targetUrl, {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify(payload),
+                signal: exec.signal,
+            }));
+            return {
+                message_id: typeof res?.message_id === 'string' ? res.message_id : '',
+                room_id: typeof res?.room_id === 'string' ? res.room_id : (roomId ?? ''),
+                deliveries: Array.isArray(res?.deliveries) ? res.deliveries : [],
+            };
+        },
+    };
+    const roomHistoryTool = {
+        name: 'flock_room_history',
+        description: 'Read recent message history from a Flock room.',
+        parameters: {
+            type: 'object',
+            properties: {
+                room_id: {
+                    type: 'string',
+                    description: 'Room ID to read messages from.',
+                },
+                limit: {
+                    type: 'number',
+                    description: 'Optional maximum number of recent messages to return.',
+                },
+            },
+            required: ['room_id'],
+            additionalProperties: false,
+        },
+        output: {
+            schema: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                    room_id: { type: 'string' },
+                    room: { type: 'object' },
+                    messages: { type: 'array' },
+                },
+                required: ['room_id', 'messages'],
+            },
+            render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+        },
+        execute: async (args, exec) => {
+            const roomId = typeof args.room_id === 'string' ? args.room_id.trim() : '';
+            if (!roomId)
+                throw new Error('room_id is required');
+            const limit = typeof args.limit === 'number' && Number.isFinite(args.limit) && args.limit > 0
+                ? Math.floor(args.limit)
+                : undefined;
+            const query = limit !== undefined ? `?limit=${limit}` : '';
+            const data = await requestJson(fetchImpl, `${httpUrl}/api/v1/rooms/${encodeURIComponent(roomId)}/messages${query}`, {
+                method: 'GET',
+                signal: exec.signal,
+            });
+            const record = typeof data === 'object' && data !== null && !Array.isArray(data)
+                ? data
+                : null;
+            const messages = Array.isArray(data)
+                ? data
+                : Array.isArray(record?.messages)
+                    ? record.messages
+                    : [];
+            const room = typeof record?.room === 'object' && record.room !== null ? record.room : undefined;
+            return {
+                room_id: roomId,
+                ...(room !== undefined ? { room } : {}),
+                messages,
+            };
+        },
+    };
+    return [rosterTool, listSessionsTool, sendTool, roomHistoryTool];
+}
+export function registerFlockTools(tools, options = {}) {
+    if (tools === undefined) {
+        options.onLog?.('tools service unavailable; Flock tools not registered');
+        return () => { };
+    }
+    const definitions = createFlockToolDefinitions(options);
+    const disposers = definitions.map((def) => tools.register(def));
+    return () => {
+        for (const dispose of disposers) {
+            try {
+                dispose();
+            }
+            catch {
+                // Ignore teardown errors.
+            }
+        }
+    };
+}
+//# sourceMappingURL=tools.js.map

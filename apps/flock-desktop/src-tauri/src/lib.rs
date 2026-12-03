@@ -1,0 +1,595 @@
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use futures_util::StreamExt;
+use serde::Deserialize;
+use serde_json::Value;
+use tauri::image::Image;
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent, Wry};
+use tauri_plugin_notification::NotificationExt;
+use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+fn flock_base_addr() -> String {
+    std::env::var("FLOCK_ADDR")
+        .ok()
+        .map(|s| s.trim().trim_start_matches("http://").trim_start_matches("https://").to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "127.0.0.1:47200".to_string())
+}
+
+fn flock_http_url() -> String {
+    format!("http://{}", flock_base_addr())
+}
+
+fn flock_ws_url() -> String {
+    format!("ws://{}/ws/ui", flock_base_addr())
+}
+
+#[derive(Clone, Default)]
+struct TrayStatusSnapshot {
+    online: bool,
+    paused: bool,
+    peers_online: usize,
+    queued_deliveries: usize,
+}
+
+struct TrayHandles {
+    tray: TrayIcon<Wry>,
+    status_item: MenuItem<Wry>,
+    toggle_item: MenuItem<Wry>,
+    open_item: MenuItem<Wry>,
+    quit_item: MenuItem<Wry>,
+    snapshot: Mutex<TrayStatusSnapshot>,
+    locale: Mutex<String>,
+}
+
+struct DaemonChild(Mutex<Option<Child>>);
+
+impl DaemonChild {
+    fn kill_if_owned(&self) {
+        if let Ok(mut guard) = self.0.lock() {
+            if let Some(mut child) = guard.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct StatusResponse {
+    paused: Option<bool>,
+    peers_online: Option<usize>,
+    queued_deliveries: Option<usize>,
+}
+
+#[tauri::command]
+fn get_daemon_urls() -> serde_json::Value {
+    serde_json::json!({
+        "httpUrl": flock_http_url(),
+        "wsUrl": flock_ws_url(),
+    })
+}
+
+#[tauri::command]
+fn hide_to_tray(app: AppHandle) {
+    hide_main_window(&app);
+}
+
+#[tauri::command]
+fn show_console(app: AppHandle) {
+    show_main_window(&app);
+}
+
+#[tauri::command]
+fn sync_app_preferences(app: AppHandle, theme: String, locale: String) {
+    if let Some(win) = app.get_webview_window("main") {
+        let native_theme = match theme.as_str() {
+            "light" => Some(tauri::Theme::Light),
+            "dark" => Some(tauri::Theme::Dark),
+            _ => None,
+        };
+        let _ = win.set_theme(native_theme);
+    }
+
+    if let Some(handles) = app.try_state::<TrayHandles>() {
+        if let Ok(mut guard) = handles.locale.lock() {
+            *guard = locale;
+        }
+    }
+    update_tray_ui(&app);
+}
+
+fn show_main_window(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
+    }
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+    }
+}
+
+fn hide_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.hide();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+    }
+}
+
+fn update_tray_ui(app: &AppHandle) {
+    let Some(handles) = app.try_state::<TrayHandles>() else {
+        return;
+    };
+    let snap = match handles.snapshot.lock() {
+        Ok(g) => g.clone(),
+        Err(_) => return,
+    };
+    let is_zh = handles
+        .locale
+        .lock()
+        .map(|l| l.starts_with("zh"))
+        .unwrap_or(false);
+
+    let (status_text, toggle_text, open_text, quit_text, tooltip) = if is_zh {
+        let status = if !snap.online {
+            "flockd: 离线（重连中...）".to_string()
+        } else if snap.paused {
+            format!(
+                "已暂停 · {} 节点 · {} 排队",
+                snap.peers_online, snap.queued_deliveries
+            )
+        } else {
+            format!(
+                "在线: {} 节点 · 排队: {}",
+                snap.peers_online, snap.queued_deliveries
+            )
+        };
+        let toggle = if snap.paused {
+            "恢复全部投递（关闭熔断）"
+        } else {
+            "暂停全部投递（全局熔断）"
+        };
+        let tip = format!("Flock — {}", status);
+        (status, toggle, "打开控制台", "退出 Flock", tip)
+    } else {
+        let status = if !snap.online {
+            "flockd: Offline (reconnecting...)".to_string()
+        } else if snap.paused {
+            format!(
+                "PAUSED · {} peer{} · {} queued",
+                snap.peers_online,
+                if snap.peers_online == 1 { "" } else { "s" },
+                snap.queued_deliveries
+            )
+        } else {
+            format!(
+                "Online: {} peer{} · Queued: {}",
+                snap.peers_online,
+                if snap.peers_online == 1 { "" } else { "s" },
+                snap.queued_deliveries
+            )
+        };
+        let toggle = if snap.paused {
+            "Resume Deliveries (Kill Switch Off)"
+        } else {
+            "Pause All Deliveries (Kill Switch)"
+        };
+        let tip = format!("Flock — {}", status);
+        (status, toggle, "Open Console", "Quit Flock", tip)
+    };
+
+    let _ = handles.status_item.set_text(&status_text);
+    let _ = handles.toggle_item.set_text(toggle_text);
+    let _ = handles.toggle_item.set_enabled(snap.online);
+    let _ = handles.open_item.set_text(open_text);
+    let _ = handles.quit_item.set_text(quit_text);
+    let _ = handles.tray.set_tooltip(Some(&tooltip));
+}
+
+fn resolve_flock_binary() -> Option<PathBuf> {
+    if let Ok(env_bin) = std::env::var("FLOCK_BIN") {
+        let p = PathBuf::from(env_bin.trim());
+        if p.exists() {
+            return Some(p);
+        }
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("flock");
+            if sibling.exists() {
+                return Some(sibling);
+            }
+        }
+    }
+
+    if let Ok(home) = std::env::var("HOME") {
+        let cargo_bin = PathBuf::from(home).join(".cargo/bin/flock");
+        if cargo_bin.exists() {
+            return Some(cargo_bin);
+        }
+    }
+
+    Some(PathBuf::from("flock"))
+}
+
+async fn ensure_daemon_running(app: AppHandle) {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_millis(1200))
+        .build()
+        .unwrap_or_default();
+    let health_url = format!("{}/healthz", flock_http_url());
+
+    if client.get(&health_url).send().await.map(|r| r.status().is_success()).unwrap_or(false) {
+        return;
+    }
+
+    let Some(bin) = resolve_flock_binary() else {
+        return;
+    };
+
+    match Command::new(&bin)
+        .arg("daemon")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(child) => {
+            if let Some(state) = app.try_state::<DaemonChild>() {
+                if let Ok(mut guard) = state.0.lock() {
+                    *guard = Some(child);
+                }
+            }
+            // Wait briefly for daemon startup
+            for _ in 0..10 {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                if client
+                    .get(&health_url)
+                    .send()
+                    .await
+                    .map(|r| r.status().is_success())
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+            }
+        }
+        Err(_) => {
+            // Daemon binary not installed yet; UI and tray handle offline state gracefully.
+        }
+    }
+}
+
+async fn refresh_status_from_rest(app: &AppHandle, client: &reqwest::Client) {
+    let url = format!("{}/api/v1/status", flock_http_url());
+    if let Ok(resp) = client.get(&url).send().await {
+        if let Ok(status) = resp.json::<StatusResponse>().await {
+            if let Some(handles) = app.try_state::<TrayHandles>() {
+                if let Ok(mut snap) = handles.snapshot.lock() {
+                    snap.online = true;
+                    if let Some(p) = status.paused {
+                        snap.paused = p;
+                    }
+                    if let Some(po) = status.peers_online {
+                        snap.peers_online = po;
+                    }
+                    if let Some(qd) = status.queued_deliveries {
+                        snap.queued_deliveries = qd;
+                    }
+                }
+            }
+            update_tray_ui(app);
+        }
+    }
+}
+
+async fn toggle_pause_via_rest(app: AppHandle) {
+    let is_paused = app
+        .try_state::<TrayHandles>()
+        .and_then(|h| h.snapshot.lock().ok().map(|s| s.paused))
+        .unwrap_or(false);
+
+    let endpoint = if is_paused {
+        format!("{}/api/v1/control/resume", flock_http_url())
+    } else {
+        format!("{}/api/v1/control/pause", flock_http_url())
+    };
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap_or_default();
+
+    if client.post(&endpoint).send().await.is_ok() {
+        refresh_status_from_rest(&app, &client).await;
+        let _ = app.emit("flock:pause-toggled", !is_paused);
+    }
+}
+
+fn notify_user(app: &AppHandle, title: &str, body: &str) {
+    let _ = app.notification().builder().title(title).body(body).show();
+}
+
+fn handle_ws_event(app: &AppHandle, raw: &str, client: &reqwest::Client) {
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        return;
+    };
+    let ev_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let payload = val.get("payload").unwrap_or(&Value::Null);
+
+    match ev_type {
+        "snapshot" => {
+            if let Some(handles) = app.try_state::<TrayHandles>() {
+                if let Ok(mut snap) = handles.snapshot.lock() {
+                    snap.online = true;
+                    if let Some(p) = payload.get("paused").and_then(|v| v.as_bool()) {
+                        snap.paused = p;
+                    }
+                    if let Some(peers) = payload.get("peers").and_then(|v| v.as_array()) {
+                        snap.peers_online = peers.len();
+                    }
+                    if let Some(deliveries) = payload.get("deliveries").and_then(|v| v.as_array()) {
+                        snap.queued_deliveries = deliveries
+                            .iter()
+                            .filter(|d| {
+                                let st = d
+                                    .get("status")
+                                    .and_then(|s| s.as_str())
+                                    .unwrap_or("")
+                                    .to_ascii_lowercase();
+                                matches!(
+                                    st.as_str(),
+                                    "queued" | "waitingidle" | "waiting_idle" | "debouncing" | "dispatched"
+                                )
+                            })
+                            .count();
+                    }
+                }
+            }
+            update_tray_ui(app);
+        }
+        "pause_changed" => {
+            let paused = payload
+                .get("paused")
+                .and_then(|v| v.as_bool())
+                .or_else(|| payload.as_bool());
+            if let Some(p) = paused {
+                if let Some(handles) = app.try_state::<TrayHandles>() {
+                    if let Ok(mut snap) = handles.snapshot.lock() {
+                        snap.paused = p;
+                    }
+                }
+                update_tray_ui(app);
+            }
+        }
+        "delivery_updated" | "peer_updated" => {
+            if ev_type == "delivery_updated" {
+                let status = payload
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if status == "failed" {
+                    let target = payload
+                        .get("target_peer")
+                        .or_else(|| payload.get("peer_id"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("peer");
+                    let err = payload
+                        .get("last_error")
+                        .or_else(|| payload.get("error"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Delivery could not be dispatched");
+                    notify_user(
+                        app,
+                        &format!("Flock Delivery Failed ({})", target),
+                        err,
+                    );
+                }
+            }
+            let app_clone = app.clone();
+            let client_clone = client.clone();
+            tauri::async_runtime::spawn(async move {
+                refresh_status_from_rest(&app_clone, &client_clone).await;
+            });
+        }
+        "approval_blocked" => {
+            let peer = payload
+                .get("peer_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Agent");
+            let session = payload
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let reason = payload
+                .get("reason")
+                .or_else(|| payload.get("summary"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("Waiting for human approval in host harness.");
+            let title = if session.is_empty() {
+                format!("Approval Required — {}", peer)
+            } else {
+                format!("Approval Required — {} ({})", peer, session)
+            };
+            notify_user(app, &title, reason);
+        }
+        _ => {}
+    }
+}
+
+async fn run_ws_listener(app: AppHandle) {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap_or_default();
+
+    let mut backoff_secs = 1u64;
+
+    loop {
+        let ws_url = flock_ws_url();
+        match connect_async(&ws_url).await {
+            Ok((ws_stream, _)) => {
+                backoff_secs = 1;
+                if let Some(handles) = app.try_state::<TrayHandles>() {
+                    if let Ok(mut snap) = handles.snapshot.lock() {
+                        snap.online = true;
+                    }
+                }
+                update_tray_ui(&app);
+                refresh_status_from_rest(&app, &client).await;
+
+                let (_write, mut read) = ws_stream.split();
+                while let Some(msg) = read.next().await {
+                    match msg {
+                        Ok(Message::Text(text)) => {
+                            handle_ws_event(&app, text.as_ref(), &client);
+                        }
+                        Ok(Message::Close(_)) | Err(_) => break,
+                        _ => {}
+                    }
+                }
+            }
+            Err(_) => {
+                if let Some(handles) = app.try_state::<TrayHandles>() {
+                    if let Ok(mut snap) = handles.snapshot.lock() {
+                        snap.online = false;
+                    }
+                }
+                update_tray_ui(&app);
+            }
+        }
+
+        tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+        backoff_secs = (backoff_secs * 2).min(6);
+    }
+}
+
+pub fn run() {
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
+        .manage(DaemonChild(Mutex::new(None)))
+        .invoke_handler(tauri::generate_handler![
+            get_daemon_urls,
+            hide_to_tray,
+            show_console,
+            sync_app_preferences
+        ])
+        .setup(|app| {
+            let status_item = MenuItem::with_id(
+                app,
+                "status",
+                "flockd: Connecting...",
+                false,
+                None::<&str>,
+            )?;
+            let sep1 = PredefinedMenuItem::separator(app)?;
+            let toggle_item = MenuItem::with_id(
+                app,
+                "toggle_pause",
+                "Pause All Deliveries (Kill Switch)",
+                false,
+                None::<&str>,
+            )?;
+            let open_item = MenuItem::with_id(app, "open_console", "Open Console", true, None::<&str>)?;
+            let sep2 = PredefinedMenuItem::separator(app)?;
+            let quit_item = MenuItem::with_id(app, "quit", "Quit Flock", true, None::<&str>)?;
+
+            let menu = Menu::with_items(
+                app,
+                &[
+                    &status_item,
+                    &sep1,
+                    &toggle_item,
+                    &open_item,
+                    &sep2,
+                    &quit_item,
+                ],
+            )?;
+
+            let tray_icon = Image::from_bytes(include_bytes!("../icons/tray.png"))?;
+
+            let builder = TrayIconBuilder::with_id("main-tray")
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .tooltip("Flock — Agent Communication Bus")
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "open_console" => show_main_window(app),
+                    "toggle_pause" => {
+                        let app_handle = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            toggle_pause_via_rest(app_handle).await;
+                        });
+                    }
+                    "quit" => {
+                        if let Some(child) = app.try_state::<DaemonChild>() {
+                            child.kill_if_owned();
+                        }
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        show_main_window(tray.app_handle());
+                    }
+                });
+
+            #[cfg(target_os = "macos")]
+            let builder = builder.icon_templated(tray_icon);
+            #[cfg(not(target_os = "macos"))]
+            let builder = builder.icon(tray_icon);
+
+            let tray = builder.build(app)?;
+
+            app.manage(TrayHandles {
+                tray,
+                status_item,
+                toggle_item,
+                open_item,
+                quit_item,
+                snapshot: Mutex::new(TrayStatusSnapshot::default()),
+                locale: Mutex::new("en".to_string()),
+            });
+
+            let app_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                ensure_daemon_running(app_handle.clone()).await;
+                run_ws_listener(app_handle).await;
+            });
+
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                hide_main_window(window.app_handle());
+            }
+        })
+        .build(tauri::generate_context!())
+        .expect("error while building Flock Desktop");
+
+    app.run(|app_handle, event| {
+        if let RunEvent::Exit = event {
+            if let Some(child) = app_handle.try_state::<DaemonChild>() {
+                child.kill_if_owned();
+            }
+        }
+    });
+}

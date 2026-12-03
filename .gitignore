@@ -1,0 +1,10 @@
+target/
+**/*.rs.bk
+.DS_Store
+node_modules/
+dist/
+apps/flock-desktop/src-tauri/target/
+*.db
+*.db-wal
+*.db-shm
+.env

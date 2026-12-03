@@ -1,0 +1,440 @@
+use flock_installer::{
+    FLOCK_BLOCK_END, FLOCK_BLOCK_START, HarnessTarget, InstallerPaths, apply_with_paths,
+    build_patched_cordis_bytes, detect_with_paths, doctor_with_paths, has_flock_block,
+    rollback_with_paths, verify_zero_interference,
+};
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use tempfile::TempDir;
+
+const REALISTIC_MAGPIE_CORDIS_PATCH: &str = r#"# Your patch layer for this dsh profile
+- id: web-runtime
+  config:
+    openBrowser: false
+    printUrl: true
+    trustedHosts:
+      - 'example.ts.net'
+- id: openviking-memory-runtime
+  config:
+    endpoint: "http://127.0.0.1:1933"
+    mcpEnabled: false
+- id: dsh-connect-trae
+  name: dsh-connect-trae
+  config:
+    regions:
+      cn:
+        pool:
+          enabled: true
+          targetModelId: deepseek-v4.1-flash
+          memberAccountIds:
+            - a0c56c354ea297a786606413
+- id: agent-default-model # magpie
+  config:
+    provider: google-vertex
+    model: gemini-4-neon
+- insert:
+    # magpie
+    - id: magpie-mcp-magpie
+      name: "@deepseek-ai/dsh-mcp-client"
+      config:
+        serverName: "magpie"
+        transport: "streamable-http"
+        url: "http://127.0.0.1:3425/mcp/magpie/hub/dsh"
+"#;
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+fn setup_sandbox_repo(root: &Path, built_dsh: bool) {
+    let real_agy = repo_root().join("adapters").join("antigravity-flock");
+    let sandbox_agy = root.join("adapters").join("antigravity-flock");
+    copy_dir_recursive(&real_agy, &sandbox_agy);
+
+    let sandbox_dsh = root.join("adapters").join("dsh-plugin-flock");
+    fs::create_dir_all(&sandbox_dsh).unwrap();
+    fs::write(
+        sandbox_dsh.join("package.json"),
+        r#"{"name":"dsh-plugin-flock","version":"0.1.0","type":"module"}"#,
+    )
+    .unwrap();
+    if built_dsh {
+        fs::create_dir_all(sandbox_dsh.join("lib")).unwrap();
+        fs::write(sandbox_dsh.join("lib").join("host.js"), "export const name = 'dsh-plugin-flock';\n")
+            .unwrap();
+    }
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).unwrap();
+    for entry in fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        let target = dst.join(entry.file_name());
+        if path.is_dir() {
+            copy_dir_recursive(&path, &target);
+        } else {
+            fs::copy(&path, &target).unwrap();
+        }
+    }
+}
+
+#[test]
+fn dsh_apply_idempotent_reapply_and_exact_byte_rollback() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let flock_home = tmp.path().join("flock");
+    let dsh_home = tmp.path().join("dsh");
+    let gemini_home = tmp.path().join("gemini");
+    let repo = tmp.path().join("repo");
+    setup_sandbox_repo(&repo, true);
+
+    let profile_dir = dsh_home.join("profiles").join("desktop");
+    fs::create_dir_all(&profile_dir).unwrap();
+    let cordis_path = profile_dir.join("cordis.patch.yml");
+    fs::write(&cordis_path, REALISTIC_MAGPIE_CORDIS_PATCH.as_bytes()).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&cordis_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let paths = InstallerPaths::for_sandbox(home, flock_home.clone(), dsh_home, gemini_home, repo);
+
+    // Dry-run must not mutate disk
+    let dry = apply_with_paths(&paths, HarnessTarget::DshDesktop, true).unwrap();
+    assert!(dry.dry_run);
+    assert!(dry.changed);
+    assert!(dry.needs_restart);
+    assert!(dry.diff_preview.contains(FLOCK_BLOCK_START));
+    assert_eq!(
+        fs::read(&cordis_path).unwrap(),
+        REALISTIC_MAGPIE_CORDIS_PATCH.as_bytes()
+    );
+    assert!(!paths.dsh_node_modules_link().exists());
+
+    // Real apply
+    let applied = apply_with_paths(&paths, HarnessTarget::DshDesktop, false).unwrap();
+    assert!(!applied.dry_run);
+    assert!(applied.changed);
+    assert!(applied.needs_restart);
+    assert!(applied.backup_path.is_some());
+
+    let patched_bytes = fs::read(&cordis_path).unwrap();
+    assert!(has_flock_block(&patched_bytes));
+    verify_zero_interference(REALISTIC_MAGPIE_CORDIS_PATCH.as_bytes(), &patched_bytes).unwrap();
+    assert!(fs::symlink_metadata(paths.dsh_node_modules_link())
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert!(flock_home.join("stash.json").is_file());
+
+    // Idempotent re-apply
+    let reapply = apply_with_paths(&paths, HarnessTarget::DshDesktop, false).unwrap();
+    assert!(!reapply.changed);
+    assert!(!reapply.needs_restart);
+    assert_eq!(fs::read(&cordis_path).unwrap(), patched_bytes);
+
+    // Rollback restores EXACT original bytes
+    let rolled = rollback_with_paths(&paths, HarnessTarget::DshDesktop, false).unwrap();
+    assert!(rolled.changed);
+    assert!(rolled.needs_restart);
+    assert_eq!(
+        fs::read(&cordis_path).unwrap(),
+        REALISTIC_MAGPIE_CORDIS_PATCH.as_bytes()
+    );
+    assert!(fs::symlink_metadata(paths.dsh_node_modules_link()).is_err());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&cordis_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+}
+
+#[test]
+fn dsh_rollback_exact_bytes_when_no_trailing_newline() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    setup_sandbox_repo(&repo, true);
+
+    let dsh_home = tmp.path().join("dsh");
+    let profile_dir = dsh_home.join("profiles").join("desktop");
+    fs::create_dir_all(&profile_dir).unwrap();
+
+    let original = b"- id: agent-default-model\n  config:\n    model: gemini-4-neon";
+    let cordis_path = profile_dir.join("cordis.patch.yml");
+    fs::write(&cordis_path, original).unwrap();
+
+    let paths = InstallerPaths::for_sandbox(
+        tmp.path().join("home"),
+        tmp.path().join("flock"),
+        dsh_home,
+        tmp.path().join("gemini"),
+        repo,
+    );
+
+    let res = apply_with_paths(&paths, HarnessTarget::DshDesktop, false).unwrap();
+    assert!(res.changed);
+    let patched = fs::read(&cordis_path).unwrap();
+    verify_zero_interference(original, &patched).unwrap();
+
+    // Idempotent re-apply
+    let reapply = apply_with_paths(&paths, HarnessTarget::DshDesktop, false).unwrap();
+    assert!(!reapply.changed);
+
+    // Rollback must restore exact original bytes without trailing newline
+    rollback_with_paths(&paths, HarnessTarget::DshDesktop, false).unwrap();
+    assert_eq!(fs::read(&cordis_path).unwrap(), original);
+}
+
+#[test]
+fn verify_zero_interference_rejects_any_non_flock_byte_change() {
+    let original = REALISTIC_MAGPIE_CORDIS_PATCH.as_bytes();
+    let valid_proposed = build_patched_cordis_bytes(original).unwrap();
+    verify_zero_interference(original, &valid_proposed).unwrap();
+
+    // Tamper 1: mutate a Magpie model name
+    let tampered_model = String::from_utf8(valid_proposed.clone())
+        .unwrap()
+        .replace("gemini-4-neon", "gpt-5-hacked");
+    assert!(verify_zero_interference(original, tampered_model.as_bytes()).is_err());
+
+    // Tamper 2: mutate a single whitespace/comment byte outside the flock block
+    let mut tampered_ws = valid_proposed.clone();
+    tampered_ws[2] = b'X';
+    assert!(verify_zero_interference(original, &tampered_ws).is_err());
+
+    // Tamper 3: insert an extra blank line before the flock block
+    let extra_newline = String::from_utf8(valid_proposed.clone())
+        .unwrap()
+        .replace(FLOCK_BLOCK_START, &format!("\n{FLOCK_BLOCK_START}"));
+    assert!(verify_zero_interference(original, extra_newline.as_bytes()).is_err());
+
+    // Tamper 4: unclosed flock block
+    let unclosed = String::from_utf8(valid_proposed.clone())
+        .unwrap()
+        .replace(FLOCK_BLOCK_END, "# missing end");
+    assert!(verify_zero_interference(original, unclosed.as_bytes()).is_err());
+
+    // Tamper 5: stray closing fence
+    let stray_end = format!("{REALISTIC_MAGPIE_CORDIS_PATCH}{FLOCK_BLOCK_END}\n");
+    assert!(verify_zero_interference(original, stray_end.as_bytes()).is_err());
+}
+
+#[test]
+fn antigravity_apply_never_touches_config_or_user_mcp_config() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    setup_sandbox_repo(&repo, true);
+
+    let gemini_home = tmp.path().join("gemini");
+    let config_dir = gemini_home.join("config");
+    fs::create_dir_all(&config_dir).unwrap();
+
+    let user_config = br#"{"userSettings":{"theme":"dark"}}"#;
+    let user_mcp = br#"{"mcpServers":{"existing":{"command":"node"}}}"#;
+    fs::write(config_dir.join("config.json"), user_config).unwrap();
+    fs::write(config_dir.join("mcp_config.json"), user_mcp).unwrap();
+
+    let paths = InstallerPaths::for_sandbox(
+        tmp.path().join("home"),
+        tmp.path().join("flock"),
+        tmp.path().join("dsh"),
+        gemini_home.clone(),
+        repo,
+    );
+
+    // Dry-run
+    let dry = apply_with_paths(&paths, HarnessTarget::Antigravity, true).unwrap();
+    assert!(dry.changed);
+    assert!(!paths.antigravity_plugin_dest().exists());
+
+    // Apply
+    let applied = apply_with_paths(&paths, HarnessTarget::Antigravity, false).unwrap();
+    assert!(applied.changed);
+    assert!(!applied.needs_restart);
+    assert!(paths.antigravity_plugin_dest().join("plugin.json").is_file());
+    assert!(paths.antigravity_plugin_dest().join("mcp_config.json").is_file());
+    assert!(paths.antigravity_plugin_dest().join("rules/AGENTS.md").is_file());
+    assert!(paths.antigravity_plugin_dest().join("skills/flock/SKILL.md").is_file());
+    assert!(paths.antigravity_plugin_dest().join("assets/logo.svg").is_file());
+
+    // User config files must remain byte-for-byte untouched
+    assert_eq!(fs::read(config_dir.join("config.json")).unwrap(), user_config);
+    assert_eq!(fs::read(config_dir.join("mcp_config.json")).unwrap(), user_mcp);
+
+    // Re-apply idempotency
+    let reapply = apply_with_paths(&paths, HarnessTarget::Antigravity, false).unwrap();
+    assert!(!reapply.changed);
+
+    // Rollback
+    let rolled = rollback_with_paths(&paths, HarnessTarget::Antigravity, false).unwrap();
+    assert!(rolled.changed);
+    assert!(!paths.antigravity_plugin_dest().exists());
+    assert_eq!(fs::read(config_dir.join("config.json")).unwrap(), user_config);
+    assert_eq!(fs::read(config_dir.join("mcp_config.json")).unwrap(), user_mcp);
+}
+
+#[test]
+fn detect_all_and_doctor_in_sandbox() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    setup_sandbox_repo(&repo, true);
+
+    let home = tmp.path().join("home");
+    fs::create_dir_all(home.join(".claude")).unwrap();
+
+    let gemini_home = tmp.path().join("gemini");
+    fs::create_dir_all(&gemini_home).unwrap();
+
+    let dsh_home = tmp.path().join("dsh");
+    fs::create_dir_all(dsh_home.join("profiles").join("desktop")).unwrap();
+    fs::write(
+        dsh_home.join("profiles").join("desktop").join("cordis.patch.yml"),
+        REALISTIC_MAGPIE_CORDIS_PATCH.as_bytes(),
+    )
+    .unwrap();
+
+    let paths = InstallerPaths::for_sandbox(
+        home,
+        tmp.path().join("flock"),
+        dsh_home,
+        gemini_home,
+        repo,
+    );
+
+    let initial = detect_with_paths(&paths).unwrap();
+    assert_eq!(initial.len(), 6);
+    let agy = initial.iter().find(|d| d.id == "antigravity").unwrap();
+    assert!(agy.installed && !agy.applied && !agy.phase2);
+    let dsh = initial.iter().find(|d| d.id == "dsh_desktop").unwrap();
+    assert!(dsh.installed && !dsh.applied && !dsh.phase2);
+    let claude = initial.iter().find(|d| d.id == "claude").unwrap();
+    assert!(claude.installed && !claude.applied && claude.phase2);
+    let codex = initial.iter().find(|d| d.id == "codex").unwrap();
+    assert!(!codex.installed && codex.phase2);
+
+    let res = apply_with_paths(&paths, HarnessTarget::All, false).unwrap();
+    assert!(res.changed);
+    assert!(res.needs_restart);
+
+    let after = detect_with_paths(&paths).unwrap();
+    assert!(after.iter().find(|d| d.id == "antigravity").unwrap().applied);
+    assert!(after.iter().find(|d| d.id == "dsh_desktop").unwrap().applied);
+
+    let report = doctor_with_paths(&paths).unwrap();
+    assert!(
+        report.checks.iter().all(|c| c.ok),
+        "expected all doctor checks ok, got: {:?}",
+        report.checks
+    );
+
+    rollback_with_paths(&paths, HarnessTarget::All, false).unwrap();
+    let rolled = detect_with_paths(&paths).unwrap();
+    assert!(!rolled.iter().find(|d| d.id == "antigravity").unwrap().applied);
+    assert!(!rolled.iter().find(|d| d.id == "dsh_desktop").unwrap().applied);
+}
+
+#[test]
+fn antigravity_adapter_conforms_strictly_to_plugin_spec() {
+    let adapter = repo_root().join("adapters").join("antigravity-flock");
+
+    let plugin_raw = fs::read_to_string(adapter.join("plugin.json")).unwrap();
+    let plugin_json: serde_json::Value = serde_json::from_str(&plugin_raw).unwrap();
+    let obj = plugin_json.as_object().unwrap();
+
+    let allowed: BTreeSet<&str> = [
+        "name",
+        "description",
+        "logo",
+        "suggestedPrompts",
+        "displayName",
+        "version",
+        "author",
+        "homepage",
+        "repository",
+        "disabled",
+    ]
+    .into_iter()
+    .collect();
+    for key in obj.keys() {
+        assert!(
+            allowed.contains(key.as_str()),
+            "unexpected top-level key in plugin.json: {key}"
+        );
+    }
+    assert_eq!(obj.get("name").and_then(|v| v.as_str()), Some("flock"));
+    assert_eq!(obj.get("displayName").and_then(|v| v.as_str()), Some("Flock"));
+    assert_eq!(
+        obj.get("logo").and_then(|v| v.as_str()),
+        Some("assets/logo.svg")
+    );
+    let prompts = obj
+        .get("suggestedPrompts")
+        .and_then(|v| v.as_array())
+        .unwrap();
+    assert!(prompts.len() <= 3 && !prompts.is_empty());
+
+    let mcp_raw = fs::read_to_string(adapter.join("mcp_config.json")).unwrap();
+    let mcp_json: serde_json::Value = serde_json::from_str(&mcp_raw).unwrap();
+    assert_eq!(
+        mcp_json["mcpServers"]["flock"]["url"].as_str(),
+        Some("http://127.0.0.1:47200/mcp?peer=antigravity")
+    );
+
+    let agents_md = fs::read_to_string(adapter.join("rules").join("AGENTS.md")).unwrap();
+    assert!(
+        !agents_md.trim_start().starts_with("---"),
+        "rules/AGENTS.md must NOT contain YAML frontmatter"
+    );
+
+    let skill_md = fs::read_to_string(adapter.join("skills").join("flock").join("SKILL.md")).unwrap();
+    assert!(skill_md.starts_with("---\n"));
+    assert!(skill_md.contains("flock agy register-env"));
+    assert!(skill_md.contains("flock wait-inbox"));
+
+    let logo = fs::read_to_string(adapter.join("assets").join("logo.svg")).unwrap();
+    assert!(logo.contains("<svg") && logo.contains("</svg>"));
+}
+
+#[test]
+fn doctor_reports_unbuilt_dsh_adapter_when_lib_host_missing() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    setup_sandbox_repo(&repo, false);
+
+    let dsh_home = tmp.path().join("dsh");
+    let profile_dir = dsh_home.join("profiles").join("desktop");
+    fs::create_dir_all(&profile_dir).unwrap();
+    fs::write(
+        profile_dir.join("cordis.patch.yml"),
+        REALISTIC_MAGPIE_CORDIS_PATCH.as_bytes(),
+    )
+    .unwrap();
+
+    let paths = InstallerPaths::for_sandbox(
+        tmp.path().join("home"),
+        tmp.path().join("flock"),
+        dsh_home,
+        tmp.path().join("gemini"),
+        repo,
+    );
+
+    apply_with_paths(&paths, HarnessTarget::DshDesktop, false).unwrap();
+    let report = doctor_with_paths(&paths).unwrap();
+    let dsh_check = report
+        .checks
+        .iter()
+        .find(|c| c.name == "dsh_symlink")
+        .unwrap();
+    assert!(!dsh_check.ok, "expected doctor to flag missing lib/host.js");
+}

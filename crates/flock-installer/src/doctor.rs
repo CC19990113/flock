@@ -1,0 +1,216 @@
+use crate::guard::{has_flock_block, strip_flock_block_bytes};
+use crate::paths::InstallerPaths;
+use crate::stash::load_stash;
+use flock_core::{DoctorCheck, DoctorReport, Result};
+use std::fs;
+
+/// Runs diagnostic checks across Flock paths, adapters, symlinks, and Zero-Interference invariants.
+pub fn doctor_with_paths(paths: &InstallerPaths) -> Result<DoctorReport> {
+    let mut checks = Vec::new();
+
+    // 1. FLOCK_HOME
+    let flock_home_ok = paths.flock_home.exists()
+        || paths
+            .flock_home
+            .parent()
+            .is_some_and(|p| p.exists());
+    checks.push(DoctorCheck {
+        name: "flock_home".to_string(),
+        ok: flock_home_ok,
+        message: format!("FLOCK_HOME resolved to {}", paths.flock_home.display()),
+        target: None,
+    });
+
+    // 2. Source repo adapters
+    match (paths.antigravity_adapter_src(), paths.dsh_adapter_src()) {
+        (Ok(agy_src), Ok(dsh_src)) => {
+            let agy_ok = agy_src.join("plugin.json").is_file();
+            let dsh_ok = dsh_src.join("package.json").is_file();
+            let dsh_built = dsh_src.join("lib").join("host.js").is_file();
+            checks.push(DoctorCheck {
+                name: "source_adapters".to_string(),
+                ok: agy_ok && dsh_ok,
+                message: format!(
+                    "antigravity_src={} (ok={}), dsh_src={} (ok={}, built={})",
+                    agy_src.display(),
+                    agy_ok,
+                    dsh_src.display(),
+                    dsh_ok,
+                    dsh_built
+                ),
+                target: None,
+            });
+        }
+        (Err(e), _) | (_, Err(e)) => {
+            checks.push(DoctorCheck {
+                name: "source_adapters".to_string(),
+                ok: false,
+                message: e.to_string(),
+                target: None,
+            });
+        }
+    }
+
+    // 3. Antigravity plugin installation
+    let agy_dest = paths.antigravity_plugin_dest();
+    let plugin_json_path = agy_dest.join("plugin.json");
+    let mcp_json_path = agy_dest.join("mcp_config.json");
+    if plugin_json_path.is_file() {
+        let plugin_valid = fs::read_to_string(&plugin_json_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .is_some_and(|v| v.get("name").and_then(|n| n.as_str()) == Some("flock"));
+        let mcp_valid = fs::read_to_string(&mcp_json_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .is_some_and(|v| {
+                v.get("mcpServers")
+                    .and_then(|m| m.get("flock"))
+                    .and_then(|f| f.get("url"))
+                    .and_then(|u| u.as_str())
+                    .is_some()
+            });
+        checks.push(DoctorCheck {
+            name: "antigravity_plugin".to_string(),
+            ok: plugin_valid && mcp_valid,
+            message: format!(
+                "installed at {} (plugin.json={}, mcp_config.json={})",
+                agy_dest.display(),
+                plugin_valid,
+                mcp_valid
+            ),
+            target: Some("antigravity".to_string()),
+        });
+    } else {
+        checks.push(DoctorCheck {
+            name: "antigravity_plugin".to_string(),
+            ok: true,
+            message: format!(
+                "Antigravity plugin not currently applied at {}",
+                agy_dest.display()
+            ),
+            target: Some("antigravity".to_string()),
+        });
+    }
+
+    // 4. DSH Desktop symlink & build artifact
+    let dsh_profile = paths.dsh_profile_dir();
+    let dsh_link = paths.dsh_node_modules_link();
+    if dsh_profile.is_dir() {
+        let link_meta = fs::symlink_metadata(&dsh_link).ok();
+        let is_symlink = link_meta.as_ref().is_some_and(|m| m.file_type().is_symlink());
+        let link_resolves = dsh_link.exists();
+        let built_exists = dsh_link.join("lib").join("host.js").is_file();
+        let (ok, msg) = if !is_symlink && link_meta.is_none() {
+            (
+                true,
+                format!("DSH symlink not applied at {}", dsh_link.display()),
+            )
+        } else if !is_symlink {
+            (
+                false,
+                format!("{} exists but is not a symlink", dsh_link.display()),
+            )
+        } else if !link_resolves {
+            (
+                false,
+                format!("broken DSH symlink at {}", dsh_link.display()),
+            )
+        } else {
+            (
+                built_exists,
+                format!(
+                    "DSH symlink valid at {} (lib/host.js built={})",
+                    dsh_link.display(),
+                    built_exists
+                ),
+            )
+        };
+        checks.push(DoctorCheck {
+            name: "dsh_symlink".to_string(),
+            ok,
+            message: msg,
+            target: Some("dsh_desktop".to_string()),
+        });
+    } else {
+        checks.push(DoctorCheck {
+            name: "dsh_symlink".to_string(),
+            ok: true,
+            message: format!(
+                "DSH Desktop profile not present at {}",
+                dsh_profile.display()
+            ),
+            target: Some("dsh_desktop".to_string()),
+        });
+    }
+
+    // 5. DSH cordis.patch.yml fence integrity
+    let cordis_path = paths.dsh_cordis_patch_path();
+    if cordis_path.is_file() {
+        match fs::read(&cordis_path) {
+            Ok(bytes) => match strip_flock_block_bytes(&bytes) {
+                Ok(_) => {
+                    let applied = has_flock_block(&bytes);
+                    checks.push(DoctorCheck {
+                        name: "dsh_cordis_patch".to_string(),
+                        ok: true,
+                        message: format!(
+                            "{} fence integrity valid (flock_applied={})",
+                            cordis_path.display(),
+                            applied
+                        ),
+                        target: Some("dsh_desktop".to_string()),
+                    });
+                }
+                Err(e) => {
+                    checks.push(DoctorCheck {
+                        name: "dsh_cordis_patch".to_string(),
+                        ok: false,
+                        message: format!(
+                            "{} has malformed flock fence: {e}",
+                            cordis_path.display()
+                        ),
+                        target: Some("dsh_desktop".to_string()),
+                    });
+                }
+            },
+            Err(e) => {
+                checks.push(DoctorCheck {
+                    name: "dsh_cordis_patch".to_string(),
+                    ok: false,
+                    message: format!("failed to read {}: {e}", cordis_path.display()),
+                    target: Some("dsh_desktop".to_string()),
+                });
+            }
+        }
+    } else {
+        checks.push(DoctorCheck {
+            name: "dsh_cordis_patch".to_string(),
+            ok: true,
+            message: format!("cordis.patch.yml not present at {}", cordis_path.display()),
+            target: Some("dsh_desktop".to_string()),
+        });
+    }
+
+    // 6. stash.json integrity
+    match load_stash(paths) {
+        Ok(stash) => checks.push(DoctorCheck {
+            name: "stash_state".to_string(),
+            ok: true,
+            message: format!(
+                "stash.json valid (antigravity={}, dsh_desktop={})",
+                stash.antigravity.is_some(),
+                stash.dsh_desktop.is_some()
+            ),
+            target: None,
+        }),
+        Err(e) => checks.push(DoctorCheck {
+            name: "stash_state".to_string(),
+            ok: false,
+            message: e.to_string(),
+            target: None,
+        }),
+    }
+
+    Ok(DoctorReport { checks })
+}

@@ -1,0 +1,235 @@
+/**
+ * Reconnecting WebSocket client for the `dsh` adapter bus (`/ws/adapter/dsh`).
+ *
+ * Matches `flock_core::wire::WsAdapterMessage` and `flock_core::types::SessionRef`
+ * byte-for-byte in JSON wire shape. Never crashes DSH if `flockd` is offline or
+ * restarts: uses bounded exponential backoff with clean teardown on `stop()`.
+ *
+ * @module dsh-plugin-flock/ws-client
+ */
+import WebSocket from 'ws';
+const DEFAULT_WS_URL = 'ws://127.0.0.1:47200/ws/adapter/dsh';
+const DEFAULT_HTTP_URL = 'http://127.0.0.1:47200';
+export function resolveFlockWsUrl(override) {
+    const raw = override ?? process.env.FLOCK_WS_URL ?? DEFAULT_WS_URL;
+    return raw.trim() || DEFAULT_WS_URL;
+}
+export function resolveFlockHttpUrl(override) {
+    const raw = override ?? process.env.FLOCK_HTTP_URL ?? DEFAULT_HTTP_URL;
+    return (raw.trim() || DEFAULT_HTTP_URL).replace(/\/+$/, '');
+}
+/**
+ * Resilient WebSocket adapter client with exponential backoff reconnect.
+ */
+export class FlockWsClient {
+    #url;
+    #peerId;
+    #adapterVersion;
+    #capabilities;
+    #initialBackoffMs;
+    #maxBackoffMs;
+    #onConnected;
+    #onDisconnected;
+    #onRpcRequest;
+    #onLog;
+    #ws;
+    #stopped = false;
+    #reconnectTimer;
+    #currentBackoffMs;
+    constructor(options = {}) {
+        this.#url = resolveFlockWsUrl(options.url);
+        this.#peerId = options.peerId ?? 'dsh';
+        this.#adapterVersion = options.adapterVersion ?? '0.1.0';
+        this.#capabilities = options.capabilities ?? ['coding', 'workspace', 'sessions', 'tools'];
+        this.#initialBackoffMs = Math.max(50, options.initialBackoffMs ?? 500);
+        this.#maxBackoffMs = Math.max(this.#initialBackoffMs, options.maxBackoffMs ?? 30_000);
+        this.#currentBackoffMs = this.#initialBackoffMs;
+        this.#onConnected = options.onConnected;
+        this.#onDisconnected = options.onDisconnected;
+        this.#onRpcRequest = options.onRpcRequest;
+        this.#onLog = options.onLog;
+    }
+    get url() {
+        return this.#url;
+    }
+    get connected() {
+        return this.#ws !== undefined && this.#ws.readyState === WebSocket.OPEN;
+    }
+    start() {
+        if (this.#stopped)
+            return;
+        if (this.#ws !== undefined || this.#reconnectTimer !== undefined)
+            return;
+        this.#connect();
+    }
+    stop() {
+        this.#stopped = true;
+        if (this.#reconnectTimer !== undefined) {
+            clearTimeout(this.#reconnectTimer);
+            this.#reconnectTimer = undefined;
+        }
+        const ws = this.#ws;
+        this.#ws = undefined;
+        if (ws !== undefined) {
+            try {
+                ws.removeAllListeners();
+                if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+                    ws.terminate();
+                }
+            }
+            catch {
+                // Ignore teardown errors on already-closed sockets.
+            }
+        }
+    }
+    send(message) {
+        const ws = this.#ws;
+        if (ws === undefined || ws.readyState !== WebSocket.OPEN)
+            return false;
+        try {
+            ws.send(JSON.stringify(message));
+            return true;
+        }
+        catch (error) {
+            this.#log(`ws send error: ${describeError(error)}`);
+            return false;
+        }
+    }
+    #connect() {
+        if (this.#stopped)
+            return;
+        let ws;
+        try {
+            ws = new WebSocket(this.#url);
+        }
+        catch (error) {
+            this.#log(`ws connect threw: ${describeError(error)}`);
+            this.#scheduleReconnect();
+            return;
+        }
+        this.#ws = ws;
+        ws.on('open', () => {
+            if (this.#stopped || this.#ws !== ws)
+                return;
+            this.#currentBackoffMs = this.#initialBackoffMs;
+            this.send({
+                type: 'hello',
+                peer_id: this.#peerId,
+                adapter_version: this.#adapterVersion,
+                capabilities: this.#capabilities,
+            });
+            if (this.#onConnected !== undefined) {
+                void Promise.resolve(this.#onConnected()).catch((error) => {
+                    this.#log(`onConnected error: ${describeError(error)}`);
+                });
+            }
+        });
+        ws.on('message', (data) => {
+            if (this.#stopped || this.#ws !== ws)
+                return;
+            const text = rawDataToString(data);
+            if (text === undefined)
+                return;
+            let parsed;
+            try {
+                parsed = JSON.parse(text);
+            }
+            catch {
+                this.#log('ignored non-JSON ws frame');
+                return;
+            }
+            void this.#handleInbound(parsed);
+        });
+        ws.on('error', (error) => {
+            // Must attach an error listener so Node EventEmitter does not crash the host.
+            this.#log(`ws error (${this.#url}): ${describeError(error)}`);
+        });
+        ws.on('close', () => {
+            if (this.#ws !== ws)
+                return;
+            this.#ws = undefined;
+            if (this.#onDisconnected !== undefined) {
+                try {
+                    this.#onDisconnected();
+                }
+                catch {
+                    // Ignore callback error.
+                }
+            }
+            if (!this.#stopped) {
+                this.#scheduleReconnect();
+            }
+        });
+    }
+    async #handleInbound(msg) {
+        if (msg.type === 'ping') {
+            const ts = typeof msg.ts === 'number' ? msg.ts : Date.now();
+            this.send({ type: 'pong', ts });
+            return;
+        }
+        if (msg.type === 'rpc_request') {
+            const req = msg;
+            const id = typeof req.id === 'string' ? req.id : '';
+            if (id === '')
+                return;
+            if (this.#onRpcRequest === undefined) {
+                this.send({
+                    type: 'rpc_response',
+                    id,
+                    ok: false,
+                    error: 'No RPC handler registered',
+                });
+                return;
+            }
+            try {
+                const result = await this.#onRpcRequest(req);
+                this.send({
+                    type: 'rpc_response',
+                    id,
+                    ok: true,
+                    result: result ?? null,
+                });
+            }
+            catch (error) {
+                this.send({
+                    type: 'rpc_response',
+                    id,
+                    ok: false,
+                    error: describeError(error),
+                });
+            }
+        }
+    }
+    #scheduleReconnect() {
+        if (this.#stopped || this.#reconnectTimer !== undefined)
+            return;
+        const delay = this.#currentBackoffMs;
+        this.#currentBackoffMs = Math.min(this.#maxBackoffMs, Math.round(this.#currentBackoffMs * 2));
+        this.#reconnectTimer = setTimeout(() => {
+            this.#reconnectTimer = undefined;
+            this.#connect();
+        }, delay);
+        // Don't hold the Node process alive purely for a reconnect timer.
+        this.#reconnectTimer.unref?.();
+    }
+    #log(message) {
+        this.#onLog?.(message);
+    }
+}
+function rawDataToString(data) {
+    if (typeof data === 'string')
+        return data;
+    if (Buffer.isBuffer(data))
+        return data.toString('utf8');
+    if (Array.isArray(data))
+        return Buffer.concat(data).toString('utf8');
+    if (data instanceof ArrayBuffer)
+        return Buffer.from(data).toString('utf8');
+    return undefined;
+}
+export function describeError(error) {
+    if (error instanceof Error)
+        return error.message;
+    return String(error);
+}
+//# sourceMappingURL=ws-client.js.map

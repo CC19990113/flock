@@ -1,0 +1,10 @@
+# Flock multi-agent communication bridge for DeepSeek Harness.
+#
+# Inserts the host Cordis plugin into the DSH composition.
+# Zero-Interference Invariant: this plugin manages communication only and never
+# modifies models, providers, Magpie settings, or API keys.
+
+- insert:
+    - id: dsh-plugin-flock
+      name: 'dsh-plugin-flock'
+      config: {}

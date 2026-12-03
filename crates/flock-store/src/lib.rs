@@ -1,0 +1,909 @@
+use flock_core::{
+    default_peers, now_unix_ms, now_unix_secs, Attachment, ChatMessage, DeliveryRecord,
+    DeliveryStatus, FlockError, HarnessKind, PeerEndpoint, PeerPermissions, PeerProfile,
+    PeersConfig, Result, Room, RunState, SessionRef, SessionStrategy,
+};
+use rusqlite::{params, Connection, OptionalExtension};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use uuid::Uuid;
+
+#[derive(Clone)]
+pub struct FlockStore {
+    conn: Arc<Mutex<Connection>>,
+    peers_toml_path: Option<PathBuf>,
+}
+
+impl FlockStore {
+    /// Opens (and initializes) the SQLite store under `flock_home` (`flock.db` + `peers.toml`).
+    pub fn open(flock_home: &Path) -> Result<Self> {
+        std::fs::create_dir_all(flock_home)?;
+        let db_file = flock_home.join("flock.db");
+        let peers_file = flock_home.join("peers.toml");
+        let conn = Connection::open(&db_file).map_err(|e| FlockError::Storage(e.to_string()))?;
+        let store = Self {
+            conn: Arc::new(Mutex::new(conn)),
+            peers_toml_path: Some(peers_file),
+        };
+        store.init_schema()?;
+        store.sync_peers_on_boot()?;
+        Ok(store)
+    }
+
+    /// Opens an in-memory SQLite store (useful for unit tests).
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory().map_err(|e| FlockError::Storage(e.to_string()))?;
+        let store = Self {
+            conn: Arc::new(Mutex::new(conn)),
+            peers_toml_path: None,
+        };
+        store.init_schema()?;
+        store.seed_default_peers_if_empty()?;
+        Ok(store)
+    }
+
+    fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
+        self.conn
+            .lock()
+            .map_err(|_| FlockError::Storage("database mutex poisoned".to_string()))
+    }
+
+    fn init_schema(&self) -> Result<()> {
+        let conn = self.lock_conn()?;
+        conn.execute_batch(
+            r#"
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA foreign_keys = ON;
+            PRAGMA busy_timeout = 5000;
+
+            CREATE TABLE IF NOT EXISTS meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS peers (
+                id TEXT PRIMARY KEY,
+                display_name TEXT NOT NULL,
+                harness_kind TEXT NOT NULL,
+                capabilities_json TEXT NOT NULL,
+                description TEXT NOT NULL,
+                endpoint_json TEXT NOT NULL,
+                permissions_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS sessions (
+                peer_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                title TEXT,
+                workspace_path TEXT,
+                run_state TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                summary TEXT,
+                PRIMARY KEY (peer_id, session_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS rooms (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS messages (
+                id TEXT PRIMARY KEY,
+                room_id TEXT NOT NULL,
+                from_peer TEXT NOT NULL,
+                from_session TEXT,
+                content TEXT NOT NULL,
+                reply_to TEXT,
+                hop_count INTEGER NOT NULL DEFAULT 0,
+                attachments_json TEXT NOT NULL DEFAULT '[]',
+                created_at INTEGER NOT NULL,
+                FOREIGN KEY (room_id) REFERENCES rooms(id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_messages_room_created
+                ON messages (room_id, created_at DESC);
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+                message_id UNINDEXED,
+                room_id UNINDEXED,
+                from_peer,
+                content
+            );
+
+            CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
+                INSERT INTO messages_fts (message_id, room_id, from_peer, content)
+                VALUES (new.id, new.room_id, new.from_peer, new.content);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
+                DELETE FROM messages_fts WHERE message_id = old.id;
+            END;
+
+            CREATE TABLE IF NOT EXISTS deliveries (
+                id TEXT PRIMARY KEY,
+                message_id TEXT NOT NULL,
+                room_id TEXT NOT NULL,
+                from_peer TEXT NOT NULL,
+                target_peer TEXT NOT NULL,
+                target_session TEXT,
+                session_strategy_json TEXT NOT NULL,
+                status TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT,
+                debounce_until INTEGER,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                delivered_at INTEGER,
+                FOREIGN KEY (message_id) REFERENCES messages(id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_deliveries_status_peer
+                ON deliveries (status, target_peer, created_at);
+            CREATE INDEX IF NOT EXISTS idx_deliveries_room
+                ON deliveries (room_id, created_at DESC);
+            "#,
+        )
+        .map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    fn sync_peers_on_boot(&self) -> Result<()> {
+        if let Some(ref toml_path) = self.peers_toml_path {
+            if toml_path.exists() {
+                let raw = std::fs::read_to_string(toml_path)?;
+                let cfg: PeersConfig = toml::from_str(&raw)
+                    .map_err(|e| FlockError::Storage(format!("invalid peers.toml: {e}")))?;
+                for peer in cfg.peers {
+                    self.upsert_peer_db_only(&peer)?;
+                }
+                return Ok(());
+            }
+        }
+        self.seed_default_peers_if_empty()?;
+        self.write_peers_toml()?;
+        Ok(())
+    }
+
+    fn seed_default_peers_if_empty(&self) -> Result<()> {
+        if self.list_peers()?.is_empty() {
+            for peer in default_peers() {
+                self.upsert_peer_db_only(&peer)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn write_peers_toml(&self) -> Result<()> {
+        let Some(ref toml_path) = self.peers_toml_path else {
+            return Ok(());
+        };
+        let peers = self.list_peers()?;
+        let cfg = PeersConfig { peers };
+        let serialized = toml::to_string_pretty(&cfg)
+            .map_err(|e| FlockError::Storage(format!("toml serialize failed: {e}")))?;
+        if let Some(parent) = toml_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(toml_path, serialized)?;
+        Ok(())
+    }
+
+    // --- Kill Switch / Meta ---
+
+    pub fn is_paused(&self) -> Result<bool> {
+        let conn = self.lock_conn()?;
+        let val: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'global_paused'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(matches!(val.as_deref(), Some("1") | Some("true")))
+    }
+
+    pub fn set_paused(&self, paused: bool) -> Result<()> {
+        let conn = self.lock_conn()?;
+        let v = if paused { "1" } else { "0" };
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('global_paused', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![v],
+        )
+        .map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    // --- Peers ---
+
+    fn upsert_peer_db_only(&self, peer: &PeerProfile) -> Result<()> {
+        let conn = self.lock_conn()?;
+        let kind_json = serde_json::to_string(&peer.harness_kind)?;
+        let caps_json = serde_json::to_string(&peer.capabilities)?;
+        let endpoint_json = serde_json::to_string(&peer.endpoint)?;
+        let perms_json = serde_json::to_string(&peer.permissions)?;
+        let now = now_unix_ms();
+        conn.execute(
+            "INSERT INTO peers (id, display_name, harness_kind, capabilities_json, description, endpoint_json, permissions_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+                display_name = excluded.display_name,
+                harness_kind = excluded.harness_kind,
+                capabilities_json = excluded.capabilities_json,
+                description = excluded.description,
+                endpoint_json = excluded.endpoint_json,
+                permissions_json = excluded.permissions_json,
+                updated_at = excluded.updated_at",
+            params![
+                peer.id,
+                peer.display_name,
+                kind_json,
+                caps_json,
+                peer.description,
+                endpoint_json,
+                perms_json,
+                now
+            ],
+        )
+        .map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn upsert_peer(&self, peer: &PeerProfile) -> Result<()> {
+        self.upsert_peer_db_only(peer)?;
+        self.write_peers_toml()?;
+        Ok(())
+    }
+
+    pub fn delete_peer(&self, peer_id: &str) -> Result<bool> {
+        let deleted = {
+            let conn = self.lock_conn()?;
+            conn.execute("DELETE FROM peers WHERE id = ?1", params![peer_id])
+                .map_err(|e| FlockError::Storage(e.to_string()))?
+        };
+        if deleted > 0 {
+            self.write_peers_toml()?;
+        }
+        Ok(deleted > 0)
+    }
+
+    pub fn get_peer(&self, peer_id: &str) -> Result<Option<PeerProfile>> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT id, display_name, harness_kind, capabilities_json, description, endpoint_json, permissions_json
+             FROM peers WHERE id = ?1",
+            params![peer_id],
+            row_to_peer,
+        )
+        .optional()
+        .map_err(|e| FlockError::Storage(e.to_string()))
+    }
+
+    pub fn list_peers(&self) -> Result<Vec<PeerProfile>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, display_name, harness_kind, capabilities_json, description, endpoint_json, permissions_json
+                 FROM peers ORDER BY id ASC",
+            )
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], row_to_peer)
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| FlockError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    // --- Sessions ---
+
+    pub fn upsert_session(&self, session: &SessionRef) -> Result<()> {
+        let conn = self.lock_conn()?;
+        let state_json = serde_json::to_string(&session.run_state)?;
+        conn.execute(
+            "INSERT INTO sessions (peer_id, session_id, title, workspace_path, run_state, updated_at, summary)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(peer_id, session_id) DO UPDATE SET
+                title = COALESCE(excluded.title, sessions.title),
+                workspace_path = COALESCE(excluded.workspace_path, sessions.workspace_path),
+                run_state = excluded.run_state,
+                updated_at = excluded.updated_at,
+                summary = COALESCE(excluded.summary, sessions.summary)",
+            params![
+                session.peer_id,
+                session.session_id,
+                session.title,
+                session.workspace_path,
+                state_json,
+                session.updated_at,
+                session.summary
+            ],
+        )
+        .map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn replace_peer_sessions(&self, peer_id: &str, sessions: &[SessionRef]) -> Result<()> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        tx.execute("DELETE FROM sessions WHERE peer_id = ?1", params![peer_id])
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        for s in sessions {
+            let state_json = serde_json::to_string(&s.run_state)?;
+            tx.execute(
+                "INSERT INTO sessions (peer_id, session_id, title, workspace_path, run_state, updated_at, summary)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    peer_id,
+                    s.session_id,
+                    s.title,
+                    s.workspace_path,
+                    state_json,
+                    s.updated_at,
+                    s.summary
+                ],
+            )
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        }
+        tx.commit().map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn mark_peer_sessions_offline(&self, peer_id: &str) -> Result<()> {
+        let conn = self.lock_conn()?;
+        let offline_json = serde_json::to_string(&RunState::Offline)?;
+        let now = now_unix_secs();
+        conn.execute(
+            "UPDATE sessions SET run_state = ?1, updated_at = ?2 WHERE peer_id = ?3",
+            params![offline_json, now, peer_id],
+        )
+        .map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn get_session(&self, peer_id: &str, session_id: &str) -> Result<Option<SessionRef>> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT peer_id, session_id, title, workspace_path, run_state, updated_at, summary
+             FROM sessions WHERE peer_id = ?1 AND session_id = ?2",
+            params![peer_id, session_id],
+            row_to_session,
+        )
+        .optional()
+        .map_err(|e| FlockError::Storage(e.to_string()))
+    }
+
+    pub fn list_sessions(&self, peer_id: Option<&str>) -> Result<Vec<SessionRef>> {
+        let conn = self.lock_conn()?;
+        let mut out = Vec::new();
+        if let Some(pid) = peer_id {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT peer_id, session_id, title, workspace_path, run_state, updated_at, summary
+                     FROM sessions WHERE peer_id = ?1 ORDER BY updated_at DESC",
+                )
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![pid], row_to_session)
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+            for r in rows {
+                out.push(r.map_err(|e| FlockError::Storage(e.to_string()))?);
+            }
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT peer_id, session_id, title, workspace_path, run_state, updated_at, summary
+                     FROM sessions ORDER BY updated_at DESC",
+                )
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map([], row_to_session)
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+            for r in rows {
+                out.push(r.map_err(|e| FlockError::Storage(e.to_string()))?);
+            }
+        }
+        Ok(out)
+    }
+
+    // --- Rooms & Messages ---
+
+    pub fn ensure_room(&self, room_id: Option<&str>, title: Option<&str>) -> Result<Room> {
+        let id = room_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("room-{}", Uuid::new_v4()));
+        let now = now_unix_ms();
+        let conn = self.lock_conn()?;
+        if let Some(existing) = conn
+            .query_row(
+                "SELECT id, title, created_at, updated_at FROM rooms WHERE id = ?1",
+                params![id],
+                row_to_room,
+            )
+            .optional()
+            .map_err(|e| FlockError::Storage(e.to_string()))?
+        {
+            return Ok(existing);
+        }
+        let room_title = title
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("Room {}", &id.chars().take(12).collect::<String>()));
+        conn.execute(
+            "INSERT INTO rooms (id, title, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)",
+            params![id, room_title, now, now],
+        )
+        .map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(Room {
+            id,
+            title: room_title,
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
+    pub fn get_room(&self, room_id: &str) -> Result<Option<Room>> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT id, title, created_at, updated_at FROM rooms WHERE id = ?1",
+            params![room_id],
+            row_to_room,
+        )
+        .optional()
+        .map_err(|e| FlockError::Storage(e.to_string()))
+    }
+
+    pub fn list_rooms(&self) -> Result<Vec<Room>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare("SELECT id, title, created_at, updated_at FROM rooms ORDER BY updated_at DESC")
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], row_to_room)
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| FlockError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn insert_message(&self, msg: &ChatMessage) -> Result<()> {
+        let mut conn = self.lock_conn()?;
+        let attachments_json = serde_json::to_string(&msg.attachments)?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        tx.execute(
+            "INSERT INTO messages (id, room_id, from_peer, from_session, content, reply_to, hop_count, attachments_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                msg.id,
+                msg.room_id,
+                msg.from_peer,
+                msg.from_session,
+                msg.content,
+                msg.reply_to,
+                msg.hop_count,
+                attachments_json,
+                msg.created_at
+            ],
+        )
+        .map_err(|e| FlockError::Storage(e.to_string()))?;
+        tx.execute(
+            "UPDATE rooms SET updated_at = MAX(updated_at, ?1) WHERE id = ?2",
+            params![msg.created_at, msg.room_id],
+        )
+        .map_err(|e| FlockError::Storage(e.to_string()))?;
+        tx.commit().map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn get_message(&self, message_id: &str) -> Result<Option<ChatMessage>> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT id, room_id, from_peer, from_session, content, reply_to, hop_count, attachments_json, created_at
+             FROM messages WHERE id = ?1",
+            params![message_id],
+            row_to_message,
+        )
+        .optional()
+        .map_err(|e| FlockError::Storage(e.to_string()))
+    }
+
+    pub fn list_room_messages(&self, room_id: &str, limit: usize) -> Result<Vec<ChatMessage>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, room_id, from_peer, from_session, content, reply_to, hop_count, attachments_json, created_at
+                 FROM messages WHERE room_id = ?1 ORDER BY created_at DESC LIMIT ?2",
+            )
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![room_id, limit as i64], row_to_message)
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| FlockError::Storage(e.to_string()))?);
+        }
+        // Return in chronological order (oldest -> newest)
+        out.reverse();
+        Ok(out)
+    }
+
+    pub fn search_messages(&self, query: &str, limit: usize) -> Result<Vec<ChatMessage>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT m.id, m.room_id, m.from_peer, m.from_session, m.content, m.reply_to, m.hop_count, m.attachments_json, m.created_at
+                 FROM messages_fts f
+                 JOIN messages m ON m.id = f.message_id
+                 WHERE messages_fts MATCH ?1
+                 ORDER BY m.created_at DESC
+                 LIMIT ?2",
+            )
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![query, limit as i64], row_to_message)
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| FlockError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    // --- Deliveries ---
+
+    pub fn insert_delivery(&self, delivery: &DeliveryRecord) -> Result<()> {
+        let conn = self.lock_conn()?;
+        let strategy_json = serde_json::to_string(&delivery.session_strategy)?;
+        let status_json = serde_json::to_string(&delivery.status)?;
+        conn.execute(
+            "INSERT INTO deliveries (id, message_id, room_id, from_peer, target_peer, target_session, session_strategy_json, status, attempts, last_error, debounce_until, created_at, updated_at, delivered_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![
+                delivery.id,
+                delivery.message_id,
+                delivery.room_id,
+                delivery.from_peer,
+                delivery.target_peer,
+                delivery.target_session,
+                strategy_json,
+                status_json,
+                delivery.attempts,
+                delivery.last_error,
+                delivery.debounce_until,
+                delivery.created_at,
+                delivery.updated_at,
+                delivery.delivered_at
+            ],
+        )
+        .map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn get_delivery(&self, delivery_id: &str) -> Result<Option<DeliveryRecord>> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT id, message_id, room_id, from_peer, target_peer, target_session, session_strategy_json, status, attempts, last_error, debounce_until, created_at, updated_at, delivered_at
+             FROM deliveries WHERE id = ?1",
+            params![delivery_id],
+            row_to_delivery,
+        )
+        .optional()
+        .map_err(|e| FlockError::Storage(e.to_string()))
+    }
+
+    pub fn list_deliveries(
+        &self,
+        status_filter: Option<DeliveryStatus>,
+        limit: usize,
+    ) -> Result<Vec<DeliveryRecord>> {
+        let conn = self.lock_conn()?;
+        let mut out = Vec::new();
+        if let Some(status) = status_filter {
+            let status_json = serde_json::to_string(&status)?;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, message_id, room_id, from_peer, target_peer, target_session, session_strategy_json, status, attempts, last_error, debounce_until, created_at, updated_at, delivered_at
+                     FROM deliveries WHERE status = ?1 ORDER BY created_at DESC LIMIT ?2",
+                )
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![status_json, limit as i64], row_to_delivery)
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+            for r in rows {
+                out.push(r.map_err(|e| FlockError::Storage(e.to_string()))?);
+            }
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, message_id, room_id, from_peer, target_peer, target_session, session_strategy_json, status, attempts, last_error, debounce_until, created_at, updated_at, delivered_at
+                     FROM deliveries ORDER BY created_at DESC LIMIT ?1",
+                )
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![limit as i64], row_to_delivery)
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+            for r in rows {
+                out.push(r.map_err(|e| FlockError::Storage(e.to_string()))?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn list_pending_deliveries(&self) -> Result<Vec<DeliveryRecord>> {
+        let conn = self.lock_conn()?;
+        let q = serde_json::to_string(&DeliveryStatus::Queued)?;
+        let w = serde_json::to_string(&DeliveryStatus::WaitingIdle)?;
+        let d = serde_json::to_string(&DeliveryStatus::Debouncing)?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, message_id, room_id, from_peer, target_peer, target_session, session_strategy_json, status, attempts, last_error, debounce_until, created_at, updated_at, delivered_at
+                 FROM deliveries
+                 WHERE status IN (?1, ?2, ?3)
+                 ORDER BY created_at ASC",
+            )
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![q, w, d], row_to_delivery)
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| FlockError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn update_delivery(
+        &self,
+        delivery_id: &str,
+        status: DeliveryStatus,
+        target_session: Option<&str>,
+        attempts: Option<u32>,
+        last_error: Option<Option<&str>>,
+        debounce_until: Option<Option<i64>>,
+        delivered_at: Option<Option<i64>>,
+    ) -> Result<Option<DeliveryRecord>> {
+        let now = now_unix_ms();
+        let status_json = serde_json::to_string(&status)?;
+        {
+            let conn = self.lock_conn()?;
+            let Some(mut cur) = conn
+                .query_row(
+                    "SELECT id, message_id, room_id, from_peer, target_peer, target_session, session_strategy_json, status, attempts, last_error, debounce_until, created_at, updated_at, delivered_at
+                     FROM deliveries WHERE id = ?1",
+                    params![delivery_id],
+                    row_to_delivery,
+                )
+                .optional()
+                .map_err(|e| FlockError::Storage(e.to_string()))?
+            else {
+                return Ok(None);
+            };
+
+            if let Some(ts) = target_session {
+                cur.target_session = Some(ts.to_string());
+            }
+            if let Some(att) = attempts {
+                cur.attempts = att;
+            }
+            if let Some(err_opt) = last_error {
+                cur.last_error = err_opt.map(str::to_string);
+            }
+            if let Some(deb_opt) = debounce_until {
+                cur.debounce_until = deb_opt;
+            }
+            if let Some(del_opt) = delivered_at {
+                cur.delivered_at = del_opt;
+            }
+            cur.status = status;
+            cur.updated_at = now;
+
+            conn.execute(
+                "UPDATE deliveries
+                 SET target_session = ?2, status = ?3, attempts = ?4, last_error = ?5, debounce_until = ?6, updated_at = ?7, delivered_at = ?8
+                 WHERE id = ?1",
+                params![
+                    delivery_id,
+                    cur.target_session,
+                    status_json,
+                    cur.attempts,
+                    cur.last_error,
+                    cur.debounce_until,
+                    cur.updated_at,
+                    cur.delivered_at
+                ],
+            )
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+            return Ok(Some(cur));
+        }
+    }
+
+    pub fn cancel_delivery(&self, delivery_id: &str) -> Result<Option<DeliveryRecord>> {
+        let Some(existing) = self.get_delivery(delivery_id)? else {
+            return Ok(None);
+        };
+        if !existing.status.is_pending() {
+            return Ok(Some(existing));
+        }
+        self.update_delivery(
+            delivery_id,
+            DeliveryStatus::Cancelled,
+            None,
+            None,
+            None,
+            Some(None),
+            None,
+        )
+    }
+
+    /// Recovers deliveries after daemon restart: resets in-flight `Debouncing`/`Dispatched` back to `Queued`.
+    pub fn recover_deliveries_on_boot(&self) -> Result<Vec<DeliveryRecord>> {
+        let queued = serde_json::to_string(&DeliveryStatus::Queued)?;
+        let waiting = serde_json::to_string(&DeliveryStatus::WaitingIdle)?;
+        let debouncing = serde_json::to_string(&DeliveryStatus::Debouncing)?;
+        let dispatched = serde_json::to_string(&DeliveryStatus::Dispatched)?;
+        let now = now_unix_ms();
+        {
+            let conn = self.lock_conn()?;
+            conn.execute(
+                "UPDATE deliveries
+                 SET status = ?1, debounce_until = NULL, updated_at = ?2
+                 WHERE status IN (?3, ?4)",
+                params![queued, now, debouncing, dispatched],
+            )
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, message_id, room_id, from_peer, target_peer, target_session, session_strategy_json, status, attempts, last_error, debounce_until, created_at, updated_at, delivered_at
+                     FROM deliveries
+                     WHERE status IN (?1, ?2)
+                     ORDER BY created_at ASC",
+                )
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![queued, waiting], row_to_delivery)
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(|e| FlockError::Storage(e.to_string()))?);
+            }
+            Ok(out)
+        }
+    }
+
+    pub fn count_queued_deliveries(&self, peer_id: Option<&str>) -> Result<usize> {
+        let conn = self.lock_conn()?;
+        let q = serde_json::to_string(&DeliveryStatus::Queued)?;
+        let w = serde_json::to_string(&DeliveryStatus::WaitingIdle)?;
+        let d = serde_json::to_string(&DeliveryStatus::Debouncing)?;
+        let count: i64 = if let Some(pid) = peer_id {
+            conn.query_row(
+                "SELECT COUNT(*) FROM deliveries WHERE target_peer = ?1 AND status IN (?2, ?3, ?4)",
+                params![pid, q, w, d],
+                |row| row.get(0),
+            )
+            .map_err(|e| FlockError::Storage(e.to_string()))?
+        } else {
+            conn.query_row(
+                "SELECT COUNT(*) FROM deliveries WHERE status IN (?1, ?2, ?3)",
+                params![q, w, d],
+                |row| row.get(0),
+            )
+            .map_err(|e| FlockError::Storage(e.to_string()))?
+        };
+        Ok(count.max(0) as usize)
+    }
+}
+
+fn row_to_peer(row: &rusqlite::Row<'_>) -> rusqlite::Result<PeerProfile> {
+    let id: String = row.get(0)?;
+    let display_name: String = row.get(1)?;
+    let kind_raw: String = row.get(2)?;
+    let caps_raw: String = row.get(3)?;
+    let description: String = row.get(4)?;
+    let endpoint_raw: String = row.get(5)?;
+    let perms_raw: String = row.get(6)?;
+
+    let harness_kind: HarnessKind =
+        serde_json::from_str(&kind_raw).unwrap_or(HarnessKind::Remote);
+    let capabilities: Vec<String> = serde_json::from_str(&caps_raw).unwrap_or_default();
+    let endpoint: PeerEndpoint = serde_json::from_str(&endpoint_raw).unwrap_or_default();
+    let permissions: PeerPermissions = serde_json::from_str(&perms_raw).unwrap_or_default();
+
+    Ok(PeerProfile {
+        id,
+        display_name,
+        harness_kind,
+        capabilities,
+        description,
+        endpoint,
+        permissions,
+    })
+}
+
+fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRef> {
+    let peer_id: String = row.get(0)?;
+    let session_id: String = row.get(1)?;
+    let title: Option<String> = row.get(2)?;
+    let workspace_path: Option<String> = row.get(3)?;
+    let state_raw: String = row.get(4)?;
+    let updated_at: i64 = row.get(5)?;
+    let summary: Option<String> = row.get(6)?;
+    let run_state: RunState = serde_json::from_str(&state_raw).unwrap_or(RunState::Offline);
+
+    Ok(SessionRef {
+        peer_id,
+        session_id,
+        title,
+        workspace_path,
+        run_state,
+        updated_at,
+        summary,
+    })
+}
+
+fn row_to_room(row: &rusqlite::Row<'_>) -> rusqlite::Result<Room> {
+    Ok(Room {
+        id: row.get(0)?,
+        title: row.get(1)?,
+        created_at: row.get(2)?,
+        updated_at: row.get(3)?,
+    })
+}
+
+fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatMessage> {
+    let attachments_raw: String = row.get(7)?;
+    let attachments: Vec<Attachment> = serde_json::from_str(&attachments_raw).unwrap_or_default();
+    Ok(ChatMessage {
+        id: row.get(0)?,
+        room_id: row.get(1)?,
+        from_peer: row.get(2)?,
+        from_session: row.get(3)?,
+        content: row.get(4)?,
+        reply_to: row.get(5)?,
+        hop_count: row.get(6)?,
+        attachments,
+        created_at: row.get(8)?,
+    })
+}
+
+fn row_to_delivery(row: &rusqlite::Row<'_>) -> rusqlite::Result<DeliveryRecord> {
+    let strategy_raw: String = row.get(6)?;
+    let status_raw: String = row.get(7)?;
+    let session_strategy: SessionStrategy =
+        serde_json::from_str(&strategy_raw).unwrap_or(SessionStrategy::Auto);
+    let status: DeliveryStatus =
+        serde_json::from_str(&status_raw).unwrap_or(DeliveryStatus::Queued);
+    Ok(DeliveryRecord {
+        id: row.get(0)?,
+        message_id: row.get(1)?,
+        room_id: row.get(2)?,
+        from_peer: row.get(3)?,
+        target_peer: row.get(4)?,
+        target_session: row.get(5)?,
+        session_strategy,
+        status,
+        attempts: row.get(8)?,
+        last_error: row.get(9)?,
+        debounce_until: row.get(10)?,
+        created_at: row.get(11)?,
+        updated_at: row.get(12)?,
+        delivered_at: row.get(13)?,
+    })
+}

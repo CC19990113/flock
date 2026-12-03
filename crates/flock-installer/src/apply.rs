@@ -1,0 +1,713 @@
+use crate::detect::detect_with_paths;
+use crate::guard::{
+    build_patched_cordis_bytes, build_unpatched_cordis_bytes, format_diff_preview, has_flock_block,
+    verify_zero_interference,
+};
+use crate::paths::InstallerPaths;
+use crate::stash::{
+    AntigravityStash, DshDesktopStash, allocate_backup_dir, atomic_write_bytes, load_stash,
+    save_stash,
+};
+use flock_core::paths::now_unix_secs;
+use flock_core::{ApplyResult, FlockError, HarnessTarget, Result};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Applies Flock harness integrations for `target`.
+/// When `dry_run` is true, computes and returns the diff preview without mutating disk.
+pub fn apply_with_paths(
+    paths: &InstallerPaths,
+    target: HarnessTarget,
+    dry_run: bool,
+) -> Result<ApplyResult> {
+    match target {
+        HarnessTarget::Antigravity => apply_antigravity(paths, dry_run, None),
+        HarnessTarget::DshDesktop => apply_dsh_desktop(paths, dry_run, None),
+        HarnessTarget::All => apply_all(paths, dry_run),
+    }
+}
+
+/// Rolls back Flock harness integrations for `target`, restoring exact pre-Flock state.
+pub fn rollback_with_paths(
+    paths: &InstallerPaths,
+    target: HarnessTarget,
+    dry_run: bool,
+) -> Result<ApplyResult> {
+    match target {
+        HarnessTarget::Antigravity => rollback_antigravity(paths, dry_run, None),
+        HarnessTarget::DshDesktop => rollback_dsh_desktop(paths, dry_run, None),
+        HarnessTarget::All => rollback_all(paths, dry_run),
+    }
+}
+
+fn apply_all(paths: &InstallerPaths, dry_run: bool) -> Result<ApplyResult> {
+    let detections = detect_with_paths(paths)?;
+    let agy_installed = detections
+        .iter()
+        .find(|d| d.id == "antigravity")
+        .is_some_and(|d| d.installed);
+    let dsh_installed = detections
+        .iter()
+        .find(|d| d.id == "dsh_desktop")
+        .is_some_and(|d| d.installed);
+
+    let shared_backup = if dry_run {
+        None
+    } else {
+        Some(allocate_backup_dir(paths)?)
+    };
+
+    let agy_res = if agy_installed {
+        Some(apply_antigravity(paths, dry_run, shared_backup.as_deref())?)
+    } else {
+        None
+    };
+
+    let dsh_res = if dsh_installed {
+        Some(apply_dsh_desktop(paths, dry_run, shared_backup.as_deref())?)
+    } else {
+        None
+    };
+
+    if let Some(ref dir) = shared_backup {
+        cleanup_empty_dir(dir);
+    }
+
+    Ok(combine_results(HarnessTarget::All, dry_run, agy_res, dsh_res, "apply"))
+}
+
+fn rollback_all(paths: &InstallerPaths, dry_run: bool) -> Result<ApplyResult> {
+    let shared_backup = if dry_run {
+        None
+    } else {
+        Some(allocate_backup_dir(paths)?)
+    };
+
+    let agy_res = Some(rollback_antigravity(
+        paths,
+        dry_run,
+        shared_backup.as_deref(),
+    )?);
+    let dsh_res = Some(rollback_dsh_desktop(
+        paths,
+        dry_run,
+        shared_backup.as_deref(),
+    )?);
+
+    if let Some(ref dir) = shared_backup {
+        cleanup_empty_dir(dir);
+    }
+
+    Ok(combine_results(
+        HarnessTarget::All,
+        dry_run,
+        agy_res,
+        dsh_res,
+        "rollback",
+    ))
+}
+
+fn combine_results(
+    target: HarnessTarget,
+    dry_run: bool,
+    agy: Option<ApplyResult>,
+    dsh: Option<ApplyResult>,
+    op: &str,
+) -> ApplyResult {
+    let mut diffs = Vec::new();
+    let mut msgs = Vec::new();
+    let mut changed = false;
+    let mut needs_restart = false;
+    let mut backup_path = None;
+
+    if let Some(r) = agy {
+        changed |= r.changed;
+        needs_restart |= r.needs_restart;
+        if backup_path.is_none() {
+            backup_path = r.backup_path.clone();
+        }
+        if !r.diff_preview.is_empty() {
+            diffs.push(r.diff_preview);
+        }
+        msgs.push(format!("antigravity: {}", r.message));
+    } else {
+        msgs.push(format!("antigravity: not detected, skipped {op}"));
+    }
+
+    if let Some(r) = dsh {
+        changed |= r.changed;
+        needs_restart |= r.needs_restart;
+        if backup_path.is_none() {
+            backup_path = r.backup_path.clone();
+        }
+        if !r.diff_preview.is_empty() {
+            diffs.push(r.diff_preview);
+        }
+        msgs.push(format!("dsh_desktop: {}", r.message));
+    } else {
+        msgs.push(format!("dsh_desktop: not detected, skipped {op}"));
+    }
+
+    ApplyResult {
+        target,
+        dry_run,
+        changed,
+        diff_preview: diffs.join("\n"),
+        backup_path,
+        needs_restart,
+        message: msgs.join("; "),
+    }
+}
+
+fn apply_antigravity(
+    paths: &InstallerPaths,
+    dry_run: bool,
+    shared_backup: Option<&Path>,
+) -> Result<ApplyResult> {
+    let src = paths.antigravity_adapter_src()?;
+    if !src.is_dir() || !src.join("plugin.json").is_file() {
+        return Err(FlockError::NotFound(format!(
+            "Antigravity adapter source not found at {}",
+            src.display()
+        )));
+    }
+
+    let dest = paths.antigravity_plugin_dest();
+    let src_files = collect_dir_files(&src)?;
+    let dest_files = if dest.exists() {
+        collect_dir_files(&dest)?
+    } else {
+        BTreeMap::new()
+    };
+
+    if src_files == dest_files {
+        return Ok(ApplyResult {
+            target: HarnessTarget::Antigravity,
+            dry_run,
+            changed: false,
+            diff_preview: String::new(),
+            backup_path: None,
+            needs_restart: false,
+            message: "Antigravity Flock plugin is already up to date.".to_string(),
+        });
+    }
+
+    let diff_preview = build_dir_diff_preview(&dest, &dest_files, &src_files);
+    if dry_run {
+        return Ok(ApplyResult {
+            target: HarnessTarget::Antigravity,
+            dry_run: true,
+            changed: true,
+            diff_preview,
+            backup_path: None,
+            needs_restart: false,
+            message: format!(
+                "Dry-run: would install Antigravity Flock plugin to {}",
+                dest.display()
+            ),
+        });
+    }
+
+    let mut stash = load_stash(paths)?;
+    let mut prior_backup_dir: Option<String> = None;
+    let backup_root = match shared_backup {
+        Some(dir) => dir.to_path_buf(),
+        None => allocate_backup_dir(paths)?,
+    };
+
+    if dest.exists() {
+        let agy_backup = backup_root.join("antigravity-flock");
+        copy_dir_files(&dest_files, &agy_backup)?;
+        prior_backup_dir = Some(agy_backup.display().to_string());
+        fs::remove_dir_all(&dest)?;
+    }
+    copy_dir_files(&src_files, &dest)?;
+
+    let recorded_backup = stash
+        .antigravity
+        .as_ref()
+        .and_then(|s| s.backup_dir.clone())
+        .or(prior_backup_dir.clone());
+
+    stash.antigravity = Some(AntigravityStash {
+        applied_at: now_unix_secs(),
+        dest_dir: dest.display().to_string(),
+        backup_dir: recorded_backup,
+    });
+    save_stash(paths, &stash)?;
+    cleanup_empty_dir(&backup_root);
+
+    Ok(ApplyResult {
+        target: HarnessTarget::Antigravity,
+        dry_run: false,
+        changed: true,
+        diff_preview,
+        backup_path: prior_backup_dir,
+        needs_restart: false,
+        message: format!(
+            "Installed Antigravity Flock plugin into {} (config.json and mcp_config.json untouched).",
+            dest.display()
+        ),
+    })
+}
+
+fn rollback_antigravity(
+    paths: &InstallerPaths,
+    dry_run: bool,
+    shared_backup: Option<&Path>,
+) -> Result<ApplyResult> {
+    let dest = paths.antigravity_plugin_dest();
+    let mut stash = load_stash(paths)?;
+
+    if !dest.exists() && stash.antigravity.is_none() {
+        return Ok(ApplyResult {
+            target: HarnessTarget::Antigravity,
+            dry_run,
+            changed: false,
+            diff_preview: String::new(),
+            backup_path: None,
+            needs_restart: false,
+            message: "Antigravity Flock plugin is not installed; nothing to roll back.".to_string(),
+        });
+    }
+
+    let dest_files = if dest.exists() {
+        collect_dir_files(&dest)?
+    } else {
+        BTreeMap::new()
+    };
+    let diff_preview = build_dir_diff_preview(&dest, &dest_files, &BTreeMap::new());
+
+    if dry_run {
+        return Ok(ApplyResult {
+            target: HarnessTarget::Antigravity,
+            dry_run: true,
+            changed: true,
+            diff_preview,
+            backup_path: None,
+            needs_restart: false,
+            message: format!(
+                "Dry-run: would remove Antigravity Flock plugin at {}",
+                dest.display()
+            ),
+        });
+    }
+
+    let backup_root = match shared_backup {
+        Some(dir) => dir.to_path_buf(),
+        None => allocate_backup_dir(paths)?,
+    };
+
+    let mut rollback_backup = None;
+    if dest.exists() {
+        let agy_backup = backup_root.join("antigravity-flock-rollback");
+        copy_dir_files(&dest_files, &agy_backup)?;
+        rollback_backup = Some(agy_backup.display().to_string());
+        fs::remove_dir_all(&dest)?;
+    }
+
+    stash.antigravity = None;
+    save_stash(paths, &stash)?;
+    cleanup_empty_dir(&backup_root);
+
+    Ok(ApplyResult {
+        target: HarnessTarget::Antigravity,
+        dry_run: false,
+        changed: true,
+        diff_preview,
+        backup_path: rollback_backup,
+        needs_restart: false,
+        message: format!(
+            "Removed Antigravity Flock plugin from {}.",
+            dest.display()
+        ),
+    })
+}
+
+fn apply_dsh_desktop(
+    paths: &InstallerPaths,
+    dry_run: bool,
+    shared_backup: Option<&Path>,
+) -> Result<ApplyResult> {
+    let src = paths.dsh_adapter_src()?;
+    if !src.is_dir() {
+        return Err(FlockError::NotFound(format!(
+            "DSH adapter directory not found at {}",
+            src.display()
+        )));
+    }
+
+    let profile_dir = paths.dsh_profile_dir();
+    if !profile_dir.is_dir() {
+        return Err(FlockError::NotFound(format!(
+            "DSH Desktop profile directory not found at {}",
+            profile_dir.display()
+        )));
+    }
+
+    let link_path = paths.dsh_node_modules_link();
+    if let Ok(meta) = fs::symlink_metadata(&link_path)
+        && !meta.file_type().is_symlink()
+    {
+        return Err(FlockError::InvalidRequest(format!(
+            "refusing to replace non-symlink path at {}",
+            link_path.display()
+        )));
+    }
+
+    let symlink_matches = is_symlink_to(&link_path, &src);
+    let cordis_path = paths.dsh_cordis_patch_path();
+    let cordis_existed = cordis_path.exists();
+    let original_bytes = if cordis_existed {
+        fs::read(&cordis_path)?
+    } else {
+        Vec::new()
+    };
+
+    let proposed_bytes = build_patched_cordis_bytes(&original_bytes)?;
+    let cordis_changed = proposed_bytes != original_bytes;
+    let symlink_changed = !symlink_matches;
+
+    if !symlink_changed && !cordis_changed {
+        return Ok(ApplyResult {
+            target: HarnessTarget::DshDesktop,
+            dry_run,
+            changed: false,
+            diff_preview: String::new(),
+            backup_path: None,
+            needs_restart: false,
+            message: "DSH Desktop Flock integration is already up to date.".to_string(),
+        });
+    }
+
+    let mut diff_parts = Vec::new();
+    if symlink_changed {
+        diff_parts.push(format!(
+            "--- /dev/null\n+++ {}\n+symlink -> {}",
+            link_path.display(),
+            src.display()
+        ));
+    }
+    if cordis_changed {
+        diff_parts.push(format_diff_preview(
+            "cordis.patch.yml",
+            &original_bytes,
+            &proposed_bytes,
+        ));
+    }
+    let diff_preview = diff_parts.join("\n");
+
+    if dry_run {
+        return Ok(ApplyResult {
+            target: HarnessTarget::DshDesktop,
+            dry_run: true,
+            changed: true,
+            diff_preview,
+            backup_path: None,
+            needs_restart: true,
+            message: format!(
+                "Dry-run: would symlink {} and append flock-managed block to {}",
+                link_path.display(),
+                cordis_path.display()
+            ),
+        });
+    }
+
+    // Re-verify zero interference immediately before any write.
+    verify_zero_interference(&original_bytes, &proposed_bytes)?;
+
+    let backup_root = match shared_backup {
+        Some(dir) => dir.to_path_buf(),
+        None => allocate_backup_dir(paths)?,
+    };
+    let mut backup_record = None;
+    if cordis_existed {
+        let cordis_backup = backup_root.join("cordis.patch.yml");
+        atomic_write_bytes(&cordis_backup, &original_bytes, Some(&cordis_path))?;
+        backup_record = Some(backup_root.display().to_string());
+    }
+
+    if symlink_changed {
+        if let Some(parent) = link_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if fs::symlink_metadata(&link_path).is_ok() {
+            fs::remove_file(&link_path)?;
+        }
+        create_symlink(&src, &link_path)?;
+    }
+
+    if cordis_changed {
+        atomic_write_bytes(
+            &cordis_path,
+            &proposed_bytes,
+            cordis_existed.then_some(cordis_path.as_path()),
+        )?;
+    }
+
+    let mut stash = load_stash(paths)?;
+    let (orig_existed, orig_trailing_nl) = match &stash.dsh_desktop {
+        Some(prev) => (prev.cordis_existed, prev.cordis_had_trailing_newline),
+        None => (
+            cordis_existed,
+            original_bytes.is_empty() || original_bytes.ends_with(b"\n"),
+        ),
+    };
+    stash.dsh_desktop = Some(DshDesktopStash {
+        applied_at: now_unix_secs(),
+        symlink_path: link_path.display().to_string(),
+        symlink_target: src.display().to_string(),
+        cordis_patch_path: cordis_path.display().to_string(),
+        cordis_existed: orig_existed,
+        cordis_had_trailing_newline: orig_trailing_nl,
+        backup_dir: backup_record.clone(),
+    });
+    save_stash(paths, &stash)?;
+    cleanup_empty_dir(&backup_root);
+
+    Ok(ApplyResult {
+        target: HarnessTarget::DshDesktop,
+        dry_run: false,
+        changed: true,
+        diff_preview,
+        backup_path: backup_record,
+        needs_restart: true,
+        message: format!(
+            "Applied DSH Desktop Flock symlink and fenced block in {}. Restart DeepSeek Harness Desktop to load the plugin.",
+            cordis_path.display()
+        ),
+    })
+}
+
+fn rollback_dsh_desktop(
+    paths: &InstallerPaths,
+    dry_run: bool,
+    shared_backup: Option<&Path>,
+) -> Result<ApplyResult> {
+    let link_path = paths.dsh_node_modules_link();
+    let cordis_path = paths.dsh_cordis_patch_path();
+    let mut stash = load_stash(paths)?;
+
+    let symlink_exists = fs::symlink_metadata(&link_path)
+        .ok()
+        .is_some_and(|m| m.file_type().is_symlink());
+
+    let current_bytes = if cordis_path.exists() {
+        fs::read(&cordis_path)?
+    } else {
+        Vec::new()
+    };
+    let has_block = has_flock_block(&current_bytes);
+
+    if !symlink_exists && !has_block && stash.dsh_desktop.is_none() {
+        return Ok(ApplyResult {
+            target: HarnessTarget::DshDesktop,
+            dry_run,
+            changed: false,
+            diff_preview: String::new(),
+            backup_path: None,
+            needs_restart: false,
+            message: "DSH Desktop Flock integration is not applied; nothing to roll back."
+                .to_string(),
+        });
+    }
+
+    let had_trailing_nl = stash
+        .dsh_desktop
+        .as_ref()
+        .map(|s| s.cordis_had_trailing_newline);
+    let restored_bytes = if has_block {
+        build_unpatched_cordis_bytes(&current_bytes, had_trailing_nl)?
+    } else {
+        current_bytes.clone()
+    };
+    let cordis_changed = restored_bytes != current_bytes;
+
+    let mut diff_parts = Vec::new();
+    if symlink_exists {
+        diff_parts.push(format!(
+            "--- {}\n+++ /dev/null\n-symlink",
+            link_path.display()
+        ));
+    }
+    if cordis_changed {
+        diff_parts.push(format_diff_preview(
+            "cordis.patch.yml",
+            &current_bytes,
+            &restored_bytes,
+        ));
+    }
+    let diff_preview = diff_parts.join("\n");
+
+    if dry_run {
+        return Ok(ApplyResult {
+            target: HarnessTarget::DshDesktop,
+            dry_run: true,
+            changed: symlink_exists || cordis_changed,
+            diff_preview,
+            backup_path: None,
+            needs_restart: symlink_exists || cordis_changed,
+            message: format!(
+                "Dry-run: would remove DSH Desktop symlink and flock-managed block from {}",
+                cordis_path.display()
+            ),
+        });
+    }
+
+    let backup_root = match shared_backup {
+        Some(dir) => dir.to_path_buf(),
+        None => allocate_backup_dir(paths)?,
+    };
+    let mut backup_record = None;
+    if cordis_changed && cordis_path.exists() {
+        let cordis_backup = backup_root.join("cordis.patch.yml.pre-rollback");
+        atomic_write_bytes(&cordis_backup, &current_bytes, Some(&cordis_path))?;
+        backup_record = Some(backup_root.display().to_string());
+    }
+
+    if symlink_exists {
+        fs::remove_file(&link_path)?;
+    }
+
+    if cordis_changed {
+        let should_delete = stash
+            .dsh_desktop
+            .as_ref()
+            .is_some_and(|s| !s.cordis_existed)
+            && restored_bytes.is_empty();
+        if should_delete {
+            fs::remove_file(&cordis_path)?;
+        } else {
+            atomic_write_bytes(&cordis_path, &restored_bytes, Some(&cordis_path))?;
+        }
+    }
+
+    stash.dsh_desktop = None;
+    save_stash(paths, &stash)?;
+    cleanup_empty_dir(&backup_root);
+
+    Ok(ApplyResult {
+        target: HarnessTarget::DshDesktop,
+        dry_run: false,
+        changed: symlink_exists || cordis_changed,
+        diff_preview,
+        backup_path: backup_record,
+        needs_restart: symlink_exists || cordis_changed,
+        message: format!(
+            "Rolled back DSH Desktop Flock integration at {}.",
+            cordis_path.display()
+        ),
+    })
+}
+
+fn collect_dir_files(root: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
+    let mut map = BTreeMap::new();
+    collect_recursive(root, root, &mut map)?;
+    Ok(map)
+}
+
+fn collect_recursive(
+    base: &Path,
+    dir: &Path,
+    out: &mut BTreeMap<PathBuf, Vec<u8>>,
+) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str == ".DS_Store" || name_str == ".git" || name_str == "node_modules" {
+            continue;
+        }
+        let path = entry.path();
+        let meta = fs::metadata(&path)?;
+        if meta.is_dir() {
+            collect_recursive(base, &path, out)?;
+        } else if meta.is_file() {
+            let rel = path
+                .strip_prefix(base)
+                .map_err(|e| FlockError::Internal(e.to_string()))?
+                .to_path_buf();
+            out.insert(rel, fs::read(&path)?);
+        }
+    }
+    Ok(())
+}
+
+fn copy_dir_files(files: &BTreeMap<PathBuf, Vec<u8>>, dest: &Path) -> Result<()> {
+    fs::create_dir_all(dest)?;
+    for (rel, bytes) in files {
+        let target = dest.join(rel);
+        atomic_write_bytes(&target, bytes, None)?;
+    }
+    Ok(())
+}
+
+fn build_dir_diff_preview(
+    dest_root: &Path,
+    before: &BTreeMap<PathBuf, Vec<u8>>,
+    after: &BTreeMap<PathBuf, Vec<u8>>,
+) -> String {
+    let mut lines = Vec::new();
+    for (rel, bytes) in after {
+        let path_display = dest_root.join(rel).display().to_string();
+        match before.get(rel) {
+            None => lines.push(format!("+ {path_display} ({} bytes)", bytes.len())),
+            Some(old) if old != bytes => lines.push(format!(
+                "~ {path_display} ({} -> {} bytes)",
+                old.len(),
+                bytes.len()
+            )),
+            Some(_) => {}
+        }
+    }
+    for (rel, bytes) in before {
+        if !after.contains_key(rel) {
+            let path_display = dest_root.join(rel).display().to_string();
+            lines.push(format!("- {path_display} ({} bytes)", bytes.len()));
+        }
+    }
+    lines.join("\n")
+}
+
+fn is_symlink_to(link_path: &Path, expected_target: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(link_path) else {
+        return false;
+    };
+    if !meta.file_type().is_symlink() {
+        return false;
+    }
+    let Ok(raw_target) = fs::read_link(link_path) else {
+        return false;
+    };
+    if raw_target == expected_target {
+        return true;
+    }
+    match (fs::canonicalize(link_path), fs::canonicalize(expected_target)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn create_symlink(src: &Path, dst: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(src, dst)?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (src, dst);
+        Err(FlockError::Internal(
+            "symlinks are only supported on Unix platforms".to_string(),
+        ))
+    }
+}
+
+fn cleanup_empty_dir(dir: &Path) {
+    if let Ok(mut entries) = fs::read_dir(dir)
+        && entries.next().is_none()
+    {
+        let _ = fs::remove_dir(dir);
+    }
+}

@@ -1,0 +1,501 @@
+import React, { useEffect, useState } from "react";
+import { Plus, Save, Shield, Trash2, Users } from "lucide-react";
+import { usePreferences } from "../PreferencesContext";
+import { fmt } from "../i18n";
+import type { PeerProfile, PeerStatusSummary } from "../types";
+
+interface RosterViewProps {
+  peers: PeerStatusSummary[];
+  onSavePeer: (peer: PeerProfile) => Promise<void>;
+  onDeletePeer: (id: string) => Promise<void>;
+}
+
+const DEFAULT_NEW_PEER: PeerProfile = {
+  id: "",
+  display_name: "",
+  harness_kind: "remote",
+  capabilities: ["chat"],
+  description: "",
+  endpoint: { kind: "remote", url: "http://127.0.0.1:47200" },
+  permissions: {
+    can_be_called: true,
+    can_initiate: true,
+    allow_new_session: true,
+    allow_reuse_session: true,
+    allowed_callers: null,
+    max_autonomous_hops: 8,
+    debounce_ms: 2000,
+  },
+};
+
+export const RosterView: React.FC<RosterViewProps> = ({
+  peers,
+  onSavePeer,
+  onDeletePeer,
+}) => {
+  const { t } = usePreferences();
+  const [selectedId, setSelectedId] = useState<string>("");
+  const [draft, setDraft] = useState<PeerProfile | null>(null);
+  const [isNew, setIsNew] = useState(false);
+  const [newCap, setNewCap] = useState("");
+  const [allowedCallersText, setAllowedCallersText] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [feedback, setFeedback] = useState<{ kind: "ok" | "err"; text: string } | null>(
+    null
+  );
+
+  useEffect(() => {
+    if (isNew) return;
+    if (!selectedId && peers.length > 0) {
+      setSelectedId(peers[0].id);
+    }
+  }, [peers, selectedId, isNew]);
+
+  useEffect(() => {
+    if (isNew) return;
+    const found = peers.find((p) => p.id === selectedId);
+    if (found) {
+      const profile: PeerProfile = {
+        id: found.id,
+        display_name: found.display_name,
+        harness_kind: found.harness_kind,
+        capabilities: [...found.capabilities],
+        description: found.description,
+        endpoint: found.endpoint,
+        permissions: { ...found.permissions },
+      };
+      setDraft(profile);
+      setAllowedCallersText(
+        profile.permissions.allowed_callers
+          ? profile.permissions.allowed_callers.join(", ")
+          : ""
+      );
+      setFeedback(null);
+    }
+  }, [selectedId, peers, isNew]);
+
+  const startNewPeer = () => {
+    setIsNew(true);
+    setSelectedId("");
+    setDraft(structuredClone(DEFAULT_NEW_PEER));
+    setAllowedCallersText("");
+    setFeedback(null);
+  };
+
+  const selectExistingPeer = (id: string) => {
+    setIsNew(false);
+    setSelectedId(id);
+  };
+
+  const addCapability = () => {
+    const tag = newCap.trim();
+    if (!tag || !draft) return;
+    if (!draft.capabilities.includes(tag)) {
+      setDraft({ ...draft, capabilities: [...draft.capabilities, tag] });
+    }
+    setNewCap("");
+  };
+
+  const removeCapability = (tag: string) => {
+    if (!draft) return;
+    setDraft({
+      ...draft,
+      capabilities: draft.capabilities.filter((c) => c !== tag),
+    });
+  };
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!draft || !draft.id.trim()) return;
+    setSaving(true);
+    setFeedback(null);
+    try {
+      const callers = allowedCallersText
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+      const payload: PeerProfile = {
+        ...draft,
+        id: draft.id.trim(),
+        display_name: draft.display_name.trim() || draft.id.trim(),
+        permissions: {
+          ...draft.permissions,
+          allowed_callers: callers.length > 0 ? callers : null,
+          max_autonomous_hops: Math.max(1, Number(draft.permissions.max_autonomous_hops) || 8),
+          debounce_ms: Math.max(0, Number(draft.permissions.debounce_ms) || 0),
+        },
+      };
+
+      await onSavePeer(payload);
+      setIsNew(false);
+      setSelectedId(payload.id);
+      setFeedback({
+        kind: "ok",
+        text: fmt(t.roster.savedFeedback, { id: payload.id }),
+      });
+    } catch (err) {
+      setFeedback({
+        kind: "err",
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDelete = async () => {
+    if (!draft || isNew) return;
+    setSaving(true);
+    setFeedback(null);
+    try {
+      await onDeletePeer(draft.id);
+      setDraft(null);
+      setSelectedId("");
+    } catch (err) {
+      setFeedback({
+        kind: "err",
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="split-view">
+      {/* Peer Roster List */}
+      <aside className="list-pane">
+        <div className="pane-header">
+          <span>{fmt(t.roster.peersHeading, { count: peers.length })}</span>
+          <button type="button" className="btn btn-sm" onClick={startNewPeer}>
+            <Plus size={13} />
+            {t.roster.addBtn}
+          </button>
+        </div>
+        <div className="scroll-list">
+          {peers.map((peer) => (
+            <button
+              key={peer.id}
+              type="button"
+              className={`list-row ${!isNew && selectedId === peer.id ? "active" : ""}`}
+              onClick={() => selectExistingPeer(peer.id)}
+            >
+              <div className="list-row-top">
+                <span className="list-row-title" style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <span className={`dot ${peer.online ? "green" : "gray"}`} />
+                  {peer.display_name}
+                </span>
+                <span className="pill slate">{peer.harness_kind}</span>
+              </div>
+              <div className="list-row-sub">
+                <span className="mono">@{peer.id}</span>
+                <span>
+                  {fmt(t.roster.peerSubStats, {
+                    sessions: peer.active_sessions,
+                    queued: peer.queued_deliveries,
+                  })}
+                </span>
+              </div>
+            </button>
+          ))}
+        </div>
+      </aside>
+
+      {/* Profile & Permissions Editor (Communication-Only) */}
+      <section className="page-scroll">
+        {!draft ? (
+          <div className="empty-state">
+            <Users size={26} />
+            <div style={{ fontWeight: 600 }}>{t.roster.emptyTitle}</div>
+            <div>{t.roster.emptyDesc}</div>
+          </div>
+        ) : (
+          <form onSubmit={handleSave} style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+            <div className="card">
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  marginBottom: 14,
+                }}
+              >
+                <div>
+                  <div style={{ fontSize: "var(--text-lg)", fontWeight: 650 }}>
+                    {isNew ? t.roster.newPeerTitle : draft.display_name}
+                  </div>
+                  <div className="mono" style={{ color: "var(--text-muted)" }}>
+                    @{draft.id || "new-peer"} · {draft.harness_kind}
+                  </div>
+                </div>
+                <div style={{ display: "flex", gap: 8 }}>
+                  {!isNew && (
+                    <button
+                      type="button"
+                      className="btn btn-danger btn-sm"
+                      onClick={handleDelete}
+                      disabled={saving}
+                    >
+                      <Trash2 size={13} />
+                      {t.roster.deleteBtn}
+                    </button>
+                  )}
+                  <button
+                    type="submit"
+                    className="btn btn-primary btn-sm"
+                    disabled={saving || !draft.id.trim()}
+                  >
+                    <Save size={13} />
+                    {saving ? t.roster.savingBtn : t.roster.saveBtn}
+                  </button>
+                </div>
+              </div>
+
+              {feedback && (
+                <div
+                  className={`pill ${feedback.kind === "ok" ? "green" : "red"}`}
+                  style={{ marginBottom: 12, padding: "6px 10px" }}
+                >
+                  {feedback.text}
+                </div>
+              )}
+
+              <div className="form-grid">
+                <label className="field">
+                  <span className="field-label">{t.roster.peerIdLabel}</span>
+                  <input
+                    className="input mono"
+                    value={draft.id}
+                    disabled={!isNew}
+                    placeholder={t.roster.peerIdPlaceholder}
+                    onChange={(e) => setDraft({ ...draft, id: e.target.value })}
+                  />
+                </label>
+
+                <label className="field">
+                  <span className="field-label">{t.roster.displayNameLabel}</span>
+                  <input
+                    className="input"
+                    value={draft.display_name}
+                    placeholder={t.roster.displayNamePlaceholder}
+                    onChange={(e) =>
+                      setDraft({ ...draft, display_name: e.target.value })
+                    }
+                  />
+                </label>
+
+                <label className="field full">
+                  <span className="field-label">{t.roster.descriptionLabel}</span>
+                  <input
+                    className="input"
+                    value={draft.description}
+                    placeholder={t.roster.descriptionPlaceholder}
+                    onChange={(e) =>
+                      setDraft({ ...draft, description: e.target.value })
+                    }
+                  />
+                </label>
+
+                <div className="field full">
+                  <span className="field-label">{t.roster.capabilitiesLabel}</span>
+                  <div className="tag-list">
+                    {draft.capabilities.map((cap) => (
+                      <span key={cap} className="tag-chip">
+                        {cap}
+                        <button
+                          type="button"
+                          className="tag-remove"
+                          onClick={() => removeCapability(cap)}
+                          aria-label={fmt(t.roster.removeCapabilityAria, { cap })}
+                        >
+                          ×
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                  <div style={{ display: "flex", gap: 8, marginTop: 4 }}>
+                    <input
+                      className="input"
+                      style={{ flex: 1 }}
+                      value={newCap}
+                      placeholder={t.roster.capabilityPlaceholder}
+                      onChange={(e) => setNewCap(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          addCapability();
+                        }
+                      }}
+                    />
+                    <button type="button" className="btn" onClick={addCapability}>
+                      {t.roster.addTagBtn}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* Communication Permissions Card */}
+            <div className="card">
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 8,
+                  fontWeight: 650,
+                  marginBottom: 12,
+                }}
+              >
+                <Shield size={15} />
+                <span>{t.roster.permissionsHeading}</span>
+              </div>
+
+              <div className="toggle-grid" style={{ marginBottom: 14 }}>
+                <label className="toggle-row">
+                  <div>
+                    <div style={{ fontWeight: 600 }}>{t.roster.canBeCalledTitle}</div>
+                    <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                      {t.roster.canBeCalledDesc}
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={draft.permissions.can_be_called}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        permissions: {
+                          ...draft.permissions,
+                          can_be_called: e.target.checked,
+                        },
+                      })
+                    }
+                  />
+                </label>
+
+                <label className="toggle-row">
+                  <div>
+                    <div style={{ fontWeight: 600 }}>{t.roster.canInitiateTitle}</div>
+                    <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                      {t.roster.canInitiateDesc}
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={draft.permissions.can_initiate}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        permissions: {
+                          ...draft.permissions,
+                          can_initiate: e.target.checked,
+                        },
+                      })
+                    }
+                  />
+                </label>
+
+                <label className="toggle-row">
+                  <div>
+                    <div style={{ fontWeight: 600 }}>{t.roster.allowNewSessionTitle}</div>
+                    <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                      {t.roster.allowNewSessionDesc}
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={draft.permissions.allow_new_session}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        permissions: {
+                          ...draft.permissions,
+                          allow_new_session: e.target.checked,
+                        },
+                      })
+                    }
+                  />
+                </label>
+
+                <label className="toggle-row">
+                  <div>
+                    <div style={{ fontWeight: 600 }}>{t.roster.allowReuseSessionTitle}</div>
+                    <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                      {t.roster.allowReuseSessionDesc}
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={draft.permissions.allow_reuse_session}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        permissions: {
+                          ...draft.permissions,
+                          allow_reuse_session: e.target.checked,
+                        },
+                      })
+                    }
+                  />
+                </label>
+              </div>
+
+              <div className="form-grid">
+                <label className="field">
+                  <span className="field-label">{t.roster.maxHopsLabel}</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={64}
+                    className="input mono"
+                    value={draft.permissions.max_autonomous_hops}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        permissions: {
+                          ...draft.permissions,
+                          max_autonomous_hops: Number(e.target.value),
+                        },
+                      })
+                    }
+                  />
+                </label>
+
+                <label className="field">
+                  <span className="field-label">{t.roster.debounceLabel}</span>
+                  <input
+                    type="number"
+                    min={0}
+                    step={250}
+                    className="input mono"
+                    value={draft.permissions.debounce_ms}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        permissions: {
+                          ...draft.permissions,
+                          debounce_ms: Number(e.target.value),
+                        },
+                      })
+                    }
+                  />
+                </label>
+
+                <label className="field full">
+                  <span className="field-label">{t.roster.allowedCallersLabel}</span>
+                  <input
+                    className="input mono"
+                    value={allowedCallersText}
+                    placeholder={t.roster.allowedCallersPlaceholder}
+                    onChange={(e) => setAllowedCallersText(e.target.value)}
+                  />
+                </label>
+              </div>
+            </div>
+          </form>
+        )}
+      </section>
+    </div>
+  );
+};

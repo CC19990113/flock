@@ -1,0 +1,335 @@
+/**
+ * Reconnecting WebSocket client for the `dsh` adapter bus (`/ws/adapter/dsh`).
+ *
+ * Matches `flock_core::wire::WsAdapterMessage` and `flock_core::types::SessionRef`
+ * byte-for-byte in JSON wire shape. Never crashes DSH if `flockd` is offline or
+ * restarts: uses bounded exponential backoff with clean teardown on `stop()`.
+ *
+ * @module dsh-plugin-flock/ws-client
+ */
+
+import WebSocket from 'ws'
+
+export type RunState = 'idle' | 'busy' | 'waiting_approval' | 'offline'
+
+export interface SessionRef {
+  readonly peer_id: string
+  readonly session_id: string
+  readonly title?: string
+  readonly workspace_path?: string
+  readonly run_state: RunState
+  readonly updated_at: number
+  readonly summary?: string
+}
+
+export type WsAdapterOutboundMessage =
+  | {
+      readonly type: 'hello'
+      readonly peer_id: string
+      readonly adapter_version?: string
+      readonly capabilities: readonly string[]
+    }
+  | {
+      readonly type: 'sessions_snapshot'
+      readonly peer_id: string
+      readonly sessions: readonly SessionRef[]
+    }
+  | {
+      readonly type: 'session_state_changed'
+      readonly peer_id: string
+      readonly session_id: string
+      readonly run_state: RunState
+      readonly title?: string
+      readonly workspace_path?: string
+      readonly summary?: string
+    }
+  | {
+      readonly type: 'stream_delta'
+      readonly peer_id: string
+      readonly session_id: string
+      readonly room_id?: string
+      readonly message_id?: string
+      readonly delta: string
+    }
+  | {
+      readonly type: 'turn_completed'
+      readonly peer_id: string
+      readonly session_id: string
+      readonly room_id?: string
+      readonly content: string
+    }
+  | {
+      readonly type: 'approval_blocked'
+      readonly peer_id: string
+      readonly session_id: string
+      readonly reason: string
+      readonly request_id?: string
+    }
+  | {
+      readonly type: 'rpc_response'
+      readonly id: string
+      readonly ok: boolean
+      readonly result?: unknown
+      readonly error?: string
+    }
+  | {
+      readonly type: 'ping'
+      readonly ts: number
+    }
+  | {
+      readonly type: 'pong'
+      readonly ts: number
+    }
+
+export interface RpcRequestMessage {
+  readonly type: 'rpc_request'
+  readonly id: string
+  readonly method: string
+  readonly params?: unknown
+}
+
+export type WsAdapterInboundMessage =
+  | RpcRequestMessage
+  | { readonly type: 'ping'; readonly ts: number }
+  | { readonly type: 'pong'; readonly ts: number }
+  | { readonly type: string; readonly [key: string]: unknown }
+
+export interface FlockWsClientOptions {
+  readonly url?: string
+  readonly peerId?: string
+  readonly adapterVersion?: string
+  readonly capabilities?: readonly string[]
+  readonly initialBackoffMs?: number
+  readonly maxBackoffMs?: number
+  readonly onConnected?: () => void | Promise<void>
+  readonly onDisconnected?: () => void
+  readonly onRpcRequest?: (req: RpcRequestMessage) => Promise<unknown>
+  readonly onLog?: (message: string) => void
+}
+
+const DEFAULT_WS_URL = 'ws://127.0.0.1:47200/ws/adapter/dsh'
+const DEFAULT_HTTP_URL = 'http://127.0.0.1:47200'
+
+export function resolveFlockWsUrl(override?: string): string {
+  const raw = override ?? process.env.FLOCK_WS_URL ?? DEFAULT_WS_URL
+  return raw.trim() || DEFAULT_WS_URL
+}
+
+export function resolveFlockHttpUrl(override?: string): string {
+  const raw = override ?? process.env.FLOCK_HTTP_URL ?? DEFAULT_HTTP_URL
+  return (raw.trim() || DEFAULT_HTTP_URL).replace(/\/+$/, '')
+}
+
+/**
+ * Resilient WebSocket adapter client with exponential backoff reconnect.
+ */
+export class FlockWsClient {
+  readonly #url: string
+  readonly #peerId: string
+  readonly #adapterVersion: string
+  readonly #capabilities: readonly string[]
+  readonly #initialBackoffMs: number
+  readonly #maxBackoffMs: number
+  readonly #onConnected?: () => void | Promise<void>
+  readonly #onDisconnected?: () => void
+  readonly #onRpcRequest?: (req: RpcRequestMessage) => Promise<unknown>
+  readonly #onLog?: (message: string) => void
+
+  #ws: WebSocket | undefined
+  #stopped = false
+  #reconnectTimer: ReturnType<typeof setTimeout> | undefined
+  #currentBackoffMs: number
+
+  constructor(options: FlockWsClientOptions = {}) {
+    this.#url = resolveFlockWsUrl(options.url)
+    this.#peerId = options.peerId ?? 'dsh'
+    this.#adapterVersion = options.adapterVersion ?? '0.1.0'
+    this.#capabilities = options.capabilities ?? ['coding', 'workspace', 'sessions', 'tools']
+    this.#initialBackoffMs = Math.max(50, options.initialBackoffMs ?? 500)
+    this.#maxBackoffMs = Math.max(this.#initialBackoffMs, options.maxBackoffMs ?? 30_000)
+    this.#currentBackoffMs = this.#initialBackoffMs
+    this.#onConnected = options.onConnected
+    this.#onDisconnected = options.onDisconnected
+    this.#onRpcRequest = options.onRpcRequest
+    this.#onLog = options.onLog
+  }
+
+  get url(): string {
+    return this.#url
+  }
+
+  get connected(): boolean {
+    return this.#ws !== undefined && this.#ws.readyState === WebSocket.OPEN
+  }
+
+  start(): void {
+    if (this.#stopped) return
+    if (this.#ws !== undefined || this.#reconnectTimer !== undefined) return
+    this.#connect()
+  }
+
+  stop(): void {
+    this.#stopped = true
+    if (this.#reconnectTimer !== undefined) {
+      clearTimeout(this.#reconnectTimer)
+      this.#reconnectTimer = undefined
+    }
+    const ws = this.#ws
+    this.#ws = undefined
+    if (ws !== undefined) {
+      try {
+        ws.removeAllListeners()
+        if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+          ws.terminate()
+        }
+      } catch {
+        // Ignore teardown errors on already-closed sockets.
+      }
+    }
+  }
+
+  send(message: WsAdapterOutboundMessage): boolean {
+    const ws = this.#ws
+    if (ws === undefined || ws.readyState !== WebSocket.OPEN) return false
+    try {
+      ws.send(JSON.stringify(message))
+      return true
+    } catch (error) {
+      this.#log(`ws send error: ${describeError(error)}`)
+      return false
+    }
+  }
+
+  #connect(): void {
+    if (this.#stopped) return
+
+    let ws: WebSocket
+    try {
+      ws = new WebSocket(this.#url)
+    } catch (error) {
+      this.#log(`ws connect threw: ${describeError(error)}`)
+      this.#scheduleReconnect()
+      return
+    }
+
+    this.#ws = ws
+
+    ws.on('open', () => {
+      if (this.#stopped || this.#ws !== ws) return
+      this.#currentBackoffMs = this.#initialBackoffMs
+      this.send({
+        type: 'hello',
+        peer_id: this.#peerId,
+        adapter_version: this.#adapterVersion,
+        capabilities: this.#capabilities,
+      })
+      if (this.#onConnected !== undefined) {
+        void Promise.resolve(this.#onConnected()).catch((error) => {
+          this.#log(`onConnected error: ${describeError(error)}`)
+        })
+      }
+    })
+
+    ws.on('message', (data) => {
+      if (this.#stopped || this.#ws !== ws) return
+      const text = rawDataToString(data)
+      if (text === undefined) return
+      let parsed: WsAdapterInboundMessage
+      try {
+        parsed = JSON.parse(text) as WsAdapterInboundMessage
+      } catch {
+        this.#log('ignored non-JSON ws frame')
+        return
+      }
+      void this.#handleInbound(parsed)
+    })
+
+    ws.on('error', (error) => {
+      // Must attach an error listener so Node EventEmitter does not crash the host.
+      this.#log(`ws error (${this.#url}): ${describeError(error)}`)
+    })
+
+    ws.on('close', () => {
+      if (this.#ws !== ws) return
+      this.#ws = undefined
+      if (this.#onDisconnected !== undefined) {
+        try {
+          this.#onDisconnected()
+        } catch {
+          // Ignore callback error.
+        }
+      }
+      if (!this.#stopped) {
+        this.#scheduleReconnect()
+      }
+    })
+  }
+
+  async #handleInbound(msg: WsAdapterInboundMessage): Promise<void> {
+    if (msg.type === 'ping') {
+      const ts = typeof msg.ts === 'number' ? msg.ts : Date.now()
+      this.send({ type: 'pong', ts })
+      return
+    }
+
+    if (msg.type === 'rpc_request') {
+      const req = msg as RpcRequestMessage
+      const id = typeof req.id === 'string' ? req.id : ''
+      if (id === '') return
+      if (this.#onRpcRequest === undefined) {
+        this.send({
+          type: 'rpc_response',
+          id,
+          ok: false,
+          error: 'No RPC handler registered',
+        })
+        return
+      }
+      try {
+        const result = await this.#onRpcRequest(req)
+        this.send({
+          type: 'rpc_response',
+          id,
+          ok: true,
+          result: result ?? null,
+        })
+      } catch (error) {
+        this.send({
+          type: 'rpc_response',
+          id,
+          ok: false,
+          error: describeError(error),
+        })
+      }
+    }
+  }
+
+  #scheduleReconnect(): void {
+    if (this.#stopped || this.#reconnectTimer !== undefined) return
+    const delay = this.#currentBackoffMs
+    this.#currentBackoffMs = Math.min(this.#maxBackoffMs, Math.round(this.#currentBackoffMs * 2))
+    this.#reconnectTimer = setTimeout(() => {
+      this.#reconnectTimer = undefined
+      this.#connect()
+    }, delay)
+    // Don't hold the Node process alive purely for a reconnect timer.
+    this.#reconnectTimer.unref?.()
+  }
+
+  #log(message: string): void {
+    this.#onLog?.(message)
+  }
+}
+
+function rawDataToString(data: WebSocket.RawData): string | undefined {
+  if (typeof data === 'string') return data
+  if (Buffer.isBuffer(data)) return data.toString('utf8')
+  if (Array.isArray(data)) return Buffer.concat(data).toString('utf8')
+  if (data instanceof ArrayBuffer) return Buffer.from(data).toString('utf8')
+  return undefined
+}
+
+export function describeError(error: unknown): string {
+  if (error instanceof Error) return error.message
+  return String(error)
+}

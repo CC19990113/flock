@@ -1,0 +1,856 @@
+/**
+ * Unit & integration tests for `dsh-plugin-flock`.
+ *
+ * Uses Node's built-in `node:test` runner with a mock Cordis host context,
+ * mock `sessionController` (with a `selectModel` trap to verify the
+ * Zero-Interference Invariant), and real local HTTP + WebSocket servers.
+ */
+
+import assert from 'node:assert/strict'
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import { test } from 'node:test'
+import { WebSocketServer, type WebSocket } from 'ws'
+
+import { apply, inject, name, type FlockRuntime } from '../src/host.ts'
+import {
+  readStreamFrame,
+  sessionIdOf,
+  type AssistantStreamPayload,
+  type FlockContext,
+  type SessionSummary,
+  type ToolDefinition,
+  type Workspace,
+} from '../src/services.ts'
+
+interface RegisteredListener {
+  listener: (...args: unknown[]) => unknown
+  options?: { readonly global?: boolean; readonly prepend?: boolean }
+}
+
+interface MockHostOptions {
+  sessions?: SessionSummary[]
+  archivedSessionIds?: string[]
+  withoutWorkspaceRegistry?: boolean
+  sessionHeaders?: Record<string, { cwd?: string; title?: string }>
+}
+
+function createMockHost(opts: MockHostOptions = {}) {
+  const listeners = new Map<string, RegisteredListener[]>()
+  const effectTeardowns: Array<() => void> = []
+  const registeredTools = new Map<string, { def: ToolDefinition; disposed: boolean }>()
+  const provided = new Map<string, unknown>()
+
+  const createCalls: Array<Record<string, unknown>> = []
+  const promptCalls: Array<Record<string, unknown>> = []
+  const cancelCalls: Array<{ sessionId: string }> = []
+  let selectModelCalled = false
+  let createdCounter = 0
+
+  const workspaces = new Map<string, Workspace>()
+  let workspaceCounter = 0
+
+  const sessionController = {
+    async create(req: Record<string, unknown>) {
+      createCalls.push({ ...req })
+      // Runtime guard for DSH's strict exclusivity invariant.
+      if ('workspaceId' in req && 'cwd' in req) {
+        throw new Error('sessionController.create received BOTH workspaceId and cwd!')
+      }
+      createdCounter += 1
+      const sessionId =
+        typeof req.sessionId === 'string' && req.sessionId
+          ? req.sessionId
+          : `session-created-${createdCounter}`
+      return { sessionId }
+    },
+    async prompt(req: Record<string, unknown>, _signal: AbortSignal) {
+      promptCalls.push({ ...req })
+      return { accepted: true as const }
+    },
+    async list(_req: object, _signal: AbortSignal) {
+      return { items: opts.sessions ?? [] }
+    },
+    async cancel(req: { sessionId: string }) {
+      cancelCalls.push(req)
+      return { cancelled: true }
+    },
+    // Present on mock solely to prove Zero-Interference Invariant never calls it.
+    async selectModel() {
+      selectModelCalled = true
+      throw new Error('Zero-Interference violation: selectModel must NEVER be called')
+    },
+  }
+
+  const workspaceRegistry = opts.withoutWorkspaceRegistry
+    ? undefined
+    : {
+        archivedSessionIds: opts.archivedSessionIds ?? [],
+        async resolveByPath(path: string) {
+          return workspaces.get(path)
+        },
+        async create(path: string) {
+          workspaceCounter += 1
+          let currentTitle = path
+          const ws: Workspace = {
+            id: `ws-${workspaceCounter}`,
+            path,
+            get title() {
+              return currentTitle
+            },
+            async setTitle(title: string) {
+              currentTitle = title
+            },
+          }
+          workspaces.set(path, ws)
+          return ws
+        },
+        get(id: string) {
+          for (const ws of workspaces.values()) {
+            if (ws.id === id) return ws
+          }
+          return undefined
+        },
+        list() {
+          return [...workspaces.values()]
+        },
+      }
+
+  const sessions = {
+    get(id: string) {
+      const header = opts.sessionHeaders?.[id]
+      return header ? { header } : undefined
+    },
+  }
+
+  const tools = {
+    register(def: ToolDefinition) {
+      const entry = { def, disposed: false }
+      registeredTools.set(def.name, entry)
+      return () => {
+        entry.disposed = true
+      }
+    },
+  }
+
+  const ctx: FlockContext = {
+    sessionController,
+    sessions,
+    ...(workspaceRegistry !== undefined ? { workspaceRegistry } : {}),
+    tools,
+    effect(fn) {
+      const teardown = fn()
+      if (typeof teardown === 'function') effectTeardowns.push(teardown)
+    },
+    get(key: string) {
+      return provided.get(key)
+    },
+    provide(key: string, value: unknown) {
+      provided.set(key, value)
+    },
+    on: ((
+      eventName: string,
+      listener: (...args: unknown[]) => unknown,
+      options?: { readonly global?: boolean; readonly prepend?: boolean },
+    ) => {
+      const list = listeners.get(eventName) ?? []
+      const entry = { listener, options }
+      if (options?.prepend) {
+        list.unshift(entry)
+      } else {
+        list.push(entry)
+      }
+      listeners.set(eventName, list)
+      return () => {
+        const current = listeners.get(eventName) ?? []
+        listeners.set(
+          eventName,
+          current.filter((item) => item !== entry),
+        )
+      }
+    }) as FlockContext['on'],
+  }
+
+  return {
+    ctx,
+    listeners,
+    registeredTools,
+    provided,
+    createCalls,
+    promptCalls,
+    cancelCalls,
+    get selectModelCalled() {
+      return selectModelCalled
+    },
+    emitStream(payload: AssistantStreamPayload) {
+      for (const entry of listeners.get('agent/assistant-stream') ?? []) {
+        entry.listener(payload)
+      }
+    },
+    async runWaterfall<T>(eventName: string, request: unknown, terminalNext: () => Promise<T>): Promise<T> {
+      const chain = listeners.get(eventName) ?? []
+      let idx = 0
+      const dispatch = async (): Promise<T> => {
+        if (idx >= chain.length) return await terminalNext()
+        const current = chain[idx++]
+        return (await current.listener(request, dispatch)) as T
+      }
+      return await dispatch()
+    },
+    disposeAll() {
+      for (const fn of effectTeardowns) fn()
+    },
+  }
+}
+
+async function waitFor<T>(
+  predicate: () => T | undefined | false,
+  timeoutMs = 3_000,
+  label = 'condition',
+): Promise<T> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const val = predicate()
+    if (val) return val
+    await new Promise((r) => setTimeout(r, 15))
+  }
+  throw new Error(`Timed out waiting for ${label}`)
+}
+
+async function readBody(req: IncomingMessage): Promise<string> {
+  const chunks: Buffer[] = []
+  for await (const chunk of req) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+  }
+  return Buffer.concat(chunks).toString('utf8')
+}
+
+async function startMockFlockServer() {
+  const receivedWs: Array<Record<string, unknown>> = []
+  const sockets = new Set<WebSocket>()
+  const httpRequests: Array<{ method: string; url: string; body: unknown }> = []
+
+  const httpServer = createServer(async (req: IncomingMessage, res: ServerResponse) => {
+    const rawBody = await readBody(req)
+    const parsedBody = rawBody ? JSON.parse(rawBody) : null
+    httpRequests.push({ method: req.method ?? 'GET', url: req.url ?? '/', body: parsedBody })
+
+    res.setHeader('content-type', 'application/json')
+
+    if (req.method === 'GET' && req.url === '/api/v1/status') {
+      res.end(
+        JSON.stringify({
+          paused: false,
+          uptime_secs: 42,
+          peers_online: 2,
+          queued_deliveries: 0,
+          peers: [
+            { id: 'antigravity', display_name: 'Antigravity', online: true },
+            { id: 'dsh', display_name: 'DSH Desktop', online: true },
+          ],
+        }),
+      )
+      return
+    }
+
+    if (req.method === 'GET' && req.url === '/api/v1/peers/antigravity/sessions') {
+      res.end(
+        JSON.stringify({
+          peer_id: 'antigravity',
+          sessions: [{ peer_id: 'antigravity', session_id: 'conv-1', run_state: 'idle', updated_at: 100 }],
+        }),
+      )
+      return
+    }
+
+    if (req.method === 'POST' && (req.url === '/api/v1/messages' || req.url === '/api/v1/rooms/room-9/messages')) {
+      const roomId = req.url === '/api/v1/rooms/room-9/messages' ? 'room-9' : 'room-auto-1'
+      res.end(
+        JSON.stringify({
+          message_id: 'msg-123',
+          room_id: roomId,
+          deliveries: [{ id: 'del-1', target_peer: 'antigravity', status: 'queued' }],
+        }),
+      )
+      return
+    }
+
+    if (req.method === 'GET' && req.url?.startsWith('/api/v1/rooms/room-9/messages')) {
+      res.end(
+        JSON.stringify({
+          room: { id: 'room-9', title: 'Test Room', created_at: 1, updated_at: 2 },
+          messages: [{ id: 'm1', room_id: 'room-9', from_peer: 'dsh', content: 'hi', created_at: 2 }],
+        }),
+      )
+      return
+    }
+
+    res.statusCode = 404
+    res.end(JSON.stringify({ error: 'not found' }))
+  })
+
+  await new Promise<void>((resolve) => {
+    httpServer.listen(0, '127.0.0.1', () => resolve())
+  })
+  const addr = httpServer.address()
+  if (!addr || typeof addr === 'string') throw new Error('Expected TCP address')
+  const port = addr.port
+
+  const wss = new WebSocketServer({ server: httpServer, path: '/ws/adapter/dsh' })
+  wss.on('connection', (ws) => {
+    sockets.add(ws)
+    ws.on('message', (data) => {
+      receivedWs.push(JSON.parse(data.toString()) as Record<string, unknown>)
+    })
+    ws.on('close', () => sockets.delete(ws))
+  })
+
+  async function sendRpc(id: string, method: string, params: Record<string, unknown> = {}) {
+    const socket = [...sockets][0]
+    assert.ok(socket, 'Expected connected adapter socket')
+    const startIdx = receivedWs.length
+    socket.send(JSON.stringify({ type: 'rpc_request', id, method, params }))
+    return await waitFor(
+      () =>
+        receivedWs
+          .slice(startIdx)
+          .find((m) => m.type === 'rpc_response' && m.id === id),
+      3_000,
+      `rpc_response ${id}`,
+    )
+  }
+
+  return {
+    port,
+    wsUrl: `ws://127.0.0.1:${port}/ws/adapter/dsh`,
+    httpUrl: `http://127.0.0.1:${port}`,
+    receivedWs,
+    httpRequests,
+    sockets,
+    sendRpc,
+    async close() {
+      for (const ws of sockets) ws.terminate()
+      await new Promise<void>((resolve) => wss.close(() => resolve()))
+      await new Promise<void>((resolve) => httpServer.close(() => resolve()))
+    },
+  }
+}
+
+test('Cordis exports and Zero-Interference Invariant', () => {
+  assert.equal(name, 'dsh-plugin-flock')
+  assert.deepEqual([...inject], ['sessionController', 'sessions', 'workspaceRegistry', 'tools'])
+})
+
+test('connects with exponential backoff when flockd starts later, handles RPCs, streams, approvals, and tools', async () => {
+  // Reserve an ephemeral port first by briefly binding and closing, or start server AFTER apply.
+  // We start a placeholder server just to grab a free port, close it, call apply(), then start real server on that port.
+  const probe = createServer()
+  await new Promise<void>((r) => probe.listen(0, '127.0.0.1', () => r()))
+  const probeAddr = probe.address()
+  assert.ok(probeAddr && typeof probeAddr !== 'string')
+  const freePort = probeAddr.port
+  await new Promise<void>((r) => probe.close(() => r()))
+
+  const host = createMockHost({
+    sessions: [
+      { sessionId: 'sess-active-1', title: 'Active Work', updatedAt: 1700000100, cwd: '/tmp/proj-a' },
+      { sessionId: 'sess-archived-2', title: 'Old Archived', updatedAt: 1700000050, cwd: '/tmp/old' },
+      { sessionId: 'sess-header-3', updatedAt: 1700000200 },
+    ],
+    archivedSessionIds: ['sess-archived-2'],
+    sessionHeaders: {
+      'sess-header-3': { cwd: '/tmp/proj-b', title: 'From Header' },
+    },
+  })
+
+  // 1) Start plugin BEFORE flockd is listening — must NOT throw/crash.
+  apply(host.ctx, {
+    wsUrl: `ws://127.0.0.1:${freePort}/ws/adapter/dsh`,
+    httpUrl: `http://127.0.0.1:${freePort}`,
+    initialBackoffMs: 60,
+    maxBackoffMs: 240,
+  })
+
+  const runtime = host.provided.get('flockBridge') as FlockRuntime
+  assert.ok(runtime, 'Expected flockBridge runtime provided on ctx')
+
+  // Let at least one failed connection attempt happen while server is down.
+  await new Promise((r) => setTimeout(r, 90))
+  assert.equal(runtime.wsClient.connected, false)
+
+  // 2) Now start flockd mock server on a known port? Rebind mock server to freePort.
+  const receivedWs: Array<Record<string, unknown>> = []
+  const sockets = new Set<WebSocket>()
+  const httpRequests: Array<{ method: string; url: string; body: unknown }> = []
+
+  const httpServer = createServer(async (req, res) => {
+    const rawBody = await readBody(req)
+    const parsedBody = rawBody ? JSON.parse(rawBody) : null
+    httpRequests.push({ method: req.method ?? 'GET', url: req.url ?? '/', body: parsedBody })
+    res.setHeader('content-type', 'application/json')
+
+    if (req.method === 'GET' && req.url === '/api/v1/status') {
+      res.end(
+        JSON.stringify({
+          paused: false,
+          peers: [{ id: 'antigravity', display_name: 'Antigravity', online: true }],
+        }),
+      )
+      return
+    }
+    if (req.method === 'GET' && req.url === '/api/v1/peers/antigravity/sessions') {
+      res.end(
+        JSON.stringify({
+          peer_id: 'antigravity',
+          sessions: [{ peer_id: 'antigravity', session_id: 'conv-1', run_state: 'idle', updated_at: 100 }],
+        }),
+      )
+      return
+    }
+    if (req.method === 'POST' && (req.url === '/api/v1/messages' || req.url === '/api/v1/rooms/room-9/messages')) {
+      res.end(
+        JSON.stringify({
+          message_id: 'msg-123',
+          room_id: req.url === '/api/v1/rooms/room-9/messages' ? 'room-9' : 'room-auto',
+          deliveries: [{ id: 'del-1', target_peer: 'antigravity', status: 'queued' }],
+        }),
+      )
+      return
+    }
+    if (req.method === 'GET' && req.url?.startsWith('/api/v1/rooms/room-9/messages')) {
+      res.end(
+        JSON.stringify({
+          room: { id: 'room-9', title: 'Test Room', created_at: 1, updated_at: 2 },
+          messages: [{ id: 'm1', room_id: 'room-9', from_peer: 'dsh', content: 'hi', created_at: 2 }],
+        }),
+      )
+      return
+    }
+    res.statusCode = 404
+    res.end('{}')
+  })
+
+  await new Promise<void>((r) => httpServer.listen(freePort, '127.0.0.1', () => r()))
+  const wss = new WebSocketServer({ server: httpServer, path: '/ws/adapter/dsh' })
+  wss.on('connection', (ws) => {
+    sockets.add(ws)
+    ws.on('message', (d) => receivedWs.push(JSON.parse(d.toString()) as Record<string, unknown>))
+    ws.on('close', () => sockets.delete(ws))
+  })
+
+  const sendRpc = async (id: string, method: string, params: Record<string, unknown> = {}) => {
+    const socket = [...sockets][0]
+    assert.ok(socket)
+    const idx = receivedWs.length
+    socket.send(JSON.stringify({ type: 'rpc_request', id, method, params }))
+    return await waitFor(
+      () => receivedWs.slice(idx).find((m) => m.type === 'rpc_response' && m.id === id),
+      3_000,
+      `rpc_response ${id}`,
+    )
+  }
+
+  try {
+    // Wait for reconnect + hello + initial sessions_snapshot.
+    await waitFor(
+      () =>
+        receivedWs.some((m) => m.type === 'hello' && m.peer_id === 'dsh') &&
+        receivedWs.some((m) => m.type === 'sessions_snapshot'),
+      3_000,
+      'hello and sessions_snapshot after delayed server start',
+    )
+
+    // 3) RPC: list_sessions filters archived sessions and enriches from sessions.get().header
+    const listResp = await sendRpc('rpc-1', 'list_sessions', {})
+    assert.equal(listResp.ok, true)
+    const listed = listResp.result as Array<Record<string, unknown>>
+    assert.equal(listed.length, 2)
+    assert.equal(listed.some((s) => s.session_id === 'sess-archived-2'), false)
+    assert.deepEqual(
+      listed.find((s) => s.session_id === 'sess-header-3'),
+      {
+        peer_id: 'dsh',
+        session_id: 'sess-header-3',
+        title: 'From Header',
+        workspace_path: '/tmp/proj-b',
+        run_state: 'idle',
+        updated_at: 1700000200,
+      },
+    )
+
+    // 4) RPC: create_session with cwd resolves/creates workspace and passes ONLY workspaceId (never cwd!)
+    const createResp = await sendRpc('rpc-2', 'create_session', {
+      cwd: '/tmp/new-project',
+      title: 'Flock Task',
+    })
+    assert.equal(createResp.ok, true)
+    assert.equal(host.createCalls.length, 1)
+    assert.equal(host.createCalls[0].workspaceId, 'ws-1')
+    assert.equal('cwd' in host.createCalls[0], false)
+
+    // 5) RPC: inject_prompt always uses mode: 'queue'
+    const injectResp = await sendRpc('rpc-3', 'inject_prompt', {
+      session_id: 'sess-active-1',
+      text: 'Please review crates/flock-hub',
+      request_id: 'req-42',
+      room_id: 'room-9',
+    })
+    assert.equal(injectResp.ok, true)
+    assert.equal(host.promptCalls.length, 1)
+    assert.equal(host.promptCalls[0].mode, 'queue')
+    assert.equal(host.promptCalls[0].sessionId, 'sess-active-1')
+    assert.deepEqual(host.promptCalls[0].content, [
+      { type: 'text', text: 'Please review crates/flock-hub' },
+    ])
+
+    // 6) assistant-stream: { global: true }, reasoning-delta excluded, flush ONLY on `end` (not `finish`/`block-end`)
+    const streamReg = host.listeners.get('agent/assistant-stream')?.[0]
+    assert.equal(streamReg?.options?.global, true)
+
+    const beforeStream = receivedWs.length
+    host.emitStream({ agent: { session: { id: 'sess-active-1' } }, frame: { type: 'start' } })
+    host.emitStream({
+      agent: { session: { id: 'sess-active-1' } },
+      frame: { type: 'chunk', chunk: { type: 'reasoning-delta', text: 'internal thoughts' } },
+    })
+    host.emitStream({
+      agent: { session: { id: 'sess-active-1' } },
+      frame: { type: 'chunk', chunk: { type: 'text-delta', text: 'Hello ' } },
+    })
+    host.emitStream({
+      agent: { session: { id: 'sess-active-1' } },
+      frame: { type: 'chunk', chunk: { type: 'block-end' } },
+    })
+    host.emitStream({
+      agent: { session: { id: 'sess-active-1' } },
+      frame: { type: 'chunk', chunk: { type: 'finish' } },
+    })
+    host.emitStream({
+      agent: { session: { id: 'sess-active-1' } },
+      frame: { type: 'chunk', chunk: { type: 'text-delta', text: 'Flock!' } },
+    })
+
+    // Ensure finish/block-end did NOT trigger turn_completed yet.
+    await new Promise((r) => setTimeout(r, 40))
+    const midEvents = receivedWs.slice(beforeStream)
+    assert.equal(midEvents.some((m) => m.type === 'turn_completed'), false)
+    assert.equal(
+      midEvents.some((m) => m.type === 'stream_delta' && String(m.delta).includes('internal thoughts')),
+      false,
+    )
+
+    // Now send `end` frame -> flushes full text-delta buffer + transitions to Idle.
+    host.emitStream({ agent: { session: { id: 'sess-active-1' } }, frame: { type: 'end' } })
+    await waitFor(
+      () =>
+        receivedWs
+          .slice(beforeStream)
+          .find((m) => m.type === 'turn_completed' && m.session_id === 'sess-active-1'),
+      2_000,
+      'turn_completed on end frame',
+    )
+
+    const streamEvents = receivedWs.slice(beforeStream)
+    assert.equal(
+      streamEvents.some(
+        (m) => m.type === 'session_state_changed' && m.session_id === 'sess-active-1' && m.run_state === 'busy',
+      ),
+      true,
+    )
+    const deltas = streamEvents.filter((m) => m.type === 'stream_delta').map((m) => m.delta)
+    assert.deepEqual(deltas, ['Hello ', 'Flock!'])
+    const completed = streamEvents.find((m) => m.type === 'turn_completed')
+    assert.equal(completed?.content, 'Hello Flock!')
+    assert.equal(completed?.room_id, 'room-9')
+    assert.equal(
+      streamEvents.some(
+        (m) => m.type === 'session_state_changed' && m.session_id === 'sess-active-1' && m.run_state === 'idle',
+      ),
+      true,
+    )
+
+    // 7) approval/request & user-questions/request: global + prepend, emit approval_blocked + WaitingApproval, UNCONDITIONALLY call next()
+    const approvalReg = host.listeners.get('approval/request')?.[0]
+    assert.equal(approvalReg?.options?.global, true)
+    assert.equal(approvalReg?.options?.prepend, true)
+
+    const beforeApproval = receivedWs.length
+    let desktopApprovalCalled = false
+    const approvalResult = await host.runWaterfall(
+      'approval/request',
+      {
+        agent: { session: { id: 'sess-active-1' } },
+        toolName: 'bash',
+        reason: 'Run cargo test',
+        requestId: 'apr-1',
+      },
+      async () => {
+        desktopApprovalCalled = true
+        return { decision: 'allow' }
+      },
+    )
+    assert.equal(desktopApprovalCalled, true)
+    assert.deepEqual(approvalResult, { decision: 'allow' })
+    await waitFor(
+      () =>
+        receivedWs
+          .slice(beforeApproval)
+          .find((m) => m.type === 'approval_blocked' && m.request_id === 'apr-1'),
+      2_000,
+      'approval_blocked event',
+    )
+    assert.equal(
+      receivedWs
+        .slice(beforeApproval)
+        .some((m) => m.type === 'session_state_changed' && m.run_state === 'waiting_approval'),
+      true,
+    )
+
+    let desktopQuestionsCalled = false
+    const questionResult = await host.runWaterfall(
+      'user-questions/request',
+      {
+        agent: { session: { id: 'sess-active-1' } },
+        questions: [{ header: 'Confirm deploy', question: 'Proceed?' }],
+        requestId: 'q-1',
+      },
+      async () => {
+        desktopQuestionsCalled = true
+        return { answers: ['yes'] }
+      },
+    )
+    assert.equal(desktopQuestionsCalled, true)
+    assert.deepEqual(questionResult, { answers: ['yes'] })
+    await waitFor(
+      () =>
+        receivedWs
+          .slice(beforeApproval)
+          .find((m) => m.type === 'approval_blocked' && m.request_id === 'q-1'),
+      2_000,
+      'question approval_blocked event',
+    )
+
+    // 8) RPC: cancel_session
+    const cancelResp = await sendRpc('rpc-4', 'cancel_session', { session_id: 'sess-active-1' })
+    assert.equal(cancelResp.ok, true)
+    assert.deepEqual(host.cancelCalls, [{ sessionId: 'sess-active-1' }])
+
+    // 9) Native DSH tools via ctx.tools.register
+    assert.deepEqual([...host.registeredTools.keys()].sort(), [
+      'flock_list_sessions',
+      'flock_room_history',
+      'flock_roster',
+      'flock_send',
+    ])
+
+    const rosterTool = host.registeredTools.get('flock_roster')!.def
+    const rosterRes = (await rosterTool.execute({}, {})) as Record<string, unknown>
+    assert.equal(rosterRes.global_paused, false)
+    assert.equal((rosterRes.peers as unknown[]).length, 1)
+
+    const listTool = host.registeredTools.get('flock_list_sessions')!.def
+    const listToolRes = (await listTool.execute(
+      { peer_id: 'antigravity' },
+      {},
+    )) as Record<string, unknown>
+    assert.equal(listToolRes.peer_id, 'antigravity')
+    assert.equal((listToolRes.sessions as unknown[]).length, 1)
+
+    const sendTool = host.registeredTools.get('flock_send')!.def
+    const sendRes = (await sendTool.execute(
+      {
+        targets: [{ peer_id: 'antigravity', session_strategy: { kind: 'auto' } }],
+        content: 'Please check auth.rs',
+      },
+      { agent: { session: { id: 'dsh-origin-99' } } },
+    )) as Record<string, unknown>
+    assert.equal(sendRes.message_id, 'msg-123')
+    assert.equal(sendRes.room_id, 'room-auto')
+    const sentHttp = httpRequests.find((r) => r.url === '/api/v1/messages')
+    assert.ok(sentHttp)
+    assert.deepEqual((sentHttp.body as Record<string, unknown>).from_peer, 'dsh')
+    assert.deepEqual((sentHttp.body as Record<string, unknown>).from_session, 'dsh-origin-99')
+
+    const historyTool = host.registeredTools.get('flock_room_history')!.def
+    const historyRes = (await historyTool.execute(
+      { room_id: 'room-9', limit: 20 },
+      {},
+    )) as Record<string, unknown>
+    assert.equal(historyRes.room_id, 'room-9')
+    assert.equal((historyRes.messages as unknown[]).length, 1)
+
+    // 10) Reconnect check: drop socket from server and verify client reconnects automatically
+    const preDropCount = receivedWs.filter((m) => m.type === 'hello').length
+    for (const s of sockets) s.close()
+    await waitFor(
+      () => receivedWs.filter((m) => m.type === 'hello').length > preDropCount,
+      3_000,
+      'reconnect hello after drop',
+    )
+
+    // Verify Zero-Interference Invariant
+    assert.equal(host.selectModelCalled, false)
+  } finally {
+    host.disposeAll()
+    for (const entry of host.registeredTools.values()) {
+      assert.equal(entry.disposed, true)
+    }
+    for (const ws of sockets) ws.terminate()
+    await new Promise<void>((r) => wss.close(() => r()))
+    await new Promise<void>((r) => httpServer.close(() => r()))
+  }
+})
+
+test('create_session falls back to cwd when workspaceRegistry is absent (never passes both)', async () => {
+  const server = await startMockFlockServer()
+  const host = createMockHost({ withoutWorkspaceRegistry: true })
+
+  apply(host.ctx, {
+    wsUrl: server.wsUrl,
+    httpUrl: server.httpUrl,
+    initialBackoffMs: 50,
+  })
+
+  try {
+    await waitFor(
+      () => server.receivedWs.some((m) => m.type === 'hello'),
+      3_000,
+      'hello on fallback test',
+    )
+
+    const resp = await server.sendRpc('rpc-cwd-only', 'create_session', {
+      cwd: '/tmp/ungrouped-dir',
+    })
+    assert.equal(resp.ok, true)
+    assert.equal(host.createCalls.length, 1)
+    assert.equal(host.createCalls[0].cwd, '/tmp/ungrouped-dir')
+    assert.equal('workspaceId' in host.createCalls[0], false)
+    assert.equal(host.selectModelCalled, false)
+  } finally {
+    host.disposeAll()
+    await server.close()
+  }
+})
+
+test('readStreamFrame extracts only text-delta and marks completed only on end', () => {
+  assert.deepEqual(
+    readStreamFrame({ agent: { session: { id: 's1' } }, frame: { type: 'start' } }),
+    { sessionId: 's1', started: true, frameShape: 'frame:type;type=start' },
+  )
+  assert.deepEqual(
+    readStreamFrame({
+      agent: { session: { id: 's1' } },
+      frame: { type: 'chunk', chunk: { type: 'reasoning-delta', text: 'secret' } },
+    }),
+    { sessionId: 's1', chunkType: 'reasoning-delta' },
+  )
+  assert.deepEqual(
+    readStreamFrame({
+      agent: { session: { id: 's1' } },
+      frame: { type: 'chunk', chunk: { type: 'text-delta', text: 'visible' } },
+    }),
+    { sessionId: 's1', chunkType: 'text-delta', text: 'visible' },
+  )
+  assert.deepEqual(
+    readStreamFrame({
+      agent: { session: { id: 's1' } },
+      frame: { type: 'chunk', chunk: { type: 'block-end' } },
+    }),
+    { sessionId: 's1', chunkType: 'block-end' },
+  )
+  assert.deepEqual(
+    readStreamFrame({
+      agent: { session: { id: 's1' } },
+      frame: { type: 'chunk', chunk: { type: 'finish' } },
+    }),
+    { sessionId: 's1', chunkType: 'finish' },
+  )
+  assert.deepEqual(
+    readStreamFrame({ agent: { session: { id: 's1' } }, frame: { type: 'end' } }),
+    { sessionId: 's1', completed: true },
+  )
+  assert.equal(sessionIdOf({ session: { id: 's1' } }), 's1')
+  assert.equal(sessionIdOf(null), undefined)
+})
+
+test('handles RPC error cases, explicit workspaceId precedence, room-targeted flock_send, and approval rejection', async () => {
+  const server = await startMockFlockServer()
+  const host = createMockHost()
+
+  apply(host.ctx, {
+    wsUrl: server.wsUrl,
+    httpUrl: server.httpUrl,
+    initialBackoffMs: 50,
+  })
+
+  try {
+    await waitFor(
+      () => server.receivedWs.some((m) => m.type === 'hello'),
+      3_000,
+      'hello on error/edge test',
+    )
+
+    // Explicit workspaceId must take precedence and NEVER pass cwd alongside it.
+    const createResp = await server.sendRpc('rpc-explicit-ws', 'create_session', {
+      workspaceId: 'ws-explicit',
+      cwd: '/tmp/ignored-cwd',
+    })
+    assert.equal(createResp.ok, true)
+    assert.equal(host.createCalls.length, 1)
+    assert.equal(host.createCalls[0].workspaceId, 'ws-explicit')
+    assert.equal('cwd' in host.createCalls[0], false)
+
+    // Invalid inject_prompt & unknown method return rpc_response ok: false cleanly.
+    const badInject = await server.sendRpc('rpc-bad-inject', 'inject_prompt', {
+      session_id: '',
+      text: 'hi',
+    })
+    assert.equal(badInject.ok, false)
+    assert.match(String(badInject.error), /session_id/)
+
+    const badMethod = await server.sendRpc('rpc-bad-method', 'unknown_method', {})
+    assert.equal(badMethod.ok, false)
+    assert.match(String(badMethod.error), /Unsupported RPC method/)
+
+    // Approval rejection via next() propagates error and resets state to idle.
+    const beforeReject = server.receivedWs.length
+    await assert.rejects(
+      () =>
+        host.runWaterfall(
+          'approval/request',
+          { agent: { session: { id: 's-reject' } }, toolName: 'write_file', requestId: 'apr-rej' },
+          async () => {
+            throw new Error('User cancelled on desktop')
+          },
+        ),
+      /User cancelled on desktop/,
+    )
+    await waitFor(
+      () =>
+        server.receivedWs
+          .slice(beforeReject)
+          .find((m) => m.type === 'session_state_changed' && m.session_id === 's-reject' && m.run_state === 'idle'),
+      2_000,
+      'idle reset after approval rejection',
+    )
+
+    // Room-targeted flock_send hits /api/v1/rooms/room-9/messages.
+    const sendTool = host.registeredTools.get('flock_send')!.def
+    const res = (await sendTool.execute(
+      {
+        room_id: 'room-9',
+        targets: [{ peer_id: 'antigravity', session_strategy: { kind: 'existing', session_id: 'conv-1' } }],
+        content: 'Follow-up in room-9',
+      },
+      { agent: { session: { id: 'dsh-sess-77' } } },
+    )) as Record<string, unknown>
+    assert.equal(res.room_id, 'room-9')
+    assert.equal(
+      server.httpRequests.some((r) => r.url === '/api/v1/rooms/room-9/messages'),
+      true,
+    )
+    assert.equal(host.selectModelCalled, false)
+  } finally {
+    host.disposeAll()
+    await server.close()
+  }
+})

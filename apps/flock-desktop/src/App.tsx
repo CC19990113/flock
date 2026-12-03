@@ -1,0 +1,622 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Activity,
+  MessageSquare,
+  Minimize2,
+  PauseCircle,
+  PlayCircle,
+  Plug,
+  RefreshCw,
+  Settings,
+  ShieldAlert,
+  Users,
+  WifiOff,
+} from "lucide-react";
+import { api, formatUptime, getWsUrl, initDaemonUrls, isTauriEnv } from "./api";
+import { usePreferences } from "./PreferencesContext";
+import { fmt } from "./i18n";
+import { ActivityView } from "./components/ActivityView";
+import { HarnessesView } from "./components/HarnessesView";
+import { RoomsView } from "./components/RoomsView";
+import { RosterView } from "./components/RosterView";
+import { SettingsView } from "./components/SettingsView";
+import type {
+  ApprovalBlockedPayload,
+  ChatMessage,
+  DeliveryRecord,
+  HealthResponse,
+  PeerProfile,
+  PeerStatusSummary,
+  Room,
+  SessionRef,
+  StreamDeltaPayload,
+  TargetRoute,
+  WsUiEvent,
+} from "./types";
+
+type NavTab = "rooms" | "roster" | "harnesses" | "activity" | "settings";
+
+export const App: React.FC = () => {
+  const { t } = usePreferences();
+  const [activeTab, setActiveTab] = useState<NavTab>("rooms");
+  const [online, setOnline] = useState(false);
+  const [reconnecting, setReconnecting] = useState(true);
+  const [health, setHealth] = useState<HealthResponse | null>(null);
+  const [uptimeSecs, setUptimeSecs] = useState<number>(0);
+  const [paused, setPaused] = useState(false);
+
+  const [peers, setPeers] = useState<PeerStatusSummary[]>([]);
+  const [sessions, setSessions] = useState<SessionRef[]>([]);
+  const [rooms, setRooms] = useState<Room[]>([]);
+  const [selectedRoomId, setSelectedRoomId] = useState<string>("default");
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [deliveries, setDeliveries] = useState<DeliveryRecord[]>([]);
+  const [streamBuffers, setStreamBuffers] = useState<Record<string, StreamDeltaPayload>>({});
+  const [approvalAlerts, setApprovalAlerts] = useState<ApprovalBlockedPayload[]>([]);
+
+  const [togglingPause, setTogglingPause] = useState(false);
+  const selectedRoomRef = useRef(selectedRoomId);
+  selectedRoomRef.current = selectedRoomId;
+
+  const refreshAll = useCallback(async () => {
+    try {
+      const [h, st, rms, delivs] = await Promise.all([
+        api.healthz(),
+        api.status(),
+        api.listRooms(),
+        api.listDeliveries(),
+      ]);
+      setHealth(h);
+      setPaused(st.paused);
+      setUptimeSecs(st.uptime_secs);
+      setPeers(st.peers);
+      setRooms(rms);
+      setDeliveries(delivs);
+      setOnline(true);
+      setReconnecting(false);
+
+      const sessionLists = await Promise.all(
+        st.peers.map((p) => api.listPeerSessions(p.id).catch(() => [] as SessionRef[]))
+      );
+      setSessions(sessionLists.flat());
+
+      const targetRoom =
+        rms.some((r) => r.id === selectedRoomRef.current)
+          ? selectedRoomRef.current
+          : rms[0]?.id || selectedRoomRef.current;
+
+      if (targetRoom !== selectedRoomRef.current) {
+        setSelectedRoomId(targetRoom);
+      }
+      if (targetRoom) {
+        const msgs = await api.listRoomMessages(targetRoom).catch(() => [] as ChatMessage[]);
+        setMessages((prev) => {
+          const other = prev.filter((m) => m.room_id !== targetRoom);
+          return [...other, ...msgs];
+        });
+      }
+    } catch {
+      setOnline(false);
+      setReconnecting(true);
+    }
+  }, []);
+
+  // Load messages when user switches rooms
+  useEffect(() => {
+    if (!online || !selectedRoomId) return;
+    let cancelled = false;
+    api
+      .listRoomMessages(selectedRoomId)
+      .then((msgs) => {
+        if (cancelled) return;
+        setMessages((prev) => {
+          const other = prev.filter((m) => m.room_id !== selectedRoomId);
+          return [...other, ...msgs];
+        });
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [online, selectedRoomId]);
+
+  // Initialize daemon URLs, initial fetch, and WebSocket listener
+  useEffect(() => {
+    let disposed = false;
+    let ws: WebSocket | null = null;
+    let reconnectTimer: number | null = null;
+    let backoffMs = 1000;
+
+    const connectWs = () => {
+      if (disposed) return;
+      try {
+        ws = new WebSocket(getWsUrl());
+      } catch {
+        scheduleReconnect();
+        return;
+      }
+
+      ws.onopen = () => {
+        backoffMs = 1000;
+        setOnline(true);
+        setReconnecting(false);
+        void refreshAll();
+      };
+
+      ws.onmessage = (ev) => {
+        try {
+          const parsed = JSON.parse(String(ev.data)) as WsUiEvent;
+          switch (parsed.type) {
+            case "snapshot": {
+              const snap = parsed.payload;
+              setPaused(snap.paused);
+              setPeers(snap.peers);
+              setSessions(snap.sessions);
+              setRooms(snap.rooms);
+              setDeliveries(snap.deliveries);
+              if (snap.rooms.length > 0 && !snap.rooms.some((r) => r.id === selectedRoomRef.current)) {
+                setSelectedRoomId(snap.rooms[0].id);
+              }
+              break;
+            }
+            case "peer_updated": {
+              const peer = parsed.payload;
+              setPeers((prev) => {
+                const idx = prev.findIndex((p) => p.id === peer.id);
+                if (idx === -1) return [...prev, peer];
+                const next = [...prev];
+                next[idx] = peer;
+                return next;
+              });
+              break;
+            }
+            case "session_updated": {
+              const sess = parsed.payload;
+              setSessions((prev) => {
+                const idx = prev.findIndex(
+                  (s) => s.peer_id === sess.peer_id && s.session_id === sess.session_id
+                );
+                if (idx === -1) return [sess, ...prev];
+                const next = [...prev];
+                next[idx] = sess;
+                return next;
+              });
+              if (sess.run_state === "idle" || sess.run_state === "offline") {
+                const key = `${sess.peer_id}:${sess.session_id}`;
+                setStreamBuffers((prev) => {
+                  if (!(key in prev)) return prev;
+                  const next = { ...prev };
+                  delete next[key];
+                  return next;
+                });
+              }
+              break;
+            }
+            case "message_created": {
+              const msg = parsed.payload;
+              setMessages((prev) => {
+                if (prev.some((m) => m.id === msg.id)) return prev;
+                return [...prev, msg];
+              });
+              if (msg.from_session) {
+                const key = `${msg.from_peer}:${msg.from_session}`;
+                setStreamBuffers((prev) => {
+                  if (!(key in prev)) return prev;
+                  const next = { ...prev };
+                  delete next[key];
+                  return next;
+                });
+              }
+              setRooms((prev) => {
+                const existing = prev.find((r) => r.id === msg.room_id);
+                if (existing) {
+                  return prev.map((r) =>
+                    r.id === msg.room_id ? { ...r, updated_at: msg.created_at } : r
+                  );
+                }
+                return [
+                  {
+                    id: msg.room_id,
+                    title: msg.room_id,
+                    created_at: msg.created_at,
+                    updated_at: msg.created_at,
+                  },
+                  ...prev,
+                ];
+              });
+              break;
+            }
+            case "delivery_updated": {
+              const deliv = parsed.payload;
+              setDeliveries((prev) => {
+                const idx = prev.findIndex((d) => d.id === deliv.id);
+                if (idx === -1) return [deliv, ...prev];
+                const next = [...prev];
+                next[idx] = deliv;
+                return next;
+              });
+              break;
+            }
+            case "stream_delta": {
+              const delta = parsed.payload;
+              const key = `${delta.peer_id}:${delta.session_id}`;
+              setStreamBuffers((prev) => {
+                const existing = prev[key];
+                return {
+                  ...prev,
+                  [key]: {
+                    ...delta,
+                    delta: (existing?.delta ?? "") + delta.delta,
+                  },
+                };
+              });
+              break;
+            }
+            case "approval_blocked": {
+              setApprovalAlerts((prev) => [...prev.slice(-4), parsed.payload]);
+              break;
+            }
+            case "pause_changed": {
+              setPaused(parsed.payload.paused);
+              break;
+            }
+          }
+        } catch {
+          // Ignore malformed frame
+        }
+      };
+
+      ws.onclose = () => {
+        if (disposed) return;
+        setOnline(false);
+        setReconnecting(true);
+        scheduleReconnect();
+      };
+
+      ws.onerror = () => {
+        ws?.close();
+      };
+    };
+
+    const scheduleReconnect = () => {
+      if (disposed || reconnectTimer !== null) return;
+      reconnectTimer = window.setTimeout(() => {
+        reconnectTimer = null;
+        backoffMs = Math.min(5000, Math.round(backoffMs * 1.5));
+        connectWs();
+      }, backoffMs);
+    };
+
+    initDaemonUrls().then(() => {
+      if (disposed) return;
+      void refreshAll();
+      connectWs();
+    });
+
+    const pollInterval = window.setInterval(() => {
+      void refreshAll();
+    }, 10000);
+
+    return () => {
+      disposed = true;
+      window.clearInterval(pollInterval);
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      ws?.close();
+    };
+  }, [refreshAll]);
+
+  const peersOnlineCount = useMemo(
+    () => peers.filter((p) => p.online).length,
+    [peers]
+  );
+
+  const pendingDeliveriesCount = useMemo(
+    () =>
+      deliveries.filter(
+        (d) =>
+          d.status === "queued" ||
+          d.status === "waiting_idle" ||
+          d.status === "debouncing" ||
+          d.status === "dispatched"
+      ).length,
+    [deliveries]
+  );
+
+  const handleTogglePause = async () => {
+    setTogglingPause(true);
+    try {
+      const res = paused ? await api.resume() : await api.pause();
+      setPaused(res.paused);
+      await refreshAll();
+    } finally {
+      setTogglingPause(false);
+    }
+  };
+
+  const handleSendMessage = async (
+    roomId: string,
+    content: string,
+    targets: TargetRoute[]
+  ) => {
+    const res = await api.sendRoomMessage(roomId, {
+      from_peer: "human",
+      room_id: roomId,
+      targets,
+      content,
+    });
+    if (res.room_id && res.room_id !== selectedRoomId) {
+      setSelectedRoomId(res.room_id);
+    }
+    await refreshAll();
+  };
+
+  const handleSavePeer = async (peer: PeerProfile) => {
+    await api.updatePeer(peer.id, peer);
+    await refreshAll();
+  };
+
+  const handleDeletePeer = async (id: string) => {
+    await api.deletePeer(id);
+    await refreshAll();
+  };
+
+  const handleCancelDelivery = async (id: string) => {
+    await api.cancelDelivery(id);
+    await refreshAll();
+  };
+
+  const handleHideToTray = async () => {
+    if (!isTauriEnv()) return;
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      await invoke("hide_to_tray");
+    } catch {
+      // Ignore outside Tauri
+    }
+  };
+
+  const meta = t.app.tabs[activeTab];
+
+  return (
+    <div className="app-shell">
+      {/* Sidebar */}
+      <aside className="sidebar">
+        <div className="brand">
+          <div className="brand-mark" aria-hidden="true">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.3" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M3 10l5-4 5 4" />
+              <path d="M3 16l4-3 4 3" />
+              <path d="M11 19l4-3 5 3" />
+            </svg>
+          </div>
+          <div>
+            <div className="brand-title">Flock</div>
+            <div className="brand-sub">
+              {health?.version ? `v${health.version}` : t.app.brandFallbackSub}
+            </div>
+          </div>
+        </div>
+
+        <div className="nav-section-label">{t.app.navConsole}</div>
+        <nav className="nav-list">
+          <button
+            type="button"
+            className={`nav-item ${activeTab === "rooms" ? "active" : ""}`}
+            onClick={() => setActiveTab("rooms")}
+          >
+            <span className="nav-item-left">
+              <MessageSquare size={15} />
+              {t.app.tabs.rooms.nav}
+            </span>
+            <span className="nav-badge">{rooms.length}</span>
+          </button>
+
+          <button
+            type="button"
+            className={`nav-item ${activeTab === "roster" ? "active" : ""}`}
+            onClick={() => setActiveTab("roster")}
+          >
+            <span className="nav-item-left">
+              <Users size={15} />
+              {t.app.tabs.roster.nav}
+            </span>
+            <span className="nav-badge">{peers.length}</span>
+          </button>
+
+          <button
+            type="button"
+            className={`nav-item ${activeTab === "harnesses" ? "active" : ""}`}
+            onClick={() => setActiveTab("harnesses")}
+          >
+            <span className="nav-item-left">
+              <Plug size={15} />
+              {t.app.tabs.harnesses.nav}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            className={`nav-item ${activeTab === "activity" ? "active" : ""}`}
+            onClick={() => setActiveTab("activity")}
+          >
+            <span className="nav-item-left">
+              <Activity size={15} />
+              {t.app.tabs.activity.nav}
+            </span>
+            {pendingDeliveriesCount > 0 && (
+              <span className="nav-badge">{pendingDeliveriesCount}</span>
+            )}
+          </button>
+        </nav>
+
+        <div className="nav-section-label" style={{ marginTop: 12 }}>
+          {t.app.navPreferences}
+        </div>
+        <nav className="nav-list">
+          <button
+            type="button"
+            className={`nav-item ${activeTab === "settings" ? "active" : ""}`}
+            onClick={() => setActiveTab("settings")}
+          >
+            <span className="nav-item-left">
+              <Settings size={15} />
+              {t.app.tabs.settings.nav}
+            </span>
+          </button>
+        </nav>
+
+        <div className="sidebar-footer">
+          <div className="daemon-meta">
+            <div className="daemon-status-row">
+              <span className={`dot ${online ? (paused ? "amber" : "green") : "red"}`} />
+              <span>
+                {online
+                  ? paused
+                    ? t.app.daemonPaused
+                    : t.app.daemonOnline
+                  : t.app.daemonOffline}
+              </span>
+            </div>
+            {online && health && (
+              <div className="mono">
+                {fmt(t.app.daemonMeta, {
+                  pid: health.pid,
+                  uptime: formatUptime(uptimeSecs),
+                })}
+              </div>
+            )}
+          </div>
+
+          {isTauriEnv() && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              style={{ width: "100%" }}
+              onClick={() => void handleHideToTray()}
+            >
+              <Minimize2 size={12} />
+              {t.app.hideToMenuBar}
+            </button>
+          )}
+        </div>
+      </aside>
+
+      {/* Main Content Area */}
+      <div className="main-area">
+        <header className="topbar">
+          <div className="topbar-left">
+            <span className="topbar-title">{meta.title}</span>
+            <span className="topbar-sub">{meta.subtitle}</span>
+          </div>
+
+          <div className="topbar-right">
+            <span className="metric-pill">
+              <span className={`dot ${peersOnlineCount > 0 ? "green" : "gray"}`} />
+              {fmt(t.app.onlineCount, {
+                online: peersOnlineCount,
+                total: peers.length,
+              })}
+            </span>
+            <span className="metric-pill">
+              {fmt(t.app.queuedCount, { count: pendingDeliveriesCount })}
+            </span>
+            <button
+              type="button"
+              className={`btn btn-sm btn-kill ${paused ? "paused" : ""}`}
+              disabled={!online || togglingPause}
+              onClick={() => void handleTogglePause()}
+              title={t.app.killSwitchTooltip}
+            >
+              {paused ? <PlayCircle size={14} /> : <PauseCircle size={14} />}
+              {paused ? t.app.resumeDeliveries : t.app.pauseDeliveries}
+            </button>
+          </div>
+        </header>
+
+        {!online && (
+          <div className="banner offline" role="status">
+            <div className="banner-left">
+              <WifiOff size={15} />
+              <span>
+                <strong>
+                  {reconnecting ? t.app.connectingTitle : t.app.offlineTitle}
+                </strong>{" "}
+                — {t.app.offlineDescBefore}{" "}
+                <span className="mono">http://127.0.0.1:47200</span>.{" "}
+                {t.app.offlineDescMiddle}{" "}
+                <span className="mono">flock daemon</span>{" "}
+                {t.app.offlineDescAfter}
+              </span>
+            </div>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => void refreshAll()}
+            >
+              <RefreshCw size={12} />
+              {t.app.retry}
+            </button>
+          </div>
+        )}
+
+        {online && paused && (
+          <div className="banner paused" role="status">
+            <div className="banner-left">
+              <ShieldAlert size={15} />
+              <span>
+                <strong>{t.app.killSwitchBannerTitle}</strong>{" "}
+                {t.app.killSwitchBannerDesc}
+              </span>
+            </div>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => void handleTogglePause()}
+            >
+              {t.app.resumeNow}
+            </button>
+          </div>
+        )}
+
+        <main className="content-body">
+          {activeTab === "rooms" && (
+            <RoomsView
+              rooms={rooms}
+              selectedRoomId={selectedRoomId}
+              onSelectRoom={setSelectedRoomId}
+              messages={messages}
+              deliveries={deliveries}
+              peers={peers}
+              sessions={sessions}
+              streamBuffers={streamBuffers}
+              approvalAlerts={approvalAlerts}
+              paused={paused}
+              onSendMessage={handleSendMessage}
+            />
+          )}
+
+          {activeTab === "roster" && (
+            <RosterView
+              peers={peers}
+              onSavePeer={handleSavePeer}
+              onDeletePeer={handleDeletePeer}
+            />
+          )}
+
+          {activeTab === "harnesses" && <HarnessesView online={online} />}
+
+          {activeTab === "activity" && (
+            <ActivityView
+              sessions={sessions}
+              deliveries={deliveries}
+              onCancelDelivery={handleCancelDelivery}
+              onRefresh={refreshAll}
+            />
+          )}
+
+          {activeTab === "settings" && <SettingsView />}
+        </main>
+      </div>
+    </div>
+  );
+};

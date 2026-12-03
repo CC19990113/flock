@@ -1,0 +1,7 @@
+{
+  "mcpServers": {
+    "flock": {
+      "url": "http://127.0.0.1:47200/mcp?peer=antigravity"
+    }
+  }
+}

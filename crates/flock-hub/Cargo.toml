@@ -1,0 +1,28 @@
+[package]
+name = "flock-hub"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+flock-core = { path = "../flock-core" }
+flock-installer = { path = "../flock-installer" }
+flock-store = { path = "../flock-store" }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+axum = { workspace = true }
+chrono = { workspace = true }
+futures-util = { workspace = true }
+reqwest = { workspace = true }
+rmcp = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tower-http = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio-tungstenite = { workspace = true }
