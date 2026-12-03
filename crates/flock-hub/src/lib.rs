@@ -1,4 +1,5 @@
 pub mod antigravity;
+pub mod auth;
 pub mod error;
 pub mod mcp;
 pub mod queue;
@@ -11,12 +12,11 @@ use axum::{
     http::{header::ACCEPT, HeaderValue, Method},
     middleware::{self, Next},
     response::Response,
-    routing::{get, post, put},
+    routing::{get, patch, post, put},
     Router,
 };
 use std::sync::Arc;
 use tokio::net::TcpListener;
-use tower_http::cors::{Any, CorsLayer};
 
 pub use queue::spawn_queue_worker;
 pub use state::{HarnessManager, HubState, LiveHarnessManager};
@@ -49,10 +49,7 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         .route_service("/mcp", mcp_service)
         .layer(middleware::from_fn(normalize_mcp_accept_header));
 
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
+    let cors = auth::build_cors_layer();
 
     Router::new()
         .route("/healthz", get(routes::healthz))
@@ -65,12 +62,30 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         .route("/api/v1/peers/{id}/sessions", get(routes::list_peer_sessions))
         .route("/api/v1/rooms", get(routes::list_rooms))
         .route(
+            "/api/v1/rooms/{id}",
+            patch(routes::update_room).delete(routes::delete_room),
+        )
+        .route(
             "/api/v1/rooms/{id}/messages",
             get(routes::get_room_messages).post(routes::post_room_message),
         )
         .route("/api/v1/messages", post(routes::post_message))
+        .route("/api/v1/messages/search", get(routes::search_messages))
         .route("/api/v1/deliveries", get(routes::list_deliveries))
         .route("/api/v1/deliveries/{id}/cancel", post(routes::cancel_delivery))
+        .route("/api/v1/deliveries/{id}/retry", post(routes::retry_delivery))
+        .route("/api/v1/sessiongraph/query", post(routes::sessiongraph_query))
+        .route("/api/v1/sessiongraph/status", get(routes::sessiongraph_status))
+        .route("/api/v1/sessiongraph/setup", get(routes::sessiongraph_setup))
+        .route(
+            "/api/v1/sessiongraph/discover",
+            get(routes::sessiongraph_discover),
+        )
+        .route("/api/v1/sessiongraph/sync", post(routes::sessiongraph_sync))
+        .route(
+            "/api/v1/sessiongraph/sync-status",
+            get(routes::sessiongraph_sync_status),
+        )
         .route("/api/v1/control/pause", post(routes::control_pause))
         .route("/api/v1/control/resume", post(routes::control_resume))
         .route("/api/v1/harnesses", get(routes::harnesses_detect))
@@ -90,9 +105,14 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         )
         .route("/ws/adapter/{peer_id}", get(ws::ws_adapter_handler))
         .route("/ws/ui", get(ws::ws_ui_handler))
-        .with_state(state)
+        .with_state(Arc::clone(&state))
         .merge(mcp_router)
+        .layer(middleware::from_fn_with_state(
+            state,
+            auth::bearer_auth_middleware,
+        ))
         .layer(cors)
+        .layer(middleware::from_fn(auth::host_origin_middleware))
 }
 
 pub async fn serve(listener: TcpListener, state: Arc<HubState>) -> std::io::Result<()> {

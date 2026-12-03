@@ -994,3 +994,814 @@ async fn test_room_affinity_routes_reply_to_origin_waiter() {
     assert_eq!(wait_res["timed_out"], false);
     assert_eq!(wait_res["messages"][0]["content"], "pong back to origin");
 }
+
+async fn start_hub_with_state(state: Arc<HubState>) -> String {
+    spawn_queue_worker(Arc::clone(&state));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = build_router(state);
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    format!("127.0.0.1:{}", addr.port())
+}
+
+#[tokio::test]
+async fn test_auth_bearer_host_origin_and_cors() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = FlockStore::open(dir.path()).unwrap();
+    let token = "test-secret-token-64chars".to_string();
+    let state = HubState::with_auth_token(store, Some(token.clone()));
+    let addr = start_hub_with_state(state).await;
+
+    let http = reqwest::Client::new();
+
+    // 1. GET /healthz requires no auth token
+    let hz = http
+        .get(format!("http://{addr}/healthz"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(hz.status().as_u16(), 200);
+
+    // 2. Protected route rejects missing or wrong token
+    let unauth = http
+        .get(format!("http://{addr}/api/v1/status"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status().as_u16(), 401);
+
+    let wrong = http
+        .get(format!("http://{addr}/api/v1/status"))
+        .bearer_auth("wrong-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong.status().as_u16(), 401);
+
+    // 3. Bearer header and ?token= query succeed
+    let ok_hdr = http
+        .get(format!("http://{addr}/api/v1/status"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_hdr.status().as_u16(), 200);
+
+    let ok_q = http
+        .get(format!("http://{addr}/api/v1/status?token={token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_q.status().as_u16(), 200);
+
+    // 4. Disallowed Origin is rejected with 403
+    let evil_origin = http
+        .get(format!("http://{addr}/api/v1/status"))
+        .bearer_auth(&token)
+        .header("Origin", "https://evil.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(evil_origin.status().as_u16(), 403);
+
+    // 5. Allowed Tauri & localhost Origins succeed with matching Access-Control-Allow-Origin
+    for allowed_origin in [
+        "tauri://localhost",
+        "https://tauri.localhost",
+        "http://127.0.0.1:1420",
+        "http://localhost:5173",
+    ] {
+        let resp = http
+            .get(format!("http://{addr}/api/v1/status"))
+            .bearer_auth(&token)
+            .header("Origin", allowed_origin)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "origin {allowed_origin} should succeed");
+        assert_eq!(
+            resp.headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some(allowed_origin)
+        );
+    }
+
+    // 6. CORS preflight OPTIONS does not require bearer token for allowed origin
+    let preflight = http
+        .request(reqwest::Method::OPTIONS, format!("http://{addr}/api/v1/rooms"))
+        .header("Origin", "http://localhost:1420")
+        .header("Access-Control-Request-Method", "PATCH")
+        .send()
+        .await
+        .unwrap();
+    assert!(preflight.status().is_success());
+    assert_eq!(
+        preflight
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("http://localhost:1420")
+    );
+
+    // 7. Disallowed Host header is rejected with 403 (DNS rebinding guard)
+    let mut stream = tokio::net::TcpStream::connect(&addr).await.unwrap();
+    stream
+        .write_all(b"GET /healthz HTTP/1.1\r\nHost: evil.attacker.test:47200\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut raw_resp = String::new();
+    stream.read_to_string(&mut raw_resp).await.unwrap();
+    assert!(
+        raw_resp.starts_with("HTTP/1.1 403"),
+        "expected 403 for evil Host header, got: {raw_resp}"
+    );
+}
+
+#[tokio::test]
+async fn test_ws_sessions_batch_snapshot_cap_and_filtered_sessions_api() {
+    use flock_core::WsUiEvent;
+
+    let (addr, state, _dir) = start_test_hub().await;
+
+    // Seed 65 sessions for dsh
+    for i in 1..=65i64 {
+        state
+            .store
+            .upsert_session(&SessionRef {
+                peer_id: "dsh".to_string(),
+                session_id: format!("sess-{i:03}"),
+                title: Some(if i == 64 {
+                    "Needle Alpha".to_string()
+                } else {
+                    format!("Session {i}")
+                }),
+                workspace_path: Some(if i % 2 == 0 {
+                    "/work/flock".to_string()
+                } else {
+                    "/work/other".to_string()
+                }),
+                run_state: if i % 3 == 0 {
+                    RunState::Busy
+                } else {
+                    RunState::Idle
+                },
+                updated_at: 1_000 + i,
+                summary: None,
+            })
+            .unwrap();
+    }
+
+    // Connect /ws/ui -> initial Snapshot must cap sessions to top 50 recent per peer
+    let (ws_ui, _) = connect_async(format!("ws://{addr}/ws/ui")).await.unwrap();
+    let (_ui_write, mut ui_read) = ws_ui.split();
+
+    let first_txt = match ui_read.next().await.unwrap().unwrap() {
+        WsMsg::Text(t) => t,
+        other => panic!("expected text snapshot, got {other:?}"),
+    };
+    let snap_ev: WsUiEvent = serde_json::from_str(&first_txt).unwrap();
+    match snap_ev {
+        WsUiEvent::Snapshot(snap) => {
+            let dsh_count = snap.sessions.iter().filter(|s| s.peer_id == "dsh").count();
+            assert_eq!(dsh_count, 50, "snapshot should cap to top 50 per peer");
+            assert!(snap.sessions.iter().any(|s| s.session_id == "sess-065"));
+            assert!(!snap.sessions.iter().any(|s| s.session_id == "sess-001"));
+        }
+        other => panic!("expected Snapshot, got {other:?}"),
+    }
+
+    // Send 80-session SessionsSnapshot on /ws/adapter/dsh -> /ws/ui receives ONE SessionsBatch event
+    let (ws_tx, _) = connect_mock_adapter(&format!("ws://{addr}/ws/adapter/dsh")).await;
+    let batch_sessions: Vec<SessionRef> = (1..=80i64)
+        .map(|i| SessionRef {
+            peer_id: "dsh".to_string(),
+            session_id: format!("batch-{i:03}"),
+            title: Some(format!("Batch {i}")),
+            workspace_path: Some("/work/flock".to_string()),
+            run_state: RunState::Idle,
+            updated_at: 2_000 + i,
+            summary: None,
+        })
+        .collect();
+    ws_tx
+        .send(WsAdapterMessage::SessionsSnapshot {
+            peer_id: "dsh".to_string(),
+            sessions: batch_sessions,
+        })
+        .await
+        .unwrap();
+
+    let mut saw_batch = false;
+    let mut individual_session_updates = 0usize;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(200), ui_read.next()).await {
+            Ok(Some(Ok(WsMsg::Text(txt)))) => {
+                if let Ok(ev) = serde_json::from_str::<WsUiEvent>(&txt) {
+                    match ev {
+                        WsUiEvent::SessionsBatch(b) => {
+                            assert_eq!(b.peer_id, "dsh");
+                            assert_eq!(b.sessions.len(), 80);
+                            saw_batch = true;
+                        }
+                        WsUiEvent::SessionUpdated(_) => {
+                            individual_session_updates += 1;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {
+                if saw_batch {
+                    break;
+                }
+            }
+        }
+    }
+    assert!(saw_batch, "expected single SessionsBatch event on /ws/ui");
+    assert_eq!(
+        individual_session_updates, 0,
+        "must not emit per-session SessionUpdated fanout on SessionsSnapshot"
+    );
+
+    // Filtered & paginated GET /api/v1/peers/dsh/sessions
+    let http = reqwest::Client::new();
+    let resp: Value = http
+        .get(format!(
+            "http://{addr}/api/v1/peers/dsh/sessions?workspace_path=flock&query=batch-07&limit=5&offset=0"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sess_arr = resp["sessions"].as_array().unwrap();
+    assert_eq!(sess_arr.len(), 5);
+    assert_eq!(sess_arr[0]["session_id"], "batch-079");
+}
+
+#[tokio::test]
+async fn test_delivery_retry_backoff_and_manual_retry() {
+    let (addr, state, _dir) = start_test_hub().await;
+    let mut dsh = state.store.get_peer("dsh").unwrap().unwrap();
+    dsh.permissions.debounce_ms = 20;
+    dsh.permissions.max_retries = 3;
+    dsh.permissions.retry_backoff_ms = 80;
+    state.store.upsert_peer(&dsh).unwrap();
+
+    // Connect adapter that ALWAYS rejects inject_prompt
+    let (ws_stream, _) = connect_async(format!("ws://{addr}/ws/adapter/dsh"))
+        .await
+        .unwrap();
+    let (mut write, mut read) = ws_stream.split();
+    let (out_tx, mut out_rx) = mpsc::channel::<WsAdapterMessage>(32);
+    let attempts_seen = Arc::new(StdMutex::new(0usize));
+    let attempts_clone = Arc::clone(&attempts_seen);
+    let out_tx_clone = out_tx.clone();
+
+    tokio::spawn(async move {
+        while let Some(msg) = out_rx.recv().await {
+            let txt = serde_json::to_string(&msg).unwrap();
+            if write.send(WsMsg::Text(txt.into())).await.is_err() {
+                break;
+            }
+        }
+    });
+    tokio::spawn(async move {
+        while let Some(Ok(WsMsg::Text(txt))) = read.next().await {
+            if let Ok(WsAdapterMessage::RpcRequest { id, method, .. }) =
+                serde_json::from_str::<WsAdapterMessage>(&txt)
+            {
+                if method == "inject_prompt" {
+                    *attempts_clone.lock().unwrap() += 1;
+                    let _ = out_tx_clone
+                        .send(WsAdapterMessage::RpcResponse {
+                            id,
+                            ok: false,
+                            result: None,
+                            error: Some("transient error".to_string()),
+                        })
+                        .await;
+                }
+            }
+        }
+    });
+
+    out_tx
+        .send(WsAdapterMessage::SessionsSnapshot {
+            peer_id: "dsh".to_string(),
+            sessions: vec![SessionRef {
+                peer_id: "dsh".to_string(),
+                session_id: "sess-retry".to_string(),
+                title: None,
+                workspace_path: None,
+                run_state: RunState::Idle,
+                updated_at: now_unix_secs(),
+                summary: None,
+            }],
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let http = reqwest::Client::new();
+    let send_resp: SendMessageResponse = http
+        .post(format!("http://{addr}/api/v1/messages"))
+        .json(&SendMessageRequest {
+            from_peer: Some("human".to_string()),
+            from_session: None,
+            room_id: None,
+            targets: vec![TargetRoute {
+                peer_id: "dsh".to_string(),
+                session_strategy: SessionStrategy::Existing {
+                    session_id: "sess-retry".to_string(),
+                },
+            }],
+            content: "retry test".to_string(),
+            reply_to: None,
+            attachments: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let del_id = send_resp.deliveries[0].id.clone();
+
+    // Wait for 3 attempts with backoff (80ms + 160ms + debounces)
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    let mut final_del = None;
+    while tokio::time::Instant::now() < deadline {
+        let d = state.store.get_delivery(&del_id).unwrap().unwrap();
+        if d.status == DeliveryStatus::Failed {
+            final_del = Some(d);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let final_del = final_del.expect("delivery should become Failed after max_retries=3");
+    assert_eq!(final_del.attempts, 3);
+    assert_eq!(*attempts_seen.lock().unwrap(), 3);
+    assert!(final_del.last_error.as_deref().unwrap_or("").contains("transient error"));
+
+    // Pause deliveries, then manually retry via POST /api/v1/deliveries/{id}/retry
+    http.post(format!("http://{addr}/api/v1/control/pause"))
+        .send()
+        .await
+        .unwrap();
+    let retried: DeliveryRecord = http
+        .post(format!("http://{addr}/api/v1/deliveries/{del_id}/retry"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(retried.status, DeliveryStatus::Queued);
+    assert_eq!(retried.last_error, None);
+    assert_eq!(retried.next_retry_at, None);
+}
+
+#[tokio::test]
+async fn test_room_update_delete_and_message_search() {
+    use flock_core::{MessageSearchHit, Room, WsUiEvent};
+
+    let (addr, _state, _dir) = start_test_hub().await;
+    let http = reqwest::Client::new();
+
+    // Connect /ws/ui to verify RoomUpdated and RoomDeleted events
+    let (ws_ui, _) = connect_async(format!("ws://{addr}/ws/ui")).await.unwrap();
+    let (_ui_write, mut ui_read) = ws_ui.split();
+    let _ = ui_read.next().await; // consume Snapshot
+
+    // Create two rooms with messages
+    let r1: SendMessageResponse = http
+        .post(format!("http://{addr}/api/v1/messages"))
+        .json(&SendMessageRequest {
+            from_peer: Some("human".to_string()),
+            from_session: None,
+            room_id: Some("room-search-1".to_string()),
+            targets: vec![TargetRoute {
+                peer_id: "antigravity".to_string(),
+                session_strategy: SessionStrategy::Auto,
+            }],
+            content: "请优化广告投放预算分配".to_string(),
+            reply_to: None,
+            attachments: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r1.room_id, "room-search-1");
+
+    http.post(format!("http://{addr}/api/v1/messages"))
+        .json(&SendMessageRequest {
+            from_peer: Some("human".to_string()),
+            from_session: None,
+            room_id: Some("room-search-2".to_string()),
+            targets: vec![TargetRoute {
+                peer_id: "antigravity".to_string(),
+                session_strategy: SessionStrategy::Auto,
+            }],
+            content: "Run search benchmark suite".to_string(),
+            reply_to: None,
+            attachments: None,
+        })
+        .send()
+        .await
+        .unwrap();
+
+    // Search CJK messages
+    let cjk_hits: Vec<MessageSearchHit> = http
+        .get(format!(
+            "http://{addr}/api/v1/messages/search?q={}",
+            "广告投放"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cjk_hits.len(), 1);
+    assert_eq!(cjk_hits[0].message.room_id, "room-search-1");
+    assert!(cjk_hits[0].snippet.contains("广告投放"));
+
+    // Search filtered by room_id
+    let en_hits: Vec<MessageSearchHit> = http
+        .get(format!(
+            "http://{addr}/api/v1/messages/search?q=benchmark&room_id=room-search-2&limit=10"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(en_hits.len(), 1);
+    assert_eq!(en_hits[0].message.room_id, "room-search-2");
+
+    // PATCH /api/v1/rooms/{id}
+    let updated_room: Room = http
+        .patch(format!("http://{addr}/api/v1/rooms/room-search-1"))
+        .json(&json!({ "title": "广告投放专室", "archived": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(updated_room.title, "广告投放专室");
+    assert!(updated_room.archived);
+
+    // DELETE /api/v1/rooms/{id}
+    let del_resp: Value = http
+        .delete(format!("http://{addr}/api/v1/rooms/room-search-1"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(del_resp["deleted"], true);
+
+    let after_del = http
+        .get(format!("http://{addr}/api/v1/rooms/room-search-1/messages"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_del.status().as_u16(), 404);
+
+    // Verify RoomUpdated & RoomDeleted reached /ws/ui
+    let mut saw_updated = false;
+    let mut saw_deleted = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline && !(saw_updated && saw_deleted) {
+        if let Ok(Some(Ok(WsMsg::Text(txt)))) =
+            tokio::time::timeout(Duration::from_millis(200), ui_read.next()).await
+        {
+            if let Ok(ev) = serde_json::from_str::<WsUiEvent>(&txt) {
+                match ev {
+                    WsUiEvent::RoomUpdated(r) if r.id == "room-search-1" => saw_updated = true,
+                    WsUiEvent::RoomDeleted(d) if d.id == "room-search-1" => saw_deleted = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert!(saw_updated, "expected RoomUpdated broadcast");
+    assert!(saw_deleted, "expected RoomDeleted broadcast");
+}
+
+#[tokio::test]
+async fn test_sessiongraph_rest_and_mcp_tool() {
+    use flock_sessiongraph::{SessionGraphConfig, SessionGraphEngine};
+
+    let dir = tempfile::tempdir().unwrap();
+    let claude_root = dir.path().join("claude_projects");
+    let proj_dir = claude_root.join("-Users-dev-flock");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    std::fs::write(
+        proj_dir.join("sg-test-1.jsonl"),
+        [
+            r#"{"type":"user","cwd":"/Users/dev/flock","sessionId":"sg-test-1","timestamp":"2026-12-03T12:00:00Z","message":{"role":"user","content":"跨端 SessionGraph 检索测试"}}"#,
+            r#"{"type":"assistant","cwd":"/Users/dev/flock","sessionId":"sg-test-1","timestamp":"2026-12-03T12:00:05Z","message":{"role":"assistant","content":[{"type":"text","text":"已完成索引与搜索集成。"}]}}"#,
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+
+    let mut cfg = SessionGraphConfig::isolated(dir.path().join("sessiongraph.db"));
+    cfg.claude_root = Some(claude_root);
+    let engine = Arc::new(SessionGraphEngine::new(cfg));
+
+    let store = FlockStore::open(dir.path()).unwrap();
+    let state = HubState::with_sessiongraph(store, engine);
+    let addr = start_hub_with_state(state).await;
+
+    let http = reqwest::Client::new();
+
+    // 1. GET /api/v1/sessiongraph/status (before indexing)
+    let st_before: Value = http
+        .get(format!("http://{addr}/api/v1/sessiongraph/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st_before["indexed"], false);
+
+    // 2. POST /api/v1/sessiongraph/query (index)
+    let idx_res: Value = http
+        .post(format!("http://{addr}/api/v1/sessiongraph/query"))
+        .json(&json!({ "operation": "index", "force": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(idx_res["operation"], "index");
+    assert_eq!(idx_res["sessions"], 1);
+
+    // 3. POST /api/v1/sessiongraph/query (search)
+    let search_res: Value = http
+        .post(format!("http://{addr}/api/v1/sessiongraph/query"))
+        .json(&json!({ "query": "检索测试", "limit": 5 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(search_res["operation"], "search");
+    assert_eq!(search_res["total"], 1);
+
+    // 4. MCP flock_sessiongraph tool + flock_list_sessions filter
+    let mcp_url = format!("http://{addr}/mcp?peer=antigravity");
+    let init_resp = http
+        .post(&mcp_url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "sg-test", "version": "0.1.0" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    let session_id = init_resp
+        .headers()
+        .get("mcp-session-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    http.post(&mcp_url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Mcp-Session-Id", &session_id)
+        .json(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
+        .send()
+        .await
+        .unwrap();
+
+    let list_resp = http
+        .post(&mcp_url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Mcp-Session-Id", &session_id)
+        .json(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }))
+        .send()
+        .await
+        .unwrap();
+    let list_body = parse_mcp_json_or_sse(list_resp).await;
+    let tool_names: Vec<&str> = list_body["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(tool_names.contains(&"flock_sessiongraph"));
+
+    let sg_mcp_resp = http
+        .post(&mcp_url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Mcp-Session-Id", &session_id)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "flock_sessiongraph",
+                "arguments": {
+                    "operation": "search",
+                    "query": "索引与搜索",
+                    "source": "claude",
+                    "limit": 5
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    let sg_mcp_body = parse_mcp_json_or_sse(sg_mcp_resp).await;
+    let sg_text = sg_mcp_body["result"]["content"][0]["text"].as_str().unwrap();
+    let sg_json: Value = serde_json::from_str(sg_text).unwrap();
+    assert_eq!(sg_json["total"], 1);
+    assert_eq!(sg_json["hits"][0]["sessionId"], "sg-test-1");
+}
+
+#[tokio::test]
+async fn test_sessiongraph_first_run_gate_discover_and_streaming_sync() {
+    use flock_core::{SessionGraphSetupResponse, SessionGraphSourceDiscovery, WsUiEvent};
+    use flock_sessiongraph::{SessionGraphConfig, SessionGraphEngine};
+
+    let dir = tempfile::tempdir().unwrap();
+    let claude_root = dir.path().join("claude_projects");
+    let proj_dir = claude_root.join("-Users-dev-flock");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    std::fs::write(
+        proj_dir.join("sg-sync-1.jsonl"),
+        [
+            r#"{"type":"user","cwd":"/Users/dev/flock","sessionId":"sg-sync-1","timestamp":"2026-12-03T12:00:00Z","message":{"role":"user","content":"流式索引同步测试"}}"#,
+            r#"{"type":"assistant","cwd":"/Users/dev/flock","sessionId":"sg-sync-1","timestamp":"2026-12-03T12:00:05Z","message":{"role":"assistant","content":[{"type":"text","text":"已完成首次向导同步。"}]}}"#,
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+
+    let sg_db_path = dir.path().join("sessiongraph.db");
+    let sg_cfg_path = dir.path().join("sessiongraph.json");
+    let mut cfg = SessionGraphConfig::isolated(sg_db_path.clone());
+    cfg.claude_root = Some(claude_root);
+    let engine = Arc::new(SessionGraphEngine::new(cfg));
+
+    let store = FlockStore::open(dir.path()).unwrap();
+    let state = HubState::with_options(
+        store,
+        None,
+        engine,
+        sg_cfg_path.clone(),
+        Arc::new(flock_hub::LiveHarnessManager),
+    );
+
+    // 1. Uninitialized boot MUST NOT auto-index
+    state.spawn_background_index();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        !sg_db_path.exists(),
+        "spawn_background_index must NOT create index DB before first-run setup"
+    );
+
+    let addr = start_hub_with_state(Arc::clone(&state)).await;
+    let http = reqwest::Client::new();
+
+    // 2. GET /api/v1/sessiongraph/setup -> initialized: false
+    let setup_before: SessionGraphSetupResponse = http
+        .get(format!("http://{addr}/api/v1/sessiongraph/setup"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!setup_before.initialized);
+    assert!(setup_before.enabled_sources.is_empty());
+    assert!(!setup_before.syncing);
+
+    // 3. GET /api/v1/sessiongraph/discover -> all 5 sources, claude available with 1 session
+    let discover_val: Value = http
+        .get(format!("http://{addr}/api/v1/sessiongraph/discover"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sources: Vec<SessionGraphSourceDiscovery> =
+        serde_json::from_value(discover_val["sources"].clone()).unwrap();
+    assert_eq!(sources.len(), 5);
+    let claude_info = sources.iter().find(|s| s.source == "claude").unwrap();
+    assert!(claude_info.available);
+    assert_eq!(claude_info.session_count, 1);
+    assert!(claude_info.total_bytes > 0);
+    assert!(!sg_db_path.exists(), "discover must be strictly read-only");
+
+    // 4. Empty sources rejected with 400
+    let bad_sync = http
+        .post(format!("http://{addr}/api/v1/sessiongraph/sync"))
+        .json(&json!({ "sources": [], "force": false, "save_setup": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_sync.status().as_u16(), 400);
+
+    // 5. Connect /ws/ui and trigger POST /api/v1/sessiongraph/sync
+    let (ws_ui, _) = connect_async(format!("ws://{addr}/ws/ui")).await.unwrap();
+    let (_ui_write, mut ui_read) = ws_ui.split();
+    let _ = ui_read.next().await; // consume Snapshot
+
+    let sync_resp: Value = http
+        .post(format!("http://{addr}/api/v1/sessiongraph/sync"))
+        .json(&json!({ "sources": ["claude"], "force": true, "save_setup": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sync_resp["started"], true);
+    let run_id = sync_resp["run_id"].as_str().unwrap().to_string();
+    assert!(run_id.starts_with("sg-"));
+
+    let mut saw_done = false;
+    let mut done_report = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && !saw_done {
+        if let Ok(Some(Ok(WsMsg::Text(txt)))) =
+            tokio::time::timeout(Duration::from_millis(250), ui_read.next()).await
+        {
+            if let Ok(WsUiEvent::SessionGraphProgress(prog)) = serde_json::from_str::<WsUiEvent>(&txt)
+            {
+                assert_eq!(prog.run_id, run_id);
+                if prog.phase == "done" {
+                    saw_done = true;
+                    done_report = prog.report;
+                }
+            }
+        }
+    }
+    assert!(saw_done, "expected SessionGraphProgress phase=done over /ws/ui");
+    let report = done_report.expect("done event should carry report");
+    assert_eq!(report["sessions"], 1);
+
+    // 6. Setup config saved and /setup + /sync-status reflect initialized state
+    assert!(sg_cfg_path.is_file());
+    let setup_after: SessionGraphSetupResponse = http
+        .get(format!("http://{addr}/api/v1/sessiongraph/setup"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(setup_after.initialized);
+    assert_eq!(setup_after.enabled_sources, vec!["claude".to_string()]);
+    assert!(!setup_after.syncing);
+    assert_eq!(
+        setup_after.progress.as_ref().map(|p| p.phase.as_str()),
+        Some("done")
+    );
+
+    let sync_status: Value = http
+        .get(format!("http://{addr}/api/v1/sessiongraph/sync-status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sync_status["syncing"], false);
+    assert_eq!(sync_status["progress"]["phase"], "done");
+}

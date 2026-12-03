@@ -1,9 +1,10 @@
 use crate::queue::validate_and_enqueue;
 use crate::state::HubState;
 use flock_core::{
-    now_unix_secs, Attachment, RunState, SendMessageRequest, SessionRef, SessionStrategy,
-    TargetRoute, WsUiEvent,
+    now_unix_secs, Attachment, FlockError, RunState, SendMessageRequest, SessionFilter,
+    SessionRef, SessionStrategy, TargetRoute, WsUiEvent,
 };
+use flock_sessiongraph::{IndexRequest, SessionGraphError, SessionGraphQuery};
 use axum::http;
 use rmcp::{
     handler::server::wrapper::Parameters,
@@ -81,10 +82,91 @@ fn map_flock_err(err: flock_core::FlockError) -> ErrorData {
     }
 }
 
+fn map_sg_err(err: SessionGraphError) -> ErrorData {
+    match err {
+        SessionGraphError::InvalidRequest(msg) | SessionGraphError::NotFound(msg) => {
+            ErrorData::invalid_params(msg, None)
+        }
+        SessionGraphError::Corrupt(msg) | SessionGraphError::Io(msg) => {
+            ErrorData::internal_error(msg, None)
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ListSessionsParams {
     /// Target peer ID (e.g. "dsh" or "antigravity").
     pub peer_id: String,
+    /// Optional workspace path substring filter.
+    #[serde(default)]
+    pub workspace_path: Option<String>,
+    /// Optional case-insensitive query across title, summary, session_id, and workspace_path.
+    #[serde(default)]
+    pub query: Option<String>,
+    /// Optional run state filter ("idle", "busy", "waiting_approval", or "offline").
+    #[serde(default)]
+    pub run_state: Option<String>,
+    /// Maximum sessions to return (default 25, max 200).
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// Pagination offset (default 0).
+    #[serde(default)]
+    pub offset: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SessionGraphParams {
+    /// Operation: "search" (default), "session", "event", "trace", "timeline", "workspaces", "status", "touched", or "index".
+    #[serde(default)]
+    pub operation: Option<String>,
+    /// Search query string (Chinese bigrams + BM25).
+    #[serde(default)]
+    pub query: Option<String>,
+    /// Session ID or prefix.
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// Workspace path filter.
+    #[serde(default)]
+    pub workspace: Option<String>,
+    /// Source filter ("dsh", "codex", "antigravity", "claude", "flock_rooms").
+    #[serde(default)]
+    pub source: Option<String>,
+    /// Lower bound timestamp in Unix ms.
+    #[serde(default, alias = "since")]
+    pub after: Option<i64>,
+    /// Upper bound timestamp in Unix ms.
+    #[serde(default, alias = "until")]
+    pub before: Option<i64>,
+    /// Entry kind filter (e.g. ["user", "assistant", "tool", "title"]).
+    #[serde(default)]
+    pub kinds: Option<Vec<String>>,
+    /// Maximum results to return.
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// Pagination offset.
+    #[serde(default)]
+    pub offset: Option<usize>,
+    /// Deduplicate search hits by session.
+    #[serde(default)]
+    pub dedupe_by_session: Option<bool>,
+    /// Event sequence number (for "event" and "trace").
+    #[serde(default)]
+    pub seq: Option<i64>,
+    /// Context entries before seq (for "event").
+    #[serde(default)]
+    pub window_before: Option<usize>,
+    /// Context entries after seq (for "event").
+    #[serde(default)]
+    pub window_after: Option<usize>,
+    /// Lineage depth (for "timeline").
+    #[serde(default)]
+    pub depth: Option<usize>,
+    /// Max snippet length in UTF-16 code units.
+    #[serde(default)]
+    pub max_snippet_chars: Option<usize>,
+    /// Force full index rebuild (for "index").
+    #[serde(default)]
+    pub force: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -174,15 +256,47 @@ impl FlockMcpServer {
         }))
     }
 
-    #[tool(description = "List known sessions/conversations and their Idle/Busy state for a given Flock peer.")]
+    #[tool(description = "List known sessions/conversations and their Idle/Busy state for a given Flock peer, with optional workspace_path, query, run_state, limit, and offset filters.")]
     pub async fn flock_list_sessions(
         &self,
         Parameters(params): Parameters<ListSessionsParams>,
     ) -> Result<CallToolResult, ErrorData> {
+        self.state
+            .store
+            .get_peer(&params.peer_id)
+            .map_err(map_flock_err)?
+            .ok_or_else(|| {
+                map_flock_err(FlockError::NotFound(format!(
+                    "unknown peer '{}'",
+                    params.peer_id
+                )))
+            })?;
+
+        let run_state = match params.run_state.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            None => None,
+            Some(raw) => {
+                let parsed: RunState =
+                    serde_json::from_value(Value::String(raw.to_string())).map_err(|_| {
+                        ErrorData::invalid_params(
+                            format!("invalid run_state '{raw}'; expected idle|busy|waiting_approval|offline"),
+                            None,
+                        )
+                    })?;
+                Some(parsed)
+            }
+        };
+
+        let filter = SessionFilter {
+            workspace_path: params.workspace_path,
+            query: params.query,
+            run_state,
+            limit: Some(params.limit.unwrap_or(25).clamp(1, 200)),
+            offset: params.offset,
+        };
         let sessions = self
             .state
-            .list_sessions_for_peer(&params.peer_id)
-            .await
+            .store
+            .list_sessions_filtered(Some(&params.peer_id), &filter)
             .map_err(map_flock_err)?;
         json_result(json!({
             "peer_id": params.peer_id,
@@ -315,10 +429,78 @@ impl FlockMcpServer {
             "session": stored,
         }))
     }
+
+    #[tool(description = "Query or index the cross-harness SessionGraph (DSH, Codex, Antigravity, Claude, Flock rooms). Supports operations: search (default), session, event, trace, timeline, workspaces, status, touched, index.")]
+    pub async fn flock_sessiongraph(
+        &self,
+        Parameters(params): Parameters<SessionGraphParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let req = SessionGraphQuery {
+            operation: params.operation,
+            query: params.query,
+            session_id: params.session_id,
+            seq: params.seq,
+            limit: params.limit,
+            offset: params.offset,
+            window_before: params.window_before,
+            window_after: params.window_after,
+            depth: params.depth,
+            workspace: params.workspace,
+            source: params.source,
+            since: params.after,
+            until: params.before,
+            kinds: params.kinds,
+            dedupe_by_session: params.dedupe_by_session,
+            max_snippet_chars: params.max_snippet_chars,
+            force: params.force,
+        };
+        let sg = Arc::clone(&self.state.sessiongraph);
+        let is_index_without_source = req
+            .operation
+            .as_deref()
+            .map(str::trim)
+            == Some("index")
+            && req
+                .source
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none();
+
+        if is_index_without_source {
+            let cfg = self.state.load_sessiongraph_user_config();
+            if cfg.initialized && !cfg.enabled_sources.is_empty() {
+                let res = tokio::task::spawn_blocking(move || -> std::result::Result<Value, SessionGraphError> {
+                    let report = sg.index(IndexRequest {
+                        force: req.force.unwrap_or(false),
+                        workspace_filter: req.workspace,
+                        session_filter: req.session_id,
+                        sources: Some(cfg.enabled_sources),
+                    })?;
+                    let mut val = serde_json::to_value(&report)
+                        .map_err(|e| SessionGraphError::Io(format!("serialize index report: {e}")))?;
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("operation".to_owned(), Value::String("index".to_owned()));
+                    }
+                    Ok(val)
+                })
+                .await
+                .map_err(|e| ErrorData::internal_error(format!("sessiongraph task failed: {e}"), None))?
+                .map_err(map_sg_err)?;
+                return json_result(res);
+            }
+        }
+
+        let res = tokio::task::spawn_blocking(move || sg.query(req))
+            .await
+            .map_err(|e| ErrorData::internal_error(format!("sessiongraph task failed: {e}"), None))?
+            .map_err(map_sg_err)?;
+        json_result(res)
+    }
 }
 
 #[tool_handler(
     name = "flock",
-    instructions = "Flock multi-harness communication hub. Use flock_roster, flock_list_sessions, flock_send, flock_room_history, and flock_report_status to collaborate across harnesses."
+    instructions = "Flock multi-harness communication hub. Use flock_roster, flock_list_sessions, flock_send, flock_room_history, flock_report_status, and flock_sessiongraph to collaborate across harnesses and search indexed session history."
 )]
 impl rmcp::ServerHandler for FlockMcpServer {}

@@ -219,6 +219,7 @@ pub async fn validate_and_enqueue(
             attempts: 0,
             last_error: None,
             debounce_until: None,
+            next_retry_at: None,
             created_at: now_ms,
             updated_at: now_ms,
             delivered_at: None,
@@ -385,10 +386,18 @@ pub async fn run_queue_tick(state: &Arc<HubState>) -> Result<Option<Instant>> {
     refresh_antigravity_states(state, &pending).await;
 
     let now_ms = now_unix_ms();
+    let mut earliest_deadline_ms: Option<i64> = None;
 
     // Group by (target_peer, session_key)
     let mut groups: BTreeMap<(String, String), Vec<DeliveryRecord>> = BTreeMap::new();
     for mut d in pending {
+        if let Some(retry_at) = d.next_retry_at {
+            if retry_at > now_ms {
+                earliest_deadline_ms =
+                    Some(earliest_deadline_ms.map_or(retry_at, |m| m.min(retry_at)));
+                continue;
+            }
+        }
         if d.target_session.is_none() && matches!(d.session_strategy, SessionStrategy::Auto) {
             if let Ok(Some(peer)) = state.store.get_peer(&d.target_peer) {
                 let reply_to = state
@@ -431,8 +440,6 @@ pub async fn run_queue_tick(state: &Arc<HubState>) -> Result<Option<Instant>> {
             .or_default()
             .push(d);
     }
-
-    let mut earliest_deadline_ms: Option<i64> = None;
 
     for ((peer_id, session_key), deliveries) in groups {
         let Some(peer) = state.store.get_peer(&peer_id)? else {
@@ -642,7 +649,7 @@ async fn dispatch_batch(
         }
     }
     if messages.is_empty() {
-        mark_batch_failed(&state, &batch, "messages missing from store").await;
+        handle_batch_failure(&state, &peer, &batch, "messages missing from store").await;
         return;
     }
 
@@ -724,7 +731,7 @@ async fn dispatch_batch(
             state.broadcast_peer_update(&peer.id).await;
         }
         Err(e) => {
-            mark_batch_failed(&state, &batch, &e.to_string()).await;
+            handle_batch_failure(&state, &peer, &batch, &e.to_string()).await;
             state.broadcast_peer_update(&peer.id).await;
         }
     }
@@ -841,9 +848,32 @@ async fn dispatch_antigravity(
     Ok(Some(conv_id))
 }
 
-async fn mark_batch_failed(state: &Arc<HubState>, batch: &[DeliveryRecord], err: &str) {
+async fn handle_batch_failure(
+    state: &Arc<HubState>,
+    peer: &PeerProfile,
+    batch: &[DeliveryRecord],
+    err: &str,
+) {
+    let now_ms = now_unix_ms();
+    let mut scheduled_retry = false;
     for d in batch {
-        if let Ok(Some(updated)) = state.store.update_delivery(
+        if d.attempts < peer.permissions.max_retries {
+            let shift = d.attempts.saturating_sub(1).min(16);
+            let backoff_ms = peer
+                .permissions
+                .retry_backoff_ms
+                .saturating_mul(1u64 << shift)
+                .min(60_000) as i64;
+            let next_retry_at = now_ms + backoff_ms;
+            if let Ok(Some(updated)) =
+                state
+                    .store
+                    .schedule_delivery_retry(&d.id, d.attempts, err, next_retry_at)
+            {
+                state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated));
+                scheduled_retry = true;
+            }
+        } else if let Ok(Some(updated)) = state.store.update_delivery(
             &d.id,
             DeliveryStatus::Failed,
             None,
@@ -854,6 +884,9 @@ async fn mark_batch_failed(state: &Arc<HubState>, batch: &[DeliveryRecord], err:
         ) {
             state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated));
         }
+    }
+    if scheduled_retry {
+        state.queue_notify.notify_one();
     }
 }
 

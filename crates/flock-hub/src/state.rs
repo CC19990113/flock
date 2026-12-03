@@ -2,13 +2,17 @@ use crate::antigravity::{
     list_conversations, scan_transcript_sessions_fallback, AntigravityInbox, AntigravityRegistry,
 };
 use flock_core::{
-    now_unix_secs, ApplyResult, DoctorReport, FlockError, HarnessDetection, HarnessKind,
-    HarnessTarget, PeerProfile, PeerStatusSummary, Result, RunState, SessionRef, WsAdapterMessage,
-    WsUiEvent,
+    now_unix_secs, sessiongraph_config_path, sessiongraph_db_path, ApplyResult, DoctorReport,
+    FlockError, HarnessDetection, HarnessKind, HarnessTarget, PeerProfile, PeerStatusSummary,
+    Result, RunState, SessionGraphProgressPayload, SessionGraphSourceProgress,
+    SessionGraphSyncRequest, SessionGraphUserConfig, SessionRef, WsAdapterMessage, WsUiEvent,
 };
+use flock_sessiongraph::{IndexProgress, IndexRequest, SessionGraphConfig, SessionGraphEngine};
 use flock_store::FlockStore;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex, Notify, RwLock};
@@ -62,15 +66,99 @@ pub struct HubState {
     pub agy_inbox: AntigravityInbox,
     pub queue_notify: Arc<Notify>,
     pub harness_manager: Arc<dyn HarnessManager>,
+    pub auth_token: Option<String>,
+    pub sessiongraph: Arc<SessionGraphEngine>,
+    pub sessiongraph_config_path: PathBuf,
+    pub sg_sync_state: Arc<RwLock<Option<SessionGraphProgressPayload>>>,
+    pub sg_syncing: Arc<AtomicBool>,
+}
+
+fn isolated_test_sessiongraph() -> Arc<SessionGraphEngine> {
+    let path = std::env::temp_dir().join(format!("flock-sg-test-{}.db", Uuid::new_v4()));
+    Arc::new(SessionGraphEngine::new(SessionGraphConfig::isolated(path)))
+}
+
+fn isolated_test_sg_config_path() -> PathBuf {
+    std::env::temp_dir().join(format!("flock-sg-cfg-test-{}.json", Uuid::new_v4()))
+}
+
+struct SyncingGuard(Arc<AtomicBool>);
+
+impl Drop for SyncingGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 impl HubState {
+    /// Creates a [`HubState`] with no auth token and an isolated temporary SessionGraph engine (safe for tests).
     pub fn new(store: FlockStore) -> Arc<Self> {
-        Self::with_harness_manager(store, Arc::new(LiveHarnessManager))
+        Self::with_options(
+            store,
+            None,
+            isolated_test_sessiongraph(),
+            isolated_test_sg_config_path(),
+            Arc::new(LiveHarnessManager),
+        )
     }
 
     pub fn with_harness_manager(
         store: FlockStore,
+        harness_manager: Arc<dyn HarnessManager>,
+    ) -> Arc<Self> {
+        Self::with_options(
+            store,
+            None,
+            isolated_test_sessiongraph(),
+            isolated_test_sg_config_path(),
+            harness_manager,
+        )
+    }
+
+    /// Creates a [`HubState`] with an explicit Bearer auth token and isolated SessionGraph engine.
+    pub fn with_auth_token(store: FlockStore, auth_token: Option<String>) -> Arc<Self> {
+        Self::with_options(
+            store,
+            auth_token,
+            isolated_test_sessiongraph(),
+            isolated_test_sg_config_path(),
+            Arc::new(LiveHarnessManager),
+        )
+    }
+
+    /// Creates a [`HubState`] with a custom [`SessionGraphEngine`] (useful for tests).
+    pub fn with_sessiongraph(
+        store: FlockStore,
+        sessiongraph: Arc<SessionGraphEngine>,
+    ) -> Arc<Self> {
+        Self::with_options(
+            store,
+            None,
+            sessiongraph,
+            isolated_test_sg_config_path(),
+            Arc::new(LiveHarnessManager),
+        )
+    }
+
+    /// Creates a production daemon [`HubState`] pointing SessionGraph at `sessiongraph_db_path()`
+    /// and `sessiongraph_config_path()`.
+    pub fn for_daemon(store: FlockStore, auth_token: Option<String>) -> Arc<Self> {
+        let mut cfg = SessionGraphConfig::with_index_path(sessiongraph_db_path());
+        cfg.num_threads = 2;
+        Self::with_options(
+            store,
+            auth_token,
+            Arc::new(SessionGraphEngine::new(cfg)),
+            sessiongraph_config_path(),
+            Arc::new(LiveHarnessManager),
+        )
+    }
+
+    pub fn with_options(
+        store: FlockStore,
+        auth_token: Option<String>,
+        sessiongraph: Arc<SessionGraphEngine>,
+        sessiongraph_config_path: PathBuf,
         harness_manager: Arc<dyn HarnessManager>,
     ) -> Arc<Self> {
         let (ui_tx, _) = broadcast::channel(512);
@@ -84,7 +172,263 @@ impl HubState {
             agy_inbox: AntigravityInbox::default(),
             queue_notify: Arc::new(Notify::new()),
             harness_manager,
+            auth_token,
+            sessiongraph,
+            sessiongraph_config_path,
+            sg_sync_state: Arc::new(RwLock::new(None)),
+            sg_syncing: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    pub fn load_sessiongraph_user_config(&self) -> SessionGraphUserConfig {
+        let Ok(raw) = std::fs::read_to_string(&self.sessiongraph_config_path) else {
+            return SessionGraphUserConfig::default();
+        };
+        serde_json::from_str::<SessionGraphUserConfig>(&raw).unwrap_or_default()
+    }
+
+    pub fn save_sessiongraph_user_config(&self, cfg: &SessionGraphUserConfig) -> Result<()> {
+        if let Some(parent) = self.sessiongraph_config_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut bytes = serde_json::to_vec_pretty(cfg)?;
+        bytes.push(b'\n');
+        let tmp = self
+            .sessiongraph_config_path
+            .with_extension(format!("json.tmp.{}", Uuid::new_v4()));
+        std::fs::write(&tmp, &bytes)?;
+        std::fs::rename(&tmp, &self.sessiongraph_config_path)?;
+        Ok(())
+    }
+
+    /// Triggers a non-blocking incremental SessionGraph index run in the background ONLY if
+    /// SessionGraph has been initialized by the first-run setup wizard (`sessiongraph.json`).
+    pub fn spawn_background_index(self: &Arc<Self>) {
+        let cfg = self.load_sessiongraph_user_config();
+        if !cfg.initialized || cfg.enabled_sources.is_empty() {
+            tracing::info!("sessiongraph not initialized yet; waiting for first-run setup wizard");
+            return;
+        }
+        let sg = Arc::clone(&self.sessiongraph);
+        let sources = cfg.enabled_sources;
+        tokio::task::spawn_blocking(move || {
+            match sg.index(IndexRequest {
+                sources: Some(sources),
+                ..Default::default()
+            }) {
+                Ok(report) => {
+                    tracing::info!(
+                        added = report.added,
+                        updated = report.updated,
+                        skipped = report.skipped,
+                        removed = report.removed,
+                        sessions = report.sessions,
+                        entries = report.entries,
+                        elapsed_ms = report.elapsed_ms,
+                        "sessiongraph background index complete"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!("sessiongraph background index failed: {e}");
+                }
+            }
+        });
+    }
+
+    /// Starts an asynchronous SessionGraph sync/index job with streaming WebSocket progress.
+    pub fn start_sessiongraph_sync(self: &Arc<Self>, req: SessionGraphSyncRequest) -> Result<String> {
+        let sources: Vec<String> = req
+            .sources
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if sources.is_empty() {
+            return Err(FlockError::InvalidRequest(
+                "at least one source must be selected".to_string(),
+            ));
+        }
+
+        if req.save_setup {
+            let cfg = SessionGraphUserConfig {
+                initialized: true,
+                enabled_sources: sources.clone(),
+                updated_at: now_unix_secs(),
+            };
+            self.save_sessiongraph_user_config(&cfg)?;
+        }
+
+        if self
+            .sg_syncing
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            for _ in 0..8 {
+                if let Ok(guard) = self.sg_sync_state.try_read() {
+                    if let Some(ref payload) = *guard {
+                        return Ok(payload.run_id.clone());
+                    }
+                }
+                std::thread::yield_now();
+            }
+            return Ok("sg-active".to_string());
+        }
+
+        let run_id = format!("sg-{}", Uuid::new_v4());
+        let initial_payload = SessionGraphProgressPayload {
+            run_id: run_id.clone(),
+            phase: "discovering".to_string(),
+            current_source: None,
+            current_workspace: None,
+            current_session_id: None,
+            total_sessions: 0,
+            processed_sessions: 0,
+            entries_indexed: 0,
+            elapsed_ms: 0,
+            per_source: sources
+                .iter()
+                .map(|s| SessionGraphSourceProgress {
+                    source: s.clone(),
+                    discovered: 0,
+                    processed: 0,
+                    entries: 0,
+                    status: "pending".to_string(),
+                })
+                .collect(),
+            recent_items: Vec::new(),
+            report: None,
+            error: None,
+        };
+        if let Ok(mut guard) = self.sg_sync_state.try_write() {
+            *guard = Some(initial_payload);
+        }
+
+        let state = Arc::clone(self);
+        let run_id_clone = run_id.clone();
+        let force = req.force;
+
+        tokio::task::spawn_blocking(move || {
+            let _guard = SyncingGuard(Arc::clone(&state.sg_syncing));
+            let progress_buf = std::sync::Mutex::new((
+                VecDeque::<String>::with_capacity(16),
+                Option::<SessionGraphProgressPayload>::None,
+            ));
+
+            let result = state.sessiongraph.index_with_progress(
+                IndexRequest {
+                    force,
+                    sources: Some(sources),
+                    ..Default::default()
+                },
+                |prog: IndexProgress| {
+                    let payload = {
+                        let mut buf = progress_buf.lock().expect("progress_buf mutex");
+                        let (recent_items, last_payload) = &mut *buf;
+                        if let Some(item) = prog.recent_item {
+                            if recent_items.back() != Some(&item) {
+                                if recent_items.len() >= 16 {
+                                    recent_items.pop_front();
+                                }
+                                recent_items.push_back(item);
+                            }
+                        }
+
+                        let payload = SessionGraphProgressPayload {
+                            run_id: run_id_clone.clone(),
+                            phase: prog.phase,
+                            current_source: prog.current_source,
+                            current_workspace: prog.current_workspace,
+                            current_session_id: prog.current_session_id,
+                            total_sessions: prog.total_sessions,
+                            processed_sessions: prog.processed_sessions,
+                            entries_indexed: prog.entries_indexed,
+                            elapsed_ms: prog.elapsed_ms,
+                            per_source: prog
+                                .per_source
+                                .into_iter()
+                                .map(|sp| SessionGraphSourceProgress {
+                                    source: sp.source,
+                                    discovered: sp.discovered,
+                                    processed: sp.processed,
+                                    entries: sp.entries,
+                                    status: sp.status,
+                                })
+                                .collect(),
+                            recent_items: recent_items.iter().cloned().collect(),
+                            report: None,
+                            error: None,
+                        };
+                        *last_payload = Some(payload.clone());
+                        payload
+                    };
+                    if payload.phase != "done" {
+                        *state.sg_sync_state.blocking_write() = Some(payload.clone());
+                        state.broadcast_ui(WsUiEvent::SessionGraphProgress(payload));
+                    }
+                },
+            );
+
+            let (recent_items, last_payload) = progress_buf
+                .into_inner()
+                .unwrap_or_else(|e| e.into_inner());
+
+            match result {
+                Ok(report) => {
+                    let mut done_payload = last_payload.unwrap_or_else(|| SessionGraphProgressPayload {
+                        run_id: run_id_clone.clone(),
+                        phase: "done".to_string(),
+                        current_source: None,
+                        current_workspace: None,
+                        current_session_id: None,
+                        total_sessions: report.discovered as usize,
+                        processed_sessions: report.sessions as usize,
+                        entries_indexed: report.entries as usize,
+                        elapsed_ms: report.elapsed_ms,
+                        per_source: Vec::new(),
+                        recent_items: recent_items.into_iter().collect(),
+                        report: None,
+                        error: None,
+                    });
+                    done_payload.phase = "done".to_string();
+                    done_payload.current_source = None;
+                    done_payload.current_workspace = None;
+                    done_payload.current_session_id = None;
+                    done_payload.elapsed_ms = report.elapsed_ms;
+                    done_payload.report = serde_json::to_value(&report).ok();
+                    done_payload.error = None;
+
+                    *state.sg_sync_state.blocking_write() = Some(done_payload.clone());
+                    state.sg_syncing.store(false, Ordering::SeqCst);
+                    state.broadcast_ui(WsUiEvent::SessionGraphProgress(done_payload));
+                }
+                Err(err) => {
+                    let mut err_payload = last_payload.unwrap_or_else(|| SessionGraphProgressPayload {
+                        run_id: run_id_clone.clone(),
+                        phase: "error".to_string(),
+                        current_source: None,
+                        current_workspace: None,
+                        current_session_id: None,
+                        total_sessions: 0,
+                        processed_sessions: 0,
+                        entries_indexed: 0,
+                        elapsed_ms: 0,
+                        per_source: Vec::new(),
+                        recent_items: recent_items.into_iter().collect(),
+                        report: None,
+                        error: None,
+                    });
+                    err_payload.phase = "error".to_string();
+                    err_payload.report = None;
+                    err_payload.error = Some(err.to_string());
+
+                    *state.sg_sync_state.blocking_write() = Some(err_payload.clone());
+                    state.sg_syncing.store(false, Ordering::SeqCst);
+                    state.broadcast_ui(WsUiEvent::SessionGraphProgress(err_payload));
+                }
+            }
+        });
+
+        Ok(run_id)
     }
 
     pub fn broadcast_ui(&self, event: WsUiEvent) {

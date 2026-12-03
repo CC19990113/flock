@@ -7,7 +7,8 @@ use axum::{
     response::IntoResponse,
 };
 use flock_core::{
-    now_unix_secs, RunState, SessionRef, UiSnapshotPayload, WsAdapterMessage, WsUiEvent,
+    now_unix_secs, RunState, SessionFilter, SessionRef, SessionsBatchPayload, UiSnapshotPayload,
+    WsAdapterMessage, WsUiEvent,
 };
 use futures_util::{SinkExt, StreamExt};
 use std::collections::HashMap;
@@ -101,8 +102,11 @@ async fn handle_adapter_socket(socket: WebSocket, peer_id: String, state: Arc<Hu
     if removed {
         let _ = state.store.mark_peer_sessions_offline(&peer_id);
         if let Ok(sessions) = state.store.list_sessions(Some(&peer_id)) {
-            for s in sessions {
-                state.broadcast_ui(WsUiEvent::SessionUpdated(s));
+            if !sessions.is_empty() {
+                state.broadcast_ui(WsUiEvent::SessionsBatch(SessionsBatchPayload {
+                    peer_id: peer_id.clone(),
+                    sessions,
+                }));
             }
         }
         state.broadcast_peer_update(&peer_id).await;
@@ -125,9 +129,10 @@ async fn process_adapter_message(
                 s.peer_id = peer_id.to_string();
             }
             state.store.replace_peer_sessions(peer_id, &sessions)?;
-            for s in sessions {
-                state.broadcast_ui(WsUiEvent::SessionUpdated(s));
-            }
+            state.broadcast_ui(WsUiEvent::SessionsBatch(SessionsBatchPayload {
+                peer_id: peer_id.to_string(),
+                sessions,
+            }));
             state.broadcast_peer_update(peer_id).await;
             state.queue_notify.notify_one();
         }
@@ -291,10 +296,23 @@ async fn handle_ui_socket(socket: WebSocket, state: Arc<HubState>) {
 }
 
 async fn build_ui_snapshot(state: &Arc<HubState>) -> flock_core::Result<UiSnapshotPayload> {
+    let peers = state.build_peer_summaries().await?;
+    let mut sessions = Vec::new();
+    for peer in &peers {
+        let mut peer_sessions = state.store.list_sessions_filtered(
+            Some(&peer.profile.id),
+            &SessionFilter {
+                limit: Some(50),
+                ..Default::default()
+            },
+        )?;
+        sessions.append(&mut peer_sessions);
+    }
+    sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
     Ok(UiSnapshotPayload {
         paused: state.store.is_paused()?,
-        peers: state.build_peer_summaries().await?,
-        sessions: state.store.list_sessions(None)?,
+        peers,
+        sessions,
         rooms: state.store.list_rooms()?,
         deliveries: state.store.list_deliveries(None, 200)?,
     })
