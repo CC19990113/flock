@@ -1,15 +1,24 @@
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use flock_core::{
-    flock_addr, flock_base_url, flock_home, lock_path, pid_path, HarnessTarget,
-    RegisterAntigravityEnvRequest, SendMessageRequest, SessionStrategy, TargetRoute,
+    flock_addr, flock_base_url, flock_home, launchd_plist_path, load_or_create_auth_token,
+    lock_path, logs_dir, pid_path, read_auth_token, HarnessTarget, RegisterAntigravityEnvRequest,
+    SendMessageRequest, SessionStrategy, TargetRoute,
 };
 use flock_store::FlockStore;
 use serde_json::{json, Value};
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::TcpListener;
+use tracing_subscriber::fmt::writer::MakeWriterExt;
+
+const LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
+const LOG_MAX_BACKUPS: usize = 3;
+const LAUNCHD_LABEL: &str = "ai.flock.daemon";
 
 #[derive(Parser)]
 #[command(name = "flock", version, about = "Flock multi-harness communication hub CLI")]
@@ -52,6 +61,11 @@ enum Commands {
         #[arg(long)]
         addr: Option<String>,
     },
+    /// Manage the macOS LaunchAgent service (ai.flock.daemon)
+    Service {
+        #[command(subcommand)]
+        action: ServiceAction,
+    },
     /// Query live flockd daemon status
     Status,
     /// Detect installed harnesses and Flock integration status
@@ -79,6 +93,10 @@ enum Commands {
         #[command(subcommand)]
         action: Option<RoomsAction>,
     },
+    /// Search Flock room messages (FTS5 + CJK fallback)
+    Search(SearchArgs),
+    /// Query or index cross-harness SessionGraph history
+    Sessiongraph(SessiongraphArgs),
     /// Send a message to one or more Flock peers
     Send(SendArgs),
     /// Activate global Kill Switch (pauses all outbound deliveries)
@@ -102,6 +120,25 @@ enum Commands {
 }
 
 #[derive(Subcommand)]
+enum ServiceAction {
+    /// Install and bootstrap the ~/Library/LaunchAgents/ai.flock.daemon.plist LaunchAgent
+    Install,
+    /// Bootout and remove ~/Library/LaunchAgents/ai.flock.daemon.plist
+    Uninstall,
+    /// Restart the LaunchAgent via launchctl kickstart
+    Restart,
+    /// Inspect LaunchAgent plist, launchctl state, and daemon /healthz
+    Status,
+    /// Print recent lines from flockd.log or launchd.log
+    Logs {
+        #[arg(long, default_value_t = 100)]
+        lines: usize,
+        #[arg(long)]
+        launchd: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum RoomsAction {
     List,
     History {
@@ -109,6 +146,45 @@ enum RoomsAction {
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
+}
+
+#[derive(Args)]
+struct SearchArgs {
+    /// Search query text
+    query: String,
+    /// Filter to a specific room ID
+    #[arg(long)]
+    room: Option<String>,
+    /// Maximum hits to return
+    #[arg(long, default_value_t = 20)]
+    limit: usize,
+}
+
+#[derive(Args)]
+struct SessiongraphArgs {
+    /// Query string (required for "search")
+    query: Option<String>,
+    /// SessionGraph operation: search, session, event, trace, timeline, workspaces, status, touched, index
+    #[arg(long, default_value = "search")]
+    op: String,
+    /// Session ID or prefix
+    #[arg(long)]
+    session: Option<String>,
+    /// Workspace path filter
+    #[arg(long)]
+    workspace: Option<String>,
+    /// Source filter (dsh, codex, antigravity, claude, flock_rooms)
+    #[arg(long)]
+    source: Option<String>,
+    /// Maximum results to return
+    #[arg(long)]
+    limit: Option<usize>,
+    /// Event sequence number (for event/trace)
+    #[arg(long)]
+    seq: Option<i64>,
+    /// Force full re-index (when --op index)
+    #[arg(long)]
+    force: bool,
 }
 
 #[derive(Args)]
@@ -163,26 +239,194 @@ enum AgyAction {
     },
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    let filter = std::env::var("RUST_LOG").unwrap_or_else(|_| "flock=info,flock_hub=info".to_string());
+struct RotatingState {
+    file: Option<File>,
+    current_size: u64,
+}
+
+struct RotatingFileWriter {
+    path: PathBuf,
+    max_bytes: u64,
+    max_backups: usize,
+    inner: Mutex<RotatingState>,
+}
+
+impl RotatingFileWriter {
+    fn new(path: PathBuf, max_bytes: u64, max_backups: usize) -> std::io::Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let current_size = file.metadata().map(|m| m.len()).unwrap_or(0);
+        Ok(Self {
+            path,
+            max_bytes: max_bytes.max(1024),
+            max_backups,
+            inner: Mutex::new(RotatingState {
+                file: Some(file),
+                current_size,
+            }),
+        })
+    }
+
+    fn rotate_locked(&self, state: &mut RotatingState) -> std::io::Result<()> {
+        state.file = None;
+        if self.max_backups > 0 {
+            let oldest = backup_log_path(&self.path, self.max_backups);
+            if oldest.exists() {
+                let _ = std::fs::remove_file(&oldest);
+            }
+            for idx in (1..self.max_backups).rev() {
+                let src = backup_log_path(&self.path, idx);
+                let dst = backup_log_path(&self.path, idx + 1);
+                if src.exists() {
+                    let _ = std::fs::rename(&src, &dst);
+                }
+            }
+            if self.path.exists() {
+                let first_backup = backup_log_path(&self.path, 1);
+                let _ = std::fs::rename(&self.path, &first_backup);
+            }
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&self.path)?;
+        state.file = Some(file);
+        state.current_size = 0;
+        Ok(())
+    }
+
+    fn write_bytes(&self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut state = self
+            .inner
+            .lock()
+            .map_err(|_| std::io::Error::other("log mutex poisoned"))?;
+        if state.current_size > 0 && state.current_size + (buf.len() as u64) > self.max_bytes {
+            self.rotate_locked(&mut state)?;
+        }
+        if state.file.is_none() {
+            let file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)?;
+            state.current_size = file.metadata().map(|m| m.len()).unwrap_or(0);
+            state.file = Some(file);
+        }
+        let file = state.file.as_mut().expect("log file opened");
+        let n = file.write(buf)?;
+        state.current_size = state.current_size.saturating_add(n as u64);
+        Ok(n)
+    }
+
+    fn flush_inner(&self) -> std::io::Result<()> {
+        let mut state = self
+            .inner
+            .lock()
+            .map_err(|_| std::io::Error::other("log mutex poisoned"))?;
+        if let Some(ref mut file) = state.file {
+            file.flush()?;
+        }
+        Ok(())
+    }
+}
+
+fn backup_log_path(base: &Path, index: usize) -> PathBuf {
+    PathBuf::from(format!("{}.{index}", base.display()))
+}
+
+#[derive(Clone)]
+struct RotatingMakeWriter {
+    writer: Arc<RotatingFileWriter>,
+}
+
+struct RotatingWriteGuard {
+    writer: Arc<RotatingFileWriter>,
+}
+
+impl Write for RotatingWriteGuard {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.writer.write_bytes(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.writer.flush_inner()
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for RotatingMakeWriter {
+    type Writer = RotatingWriteGuard;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        RotatingWriteGuard {
+            writer: Arc::clone(&self.writer),
+        }
+    }
+}
+
+fn init_logging(is_daemon: bool) {
+    let filter =
+        std::env::var("RUST_LOG").unwrap_or_else(|_| "flock=info,flock_hub=info".to_string());
+    if is_daemon {
+        let log_path = logs_dir().join("flockd.log");
+        if let Ok(rot) = RotatingFileWriter::new(log_path, LOG_MAX_BYTES, LOG_MAX_BACKUPS) {
+            let file_maker = RotatingMakeWriter {
+                writer: Arc::new(rot),
+            };
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_target(false)
+                .with_ansi(false)
+                .with_writer(std::io::stderr.and(file_maker))
+                .try_init();
+            return;
+        }
+    }
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
         .try_init();
+}
 
+fn resolve_cli_auth_token() -> Option<String> {
+    if let Ok(tok) = std::env::var("FLOCK_AUTH_TOKEN") {
+        let trimmed = tok.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    read_auth_token(&flock_home())
+}
+
+fn build_http_client() -> Result<reqwest::Client> {
+    let mut default_headers = reqwest::header::HeaderMap::new();
+    if let Some(token) = resolve_cli_auth_token() {
+        let header_val = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+            .context("invalid auth token characters for HTTP header")?;
+        default_headers.insert(reqwest::header::AUTHORIZATION, header_val);
+    }
+    Ok(reqwest::Client::builder()
+        .default_headers(default_headers)
+        .timeout(Duration::from_secs(360))
+        .build()?)
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
     let cli = Cli::parse();
+    init_logging(matches!(cli.command, Commands::Daemon { .. }));
+
     let base_url = cli
         .url
         .as_deref()
         .map(|u| u.trim_end_matches('/').to_string())
         .unwrap_or_else(flock_base_url);
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(360))
-        .build()?;
+    let client = build_http_client()?;
 
     match cli.command {
         Commands::Daemon { addr } => run_daemon(addr).await,
+        Commands::Service { action } => run_service(action, &client, &base_url, cli.json).await,
         Commands::Status => {
             let v: Value = get_json(&client, &format!("{base_url}/api/v1/status")).await?;
             print_output(&v, cli.json, |val| {
@@ -299,10 +543,16 @@ async fn main() -> Result<()> {
                 print_output(&v, cli.json, |val| {
                     if let Some(arr) = val.as_array() {
                         for r in arr {
+                            let archived = if r["archived"].as_bool().unwrap_or(false) {
+                                " [archived]"
+                            } else {
+                                ""
+                            };
                             println!(
-                                "{}  {}",
+                                "{}  {}{}",
                                 r["id"].as_str().unwrap_or(""),
-                                r["title"].as_str().unwrap_or("")
+                                r["title"].as_str().unwrap_or(""),
+                                archived
                             );
                         }
                     }
@@ -335,6 +585,69 @@ async fn main() -> Result<()> {
                 Ok(())
             }
         },
+        Commands::Search(args) => {
+            let mut url = format!(
+                "{base_url}/api/v1/messages/search?q={}&limit={}",
+                urlencoding_simple(&args.query),
+                args.limit
+            );
+            if let Some(ref rid) = args.room {
+                url.push_str(&format!("&room_id={}", urlencoding_simple(rid)));
+            }
+            let v: Value = get_json(&client, &url).await?;
+            print_output(&v, cli.json, |val| {
+                if let Some(arr) = val.as_array() {
+                    if arr.is_empty() {
+                        println!("No matching messages.");
+                    } else {
+                        for hit in arr {
+                            let msg = &hit["message"];
+                            let snippet = hit["snippet"].as_str().unwrap_or("");
+                            println!(
+                                "[room:{}] @{} ({}): {}",
+                                msg["room_id"].as_str().unwrap_or(""),
+                                msg["from_peer"].as_str().unwrap_or(""),
+                                msg["id"].as_str().unwrap_or(""),
+                                snippet
+                            );
+                        }
+                    }
+                }
+            });
+            Ok(())
+        }
+        Commands::Sessiongraph(args) => {
+            let payload = json!({
+                "operation": args.op,
+                "query": args.query,
+                "session_id": args.session,
+                "workspace": args.workspace,
+                "source": args.source,
+                "limit": args.limit,
+                "seq": args.seq,
+                "force": args.force,
+            });
+            let v: Value =
+                post_json(&client, &format!("{base_url}/api/v1/sessiongraph/query"), &payload)
+                    .await?;
+            print_output(&v, cli.json, |val| {
+                if let Some(hits) = val.get("hits").and_then(|h| h.as_array()) {
+                    println!("hits: {} (total: {})", hits.len(), val["total"]);
+                    for h in hits {
+                        println!(
+                            "[{}] {} ({}) - {}",
+                            h["source"].as_str().unwrap_or(""),
+                            h["sessionId"].as_str().unwrap_or(""),
+                            h["title"].as_str().unwrap_or(""),
+                            h["snippet"].as_str().unwrap_or("")
+                        );
+                    }
+                } else {
+                    println!("{}", serde_json::to_string_pretty(val).unwrap_or_default());
+                }
+            });
+            Ok(())
+        }
         Commands::Send(args) => {
             let content = args
                 .content
@@ -458,22 +771,37 @@ async fn main() -> Result<()> {
 async fn run_daemon(addr_override: Option<String>) -> Result<()> {
     let home = flock_home();
     std::fs::create_dir_all(&home)?;
+    std::fs::create_dir_all(logs_dir())?;
+
+    let token =
+        load_or_create_auth_token(&home).context("failed to load or create daemon auth token")?;
 
     let pid_file = pid_path();
     let lock_file = lock_path();
-    if let Ok(mut lf) = OpenOptions::new().create(true).write(true).truncate(true).open(&lock_file) {
+    if let Ok(mut lf) = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&lock_file)
+    {
         let _ = writeln!(lf, "{}", std::process::id());
     }
     std::fs::write(&pid_file, format!("{}\n", std::process::id()))?;
 
     let store = FlockStore::open(&home).context("failed to open flock SQLite store")?;
-    let state = flock_hub::HubState::new(store);
+    let state = flock_hub::HubState::for_daemon(store, Some(token));
+    state.spawn_background_index();
+
     let addr = addr_override.unwrap_or_else(flock_addr);
     let listener = TcpListener::bind(&addr)
         .await
         .with_context(|| format!("failed to bind flockd on {addr}"))?;
 
-    tracing::info!(addr = %listener.local_addr()?, home = %home.display(), "flockd listening");
+    tracing::info!(
+        addr = %listener.local_addr()?,
+        home = %home.display(),
+        "flockd listening"
+    );
 
     let serve_fut = flock_hub::serve(listener, state);
     tokio::select! {
@@ -489,6 +817,241 @@ async fn run_daemon(addr_override: Option<String>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+async fn run_service(
+    action: ServiceAction,
+    client: &reqwest::Client,
+    base_url: &str,
+    as_json: bool,
+) -> Result<()> {
+    let plist_path = launchd_plist_path();
+    match action {
+        ServiceAction::Install => {
+            let exe = std::env::current_exe()?.canonicalize()?;
+            let log_dir = logs_dir();
+            std::fs::create_dir_all(&log_dir)?;
+            let launchd_log = log_dir.join("launchd.log");
+            if let Some(parent) = plist_path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let flock_home_override = std::env::var_os("FLOCK_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from);
+            let plist_xml = build_launchd_plist(&exe, &launchd_log, flock_home_override.as_deref());
+            std::fs::write(&plist_path, plist_xml.as_bytes())?;
+
+            let domain = launchd_gui_domain()?;
+            // Best-effort bootout if already loaded
+            let _ = Command::new("launchctl")
+                .args(["bootout", &domain])
+                .arg(&plist_path)
+                .output();
+            let boot_out = Command::new("launchctl")
+                .args(["bootstrap", &domain])
+                .arg(&plist_path)
+                .output()
+                .context("failed to execute launchctl bootstrap")?;
+            if !boot_out.status.success() {
+                let stderr = String::from_utf8_lossy(&boot_out.stderr);
+                anyhow::bail!("launchctl bootstrap failed: {}", stderr.trim());
+            }
+
+            let val = json!({
+                "installed": true,
+                "label": LAUNCHD_LABEL,
+                "plist": plist_path,
+                "log": launchd_log,
+            });
+            print_output(&val, as_json, |_| {
+                println!("Installed and started LaunchAgent {LAUNCHD_LABEL}");
+                println!("plist: {}", plist_path.display());
+                println!("log:   {}", launchd_log.display());
+            });
+            Ok(())
+        }
+        ServiceAction::Uninstall => {
+            let domain = launchd_gui_domain()?;
+            let _ = Command::new("launchctl")
+                .args(["bootout", &domain])
+                .arg(&plist_path)
+                .output();
+            let removed = if plist_path.exists() {
+                std::fs::remove_file(&plist_path)?;
+                true
+            } else {
+                false
+            };
+            let val = json!({
+                "uninstalled": true,
+                "label": LAUNCHD_LABEL,
+                "removed_plist": removed,
+                "plist": plist_path,
+            });
+            print_output(&val, as_json, |_| {
+                println!("Uninstalled LaunchAgent {LAUNCHD_LABEL} (removed_plist={removed})");
+            });
+            Ok(())
+        }
+        ServiceAction::Restart => {
+            let domain = launchd_gui_domain()?;
+            let target = format!("{domain}/{LAUNCHD_LABEL}");
+            let kick = Command::new("launchctl")
+                .args(["kickstart", "-k", &target])
+                .output()
+                .context("failed to execute launchctl kickstart")?;
+            if !kick.status.success() {
+                if plist_path.exists() {
+                    let boot = Command::new("launchctl")
+                        .args(["bootstrap", &domain])
+                        .arg(&plist_path)
+                        .output()
+                        .context("failed to execute launchctl bootstrap")?;
+                    if !boot.status.success() {
+                        let stderr = String::from_utf8_lossy(&boot.stderr);
+                        anyhow::bail!("launchctl kickstart/bootstrap failed: {}", stderr.trim());
+                    }
+                } else {
+                    let stderr = String::from_utf8_lossy(&kick.stderr);
+                    anyhow::bail!("launchctl kickstart failed: {}", stderr.trim());
+                }
+            }
+            let val = json!({
+                "restarted": true,
+                "label": LAUNCHD_LABEL,
+            });
+            print_output(&val, as_json, |_| {
+                println!("Restarted LaunchAgent {LAUNCHD_LABEL}");
+            });
+            Ok(())
+        }
+        ServiceAction::Status => {
+            let plist_exists = plist_path.is_file();
+            let domain = launchd_gui_domain()?;
+            let target = format!("{domain}/{LAUNCHD_LABEL}");
+            let print_res = Command::new("launchctl").args(["print", &target]).output();
+            let launchd_loaded = print_res.as_ref().is_ok_and(|o| o.status.success());
+            let daemon_reachable = client
+                .get(format!("{base_url}/healthz"))
+                .timeout(Duration::from_secs(2))
+                .send()
+                .await
+                .is_ok_and(|r| r.status().is_success());
+
+            let val = json!({
+                "label": LAUNCHD_LABEL,
+                "plist": plist_path,
+                "plist_exists": plist_exists,
+                "launchd_loaded": launchd_loaded,
+                "daemon_reachable": daemon_reachable,
+            });
+            print_output(&val, as_json, |_| {
+                println!("label:            {LAUNCHD_LABEL}");
+                println!("plist:            {} (exists={plist_exists})", plist_path.display());
+                println!("launchd_loaded:   {launchd_loaded}");
+                println!("daemon_reachable: {daemon_reachable}");
+            });
+            Ok(())
+        }
+        ServiceAction::Logs { lines, launchd } => {
+            let flockd_log = logs_dir().join("flockd.log");
+            let launchd_log = logs_dir().join("launchd.log");
+            let chosen = if launchd || !flockd_log.exists() {
+                launchd_log
+            } else {
+                flockd_log
+            };
+            let tail_lines = if chosen.exists() {
+                let raw = std::fs::read_to_string(&chosen)?;
+                let all: Vec<&str> = raw.lines().collect();
+                let start = all.len().saturating_sub(lines);
+                all[start..].iter().map(|s| (*s).to_string()).collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            let val = json!({
+                "path": chosen,
+                "lines": tail_lines,
+            });
+            print_output(&val, as_json, |_| {
+                println!("=== {} ===", chosen.display());
+                for line in &tail_lines {
+                    println!("{line}");
+                }
+            });
+            Ok(())
+        }
+    }
+}
+
+fn launchd_gui_domain() -> Result<String> {
+    let out = Command::new("id")
+        .arg("-u")
+        .output()
+        .context("failed to determine current UID")?;
+    if !out.status.success() {
+        anyhow::bail!("id -u failed");
+    }
+    let uid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    Ok(format!("gui/{uid}"))
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn build_launchd_plist(
+    exe_path: &Path,
+    launchd_log_path: &Path,
+    flock_home_override: Option<&Path>,
+) -> String {
+    let exe_str = xml_escape(&exe_path.display().to_string());
+    let log_str = xml_escape(&launchd_log_path.display().to_string());
+    let path_env = std::env::var("PATH").unwrap_or_else(|_| {
+        "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin".to_string()
+    });
+    let mut env_entries = format!(
+        "        <key>PATH</key>\n        <string>{}</string>\n",
+        xml_escape(&path_env)
+    );
+    if let Some(fh) = flock_home_override {
+        env_entries.push_str(&format!(
+            "        <key>FLOCK_HOME</key>\n        <string>{}</string>\n",
+            xml_escape(&fh.display().to_string())
+        ));
+    }
+
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{LAUNCHD_LABEL}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{exe_str}</string>
+        <string>daemon</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>{log_str}</string>
+    <key>StandardErrorPath</key>
+    <string>{log_str}</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+{env_entries}    </dict>
+</dict>
+</plist>
+"#
+    )
 }
 
 async fn get_json(client: &reqwest::Client, url: &str) -> Result<Value> {
@@ -545,4 +1108,52 @@ fn urlencoding_simple(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launchd_plist_contains_required_keys() {
+        let plist = build_launchd_plist(
+            Path::new("/Applications/Flock.app/Contents/MacOS/flock"),
+            Path::new("/Users/dev/.config/flock/logs/launchd.log"),
+            Some(Path::new("/Users/dev/.config/flock")),
+        );
+        assert!(plist.contains("<string>ai.flock.daemon</string>"));
+        assert!(plist.contains("<key>KeepAlive</key>\n    <true/>"));
+        assert!(plist.contains("<key>RunAtLoad</key>\n    <true/>"));
+        assert!(plist.contains("/Applications/Flock.app/Contents/MacOS/flock"));
+        assert!(plist.contains("/Users/dev/.config/flock/logs/launchd.log"));
+        assert!(plist.contains("<key>FLOCK_HOME</key>"));
+    }
+
+    #[test]
+    fn rotating_file_writer_rotates_and_caps_backups() {
+        let tmp = std::env::temp_dir().join(format!(
+            "flock-cli-rot-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let log_path = tmp.join("flockd.log");
+        let writer = RotatingFileWriter::new(log_path.clone(), 1024, 3).unwrap();
+
+        let chunk = vec![b'A'; 600];
+        for _ in 0..8 {
+            writer.write_bytes(&chunk).unwrap();
+        }
+        writer.flush_inner().unwrap();
+
+        assert!(log_path.exists());
+        assert!(backup_log_path(&log_path, 1).exists());
+        assert!(backup_log_path(&log_path, 2).exists());
+        assert!(backup_log_path(&log_path, 3).exists());
+        assert!(!backup_log_path(&log_path, 4).exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

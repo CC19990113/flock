@@ -1,6 +1,7 @@
 use crate::guard::{has_flock_block, strip_flock_block_bytes};
 use crate::paths::InstallerPaths;
 use crate::stash::load_stash;
+use flock_core::paths::read_auth_token;
 use flock_core::{DoctorCheck, DoctorReport, Result};
 use std::fs;
 
@@ -52,6 +53,7 @@ pub fn doctor_with_paths(paths: &InstallerPaths) -> Result<DoctorReport> {
     }
 
     // 3. Antigravity plugin installation
+    let auth_token = read_auth_token(&paths.flock_home);
     let agy_dest = paths.antigravity_plugin_dest();
     let plugin_json_path = agy_dest.join("plugin.json");
     let mcp_json_path = agy_dest.join("mcp_config.json");
@@ -60,24 +62,31 @@ pub fn doctor_with_paths(paths: &InstallerPaths) -> Result<DoctorReport> {
             .ok()
             .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
             .is_some_and(|v| v.get("name").and_then(|n| n.as_str()) == Some("flock"));
-        let mcp_valid = fs::read_to_string(&mcp_json_path)
+        let mcp_url = fs::read_to_string(&mcp_json_path)
             .ok()
             .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-            .is_some_and(|v| {
+            .and_then(|v| {
                 v.get("mcpServers")
                     .and_then(|m| m.get("flock"))
                     .and_then(|f| f.get("url"))
                     .and_then(|u| u.as_str())
-                    .is_some()
+                    .map(str::to_string)
             });
+        let mcp_has_url = mcp_url.is_some();
+        let mcp_token_ok = match (&auth_token, &mcp_url) {
+            (Some(tok), Some(url)) => url.contains(&format!("token={tok}")),
+            _ => mcp_has_url,
+        };
+        let mcp_valid = mcp_has_url && mcp_token_ok;
         checks.push(DoctorCheck {
             name: "antigravity_plugin".to_string(),
             ok: plugin_valid && mcp_valid,
             message: format!(
-                "installed at {} (plugin.json={}, mcp_config.json={})",
+                "installed at {} (plugin.json={}, mcp_config.json={}, token_wired={})",
                 agy_dest.display(),
                 plugin_valid,
-                mcp_valid
+                mcp_has_url,
+                mcp_token_ok
             ),
             target: Some("antigravity".to_string()),
         });
@@ -208,6 +217,39 @@ pub fn doctor_with_paths(paths: &InstallerPaths) -> Result<DoctorReport> {
             name: "stash_state".to_string(),
             ok: false,
             message: e.to_string(),
+            target: None,
+        }),
+    }
+
+    // 7. Auth token readiness
+    let token_path = paths.flock_home.join("auth.token");
+    match auth_token {
+        Some(tok) => checks.push(DoctorCheck {
+            name: "auth_token".to_string(),
+            ok: true,
+            message: format!(
+                "auth.token ready at {} ({} chars)",
+                token_path.display(),
+                tok.len()
+            ),
+            target: None,
+        }),
+        None if plugin_json_path.is_file() => checks.push(DoctorCheck {
+            name: "auth_token".to_string(),
+            ok: false,
+            message: format!(
+                "auth.token missing at {} while Antigravity plugin is installed; run `flock apply antigravity` or `flock daemon`",
+                token_path.display()
+            ),
+            target: Some("antigravity".to_string()),
+        }),
+        None => checks.push(DoctorCheck {
+            name: "auth_token".to_string(),
+            ok: true,
+            message: format!(
+                "auth.token not yet generated at {} (created on `flock daemon` or `flock apply`)",
+                token_path.display()
+            ),
             target: None,
         }),
     }

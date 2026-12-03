@@ -257,6 +257,7 @@ fn antigravity_apply_never_touches_config_or_user_mcp_config() {
     let dry = apply_with_paths(&paths, HarnessTarget::Antigravity, true).unwrap();
     assert!(dry.changed);
     assert!(!paths.antigravity_plugin_dest().exists());
+    assert!(!paths.flock_home.join("auth.token").exists());
 
     // Apply
     let applied = apply_with_paths(&paths, HarnessTarget::Antigravity, false).unwrap();
@@ -267,6 +268,20 @@ fn antigravity_apply_never_touches_config_or_user_mcp_config() {
     assert!(paths.antigravity_plugin_dest().join("rules/AGENTS.md").is_file());
     assert!(paths.antigravity_plugin_dest().join("skills/flock/SKILL.md").is_file());
     assert!(paths.antigravity_plugin_dest().join("assets/logo.svg").is_file());
+
+    // Token must be generated in flock_home/auth.token and wired into installed mcp_config.json
+    let token_path = paths.flock_home.join("auth.token");
+    assert!(token_path.is_file());
+    let token = fs::read_to_string(&token_path).unwrap().trim().to_string();
+    assert_eq!(token.len(), 64);
+    let installed_mcp: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(paths.antigravity_plugin_dest().join("mcp_config.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        installed_mcp["mcpServers"]["flock"]["url"].as_str(),
+        Some(format!("http://127.0.0.1:47200/mcp?peer=antigravity&token={token}").as_str())
+    );
 
     // User config files must remain byte-for-byte untouched
     assert_eq!(fs::read(config_dir.join("config.json")).unwrap(), user_config);

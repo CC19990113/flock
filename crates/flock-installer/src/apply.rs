@@ -8,7 +8,7 @@ use crate::stash::{
     AntigravityStash, DshDesktopStash, allocate_backup_dir, atomic_write_bytes, load_stash,
     save_stash,
 };
-use flock_core::paths::now_unix_secs;
+use flock_core::paths::{load_or_create_auth_token, now_unix_secs, read_auth_token};
 use flock_core::{ApplyResult, FlockError, HarnessTarget, Result};
 use std::collections::BTreeMap;
 use std::fs;
@@ -174,7 +174,18 @@ fn apply_antigravity(
     }
 
     let dest = paths.antigravity_plugin_dest();
-    let src_files = collect_dir_files(&src)?;
+    let mut src_files = collect_dir_files(&src)?;
+    let mcp_rel = PathBuf::from("mcp_config.json");
+    if let Some(raw_mcp) = src_files.get(&mcp_rel).cloned() {
+        let token = if dry_run {
+            read_auth_token(&paths.flock_home)
+                .unwrap_or_else(|| "<generated-on-apply>".to_string())
+        } else {
+            load_or_create_auth_token(&paths.flock_home)?
+        };
+        let tokenized = inject_token_into_mcp_config(&raw_mcp, &token)?;
+        src_files.insert(mcp_rel, tokenized);
+    }
     let dest_files = if dest.exists() {
         collect_dir_files(&dest)?
     } else {
@@ -599,6 +610,26 @@ fn rollback_dsh_desktop(
             cordis_path.display()
         ),
     })
+}
+
+fn inject_token_into_mcp_config(raw: &[u8], token: &str) -> Result<Vec<u8>> {
+    let mut val: serde_json::Value = serde_json::from_slice(raw)?;
+    if let Some(url_val) = val.pointer_mut("/mcpServers/flock/url") {
+        let base = url_val
+            .as_str()
+            .unwrap_or("http://127.0.0.1:47200/mcp?peer=antigravity");
+        let new_url = if base.contains("token=") {
+            base.to_string()
+        } else if base.contains('?') {
+            format!("{base}&token={token}")
+        } else {
+            format!("{base}?token={token}")
+        };
+        *url_val = serde_json::Value::String(new_url);
+    }
+    let mut out = serde_json::to_vec_pretty(&val)?;
+    out.push(b'\n');
+    Ok(out)
 }
 
 fn collect_dir_files(root: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
