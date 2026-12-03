@@ -1,0 +1,1479 @@
+//! Pure Rust multi-source session indexing and Chinese-bigram BM25 search engine for Flock.
+//!
+//! Indexes sessions from:
+//! - `dsh` (`$DSH_HOME/sessions`, multi-frame zstd JSONL)
+//! - `codex` (`~/.codex`, rollout logs + `session_index.jsonl`)
+//! - `antigravity` (`$GEMINI_HOME/antigravity/brain/*/.system_generated/logs/transcript.jsonl`)
+//! - `claude` (`~/.claude/projects/*/*.jsonl`)
+//! - `flock_rooms` (read-only `$FLOCK_HOME/flock.db` `rooms` & `messages`)
+//!
+//! Always writes ONLY to the configured `index_path` (default `$FLOCK_HOME/sessiongraph.db`).
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+
+pub mod antigravity;
+pub mod claude;
+pub mod codex;
+pub mod decode;
+pub mod flock_rooms;
+pub mod parse;
+pub mod query;
+pub mod scan;
+pub mod tokenize;
+pub mod write;
+
+pub use antigravity::AntigravityScanner;
+pub use claude::ClaudeScanner;
+pub use flock_rooms::FlockRoomsScanner;
+pub use parse::{ParseLimits, ParsedEntry, ParsedSession};
+pub use scan::{
+    default_scanners, CodexScanner, DiscoveredPayload, DiscoveredSession, DshScanner,
+    SessionSourceScanner,
+};
+
+/// Default cap on stored message text, in UTF-16 code units.
+pub const DEFAULT_MAX_ENTRY_CHARS: usize = 4_000;
+/// Default cap on stored tool-invocation text, in UTF-16 code units.
+pub const DEFAULT_TOOL_CALL_CHARS: usize = 2_000;
+/// Default cap on one log file, in bytes.
+pub const DEFAULT_MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+/// Default bounded Rayon worker thread count.
+pub const DEFAULT_NUM_THREADS: usize = 2;
+/// Longest failure reason kept in [`IndexReport`].
+const MAX_REASON_CHARS: usize = 200;
+
+/// Errors returned by [`SessionGraphEngine`].
+#[derive(Debug, thiserror::Error)]
+pub enum SessionGraphError {
+    #[error("SESSIONGRAPH_INVALID_REQUEST: {0}")]
+    InvalidRequest(String),
+    #[error("SESSIONGRAPH_NOT_FOUND: {0}")]
+    NotFound(String),
+    #[error("SESSIONGRAPH_CORRUPT: {0}")]
+    Corrupt(String),
+    #[error("SESSIONGRAPH_IO: {0}")]
+    Io(String),
+}
+
+impl SessionGraphError {
+    /// Machine-readable error code (`SESSIONGRAPH_*`).
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidRequest(_) => "SESSIONGRAPH_INVALID_REQUEST",
+            Self::NotFound(_) => "SESSIONGRAPH_NOT_FOUND",
+            Self::Corrupt(_) => "SESSIONGRAPH_CORRUPT",
+            Self::Io(_) => "SESSIONGRAPH_IO",
+        }
+    }
+}
+
+pub type Result<T> = std::result::Result<T, SessionGraphError>;
+
+/// Configuration for [`SessionGraphEngine`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionGraphConfig {
+    /// SQLite index path to write and query (default `$FLOCK_HOME/sessiongraph.db`).
+    pub index_path: PathBuf,
+    /// DSH sessions directory (`$DSH_HOME/sessions`).
+    pub dsh_sessions_root: Option<PathBuf>,
+    /// Codex home directory (`~/.codex`).
+    pub codex_root: Option<PathBuf>,
+    /// Antigravity brain directory (`$GEMINI_HOME/antigravity/brain`).
+    pub antigravity_root: Option<PathBuf>,
+    /// Claude projects directory (`~/.claude/projects`).
+    pub claude_root: Option<PathBuf>,
+    /// Flock SQLite database path (`$FLOCK_HOME/flock.db`), opened strictly read-only.
+    pub flock_db_path: Option<PathBuf>,
+    /// Bounded Rayon worker threads for parsing (`1..=4`, default `2`).
+    pub num_threads: usize,
+    /// Maximum message text stored whole (default `4000`).
+    pub max_entry_chars: usize,
+    /// Maximum tool-call text stored whole (default `2000`).
+    pub tool_call_chars: usize,
+    /// Maximum source log file size in bytes (default `64 MiB`).
+    pub max_file_bytes: u64,
+}
+
+impl Default for SessionGraphConfig {
+    fn default() -> Self {
+        let flock_home = default_flock_home();
+        let home = default_user_home();
+        Self {
+            index_path: flock_home.join("sessiongraph.db"),
+            dsh_sessions_root: Some(default_dsh_home().join("sessions")),
+            codex_root: home.as_ref().map(|h| h.join(".codex")),
+            antigravity_root: Some(default_gemini_home().join("antigravity").join("brain")),
+            claude_root: home.map(|h| h.join(".claude").join("projects")),
+            flock_db_path: Some(flock_home.join("flock.db")),
+            num_threads: DEFAULT_NUM_THREADS,
+            max_entry_chars: DEFAULT_MAX_ENTRY_CHARS,
+            tool_call_chars: DEFAULT_TOOL_CALL_CHARS,
+            max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+        }
+    }
+}
+
+impl SessionGraphConfig {
+    /// Create a config targeting `index_path` with default source roots.
+    pub fn with_index_path(index_path: impl Into<PathBuf>) -> Self {
+        Self {
+            index_path: index_path.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Create an isolated config targeting `index_path` with all source roots disabled.
+    pub fn isolated(index_path: impl Into<PathBuf>) -> Self {
+        Self {
+            index_path: index_path.into(),
+            dsh_sessions_root: None,
+            codex_root: None,
+            antigravity_root: None,
+            claude_root: None,
+            flock_db_path: None,
+            num_threads: DEFAULT_NUM_THREADS,
+            max_entry_chars: DEFAULT_MAX_ENTRY_CHARS,
+            tool_call_chars: DEFAULT_TOOL_CALL_CHARS,
+            max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+        }
+    }
+}
+
+/// Request options for one index run.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexRequest {
+    /// Rebuild every session into `<index_path>.tmp` and atomically rename into place.
+    #[serde(default)]
+    pub force: bool,
+    /// Index only sessions whose workspace matches (exact, or prefix without trailing `/`).
+    pub workspace_filter: Option<String>,
+    /// Index only sessions whose id matches (exact or prefix).
+    pub session_filter: Option<String>,
+    /// Optional subset of source ids to scan (e.g. `["dsh", "flock_rooms"]`).
+    pub sources: Option<Vec<String>>,
+}
+
+/// One session source that could not be parsed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FailedSession {
+    pub path: String,
+    pub reason: String,
+}
+
+/// Summary of what one index run did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexReport {
+    pub index_path: String,
+    pub added: u32,
+    pub updated: u32,
+    pub skipped: u32,
+    pub removed: u32,
+    pub discovered: u32,
+    pub failed: Vec<FailedSession>,
+    pub entries: u32,
+    pub sessions: u32,
+    pub workspaces: u32,
+    pub bytes: u64,
+    pub elapsed_ms: u64,
+}
+
+/// Lightweight read-only discovery summary for one configured source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveredSourceInfo {
+    pub source: String,
+    pub display_name: String,
+    pub root_path: String,
+    pub available: bool,
+    pub session_count: usize,
+    pub total_bytes: u64,
+    pub workspaces_sample: Vec<String>,
+}
+
+/// Per-source progress counters emitted during [`SessionGraphEngine::index_with_progress`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceProgress {
+    pub source: String,
+    pub discovered: usize,
+    pub processed: usize,
+    pub entries: usize,
+    pub status: String,
+}
+
+/// Streaming progress payload emitted during [`SessionGraphEngine::index_with_progress`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexProgress {
+    pub phase: String,
+    pub current_source: Option<String>,
+    pub current_workspace: Option<String>,
+    pub current_session_id: Option<String>,
+    pub total_sessions: usize,
+    pub processed_sessions: usize,
+    pub entries_indexed: usize,
+    pub elapsed_ms: u64,
+    pub per_source: Vec<SourceProgress>,
+    pub recent_item: Option<String>,
+}
+
+/// Unified query request supporting all 9 sessiongraph operations:
+/// `search` (default), `session`, `event`, `trace`, `timeline`, `workspaces`, `status`, `touched`, `index`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionGraphQuery {
+    pub operation: Option<String>,
+    pub query: Option<String>,
+    #[serde(alias = "session_id")]
+    pub session_id: Option<String>,
+    pub seq: Option<i64>,
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+    #[serde(alias = "window_before")]
+    pub window_before: Option<usize>,
+    #[serde(alias = "window_after")]
+    pub window_after: Option<usize>,
+    pub depth: Option<usize>,
+    pub workspace: Option<String>,
+    pub source: Option<String>,
+    pub since: Option<i64>,
+    pub until: Option<i64>,
+    pub kinds: Option<Vec<String>>,
+    #[serde(alias = "dedupe_by_session")]
+    pub dedupe_by_session: Option<bool>,
+    #[serde(alias = "max_snippet_chars")]
+    pub max_snippet_chars: Option<usize>,
+    pub force: Option<bool>,
+}
+
+/// Bounded, multi-source session indexer and query engine.
+pub struct SessionGraphEngine {
+    config: SessionGraphConfig,
+    scanners: Vec<Box<dyn SessionSourceScanner>>,
+    pool: rayon::ThreadPool,
+    num_threads: usize,
+    index_lock: Mutex<()>,
+}
+
+impl SessionGraphEngine {
+    /// Construct a new engine using the default built-in scanners (`dsh`, `codex`, `antigravity`, `claude`, `flock_rooms`).
+    pub fn new(config: SessionGraphConfig) -> Self {
+        Self::with_scanners(config, default_scanners())
+    }
+
+    /// Construct an engine with an explicit list of [`SessionSourceScanner`] implementations.
+    pub fn with_scanners(
+        config: SessionGraphConfig,
+        scanners: Vec<Box<dyn SessionSourceScanner>>,
+    ) -> Self {
+        let num_threads = effective_threads(config.num_threads);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(num_threads)
+            .thread_name(|idx| format!("flock-sg-{idx}"))
+            .build()
+            .expect("build bounded rayon thread pool");
+        Self {
+            config,
+            scanners,
+            pool,
+            num_threads,
+            index_lock: Mutex::new(()),
+        }
+    }
+
+    /// Read-only access to the engine configuration.
+    pub fn config(&self) -> &SessionGraphConfig {
+        &self.config
+    }
+
+    /// Actual bounded Rayon worker thread count (`1..=4`).
+    pub fn num_threads(&self) -> usize {
+        self.num_threads
+    }
+
+    /// Fast read-only disk discovery across all registered scanners without decompressing/parsing
+    /// file contents or writing SQLite.
+    pub fn discover(&self) -> Vec<DiscoveredSourceInfo> {
+        self.scanners
+            .iter()
+            .map(|scanner| {
+                let source = scanner.source_id().to_owned();
+                let display_name = scanner.display_name().to_owned();
+                let root = scanner.root_path(&self.config);
+                let root_path = root
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let root_exists = root.as_ref().is_some_and(|p| p.exists());
+                let items = scanner.scan(&self.config);
+                let session_count = items.len();
+                let available = root_exists || session_count > 0;
+
+                let total_bytes = if source == "flock_rooms" {
+                    if session_count > 0 {
+                        root.as_ref()
+                            .and_then(|p| std::fs::metadata(p).ok())
+                            .map(|m| m.len())
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    }
+                } else {
+                    items.iter().map(|i| i.size.max(0) as u64).sum()
+                };
+
+                let mut seen_ws = HashSet::new();
+                let mut workspaces_sample = Vec::new();
+                for item in &items {
+                    let ws = item.workspace_fallback.trim();
+                    if !ws.is_empty() && seen_ws.insert(ws.to_owned()) {
+                        workspaces_sample.push(ws.to_owned());
+                        if workspaces_sample.len() >= 5 {
+                            break;
+                        }
+                    }
+                }
+
+                DiscoveredSourceInfo {
+                    source,
+                    display_name,
+                    root_path,
+                    available,
+                    session_count,
+                    total_bytes,
+                    workspaces_sample,
+                }
+            })
+            .collect()
+    }
+
+    /// Scan configured sources, parse changed/new sessions on the bounded pool, and write the SQLite index.
+    pub fn index(&self, opts: IndexRequest) -> Result<IndexReport> {
+        self.index_with_progress(opts, |_| {})
+    }
+
+    /// Scan configured sources, parse changed/new sessions on the bounded pool, and emit throttled
+    /// [`IndexProgress`] updates across `"discovering"`, `"parsing"`, `"writing"`, and `"done"` phases.
+    pub fn index_with_progress<F>(&self, opts: IndexRequest, on_progress: F) -> Result<IndexReport>
+    where
+        F: Fn(IndexProgress) + Send + Sync,
+    {
+        let _guard = self
+            .index_lock
+            .lock()
+            .map_err(|_| SessionGraphError::Io("index mutex poisoned".to_owned()))?;
+        let started = Instant::now();
+
+        if self.config.index_path.as_os_str().is_empty() {
+            return Err(SessionGraphError::InvalidRequest(
+                "index_path is required".to_owned(),
+            ));
+        }
+
+        let limits = ParseLimits {
+            max_entry_chars: self.config.max_entry_chars.max(1),
+            tool_call_chars: self.config.tool_call_chars.max(1),
+        };
+        let max_file_bytes = self.config.max_file_bytes.max(1);
+
+        let source_allowlist: Option<HashSet<&str>> = opts
+            .sources
+            .as_ref()
+            .map(|list| list.iter().map(String::as_str).collect());
+
+        let mut active_scanners: HashMap<&'static str, &dyn SessionSourceScanner> = HashMap::new();
+        let mut active_list: Vec<&dyn SessionSourceScanner> = Vec::new();
+        for scanner in &self.scanners {
+            let sid = scanner.source_id();
+            if let Some(ref allow) = source_allowlist {
+                if !allow.contains(sid) {
+                    continue;
+                }
+            }
+            active_scanners.insert(sid, scanner.as_ref());
+            active_list.push(scanner.as_ref());
+        }
+
+        let mut per_source_meta: Vec<SourceProgress> = active_list
+            .iter()
+            .map(|s| SourceProgress {
+                source: s.source_id().to_owned(),
+                discovered: 0,
+                processed: 0,
+                entries: 0,
+                status: "pending".to_owned(),
+            })
+            .collect();
+        let source_index_map: HashMap<&'static str, usize> = active_list
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.source_id(), i))
+            .collect();
+
+        let mut discovered_items: Vec<DiscoveredSession> = Vec::new();
+        for (idx, scanner) in active_list.iter().enumerate() {
+            let sid = scanner.source_id();
+            per_source_meta[idx].status = "scanning".to_owned();
+            on_progress(IndexProgress {
+                phase: "discovering".to_owned(),
+                current_source: Some(sid.to_owned()),
+                current_workspace: None,
+                current_session_id: None,
+                total_sessions: discovered_items.len(),
+                processed_sessions: 0,
+                entries_indexed: 0,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                per_source: per_source_meta.clone(),
+                recent_item: None,
+            });
+
+            let items = scanner.scan(&self.config);
+            per_source_meta[idx].discovered = items.len();
+            per_source_meta[idx].status = if items.is_empty() {
+                "done".to_owned()
+            } else {
+                "parsing".to_owned()
+            };
+            discovered_items.extend(items);
+
+            on_progress(IndexProgress {
+                phase: "discovering".to_owned(),
+                current_source: Some(sid.to_owned()),
+                current_workspace: None,
+                current_session_id: None,
+                total_sessions: discovered_items.len(),
+                processed_sessions: 0,
+                entries_indexed: 0,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                per_source: per_source_meta.clone(),
+                recent_item: None,
+            });
+        }
+
+        let discovered_count = discovered_items.len();
+        let previous = write::read_index_state(&self.config.index_path);
+        let force = opts.force || previous.is_none();
+        let scoped = opts.workspace_filter.is_some()
+            || opts.session_filter.is_some()
+            || opts.sources.is_some();
+
+        let mut seen: HashSet<String> = HashSet::with_capacity(discovered_items.len());
+        let mut failed: Vec<FailedSession> = Vec::new();
+        let mut pending: Vec<&DiscoveredSession> = Vec::new();
+        let mut skipped = 0u32;
+
+        for item in &discovered_items {
+            seen.insert(item.source_path.clone());
+            let existing = previous.as_ref().and_then(|rows| rows.get(&item.source_path));
+            let unchanged =
+                existing.is_some_and(|row| row.mtime == item.mtime && row.size == item.size);
+            if unchanged && !force {
+                if let Some(row) = existing {
+                    if scoped && !in_scope(&opts, &row.workspace, &row.id) {
+                        continue;
+                    }
+                }
+                skipped += 1;
+                continue;
+            }
+            if item.size > 0
+                && (item.size as u64) > max_file_bytes
+                && matches!(
+                    item.payload,
+                    DiscoveredPayload::File(_) | DiscoveredPayload::CodexFile { .. }
+                )
+            {
+                failed.push(FailedSession {
+                    path: item.source_path.clone(),
+                    reason: truncate_reason(&format!(
+                        "session log is {} bytes, over maxFileBytes ({})",
+                        item.size, max_file_bytes
+                    )),
+                });
+                continue;
+            }
+            pending.push(item);
+        }
+
+        let total_pending = pending.len();
+        let processed_total = AtomicUsize::new(0);
+        let entries_total = AtomicUsize::new(0);
+        let per_source_processed: Vec<AtomicUsize> =
+            (0..active_list.len()).map(|_| AtomicUsize::new(0)).collect();
+        let per_source_entries: Vec<AtomicUsize> =
+            (0..active_list.len()).map(|_| AtomicUsize::new(0)).collect();
+        let emit_throttle = Mutex::new((Instant::now(), 0usize));
+
+        let outcomes: Vec<std::result::Result<ParsedSession, String>> = self.pool.install(|| {
+            pending
+                .par_iter()
+                .map(|item| {
+                    let result = if let DiscoveredPayload::Preparsed(ref session) = item.payload {
+                        Ok(session.clone())
+                    } else {
+                        let scanner = active_scanners.get(item.source).ok_or_else(|| {
+                            format!("no scanner registered for source \"{}\"", item.source)
+                        })?;
+                        scanner.parse(item, &limits)
+                    };
+
+                    let entry_count = result.as_ref().map(|s| s.entries.len()).unwrap_or(0);
+                    let processed_now = processed_total.fetch_add(1, Ordering::Relaxed) + 1;
+                    let entries_now =
+                        entries_total.fetch_add(entry_count, Ordering::Relaxed) + entry_count;
+                    if let Some(&src_idx) = source_index_map.get(item.source) {
+                        per_source_processed[src_idx].fetch_add(1, Ordering::Relaxed);
+                        per_source_entries[src_idx].fetch_add(entry_count, Ordering::Relaxed);
+                    }
+
+                    let should_emit = if let Ok(mut state) = emit_throttle.lock() {
+                        state.1 += 1;
+                        if processed_now == 1
+                            || processed_now == total_pending
+                            || state.1 >= 4
+                            || state.0.elapsed() >= Duration::from_millis(60)
+                        {
+                            state.0 = Instant::now();
+                            state.1 = 0;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+
+                    if should_emit {
+                        let (ws_full, sid) = match &result {
+                            Ok(s) => (
+                                if s.cwd.is_empty() {
+                                    item.workspace_fallback.as_str()
+                                } else {
+                                    s.cwd.as_str()
+                                },
+                                s.id.as_str(),
+                            ),
+                            Err(_) => (
+                                item.workspace_fallback.as_str(),
+                                item.id_fallback.as_str(),
+                            ),
+                        };
+                        let ws_short = workspace_short_label(ws_full);
+                        let recent = format!("[{}] {} · {}", item.source, ws_short, sid);
+                        let snapshot: Vec<SourceProgress> = per_source_meta
+                            .iter()
+                            .enumerate()
+                            .map(|(i, base)| {
+                                let proc_i = per_source_processed[i].load(Ordering::Relaxed);
+                                let ent_i = per_source_entries[i].load(Ordering::Relaxed);
+                                SourceProgress {
+                                    source: base.source.clone(),
+                                    discovered: base.discovered,
+                                    processed: proc_i,
+                                    entries: ent_i,
+                                    status: base.status.clone(),
+                                }
+                            })
+                            .collect();
+                        on_progress(IndexProgress {
+                            phase: "parsing".to_owned(),
+                            current_source: Some(item.source.to_owned()),
+                            current_workspace: Some(ws_full.to_owned()),
+                            current_session_id: Some(sid.to_owned()),
+                            total_sessions: total_pending,
+                            processed_sessions: processed_now,
+                            entries_indexed: entries_now,
+                            elapsed_ms: started.elapsed().as_millis() as u64,
+                            per_source: snapshot,
+                            recent_item: Some(recent),
+                        });
+                    }
+
+                    result
+                })
+                .collect()
+        });
+
+        let mut candidates: Vec<write::IndexedSession> = Vec::new();
+        let mut by_id: HashMap<String, usize> = HashMap::new();
+        for (item, outcome) in pending.iter().zip(outcomes) {
+            let mut session = match outcome {
+                Ok(session) => session,
+                Err(reason) => {
+                    failed.push(FailedSession {
+                        path: item.source_path.clone(),
+                        reason: truncate_reason(&reason),
+                    });
+                    continue;
+                }
+            };
+            if session.cwd.is_empty() && !item.workspace_fallback.is_empty() {
+                session.cwd = item.workspace_fallback.clone();
+            }
+            if scoped && !in_scope(&opts, &session.cwd, &session.id) {
+                continue;
+            }
+            match by_id.get(&session.id).copied() {
+                Some(index) => {
+                    if session.last_at >= candidates[index].session.last_at {
+                        candidates[index] = write::IndexedSession {
+                            session,
+                            source: item.source,
+                            source_path: item.source_path.clone(),
+                            mtime: item.mtime,
+                            size: item.size,
+                        };
+                    }
+                    skipped += 1;
+                }
+                None => {
+                    by_id.insert(session.id.clone(), candidates.len());
+                    candidates.push(write::IndexedSession {
+                        session,
+                        source: item.source,
+                        source_path: item.source_path.clone(),
+                        mtime: item.mtime,
+                        size: item.size,
+                    });
+                }
+            }
+        }
+
+        let mut added = 0u32;
+        let mut updated = 0u32;
+        for candidate in &candidates {
+            if previous
+                .as_ref()
+                .is_some_and(|rows| rows.contains_key(&candidate.source_path))
+            {
+                updated += 1;
+            } else {
+                added += 1;
+            }
+        }
+
+        let mut removed: Vec<String> = Vec::new();
+        if let Some(rows) = previous.as_ref() {
+            for (source_path, row) in rows {
+                if write::is_live_source(source_path) {
+                    continue;
+                }
+                if seen.contains(source_path) {
+                    continue;
+                }
+                if let Some(ref allow) = source_allowlist {
+                    if !allow.contains(row.source.as_str()) {
+                        continue;
+                    }
+                }
+                if scoped && !in_scope(&opts, &row.workspace, &row.id) {
+                    continue;
+                }
+                removed.push(row.id.clone());
+            }
+        }
+
+        let final_per_source: Vec<SourceProgress> = per_source_meta
+            .iter()
+            .enumerate()
+            .map(|(i, base)| SourceProgress {
+                source: base.source.clone(),
+                discovered: base.discovered,
+                processed: per_source_processed[i].load(Ordering::Relaxed),
+                entries: per_source_entries[i].load(Ordering::Relaxed),
+                status: "done".to_owned(),
+            })
+            .collect();
+        let final_entries_parsed = entries_total.load(Ordering::Relaxed);
+
+        on_progress(IndexProgress {
+            phase: "writing".to_owned(),
+            current_source: None,
+            current_workspace: None,
+            current_session_id: None,
+            total_sessions: total_pending,
+            processed_sessions: total_pending,
+            entries_indexed: final_entries_parsed,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            per_source: final_per_source.clone(),
+            recent_item: None,
+        });
+
+        let preserve_existing = if opts.force && opts.sources.is_some() {
+            false
+        } else {
+            scoped && previous.is_some()
+        };
+
+        let indexed_at = now_millis();
+        let summary = write::write_index(&write::WritePlan {
+            index_path: &self.config.index_path,
+            force,
+            preserve_existing,
+            sessions: &candidates,
+            removed: &removed,
+            discovered: discovered_count,
+            failed: failed.len(),
+            indexed_at,
+        })
+        .map_err(SessionGraphError::Io)?;
+
+        on_progress(IndexProgress {
+            phase: "done".to_owned(),
+            current_source: None,
+            current_workspace: None,
+            current_session_id: None,
+            total_sessions: total_pending,
+            processed_sessions: total_pending,
+            entries_indexed: usize::try_from(summary.entries).unwrap_or(final_entries_parsed),
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            per_source: final_per_source,
+            recent_item: None,
+        });
+
+        Ok(IndexReport {
+            index_path: self.config.index_path.to_string_lossy().into_owned(),
+            added,
+            updated,
+            skipped,
+            removed: u32::try_from(removed.len()).unwrap_or(u32::MAX),
+            discovered: u32::try_from(discovered_count).unwrap_or(u32::MAX),
+            failed,
+            entries: u32::try_from(summary.entries).unwrap_or(u32::MAX),
+            sessions: u32::try_from(summary.sessions).unwrap_or(u32::MAX),
+            workspaces: u32::try_from(summary.workspaces).unwrap_or(u32::MAX),
+            bytes: summary.bytes.max(0) as u64,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        })
+    }
+
+    /// Execute any of the 9 operations:
+    /// `search` (default), `session`, `event`, `trace`, `timeline`, `workspaces`, `status`, `touched`, `index`.
+    pub fn query(&self, req: SessionGraphQuery) -> Result<serde_json::Value> {
+        let op = req
+            .operation
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("search");
+
+        if op == "index" {
+            let report = self.index(IndexRequest {
+                force: req.force.unwrap_or(false),
+                workspace_filter: req.workspace.clone(),
+                session_filter: req.session_id.clone(),
+                sources: req.source.clone().map(|s| vec![s]),
+            })?;
+            let mut val = serde_json::to_value(&report)
+                .map_err(|e| SessionGraphError::Io(format!("serialize index report: {e}")))?;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "operation".to_owned(),
+                    serde_json::Value::String("index".to_owned()),
+                );
+            }
+            return Ok(val);
+        }
+
+        query::run_query(&self.config.index_path, self.config.flock_db_path.as_deref(), &req)
+    }
+}
+
+fn effective_threads(requested: usize) -> usize {
+    if requested == 0 {
+        DEFAULT_NUM_THREADS
+    } else {
+        requested.clamp(1, 4)
+    }
+}
+
+fn workspace_short_label(ws: &str) -> &str {
+    Path::new(ws)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(ws)
+}
+
+fn in_scope(opts: &IndexRequest, workspace: &str, id: &str) -> bool {
+    matches_workspace(opts.workspace_filter.as_deref(), workspace)
+        && matches_session(opts.session_filter.as_deref(), id)
+}
+
+/// Whether a session's workspace matches an optional workspace filter.
+pub fn matches_workspace(filter: Option<&str>, workspace: &str) -> bool {
+    match filter {
+        None => true,
+        Some(value) => match value.strip_suffix('/') {
+            Some(exact) => workspace == exact,
+            None => workspace == value || workspace.starts_with(value),
+        },
+    }
+}
+
+/// Whether a session id matches an optional id filter (full id or prefix).
+pub fn matches_session(filter: Option<&str>, id: &str) -> bool {
+    match filter {
+        None => true,
+        Some(value) => id == value || id.starts_with(value),
+    }
+}
+
+fn truncate_reason(reason: &str) -> String {
+    if reason.chars().count() <= MAX_REASON_CHARS {
+        return reason.to_owned();
+    }
+    let truncated: String = reason.chars().take(MAX_REASON_CHARS - 1).collect();
+    format!("{truncated}…")
+}
+
+fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn default_user_home() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+fn default_flock_home() -> PathBuf {
+    if let Some(val) = std::env::var_os("FLOCK_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(val);
+    }
+    default_user_home()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".config")
+        .join("flock")
+}
+
+fn default_dsh_home() -> PathBuf {
+    if let Some(val) = std::env::var_os("DSH_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(val);
+    }
+    default_user_home()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".dsh")
+}
+
+fn default_gemini_home() -> PathBuf {
+    if let Some(val) = std::env::var_os("GEMINI_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(val);
+    }
+    default_user_home()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".gemini")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::Path;
+
+    use rusqlite::{params, Connection};
+    use serde_json::{json, Value};
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn write_zstd_jsonl(path: &Path, records: &[Value]) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut bytes = Vec::new();
+        for rec in records {
+            let line = format!("{rec}\n");
+            bytes.extend_from_slice(&zstd::encode_all(line.as_bytes(), 3).unwrap());
+        }
+        fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn thread_pool_is_bounded_between_one_and_four() {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = SessionGraphConfig::isolated(tmp.path().join("sg.db"));
+        cfg.num_threads = 0;
+        assert_eq!(SessionGraphEngine::new(cfg.clone()).num_threads(), 2);
+
+        cfg.num_threads = 16;
+        assert_eq!(SessionGraphEngine::new(cfg.clone()).num_threads(), 4);
+
+        cfg.num_threads = 1;
+        assert_eq!(SessionGraphEngine::new(cfg).num_threads(), 1);
+    }
+
+    #[test]
+    fn default_config_never_points_to_dsh_sessiongraph_index() {
+        let cfg = SessionGraphConfig::default();
+        let path_str = cfg.index_path.to_string_lossy();
+        assert!(path_str.ends_with("sessiongraph.db"));
+        assert!(!path_str.contains(".dsh/sessiongraph/index.db"));
+    }
+
+    #[test]
+    fn indexes_all_five_sources_and_supports_all_nine_operations() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+
+        // 1. DSH source (with lineage parent -> child + surfaceOp for trace/event)
+        let dsh_root = root.join("dsh_sessions");
+        let dsh_parent = dsh_root.join("ws-flock/sess-parent/session.v4.jsonl.zstd");
+        write_zstd_jsonl(
+            &dsh_parent,
+            &[
+                json!({"type":"session","version":4,"id":"sess-parent","createdAt":1000,"cwd":"/Users/dev/flock"}),
+                json!({"type":"session/title","seq":1,"time":1010,"data":{"title":"广告投放优化"}}),
+                json!({"type":"turn/start","seq":2,"time":1020,"data":{"turn":1}}),
+                json!({"type":"user/message","seq":3,"time":1030,"surfaceOp":"append","sourceEventSeqs":[1],"data":{"turn":1,"source":{"kind":"user"},"content":[{"type":"text","text":"请帮我优化广告投放逻辑"}]}}),
+                json!({"type":"tool/call","seq":4,"time":1040,"surfaceOp":"append","data":{"turn":1,"name":"edit_file","arguments":{"path":"/Users/dev/flock/src/ads.rs"}}}),
+                json!({"type":"assistant/message","seq":5,"time":1050,"surfaceOp":{"op":"replace","startSeq":3,"endSeq":4},"data":{"turn":1,"message":{"content":[{"type":"text","text":"已更新 ads.rs 中的广告投放策略。"}]}}}),
+            ],
+        );
+        let dsh_child = dsh_root.join("ws-flock/sess-child/session.v4.jsonl.zstd");
+        write_zstd_jsonl(
+            &dsh_child,
+            &[
+                json!({"type":"session","version":4,"id":"sess-child","parentSession":"sess-parent","createdAt":2000,"cwd":"/Users/dev/flock"}),
+                json!({"type":"user/message","seq":1,"time":2010,"data":{"source":{"kind":"user"},"content":[{"type":"text","text":"子会话检查"}]}}),
+            ],
+        );
+
+        // 2. Codex source
+        let codex_root = root.join("codex");
+        fs::create_dir_all(&codex_root).unwrap();
+        fs::write(
+            codex_root.join("session_index.jsonl"),
+            r#"{"id":"codex-1","thread_name":"Codex 架构梳理"}"#,
+        )
+        .unwrap();
+        write_zstd_jsonl(
+            &codex_root.join("sessions/2026/12/03/rollout-2026-12-03T10-00-00-codex-1.jsonl.zst"),
+            &[
+                json!({"timestamp":"2026-12-03T10:00:00Z","ordinal":0,"type":"session_meta","payload":{"session_id":"codex-1","cwd":"/Users/dev/flock","timestamp":"2026-12-03T10:00:00Z","originator":"codex_cli_rs"}}),
+                json!({"timestamp":"2026-12-03T10:00:01Z","ordinal":1,"type":"turn_context","payload":{"turn_id":"t1"}}),
+                json!({"timestamp":"2026-12-03T10:00:02Z","ordinal":2,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"检查 Codex 会话索引"}]}}),
+                json!({"timestamp":"2026-12-03T10:00:03Z","ordinal":3,"type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch","input":"*** Update File: /Users/dev/flock/src/codex.rs\n@@"}}),
+            ],
+        );
+
+        // 3. Antigravity source
+        let ag_root = root.join("gemini/antigravity/brain");
+        let ag_log_dir = ag_root.join("ag-conv-1/.system_generated/logs");
+        fs::create_dir_all(&ag_log_dir).unwrap();
+        fs::write(
+            ag_log_dir.join("transcript.jsonl"),
+            [
+                r#"{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","created_at":"2026-12-03T11:00:00Z","content":"system"}"#,
+                r#"{"step_index":1,"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-12-03T11:00:01Z","cwd":"/Users/dev/flock","content":"<USER_REQUEST>\n分析 Antigravity 转录格式\n</USER_REQUEST>"}"#,
+                r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-12-03T11:00:02Z","thinking":"hidden","content":"已解析 Antigravity transcript。","tool_calls":[{"name":"read_file","args":{"Path":"/Users/dev/flock/Cargo.toml"}}]}"#,
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+
+        // 4. Claude source
+        let claude_root = root.join("claude/projects");
+        let claude_proj = claude_root.join("-Users-dev-flock");
+        fs::create_dir_all(&claude_proj).unwrap();
+        fs::write(
+            claude_proj.join("claude-1.jsonl"),
+            [
+                r#"{"type":"user","cwd":"/Users/dev/flock","sessionId":"claude-1","timestamp":"2026-12-03T12:00:00Z","message":{"role":"user","content":"Claude 中文检索测试"}}"#,
+                r#"{"type":"assistant","cwd":"/Users/dev/flock","sessionId":"claude-1","timestamp":"2026-12-03T12:00:05Z","message":{"role":"assistant","content":[{"type":"text","text":"正在检索。"},{"type":"tool_use","name":"Edit","input":{"file_path":"/Users/dev/flock/src/claude.rs"}}]}}"#,
+                r#"{"type":"ai-title","aiTitle":"Claude 检索","sessionId":"claude-1"}"#,
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+
+        // 5. Flock rooms SQLite source
+        let flock_db = root.join("flock.db");
+        {
+            let conn = Connection::open(&flock_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE rooms (id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+                 CREATE TABLE messages (id TEXT PRIMARY KEY, room_id TEXT NOT NULL, from_peer TEXT NOT NULL, from_session TEXT, content TEXT NOT NULL, reply_to TEXT, hop_count INTEGER NOT NULL DEFAULT 0, attachments_json TEXT NOT NULL DEFAULT '[]', created_at INTEGER NOT NULL);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO rooms (id, title, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)",
+                params!["room-alpha", "跨端协作讨论室", 3000i64, 3020i64],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages (id, room_id, from_peer, content, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params!["m1", "room-alpha", "human", "请同步广告投放方案", 3010i64],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages (id, room_id, from_peer, content, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params!["m2", "room-alpha", "codex", "收到，已同步到工作区", 3020i64],
+            )
+            .unwrap();
+        }
+
+        let index_path = root.join("sessiongraph.db");
+        let cfg = SessionGraphConfig {
+            index_path: index_path.clone(),
+            dsh_sessions_root: Some(dsh_root),
+            codex_root: Some(codex_root),
+            antigravity_root: Some(ag_root),
+            claude_root: Some(claude_root),
+            flock_db_path: Some(flock_db),
+            num_threads: 2,
+            ..SessionGraphConfig::default()
+        };
+        let engine = SessionGraphEngine::new(cfg);
+
+        // Op 9: index (via query AND direct)
+        let idx_res = engine
+            .query(SessionGraphQuery {
+                operation: Some("index".to_owned()),
+                force: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(idx_res["operation"], "index");
+        assert_eq!(idx_res["sessions"], 6);
+        assert_eq!(idx_res["discovered"], 6);
+
+        // Incremental run skips unchanged sessions across all 5 sources
+        let inc = engine.index(IndexRequest::default()).unwrap();
+        assert_eq!(inc.skipped, 6);
+        assert_eq!(inc.added, 0);
+        assert_eq!(inc.updated, 0);
+
+        // Op 1: search (default operation when operation == None) with Chinese bigram query
+        let search_res = engine
+            .query(SessionGraphQuery {
+                operation: None,
+                query: Some("广告投放".to_owned()),
+                limit: Some(10),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(search_res["operation"], "search");
+        assert_eq!(search_res["total"], 2);
+        let hit_sources: HashSet<&str> = search_res["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["source"].as_str().unwrap())
+            .collect();
+        assert!(hit_sources.contains("dsh"));
+        assert!(hit_sources.contains("flock_rooms"));
+
+        // Op 2: session
+        let sess_res = engine
+            .query(SessionGraphQuery {
+                operation: Some("session".to_owned()),
+                session_id: Some("room-alpha".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(sess_res["operation"], "session");
+        assert_eq!(sess_res["session"]["source"], "flock_rooms");
+        assert_eq!(sess_res["entries"].as_array().unwrap().len(), 3);
+
+        // Op 3: event (both DSH compressed log and flock_rooms)
+        let ev_res = engine
+            .query(SessionGraphQuery {
+                operation: Some("event".to_owned()),
+                session_id: Some("sess-parent".to_owned()),
+                seq: Some(4),
+                window_before: Some(1),
+                window_after: Some(1),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(ev_res["operation"], "event");
+        assert_eq!(ev_res["event"]["type"], "tool/call");
+        assert_eq!(ev_res["before"][0]["seq"], 3);
+        assert_eq!(ev_res["after"][0]["seq"], 5);
+
+        let room_ev = engine
+            .query(SessionGraphQuery {
+                operation: Some("event".to_owned()),
+                session_id: Some("room-alpha".to_owned()),
+                seq: Some(1),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(room_ev["event"]["data"]["fromPeer"], "human");
+
+        // Op 4: trace (session lineage & event replacement)
+        let trace_sess = engine
+            .query(SessionGraphQuery {
+                operation: Some("trace".to_owned()),
+                session_id: Some("sess-parent".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(trace_sess["operation"], "trace");
+        assert_eq!(trace_sess["kind"], "session");
+        assert_eq!(trace_sess["descendants"].as_array().unwrap().len(), 1);
+
+        let trace_ev = engine
+            .query(SessionGraphQuery {
+                operation: Some("trace".to_owned()),
+                session_id: Some("sess-parent".to_owned()),
+                seq: Some(3),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(trace_ev["kind"], "event");
+        assert_eq!(trace_ev["replacedBy"], json!([5]));
+
+        // Op 5: timeline
+        let tl_res = engine
+            .query(SessionGraphQuery {
+                operation: Some("timeline".to_owned()),
+                limit: Some(10),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(tl_res["operation"], "timeline");
+        assert_eq!(tl_res["sessions"].as_array().unwrap().len(), 6);
+
+        // Op 6: workspaces
+        let ws_res = engine
+            .query(SessionGraphQuery {
+                operation: Some("workspaces".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(ws_res["operation"], "workspaces");
+        assert_eq!(ws_res["total"], 2);
+
+        // Op 7: status
+        let st_res = engine
+            .query(SessionGraphQuery {
+                operation: Some("status".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(st_res["operation"], "status");
+        assert_eq!(st_res["indexed"], true);
+        assert_eq!(st_res["sessions"], 6);
+
+        // Op 8: touched
+        let touched_res = engine
+            .query(SessionGraphQuery {
+                operation: Some("touched".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(touched_res["operation"], "touched");
+        let touched_paths: HashSet<&str> = touched_res["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["path"].as_str().unwrap())
+            .collect();
+        assert!(touched_paths.contains("/Users/dev/flock/src/ads.rs"));
+        assert!(touched_paths.contains("/Users/dev/flock/src/codex.rs"));
+        assert!(touched_paths.contains("/Users/dev/flock/Cargo.toml"));
+        assert!(touched_paths.contains("/Users/dev/flock/src/claude.rs"));
+    }
+
+    #[test]
+    fn custom_scanner_trait_plugs_into_engine() {
+        struct MockScanner;
+        impl SessionSourceScanner for MockScanner {
+            fn source_id(&self) -> &'static str {
+                "mock"
+            }
+            fn scan(&self, _config: &SessionGraphConfig) -> Vec<DiscoveredSession> {
+                vec![DiscoveredSession {
+                    source: "mock",
+                    source_path: "mock://s1".to_owned(),
+                    session_dir: PathBuf::from("."),
+                    file_path: PathBuf::from("."),
+                    workspace_fallback: "/mock".to_owned(),
+                    id_fallback: "mock-1".to_owned(),
+                    mtime: 1,
+                    size: 10,
+                    payload: DiscoveredPayload::Preparsed(ParsedSession {
+                        id: "mock-1".to_owned(),
+                        cwd: "/mock".to_owned(),
+                        created_at: 100,
+                        last_at: 200,
+                        title: Some("自定义扫描器".to_owned()),
+                        parent_session: None,
+                        origin: Some("mock".to_owned()),
+                        agent_preset: None,
+                        turns: 1,
+                        entries: vec![ParsedEntry {
+                            seq: 1,
+                            time: 100,
+                            turn: Some(1),
+                            kind: "user",
+                            text: "测试自定义 SessionSourceScanner".to_owned(),
+                            clipped: false,
+                        }],
+                    }),
+                }]
+            }
+            fn parse(
+                &self,
+                _discovered: &DiscoveredSession,
+                _limits: &ParseLimits,
+            ) -> std::result::Result<ParsedSession, String> {
+                unreachable!("preparsed")
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let cfg = SessionGraphConfig::isolated(tmp.path().join("sg.db"));
+        let engine = SessionGraphEngine::with_scanners(cfg, vec![Box::new(MockScanner)]);
+        let report = engine.index(IndexRequest::default()).unwrap();
+        assert_eq!(report.added, 1);
+
+        let hits = engine
+            .query(SessionGraphQuery {
+                query: Some("自定义".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(hits["total"], 1);
+        assert_eq!(hits["hits"][0]["source"], "mock");
+    }
+
+    #[test]
+    fn shrink_memory_executes_cleanly_on_sqlite_connection() {
+        let conn = Connection::open_in_memory().unwrap();
+        write::shrink_memory(&conn).expect("PRAGMA shrink_memory should succeed");
+    }
+
+    #[test]
+    fn status_on_missing_index_reports_not_indexed() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = SessionGraphConfig::isolated(tmp.path().join("missing.db"));
+        let engine = SessionGraphEngine::new(cfg);
+        let st = engine
+            .query(SessionGraphQuery {
+                operation: Some("status".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(st["operation"], "status");
+        assert_eq!(st["indexed"], false);
+        assert_eq!(st["sessions"], 0);
+    }
+
+    #[test]
+    fn flock_rooms_incremental_update_and_file_removal() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let flock_db = root.join("flock.db");
+        {
+            let conn = Connection::open(&flock_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE rooms (id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+                 CREATE TABLE messages (id TEXT PRIMARY KEY, room_id TEXT NOT NULL, from_peer TEXT NOT NULL, from_session TEXT, content TEXT NOT NULL, reply_to TEXT, hop_count INTEGER NOT NULL DEFAULT 0, attachments_json TEXT NOT NULL DEFAULT '[]', created_at INTEGER NOT NULL);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO rooms (id, title, created_at, updated_at) VALUES ('r1', 'Room 1', 100, 100)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages (id, room_id, from_peer, content, created_at) VALUES ('m1', 'r1', 'human', '初始问题', 100)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let dsh_root = root.join("dsh");
+        let dsh_file = dsh_root.join("ws/s1/session.v4.jsonl.zstd");
+        write_zstd_jsonl(
+            &dsh_file,
+            &[
+                json!({"type":"session","version":4,"id":"s1","createdAt":10,"cwd":"/ws"}),
+                json!({"type":"user/message","seq":1,"time":10,"data":{"source":{"kind":"user"},"content":[{"type":"text","text":"初始问题"}]}}),
+            ],
+        );
+
+        let index_path = root.join("sessiongraph.db");
+        let mut cfg = SessionGraphConfig::isolated(index_path);
+        cfg.dsh_sessions_root = Some(dsh_root);
+        cfg.flock_db_path = Some(flock_db.clone());
+        let engine = SessionGraphEngine::new(cfg);
+
+        let r1 = engine.index(IndexRequest::default()).unwrap();
+        assert_eq!(r1.added, 2);
+        assert_eq!(r1.sessions, 2);
+
+        // Append a new message to flock.db and delete the dsh file
+        {
+            let conn = Connection::open(&flock_db).unwrap();
+            conn.execute(
+                "INSERT INTO messages (id, room_id, from_peer, content, created_at) VALUES ('m2', 'r1', 'antigravity', '增量更新成功', 200)",
+                [],
+            )
+            .unwrap();
+            conn.execute("UPDATE rooms SET updated_at = 200 WHERE id = 'r1'", [])
+                .unwrap();
+        }
+        fs::remove_file(&dsh_file).unwrap();
+
+        let r2 = engine.index(IndexRequest::default()).unwrap();
+        assert_eq!(r2.updated, 1);
+        assert_eq!(r2.removed, 1);
+        assert_eq!(r2.sessions, 1);
+
+        let hits = engine
+            .query(SessionGraphQuery {
+                query: Some("增量更新".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(hits["total"], 1);
+        assert_eq!(hits["hits"][0]["sessionId"], "r1");
+    }
+
+    #[test]
+    fn discover_reports_all_five_sources_without_creating_index() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+
+        let dsh_root = root.join("dsh");
+        write_zstd_jsonl(
+            &dsh_root.join("proj-a/s1/session.v4.jsonl.zstd"),
+            &[json!({"type":"session","id":"s1","createdAt":10,"cwd":"/proj-a"})],
+        );
+        write_zstd_jsonl(
+            &dsh_root.join("proj-b/s2/session.v4.jsonl.zstd"),
+            &[json!({"type":"session","id":"s2","createdAt":20,"cwd":"/proj-b"})],
+        );
+
+        let claude_root = root.join("claude/projects");
+        fs::create_dir_all(claude_root.join("-Users-dev-flock")).unwrap();
+        fs::write(
+            claude_root.join("-Users-dev-flock/c1.jsonl"),
+            r#"{"type":"user","cwd":"/Users/dev/flock","sessionId":"c1","timestamp":"2026-12-03T00:00:00Z","message":{"role":"user","content":"hi"}}"#,
+        )
+        .unwrap();
+
+        let index_path = root.join("sessiongraph.db");
+        let cfg = SessionGraphConfig {
+            index_path: index_path.clone(),
+            dsh_sessions_root: Some(dsh_root),
+            codex_root: Some(root.join("missing-codex")),
+            antigravity_root: Some(root.join("missing-ag")),
+            claude_root: Some(claude_root),
+            flock_db_path: Some(root.join("missing-flock.db")),
+            ..SessionGraphConfig::isolated(index_path.clone())
+        };
+        let engine = SessionGraphEngine::new(cfg);
+        let infos = engine.discover();
+        // Read-only discovery must never create the SQLite index file.
+        assert!(!index_path.exists());
+        assert_eq!(infos.len(), 5);
+
+        let dsh = infos.iter().find(|i| i.source == "dsh").unwrap();
+        assert_eq!(dsh.display_name, "DSH Desktop");
+        assert!(dsh.available);
+        assert_eq!(dsh.session_count, 2);
+        assert!(dsh.total_bytes > 0);
+        assert_eq!(dsh.workspaces_sample, vec!["proj-a", "proj-b"]);
+
+        let codex = infos.iter().find(|i| i.source == "codex").unwrap();
+        assert_eq!(codex.display_name, "OpenAI Codex");
+        assert!(!codex.available);
+        assert_eq!(codex.session_count, 0);
+
+        let claude = infos.iter().find(|i| i.source == "claude").unwrap();
+        assert_eq!(claude.display_name, "Claude Code");
+        assert!(claude.available);
+        assert_eq!(claude.session_count, 1);
+        assert_eq!(claude.workspaces_sample, vec!["-Users-dev-flock"]);
+    }
+
+    #[test]
+    fn index_with_progress_emits_phases_and_force_prunes_unchecked_sources() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+
+        let dsh_root = root.join("dsh");
+        write_zstd_jsonl(
+            &dsh_root.join("flock/sess-abc123/session.v4.jsonl.zstd"),
+            &[
+                json!({"type":"session","version":4,"id":"sess-abc123","createdAt":10,"cwd":"/Users/dev/flock"}),
+                json!({"type":"user/message","seq":1,"time":20,"data":{"source":{"kind":"user"},"content":[{"type":"text","text":"进度回调测试"}]}}),
+            ],
+        );
+
+        let claude_root = root.join("claude/projects");
+        fs::create_dir_all(claude_root.join("proj")).unwrap();
+        fs::write(
+            claude_root.join("proj/c1.jsonl"),
+            r#"{"type":"user","cwd":"/Users/dev/proj","sessionId":"c1","timestamp":"2026-12-03T00:00:00Z","message":{"role":"user","content":"claude entry"}}"#,
+        )
+        .unwrap();
+
+        let index_path = root.join("sessiongraph.db");
+        let cfg = SessionGraphConfig {
+            index_path: index_path.clone(),
+            dsh_sessions_root: Some(dsh_root),
+            claude_root: Some(claude_root),
+            ..SessionGraphConfig::isolated(index_path)
+        };
+        let engine = SessionGraphEngine::new(cfg);
+
+        let events: std::sync::Arc<Mutex<Vec<IndexProgress>>> =
+            std::sync::Arc::new(Mutex::new(Vec::new()));
+        let events_clone = std::sync::Arc::clone(&events);
+        let report = engine
+            .index_with_progress(IndexRequest::default(), move |p| {
+                events_clone.lock().unwrap().push(p);
+            })
+            .unwrap();
+        assert_eq!(report.sessions, 2);
+
+        let recorded = events.lock().unwrap();
+        let phases: Vec<&str> = recorded.iter().map(|e| e.phase.as_str()).collect();
+        assert!(phases.contains(&"discovering"));
+        assert!(phases.contains(&"parsing"));
+        assert!(phases.contains(&"writing"));
+        assert_eq!(phases.last().copied(), Some("done"));
+        assert!(recorded
+            .iter()
+            .any(|e| e.recent_item.as_deref() == Some("[dsh] flock · sess-abc123")));
+
+        // Force rebuild with only ["dsh"] must cleanly prune unchecked "claude" rows.
+        let pruned = engine
+            .index_with_progress(
+                IndexRequest {
+                    force: true,
+                    sources: Some(vec!["dsh".to_owned()]),
+                    ..Default::default()
+                },
+                |_| {},
+            )
+            .unwrap();
+        assert_eq!(pruned.sessions, 1);
+
+        let claude_hits = engine
+            .query(SessionGraphQuery {
+                query: Some("claude".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(claude_hits["total"], 0);
+    }
+}

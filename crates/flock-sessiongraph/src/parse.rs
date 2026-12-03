@@ -1,0 +1,621 @@
+//! Normalized session/entry types, DSH JSONL parser, and shared text/timestamp helpers.
+
+use serde_json::Value;
+
+use crate::decode::decompress_session_log;
+
+/// Bounds applied while normalizing one session's entries.
+#[derive(Debug, Clone, Copy)]
+pub struct ParseLimits {
+    /// Longest message text stored whole; longer text is clipped.
+    pub max_entry_chars: usize,
+    /// Longest tool invocation text (name plus arguments) stored whole.
+    pub tool_call_chars: usize,
+}
+
+/// One searchable entry extracted from a session log.
+#[derive(Debug, Clone)]
+pub struct ParsedEntry {
+    /// Event sequence number inside the session.
+    pub seq: i64,
+    /// Event timestamp, epoch milliseconds.
+    pub time: i64,
+    /// Turn the entry belongs to, when the event records one.
+    pub turn: Option<i64>,
+    /// What the entry is: `user`, `assistant`, `tool`, or `title`.
+    pub kind: &'static str,
+    /// Entry text, already bounded by the parse limits.
+    pub text: String,
+    /// True when the stored text is a clipped prefix.
+    pub clipped: bool,
+}
+
+/// One session log, normalized for the index.
+#[derive(Debug, Clone)]
+pub struct ParsedSession {
+    /// Session id (`session-...` or bare uuid).
+    pub id: String,
+    /// Working directory the session ran in.
+    pub cwd: String,
+    /// Epoch milliseconds of the session's first event.
+    pub created_at: i64,
+    /// Epoch milliseconds of the session's last event.
+    pub last_at: i64,
+    /// Final session title, when recorded.
+    pub title: Option<String>,
+    /// Parent session id when delegated from another.
+    pub parent_session: Option<String>,
+    /// Session origin label (`user`, `subagent`, ...), when recorded.
+    pub origin: Option<String>,
+    /// Agent preset / label when recorded (read-only metadata from DSH/Codex logs).
+    pub agent_preset: Option<String>,
+    /// Number of turns the session contains.
+    pub turns: i64,
+    /// Searchable entries in chronological order (the title entry last).
+    pub entries: Vec<ParsedEntry>,
+}
+
+/// Parse one DSH session log from its raw compressed bytes.
+pub fn parse_session_log(
+    buffer: &[u8],
+    fallback_id: &str,
+    limits: &ParseLimits,
+) -> Result<ParsedSession, String> {
+    let raw = decompress_session_log(buffer)?;
+    Ok(parse_jsonl(&String::from_utf8_lossy(&raw), fallback_id, limits))
+}
+
+/// Parse the decompressed JSONL text of one DSH session log.
+pub fn parse_jsonl(text: &str, fallback_id: &str, limits: &ParseLimits) -> ParsedSession {
+    let first_line = text
+        .split('\n')
+        .enumerate()
+        .find(|(_, line)| !line.trim().is_empty())
+        .map(|(index, _)| index);
+
+    let mut header: Option<Value> = None;
+    let mut start = 0usize;
+    if let Some(index) = first_line {
+        let record = text.split('\n').nth(index).and_then(parse_record);
+        if record
+            .as_ref()
+            .and_then(|record| record.get("type"))
+            .and_then(Value::as_str)
+            == Some("session")
+        {
+            header = record;
+            start = index + 1;
+        } else {
+            start = index;
+        }
+    }
+
+    let id = header
+        .as_ref()
+        .and_then(|header| string_field(header, "id"))
+        .unwrap_or(fallback_id)
+        .to_owned();
+    let mut created_at = header
+        .as_ref()
+        .and_then(|header| number_field(header, "createdAt"))
+        .unwrap_or(0);
+    let parent_session = header
+        .as_ref()
+        .and_then(|header| string_field(header, "parentSession"))
+        .map(str::to_owned);
+    let origin = header
+        .as_ref()
+        .and_then(|header| string_field(header, "origin"))
+        .map(str::to_owned);
+    let agent_preset = header
+        .as_ref()
+        .and_then(|header| string_field(header, "agentPreset"))
+        .map(str::to_owned);
+    let cwd = header
+        .as_ref()
+        .and_then(|header| string_field(header, "cwd"))
+        .unwrap_or_default()
+        .to_owned();
+
+    let mut entries: Vec<ParsedEntry> = Vec::new();
+    let mut title: Option<String> = None;
+    let mut title_seq = 0i64;
+    let mut title_time = 0i64;
+    let mut first_event_time: Option<i64> = None;
+    let mut last_at = created_at;
+    let mut turns = 0i64;
+
+    for line in text.split('\n').skip(start) {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some(record) = parse_record(line) else {
+            continue;
+        };
+
+        let seq = number_field(&record, "seq").unwrap_or(0);
+        let time = number_field(&record, "time");
+        if let Some(time) = time {
+            first_event_time.get_or_insert(time);
+            if time > last_at {
+                last_at = time;
+            }
+        }
+        let event_time = time.unwrap_or(last_at);
+
+        match record.get("type").and_then(Value::as_str).unwrap_or("") {
+            "turn/start" => turns += 1,
+            "session/title" => {
+                let data = record.get("data");
+                if let Some(next) = data.and_then(|data| string_field(data, "title")) {
+                    if !next.trim().is_empty() {
+                        title = Some(next.to_owned());
+                        title_seq = seq;
+                        title_time = event_time;
+                    }
+                }
+            }
+            "user/message" => {
+                let data = record.get("data");
+                let kind = data
+                    .and_then(|data| data.get("source"))
+                    .and_then(|source| string_field(source, "kind"));
+                if kind != Some("user") {
+                    continue;
+                }
+                let text = text_blocks(data.and_then(|data| data.get("content")));
+                if !text.is_empty() {
+                    push_entry(
+                        &mut entries,
+                        "user",
+                        text,
+                        seq,
+                        event_time,
+                        data.and_then(|data| number_field(data, "turn")),
+                        limits.max_entry_chars,
+                    );
+                }
+            }
+            "assistant/message" => {
+                let data = record.get("data");
+                let blocks = data
+                    .and_then(|data| data.get("message"))
+                    .and_then(|message| message.get("content"))
+                    .and_then(Value::as_array);
+                let Some(blocks) = blocks else {
+                    continue;
+                };
+                for block in blocks {
+                    if string_field(block, "type") != Some("text") {
+                        continue;
+                    }
+                    let Some(text) = string_field(block, "text") else {
+                        continue;
+                    };
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    push_entry(
+                        &mut entries,
+                        "assistant",
+                        text.to_owned(),
+                        seq,
+                        event_time,
+                        data.and_then(|data| number_field(data, "turn")),
+                        limits.max_entry_chars,
+                    );
+                }
+            }
+            "tool/call" => {
+                let data = record.get("data");
+                let name = data
+                    .and_then(|data| string_field(data, "name"))
+                    .unwrap_or_default();
+                let args = argument_text(data.and_then(|data| data.get("arguments")));
+                let text = if args.is_empty() {
+                    name.to_owned()
+                } else {
+                    format!("{name} {args}")
+                };
+                if text.trim().is_empty() {
+                    continue;
+                }
+                push_entry(
+                    &mut entries,
+                    "tool",
+                    text,
+                    seq,
+                    event_time,
+                    data.and_then(|data| number_field(data, "turn")),
+                    limits.tool_call_chars,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    if created_at == 0 {
+        if let Some(time) = first_event_time {
+            created_at = time;
+        }
+    }
+    if last_at < created_at {
+        last_at = created_at;
+    }
+    push_title_entry(&mut entries, &title, title_seq, title_time, limits.max_entry_chars);
+
+    ParsedSession {
+        id,
+        cwd,
+        created_at,
+        last_at,
+        title,
+        parent_session,
+        origin,
+        agent_preset,
+        turns,
+        entries,
+    }
+}
+
+/// Append a `title` entry at the end of `entries` when `title` is present and non-blank.
+pub(crate) fn push_title_entry(
+    entries: &mut Vec<ParsedEntry>,
+    title: &Option<String>,
+    seq: i64,
+    time: i64,
+    max_entry_chars: usize,
+) {
+    if let Some(title) = title {
+        let trimmed = title.trim();
+        if !trimmed.is_empty() {
+            let (text, clipped) = clip_text(trimmed, max_entry_chars);
+            entries.push(ParsedEntry {
+                seq,
+                time,
+                turn: None,
+                kind: "title",
+                text,
+                clipped,
+            });
+        }
+    }
+}
+
+/// Append one bounded entry, unless its text is blank.
+pub(crate) fn push_entry(
+    entries: &mut Vec<ParsedEntry>,
+    kind: &'static str,
+    text: String,
+    seq: i64,
+    time: i64,
+    turn: Option<i64>,
+    max_chars: usize,
+) {
+    if text.trim().is_empty() {
+        return;
+    }
+    let (text, clipped) = clip_text(&text, max_chars);
+    entries.push(ParsedEntry {
+        seq,
+        time,
+        turn,
+        kind,
+        text,
+        clipped,
+    });
+}
+
+/// Bound one text to the configured UTF-16 code-unit cap.
+pub fn clip_text(text: &str, max_chars: usize) -> (String, bool) {
+    if text.encode_utf16().count() <= max_chars {
+        return (text.to_owned(), false);
+    }
+    let mut taken = 0usize;
+    let mut end = 0usize;
+    for (index, character) in text.char_indices() {
+        let width = character.len_utf16();
+        if taken + width > max_chars {
+            break;
+        }
+        taken += width;
+        end = index + character.len_utf8();
+    }
+    (text[..end].to_owned(), true)
+}
+
+/// Concatenate the text blocks of a message's content array.
+fn text_blocks(content: Option<&Value>) -> String {
+    let Some(blocks) = content.and_then(Value::as_array) else {
+        return String::new();
+    };
+    let parts: Vec<&str> = blocks
+        .iter()
+        .filter(|block| string_field(block, "type") == Some("text"))
+        .filter_map(|block| string_field(block, "text"))
+        .filter(|text| !text.is_empty())
+        .collect();
+    parts.join("\n")
+}
+
+/// Render a tool call's arguments for indexing.
+pub(crate) fn argument_text(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::String(text)) => text.clone(),
+        None | Some(Value::Null) => String::new(),
+        Some(value) => serde_json::to_string(value).unwrap_or_default(),
+    }
+}
+
+/// Parse one JSONL line into a JSON object, tolerating a corrupt line.
+pub(crate) fn parse_record(line: &str) -> Option<Value> {
+    let value: Value = serde_json::from_str(line).ok()?;
+    value.is_object().then_some(value)
+}
+
+/// Read a string field from a value that may not be an object.
+pub(crate) fn string_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value.get(key).and_then(Value::as_str)
+}
+
+/// Read a finite numeric field, truncated to an integer for storage.
+pub(crate) fn number_field(value: &Value, key: &str) -> Option<i64> {
+    let value = value.get(key)?;
+    if let Some(integer) = value.as_i64() {
+        return Some(integer);
+    }
+    let float = value.as_f64()?;
+    float.is_finite().then_some(float as i64)
+}
+
+/// Remove injected XML-like tag blocks (`<open>...</close>`) non-greedily, then trim.
+pub(crate) fn strip_tag_blocks(text: &str, blocks: &[(&str, &str)]) -> String {
+    let mut clean = text.to_owned();
+    for &(open, close) in blocks {
+        loop {
+            let Some(start) = clean.find(open) else {
+                break;
+            };
+            let after_open = start + open.len();
+            let Some(offset) = clean[after_open..].find(close) else {
+                break;
+            };
+            let end = after_open + offset + close.len();
+            clean.replace_range(start..end, "");
+        }
+    }
+    clean.trim().to_owned()
+}
+
+/// Parse an ISO-8601 date-time (`YYYY-MM-DDTHH:MM:SS[.fff...](Z|±HH:MM)`) into epoch milliseconds.
+pub(crate) fn parse_iso_millis(raw: &str) -> Option<i64> {
+    let bytes = raw.as_bytes();
+    let digit = |at: usize| -> Option<i64> {
+        bytes
+            .get(at)
+            .filter(|byte| byte.is_ascii_digit())
+            .map(|byte| i64::from(byte - b'0'))
+    };
+    let two = |at: usize| -> Option<i64> { Some(digit(at)? * 10 + digit(at + 1)?) };
+
+    let year = digit(0)? * 1000 + digit(1)? * 100 + digit(2)? * 10 + digit(3)?;
+    if bytes.get(4) != Some(&b'-') {
+        return None;
+    }
+    let month = two(5)?;
+    if bytes.get(7) != Some(&b'-') {
+        return None;
+    }
+    let day = two(8)?;
+    if !matches!(bytes.get(10), Some(b'T' | b't')) {
+        return None;
+    }
+    let hour = two(11)?;
+    if bytes.get(13) != Some(&b':') {
+        return None;
+    }
+    let minute = two(14)?;
+    if bytes.get(16) != Some(&b':') {
+        return None;
+    }
+    let second = two(17)?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    if hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+
+    let mut at = 19usize;
+    let mut millis = 0i64;
+    if bytes.get(at) == Some(&b'.') {
+        at += 1;
+        let start = at;
+        while bytes.get(at).is_some_and(|byte| byte.is_ascii_digit()) {
+            at += 1;
+        }
+        if at == start {
+            return None;
+        }
+        for (index, byte) in raw[start..at].bytes().take(3).enumerate() {
+            millis += i64::from(byte - b'0') * 10i64.pow(2 - index as u32);
+        }
+    }
+
+    let offset_seconds = match bytes.get(at) {
+        Some(b'Z' | b'z') => {
+            at += 1;
+            0
+        }
+        Some(sign @ (b'+' | b'-')) => {
+            let direction = if *sign == b'-' { -1 } else { 1 };
+            at += 1;
+            let hours = two(at)?;
+            at += 2;
+            if bytes.get(at) == Some(&b':') {
+                at += 1;
+            }
+            let minutes = two(at)?;
+            at += 2;
+            direction * (hours * 3600 + minutes * 60)
+        }
+        None => 0,
+        _ => return None,
+    };
+    if !raw[at..].trim().is_empty() {
+        return None;
+    }
+
+    let days = days_from_civil(year, month, day);
+    let seconds = days
+        .checked_mul(86_400)?
+        .checked_add(hour * 3600 + minute * 60 + second - offset_seconds)?;
+    seconds.checked_mul(1000)?.checked_add(millis)
+}
+
+/// Days since 1970-01-01 for a proleptic Gregorian date.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let month_index = (month + 9) % 12;
+    let day_of_year = (153 * month_index + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+/// Derive a fallback short title from the first non-empty line of user text.
+pub(crate) fn fallback_title_from_text(text: &str) -> Option<String> {
+    let first_line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('<'))?;
+    let (clipped, was_clipped) = clip_text(first_line, 80);
+    if was_clipped {
+        Some(format!("{clipped}…"))
+    } else {
+        Some(clipped)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{clip_text, parse_iso_millis, parse_jsonl, ParseLimits};
+
+    const LIMITS: ParseLimits = ParseLimits {
+        max_entry_chars: 4_000,
+        tool_call_chars: 2_000,
+    };
+
+    #[test]
+    fn reads_header_fields_and_final_title() {
+        let log = [
+            r#"{"type":"session","version":4,"id":"abc","createdAt":100,"cwd":"/tmp/proj","origin":"subagent","agentPreset":"standard"}"#,
+            r#"{"type":"session/title","seq":2,"time":120,"data":{"title":"first"}}"#,
+            r#"{"type":"turn/start","seq":3,"time":130,"data":{"turn":1}}"#,
+            r#"{"type":"session/title","seq":4,"time":140,"data":{"title":"final"}}"#,
+        ]
+        .join("\n");
+        let session = parse_jsonl(&log, "fallback", &LIMITS);
+        assert_eq!(session.id, "abc");
+        assert_eq!(session.cwd, "/tmp/proj");
+        assert_eq!(session.created_at, 100);
+        assert_eq!(session.last_at, 140);
+        assert_eq!(session.title.as_deref(), Some("final"));
+        assert_eq!(session.origin.as_deref(), Some("subagent"));
+        assert_eq!(session.agent_preset.as_deref(), Some("standard"));
+        assert_eq!(session.turns, 1);
+        let titles: Vec<_> = session.entries.iter().filter(|entry| entry.kind == "title").collect();
+        assert_eq!(titles.len(), 1);
+        assert_eq!(titles[0].seq, 4);
+        assert_eq!(titles[0].text, "final");
+    }
+
+    #[test]
+    fn indexes_only_human_user_messages() {
+        let log = [
+            r#"{"type":"session","id":"abc","createdAt":1}"#,
+            r#"{"type":"user/message","seq":1,"time":10,"data":{"source":{"kind":"runtime-context"},"content":[{"type":"text","text":"injected"}]}}"#,
+            r#"{"type":"user/message","seq":2,"time":11,"data":{"source":{"kind":"user"},"content":[{"type":"text","text":"hello"},{"type":"text","text":"world"}]}}"#,
+        ]
+        .join("\n");
+        let session = parse_jsonl(&log, "fallback", &LIMITS);
+        assert_eq!(session.entries.len(), 1);
+        assert_eq!(session.entries[0].kind, "user");
+        assert_eq!(session.entries[0].text, "hello\nworld");
+    }
+
+    #[test]
+    fn indexes_assistant_text_blocks_but_not_reasoning() {
+        let log = [
+            r#"{"type":"session","id":"abc","createdAt":1}"#,
+            r#"{"type":"assistant/message","seq":5,"time":50,"data":{"turn":2,"message":{"content":[{"type":"reasoning","text":"secret"},{"type":"text","text":"visible"},{"type":"tool-call","name":"x"}]}}}"#,
+        ]
+        .join("\n");
+        let session = parse_jsonl(&log, "fallback", &LIMITS);
+        assert_eq!(session.entries.len(), 1);
+        assert_eq!(session.entries[0].kind, "assistant");
+        assert_eq!(session.entries[0].text, "visible");
+        assert_eq!(session.entries[0].turn, Some(2));
+    }
+
+    #[test]
+    fn clips_entry_and_tool_text_at_the_configured_cap() {
+        let long = "x".repeat(50);
+        let log = [
+            r#"{"type":"session","id":"abc","createdAt":1}"#.to_owned(),
+            format!(
+                r#"{{"type":"user/message","seq":1,"time":10,"data":{{"source":{{"kind":"user"}},"content":[{{"type":"text","text":"{long}"}}]}}}}"#
+            ),
+            format!(
+                r#"{{"type":"tool/call","seq":2,"time":11,"data":{{"name":"tool","arguments":"{long}"}}}}"#
+            ),
+        ]
+        .join("\n");
+        let limits = ParseLimits {
+            max_entry_chars: 20,
+            tool_call_chars: 10,
+        };
+        let session = parse_jsonl(&log, "fallback", &limits);
+        assert_eq!(session.entries[0].text.len(), 20);
+        assert!(session.entries[0].clipped);
+        assert_eq!(session.entries[1].text, "tool xxxxx");
+        assert!(session.entries[1].clipped);
+    }
+
+    #[test]
+    fn skips_corrupt_lines() {
+        let log = [
+            r#"{"type":"session","id":"abc","createdAt":1}"#,
+            "{not json",
+            r#"{"type":"turn/start","seq":1,"time":10,"data":{}}"#,
+        ]
+        .join("\n");
+        let session = parse_jsonl(&log, "fallback", &LIMITS);
+        assert_eq!(session.turns, 1);
+    }
+
+    #[test]
+    fn falls_back_to_the_session_directory_name() {
+        let log = r#"{"type":"turn/start","seq":1,"time":10,"data":{}}"#;
+        let session = parse_jsonl(log, "dir-name", &LIMITS);
+        assert_eq!(session.id, "dir-name");
+        assert_eq!(session.created_at, 10);
+        assert_eq!(session.last_at, 10);
+    }
+
+    #[test]
+    fn clipping_counts_utf16_units() {
+        assert_eq!(clip_text("广告点击", 2), ("广告".to_owned(), true));
+        assert_eq!(clip_text("a😀b", 3), ("a😀".to_owned(), true));
+        assert_eq!(clip_text("abc", 3), ("abc".to_owned(), false));
+    }
+
+    #[test]
+    fn parses_iso_timestamps() {
+        assert_eq!(parse_iso_millis("1970-01-01T00:00:00.000Z"), Some(0));
+        assert_eq!(parse_iso_millis("2026-03-27T01:58:23.430Z"), Some(1_774_576_703_430));
+        assert_eq!(parse_iso_millis("1970-01-01T08:00:00+08:00"), Some(0));
+    }
+}
