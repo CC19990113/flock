@@ -6,16 +6,18 @@
  * - `flock_list_sessions`
  * - `flock_send` (extracts `from_session` from `exec.agent` so replies route back)
  * - `flock_room_history`
+ * - `flock_sessiongraph`
  *
  * @module dsh-plugin-flock/tools
  */
 
 import { sessionIdOf, type Disposer, type ToolDefinition, type ToolsService } from './services.ts'
-import { resolveFlockHttpUrl } from './ws-client.ts'
+import { resolveFlockAuthToken, resolveFlockHttpUrl } from './ws-client.ts'
 
 export interface FlockToolsOptions {
   readonly httpUrl?: string
   readonly peerId?: string
+  readonly authToken?: string
   readonly fetchImpl?: typeof fetch
   readonly onLog?: (message: string) => void
 }
@@ -24,8 +26,14 @@ async function requestJson(
   fetchImpl: typeof fetch,
   url: string,
   init: RequestInit,
+  authTokenOverride?: string,
 ): Promise<unknown> {
-  const response = await fetchImpl(url, init)
+  const token = resolveFlockAuthToken(authTokenOverride)
+  const headers = new Headers(init.headers)
+  if (token !== undefined && !headers.has('authorization')) {
+    headers.set('Authorization', `Bearer ${token}`)
+  }
+  const response = await fetchImpl(url, { ...init, headers })
   const text = await response.text()
   if (!response.ok) {
     throw new Error(`Flock HTTP ${response.status} ${response.statusText}: ${text || url}`)
@@ -85,6 +93,7 @@ function normalizeTargets(raw: unknown): Array<{
 export function createFlockToolDefinitions(options: FlockToolsOptions = {}): ToolDefinition[] {
   const httpUrl = resolveFlockHttpUrl(options.httpUrl)
   const peerId = options.peerId ?? 'dsh'
+  const authTokenOverride = options.authToken
   const fetchImpl = options.fetchImpl ?? globalThis.fetch
 
   const rosterTool: ToolDefinition = {
@@ -109,10 +118,15 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
       render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
     },
     execute: async (_args, exec) => {
-      const data = (await requestJson(fetchImpl, `${httpUrl}/api/v1/status`, {
-        method: 'GET',
-        signal: exec.signal,
-      })) as Record<string, unknown> | null
+      const data = (await requestJson(
+        fetchImpl,
+        `${httpUrl}/api/v1/status`,
+        {
+          method: 'GET',
+          signal: exec.signal,
+        },
+        authTokenOverride,
+      )) as Record<string, unknown> | null
       const peers = Array.isArray(data?.peers) ? data.peers : []
       const globalPaused = Boolean(data?.paused)
       return { global_paused: globalPaused, peers }
@@ -122,13 +136,29 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
   const listSessionsTool: ToolDefinition = {
     name: 'flock_list_sessions',
     description:
-      'List active/known sessions for a Flock peer (such as antigravity or dsh), including session_id, title, workspace_path, and run_state (idle, busy, waiting_approval, offline).',
+      'List active/known sessions for a Flock peer (such as antigravity or dsh), with optional workspace_path, query, run_state, and limit filters.',
     parameters: {
       type: 'object',
       properties: {
         peer_id: {
           type: 'string',
           description: 'Target peer identifier (e.g. "antigravity" or "dsh").',
+        },
+        workspace_path: {
+          type: 'string',
+          description: 'Optional case-insensitive workspace path substring filter.',
+        },
+        query: {
+          type: 'string',
+          description: 'Optional case-insensitive search across title, summary, session_id, and workspace_path.',
+        },
+        run_state: {
+          type: 'string',
+          description: 'Optional run_state filter (idle, busy, waiting_approval, offline).',
+        },
+        limit: {
+          type: 'number',
+          description: 'Optional maximum number of sessions to return (default 25, max 200).',
         },
       },
       required: ['peer_id'],
@@ -149,13 +179,31 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
     execute: async (args, exec) => {
       const targetPeer = typeof args.peer_id === 'string' ? args.peer_id.trim() : ''
       if (!targetPeer) throw new Error('peer_id is required')
+
+      const params = new URLSearchParams()
+      if (typeof args.workspace_path === 'string' && args.workspace_path.trim()) {
+        params.set('workspace_path', args.workspace_path.trim())
+      }
+      if (typeof args.query === 'string' && args.query.trim()) {
+        params.set('query', args.query.trim())
+      }
+      if (typeof args.run_state === 'string' && args.run_state.trim()) {
+        params.set('run_state', args.run_state.trim())
+      }
+      if (typeof args.limit === 'number' && Number.isFinite(args.limit) && args.limit > 0) {
+        params.set('limit', String(Math.floor(args.limit)))
+      }
+      const qs = params.toString()
+      const url = `${httpUrl}/api/v1/peers/${encodeURIComponent(targetPeer)}/sessions${qs ? `?${qs}` : ''}`
+
       const data = await requestJson(
         fetchImpl,
-        `${httpUrl}/api/v1/peers/${encodeURIComponent(targetPeer)}/sessions`,
+        url,
         {
           method: 'GET',
           signal: exec.signal,
         },
+        authTokenOverride,
       )
       const sessions = Array.isArray(data)
         ? data
@@ -242,12 +290,17 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
         roomId !== undefined
           ? `${httpUrl}/api/v1/rooms/${encodeURIComponent(roomId)}/messages`
           : `${httpUrl}/api/v1/messages`
-      const res = (await requestJson(fetchImpl, targetUrl, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(payload),
-        signal: exec.signal,
-      })) as Record<string, unknown> | null
+      const res = (await requestJson(
+        fetchImpl,
+        targetUrl,
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(payload),
+          signal: exec.signal,
+        },
+        authTokenOverride,
+      )) as Record<string, unknown> | null
 
       return {
         message_id: typeof res?.message_id === 'string' ? res.message_id : '',
@@ -303,6 +356,7 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
           method: 'GET',
           signal: exec.signal,
         },
+        authTokenOverride,
       )
       const record =
         typeof data === 'object' && data !== null && !Array.isArray(data)
@@ -323,7 +377,133 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
     },
   }
 
-  return [rosterTool, listSessionsTool, sendTool, roomHistoryTool]
+  const sessionGraphTool: ToolDefinition = {
+    name: 'flock_sessiongraph',
+    description:
+      'Search and inspect cross-harness session history (dsh, codex, antigravity, claude, flock_rooms) with Chinese bigram + BM25 search. Supports 9 operations: search, session, event, trace, timeline, workspaces, status, touched, index.',
+    parameters: {
+      type: 'object',
+      properties: {
+        operation: {
+          type: 'string',
+          description:
+            'Operation to execute (default "search"): search | session | event | trace | timeline | workspaces | status | touched | index.',
+        },
+        query: {
+          type: 'string',
+          description: 'Search query (Chinese bigrams or English terms) or path filter for touched.',
+        },
+        session_id: {
+          type: 'string',
+          description: 'Session ID (or unique prefix) for session, event, trace, or search filter.',
+        },
+        workspace: {
+          type: 'string',
+          description: 'Filter by workspace path (exact, or prefix when ending with "/").',
+        },
+        source: {
+          type: 'string',
+          description: 'Filter by source harness: dsh, codex, antigravity, claude, or flock_rooms.',
+        },
+        since: {
+          type: 'number',
+          description: 'Inclusive lower timestamp bound (epoch ms or seconds).',
+        },
+        until: {
+          type: 'number',
+          description: 'Inclusive upper timestamp bound (epoch ms or seconds).',
+        },
+        kinds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Entry kind filter: user, assistant, tool, title.',
+        },
+        limit: {
+          type: 'number',
+          description: 'Maximum results to return.',
+        },
+        offset: {
+          type: 'number',
+          description: 'Pagination offset.',
+        },
+        dedupe_by_session: {
+          type: 'boolean',
+          description: 'Keep only best hit per session when searching (default true).',
+        },
+        seq: {
+          type: 'number',
+          description: 'Entry sequence number for operation="event".',
+        },
+        window_before: {
+          type: 'number',
+          description: 'Context entries before seq for operation="event".',
+        },
+        window_after: {
+          type: 'number',
+          description: 'Context entries after seq for operation="event".',
+        },
+        depth: {
+          type: 'number',
+          description: 'Max descendant depth for operation="trace".',
+        },
+        max_snippet_chars: {
+          type: 'number',
+          description: 'Max characters per rendered snippet.',
+        },
+        force: {
+          type: 'boolean',
+          description: 'Force full index rebuild when operation="index".',
+        },
+      },
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: true,
+      },
+      render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+    },
+    execute: async (args, exec) => {
+      const payload: Record<string, unknown> = {}
+      for (const key of [
+        'operation',
+        'query',
+        'session_id',
+        'workspace',
+        'source',
+        'since',
+        'until',
+        'kinds',
+        'limit',
+        'offset',
+        'dedupe_by_session',
+        'seq',
+        'window_before',
+        'window_after',
+        'depth',
+        'max_snippet_chars',
+        'force',
+      ] as const) {
+        if (args[key] !== undefined) {
+          payload[key] = args[key]
+        }
+      }
+      return await requestJson(
+        fetchImpl,
+        `${httpUrl}/api/v1/sessiongraph/query`,
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(payload),
+          signal: exec.signal,
+        },
+        authTokenOverride,
+      )
+    },
+  }
+
+  return [rosterTool, listSessionsTool, sendTool, roomHistoryTool, sessionGraphTool]
 }
 
 export function registerFlockTools(

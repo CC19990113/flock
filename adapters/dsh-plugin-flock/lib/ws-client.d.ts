@@ -87,6 +87,7 @@ export interface FlockWsClientOptions {
     readonly peerId?: string;
     readonly adapterVersion?: string;
     readonly capabilities?: readonly string[];
+    readonly authToken?: string;
     readonly initialBackoffMs?: number;
     readonly maxBackoffMs?: number;
     readonly onConnected?: () => void | Promise<void>;
@@ -96,6 +97,7 @@ export interface FlockWsClientOptions {
 }
 export declare function resolveFlockWsUrl(override?: string): string;
 export declare function resolveFlockHttpUrl(override?: string): string;
+export declare function resolveFlockAuthToken(override?: string): string | undefined;
 /**
  * Resilient WebSocket adapter client with exponential backoff reconnect.
  */

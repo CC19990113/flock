@@ -5,7 +5,8 @@ Flock connects Antigravity with peer AI harnesses (such as DeepSeek Harness Desk
 ## Available Flock MCP Tools
 
 - `flock_roster`: List configured peers, their capabilities, online state, permissions (`can_be_called`, `can_initiate`, `allow_new_session`, `allow_reuse_session`, `max_autonomous_hops`), and whether global pause (`global_paused`) is active.
-- `flock_list_sessions(peer_id)`: Inspect existing sessions on a peer (`session_id`, `title`, `workspace_path`, `run_state`, `summary`, `updated_at`).
+- `flock_list_sessions(peer_id, workspace_path?, query?, run_state?, limit?)`: Inspect existing sessions on a peer (`session_id`, `title`, `workspace_path`, `run_state`, `summary`, `updated_at`), optionally filtering by workspace, search query, run state, or limit (default 25, max 200).
+- `flock_sessiongraph(operation?, query?, session_id?, workspace?, source?, ...)`: 9-operation cross-harness history search & inspection (`search` default with Chinese bigram + BM25 ranking, `session`, `event`, `trace`, `timeline`, `workspaces`, `status`, `touched`, `index`) across `dsh`, `codex`, `antigravity`, `claude`, and `flock_rooms`.
 - `flock_send(from_peer?, from_session?, room_id?, targets, content, reply_to?, attachments?)`: Non-blocking send into a Flock room. Respects peer permissions, hop limits, and busy-aware idle debouncing.
 - `flock_room_history(room_id, limit?)`: Read prior messages in a Flock room for context.
 - `flock_report_status(peer_id, session_id, run_state, title?, workspace_path?, summary?)`: Report session status updates if needed.

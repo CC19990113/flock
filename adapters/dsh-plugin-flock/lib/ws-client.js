@@ -7,6 +7,9 @@
  *
  * @module dsh-plugin-flock/ws-client
  */
+import { readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import WebSocket from 'ws';
 const DEFAULT_WS_URL = 'ws://127.0.0.1:47200/ws/adapter/dsh';
 const DEFAULT_HTTP_URL = 'http://127.0.0.1:47200';
@@ -18,6 +21,24 @@ export function resolveFlockHttpUrl(override) {
     const raw = override ?? process.env.FLOCK_HTTP_URL ?? DEFAULT_HTTP_URL;
     return (raw.trim() || DEFAULT_HTTP_URL).replace(/\/+$/, '');
 }
+export function resolveFlockAuthToken(override) {
+    if (override !== undefined) {
+        const trimmed = override.trim();
+        return trimmed.length > 0 ? trimmed : undefined;
+    }
+    const envToken = process.env.FLOCK_AUTH_TOKEN?.trim();
+    if (envToken)
+        return envToken;
+    const flockHome = process.env.FLOCK_HOME?.trim() || join(homedir(), '.config', 'flock');
+    const tokenPath = join(flockHome, 'auth.token');
+    try {
+        const fileToken = readFileSync(tokenPath, 'utf8').trim();
+        return fileToken.length > 0 ? fileToken : undefined;
+    }
+    catch {
+        return undefined;
+    }
+}
 /**
  * Resilient WebSocket adapter client with exponential backoff reconnect.
  */
@@ -26,6 +47,7 @@ export class FlockWsClient {
     #peerId;
     #adapterVersion;
     #capabilities;
+    #authTokenOverride;
     #initialBackoffMs;
     #maxBackoffMs;
     #onConnected;
@@ -41,6 +63,7 @@ export class FlockWsClient {
         this.#peerId = options.peerId ?? 'dsh';
         this.#adapterVersion = options.adapterVersion ?? '0.1.0';
         this.#capabilities = options.capabilities ?? ['coding', 'workspace', 'sessions', 'tools'];
+        this.#authTokenOverride = options.authToken;
         this.#initialBackoffMs = Math.max(50, options.initialBackoffMs ?? 500);
         this.#maxBackoffMs = Math.max(this.#initialBackoffMs, options.maxBackoffMs ?? 30_000);
         this.#currentBackoffMs = this.#initialBackoffMs;
@@ -100,7 +123,11 @@ export class FlockWsClient {
             return;
         let ws;
         try {
-            ws = new WebSocket(this.#url);
+            const token = resolveFlockAuthToken(this.#authTokenOverride);
+            ws =
+                token !== undefined
+                    ? new WebSocket(this.#url, { headers: { Authorization: `Bearer ${token}` } })
+                    : new WebSocket(this.#url);
         }
         catch (error) {
             this.#log(`ws connect threw: ${describeError(error)}`);

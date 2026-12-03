@@ -8,6 +8,9 @@
  * @module dsh-plugin-flock/ws-client
  */
 
+import { readFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 import WebSocket from 'ws'
 
 export type RunState = 'idle' | 'busy' | 'waiting_approval' | 'offline'
@@ -99,6 +102,7 @@ export interface FlockWsClientOptions {
   readonly peerId?: string
   readonly adapterVersion?: string
   readonly capabilities?: readonly string[]
+  readonly authToken?: string
   readonly initialBackoffMs?: number
   readonly maxBackoffMs?: number
   readonly onConnected?: () => void | Promise<void>
@@ -120,6 +124,23 @@ export function resolveFlockHttpUrl(override?: string): string {
   return (raw.trim() || DEFAULT_HTTP_URL).replace(/\/+$/, '')
 }
 
+export function resolveFlockAuthToken(override?: string): string | undefined {
+  if (override !== undefined) {
+    const trimmed = override.trim()
+    return trimmed.length > 0 ? trimmed : undefined
+  }
+  const envToken = process.env.FLOCK_AUTH_TOKEN?.trim()
+  if (envToken) return envToken
+  const flockHome = process.env.FLOCK_HOME?.trim() || join(homedir(), '.config', 'flock')
+  const tokenPath = join(flockHome, 'auth.token')
+  try {
+    const fileToken = readFileSync(tokenPath, 'utf8').trim()
+    return fileToken.length > 0 ? fileToken : undefined
+  } catch {
+    return undefined
+  }
+}
+
 /**
  * Resilient WebSocket adapter client with exponential backoff reconnect.
  */
@@ -128,6 +149,7 @@ export class FlockWsClient {
   readonly #peerId: string
   readonly #adapterVersion: string
   readonly #capabilities: readonly string[]
+  readonly #authTokenOverride?: string
   readonly #initialBackoffMs: number
   readonly #maxBackoffMs: number
   readonly #onConnected?: () => void | Promise<void>
@@ -145,6 +167,7 @@ export class FlockWsClient {
     this.#peerId = options.peerId ?? 'dsh'
     this.#adapterVersion = options.adapterVersion ?? '0.1.0'
     this.#capabilities = options.capabilities ?? ['coding', 'workspace', 'sessions', 'tools']
+    this.#authTokenOverride = options.authToken
     this.#initialBackoffMs = Math.max(50, options.initialBackoffMs ?? 500)
     this.#maxBackoffMs = Math.max(this.#initialBackoffMs, options.maxBackoffMs ?? 30_000)
     this.#currentBackoffMs = this.#initialBackoffMs
@@ -205,7 +228,11 @@ export class FlockWsClient {
 
     let ws: WebSocket
     try {
-      ws = new WebSocket(this.#url)
+      const token = resolveFlockAuthToken(this.#authTokenOverride)
+      ws =
+        token !== undefined
+          ? new WebSocket(this.#url, { headers: { Authorization: `Bearer ${token}` } })
+          : new WebSocket(this.#url)
     } catch (error) {
       this.#log(`ws connect threw: ${describeError(error)}`)
       this.#scheduleReconnect()

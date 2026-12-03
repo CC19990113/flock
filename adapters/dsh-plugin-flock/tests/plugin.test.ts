@@ -7,11 +7,15 @@
  */
 
 import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { test } from 'node:test'
 import { WebSocketServer, type WebSocket } from 'ws'
 
 import { apply, inject, name, type FlockRuntime } from '../src/host.ts'
+import { resolveFlockAuthToken } from '../src/ws-client.ts'
 import {
   readStreamFrame,
   sessionIdOf,
@@ -224,15 +228,24 @@ async function readBody(req: IncomingMessage): Promise<string> {
   return Buffer.concat(chunks).toString('utf8')
 }
 
-async function startMockFlockServer() {
+async function startMockFlockServer(expectedToken?: string) {
   const receivedWs: Array<Record<string, unknown>> = []
   const sockets = new Set<WebSocket>()
-  const httpRequests: Array<{ method: string; url: string; body: unknown }> = []
+  const httpRequests: Array<{ method: string; url: string; body: unknown; auth?: string }> = []
+  const wsAuthHeaders: Array<string | undefined> = []
 
   const httpServer = createServer(async (req: IncomingMessage, res: ServerResponse) => {
     const rawBody = await readBody(req)
     const parsedBody = rawBody ? JSON.parse(rawBody) : null
-    httpRequests.push({ method: req.method ?? 'GET', url: req.url ?? '/', body: parsedBody })
+    const auth = req.headers.authorization
+    httpRequests.push({ method: req.method ?? 'GET', url: req.url ?? '/', body: parsedBody, auth })
+
+    if (expectedToken && auth !== `Bearer ${expectedToken}`) {
+      res.statusCode = 401
+      res.setHeader('content-type', 'application/json')
+      res.end(JSON.stringify({ error: 'unauthorized' }))
+      return
+    }
 
     res.setHeader('content-type', 'application/json')
 
@@ -252,11 +265,34 @@ async function startMockFlockServer() {
       return
     }
 
-    if (req.method === 'GET' && req.url === '/api/v1/peers/antigravity/sessions') {
+    if (req.method === 'GET' && req.url?.startsWith('/api/v1/peers/antigravity/sessions')) {
       res.end(
         JSON.stringify({
           peer_id: 'antigravity',
           sessions: [{ peer_id: 'antigravity', session_id: 'conv-1', run_state: 'idle', updated_at: 100 }],
+        }),
+      )
+      return
+    }
+
+    if (req.method === 'POST' && req.url === '/api/v1/sessiongraph/query') {
+      res.end(
+        JSON.stringify({
+          operation: (parsedBody as Record<string, unknown> | null)?.operation ?? 'search',
+          hits: [
+            {
+              sessionId: 'dsh-sess-1',
+              source: 'dsh',
+              workspace: '/Users/admin/www/flock',
+              time: 123456,
+              kind: 'user',
+              seq: 1,
+              snippet: '中文检索测试',
+              length: 6,
+            },
+          ],
+          total: 1,
+          truncated: false,
         }),
       )
       return
@@ -296,7 +332,12 @@ async function startMockFlockServer() {
   const port = addr.port
 
   const wss = new WebSocketServer({ server: httpServer, path: '/ws/adapter/dsh' })
-  wss.on('connection', (ws) => {
+  wss.on('connection', (ws, req) => {
+    wsAuthHeaders.push(req.headers.authorization)
+    if (expectedToken && req.headers.authorization !== `Bearer ${expectedToken}`) {
+      ws.close(1008, 'unauthorized')
+      return
+    }
     sockets.add(ws)
     ws.on('message', (data) => {
       receivedWs.push(JSON.parse(data.toString()) as Record<string, unknown>)
@@ -325,6 +366,7 @@ async function startMockFlockServer() {
     httpUrl: `http://127.0.0.1:${port}`,
     receivedWs,
     httpRequests,
+    wsAuthHeaders,
     sockets,
     sendRpc,
     async close() {
@@ -397,11 +439,34 @@ test('connects with exponential backoff when flockd starts later, handles RPCs, 
       )
       return
     }
-    if (req.method === 'GET' && req.url === '/api/v1/peers/antigravity/sessions') {
+    if (req.method === 'GET' && req.url?.startsWith('/api/v1/peers/antigravity/sessions')) {
       res.end(
         JSON.stringify({
           peer_id: 'antigravity',
           sessions: [{ peer_id: 'antigravity', session_id: 'conv-1', run_state: 'idle', updated_at: 100 }],
+        }),
+      )
+      return
+    }
+
+    if (req.method === 'POST' && req.url === '/api/v1/sessiongraph/query') {
+      res.end(
+        JSON.stringify({
+          operation: (parsedBody as Record<string, unknown> | null)?.operation ?? 'search',
+          hits: [
+            {
+              sessionId: 'dsh-sess-1',
+              source: 'dsh',
+              workspace: '/Users/admin/www/flock',
+              time: 123456,
+              kind: 'user',
+              seq: 1,
+              snippet: '中文检索测试',
+              length: 6,
+            },
+          ],
+          total: 1,
+          truncated: false,
         }),
       )
       return
@@ -640,6 +705,7 @@ test('connects with exponential backoff when flockd starts later, handles RPCs, 
       'flock_room_history',
       'flock_roster',
       'flock_send',
+      'flock_sessiongraph',
     ])
 
     const rosterTool = host.registeredTools.get('flock_roster')!.def
@@ -852,5 +918,74 @@ test('handles RPC error cases, explicit workspaceId precedence, room-targeted fl
   } finally {
     host.disposeAll()
     await server.close()
+  }
+})
+
+test('attaches Bearer auth token from FLOCK_HOME/auth.token and supports sessiongraph + filtered list_sessions', async () => {
+  const tmpHome = mkdtempSync(join(tmpdir(), 'flock-dsh-auth-'))
+  const token = 'test-secret-token-64hex'
+  writeFileSync(join(tmpHome, 'auth.token'), `${token}\n`, 'utf8')
+
+  const prevFlockHome = process.env.FLOCK_HOME
+  const prevAuthEnv = process.env.FLOCK_AUTH_TOKEN
+  process.env.FLOCK_HOME = tmpHome
+  delete process.env.FLOCK_AUTH_TOKEN
+
+  const server = await startMockFlockServer(token)
+  const host = createMockHost()
+
+  try {
+    assert.equal(resolveFlockAuthToken(), token)
+
+    apply(host.ctx, {
+      wsUrl: server.wsUrl,
+      httpUrl: server.httpUrl,
+      initialBackoffMs: 50,
+    })
+
+    await waitFor(
+      () => server.receivedWs.some((m) => m.type === 'hello'),
+      3_000,
+      'authenticated hello',
+    )
+    assert.equal(server.wsAuthHeaders[0], `Bearer ${token}`)
+
+    const listTool = host.registeredTools.get('flock_list_sessions')!.def
+    await listTool.execute(
+      { peer_id: 'antigravity', workspace_path: '/Users/admin/www/flock', query: 'auth', limit: 10 },
+      {},
+    )
+    const listReq = server.httpRequests.find((r) =>
+      r.url.startsWith('/api/v1/peers/antigravity/sessions?'),
+    )
+    assert.ok(listReq)
+    assert.equal(listReq.auth, `Bearer ${token}`)
+    assert.match(listReq.url, /workspace_path=%2FUsers%2Fadmin%2Fwww%2Fflock/)
+    assert.match(listReq.url, /query=auth/)
+    assert.match(listReq.url, /limit=10/)
+
+    const sgTool = host.registeredTools.get('flock_sessiongraph')!.def
+    const sgRes = (await sgTool.execute(
+      { operation: 'search', query: '中文检索', source: 'dsh', limit: 5 },
+      {},
+    )) as Record<string, unknown>
+    assert.equal(sgRes.operation, 'search')
+    assert.equal(sgRes.total, 1)
+    const sgReq = server.httpRequests.find((r) => r.url === '/api/v1/sessiongraph/query')
+    assert.ok(sgReq)
+    assert.equal(sgReq.auth, `Bearer ${token}`)
+    assert.deepEqual(sgReq.body, {
+      operation: 'search',
+      query: '中文检索',
+      source: 'dsh',
+      limit: 5,
+    })
+  } finally {
+    host.disposeAll()
+    await server.close()
+    if (prevFlockHome === undefined) delete process.env.FLOCK_HOME
+    else process.env.FLOCK_HOME = prevFlockHome
+    if (prevAuthEnv !== undefined) process.env.FLOCK_AUTH_TOKEN = prevAuthEnv
+    rmSync(tmpHome, { recursive: true, force: true })
   }
 })

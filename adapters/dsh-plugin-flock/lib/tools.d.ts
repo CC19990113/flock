@@ -6,6 +6,7 @@
  * - `flock_list_sessions`
  * - `flock_send` (extracts `from_session` from `exec.agent` so replies route back)
  * - `flock_room_history`
+ * - `flock_sessiongraph`
  *
  * @module dsh-plugin-flock/tools
  */
@@ -13,6 +14,7 @@ import { type Disposer, type ToolDefinition, type ToolsService } from './service
 export interface FlockToolsOptions {
     readonly httpUrl?: string;
     readonly peerId?: string;
+    readonly authToken?: string;
     readonly fetchImpl?: typeof fetch;
     readonly onLog?: (message: string) => void;
 }

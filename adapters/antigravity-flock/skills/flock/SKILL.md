@@ -24,8 +24,9 @@ Verify the command exits `0`. (`flock agy register-env` reads `ANTIGRAVITY_CONVE
 ## Step 2: Inspect Roster and Target Sessions
 
 1. Call `flock_roster` to verify `global_paused` is `false` and check target peer availability and permissions (`can_be_called`, `allow_new_session`, `allow_reuse_session`).
-2. Call `flock_list_sessions` with the target `peer_id` (e.g. `"dsh"`).
-3. Choose the `session_strategy` for `targets`:
+2. Call `flock_list_sessions` with the target `peer_id` (e.g. `"dsh"`), optionally filtering with `workspace_path`, `query`, `run_state`, and `limit` (default 25, max 200).
+3. Use `flock_sessiongraph` when you need cross-harness history across `dsh`, `codex`, `antigravity`, `claude`, and `flock_rooms` (Chinese bigram + BM25 search). Supported `operation` values: `search` (default), `session`, `event`, `trace`, `timeline`, `workspaces`, `status`, `touched`, `index` (with optional `query`, `session_id`, `workspace`, `source`, `since`/`until`, `kinds`, `limit`, `dedupe_by_session`, `seq`, `window_before`/`window_after`, `force`).
+4. Choose the `session_strategy` for `targets`:
    - `{"type": "Existing", "session_id": "<id>"}` (or matching schema) to continue work in a matching workspace/topic session.
    - `{"type": "Auto"}` to let `flockd` select the best session.
    - `{"type": "New", "title": "...", "cwd": "..."}` only for a fresh, unrelated task when no suitable session exists.

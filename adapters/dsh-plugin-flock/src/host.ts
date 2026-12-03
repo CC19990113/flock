@@ -9,7 +9,8 @@
  *   `frame.type === 'end'`), `approval/request`, and `user-questions/request`
  *   events (unconditionally delegating via `next()`).
  * - Registers native DSH tools (`flock_roster`, `flock_list_sessions`,
- *   `flock_send`, `flock_room_history`) that extract `exec.agent` session IDs.
+ *   `flock_send`, `flock_room_history`, `flock_sessiongraph`) that extract
+ *   `exec.agent` session IDs.
  *
  * HARD RULE — Zero-Interference Invariant:
  * NEVER call `sessionController.selectModel`, NEVER touch model, provider,
@@ -49,6 +50,7 @@ export interface FlockPluginConfig {
   readonly wsUrl?: string
   readonly httpUrl?: string
   readonly peerId?: string
+  readonly authToken?: string
   readonly initialBackoffMs?: number
   readonly maxBackoffMs?: number
 }
@@ -103,6 +105,7 @@ export class FlockRuntime {
   readonly #peerId: string
   readonly #wsClient: FlockWsClient
   readonly #httpUrl: string
+  readonly #authToken?: string
   readonly #fetchImpl?: typeof fetch
   readonly #onLog?: (message: string) => void
   readonly #turns = new Map<string, TurnState>()
@@ -117,12 +120,14 @@ export class FlockRuntime {
     this.#ctx = ctx
     this.#peerId = config.peerId ?? 'dsh'
     this.#httpUrl = resolveFlockHttpUrl(config.httpUrl)
+    this.#authToken = config.authToken
     this.#fetchImpl = internals.fetchImpl
     this.#onLog = internals.onLog
 
     this.#wsClient = new FlockWsClient({
       url: resolveFlockWsUrl(config.wsUrl),
       peerId: this.#peerId,
+      authToken: this.#authToken,
       initialBackoffMs: config.initialBackoffMs,
       maxBackoffMs: config.maxBackoffMs,
       onLog: this.#onLog,
@@ -150,6 +155,7 @@ export class FlockRuntime {
     return registerFlockTools(this.#ctx.tools, {
       httpUrl: this.#httpUrl,
       peerId: this.#peerId,
+      authToken: this.#authToken,
       fetchImpl: this.#fetchImpl,
       onLog: this.#onLog,
     })
