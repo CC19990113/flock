@@ -1,12 +1,16 @@
 use flock_core::{
     default_peers, now_unix_ms, now_unix_secs, Attachment, ChatMessage, DeliveryRecord,
-    DeliveryStatus, FlockError, HarnessKind, PeerEndpoint, PeerPermissions, PeerProfile,
-    PeersConfig, Result, Room, RunState, SessionRef, SessionStrategy,
+    DeliveryStatus, FlockError, HarnessKind, MessageSearchHit, PeerEndpoint, PeerPermissions,
+    PeerProfile, PeersConfig, Result, Room, RunState, SessionFilter, SessionRef, SessionStrategy,
 };
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
+
+const ROOM_COLUMNS: &str = "id, title, archived, created_at, updated_at";
+const DELIVERY_COLUMNS: &str = "id, message_id, room_id, from_peer, target_peer, target_session, session_strategy_json, status, attempts, last_error, debounce_until, created_at, updated_at, delivered_at, next_retry_at";
 
 #[derive(Clone)]
 pub struct FlockStore {
@@ -87,6 +91,7 @@ impl FlockStore {
             CREATE TABLE IF NOT EXISTS rooms (
                 id TEXT PRIMARY KEY,
                 title TEXT NOT NULL,
+                archived INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
             );
@@ -138,6 +143,7 @@ impl FlockStore {
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL,
                 delivered_at INTEGER,
+                next_retry_at INTEGER,
                 FOREIGN KEY (message_id) REFERENCES messages(id) ON DELETE CASCADE
             );
 
@@ -148,6 +154,37 @@ impl FlockStore {
             "#,
         )
         .map_err(|e| FlockError::Storage(e.to_string()))?;
+
+        Self::ensure_column_exists(&conn, "rooms", "archived", "INTEGER NOT NULL DEFAULT 0")?;
+        Self::ensure_column_exists(&conn, "deliveries", "next_retry_at", "INTEGER")?;
+        Ok(())
+    }
+
+    fn ensure_column_exists(
+        conn: &Connection,
+        table: &str,
+        column: &str,
+        column_def: &str,
+    ) -> Result<()> {
+        let pragma = format!("PRAGMA table_info({table})");
+        let mut stmt = conn
+            .prepare(&pragma)
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let cols = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let mut found = false;
+        for col in cols {
+            if col.map_err(|e| FlockError::Storage(e.to_string()))? == column {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            let alter = format!("ALTER TABLE {table} ADD COLUMN {column} {column_def}");
+            conn.execute(&alter, [])
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+        }
         Ok(())
     }
 
@@ -415,6 +452,83 @@ impl FlockStore {
         Ok(out)
     }
 
+    pub fn list_sessions_filtered(
+        &self,
+        peer_id: Option<&str>,
+        filter: &SessionFilter,
+    ) -> Result<Vec<SessionRef>> {
+        let conn = self.lock_conn()?;
+        let limit = filter.limit.unwrap_or(25).min(200) as i64;
+        let offset = filter.offset.unwrap_or(0) as i64;
+
+        let mut conditions: Vec<String> = Vec::new();
+        let mut params_vec: Vec<SqlValue> = Vec::new();
+
+        if let Some(pid) = peer_id.map(str::trim).filter(|s| !s.is_empty()) {
+            conditions.push("peer_id = ?".to_string());
+            params_vec.push(SqlValue::Text(pid.to_string()));
+        }
+
+        if let Some(wp) = filter
+            .workspace_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let pattern = format!("%{}%", escape_like_lower(wp));
+            conditions.push("LOWER(COALESCE(workspace_path, '')) LIKE ? ESCAPE '\\'".to_string());
+            params_vec.push(SqlValue::Text(pattern));
+        }
+
+        if let Some(q) = filter
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let pattern = format!("%{}%", escape_like_lower(q));
+            conditions.push(
+                "(LOWER(COALESCE(title, '')) LIKE ? ESCAPE '\\' \
+                 OR LOWER(COALESCE(summary, '')) LIKE ? ESCAPE '\\' \
+                 OR LOWER(session_id) LIKE ? ESCAPE '\\' \
+                 OR LOWER(COALESCE(workspace_path, '')) LIKE ? ESCAPE '\\')"
+                    .to_string(),
+            );
+            for _ in 0..4 {
+                params_vec.push(SqlValue::Text(pattern.clone()));
+            }
+        }
+
+        if let Some(run_state) = filter.run_state {
+            let state_json = serde_json::to_string(&run_state)?;
+            conditions.push("run_state = ?".to_string());
+            params_vec.push(SqlValue::Text(state_json));
+        }
+
+        let mut sql = String::from(
+            "SELECT peer_id, session_id, title, workspace_path, run_state, updated_at, summary FROM sessions",
+        );
+        if !conditions.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&conditions.join(" AND "));
+        }
+        sql.push_str(" ORDER BY updated_at DESC LIMIT ? OFFSET ?");
+        params_vec.push(SqlValue::Integer(limit));
+        params_vec.push(SqlValue::Integer(offset));
+
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params_from_iter(params_vec), row_to_session)
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| FlockError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
     // --- Rooms & Messages ---
 
     pub fn ensure_room(&self, room_id: Option<&str>, title: Option<&str>) -> Result<Room> {
@@ -425,12 +539,9 @@ impl FlockStore {
             .unwrap_or_else(|| format!("room-{}", Uuid::new_v4()));
         let now = now_unix_ms();
         let conn = self.lock_conn()?;
+        let select_sql = format!("SELECT {ROOM_COLUMNS} FROM rooms WHERE id = ?1");
         if let Some(existing) = conn
-            .query_row(
-                "SELECT id, title, created_at, updated_at FROM rooms WHERE id = ?1",
-                params![id],
-                row_to_room,
-            )
+            .query_row(&select_sql, params![id], row_to_room)
             .optional()
             .map_err(|e| FlockError::Storage(e.to_string()))?
         {
@@ -442,13 +553,14 @@ impl FlockStore {
             .map(str::to_string)
             .unwrap_or_else(|| format!("Room {}", &id.chars().take(12).collect::<String>()));
         conn.execute(
-            "INSERT INTO rooms (id, title, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO rooms (id, title, archived, created_at, updated_at) VALUES (?1, ?2, 0, ?3, ?4)",
             params![id, room_title, now, now],
         )
         .map_err(|e| FlockError::Storage(e.to_string()))?;
         Ok(Room {
             id,
             title: room_title,
+            archived: false,
             created_at: now,
             updated_at: now,
         })
@@ -456,19 +568,17 @@ impl FlockStore {
 
     pub fn get_room(&self, room_id: &str) -> Result<Option<Room>> {
         let conn = self.lock_conn()?;
-        conn.query_row(
-            "SELECT id, title, created_at, updated_at FROM rooms WHERE id = ?1",
-            params![room_id],
-            row_to_room,
-        )
-        .optional()
-        .map_err(|e| FlockError::Storage(e.to_string()))
+        let sql = format!("SELECT {ROOM_COLUMNS} FROM rooms WHERE id = ?1");
+        conn.query_row(&sql, params![room_id], row_to_room)
+            .optional()
+            .map_err(|e| FlockError::Storage(e.to_string()))
     }
 
     pub fn list_rooms(&self) -> Result<Vec<Room>> {
         let conn = self.lock_conn()?;
+        let sql = format!("SELECT {ROOM_COLUMNS} FROM rooms ORDER BY updated_at DESC");
         let mut stmt = conn
-            .prepare("SELECT id, title, created_at, updated_at FROM rooms ORDER BY updated_at DESC")
+            .prepare(&sql)
             .map_err(|e| FlockError::Storage(e.to_string()))?;
         let rows = stmt
             .query_map([], row_to_room)
@@ -478,6 +588,63 @@ impl FlockStore {
             out.push(r.map_err(|e| FlockError::Storage(e.to_string()))?);
         }
         Ok(out)
+    }
+
+    pub fn update_room(
+        &self,
+        id: &str,
+        title: Option<&str>,
+        archived: Option<bool>,
+    ) -> Result<Option<Room>> {
+        let conn = self.lock_conn()?;
+        let select_sql = format!("SELECT {ROOM_COLUMNS} FROM rooms WHERE id = ?1");
+        let Some(mut cur) = conn
+            .query_row(&select_sql, params![id], row_to_room)
+            .optional()
+            .map_err(|e| FlockError::Storage(e.to_string()))?
+        else {
+            return Ok(None);
+        };
+
+        let mut changed = false;
+        if let Some(new_title) = title.map(str::trim).filter(|s| !s.is_empty()) {
+            if cur.title != new_title {
+                cur.title = new_title.to_string();
+                changed = true;
+            }
+        }
+        if let Some(new_archived) = archived {
+            if cur.archived != new_archived {
+                cur.archived = new_archived;
+                changed = true;
+            }
+        }
+        if changed {
+            cur.updated_at = now_unix_ms();
+            let archived_int: i64 = if cur.archived { 1 } else { 0 };
+            conn.execute(
+                "UPDATE rooms SET title = ?2, archived = ?3, updated_at = ?4 WHERE id = ?1",
+                params![cur.id, cur.title, archived_int, cur.updated_at],
+            )
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        }
+        Ok(Some(cur))
+    }
+
+    pub fn delete_room(&self, id: &str) -> Result<bool> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        tx.execute("DELETE FROM deliveries WHERE room_id = ?1", params![id])
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        tx.execute("DELETE FROM messages WHERE room_id = ?1", params![id])
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let deleted = tx
+            .execute("DELETE FROM rooms WHERE id = ?1", params![id])
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        tx.commit().map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(deleted > 0)
     }
 
     pub fn insert_message(&self, msg: &ChatMessage) -> Result<()> {
@@ -543,24 +710,103 @@ impl FlockStore {
         Ok(out)
     }
 
-    pub fn search_messages(&self, query: &str, limit: usize) -> Result<Vec<ChatMessage>> {
+    pub fn search_messages(
+        &self,
+        query: &str,
+        room_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<MessageSearchHit>> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let effective_limit = limit.min(200) as i64;
+        let room_filter = room_id.map(str::trim).filter(|s| !s.is_empty());
         let conn = self.lock_conn()?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT m.id, m.room_id, m.from_peer, m.from_session, m.content, m.reply_to, m.hop_count, m.attachments_json, m.created_at
-                 FROM messages_fts f
-                 JOIN messages m ON m.id = f.message_id
-                 WHERE messages_fts MATCH ?1
-                 ORDER BY m.created_at DESC
-                 LIMIT ?2",
-            )
-            .map_err(|e| FlockError::Storage(e.to_string()))?;
-        let rows = stmt
-            .query_map(params![query, limit as i64], row_to_message)
-            .map_err(|e| FlockError::Storage(e.to_string()))?;
+
+        // 1. Try FTS5 MATCH first.
+        let fts_messages: Vec<ChatMessage> = (|| -> rusqlite::Result<Vec<ChatMessage>> {
+            let mut out = Vec::new();
+            if let Some(rid) = room_filter {
+                let mut stmt = conn.prepare(
+                    "SELECT m.id, m.room_id, m.from_peer, m.from_session, m.content, m.reply_to, m.hop_count, m.attachments_json, m.created_at
+                     FROM messages_fts f
+                     JOIN messages m ON m.id = f.message_id
+                     WHERE messages_fts MATCH ?1 AND m.room_id = ?2
+                     ORDER BY m.created_at DESC
+                     LIMIT ?3",
+                )?;
+                let rows = stmt.query_map(params![trimmed, rid, effective_limit], row_to_message)?;
+                for r in rows {
+                    out.push(r?);
+                }
+            } else {
+                let mut stmt = conn.prepare(
+                    "SELECT m.id, m.room_id, m.from_peer, m.from_session, m.content, m.reply_to, m.hop_count, m.attachments_json, m.created_at
+                     FROM messages_fts f
+                     JOIN messages m ON m.id = f.message_id
+                     WHERE messages_fts MATCH ?1
+                     ORDER BY m.created_at DESC
+                     LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![trimmed, effective_limit], row_to_message)?;
+                for r in rows {
+                    out.push(r?);
+                }
+            }
+            Ok(out)
+        })()
+        .unwrap_or_default();
+
+        if !fts_messages.is_empty() {
+            return Ok(fts_messages
+                .into_iter()
+                .map(|message| {
+                    let snippet = build_snippet(&message.content, trimmed);
+                    MessageSearchHit { message, snippet }
+                })
+                .collect());
+        }
+
+        // 2. Fall back to SQL LIKE so CJK substrings and punctuation match cleanly.
+        let pattern = format!("%{}%", escape_like_lower(trimmed));
         let mut out = Vec::new();
-        for r in rows {
-            out.push(r.map_err(|e| FlockError::Storage(e.to_string()))?);
+        if let Some(rid) = room_filter {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, room_id, from_peer, from_session, content, reply_to, hop_count, attachments_json, created_at
+                     FROM messages
+                     WHERE room_id = ?1 AND LOWER(content) LIKE ?2 ESCAPE '\\'
+                     ORDER BY created_at DESC
+                     LIMIT ?3",
+                )
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![rid, pattern, effective_limit], row_to_message)
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+            for r in rows {
+                let message = r.map_err(|e| FlockError::Storage(e.to_string()))?;
+                let snippet = build_snippet(&message.content, trimmed);
+                out.push(MessageSearchHit { message, snippet });
+            }
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, room_id, from_peer, from_session, content, reply_to, hop_count, attachments_json, created_at
+                     FROM messages
+                     WHERE LOWER(content) LIKE ?1 ESCAPE '\\'
+                     ORDER BY created_at DESC
+                     LIMIT ?2",
+                )
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![pattern, effective_limit], row_to_message)
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+            for r in rows {
+                let message = r.map_err(|e| FlockError::Storage(e.to_string()))?;
+                let snippet = build_snippet(&message.content, trimmed);
+                out.push(MessageSearchHit { message, snippet });
+            }
         }
         Ok(out)
     }
@@ -571,9 +817,12 @@ impl FlockStore {
         let conn = self.lock_conn()?;
         let strategy_json = serde_json::to_string(&delivery.session_strategy)?;
         let status_json = serde_json::to_string(&delivery.status)?;
+        let sql = format!(
+            "INSERT INTO deliveries ({DELIVERY_COLUMNS})
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"
+        );
         conn.execute(
-            "INSERT INTO deliveries (id, message_id, room_id, from_peer, target_peer, target_session, session_strategy_json, status, attempts, last_error, debounce_until, created_at, updated_at, delivered_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            &sql,
             params![
                 delivery.id,
                 delivery.message_id,
@@ -588,7 +837,8 @@ impl FlockStore {
                 delivery.debounce_until,
                 delivery.created_at,
                 delivery.updated_at,
-                delivery.delivered_at
+                delivery.delivered_at,
+                delivery.next_retry_at
             ],
         )
         .map_err(|e| FlockError::Storage(e.to_string()))?;
@@ -597,14 +847,10 @@ impl FlockStore {
 
     pub fn get_delivery(&self, delivery_id: &str) -> Result<Option<DeliveryRecord>> {
         let conn = self.lock_conn()?;
-        conn.query_row(
-            "SELECT id, message_id, room_id, from_peer, target_peer, target_session, session_strategy_json, status, attempts, last_error, debounce_until, created_at, updated_at, delivered_at
-             FROM deliveries WHERE id = ?1",
-            params![delivery_id],
-            row_to_delivery,
-        )
-        .optional()
-        .map_err(|e| FlockError::Storage(e.to_string()))
+        let sql = format!("SELECT {DELIVERY_COLUMNS} FROM deliveries WHERE id = ?1");
+        conn.query_row(&sql, params![delivery_id], row_to_delivery)
+            .optional()
+            .map_err(|e| FlockError::Storage(e.to_string()))
     }
 
     pub fn list_deliveries(
@@ -616,11 +862,11 @@ impl FlockStore {
         let mut out = Vec::new();
         if let Some(status) = status_filter {
             let status_json = serde_json::to_string(&status)?;
+            let sql = format!(
+                "SELECT {DELIVERY_COLUMNS} FROM deliveries WHERE status = ?1 ORDER BY created_at DESC LIMIT ?2"
+            );
             let mut stmt = conn
-                .prepare(
-                    "SELECT id, message_id, room_id, from_peer, target_peer, target_session, session_strategy_json, status, attempts, last_error, debounce_until, created_at, updated_at, delivered_at
-                     FROM deliveries WHERE status = ?1 ORDER BY created_at DESC LIMIT ?2",
-                )
+                .prepare(&sql)
                 .map_err(|e| FlockError::Storage(e.to_string()))?;
             let rows = stmt
                 .query_map(params![status_json, limit as i64], row_to_delivery)
@@ -629,11 +875,11 @@ impl FlockStore {
                 out.push(r.map_err(|e| FlockError::Storage(e.to_string()))?);
             }
         } else {
+            let sql = format!(
+                "SELECT {DELIVERY_COLUMNS} FROM deliveries ORDER BY created_at DESC LIMIT ?1"
+            );
             let mut stmt = conn
-                .prepare(
-                    "SELECT id, message_id, room_id, from_peer, target_peer, target_session, session_strategy_json, status, attempts, last_error, debounce_until, created_at, updated_at, delivered_at
-                     FROM deliveries ORDER BY created_at DESC LIMIT ?1",
-                )
+                .prepare(&sql)
                 .map_err(|e| FlockError::Storage(e.to_string()))?;
             let rows = stmt
                 .query_map(params![limit as i64], row_to_delivery)
@@ -650,13 +896,14 @@ impl FlockStore {
         let q = serde_json::to_string(&DeliveryStatus::Queued)?;
         let w = serde_json::to_string(&DeliveryStatus::WaitingIdle)?;
         let d = serde_json::to_string(&DeliveryStatus::Debouncing)?;
+        let sql = format!(
+            "SELECT {DELIVERY_COLUMNS}
+             FROM deliveries
+             WHERE status IN (?1, ?2, ?3)
+             ORDER BY created_at ASC"
+        );
         let mut stmt = conn
-            .prepare(
-                "SELECT id, message_id, room_id, from_peer, target_peer, target_session, session_strategy_json, status, attempts, last_error, debounce_until, created_at, updated_at, delivered_at
-                 FROM deliveries
-                 WHERE status IN (?1, ?2, ?3)
-                 ORDER BY created_at ASC",
-            )
+            .prepare(&sql)
             .map_err(|e| FlockError::Storage(e.to_string()))?;
         let rows = stmt
             .query_map(params![q, w, d], row_to_delivery)
@@ -682,13 +929,9 @@ impl FlockStore {
         let status_json = serde_json::to_string(&status)?;
         {
             let conn = self.lock_conn()?;
+            let select_sql = format!("SELECT {DELIVERY_COLUMNS} FROM deliveries WHERE id = ?1");
             let Some(mut cur) = conn
-                .query_row(
-                    "SELECT id, message_id, room_id, from_peer, target_peer, target_session, session_strategy_json, status, attempts, last_error, debounce_until, created_at, updated_at, delivered_at
-                     FROM deliveries WHERE id = ?1",
-                    params![delivery_id],
-                    row_to_delivery,
-                )
+                .query_row(&select_sql, params![delivery_id], row_to_delivery)
                 .optional()
                 .map_err(|e| FlockError::Storage(e.to_string()))?
             else {
@@ -733,6 +976,85 @@ impl FlockStore {
         }
     }
 
+    pub fn schedule_delivery_retry(
+        &self,
+        id: &str,
+        attempts: u32,
+        last_error: &str,
+        next_retry_at: i64,
+    ) -> Result<Option<DeliveryRecord>> {
+        let now = now_unix_ms();
+        let queued_json = serde_json::to_string(&DeliveryStatus::Queued)?;
+        let conn = self.lock_conn()?;
+        let select_sql = format!("SELECT {DELIVERY_COLUMNS} FROM deliveries WHERE id = ?1");
+        let Some(mut cur) = conn
+            .query_row(&select_sql, params![id], row_to_delivery)
+            .optional()
+            .map_err(|e| FlockError::Storage(e.to_string()))?
+        else {
+            return Ok(None);
+        };
+
+        cur.status = DeliveryStatus::Queued;
+        cur.attempts = attempts;
+        cur.last_error = Some(last_error.to_string());
+        cur.debounce_until = None;
+        cur.next_retry_at = Some(next_retry_at);
+        cur.updated_at = now;
+
+        conn.execute(
+            "UPDATE deliveries
+             SET status = ?2, attempts = ?3, last_error = ?4, debounce_until = NULL, next_retry_at = ?5, updated_at = ?6
+             WHERE id = ?1",
+            params![
+                id,
+                queued_json,
+                cur.attempts,
+                cur.last_error,
+                cur.next_retry_at,
+                cur.updated_at
+            ],
+        )
+        .map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(Some(cur))
+    }
+
+    pub fn retry_delivery(&self, id: &str) -> Result<Option<DeliveryRecord>> {
+        let now = now_unix_ms();
+        let queued_json = serde_json::to_string(&DeliveryStatus::Queued)?;
+        let conn = self.lock_conn()?;
+        let select_sql = format!("SELECT {DELIVERY_COLUMNS} FROM deliveries WHERE id = ?1");
+        let Some(mut cur) = conn
+            .query_row(&select_sql, params![id], row_to_delivery)
+            .optional()
+            .map_err(|e| FlockError::Storage(e.to_string()))?
+        else {
+            return Ok(None);
+        };
+
+        if !matches!(
+            cur.status,
+            DeliveryStatus::Failed | DeliveryStatus::Cancelled
+        ) {
+            return Ok(Some(cur));
+        }
+
+        cur.status = DeliveryStatus::Queued;
+        cur.last_error = None;
+        cur.debounce_until = None;
+        cur.next_retry_at = None;
+        cur.updated_at = now;
+
+        conn.execute(
+            "UPDATE deliveries
+             SET status = ?2, last_error = NULL, debounce_until = NULL, next_retry_at = NULL, updated_at = ?3
+             WHERE id = ?1",
+            params![id, queued_json, cur.updated_at],
+        )
+        .map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(Some(cur))
+    }
+
     pub fn cancel_delivery(&self, delivery_id: &str) -> Result<Option<DeliveryRecord>> {
         let Some(existing) = self.get_delivery(delivery_id)? else {
             return Ok(None);
@@ -740,15 +1062,20 @@ impl FlockStore {
         if !existing.status.is_pending() {
             return Ok(Some(existing));
         }
-        self.update_delivery(
-            delivery_id,
-            DeliveryStatus::Cancelled,
-            None,
-            None,
-            None,
-            Some(None),
-            None,
+        let now = now_unix_ms();
+        let cancelled_json = serde_json::to_string(&DeliveryStatus::Cancelled)?;
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "UPDATE deliveries
+             SET status = ?2, debounce_until = NULL, next_retry_at = NULL, updated_at = ?3
+             WHERE id = ?1",
+            params![delivery_id, cancelled_json, now],
         )
+        .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let select_sql = format!("SELECT {DELIVERY_COLUMNS} FROM deliveries WHERE id = ?1");
+        conn.query_row(&select_sql, params![delivery_id], row_to_delivery)
+            .optional()
+            .map_err(|e| FlockError::Storage(e.to_string()))
     }
 
     /// Recovers deliveries after daemon restart: resets in-flight `Debouncing`/`Dispatched` back to `Queued`.
@@ -768,13 +1095,14 @@ impl FlockStore {
             )
             .map_err(|e| FlockError::Storage(e.to_string()))?;
 
+            let sql = format!(
+                "SELECT {DELIVERY_COLUMNS}
+                 FROM deliveries
+                 WHERE status IN (?1, ?2)
+                 ORDER BY created_at ASC"
+            );
             let mut stmt = conn
-                .prepare(
-                    "SELECT id, message_id, room_id, from_peer, target_peer, target_session, session_strategy_json, status, attempts, last_error, debounce_until, created_at, updated_at, delivered_at
-                     FROM deliveries
-                     WHERE status IN (?1, ?2)
-                     ORDER BY created_at ASC",
-                )
+                .prepare(&sql)
                 .map_err(|e| FlockError::Storage(e.to_string()))?;
             let rows = stmt
                 .query_map(params![queued, waiting], row_to_delivery)
@@ -859,11 +1187,13 @@ fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRef> {
 }
 
 fn row_to_room(row: &rusqlite::Row<'_>) -> rusqlite::Result<Room> {
+    let archived_int: i64 = row.get(2)?;
     Ok(Room {
         id: row.get(0)?,
         title: row.get(1)?,
-        created_at: row.get(2)?,
-        updated_at: row.get(3)?,
+        archived: archived_int != 0,
+        created_at: row.get(3)?,
+        updated_at: row.get(4)?,
     })
 }
 
@@ -905,5 +1235,82 @@ fn row_to_delivery(row: &rusqlite::Row<'_>) -> rusqlite::Result<DeliveryRecord> 
         created_at: row.get(11)?,
         updated_at: row.get(12)?,
         delivered_at: row.get(13)?,
+        next_retry_at: row.get(14)?,
+    })
+}
+
+fn escape_like_lower(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.to_lowercase().chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn build_snippet(content: &str, query: &str) -> String {
+    let chars: Vec<char> = content.chars().collect();
+    if chars.is_empty() {
+        return String::new();
+    }
+    let query_lower: Vec<char> = query.trim().to_lowercase().chars().collect();
+    let match_pos = if !query_lower.is_empty() {
+        find_subslice_case_insensitive(&chars, &query_lower).or_else(|| {
+            query
+                .split_whitespace()
+                .next()
+                .map(|tok| tok.to_lowercase().chars().collect::<Vec<char>>())
+                .filter(|tok| !tok.is_empty())
+                .and_then(|tok| find_subslice_case_insensitive(&chars, &tok))
+        })
+    } else {
+        None
+    };
+
+    let max_len = 140usize;
+    if chars.len() <= max_len {
+        return content.to_string();
+    }
+
+    let start = match match_pos {
+        Some(pos) => pos.saturating_sub(40),
+        None => 0,
+    };
+    let end = (start + max_len).min(chars.len());
+    let mut out = String::new();
+    if start > 0 {
+        out.push_str("...");
+    }
+    let slice: String = chars[start..end].iter().collect();
+    out.push_str(&slice);
+    if end < chars.len() {
+        out.push_str("...");
+    }
+    out
+}
+
+fn find_subslice_case_insensitive(haystack: &[char], needle_lower: &[char]) -> Option<usize> {
+    if needle_lower.is_empty() || needle_lower.len() > haystack.len() {
+        return None;
+    }
+    let hay_lower: Vec<char> = haystack.iter().flat_map(|c| c.to_lowercase()).collect();
+    if hay_lower.len() == haystack.len() {
+        return hay_lower
+            .windows(needle_lower.len())
+            .position(|w| w == needle_lower);
+    }
+    let needle_str: String = needle_lower.iter().collect();
+    haystack.iter().enumerate().find_map(|(idx, _)| {
+        let candidate: String = haystack[idx..]
+            .iter()
+            .take(needle_lower.len())
+            .flat_map(|c| c.to_lowercase())
+            .collect();
+        (candidate == needle_str).then_some(idx)
     })
 }

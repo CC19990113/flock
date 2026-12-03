@@ -1,4 +1,7 @@
-use crate::paths::{DEFAULT_DEBOUNCE_MS, DEFAULT_MAX_AUTONOMOUS_HOPS};
+use crate::paths::{
+    DEFAULT_DEBOUNCE_MS, DEFAULT_MAX_AUTONOMOUS_HOPS, DEFAULT_MAX_RETRIES,
+    DEFAULT_RETRY_BACKOFF_MS,
+};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt;
 
@@ -12,6 +15,14 @@ fn default_max_autonomous_hops() -> u32 {
 
 fn default_debounce_ms() -> u64 {
     DEFAULT_DEBOUNCE_MS
+}
+
+fn default_max_retries() -> u32 {
+    DEFAULT_MAX_RETRIES
+}
+
+fn default_retry_backoff_ms() -> u64 {
+    DEFAULT_RETRY_BACKOFF_MS
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -76,6 +87,10 @@ pub struct PeerPermissions {
     pub max_autonomous_hops: u32,
     #[serde(default = "default_debounce_ms")]
     pub debounce_ms: u64,
+    #[serde(default = "default_max_retries")]
+    pub max_retries: u32,
+    #[serde(default = "default_retry_backoff_ms")]
+    pub retry_backoff_ms: u64,
 }
 
 impl Default for PeerPermissions {
@@ -88,6 +103,8 @@ impl Default for PeerPermissions {
             allowed_callers: None,
             max_autonomous_hops: DEFAULT_MAX_AUTONOMOUS_HOPS,
             debounce_ms: DEFAULT_DEBOUNCE_MS,
+            max_retries: DEFAULT_MAX_RETRIES,
+            retry_backoff_ms: DEFAULT_RETRY_BACKOFF_MS,
         }
     }
 }
@@ -188,6 +205,20 @@ pub struct SessionRef {
     pub updated_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SessionFilter {
+    #[serde(default)]
+    pub workspace_path: Option<String>,
+    #[serde(default)]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub run_state: Option<RunState>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub offset: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
@@ -358,6 +389,8 @@ pub struct Attachment {
 pub struct Room {
     pub id: String,
     pub title: String,
+    #[serde(default)]
+    pub archived: bool,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -380,6 +413,12 @@ pub struct ChatMessage {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageSearchHit {
+    pub message: ChatMessage,
+    pub snippet: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeliveryRecord {
     pub id: String,
     pub message_id: String,
@@ -397,6 +436,8 @@ pub struct DeliveryRecord {
     pub last_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub debounce_until: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_retry_at: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -463,4 +504,126 @@ pub struct DoctorCheck {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct DoctorReport {
     pub checks: Vec<DoctorCheck>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SessionGraphUserConfig {
+    #[serde(default)]
+    pub initialized: bool,
+    #[serde(default)]
+    pub enabled_sources: Vec<String>,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::{RoomDeletedPayload, SessionsBatchPayload, UpdateRoomRequest, WsUiEvent};
+
+    #[test]
+    fn test_serde_defaults_and_new_types() {
+        let perms: PeerPermissions = serde_json::from_str("{}").unwrap();
+        assert_eq!(perms.max_retries, 3);
+        assert_eq!(perms.retry_backoff_ms, 3000);
+
+        let room: Room =
+            serde_json::from_str(r#"{"id":"r1","title":"Main","created_at":1,"updated_at":2}"#)
+                .unwrap();
+        assert!(!room.archived);
+
+        let del: DeliveryRecord = serde_json::from_str(
+            r#"{
+                "id":"d1","message_id":"m1","room_id":"r1","from_peer":"a","target_peer":"b",
+                "status":"queued","created_at":1,"updated_at":2
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(del.next_retry_at, None);
+
+        let req: UpdateRoomRequest =
+            serde_json::from_str(r#"{"title":"Renamed","archived":true}"#).unwrap();
+        assert_eq!(req.title.as_deref(), Some("Renamed"));
+        assert_eq!(req.archived, Some(true));
+
+        let ev_batch = WsUiEvent::SessionsBatch(SessionsBatchPayload {
+            peer_id: "dsh".to_string(),
+            sessions: vec![],
+        });
+        let batch_json = serde_json::to_string(&ev_batch).unwrap();
+        assert!(batch_json.contains("\"type\":\"sessions_batch\""));
+
+        let ev_room_upd = WsUiEvent::RoomUpdated(room.clone());
+        assert!(serde_json::to_string(&ev_room_upd)
+            .unwrap()
+            .contains("\"type\":\"room_updated\""));
+
+        let ev_room_del = WsUiEvent::RoomDeleted(RoomDeletedPayload {
+            id: "r1".to_string(),
+        });
+        assert!(serde_json::to_string(&ev_room_del)
+            .unwrap()
+            .contains("\"type\":\"room_deleted\""));
+
+        let cfg = SessionGraphUserConfig::default();
+        assert!(!cfg.initialized);
+        assert!(cfg.enabled_sources.is_empty());
+        assert_eq!(cfg.updated_at, 0);
+
+        let sync_req: crate::wire::SessionGraphSyncRequest =
+            serde_json::from_str(r#"{"sources":["dsh","claude"]}"#).unwrap();
+        assert_eq!(sync_req.sources, vec!["dsh", "claude"]);
+        assert!(!sync_req.force);
+        assert!(sync_req.save_setup);
+
+        let progress = crate::wire::SessionGraphProgressPayload {
+            run_id: "run-1".to_string(),
+            phase: "parsing".to_string(),
+            current_source: Some("dsh".to_string()),
+            current_workspace: Some("flock".to_string()),
+            current_session_id: Some("s-1".to_string()),
+            total_sessions: 10,
+            processed_sessions: 4,
+            entries_indexed: 42,
+            elapsed_ms: 120,
+            per_source: vec![crate::wire::SessionGraphSourceProgress {
+                source: "dsh".to_string(),
+                discovered: 10,
+                processed: 4,
+                entries: 42,
+                status: "parsing".to_string(),
+            }],
+            recent_items: vec!["[dsh] flock · s-1".to_string()],
+            report: None,
+            error: None,
+        };
+        let setup_resp = crate::wire::SessionGraphSetupResponse {
+            initialized: true,
+            enabled_sources: vec!["dsh".to_string()],
+            updated_at: 123,
+            syncing: true,
+            progress: Some(progress.clone()),
+        };
+        let setup_json = serde_json::to_string(&setup_resp).unwrap();
+        let setup_back: crate::wire::SessionGraphSetupResponse =
+            serde_json::from_str(&setup_json).unwrap();
+        assert_eq!(setup_back, setup_resp);
+
+        let discovery = crate::wire::SessionGraphSourceDiscovery {
+            source: "dsh".to_string(),
+            display_name: "DSH Desktop".to_string(),
+            root_path: "/tmp/dsh".to_string(),
+            available: true,
+            session_count: 5,
+            total_bytes: 1024,
+            workspaces_sample: vec!["flock".to_string()],
+        };
+        let disc_json = serde_json::to_string(&discovery).unwrap();
+        assert!(disc_json.contains("\"DSH Desktop\""));
+
+        let ev_sg = WsUiEvent::SessionGraphProgress(progress);
+        assert!(serde_json::to_string(&ev_sg)
+            .unwrap()
+            .contains("\"type\":\"session_graph_progress\""));
+    }
 }

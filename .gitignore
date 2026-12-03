@@ -8,3 +8,4 @@ apps/flock-desktop/src-tauri/target/
 *.db-wal
 *.db-shm
 .env
+*.token

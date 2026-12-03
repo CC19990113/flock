@@ -1,8 +1,9 @@
 use flock_core::{
-    now_unix_ms, ChatMessage, DeliveryRecord, DeliveryStatus, PeerEndpoint, PeerPermissions,
-    PeerProfile, HarnessKind, RunState, SessionRef, SessionStrategy,
+    now_unix_ms, ChatMessage, DeliveryRecord, DeliveryStatus, HarnessKind, PeerEndpoint,
+    PeerPermissions, PeerProfile, RunState, SessionFilter, SessionRef, SessionStrategy,
 };
 use flock_store::FlockStore;
+use rusqlite::Connection;
 
 #[test]
 fn test_peers_sessions_rooms_fts_and_recovery() {
@@ -65,9 +66,10 @@ fn test_peers_sessions_rooms_fts_and_recovery() {
         created_at: now_unix_ms(),
     };
     store.insert_message(&msg).unwrap();
-    let fts_hits = store.search_messages("handshake", 10).unwrap();
+    let fts_hits = store.search_messages("handshake", None, 10).unwrap();
     assert_eq!(fts_hits.len(), 1);
-    assert_eq!(fts_hits[0].id, "msg-1");
+    assert_eq!(fts_hits[0].message.id, "msg-1");
+    assert!(fts_hits[0].snippet.contains("handshake"));
 
     // Delivery + recovery
     let delivery = DeliveryRecord {
@@ -84,6 +86,7 @@ fn test_peers_sessions_rooms_fts_and_recovery() {
         attempts: 0,
         last_error: None,
         debounce_until: Some(now_unix_ms() + 2000),
+        next_retry_at: None,
         created_at: now_unix_ms(),
         updated_at: now_unix_ms(),
         delivered_at: None,
@@ -93,4 +96,299 @@ fn test_peers_sessions_rooms_fts_and_recovery() {
     assert_eq!(recovered.len(), 1);
     assert_eq!(recovered[0].status, DeliveryStatus::Queued);
     assert_eq!(recovered[0].debounce_until, None);
+}
+
+#[test]
+fn test_idempotent_schema_migration_on_boot() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("flock.db");
+
+    // Simulate a pre-M1 database without rooms.archived or deliveries.next_retry_at
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE rooms (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            INSERT INTO rooms (id, title, created_at, updated_at) VALUES ('r-old', 'Legacy Room', 10, 20);
+
+            CREATE TABLE messages (
+                id TEXT PRIMARY KEY,
+                room_id TEXT NOT NULL,
+                from_peer TEXT NOT NULL,
+                from_session TEXT,
+                content TEXT NOT NULL,
+                reply_to TEXT,
+                hop_count INTEGER NOT NULL DEFAULT 0,
+                attachments_json TEXT NOT NULL DEFAULT '[]',
+                created_at INTEGER NOT NULL
+            );
+            INSERT INTO messages (id, room_id, from_peer, content, created_at)
+            VALUES ('m-old', 'r-old', 'dsh', 'hello legacy', 20);
+
+            CREATE TABLE deliveries (
+                id TEXT PRIMARY KEY,
+                message_id TEXT NOT NULL,
+                room_id TEXT NOT NULL,
+                from_peer TEXT NOT NULL,
+                target_peer TEXT NOT NULL,
+                target_session TEXT,
+                session_strategy_json TEXT NOT NULL,
+                status TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT,
+                debounce_until INTEGER,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                delivered_at INTEGER
+            );
+            INSERT INTO deliveries (id, message_id, room_id, from_peer, target_peer, session_strategy_json, status, created_at, updated_at)
+            VALUES ('d-old', 'm-old', 'r-old', 'dsh', 'antigravity', '{"kind":"auto"}', '"queued"', 20, 20);
+            "#,
+        )
+        .unwrap();
+    }
+
+    // Boot twice to verify idempotency
+    let store = FlockStore::open(dir.path()).unwrap();
+    let room = store.get_room("r-old").unwrap().unwrap();
+    assert!(!room.archived);
+    let delivery = store.get_delivery("d-old").unwrap().unwrap();
+    assert_eq!(delivery.next_retry_at, None);
+    drop(store);
+
+    let store_again = FlockStore::open(dir.path()).unwrap();
+    assert_eq!(store_again.list_rooms().unwrap().len(), 1);
+}
+
+#[test]
+fn test_list_sessions_filtered_and_limits() {
+    let store = FlockStore::open_in_memory().unwrap();
+
+    for i in 0..30 {
+        store
+            .upsert_session(&SessionRef {
+                peer_id: if i % 2 == 0 { "dsh" } else { "antigravity" }.to_string(),
+                session_id: format!("sess-{i:02}"),
+                title: Some(format!("Task {i}")),
+                workspace_path: Some(if i < 5 {
+                    "/Users/Admin/www/flock".to_string()
+                } else {
+                    "/tmp/other_repo".to_string()
+                }),
+                run_state: if i % 3 == 0 {
+                    RunState::Idle
+                } else {
+                    RunState::Busy
+                },
+                updated_at: 1000 + i as i64,
+                summary: Some(if i == 2 {
+                    "Investigate auth token".to_string()
+                } else {
+                    "Regular work".to_string()
+                }),
+            })
+            .unwrap();
+    }
+
+    // Default limit = 25, ordered by updated_at DESC
+    let default_list = store
+        .list_sessions_filtered(None, &SessionFilter::default())
+        .unwrap();
+    assert_eq!(default_list.len(), 25);
+    assert_eq!(default_list[0].session_id, "sess-29");
+
+    // Max limit = 200 (safe when fewer rows exist)
+    let all_list = store
+        .list_sessions_filtered(
+            None,
+            &SessionFilter {
+                limit: Some(500),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(all_list.len(), 30);
+
+    // Filter by workspace_path case-insensitive substring/prefix
+    let wp_list = store
+        .list_sessions_filtered(
+            None,
+            &SessionFilter {
+                workspace_path: Some("admin/www/FLOCK".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(wp_list.len(), 5);
+
+    // Filter by query across title/summary/session_id/workspace_path + peer_id + run_state
+    let q_list = store
+        .list_sessions_filtered(
+            Some("dsh"),
+            &SessionFilter {
+                query: Some("auth TOKEN".to_string()),
+                run_state: Some(RunState::Busy),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(q_list.len(), 1);
+    assert_eq!(q_list[0].session_id, "sess-02");
+
+    // Pagination offset
+    let page2 = store
+        .list_sessions_filtered(
+            None,
+            &SessionFilter {
+                limit: Some(2),
+                offset: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(page2.len(), 2);
+    assert_eq!(page2[0].session_id, "sess-28");
+    assert_eq!(page2[1].session_id, "sess-27");
+}
+
+#[test]
+fn test_update_delete_room_and_cjk_search() {
+    let store = FlockStore::open_in_memory().unwrap();
+    let r1 = store.ensure_room(Some("room-a"), Some("Alpha")).unwrap();
+    let r2 = store.ensure_room(Some("room-b"), Some("Beta")).unwrap();
+    assert!(!r1.archived);
+
+    let updated = store
+        .update_room("room-a", Some("Alpha Renamed"), Some(true))
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated.title, "Alpha Renamed");
+    assert!(updated.archived);
+    assert!(store
+        .update_room("missing", Some("X"), None)
+        .unwrap()
+        .is_none());
+
+    // Insert English + Chinese messages
+    store
+        .insert_message(&ChatMessage {
+            id: "m1".to_string(),
+            room_id: r1.id.clone(),
+            from_peer: "dsh".to_string(),
+            from_session: None,
+            content: "请检查后端数据库迁移逻辑是否幂等".to_string(),
+            reply_to: None,
+            hop_count: 0,
+            attachments: vec![],
+            created_at: 100,
+        })
+        .unwrap();
+    store
+        .insert_message(&ChatMessage {
+            id: "m2".to_string(),
+            room_id: r2.id.clone(),
+            from_peer: "antigravity".to_string(),
+            from_session: None,
+            content: "数据库索引优化完成".to_string(),
+            reply_to: None,
+            hop_count: 0,
+            attachments: vec![],
+            created_at: 200,
+        })
+        .unwrap();
+
+    // CJK substring fallback across all rooms
+    let hits_all = store.search_messages("数据库", None, 10).unwrap();
+    assert_eq!(hits_all.len(), 2);
+    assert_eq!(hits_all[0].message.id, "m2");
+    assert!(hits_all[0].snippet.contains("数据库"));
+
+    // CJK substring scoped to room-a
+    let hits_r1 = store.search_messages("迁移逻辑", Some("room-a"), 10).unwrap();
+    assert_eq!(hits_r1.len(), 1);
+    assert_eq!(hits_r1[0].message.id, "m1");
+
+    // Delete room-a cascades messages and returns true; second delete returns false
+    assert!(store.delete_room("room-a").unwrap());
+    assert!(!store.delete_room("room-a").unwrap());
+    assert!(store.get_room("room-a").unwrap().is_none());
+    assert!(store.get_message("m1").unwrap().is_none());
+    assert_eq!(store.search_messages("迁移逻辑", None, 10).unwrap().len(), 0);
+}
+
+#[test]
+fn test_delivery_retry_scheduling_and_manual_retry() {
+    let store = FlockStore::open_in_memory().unwrap();
+    let room = store.ensure_room(Some("room-retry"), None).unwrap();
+    store
+        .insert_message(&ChatMessage {
+            id: "msg-r".to_string(),
+            room_id: room.id.clone(),
+            from_peer: "antigravity".to_string(),
+            from_session: None,
+            content: "retry test".to_string(),
+            reply_to: None,
+            hop_count: 0,
+            attachments: vec![],
+            created_at: 100,
+        })
+        .unwrap();
+    store
+        .insert_delivery(&DeliveryRecord {
+            id: "del-r".to_string(),
+            message_id: "msg-r".to_string(),
+            room_id: room.id,
+            from_peer: "antigravity".to_string(),
+            target_peer: "dsh".to_string(),
+            target_session: None,
+            session_strategy: SessionStrategy::Auto,
+            status: DeliveryStatus::Dispatched,
+            attempts: 0,
+            last_error: None,
+            debounce_until: None,
+            next_retry_at: None,
+            created_at: 100,
+            updated_at: 100,
+            delivered_at: None,
+        })
+        .unwrap();
+
+    let scheduled = store
+        .schedule_delivery_retry("del-r", 1, "peer offline", 5000)
+        .unwrap()
+        .unwrap();
+    assert_eq!(scheduled.status, DeliveryStatus::Queued);
+    assert_eq!(scheduled.attempts, 1);
+    assert_eq!(scheduled.last_error.as_deref(), Some("peer offline"));
+    assert_eq!(scheduled.next_retry_at, Some(5000));
+
+    // Transition to Failed, then retry_delivery resets to Queued and clears error/next_retry_at
+    store
+        .update_delivery(
+            "del-r",
+            DeliveryStatus::Failed,
+            None,
+            Some(3),
+            Some(Some("max retries exceeded")),
+            None,
+            None,
+        )
+        .unwrap();
+
+    let retried = store.retry_delivery("del-r").unwrap().unwrap();
+    assert_eq!(retried.status, DeliveryStatus::Queued);
+    assert_eq!(retried.next_retry_at, None);
+    assert_eq!(retried.last_error, None);
+
+    // Missing delivery returns None
+    assert!(store
+        .schedule_delivery_retry("missing", 1, "err", 100)
+        .unwrap()
+        .is_none());
+    assert!(store.retry_delivery("missing").unwrap().is_none());
 }
