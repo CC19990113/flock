@@ -1,19 +1,22 @@
-import React, { useMemo, useState } from "react";
-import { Ban, Clock, Cpu, RefreshCw } from "lucide-react";
-import { formatTimestamp } from "../api";
+import React, { useEffect, useMemo, useState } from "react";
+import { Ban, Clock, Cpu, RefreshCw, RotateCcw, Search, X } from "lucide-react";
+import { api, formatTimestamp } from "../api";
 import { usePreferences } from "../PreferencesContext";
 import { fmt } from "../i18n";
 import type {
   DeliveryRecord,
   DeliveryStatus,
+  PeerStatusSummary,
   RunState,
   SessionRef,
 } from "../types";
 
 interface ActivityViewProps {
   sessions: SessionRef[];
+  peers: PeerStatusSummary[];
   deliveries: DeliveryRecord[];
   onCancelDelivery: (id: string) => Promise<void>;
+  onRetryDelivery: (id: string) => Promise<void>;
   onRefresh: () => Promise<void>;
 }
 
@@ -41,20 +44,77 @@ const CANCELLABLE = new Set<DeliveryStatus>([
   "dispatched",
 ]);
 
+const RETRYABLE = new Set<DeliveryStatus>(["failed", "cancelled"]);
+
 export const ActivityView: React.FC<ActivityViewProps> = ({
   sessions,
+  peers,
   deliveries,
   onCancelDelivery,
+  onRetryDelivery,
   onRefresh,
 }) => {
   const { t, resolvedLocale } = usePreferences();
   const [cancellingId, setCancellingId] = useState<string | null>(null);
+  const [retryingId, setRetryingId] = useState<string | null>(null);
   const [onlyPending, setOnlyPending] = useState(false);
-
-  const sortedSessions = useMemo(
-    () => [...sessions].sort((a, b) => b.updated_at - a.updated_at),
-    [sessions]
+  const [sessionQuery, setSessionQuery] = useState("");
+  const [workspaceFilter, setWorkspaceFilter] = useState("");
+  const [serverFilteredSessions, setServerFilteredSessions] = useState<SessionRef[] | null>(
+    null
   );
+
+  const hasSessionFilter =
+    sessionQuery.trim().length > 0 || workspaceFilter.trim().length > 0;
+
+  useEffect(() => {
+    if (!hasSessionFilter || peers.length === 0) {
+      setServerFilteredSessions(null);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void Promise.all(
+        peers.map((p) =>
+          api
+            .listPeerSessions(p.id, {
+              query: sessionQuery.trim() || undefined,
+              workspace_path: workspaceFilter.trim() || undefined,
+              limit: 50,
+            })
+            .catch(() => [] as SessionRef[])
+        )
+      ).then((lists) => {
+        if (!cancelled) {
+          setServerFilteredSessions(lists.flat());
+        }
+      });
+    }, 220);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [hasSessionFilter, peers, sessionQuery, workspaceFilter]);
+
+  const sortedSessions = useMemo(() => {
+    const q = sessionQuery.trim().toLowerCase();
+    const ws = workspaceFilter.trim().toLowerCase();
+    const base = serverFilteredSessions ?? sessions;
+    const filtered = base.filter((s) => {
+      if (ws && !(s.workspace_path ?? "").toLowerCase().includes(ws)) {
+        return false;
+      }
+      if (q) {
+        const hay = [s.session_id, s.title ?? "", s.summary ?? "", s.workspace_path ?? "", s.peer_id]
+          .join("\n")
+          .toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+    return [...filtered].sort((a, b) => b.updated_at - a.updated_at);
+  }, [sessions, serverFilteredSessions, sessionQuery, workspaceFilter]);
 
   const filteredDeliveries = useMemo(() => {
     const base = onlyPending
@@ -69,6 +129,15 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
       await onCancelDelivery(id);
     } finally {
       setCancellingId(null);
+    }
+  };
+
+  const handleRetry = async (id: string) => {
+    setRetryingId(id);
+    try {
+      await onRetryDelivery(id);
+    } finally {
+      setRetryingId(null);
     }
   };
 
@@ -92,6 +161,59 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
             <RefreshCw size={13} />
             {t.activity.refresh}
           </button>
+        </div>
+
+        <div
+          style={{
+            display: "flex",
+            flexWrap: "wrap",
+            gap: 8,
+            marginBottom: 12,
+            alignItems: "center",
+          }}
+        >
+          <div style={{ position: "relative", flex: "1 1 220px" }}>
+            <Search
+              size={13}
+              style={{
+                position: "absolute",
+                left: 9,
+                top: "50%",
+                transform: "translateY(-50%)",
+                color: "var(--text-muted)",
+                pointerEvents: "none",
+              }}
+            />
+            <input
+              type="text"
+              className="input"
+              style={{ width: "100%", paddingLeft: 28 }}
+              placeholder={t.activity.searchSessionsPlaceholder}
+              value={sessionQuery}
+              onChange={(e) => setSessionQuery(e.target.value)}
+            />
+          </div>
+          <input
+            type="text"
+            className="input"
+            style={{ flex: "1 1 200px" }}
+            placeholder={t.activity.workspaceFilterPlaceholder}
+            value={workspaceFilter}
+            onChange={(e) => setWorkspaceFilter(e.target.value)}
+          />
+          {hasSessionFilter && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => {
+                setSessionQuery("");
+                setWorkspaceFilter("");
+              }}
+            >
+              <X size={12} />
+              {t.activity.clearFilters}
+            </button>
+          )}
         </div>
 
         {sortedSessions.length === 0 ? (
@@ -195,10 +317,18 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
                   const tone = DELIVERY_TONE[d.status] ?? "slate";
                   const label = t.activity.deliveryStatus[d.status] ?? d.status;
                   const canCancel = CANCELLABLE.has(d.status);
+                  const canRetry = RETRYABLE.has(d.status);
                   return (
                     <tr key={d.id}>
                       <td>
                         <span className={`pill ${tone}`}>{label}</span>
+                        {d.next_retry_at && canCancel && (
+                          <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)", marginTop: 3 }}>
+                            {fmt(t.activity.nextRetryAt, {
+                              time: formatTimestamp(d.next_retry_at, resolvedLocale),
+                            })}
+                          </div>
+                        )}
                         {d.last_error && (
                           <div style={{ fontSize: "var(--text-xs)", color: "var(--red)", marginTop: 3 }}>
                             {d.last_error}
@@ -235,6 +365,18 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
                             {cancellingId === d.id
                               ? t.activity.cancelling
                               : t.activity.cancel}
+                          </button>
+                        ) : canRetry ? (
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            disabled={retryingId === d.id}
+                            onClick={() => void handleRetry(d.id)}
+                          >
+                            <RotateCcw size={12} />
+                            {retryingId === d.id
+                              ? t.activity.retrying
+                              : t.activity.retry}
                           </button>
                         ) : (
                           <span style={{ color: "var(--text-muted)" }}>—</span>

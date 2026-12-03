@@ -6,34 +6,57 @@ import type {
   HarnessDetection,
   HarnessTarget,
   HealthResponse,
+  MessageSearchHit,
   PeerProfile,
   PeerStatusSummary,
   Room,
   SendMessageRequest,
   SendMessageResponse,
+  SessionFilter,
+  SessionGraphProgressPayload,
+  SessionGraphQueryRequest,
+  SessionGraphSetupResponse,
+  SessionGraphSourceDiscovery,
+  SessionGraphStatusResponse,
+  SessionGraphSyncRequest,
   SessionRef,
   StatusResponse,
+  UpdateRoomRequest,
 } from "./types";
 
 let baseHttpUrl = "http://127.0.0.1:47200";
 let baseWsUrl = "ws://127.0.0.1:47200/ws/ui";
+let authToken: string | null = null;
 
 export function isTauriEnv(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
-export async function initDaemonUrls(): Promise<{ httpUrl: string; wsUrl: string }> {
+export async function initDaemonUrls(): Promise<{
+  httpUrl: string;
+  wsUrl: string;
+  authToken: string | null;
+}> {
   if (isTauriEnv()) {
     try {
       const { invoke } = await import("@tauri-apps/api/core");
-      const res = await invoke<{ httpUrl: string; wsUrl: string }>("get_daemon_urls");
+      const res = await invoke<{
+        httpUrl: string;
+        wsUrl: string;
+        authToken?: string | null;
+      }>("get_daemon_urls");
       if (res?.httpUrl) baseHttpUrl = res.httpUrl;
       if (res?.wsUrl) baseWsUrl = res.wsUrl;
+      if (typeof res?.authToken === "string" && res.authToken.trim().length > 0) {
+        authToken = res.authToken.trim();
+      } else {
+        authToken = null;
+      }
     } catch {
       // Fallback to defaults
     }
   }
-  return { httpUrl: baseHttpUrl, wsUrl: baseWsUrl };
+  return { httpUrl: baseHttpUrl, wsUrl: baseWsUrl, authToken };
 }
 
 export function getHttpUrl(): string {
@@ -41,17 +64,48 @@ export function getHttpUrl(): string {
 }
 
 export function getWsUrl(): string {
-  return baseWsUrl;
+  if (!authToken) return baseWsUrl;
+  const sep = baseWsUrl.includes("?") ? "&" : "?";
+  return `${baseWsUrl}${sep}token=${encodeURIComponent(authToken)}`;
+}
+
+export function getAuthToken(): string | null {
+  return authToken;
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const resp = await fetch(`${baseHttpUrl}${path}`, {
-    ...init,
-    headers: {
+  const buildHeaders = () => {
+    const headers: Record<string, string> = {
       "Content-Type": "application/json",
-      ...(init?.headers ?? {}),
-    },
+    };
+    if (init?.headers) {
+      const incoming = new Headers(init.headers);
+      incoming.forEach((value, key) => {
+        headers[key] = value;
+      });
+    }
+    if (authToken && !headers["Authorization"] && !headers["authorization"]) {
+      headers["Authorization"] = `Bearer ${authToken}`;
+    }
+    return headers;
+  };
+
+  let resp = await fetch(`${baseHttpUrl}${path}`, {
+    ...init,
+    headers: buildHeaders(),
   });
+
+  if (resp.status === 401 && isTauriEnv()) {
+    const prevToken = authToken;
+    await initDaemonUrls();
+    if (authToken && authToken !== prevToken) {
+      resp = await fetch(`${baseHttpUrl}${path}`, {
+        ...init,
+        headers: buildHeaders(),
+      });
+    }
+  }
+
   if (!resp.ok) {
     const body = await resp.text().catch(() => "");
     throw new Error(body || `HTTP ${resp.status} ${resp.statusText}`);
@@ -88,19 +142,67 @@ export const api = {
     request<void>(`/api/v1/peers/${encodeURIComponent(id)}`, {
       method: "DELETE",
     }),
-  listPeerSessions: async (id: string): Promise<SessionRef[]> =>
-    unwrapList<SessionRef>(
-      await request<unknown>(`/api/v1/peers/${encodeURIComponent(id)}/sessions`),
+  listPeerSessions: async (id: string, filter?: SessionFilter): Promise<SessionRef[]> => {
+    const params = new URLSearchParams();
+    if (filter?.workspace_path?.trim()) {
+      params.set("workspace_path", filter.workspace_path.trim());
+    }
+    if (filter?.query?.trim()) {
+      params.set("query", filter.query.trim());
+    }
+    if (filter?.run_state) {
+      params.set("run_state", filter.run_state);
+    }
+    if (typeof filter?.limit === "number" && filter.limit > 0) {
+      params.set("limit", String(Math.floor(filter.limit)));
+    }
+    if (typeof filter?.offset === "number" && filter.offset >= 0) {
+      params.set("offset", String(Math.floor(filter.offset)));
+    }
+    const qs = params.toString();
+    return unwrapList<SessionRef>(
+      await request<unknown>(
+        `/api/v1/peers/${encodeURIComponent(id)}/sessions${qs ? `?${qs}` : ""}`
+      ),
       "sessions"
-    ),
+    );
+  },
 
   listRooms: async (): Promise<Room[]> =>
     unwrapList<Room>(await request<unknown>("/api/v1/rooms"), "rooms"),
+  updateRoom: (id: string, body: UpdateRoomRequest) =>
+    request<Room>(`/api/v1/rooms/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+  deleteRoom: (id: string) =>
+    request<{ deleted: boolean; id: string }>(
+      `/api/v1/rooms/${encodeURIComponent(id)}`,
+      {
+        method: "DELETE",
+      }
+    ),
   listRoomMessages: async (roomId: string): Promise<ChatMessage[]> =>
     unwrapList<ChatMessage>(
       await request<unknown>(`/api/v1/rooms/${encodeURIComponent(roomId)}/messages`),
       "messages"
     ),
+  searchMessages: async (
+    query: string,
+    roomId?: string,
+    limit?: number
+  ): Promise<MessageSearchHit[]> => {
+    const params = new URLSearchParams();
+    params.set("q", query);
+    if (roomId?.trim()) params.set("room_id", roomId.trim());
+    if (typeof limit === "number" && limit > 0) {
+      params.set("limit", String(Math.floor(limit)));
+    }
+    return unwrapList<MessageSearchHit>(
+      await request<unknown>(`/api/v1/messages/search?${params.toString()}`),
+      "hits"
+    );
+  },
   sendRoomMessage: (roomId: string, body: SendMessageRequest) =>
     request<SendMessageResponse>(
       `/api/v1/rooms/${encodeURIComponent(roomId)}/messages`,
@@ -122,6 +224,38 @@ export const api = {
         method: "POST",
       }
     ),
+  retryDelivery: (id: string) =>
+    request<DeliveryRecord>(
+      `/api/v1/deliveries/${encodeURIComponent(id)}/retry`,
+      {
+        method: "POST",
+      }
+    ),
+
+  querySessionGraph: <T = unknown>(req: SessionGraphQueryRequest) =>
+    request<T>("/api/v1/sessiongraph/query", {
+      method: "POST",
+      body: JSON.stringify(req),
+    }),
+  sessionGraphStatus: () =>
+    request<SessionGraphStatusResponse>("/api/v1/sessiongraph/status"),
+  sessionGraphSetup: () =>
+    request<SessionGraphSetupResponse>("/api/v1/sessiongraph/setup"),
+  discoverSessionGraph: async (): Promise<SessionGraphSourceDiscovery[]> =>
+    unwrapList<SessionGraphSourceDiscovery>(
+      await request<unknown>("/api/v1/sessiongraph/discover"),
+      "sources"
+    ),
+  startSessionGraphSync: (req: SessionGraphSyncRequest) =>
+    request<{ run_id: string; started: boolean }>("/api/v1/sessiongraph/sync", {
+      method: "POST",
+      body: JSON.stringify(req),
+    }),
+  sessionGraphSyncStatus: () =>
+    request<{
+      syncing: boolean;
+      progress?: SessionGraphProgressPayload | null;
+    }>("/api/v1/sessiongraph/sync-status"),
 
   pause: () =>
     request<{ paused: boolean }>("/api/v1/control/pause", { method: "POST" }),
@@ -157,10 +291,30 @@ export function formatTimestamp(ts: number, locale?: string): string {
   });
 }
 
+export function formatDateTime(ts: number, locale?: string): string {
+  if (!ts) return "—";
+  const ms = ts > 1_000_000_000_000 ? ts : ts * 1000;
+  const d = new Date(ms);
+  return d.toLocaleString(locale || undefined, {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
 export function formatUptime(secs: number): string {
   if (secs < 60) return `${secs}s`;
   const m = Math.floor(secs / 60);
   const h = Math.floor(m / 60);
   if (h > 0) return `${h}h ${m % 60}m`;
   return `${m}m ${secs % 60}s`;
+}
+
+export function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }

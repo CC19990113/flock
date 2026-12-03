@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
+  History,
   MessageSquare,
   Minimize2,
   PauseCircle,
@@ -12,29 +13,48 @@ import {
   Users,
   WifiOff,
 } from "lucide-react";
-import { api, formatUptime, getWsUrl, initDaemonUrls, isTauriEnv } from "./api";
+import {
+  api,
+  formatUptime,
+  getAuthToken,
+  getWsUrl,
+  initDaemonUrls,
+  isTauriEnv,
+} from "./api";
 import { usePreferences } from "./PreferencesContext";
 import { fmt } from "./i18n";
 import { ActivityView } from "./components/ActivityView";
 import { HarnessesView } from "./components/HarnessesView";
-import { RoomsView } from "./components/RoomsView";
+import { RoomsView, type RoomPreselect } from "./components/RoomsView";
 import { RosterView } from "./components/RosterView";
+import { SessionGraphView } from "./components/SessionGraphView";
+import { SessionGraphWizard } from "./components/SessionGraphWizard";
 import { SettingsView } from "./components/SettingsView";
 import type {
   ApprovalBlockedPayload,
   ChatMessage,
   DeliveryRecord,
+  HarnessKind,
   HealthResponse,
   PeerProfile,
   PeerStatusSummary,
   Room,
+  SessionGraphProgressPayload,
+  SessionGraphSetupResponse,
   SessionRef,
   StreamDeltaPayload,
   TargetRoute,
+  UpdateRoomRequest,
   WsUiEvent,
 } from "./types";
 
-type NavTab = "rooms" | "roster" | "harnesses" | "activity" | "settings";
+type NavTab =
+  | "rooms"
+  | "sessiongraph"
+  | "roster"
+  | "harnesses"
+  | "activity"
+  | "settings";
 
 export const App: React.FC = () => {
   const { t } = usePreferences();
@@ -55,6 +75,13 @@ export const App: React.FC = () => {
   const [approvalAlerts, setApprovalAlerts] = useState<ApprovalBlockedPayload[]>([]);
 
   const [togglingPause, setTogglingPause] = useState(false);
+  const [pendingPreselect, setPendingPreselect] = useState<RoomPreselect | null>(null);
+  const [sgSetup, setSgSetup] = useState<SessionGraphSetupResponse | null>(null);
+  const [sgSyncing, setSgSyncing] = useState(false);
+  const [sgProgress, setSgProgress] = useState<SessionGraphProgressPayload | null>(null);
+  const [wizardOpen, setWizardOpen] = useState(false);
+  const [wizardDismissed, setWizardDismissed] = useState(false);
+  const setupCheckedRef = useRef(false);
   const selectedRoomRef = useRef(selectedRoomId);
   selectedRoomRef.current = selectedRoomId;
 
@@ -127,8 +154,12 @@ export const App: React.FC = () => {
     let reconnectTimer: number | null = null;
     let backoffMs = 1000;
 
-    const connectWs = () => {
+    const connectWs = async () => {
       if (disposed) return;
+      if (isTauriEnv() && !getAuthToken()) {
+        await initDaemonUrls();
+        if (disposed) return;
+      }
       try {
         ws = new WebSocket(getWsUrl());
       } catch {
@@ -190,6 +221,51 @@ export const App: React.FC = () => {
                   return next;
                 });
               }
+              break;
+            }
+            case "sessions_batch": {
+              const batch = parsed.payload;
+              setSessions((prev) => [
+                ...batch.sessions,
+                ...prev.filter((s) => s.peer_id !== batch.peer_id),
+              ]);
+              setStreamBuffers((prev) => {
+                let changed = false;
+                const next = { ...prev };
+                for (const s of batch.sessions) {
+                  if (s.run_state === "idle" || s.run_state === "offline") {
+                    const key = `${s.peer_id}:${s.session_id}`;
+                    if (key in next) {
+                      delete next[key];
+                      changed = true;
+                    }
+                  }
+                }
+                return changed ? next : prev;
+              });
+              break;
+            }
+            case "room_updated": {
+              const room = parsed.payload;
+              setRooms((prev) => {
+                const idx = prev.findIndex((r) => r.id === room.id);
+                if (idx === -1) return [room, ...prev];
+                const next = [...prev];
+                next[idx] = room;
+                return next;
+              });
+              break;
+            }
+            case "room_deleted": {
+              const deletedId = parsed.payload.id;
+              setRooms((prev) => {
+                const remaining = prev.filter((r) => r.id !== deletedId);
+                if (selectedRoomRef.current === deletedId) {
+                  setSelectedRoomId(remaining[0]?.id ?? "default");
+                }
+                return remaining;
+              });
+              setMessages((prev) => prev.filter((m) => m.room_id !== deletedId));
               break;
             }
             case "message_created": {
@@ -260,6 +336,20 @@ export const App: React.FC = () => {
               setPaused(parsed.payload.paused);
               break;
             }
+            case "session_graph_progress": {
+              const prog = parsed.payload;
+              setSgProgress(prog);
+              if (prog.phase === "done" || prog.phase === "error") {
+                setSgSyncing(false);
+                void api
+                  .sessionGraphSetup()
+                  .then((st) => setSgSetup(st))
+                  .catch(() => {});
+              } else {
+                setSgSyncing(true);
+              }
+              break;
+            }
           }
         } catch {
           // Ignore malformed frame
@@ -283,14 +373,14 @@ export const App: React.FC = () => {
       reconnectTimer = window.setTimeout(() => {
         reconnectTimer = null;
         backoffMs = Math.min(5000, Math.round(backoffMs * 1.5));
-        connectWs();
+        void connectWs();
       }, backoffMs);
     };
 
     initDaemonUrls().then(() => {
       if (disposed) return;
       void refreshAll();
-      connectWs();
+      void connectWs();
     });
 
     const pollInterval = window.setInterval(() => {
@@ -304,6 +394,65 @@ export const App: React.FC = () => {
       ws?.close();
     };
   }, [refreshAll]);
+
+  // First-run SessionGraph onboarding check when daemon comes online
+  useEffect(() => {
+    if (!online) return;
+    let cancelled = false;
+    api
+      .sessionGraphSetup()
+      .then((setup) => {
+        if (cancelled) return;
+        setSgSetup(setup);
+        if (setup.syncing) {
+          setSgSyncing(true);
+        }
+        if (setup.progress) {
+          setSgProgress(setup.progress);
+        }
+        if (!setupCheckedRef.current) {
+          setupCheckedRef.current = true;
+          if (!setup.initialized && !wizardDismissed) {
+            setWizardOpen(true);
+          }
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [online, wizardDismissed]);
+
+  // Polling fallback while SessionGraph sync is running
+  useEffect(() => {
+    if (!online || !sgSyncing) return;
+    let cancelled = false;
+    const poll = () => {
+      void api
+        .sessionGraphSyncStatus()
+        .then((res) => {
+          if (cancelled) return;
+          if (res.progress) {
+            setSgProgress(res.progress);
+          }
+          if (!res.syncing) {
+            setSgSyncing(false);
+            void api
+              .sessionGraphSetup()
+              .then((st) => {
+                if (!cancelled) setSgSetup(st);
+              })
+              .catch(() => {});
+          }
+        })
+        .catch(() => {});
+    };
+    const timer = window.setInterval(poll, 450);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [online, sgSyncing]);
 
   const peersOnlineCount = useMemo(
     () => peers.filter((p) => p.online).length,
@@ -365,6 +514,51 @@ export const App: React.FC = () => {
     await refreshAll();
   };
 
+  const handleRetryDelivery = async (id: string) => {
+    await api.retryDelivery(id);
+    await refreshAll();
+  };
+
+  const handleUpdateRoom = async (id: string, body: UpdateRoomRequest) => {
+    await api.updateRoom(id, body);
+    await refreshAll();
+  };
+
+  const handleDeleteRoom = async (id: string) => {
+    await api.deleteRoom(id);
+    await refreshAll();
+  };
+
+  const handleContinueInRoom = (hit: {
+    sessionId: string;
+    source: string;
+    workspace?: string;
+    title?: string;
+  }) => {
+    if (hit.source === "flock_rooms") {
+      setSelectedRoomId(hit.sessionId);
+      setActiveTab("rooms");
+      return;
+    }
+    const SOURCE_HARNESS_MAP: Record<string, HarnessKind> = {
+      dsh: "dsh_desktop",
+      antigravity: "antigravity",
+      claude: "claude_code",
+      codex: "codex",
+    };
+    const matchedPeer =
+      peers.find((p) => p.id === hit.source) ??
+      peers.find((p) => p.harness_kind === SOURCE_HARNESS_MAP[hit.source]);
+    setPendingPreselect({
+      peerId: matchedPeer?.id,
+      sessionId: hit.sessionId,
+      title: hit.title,
+      workspace: hit.workspace,
+      nonce: Date.now(),
+    });
+    setActiveTab("rooms");
+  };
+
   const handleHideToTray = async () => {
     if (!isTauriEnv()) return;
     try {
@@ -375,12 +569,55 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleToggleMaximize = async () => {
+    if (!isTauriEnv()) return;
+    try {
+      const { getCurrentWindow } = await import("@tauri-apps/api/window");
+      await getCurrentWindow().toggleMaximize();
+    } catch {
+      // Ignore outside Tauri
+    }
+  };
+
+  const handleOpenWizard = () => {
+    setWizardOpen(true);
+  };
+
+  const handleCloseWizard = () => {
+    setWizardOpen(false);
+    setWizardDismissed(true);
+  };
+
+  const handleOpenSearchFromWizard = () => {
+    setWizardOpen(false);
+    setWizardDismissed(true);
+    setActiveTab("sessiongraph");
+  };
+
+  const syncPercent = useMemo(() => {
+    if (!sgProgress) return 0;
+    if (sgProgress.phase === "done") return 100;
+    if (sgProgress.phase === "writing") return 96;
+    if (sgProgress.total_sessions <= 0) return 12;
+    return Math.max(
+      8,
+      Math.min(
+        94,
+        Math.round(
+          (sgProgress.processed_sessions / sgProgress.total_sessions) * 86
+        ) + 8
+      )
+    );
+  }, [sgProgress]);
+
+  const tauriEnv = isTauriEnv();
   const meta = t.app.tabs[activeTab];
 
   return (
-    <div className="app-shell">
+    <div className={`app-shell ${tauriEnv ? "tauri-overlay" : ""}`}>
       {/* Sidebar */}
       <aside className="sidebar">
+        {tauriEnv && <div className="sidebar-drag-strip" data-tauri-drag-region />}
         <div className="brand">
           <div className="brand-mark" aria-hidden="true">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.3" strokeLinecap="round" strokeLinejoin="round">
@@ -409,6 +646,17 @@ export const App: React.FC = () => {
               {t.app.tabs.rooms.nav}
             </span>
             <span className="nav-badge">{rooms.length}</span>
+          </button>
+
+          <button
+            type="button"
+            className={`nav-item ${activeTab === "sessiongraph" ? "active" : ""}`}
+            onClick={() => setActiveTab("sessiongraph")}
+          >
+            <span className="nav-item-left">
+              <History size={15} />
+              {t.app.tabs.sessiongraph.nav}
+            </span>
           </button>
 
           <button
@@ -503,13 +751,39 @@ export const App: React.FC = () => {
 
       {/* Main Content Area */}
       <div className="main-area">
-        <header className="topbar">
-          <div className="topbar-left">
-            <span className="topbar-title">{meta.title}</span>
-            <span className="topbar-sub">{meta.subtitle}</span>
+        <header
+          className="topbar"
+          data-tauri-drag-region={tauriEnv ? "" : undefined}
+          onDoubleClick={(e) => {
+            if (
+              tauriEnv &&
+              !(e.target as HTMLElement).closest("button,a,input,select")
+            ) {
+              void handleToggleMaximize();
+            }
+          }}
+        >
+          <div className="topbar-left" data-tauri-drag-region={tauriEnv ? "" : undefined}>
+            <span className="topbar-title" data-tauri-drag-region={tauriEnv ? "" : undefined}>
+              {meta.title}
+            </span>
+            <span className="topbar-sub" data-tauri-drag-region={tauriEnv ? "" : undefined}>
+              {meta.subtitle}
+            </span>
           </div>
 
           <div className="topbar-right">
+            {sgSyncing && (
+              <button
+                type="button"
+                className="sync-pill"
+                onClick={handleOpenWizard}
+                title={t.app.syncingPillTooltip}
+              >
+                <span className="sync-pill-dot" />
+                <span>{fmt(t.app.syncingPill, { pct: syncPercent })}</span>
+              </button>
+            )}
             <span className="metric-pill">
               <span className={`dot ${peersOnlineCount > 0 ? "green" : "gray"}`} />
               {fmt(t.app.onlineCount, {
@@ -592,6 +866,18 @@ export const App: React.FC = () => {
               approvalAlerts={approvalAlerts}
               paused={paused}
               onSendMessage={handleSendMessage}
+              onUpdateRoom={handleUpdateRoom}
+              onDeleteRoom={handleDeleteRoom}
+              pendingPreselect={pendingPreselect}
+            />
+          )}
+
+          {activeTab === "sessiongraph" && (
+            <SessionGraphView
+              online={online}
+              syncing={sgSyncing}
+              onOpenWizard={handleOpenWizard}
+              onContinueInRoom={handleContinueInRoom}
             />
           )}
 
@@ -608,15 +894,31 @@ export const App: React.FC = () => {
           {activeTab === "activity" && (
             <ActivityView
               sessions={sessions}
+              peers={peers}
               deliveries={deliveries}
               onCancelDelivery={handleCancelDelivery}
+              onRetryDelivery={handleRetryDelivery}
               onRefresh={refreshAll}
             />
           )}
 
-          {activeTab === "settings" && <SettingsView />}
+          {activeTab === "settings" && (
+            <SettingsView online={online} onOpenWizard={handleOpenWizard} />
+          )}
         </main>
       </div>
+
+      <SessionGraphWizard
+        isOpen={wizardOpen}
+        initialSetup={sgSetup}
+        syncing={sgSyncing}
+        progress={sgProgress}
+        onClose={handleCloseWizard}
+        onOpenSearch={handleOpenSearchFromWizard}
+        onSyncStarted={() => {
+          setSgSyncing(true);
+        }}
+      />
     </div>
   );
 };

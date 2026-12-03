@@ -19,6 +19,8 @@ export interface PeerPermissions {
   allowed_callers: string[] | null;
   max_autonomous_hops: number;
   debounce_ms: number;
+  max_retries?: number;
+  retry_backoff_ms?: number;
 }
 
 export interface PeerProfile {
@@ -78,8 +80,22 @@ export interface Attachment {
 export interface Room {
   id: string;
   title: string;
+  archived?: boolean;
   created_at: number;
   updated_at: number;
+}
+
+export interface UpdateRoomRequest {
+  title?: string;
+  archived?: boolean;
+}
+
+export interface SessionFilter {
+  workspace_path?: string;
+  query?: string;
+  run_state?: RunState;
+  limit?: number;
+  offset?: number;
 }
 
 export interface ChatMessage {
@@ -94,6 +110,11 @@ export interface ChatMessage {
   created_at: number;
 }
 
+export interface MessageSearchHit {
+  message: ChatMessage;
+  snippet: string;
+}
+
 export interface DeliveryRecord {
   id: string;
   message_id: string;
@@ -106,6 +127,7 @@ export interface DeliveryRecord {
   attempts: number;
   last_error?: string | null;
   debounce_until?: number | null;
+  next_retry_at?: number | null;
   created_at: number;
   updated_at: number;
   delivered_at?: number | null;
@@ -198,6 +220,15 @@ export interface ApprovalBlockedPayload {
   request_id?: string | null;
 }
 
+export interface SessionsBatchPayload {
+  peer_id: string;
+  sessions: SessionRef[];
+}
+
+export interface RoomDeletedPayload {
+  id: string;
+}
+
 export interface PauseChangedPayload {
   paused: boolean;
 }
@@ -206,8 +237,179 @@ export type WsUiEvent =
   | { type: "snapshot"; payload: UiSnapshotPayload }
   | { type: "peer_updated"; payload: PeerStatusSummary }
   | { type: "session_updated"; payload: SessionRef }
+  | { type: "sessions_batch"; payload: SessionsBatchPayload }
   | { type: "message_created"; payload: ChatMessage }
+  | { type: "room_updated"; payload: Room }
+  | { type: "room_deleted"; payload: RoomDeletedPayload }
   | { type: "delivery_updated"; payload: DeliveryRecord }
   | { type: "stream_delta"; payload: StreamDeltaPayload }
   | { type: "approval_blocked"; payload: ApprovalBlockedPayload }
-  | { type: "pause_changed"; payload: PauseChangedPayload };
+  | { type: "pause_changed"; payload: PauseChangedPayload }
+  | { type: "session_graph_progress"; payload: SessionGraphProgressPayload };
+
+export type SessionGraphSource =
+  | "dsh"
+  | "codex"
+  | "antigravity"
+  | "claude"
+  | "flock_rooms";
+
+export type SessionGraphOperation =
+  | "search"
+  | "session"
+  | "event"
+  | "trace"
+  | "timeline"
+  | "workspaces"
+  | "status"
+  | "touched"
+  | "index";
+
+export interface SessionGraphQueryRequest {
+  operation?: SessionGraphOperation;
+  query?: string;
+  session_id?: string;
+  seq?: number;
+  limit?: number;
+  offset?: number;
+  window_before?: number;
+  window_after?: number;
+  depth?: number;
+  workspace?: string;
+  source?: string;
+  since?: number;
+  until?: number;
+  kinds?: string[];
+  dedupe_by_session?: boolean;
+  max_snippet_chars?: number;
+  force?: boolean;
+}
+
+export interface SessionGraphHit {
+  sessionId: string;
+  source: string;
+  title?: string;
+  workspace: string;
+  time: number;
+  kind: string;
+  seq: number;
+  turn?: number;
+  snippet: string;
+  length: number;
+}
+
+export interface SessionGraphSearchResponse {
+  operation: "search";
+  hits: SessionGraphHit[];
+  total: number;
+  truncated: boolean;
+}
+
+export interface SessionGraphStatusResponse {
+  operation: "status";
+  indexed: boolean;
+  indexPath: string;
+  sessions: number;
+  liveSessions: number;
+  entries: number;
+  workspaces: number;
+  indexedAt?: number;
+  bytes: number;
+}
+
+export interface SessionGraphIndexResponse {
+  indexPath: string;
+  added: number;
+  updated: number;
+  skipped: number;
+  removed: number;
+  discovered: number;
+  failed: Array<{ path: string; reason: string }>;
+  entries: number;
+  sessions: number;
+  workspaces: number;
+  bytes: number;
+  elapsedMs: number;
+}
+
+export interface SessionGraphTimelineSession {
+  sessionId: string;
+  source: string;
+  title?: string;
+  workspace: string;
+  createdAt: number;
+  lastAt: number;
+  turns: number;
+  entries: number;
+  parentSession?: string;
+  origin?: string;
+  agentPreset?: string;
+}
+
+export interface SessionGraphTimelineResponse {
+  operation: "timeline";
+  sessions: SessionGraphTimelineSession[];
+  truncated: boolean;
+}
+
+export interface SessionGraphWorkspaceStat {
+  workspace: string;
+  sessions: number;
+  entries: number;
+  firstAt: number;
+  lastAt: number;
+}
+
+export interface SessionGraphWorkspacesResponse {
+  operation: "workspaces";
+  workspaces: SessionGraphWorkspaceStat[];
+  total: number;
+}
+
+export interface SessionGraphSourceDiscovery {
+  source: string;
+  display_name: string;
+  root_path: string;
+  available: boolean;
+  session_count: number;
+  total_bytes: number;
+  workspaces_sample: string[];
+}
+
+export interface SessionGraphSourceProgress {
+  source: string;
+  discovered: number;
+  processed: number;
+  entries: number;
+  status: "pending" | "scanning" | "parsing" | "done" | string;
+}
+
+export interface SessionGraphProgressPayload {
+  run_id: string;
+  phase: string;
+  current_source?: string | null;
+  current_workspace?: string | null;
+  current_session_id?: string | null;
+  total_sessions: number;
+  processed_sessions: number;
+  entries_indexed: number;
+  elapsed_ms: number;
+  per_source: SessionGraphSourceProgress[];
+  recent_items: string[];
+  report?: SessionGraphIndexResponse | null;
+  error?: string | null;
+}
+
+export interface SessionGraphSetupResponse {
+  initialized: boolean;
+  enabled_sources: string[];
+  updated_at: number;
+  syncing: boolean;
+  progress?: SessionGraphProgressPayload | null;
+}
+
+export interface SessionGraphSyncRequest {
+  sources: string[];
+  force?: boolean;
+  save_setup?: boolean;
+}

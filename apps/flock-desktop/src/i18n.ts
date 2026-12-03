@@ -13,6 +13,7 @@ export interface Messages {
     navPreferences: string;
     tabs: {
       rooms: { nav: string; title: string; subtitle: string };
+      sessiongraph: { nav: string; title: string; subtitle: string };
       roster: { nav: string; title: string; subtitle: string };
       harnesses: { nav: string; title: string; subtitle: string };
       activity: { nav: string; title: string; subtitle: string };
@@ -37,6 +38,8 @@ export interface Messages {
     killSwitchBannerTitle: string;
     killSwitchBannerDesc: string;
     resumeNow: string;
+    syncingPill: string;
+    syncingPillTooltip: string;
   };
   rooms: {
     roomsHeading: string;
@@ -69,6 +72,24 @@ export interface Messages {
     deliveryTooltipError: string;
     deliveryTooltipAttempts: string;
     deliveryStatus: Record<DeliveryStatus, string>;
+    showArchived: string;
+    archivedBadge: string;
+    renameTitle: string;
+    renameSave: string;
+    renameCancel: string;
+    archiveRoom: string;
+    unarchiveRoom: string;
+    deleteRoom: string;
+    deleteRoomConfirm: string;
+    searchPlaceholder: string;
+    searchBtn: string;
+    clearSearch: string;
+    searchResultsHeading: string;
+    searchEmpty: string;
+    searchAllRooms: string;
+    searchCurrentRoom: string;
+    jumpToRoom: string;
+    emptyFilteredRooms: string;
   };
   roster: {
     peersHeading: string;
@@ -170,8 +191,72 @@ export interface Messages {
     sessionPrefix: string;
     cancel: string;
     cancelling: string;
+    retry: string;
+    retrying: string;
+    nextRetryAt: string;
+    searchSessionsPlaceholder: string;
+    workspaceFilterPlaceholder: string;
+    clearFilters: string;
     runState: Record<RunState, string>;
     deliveryStatus: Record<DeliveryStatus, string>;
+  };
+  sessiongraph: {
+    searchPlaceholder: string;
+    searchBtn: string;
+    searching: string;
+    sourceLabel: string;
+    sourceAll: string;
+    sources: Record<"dsh" | "codex" | "antigravity" | "claude" | "flock_rooms", string>;
+    workspacePlaceholder: string;
+    reindexBtn: string;
+    reindexing: string;
+    statsIndexed: string;
+    statsNotIndexed: string;
+    reindexDone: string;
+    resultsHeading: string;
+    truncatedNote: string;
+    emptyPromptTitle: string;
+    emptyPromptDesc: string;
+    noResults: string;
+    continueInRoom: string;
+    untitledSession: string;
+    setupSourcesBtn: string;
+    kindLabels: Record<string, string>;
+  };
+  wizard: {
+    title: string;
+    subtitle: string;
+    discoveringTitle: string;
+    discoveringDesc: string;
+    selectTitle: string;
+    selectDesc: string;
+    selectAll: string;
+    clearAll: string;
+    availableBadge: string;
+    unavailableBadge: string;
+    sessionsCount: string;
+    zeroInterferenceBadge: string;
+    summarySelected: string;
+    skipBtn: string;
+    startSyncBtn: string;
+    syncingTitle: string;
+    syncingSubtitle: string;
+    phaseLabels: Record<string, string>;
+    metricProcessed: string;
+    metricEntries: string;
+    metricThroughput: string;
+    metricElapsed: string;
+    unitSessPerSec: string;
+    liveFeedTitle: string;
+    liveFeedEmpty: string;
+    runInBgBtn: string;
+    doneTitle: string;
+    doneSummary: string;
+    openSearchBtn: string;
+    enterConsoleBtn: string;
+    resyncBtn: string;
+    retrySyncBtn: string;
+    sourceStatus: Record<string, string>;
   };
   settings: {
     appearanceTitle: string;
@@ -212,6 +297,9 @@ export interface Messages {
     zeroInterferenceTitle: string;
     zeroInterferenceDesc: string;
     resetDefaults: string;
+    sessiongraphTitle: string;
+    sessiongraphDesc: string;
+    setupSourcesBtn: string;
   };
 }
 
@@ -225,6 +313,11 @@ const EN_MESSAGES: Messages = {
         nav: "Live Rooms",
         title: "Live Rooms",
         subtitle: "Real-time multi-agent routing, streaming & busy-aware delivery",
+      },
+      sessiongraph: {
+        nav: "Session History",
+        title: "Cross-Harness History",
+        subtitle: "Chinese bigram & BM25 search across DSH, Codex, Antigravity, Claude & Flock rooms",
       },
       roster: {
         nav: "Roster & Profiles",
@@ -267,6 +360,8 @@ const EN_MESSAGES: Messages = {
     killSwitchBannerDesc:
       "Autonomous routing and queued deliveries are paused until resumed.",
     resumeNow: "Resume Now",
+    syncingPill: "Syncing {pct}%",
+    syncingPillTooltip: "SessionGraph sync in progress — click to view live progress",
   },
   rooms: {
     roomsHeading: "Rooms ({count})",
@@ -309,6 +404,24 @@ const EN_MESSAGES: Messages = {
       failed: "Failed",
       cancelled: "Cancelled",
     },
+    showArchived: "Show archived",
+    archivedBadge: "Archived",
+    renameTitle: "Rename room",
+    renameSave: "Save",
+    renameCancel: "Cancel",
+    archiveRoom: "Archive",
+    unarchiveRoom: "Unarchive",
+    deleteRoom: "Delete",
+    deleteRoomConfirm: "Delete room \"{title}\" and all its messages?",
+    searchPlaceholder: "Search room messages...",
+    searchBtn: "Search",
+    clearSearch: "Clear",
+    searchResultsHeading: "Search Results ({count})",
+    searchEmpty: "No messages matched \"{query}\".",
+    searchAllRooms: "All rooms",
+    searchCurrentRoom: "This room",
+    jumpToRoom: "Open Room",
+    emptyFilteredRooms: "No active rooms. Toggle \"Show archived\" or create a new room.",
   },
   roster: {
     peersHeading: "Peers ({count})",
@@ -415,6 +528,12 @@ const EN_MESSAGES: Messages = {
     sessionPrefix: "session:",
     cancel: "Cancel",
     cancelling: "Cancelling...",
+    retry: "Retry",
+    retrying: "Retrying...",
+    nextRetryAt: "Next retry: {time}",
+    searchSessionsPlaceholder: "Search title, summary, or session ID...",
+    workspaceFilterPlaceholder: "Filter workspace path...",
+    clearFilters: "Clear",
     runState: {
       idle: "IDLE",
       busy: "BUSY",
@@ -429,6 +548,92 @@ const EN_MESSAGES: Messages = {
       delivered: "Delivered",
       failed: "Failed",
       cancelled: "Cancelled",
+    },
+  },
+  sessiongraph: {
+    searchPlaceholder: "Search cross-harness history (Chinese & English supported)...",
+    searchBtn: "Search",
+    searching: "Searching...",
+    sourceLabel: "Source",
+    sourceAll: "All Sources",
+    sources: {
+      dsh: "DSH Desktop",
+      codex: "Codex",
+      antigravity: "Antigravity",
+      claude: "Claude Code",
+      flock_rooms: "Flock Rooms",
+    },
+    workspacePlaceholder: "Filter workspace path...",
+    reindexBtn: "Re-index",
+    reindexing: "Indexing...",
+    statsIndexed: "{sessions} sessions · {entries} entries · {workspaces} workspaces · {size}",
+    statsNotIndexed: "Index not built yet — click Re-index to scan local sessions.",
+    reindexDone: "Indexed {discovered} files ({added} added, {updated} updated, {skipped} skipped) in {elapsed}ms.",
+    resultsHeading: "{count} results (total {total})",
+    truncatedNote: "Showing top matches",
+    emptyPromptTitle: "Search across all your AI harness histories",
+    emptyPromptDesc:
+      "Find past discussions, tool calls, and decisions across DSH, Codex, Antigravity, Claude Code, and Flock rooms — then continue straight in a room.",
+    noResults: "No matching entries found for \"{query}\".",
+    continueInRoom: "Continue in Room",
+    untitledSession: "Untitled session",
+    setupSourcesBtn: "Setup & Sync Sources",
+    kindLabels: {
+      user: "User",
+      assistant: "Assistant",
+      tool: "Tool",
+      title: "Title",
+    },
+  },
+  wizard: {
+    title: "SessionGraph Setup & Live Sync",
+    subtitle: "Index local AI harness histories into Flock's isolated search graph",
+    discoveringTitle: "Scanning Local AI Harnesses...",
+    discoveringDesc:
+      "Inspecting DSH, Codex, Antigravity, Claude Code, and Flock Rooms read-only without modifying any source files.",
+    selectTitle: "Choose History Sources to Index",
+    selectDesc:
+      "Checked sources will be indexed into ~/.config/flock/sessiongraph.db. You can reconfigure anytime.",
+    selectAll: "Select All",
+    clearAll: "Clear",
+    availableBadge: "Detected",
+    unavailableBadge: "Not Found",
+    sessionsCount: "{count} sessions",
+    zeroInterferenceBadge:
+      "Read-only scan · writes only to ~/.config/flock/sessiongraph.db · never touches source configs",
+    summarySelected: "{sources} sources selected · {sessions} sessions · {size}",
+    skipBtn: "Skip for now",
+    startSyncBtn: "Start Sync",
+    syncingTitle: "Building SessionGraph Index",
+    syncingSubtitle: "Stage: {phase}",
+    phaseLabels: {
+      discovering: "Discovering",
+      parsing: "Parsing & Tokenizing",
+      writing: "Writing SQLite Index",
+      done: "Completed",
+      error: "Error",
+      idle: "Idle",
+    },
+    metricProcessed: "Processed / Total",
+    metricEntries: "Indexed Entries",
+    metricThroughput: "Throughput",
+    metricElapsed: "Elapsed",
+    unitSessPerSec: "{rate} sess/s",
+    liveFeedTitle: "Live Indexing Stream",
+    liveFeedEmpty: "Waiting for parser telemetry...",
+    runInBgBtn: "Run in Background",
+    doneTitle: "SessionGraph Ready",
+    doneSummary:
+      "Indexed {sessions} sessions ({entries} entries across {workspaces} workspaces) in {elapsed}.",
+    openSearchBtn: "Open SessionGraph Search",
+    enterConsoleBtn: "Enter Console",
+    resyncBtn: "Reconfigure Sources",
+    retrySyncBtn: "Retry Sync",
+    sourceStatus: {
+      pending: "Pending",
+      scanning: "Scanning",
+      parsing: "Parsing",
+      done: "Done",
     },
   },
   settings: {
@@ -522,6 +727,10 @@ const EN_MESSAGES: Messages = {
     zeroInterferenceDesc:
       "Stored locally for Flock Desktop UI — never reads or modifies any harness model, provider, or config.",
     resetDefaults: "Reset to Defaults",
+    sessiongraphTitle: "SessionGraph History Sources",
+    sessiongraphDesc:
+      "Configure which local AI harness histories are indexed into Flock's isolated search database.",
+    setupSourcesBtn: "Setup & Sync Sources",
   },
 };
 
@@ -535,6 +744,11 @@ const ZH_MESSAGES: Messages = {
         nav: "实时房间",
         title: "实时房间",
         subtitle: "跨 harness 实时路由、流式输出与空闲防抖投递",
+      },
+      sessiongraph: {
+        nav: "跨端历史检索",
+        title: "跨端历史检索",
+        subtitle: "支持中文二元组与 BM25 排序的 DSH、Codex、Antigravity、Claude 与 Flock 房间检索",
       },
       roster: {
         nav: "节点名录",
@@ -576,6 +790,8 @@ const ZH_MESSAGES: Messages = {
     killSwitchBannerTitle: "全局熔断已开启：",
     killSwitchBannerDesc: "自治路由与队列投递已全部暂停，直到手动恢复。",
     resumeNow: "立即恢复",
+    syncingPill: "同步中 {pct}%",
+    syncingPillTooltip: "SessionGraph 正在后台同步 — 点击打开实时进度",
   },
   rooms: {
     roomsHeading: "房间 ({count})",
@@ -617,6 +833,24 @@ const ZH_MESSAGES: Messages = {
       failed: "失败",
       cancelled: "已取消",
     },
+    showArchived: "显示已归档",
+    archivedBadge: "已归档",
+    renameTitle: "重命名房间",
+    renameSave: "保存",
+    renameCancel: "取消",
+    archiveRoom: "归档",
+    unarchiveRoom: "取消归档",
+    deleteRoom: "删除",
+    deleteRoomConfirm: "确定删除房间「{title}」及其全部消息吗？",
+    searchPlaceholder: "搜索房间消息...",
+    searchBtn: "搜索",
+    clearSearch: "清除",
+    searchResultsHeading: "搜索结果 ({count})",
+    searchEmpty: "未找到匹配「{query}」的消息。",
+    searchAllRooms: "全部房间",
+    searchCurrentRoom: "当前房间",
+    jumpToRoom: "打开房间",
+    emptyFilteredRooms: "暂无活跃房间，可勾选「显示已归档」或点击新建房间。",
   },
   roster: {
     peersHeading: "节点 ({count})",
@@ -721,6 +955,12 @@ const ZH_MESSAGES: Messages = {
     sessionPrefix: "session:",
     cancel: "取消",
     cancelling: "取消中...",
+    retry: "重试",
+    retrying: "重试中...",
+    nextRetryAt: "下次重试：{time}",
+    searchSessionsPlaceholder: "搜索标题、摘要或会话 ID...",
+    workspaceFilterPlaceholder: "按工作区路径筛选...",
+    clearFilters: "清空",
     runState: {
       idle: "空闲",
       busy: "运行中",
@@ -735,6 +975,92 @@ const ZH_MESSAGES: Messages = {
       delivered: "已送达",
       failed: "失败",
       cancelled: "已取消",
+    },
+  },
+  sessiongraph: {
+    searchPlaceholder: "输入关键词检索跨端历史（支持中文与英文）...",
+    searchBtn: "检索",
+    searching: "检索中...",
+    sourceLabel: "来源",
+    sourceAll: "全部来源",
+    sources: {
+      dsh: "DSH Desktop",
+      codex: "Codex",
+      antigravity: "Antigravity",
+      claude: "Claude Code",
+      flock_rooms: "Flock 房间",
+    },
+    workspacePlaceholder: "按工作区路径过滤...",
+    reindexBtn: "重建索引",
+    reindexing: "索引中...",
+    statsIndexed: "{sessions} 个会话 · {entries} 条记录 · {workspaces} 个工作区 · {size}",
+    statsNotIndexed: "索引尚未建立 — 点击「重建索引」扫描本机会话。",
+    reindexDone: "已索引 {discovered} 个文件（新增 {added}，更新 {updated}，跳过 {skipped}），耗时 {elapsed}ms。",
+    resultsHeading: "展示 {count} 条结果（共 {total} 条）",
+    truncatedNote: "仅显示前排匹配结果",
+    emptyPromptTitle: "统一检索跨端 AI 协作历史",
+    emptyPromptDesc:
+      "在 DSH、Codex、Antigravity、Claude Code 与 Flock 房间历史中检索过往讨论、工具调用与决策，并一键带入实时房间继续对话。",
+    noResults: "未找到与「{query}」匹配的记录。",
+    continueInRoom: "在房间中继续",
+    untitledSession: "未命名会话",
+    setupSourcesBtn: "配置同步源",
+    kindLabels: {
+      user: "用户",
+      assistant: "助手",
+      tool: "工具",
+      title: "标题",
+    },
+  },
+  wizard: {
+    title: "SessionGraph 初始化与实时同步",
+    subtitle: "将本机多端 AI 协作历史只读索引至 Flock 独立检索图谱",
+    discoveringTitle: "正在扫描本机 AI 协作历史...",
+    discoveringDesc:
+      "正在只读扫描 DSH、Codex、Antigravity、Claude Code 与 Flock 房间目录，绝不修改任何源端文件。",
+    selectTitle: "选择要索引的历史来源",
+    selectDesc:
+      "选中的来源将被索引至 ~/.config/flock/sessiongraph.db，之后可随时重新配置。",
+    selectAll: "全选",
+    clearAll: "清空",
+    availableBadge: "已检测到",
+    unavailableBadge: "未找到",
+    sessionsCount: "{count} 个会话",
+    zeroInterferenceBadge:
+      "仅只读扫描并独立写入 ~/.config/flock/sessiongraph.db，不改动任何源端配置",
+    summarySelected: "已选 {sources} 个来源 · 共 {sessions} 个会话 · {size}",
+    skipBtn: "稍后再说",
+    startSyncBtn: "开始同步 SessionGraph",
+    syncingTitle: "正在构建 SessionGraph 索引",
+    syncingSubtitle: "当前阶段：{phase}",
+    phaseLabels: {
+      discovering: "目录扫描中",
+      parsing: "并行解析与中文分词中",
+      writing: "写入独立 SQLite 索引",
+      done: "同步完成",
+      error: "同步出错",
+      idle: "空闲",
+    },
+    metricProcessed: "已处理 / 总会话",
+    metricEntries: "已索引条目",
+    metricThroughput: "解析速率",
+    metricElapsed: "已耗时",
+    unitSessPerSec: "{rate} 会话/秒",
+    liveFeedTitle: "实时索引流",
+    liveFeedEmpty: "等待解析工作线程回报...",
+    runInBgBtn: "后台继续",
+    doneTitle: "SessionGraph 同步完成",
+    doneSummary:
+      "已在 {elapsed} 内完成 {sessions} 个会话（{workspaces} 个工作区，共 {entries} 条记录）的索引。",
+    openSearchBtn: "体验跨端检索",
+    enterConsoleBtn: "进入控制台",
+    resyncBtn: "重新选择同步源",
+    retrySyncBtn: "重试同步",
+    sourceStatus: {
+      pending: "等待中",
+      scanning: "扫描中",
+      parsing: "解析中",
+      done: "已完成",
     },
   },
   settings: {
@@ -825,6 +1151,10 @@ const ZH_MESSAGES: Messages = {
     zeroInterferenceDesc:
       "所有设置仅保存在 Flock Desktop 本地存储，绝不读取或修改任何目标端模型、Provider 或配置。",
     resetDefaults: "恢复默认设置",
+    sessiongraphTitle: "SessionGraph 历史索引来源",
+    sessiongraphDesc:
+      "配置需要索引到 Flock 独立检索库的本机 AI 协作历史来源（只读扫描，零侵入）。",
+    setupSourcesBtn: "配置同步源",
   },
 };
 

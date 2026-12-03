@@ -1,0 +1,495 @@
+import React, { useCallback, useEffect, useState } from "react";
+import {
+  ArrowRightCircle,
+  Database,
+  FolderGit2,
+  History,
+  RefreshCw,
+  Search,
+  SlidersHorizontal,
+  X,
+} from "lucide-react";
+import { api, formatBytes, formatDateTime } from "../api";
+import { usePreferences } from "../PreferencesContext";
+import { fmt } from "../i18n";
+import type {
+  SessionGraphHit,
+  SessionGraphIndexResponse,
+  SessionGraphSearchResponse,
+  SessionGraphSource,
+  SessionGraphStatusResponse,
+  SessionGraphTimelineResponse,
+  SessionGraphWorkspaceStat,
+  SessionGraphWorkspacesResponse,
+} from "../types";
+
+interface SessionGraphViewProps {
+  online: boolean;
+  syncing?: boolean;
+  onOpenWizard?: () => void;
+  onContinueInRoom: (hit: {
+    sessionId: string;
+    source: string;
+    workspace?: string;
+    title?: string;
+  }) => void;
+}
+
+const SOURCE_TONE: Record<string, string> = {
+  dsh: "accent",
+  antigravity: "green",
+  codex: "blue",
+  claude: "amber",
+  flock_rooms: "slate",
+};
+
+const SOURCES: SessionGraphSource[] = [
+  "dsh",
+  "codex",
+  "antigravity",
+  "claude",
+  "flock_rooms",
+];
+
+function renderHighlightedSnippet(text: string): React.ReactNode {
+  const parts = text.split(/(\[[^\[\]]+\])/g);
+  return parts.map((part, idx) => {
+    if (part.startsWith("[") && part.endsWith("]") && part.length > 2) {
+      return (
+        <mark key={idx} className="sg-highlight">
+          {part.slice(1, -1)}
+        </mark>
+      );
+    }
+    return <React.Fragment key={idx}>{part}</React.Fragment>;
+  });
+}
+
+export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
+  online,
+  syncing,
+  onOpenWizard,
+  onContinueInRoom,
+}) => {
+  const { t, resolvedLocale } = usePreferences();
+
+  const [query, setQuery] = useState("");
+  const [sourceFilter, setSourceFilter] = useState<string>("");
+  const [workspaceFilter, setWorkspaceFilter] = useState("");
+
+  const [status, setStatus] = useState<SessionGraphStatusResponse | null>(null);
+  const [workspaces, setWorkspaces] = useState<SessionGraphWorkspaceStat[]>([]);
+  const [hits, setHits] = useState<SessionGraphHit[] | null>(null);
+  const [totalHits, setTotalHits] = useState(0);
+  const [truncated, setTruncated] = useState(false);
+  const [lastQueryLabel, setLastQueryLabel] = useState("");
+
+  const [searching, setSearching] = useState(false);
+  const [reindexing, setReindexing] = useState(false);
+  const [reindexNotice, setReindexNotice] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const loadMeta = useCallback(async () => {
+    if (!online) return;
+    try {
+      const st = await api.sessionGraphStatus();
+      setStatus(st);
+      if (st.indexed) {
+        const ws = await api.querySessionGraph<SessionGraphWorkspacesResponse>({
+          operation: "workspaces",
+          limit: 50,
+        });
+        setWorkspaces(Array.isArray(ws?.workspaces) ? ws.workspaces : []);
+      }
+    } catch {
+      // Status load failure handled gracefully
+    }
+  }, [online]);
+
+  useEffect(() => {
+    void loadMeta();
+  }, [loadMeta, syncing]);
+
+  const runSearch = useCallback(
+    async (overrideQuery?: string) => {
+      const activeQ = (overrideQuery ?? query).trim();
+      const activeSource = sourceFilter.trim() || undefined;
+      const activeWorkspace = workspaceFilter.trim() || undefined;
+
+      setSearching(true);
+      setErrorMsg(null);
+      try {
+        if (activeQ.length > 0) {
+          const res = await api.querySessionGraph<SessionGraphSearchResponse>({
+            operation: "search",
+            query: activeQ,
+            source: activeSource,
+            workspace: activeWorkspace,
+            limit: 40,
+            dedupe_by_session: true,
+          });
+          setHits(Array.isArray(res?.hits) ? res.hits : []);
+          setTotalHits(typeof res?.total === "number" ? res.total : 0);
+          setTruncated(Boolean(res?.truncated));
+          setLastQueryLabel(activeQ);
+        } else {
+          const res = await api.querySessionGraph<SessionGraphTimelineResponse>({
+            operation: "timeline",
+            source: activeSource,
+            workspace: activeWorkspace,
+            limit: 40,
+          });
+          const sessions = Array.isArray(res?.sessions) ? res.sessions : [];
+          const mapped: SessionGraphHit[] = sessions.map((s) => ({
+            sessionId: s.sessionId,
+            source: s.source,
+            title: s.title,
+            workspace: s.workspace,
+            time: s.lastAt || s.createdAt,
+            kind: "title",
+            seq: 0,
+            snippet: s.title || s.sessionId,
+            length: (s.title || s.sessionId).length,
+          }));
+          setHits(mapped);
+          setTotalHits(mapped.length);
+          setTruncated(Boolean(res?.truncated));
+          setLastQueryLabel(activeSource || activeWorkspace || "*");
+        }
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : String(err));
+        setHits([]);
+        setTotalHits(0);
+        setTruncated(false);
+      } finally {
+        setSearching(false);
+      }
+    },
+    [query, sourceFilter, workspaceFilter]
+  );
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    void runSearch();
+  };
+
+  const handleReindex = async () => {
+    if (reindexing) return;
+    setReindexing(true);
+    setErrorMsg(null);
+    setReindexNotice(null);
+    try {
+      const report = await api.querySessionGraph<SessionGraphIndexResponse>({
+        operation: "index",
+      });
+      setReindexNotice(
+        fmt(t.sessiongraph.reindexDone, {
+          discovered: report.discovered ?? 0,
+          added: report.added ?? 0,
+          updated: report.updated ?? 0,
+          skipped: report.skipped ?? 0,
+          elapsed: report.elapsedMs ?? 0,
+        })
+      );
+      await loadMeta();
+      if (hits !== null) {
+        await runSearch();
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setReindexing(false);
+    }
+  };
+
+  const sourceLabel = (src: string): string => {
+    if (src in t.sessiongraph.sources) {
+      return t.sessiongraph.sources[src as SessionGraphSource];
+    }
+    return src;
+  };
+
+  return (
+    <div className="page-scroll">
+      {/* Search & Index Controls Card */}
+      <section className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 12,
+            flexWrap: "wrap",
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
+            <Database size={14} />
+            {status?.indexed ? (
+              <span>
+                {fmt(t.sessiongraph.statsIndexed, {
+                  sessions: status.sessions,
+                  entries: status.entries,
+                  workspaces: status.workspaces,
+                  size: formatBytes(status.bytes),
+                })}
+              </span>
+            ) : (
+              <span>{t.sessiongraph.statsNotIndexed}</span>
+            )}
+          </div>
+
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            {onOpenWizard && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={!online}
+                onClick={onOpenWizard}
+              >
+                <SlidersHorizontal size={13} />
+                {t.sessiongraph.setupSourcesBtn}
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={!online || reindexing}
+              onClick={() => void handleReindex()}
+            >
+              <RefreshCw size={13} className={reindexing ? "spin" : ""} />
+              {reindexing ? t.sessiongraph.reindexing : t.sessiongraph.reindexBtn}
+            </button>
+          </div>
+        </div>
+
+        <form
+          onSubmit={handleSubmit}
+          style={{
+            display: "flex",
+            flexWrap: "wrap",
+            gap: 8,
+            alignItems: "center",
+          }}
+        >
+          <div style={{ position: "relative", flex: "2 1 280px" }}>
+            <Search
+              size={14}
+              style={{
+                position: "absolute",
+                left: 10,
+                top: "50%",
+                transform: "translateY(-50%)",
+                color: "var(--text-muted)",
+                pointerEvents: "none",
+              }}
+            />
+            <input
+              type="text"
+              className="input"
+              style={{ width: "100%", paddingLeft: 32 }}
+              placeholder={t.sessiongraph.searchPlaceholder}
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+            />
+          </div>
+
+          <select
+            className="select"
+            aria-label={t.sessiongraph.sourceLabel}
+            value={sourceFilter}
+            onChange={(e) => setSourceFilter(e.target.value)}
+          >
+            <option value="">{t.sessiongraph.sourceAll}</option>
+            {SOURCES.map((src) => (
+              <option key={src} value={src}>
+                {t.sessiongraph.sources[src]}
+              </option>
+            ))}
+          </select>
+
+          <input
+            type="text"
+            list="sg-workspaces-list"
+            className="input"
+            style={{ flex: "1 1 190px" }}
+            placeholder={t.sessiongraph.workspacePlaceholder}
+            value={workspaceFilter}
+            onChange={(e) => setWorkspaceFilter(e.target.value)}
+          />
+          <datalist id="sg-workspaces-list">
+            {workspaces.map((ws) => (
+              <option key={ws.workspace} value={ws.workspace} />
+            ))}
+          </datalist>
+
+          <button
+            type="submit"
+            className="btn btn-primary"
+            disabled={!online || searching}
+          >
+            <Search size={14} />
+            {searching ? t.sessiongraph.searching : t.sessiongraph.searchBtn}
+          </button>
+
+          {hits !== null && (
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                setQuery("");
+                setSourceFilter("");
+                setWorkspaceFilter("");
+                setHits(null);
+                setErrorMsg(null);
+              }}
+            >
+              <X size={14} />
+            </button>
+          )}
+        </form>
+
+        {reindexNotice && (
+          <div style={{ fontSize: "var(--text-sm)", color: "var(--green)" }}>
+            {reindexNotice}
+          </div>
+        )}
+
+        {errorMsg && (
+          <div style={{ fontSize: "var(--text-sm)", color: "var(--red)" }}>
+            {errorMsg}
+          </div>
+        )}
+      </section>
+
+      {/* Results List */}
+      {hits === null ? (
+        <section className="card">
+          <div className="empty-state">
+            <History size={26} />
+            <div style={{ fontWeight: 650, color: "var(--text-primary)" }}>
+              {t.sessiongraph.emptyPromptTitle}
+            </div>
+            <div style={{ maxWidth: 480 }}>{t.sessiongraph.emptyPromptDesc}</div>
+          </div>
+        </section>
+      ) : (
+        <section className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+            }}
+          >
+            <span style={{ fontWeight: 650 }}>
+              {fmt(t.sessiongraph.resultsHeading, {
+                count: hits.length,
+                total: totalHits,
+              })}
+            </span>
+            {truncated && (
+              <span className="pill slate">{t.sessiongraph.truncatedNote}</span>
+            )}
+          </div>
+
+          {hits.length === 0 ? (
+            <div className="empty-state" style={{ padding: "28px 12px" }}>
+              {fmt(t.sessiongraph.noResults, { query: lastQueryLabel })}
+            </div>
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              {hits.map((hit, index) => {
+                const tone = SOURCE_TONE[hit.source] ?? "slate";
+                const kindLabel = t.sessiongraph.kindLabels[hit.kind] ?? hit.kind;
+                return (
+                  <article
+                    key={`${hit.source}:${hit.sessionId}:${hit.seq}:${index}`}
+                    style={{
+                      background: "var(--bg-elevated)",
+                      border: "1px solid var(--border-subtle)",
+                      borderRadius: 9,
+                      padding: "11px 14px",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 7,
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 10,
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
+                        <span className={`pill ${tone}`}>{sourceLabel(hit.source)}</span>
+                        <span className="pill slate">{kindLabel}</span>
+                        <span style={{ fontWeight: 600 }}>
+                          {hit.title || t.sessiongraph.untitledSession}
+                        </span>
+                        <span className="mono" style={{ color: "var(--text-muted)" }}>
+                          {hit.sessionId.slice(0, 16)}
+                        </span>
+                      </div>
+
+                      <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                        <span className="mono" style={{ color: "var(--text-muted)" }}>
+                          {formatDateTime(hit.time, resolvedLocale)}
+                        </span>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-primary"
+                          onClick={() =>
+                            onContinueInRoom({
+                              sessionId: hit.sessionId,
+                              source: hit.source,
+                              workspace: hit.workspace,
+                              title: hit.title,
+                            })
+                          }
+                        >
+                          <ArrowRightCircle size={13} />
+                          {t.sessiongraph.continueInRoom}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div
+                      style={{
+                        fontSize: "var(--text-sm)",
+                        color: "var(--text-primary)",
+                        lineHeight: 1.5,
+                        whiteSpace: "pre-wrap",
+                        wordBreak: "break-word",
+                      }}
+                    >
+                      {renderHighlightedSnippet(hit.snippet)}
+                    </div>
+
+                    {hit.workspace && (
+                      <div
+                        className="mono"
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 5,
+                          color: "var(--text-muted)",
+                        }}
+                      >
+                        <FolderGit2 size={12} />
+                        <span>{hit.workspace}</span>
+                      </div>
+                    )}
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+    </div>
+  );
+};

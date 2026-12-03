@@ -1,0 +1,761 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import {
+  CheckCircle2,
+  FolderGit2,
+  Play,
+  Radar,
+  RefreshCw,
+  Search,
+  ShieldCheck,
+  Sparkles,
+  Terminal,
+  X,
+} from "lucide-react";
+import { api, formatBytes } from "../api";
+import { usePreferences } from "../PreferencesContext";
+import { fmt } from "../i18n";
+import type {
+  SessionGraphProgressPayload,
+  SessionGraphSetupResponse,
+  SessionGraphSourceDiscovery,
+  SessionGraphSourceProgress,
+} from "../types";
+
+interface SessionGraphWizardProps {
+  isOpen: boolean;
+  initialSetup: SessionGraphSetupResponse | null;
+  syncing: boolean;
+  progress: SessionGraphProgressPayload | null;
+  onClose: () => void;
+  onOpenSearch: () => void;
+  onSyncStarted: (runId: string) => void;
+}
+
+type WizardStage = "discovering" | "select" | "syncing" | "done";
+
+const SOURCE_COLOR: Record<string, string> = {
+  dsh: "var(--accent)",
+  antigravity: "var(--green)",
+  codex: "var(--blue)",
+  claude: "var(--amber)",
+  flock_rooms: "var(--text-secondary)",
+};
+
+const SOURCE_SHORT: Record<string, string> = {
+  dsh: "DSH",
+  codex: "Codex",
+  antigravity: "Antigravity",
+  claude: "Claude",
+  flock_rooms: "Rooms",
+};
+
+const ORBIT_COORDS: Array<{ x: number; y: number }> = [
+  { x: 76, y: 48 },
+  { x: 384, y: 48 },
+  { x: 64, y: 186 },
+  { x: 396, y: 186 },
+  { x: 230, y: 26 },
+];
+
+function computeProgressPct(progress: SessionGraphProgressPayload | null): number {
+  if (!progress) return 0;
+  if (progress.phase === "done") return 100;
+  if (progress.phase === "writing") return 96;
+  if (progress.total_sessions <= 0) {
+    return progress.phase === "discovering" ? 12 : 20;
+  }
+  const ratio = progress.processed_sessions / progress.total_sessions;
+  return Math.max(8, Math.min(94, Math.round(ratio * 86) + 8));
+}
+
+export const SessionGraphWizard: React.FC<SessionGraphWizardProps> = ({
+  isOpen,
+  initialSetup,
+  syncing,
+  progress,
+  onClose,
+  onOpenSearch,
+  onSyncStarted,
+}) => {
+  const { t } = usePreferences();
+
+  const [stage, setStage] = useState<WizardStage>("discovering");
+  const [discovered, setDiscovered] = useState<SessionGraphSourceDiscovery[]>([]);
+  const [selectedSources, setSelectedSources] = useState<string[]>([]);
+  const [discoverError, setDiscoverError] = useState<string | null>(null);
+  const [starting, setStarting] = useState(false);
+  const [startError, setStartError] = useState<string | null>(null);
+  const feedEndRef = useRef<HTMLDivElement | null>(null);
+
+  const runDiscovery = async () => {
+    setStage("discovering");
+    setDiscoverError(null);
+    const startedAt = Date.now();
+    try {
+      const list = await api.discoverSessionGraph();
+      const elapsed = Date.now() - startedAt;
+      if (elapsed < 450) {
+        await new Promise((r) => setTimeout(r, 450 - elapsed));
+      }
+      setDiscovered(list);
+      if (initialSetup?.initialized && initialSetup.enabled_sources.length > 0) {
+        const known = new Set(list.map((s) => s.source));
+        setSelectedSources(
+          initialSetup.enabled_sources.filter((id) => known.has(id))
+        );
+      } else {
+        setSelectedSources(
+          list
+            .filter((s) => s.session_count > 0 || s.source === "flock_rooms")
+            .map((s) => s.source)
+        );
+      }
+      setStage("select");
+    } catch (err) {
+      setDiscoverError(err instanceof Error ? err.message : String(err));
+      setStage("select");
+    }
+  };
+
+  useEffect(() => {
+    if (!isOpen) return;
+    if (syncing) {
+      setStage("syncing");
+      return;
+    }
+    void runDiscovery();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    if (progress?.phase === "done" && stage === "syncing") {
+      setStage("done");
+    }
+  }, [isOpen, progress?.phase, stage]);
+
+  useEffect(() => {
+    feedEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [progress?.recent_items?.length]);
+
+  const selectedSummary = useMemo(() => {
+    const set = new Set(selectedSources);
+    let sessions = 0;
+    let bytes = 0;
+    for (const item of discovered) {
+      if (set.has(item.source)) {
+        sessions += item.session_count;
+        bytes += item.total_bytes;
+      }
+    }
+    return { count: selectedSources.length, sessions, bytes };
+  }, [discovered, selectedSources]);
+
+  const toggleSource = (src: string) => {
+    setSelectedSources((prev) =>
+      prev.includes(src) ? prev.filter((s) => s !== src) : [...prev, src]
+    );
+  };
+
+  const handleStartSync = async () => {
+    if (selectedSources.length === 0 || starting) return;
+    setStarting(true);
+    setStartError(null);
+    try {
+      const res = await api.startSessionGraphSync({
+        sources: selectedSources,
+        force: Boolean(initialSetup?.initialized),
+        save_setup: true,
+      });
+      setStage("syncing");
+      onSyncStarted(res.run_id);
+    } catch (err) {
+      setStartError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setStarting(false);
+    }
+  };
+
+  if (!isOpen) return null;
+
+  const pct = computeProgressPct(progress);
+  const isDone = stage === "done" || progress?.phase === "done";
+  const hasSyncError = progress?.phase === "error" || Boolean(progress?.error);
+  const activePerSource: SessionGraphSourceProgress[] =
+    progress?.per_source && progress.per_source.length > 0
+      ? progress.per_source
+      : selectedSources.map((source) => ({
+          source,
+          discovered: 0,
+          processed: 0,
+          entries: 0,
+          status: "pending",
+        }));
+
+  const elapsedSecs = ((progress?.elapsed_ms ?? 0) / 1000).toFixed(1);
+  const rate =
+    progress && progress.elapsed_ms > 200
+      ? (progress.processed_sessions / (progress.elapsed_ms / 1000)).toFixed(1)
+      : "0.0";
+
+  const report = progress?.report;
+  const doneSessions =
+    report?.sessions ?? progress?.processed_sessions ?? progress?.total_sessions ?? 0;
+  const doneEntries = report?.entries ?? progress?.entries_indexed ?? 0;
+  const doneWorkspaces = report?.workspaces ?? 0;
+  const doneElapsed = `${(((report?.elapsedMs ?? progress?.elapsed_ms ?? 0) as number) / 1000).toFixed(1)}s`;
+
+  const phaseKey = progress?.phase ?? "discovering";
+  const phaseLabel = t.wizard.phaseLabels[phaseKey] ?? phaseKey;
+
+  const ringRadius = 40;
+  const ringCircumference = 2 * Math.PI * ringRadius;
+  const ringOffset = ringCircumference * (1 - pct / 100);
+
+  return (
+    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label={t.wizard.title}>
+      <div className="modal-panel sg-wizard-panel">
+        {/* Header */}
+        <div className="modal-header">
+          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+            <div className="sg-wizard-icon">
+              <Sparkles size={16} />
+            </div>
+            <div>
+              <div style={{ fontWeight: 700, fontSize: "var(--text-md)" }}>
+                {t.wizard.title}
+              </div>
+              <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)", fontWeight: 400 }}>
+                {t.wizard.subtitle}
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={onClose}
+            aria-label={t.wizard.skipBtn}
+          >
+            <X size={14} />
+          </button>
+        </div>
+
+        {/* Body */}
+        <div className="modal-body" style={{ gap: 16 }}>
+          {stage === "discovering" && (
+            <div className="sg-radar-stage">
+              <div className="sg-radar-rings" aria-hidden="true">
+                <span className="sg-radar-ring r1" />
+                <span className="sg-radar-ring r2" />
+                <span className="sg-radar-ring r3" />
+                <div className="sg-radar-core">
+                  <Radar size={26} />
+                </div>
+              </div>
+              <div style={{ fontWeight: 650, fontSize: "var(--text-md)" }}>
+                {t.wizard.discoveringTitle}
+              </div>
+              <div style={{ maxWidth: 460, fontSize: "var(--text-sm)", color: "var(--text-muted)", textAlign: "center" }}>
+                {t.wizard.discoveringDesc}
+              </div>
+            </div>
+          )}
+
+          {stage === "select" && (
+            <>
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 10,
+                  flexWrap: "wrap",
+                }}
+              >
+                <div>
+                  <div style={{ fontWeight: 650 }}>{t.wizard.selectTitle}</div>
+                  <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                    {t.wizard.selectDesc}
+                  </div>
+                </div>
+                <div style={{ display: "flex", gap: 6 }}>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => setSelectedSources(discovered.map((s) => s.source))}
+                  >
+                    {t.wizard.selectAll}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => setSelectedSources([])}
+                  >
+                    {t.wizard.clearAll}
+                  </button>
+                </div>
+              </div>
+
+              {(discoverError || startError) && (
+                <div style={{ color: "var(--red)", fontSize: "var(--text-sm)" }}>
+                  {discoverError || startError}
+                </div>
+              )}
+
+              <div className="sg-source-grid">
+                {discovered.map((src) => {
+                  const checked = selectedSources.includes(src.source);
+                  const accentColor = SOURCE_COLOR[src.source] ?? "var(--accent)";
+                  return (
+                    <button
+                      key={src.source}
+                      type="button"
+                      className={`sg-source-card ${checked ? "checked" : ""}`}
+                      onClick={() => toggleSource(src.source)}
+                      aria-pressed={checked}
+                    >
+                      <div className="sg-source-card-head">
+                        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                          <span
+                            className="sg-source-dot"
+                            style={{ background: accentColor }}
+                          />
+                          <span style={{ fontWeight: 650 }}>{src.display_name}</span>
+                        </div>
+                        <span className={`pill ${src.available ? "green" : "slate"}`}>
+                          {src.available
+                            ? t.wizard.availableBadge
+                            : t.wizard.unavailableBadge}
+                        </span>
+                      </div>
+
+                      <div
+                        className="mono"
+                        style={{
+                          color: "var(--text-muted)",
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {src.root_path}
+                      </div>
+
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          fontSize: "var(--text-xs)",
+                          color: "var(--text-secondary)",
+                        }}
+                      >
+                        <span>
+                          {fmt(t.wizard.sessionsCount, { count: src.session_count })}
+                        </span>
+                        <span className="mono">{formatBytes(src.total_bytes)}</span>
+                      </div>
+
+                      {src.workspaces_sample.length > 0 && (
+                        <div className="sg-workspace-pills">
+                          {src.workspaces_sample.slice(0, 3).map((ws) => (
+                            <span key={ws} className="pill slate mono">
+                              <FolderGit2 size={10} />
+                              {ws.split("/").filter(Boolean).pop() || ws}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="sg-zero-bar">
+                <ShieldCheck size={15} style={{ color: "var(--green)", flexShrink: 0 }} />
+                <span>{t.wizard.zeroInterferenceBadge}</span>
+              </div>
+            </>
+          )}
+
+          {(stage === "syncing" || stage === "done") && (
+            <>
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  flexWrap: "wrap",
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  {isDone ? (
+                    <CheckCircle2 size={18} style={{ color: "var(--green)" }} />
+                  ) : (
+                    <RefreshCw size={16} className="spin" style={{ color: "var(--accent)" }} />
+                  )}
+                  <div>
+                    <div style={{ fontWeight: 650 }}>
+                      {isDone ? t.wizard.doneTitle : t.wizard.syncingTitle}
+                    </div>
+                    <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                      {fmt(t.wizard.syncingSubtitle, { phase: phaseLabel })}
+                      {progress?.current_workspace ? ` · ${progress.current_workspace}` : ""}
+                    </div>
+                  </div>
+                </div>
+                <span className={`pill ${isDone ? "green" : hasSyncError ? "red" : "accent"}`}>
+                  {pct}%
+                </span>
+              </div>
+
+              {hasSyncError && (
+                <div style={{ color: "var(--red)", fontSize: "var(--text-sm)" }}>
+                  {progress?.error}
+                </div>
+              )}
+
+              {/* Animated Orbital Constellation SVG Graph */}
+              <div className="sg-orbit-wrap">
+                <svg
+                  viewBox="0 0 460 230"
+                  className="sg-orbit-svg"
+                  role="img"
+                  aria-label={t.wizard.syncingTitle}
+                >
+                  <defs>
+                    <radialGradient id="sgCoreGlow" cx="50%" cy="50%" r="50%">
+                      <stop
+                        offset="0%"
+                        stopColor={isDone ? "var(--green)" : "var(--accent)"}
+                        stopOpacity="0.34"
+                      />
+                      <stop
+                        offset="100%"
+                        stopColor={isDone ? "var(--green)" : "var(--accent)"}
+                        stopOpacity="0"
+                      />
+                    </radialGradient>
+                  </defs>
+
+                  <circle cx="230" cy="118" r="82" fill="url(#sgCoreGlow)" />
+
+                  {activePerSource.slice(0, 5).map((sp, idx) => {
+                    const pos = ORBIT_COORDS[idx] ?? ORBIT_COORDS[0];
+                    const cx = 230;
+                    const cy = 118;
+                    const midX = (pos.x + cx) / 2;
+                    const midY = (pos.y + cy) / 2 - (pos.y < cy ? 16 : -16);
+                    const pathD = `M ${pos.x} ${pos.y} Q ${midX} ${midY} ${cx} ${cy}`;
+                    const pathId = `sg-conduit-${sp.source}`;
+                    const isSourceActive =
+                      sp.status === "parsing" || sp.status === "scanning";
+                    const isSourceDone = sp.status === "done" || isDone;
+                    const color = isSourceDone
+                      ? "var(--green)"
+                      : isSourceActive
+                        ? SOURCE_COLOR[sp.source] ?? "var(--accent)"
+                        : "var(--border-strong)";
+
+                    return (
+                      <g key={sp.source}>
+                        <path
+                          id={pathId}
+                          d={pathD}
+                          fill="none"
+                          stroke={color}
+                          strokeWidth={isSourceActive || isSourceDone ? 2.2 : 1.3}
+                          strokeOpacity={isSourceActive || isSourceDone ? 0.85 : 0.45}
+                          strokeDasharray={isSourceActive ? "6 6" : isSourceDone ? undefined : "3 5"}
+                          className={isSourceActive ? "sg-conduit-active" : undefined}
+                        />
+                        {isSourceActive && (
+                          <circle r="3.6" fill={color}>
+                            <animateMotion
+                              dur="1.3s"
+                              repeatCount="indefinite"
+                              path={pathD}
+                            />
+                          </circle>
+                        )}
+                      </g>
+                    );
+                  })}
+
+                  {/* Central Flock Core Hub */}
+                  <g transform="translate(230, 118)">
+                    <circle
+                      r={ringRadius}
+                      fill="var(--bg-surface)"
+                      stroke="var(--border-subtle)"
+                      strokeWidth="6"
+                    />
+                    <circle
+                      r={ringRadius}
+                      fill="none"
+                      stroke={isDone ? "var(--green)" : "var(--accent)"}
+                      strokeWidth="6"
+                      strokeLinecap="round"
+                      strokeDasharray={ringCircumference}
+                      strokeDashoffset={ringOffset}
+                      transform="rotate(-90)"
+                      style={{ transition: "stroke-dashoffset 220ms ease, stroke 240ms ease" }}
+                    />
+                    <text
+                      textAnchor="middle"
+                      dy="-2"
+                      fill="var(--text-primary)"
+                      fontSize="15"
+                      fontWeight="700"
+                      className="mono"
+                    >
+                      {pct}%
+                    </text>
+                    <text
+                      textAnchor="middle"
+                      dy="14"
+                      fill="var(--text-muted)"
+                      fontSize="9.5"
+                      fontWeight="600"
+                    >
+                      SessionGraph
+                    </text>
+                  </g>
+
+                  {/* Radial Source Nodes */}
+                  {activePerSource.slice(0, 5).map((sp, idx) => {
+                    const pos = ORBIT_COORDS[idx] ?? ORBIT_COORDS[0];
+                    const isSourceActive =
+                      sp.status === "parsing" || sp.status === "scanning";
+                    const isSourceDone = sp.status === "done" || isDone;
+                    const nodeColor = isSourceDone
+                      ? "var(--green)"
+                      : SOURCE_COLOR[sp.source] ?? "var(--accent)";
+                    return (
+                      <g key={sp.source} transform={`translate(${pos.x}, ${pos.y})`}>
+                        <rect
+                          x="-44"
+                          y="-17"
+                          width="88"
+                          height="34"
+                          rx="17"
+                          fill="var(--bg-surface)"
+                          stroke={isSourceActive || isSourceDone ? nodeColor : "var(--border-strong)"}
+                          strokeWidth={isSourceActive ? 2 : 1.2}
+                        />
+                        <circle cx="-27" cy="0" r="4.5" fill={nodeColor} />
+                        <text
+                          x="-17"
+                          y="-2"
+                          fill="var(--text-primary)"
+                          fontSize="10.5"
+                          fontWeight="650"
+                        >
+                          {SOURCE_SHORT[sp.source] ?? sp.source}
+                        </text>
+                        <text
+                          x="-17"
+                          y="10"
+                          fill="var(--text-muted)"
+                          fontSize="9"
+                          className="mono"
+                        >
+                          {sp.processed}/{sp.discovered}
+                        </text>
+                      </g>
+                    );
+                  })}
+                </svg>
+              </div>
+
+              {/* Telemetry Strip */}
+              <div className="sg-telemetry-grid">
+                <div className="sg-telemetry-card">
+                  <span className="sg-telemetry-label">{t.wizard.metricProcessed}</span>
+                  <span className="sg-telemetry-val mono">
+                    {progress?.processed_sessions ?? 0} / {progress?.total_sessions ?? 0}
+                  </span>
+                </div>
+                <div className="sg-telemetry-card">
+                  <span className="sg-telemetry-label">{t.wizard.metricEntries}</span>
+                  <span className="sg-telemetry-val mono">
+                    {(progress?.entries_indexed ?? 0).toLocaleString()}
+                  </span>
+                </div>
+                <div className="sg-telemetry-card">
+                  <span className="sg-telemetry-label">{t.wizard.metricThroughput}</span>
+                  <span className="sg-telemetry-val mono">
+                    {fmt(t.wizard.unitSessPerSec, { rate })}
+                  </span>
+                </div>
+                <div className="sg-telemetry-card">
+                  <span className="sg-telemetry-label">{t.wizard.metricElapsed}</span>
+                  <span className="sg-telemetry-val mono">{elapsedSecs}s</span>
+                </div>
+              </div>
+
+              {/* Per-Source Progress Bars */}
+              <div className="sg-per-source-list">
+                {activePerSource.map((sp) => {
+                  const ratio =
+                    sp.discovered > 0
+                      ? Math.min(100, Math.round((sp.processed / sp.discovered) * 100))
+                      : sp.status === "done" || isDone
+                        ? 100
+                        : 0;
+                  const statusLabel =
+                    t.wizard.sourceStatus[sp.status] ?? sp.status;
+                  return (
+                    <div key={sp.source} className="sg-per-source-row">
+                      <div className="sg-per-source-top">
+                        <span style={{ fontWeight: 600 }}>
+                          {SOURCE_SHORT[sp.source] ?? sp.source}
+                        </span>
+                        <span className="mono" style={{ color: "var(--text-muted)" }}>
+                          {sp.processed}/{sp.discovered} · {sp.entries} · {statusLabel}
+                        </span>
+                      </div>
+                      <div className="sg-progress-track">
+                        <div
+                          className="sg-progress-fill"
+                          style={{
+                            width: `${ratio}%`,
+                            background:
+                              sp.status === "done" || isDone
+                                ? "var(--green)"
+                                : SOURCE_COLOR[sp.source] ?? "var(--accent)",
+                          }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Live Terminal Feed */}
+              <div className="sg-live-feed">
+                <div className="sg-live-feed-head">
+                  <Terminal size={12} />
+                  <span>{t.wizard.liveFeedTitle}</span>
+                </div>
+                <div className="sg-live-feed-body mono">
+                  {progress?.recent_items && progress.recent_items.length > 0 ? (
+                    progress.recent_items.map((line, i) => (
+                      <div key={`${i}-${line}`} className="sg-feed-line">
+                        {line}
+                      </div>
+                    ))
+                  ) : (
+                    <div style={{ color: "var(--text-muted)" }}>
+                      {t.wizard.liveFeedEmpty}
+                    </div>
+                  )}
+                  <div ref={feedEndRef} />
+                </div>
+              </div>
+
+              {isDone && (
+                <div className="sg-zero-bar" style={{ borderColor: "var(--green)" }}>
+                  <CheckCircle2 size={15} style={{ color: "var(--green)", flexShrink: 0 }} />
+                  <span>
+                    {fmt(t.wizard.doneSummary, {
+                      sessions: doneSessions,
+                      entries: doneEntries,
+                      workspaces: doneWorkspaces,
+                      elapsed: doneElapsed,
+                    })}
+                  </span>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+
+        {/* Footer */}
+        <div className="modal-footer" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>
+          {stage === "select" && (
+            <>
+              <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                {fmt(t.wizard.summarySelected, {
+                  sources: selectedSummary.count,
+                  sessions: selectedSummary.sessions,
+                  size: formatBytes(selectedSummary.bytes),
+                })}
+              </span>
+              <div style={{ display: "flex", gap: 8 }}>
+                <button type="button" className="btn" onClick={onClose}>
+                  {t.wizard.skipBtn}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary sg-glow-btn"
+                  disabled={selectedSources.length === 0 || starting}
+                  onClick={() => void handleStartSync()}
+                >
+                  <Play size={13} />
+                  {t.wizard.startSyncBtn}
+                </button>
+              </div>
+            </>
+          )}
+
+          {stage === "discovering" && (
+            <>
+              <span />
+              <button type="button" className="btn" onClick={onClose}>
+                {t.wizard.skipBtn}
+              </button>
+            </>
+          )}
+
+          {stage === "syncing" && (
+            <>
+              <span />
+              <div style={{ display: "flex", gap: 8 }}>
+                {hasSyncError && (
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => void runDiscovery()}
+                  >
+                    {t.wizard.retrySyncBtn}
+                  </button>
+                )}
+                <button type="button" className="btn btn-primary" onClick={onClose}>
+                  {t.wizard.runInBgBtn}
+                </button>
+              </div>
+            </>
+          )}
+
+          {stage === "done" && (
+            <>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => void runDiscovery()}
+              >
+                <RefreshCw size={12} />
+                {t.wizard.resyncBtn}
+              </button>
+              <div style={{ display: "flex", gap: 8 }}>
+                <button type="button" className="btn" onClick={onClose}>
+                  {t.wizard.enterConsoleBtn}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary sg-glow-btn"
+                  onClick={onOpenSearch}
+                >
+                  <Search size={13} />
+                  {t.wizard.openSearchBtn}
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
