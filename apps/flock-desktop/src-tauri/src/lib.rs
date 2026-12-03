@@ -1,3 +1,4 @@
+use std::fs::OpenOptions;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
@@ -27,6 +28,52 @@ fn flock_http_url() -> String {
 
 fn flock_ws_url() -> String {
     format!("ws://{}/ws/ui", flock_base_addr())
+}
+
+fn flock_home_dir() -> PathBuf {
+    if let Ok(val) = std::env::var("FLOCK_HOME") {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join(".config").join("flock");
+        }
+    }
+    PathBuf::from(".config/flock")
+}
+
+fn read_auth_token() -> Option<String> {
+    if let Ok(val) = std::env::var("FLOCK_AUTH_TOKEN") {
+        let trimmed = val.trim().to_string();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
+    }
+    let path = flock_home_dir().join("auth.token");
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn with_auth(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    if let Some(token) = read_auth_token() {
+        req.bearer_auth(token)
+    } else {
+        req
+    }
+}
+
+fn flock_ws_url_with_token() -> String {
+    let base = flock_ws_url();
+    match read_auth_token() {
+        Some(token) => format!("{base}?token={token}"),
+        None => base,
+    }
 }
 
 #[derive(Clone, Default)]
@@ -72,6 +119,7 @@ fn get_daemon_urls() -> serde_json::Value {
     serde_json::json!({
         "httpUrl": flock_http_url(),
         "wsUrl": flock_ws_url(),
+        "authToken": read_auth_token(),
     })
 }
 
@@ -238,11 +286,22 @@ async fn ensure_daemon_running(app: AppHandle) {
         return;
     };
 
+    let logs_dir = flock_home_dir().join("logs");
+    let _ = std::fs::create_dir_all(&logs_dir);
+    let log_path = logs_dir.join("flockd-app.log");
+    let (stdout_cfg, stderr_cfg) = match OpenOptions::new().create(true).append(true).open(&log_path) {
+        Ok(file) => match file.try_clone() {
+            Ok(err_file) => (Stdio::from(file), Stdio::from(err_file)),
+            Err(_) => (Stdio::from(file), Stdio::null()),
+        },
+        Err(_) => (Stdio::null(), Stdio::null()),
+    };
+
     match Command::new(&bin)
         .arg("daemon")
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(stdout_cfg)
+        .stderr(stderr_cfg)
         .spawn()
     {
         Ok(child) => {
@@ -273,7 +332,7 @@ async fn ensure_daemon_running(app: AppHandle) {
 
 async fn refresh_status_from_rest(app: &AppHandle, client: &reqwest::Client) {
     let url = format!("{}/api/v1/status", flock_http_url());
-    if let Ok(resp) = client.get(&url).send().await {
+    if let Ok(resp) = with_auth(client.get(&url)).send().await {
         if let Ok(status) = resp.json::<StatusResponse>().await {
             if let Some(handles) = app.try_state::<TrayHandles>() {
                 if let Ok(mut snap) = handles.snapshot.lock() {
@@ -311,7 +370,7 @@ async fn toggle_pause_via_rest(app: AppHandle) {
         .build()
         .unwrap_or_default();
 
-    if client.post(&endpoint).send().await.is_ok() {
+    if with_auth(client.post(&endpoint)).send().await.is_ok() {
         refresh_status_from_rest(&app, &client).await;
         let _ = app.emit("flock:pause-toggled", !is_paused);
     }
@@ -438,7 +497,7 @@ async fn run_ws_listener(app: AppHandle) {
     let mut backoff_secs = 1u64;
 
     loop {
-        let ws_url = flock_ws_url();
+        let ws_url = flock_ws_url_with_token();
         match connect_async(&ws_url).await {
             Ok((ws_stream, _)) => {
                 backoff_secs = 1;
