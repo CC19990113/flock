@@ -107,31 +107,82 @@ pub fn opencode_config_dir() -> PathBuf {
     default_dir
 }
 
-/// Returns standard per-user / package-manager CLI binary directories to search
-/// in addition to `PATH`.
-pub fn extra_cli_bin_dirs(home: &Path) -> Vec<PathBuf> {
+#[derive(Debug, Default)]
+struct CliBinEnv<'a> {
+    appdata: Option<&'a Path>,
+    local_appdata: Option<&'a Path>,
+    program_files: Option<&'a Path>,
+    program_files_x86: Option<&'a Path>,
+    nvm_symlink: Option<&'a Path>,
+}
+
+fn non_empty_env_path(key: &str) -> Option<PathBuf> {
+    std::env::var_os(key)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+fn extra_cli_bin_dirs_with_env(
+    windows_mode: bool,
+    home: &Path,
+    env: &CliBinEnv<'_>,
+) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    #[cfg(windows)]
-    {
+    if windows_mode {
         dirs.push(home.join(".local").join("bin"));
-        if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
-            let appdata_path = PathBuf::from(appdata);
+        if let Some(appdata_path) = env.appdata {
             dirs.push(appdata_path.join("npm"));
             dirs.push(appdata_path.join("pnpm"));
+            dirs.push(appdata_path.join("fnm").join("aliases").join("default"));
         }
-        if let Some(local_appdata) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-            let local_path = PathBuf::from(local_appdata);
+        if let Some(local_path) = env.local_appdata {
             dirs.push(local_path.join("pnpm"));
             dirs.push(local_path.join("Microsoft").join("WinGet").join("Links"));
+            dirs.push(local_path.join("Microsoft").join("WindowsApps"));
+            dirs.push(local_path.join("Programs").join("OpenCode").join("resources"));
+            dirs.push(local_path.join("OpenCode").join("resources"));
+            dirs.push(local_path.join("Programs").join("claude-code"));
+            dirs.push(local_path.join("AnthropicClaude"));
+            dirs.push(local_path.join("Flock"));
+            dirs.push(local_path.join("Flock").join("resources"));
+        }
+        if let Some(pf) = env.program_files {
+            dirs.push(pf.join("nodejs"));
+            dirs.push(pf.join("OpenCode").join("resources"));
+            dirs.push(pf.join("Flock"));
+            dirs.push(pf.join("Flock").join("resources"));
+        }
+        if let Some(pf86) = env.program_files_x86 {
+            dirs.push(pf86.join("nodejs"));
+        }
+        if let Some(nvm) = env.nvm_symlink {
+            dirs.push(nvm.to_path_buf());
         }
         dirs.push(home.join(".bun").join("bin"));
         dirs.push(home.join(".opencode").join("bin"));
         dirs.push(home.join("scoop").join("shims"));
         dirs.push(home.join(".cargo").join("bin"));
         dirs.push(home.join(".volta").join("bin"));
-    }
-    #[cfg(not(windows))]
-    {
+
+        // VS Code Claude Code extension native binary (newest version first)
+        let vscode_exts = home.join(".vscode").join("extensions");
+        if let Ok(entries) = std::fs::read_dir(&vscode_exts) {
+            let mut ext_dirs: Vec<PathBuf> = entries
+                .flatten()
+                .filter_map(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    if name.starts_with("anthropic.claude-code-") {
+                        let native = e.path().join("resources").join("native-binary");
+                        native.is_dir().then_some(native)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            ext_dirs.sort_by(|a, b| b.cmp(a));
+            dirs.extend(ext_dirs);
+        }
+    } else {
         dirs.push(home.join(".local").join("bin"));
         dirs.push(home.join(".opencode").join("bin"));
         dirs.push(home.join(".bun").join("bin"));
@@ -140,6 +191,28 @@ pub fn extra_cli_bin_dirs(home: &Path) -> Vec<PathBuf> {
         dirs.push(PathBuf::from("/opt/homebrew/bin"));
     }
     dirs
+}
+
+/// Returns standard per-user / package-manager CLI binary directories to search
+/// in addition to `PATH`.
+pub fn extra_cli_bin_dirs(home: &Path) -> Vec<PathBuf> {
+    let appdata = non_empty_env_path("APPDATA");
+    let local_appdata = non_empty_env_path("LOCALAPPDATA");
+    let program_files = non_empty_env_path("ProgramFiles");
+    let program_files_x86 = non_empty_env_path("ProgramFiles(x86)");
+    let nvm_symlink = non_empty_env_path("NVM_SYMLINK");
+
+    extra_cli_bin_dirs_with_env(
+        cfg!(windows),
+        home,
+        &CliBinEnv {
+            appdata: appdata.as_deref(),
+            local_appdata: local_appdata.as_deref(),
+            program_files: program_files.as_deref(),
+            program_files_x86: program_files_x86.as_deref(),
+            nvm_symlink: nvm_symlink.as_deref(),
+        },
+    )
 }
 
 /// Returns `$FLOCK_HOME` or `~/.config/flock`.
@@ -396,10 +469,66 @@ mod tests {
     #[test]
     fn test_extra_cli_bin_dirs_includes_user_local_bin() {
         let home = PathBuf::from("/tmp/fake-home");
-        let dirs = extra_cli_bin_dirs(&home);
+        let dirs = extra_cli_bin_dirs_with_env(false, &home, &CliBinEnv::default());
         assert!(dirs.contains(&home.join(".local").join("bin")));
         assert!(dirs.contains(&home.join(".cargo").join("bin")));
         assert!(dirs.contains(&home.join(".bun").join("bin")));
         assert!(dirs.contains(&home.join(".opencode").join("bin")));
+    }
+
+    #[test]
+    fn test_windows_extra_cli_bin_dirs_includes_windowsapps_opencode_claude_and_vscode() {
+        let tmp = std::env::temp_dir().join(format!("flock-win-dirs-{}", Uuid::new_v4()));
+        let home = tmp.join("home");
+        let vscode_v1 = home
+            .join(".vscode")
+            .join("extensions")
+            .join("anthropic.claude-code-2.0.10-win32-x64")
+            .join("resources")
+            .join("native-binary");
+        let vscode_v2 = home
+            .join(".vscode")
+            .join("extensions")
+            .join("anthropic.claude-code-2.1.0-win32-x64")
+            .join("resources")
+            .join("native-binary");
+        std::fs::create_dir_all(&vscode_v1).unwrap();
+        std::fs::create_dir_all(&vscode_v2).unwrap();
+
+        let appdata = tmp.join("AppDataRoaming");
+        let local = tmp.join("AppDataLocal");
+        let pf = tmp.join("ProgramFiles");
+        let pf86 = tmp.join("ProgramFilesX86");
+        let nvm = tmp.join("nvm");
+
+        let dirs = extra_cli_bin_dirs_with_env(
+            true,
+            &home,
+            &CliBinEnv {
+                appdata: Some(&appdata),
+                local_appdata: Some(&local),
+                program_files: Some(&pf),
+                program_files_x86: Some(&pf86),
+                nvm_symlink: Some(&nvm),
+            },
+        );
+
+        assert!(dirs.contains(&local.join("Microsoft").join("WindowsApps")));
+        assert!(dirs.contains(&local.join("Programs").join("OpenCode").join("resources")));
+        assert!(dirs.contains(&local.join("OpenCode").join("resources")));
+        assert!(dirs.contains(&local.join("Programs").join("claude-code")));
+        assert!(dirs.contains(&local.join("AnthropicClaude")));
+        assert!(dirs.contains(&local.join("Flock").join("resources")));
+        assert!(dirs.contains(&pf.join("nodejs")));
+        assert!(dirs.contains(&pf.join("OpenCode").join("resources")));
+        assert!(dirs.contains(&pf86.join("nodejs")));
+        assert!(dirs.contains(&appdata.join("fnm").join("aliases").join("default")));
+        assert!(dirs.contains(&nvm));
+
+        let pos_v2 = dirs.iter().position(|p| p == &vscode_v2).expect("v2 present");
+        let pos_v1 = dirs.iter().position(|p| p == &vscode_v1).expect("v1 present");
+        assert!(pos_v2 < pos_v1, "newer VS Code extension should appear first");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
