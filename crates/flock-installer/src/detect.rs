@@ -5,6 +5,7 @@ use flock_core::paths::read_auth_token;
 use flock_core::{HarnessDetection, HarnessTarget, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Command;
 
 /// Detects installed, applied, and running status for all 6 Flock harnesses.

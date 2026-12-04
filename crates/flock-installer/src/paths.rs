@@ -245,22 +245,6 @@ pub fn resolve_adapters_root_from_exe(exe: &Path) -> Option<PathBuf> {
     None
 }
 
-#[cfg(target_os = "windows")]
-fn resolve_windows_app_exe(rel_candidates: &[&[&str]]) -> Option<PathBuf> {
-    let local_appdata = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty())?;
-    let base = PathBuf::from(local_appdata);
-    for parts in rel_candidates {
-        let mut candidate = base.clone();
-        for part in *parts {
-            candidate.push(part);
-        }
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
 /// Resolves the Flock source repository or bundled resources root from `FLOCK_REPO_ROOT`,
 /// current working directory ancestors, current executable bundle/ancestors, or `CARGO_MANIFEST_DIR`.
 pub fn resolve_repo_root() -> Option<PathBuf> {
