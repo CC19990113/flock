@@ -5,7 +5,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -347,6 +347,282 @@ fn sync_app_preferences(app: AppHandle, theme: String, locale: String) {
         }
     }
     update_tray_ui(&app);
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct OpenInHarnessResult {
+    mode: String, // "terminal_session" | "app_activated" | "copied_fallback"
+    target: String,
+    session_id: Option<String>,
+    command: Option<String>,
+    message: String,
+}
+
+fn shell_single_quote(input: &str) -> String {
+    format!("'{}'", input.replace('\'', "'\\''"))
+}
+
+fn normalize_open_kind(raw: &str) -> &str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "antigravity" => "antigravity",
+        "dsh" | "dsh_desktop" => "dsh_desktop",
+        "claude" | "claude_code" => "claude_code",
+        "codex" => "codex",
+        "opencode" | "open_code" => "open_code",
+        "gemini" | "gemini_cli" => "gemini_cli",
+        _ => "",
+    }
+}
+
+fn build_cli_resume_command(
+    kind: &str,
+    session_id: Option<&str>,
+    workspace_path: Option<&str>,
+) -> Option<String> {
+    let normalized = normalize_open_kind(kind);
+    let sid = session_id.map(str::trim).filter(|s| !s.is_empty());
+
+    let cmd = match normalized {
+        "claude_code" => match sid {
+            Some(id) => format!("claude --resume {}", shell_single_quote(id)),
+            None => "claude".to_string(),
+        },
+        "codex" => match sid {
+            Some(id) => format!("codex resume {}", shell_single_quote(id)),
+            None => "codex".to_string(),
+        },
+        "open_code" => match sid {
+            Some(id) => format!("opencode --session {}", shell_single_quote(id)),
+            None => "opencode".to_string(),
+        },
+        "gemini_cli" => match sid {
+            Some(id) => format!("gemini --resume {}", shell_single_quote(id)),
+            None => "gemini".to_string(),
+        },
+        _ => return None,
+    };
+
+    let ws = workspace_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter(|s| std::path::Path::new(s).is_dir());
+
+    match ws {
+        Some(dir) => Some(format!("cd {} && {cmd}", shell_single_quote(dir))),
+        None => Some(cmd),
+    }
+}
+
+fn resolve_deep_link_url(_kind: &str, _session_id: Option<&str>) -> Option<String> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+#[tauri::command]
+fn open_in_harness(
+    harness_kind: String,
+    session_id: Option<String>,
+    workspace_path: Option<String>,
+) -> Result<OpenInHarnessResult, String> {
+    let session_id = session_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let workspace_path = workspace_path
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let kind = normalize_open_kind(&harness_kind);
+
+    if let Some(url) = resolve_deep_link_url(kind, session_id.as_deref()) {
+        let output = Command::new("/usr/bin/open")
+            .arg(&url)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("Failed to launch /usr/bin/open: {e}"))?;
+        if output.status.success() {
+            return Ok(OpenInHarnessResult {
+                mode: "app_activated".to_string(),
+                target: kind.to_string(),
+                session_id,
+                command: None,
+                message: format!("Opened deep link for {kind}."),
+            });
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let detail = if stderr.is_empty() {
+            format!("exit status {}", output.status)
+        } else {
+            stderr
+        };
+        return Err(format!("Failed to open deep link for {kind}: {detail}"));
+    }
+
+    match kind {
+        "antigravity" | "dsh_desktop" => {
+            let (target, app_path) = if kind == "antigravity" {
+                ("Antigravity", "/Applications/Antigravity.app")
+            } else {
+                ("DeepSeek Harness", "/Applications/DeepSeek Harness.app")
+            };
+            let output = Command::new("/usr/bin/open")
+                .args(["-a", app_path])
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|e| format!("Failed to launch {target}: {e}"))?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                let detail = if stderr.is_empty() {
+                    format!("exit status {}", output.status)
+                } else {
+                    stderr
+                };
+                return Err(format!("Failed to open {target}: {detail}"));
+            }
+            Ok(OpenInHarnessResult {
+                mode: "app_activated".to_string(),
+                target: target.to_string(),
+                session_id,
+                command: None,
+                message: format!("Activated {target}."),
+            })
+        }
+        "claude_code" | "codex" | "open_code" | "gemini_cli" => {
+            let cmd = build_cli_resume_command(
+                kind,
+                session_id.as_deref(),
+                workspace_path.as_deref(),
+            )
+            .ok_or_else(|| format!("Failed to build resume command for {kind}"))?;
+
+            let use_iterm = Command::new("/usr/bin/pgrep")
+                .args(["-xq", "iTerm2"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+
+            let (term_name, script_args): (&str, &[&str]) = if use_iterm {
+                (
+                    "iTerm",
+                    &[
+                        "-e",
+                        "on run argv",
+                        "-e",
+                        "tell application \"iTerm\"",
+                        "-e",
+                        "activate",
+                        "-e",
+                        "create window with default profile command (item 1 of argv)",
+                        "-e",
+                        "end tell",
+                        "-e",
+                        "end run",
+                        "--",
+                    ],
+                )
+            } else {
+                (
+                    "Terminal",
+                    &[
+                        "-e",
+                        "on run argv",
+                        "-e",
+                        "tell application \"Terminal\"",
+                        "-e",
+                        "activate",
+                        "-e",
+                        "do script (item 1 of argv)",
+                        "-e",
+                        "end tell",
+                        "-e",
+                        "end run",
+                        "--",
+                    ],
+                )
+            };
+
+            let output = Command::new("/usr/bin/osascript")
+                .args(script_args)
+                .arg(&cmd)
+                .stdin(Stdio::null())
+                .output();
+
+            match output {
+                Ok(out) if out.status.success() => Ok(OpenInHarnessResult {
+                    mode: "terminal_session".to_string(),
+                    target: term_name.to_string(),
+                    session_id,
+                    command: Some(cmd),
+                    message: format!("Opened {kind} session in {term_name}."),
+                }),
+                Ok(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    let detail = if stderr.is_empty() {
+                        format!("exit status {}", out.status)
+                    } else {
+                        stderr
+                    };
+                    Ok(OpenInHarnessResult {
+                        mode: "copied_fallback".to_string(),
+                        target: term_name.to_string(),
+                        session_id,
+                        command: Some(cmd),
+                        message: format!(
+                            "Could not open {term_name} ({detail}); command ready to copy."
+                        ),
+                    })
+                }
+                Err(e) => Ok(OpenInHarnessResult {
+                    mode: "copied_fallback".to_string(),
+                    target: term_name.to_string(),
+                    session_id,
+                    command: Some(cmd),
+                    message: format!(
+                        "Could not run osascript for {term_name} ({e}); command ready to copy."
+                    ),
+                }),
+            }
+        }
+        _ => Ok(OpenInHarnessResult {
+            mode: "copied_fallback".to_string(),
+            target: harness_kind.trim().to_string(),
+            session_id,
+            command: None,
+            message: "Unsupported or remote harness; session ID ready to copy.".to_string(),
+        }),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+#[tauri::command]
+fn open_in_harness(
+    harness_kind: String,
+    session_id: Option<String>,
+    workspace_path: Option<String>,
+) -> Result<OpenInHarnessResult, String> {
+    let session_id = session_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let workspace_path = workspace_path
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let kind = normalize_open_kind(&harness_kind);
+    let _ = resolve_deep_link_url(kind, session_id.as_deref());
+    let command = build_cli_resume_command(kind, session_id.as_deref(), workspace_path.as_deref());
+    let target = if kind.is_empty() {
+        harness_kind.trim().to_string()
+    } else {
+        kind.to_string()
+    };
+
+    Ok(OpenInHarnessResult {
+        mode: "copied_fallback".to_string(),
+        target,
+        session_id,
+        command,
+        message: "Direct harness launch is only supported on macOS; command or session ID ready to copy.".to_string(),
+    })
 }
 
 fn show_main_window(app: &AppHandle) {
@@ -740,6 +1016,7 @@ pub fn run() {
             get_daemon_urls,
             get_peer_avatars,
             hide_to_tray,
+            open_in_harness,
             show_console,
             sync_app_preferences
         ])
@@ -849,4 +1126,108 @@ pub fn run() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_single_quote_handles_spaces_quotes_and_cjk() {
+        assert_eq!(shell_single_quote("simple"), "'simple'");
+        assert_eq!(shell_single_quote("hello world"), "'hello world'");
+        assert_eq!(shell_single_quote("it's 'fine'"), "'it'\\''s '\\''fine'\\'''");
+        assert_eq!(
+            shell_single_quote("/Users/测试/我的项目 dir"),
+            "'/Users/测试/我的项目 dir'"
+        );
+    }
+
+    #[test]
+    fn normalize_open_kind_maps_aliases_and_rejects_unknown() {
+        assert_eq!(normalize_open_kind("antigravity"), "antigravity");
+        assert_eq!(normalize_open_kind(" DSH "), "dsh_desktop");
+        assert_eq!(normalize_open_kind("dsh_desktop"), "dsh_desktop");
+        assert_eq!(normalize_open_kind("Claude"), "claude_code");
+        assert_eq!(normalize_open_kind("claude_code"), "claude_code");
+        assert_eq!(normalize_open_kind("codex"), "codex");
+        assert_eq!(normalize_open_kind("opencode"), "open_code");
+        assert_eq!(normalize_open_kind("open_code"), "open_code");
+        assert_eq!(normalize_open_kind("GEMINI"), "gemini_cli");
+        assert_eq!(normalize_open_kind("gemini_cli"), "gemini_cli");
+        assert_eq!(normalize_open_kind("remote-peer"), "");
+    }
+
+    #[test]
+    fn build_cli_resume_command_covers_all_clis_with_and_without_session() {
+        assert_eq!(
+            build_cli_resume_command("claude_code", Some("sess-123"), None),
+            Some("claude --resume 'sess-123'".to_string())
+        );
+        assert_eq!(
+            build_cli_resume_command("claude_code", None, None),
+            Some("claude".to_string())
+        );
+        assert_eq!(
+            build_cli_resume_command("claude_code", Some("   "), None),
+            Some("claude".to_string())
+        );
+
+        assert_eq!(
+            build_cli_resume_command("codex", Some("c'id"), None),
+            Some("codex resume 'c'\\''id'".to_string())
+        );
+        assert_eq!(
+            build_cli_resume_command("codex", Some(""), None),
+            Some("codex".to_string())
+        );
+
+        assert_eq!(
+            build_cli_resume_command("open_code", Some("oc-1"), None),
+            Some("opencode --session 'oc-1'".to_string())
+        );
+        assert_eq!(
+            build_cli_resume_command("open_code", None, None),
+            Some("opencode".to_string())
+        );
+
+        assert_eq!(
+            build_cli_resume_command("gemini_cli", Some("gem-1"), None),
+            Some("gemini --resume 'gem-1'".to_string())
+        );
+        assert_eq!(
+            build_cli_resume_command("gemini_cli", None, None),
+            Some("gemini".to_string())
+        );
+
+        assert_eq!(build_cli_resume_command("antigravity", Some("a"), None), None);
+        assert_eq!(build_cli_resume_command("dsh_desktop", Some("a"), None), None);
+        assert_eq!(build_cli_resume_command("unknown", Some("a"), None), None);
+    }
+
+    #[test]
+    fn build_cli_resume_command_prepends_valid_workspace_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "flock_open_harness_test_{}_我的 dir",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp workspace dir");
+        let dir_str = dir.to_str().expect("utf-8 temp dir");
+
+        let cmd = build_cli_resume_command("claude_code", Some("abc"), Some(dir_str));
+        assert_eq!(
+            cmd,
+            Some(format!(
+                "cd {} && claude --resume 'abc'",
+                shell_single_quote(dir_str)
+            ))
+        );
+
+        let missing = dir.join("does_not_exist");
+        let cmd_missing =
+            build_cli_resume_command("codex", Some("abc"), missing.to_str());
+        assert_eq!(cmd_missing, Some("codex resume 'abc'".to_string()));
+
+        let _ = std::fs::remove_dir(&dir);
+    }
 }
