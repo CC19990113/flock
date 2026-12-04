@@ -772,6 +772,18 @@ select {
   color: var(--amber);
 }
 
+.composer-archived-banner {
+  background: var(--bg-elevated);
+  border-top: 1px solid var(--border-subtle);
+  padding: 12px 18px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+}
+
 .composer-row {
   display: flex;
   gap: 10px;

@@ -127,10 +127,15 @@ export const App: React.FC = () => {
       );
       setSessions(sessionLists.flat());
 
+      const activeFallbackRoom = rms.find((r) => !r.archived)?.id ?? "";
       const targetRoom =
-        rms.some((r) => r.id === selectedRoomRef.current)
-          ? selectedRoomRef.current
-          : rms[0]?.id || selectedRoomRef.current;
+        selectedRoomRef.current === ""
+          ? ""
+          : rms.some((r) => r.id === selectedRoomRef.current)
+            ? selectedRoomRef.current
+            : selectedRoomRef.current === "default"
+              ? activeFallbackRoom
+              : selectedRoomRef.current;
 
       if (targetRoom !== selectedRoomRef.current) {
         setSelectedRoomId(targetRoom);

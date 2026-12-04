@@ -153,12 +153,15 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
     setSendError(null);
   }, [selectedRoomId]);
 
+  const archivedCount = useMemo(
+    () => rooms.filter((r) => r.archived).length,
+    [rooms]
+  );
+
   const sortedRooms = useMemo(() => {
-    const visible = showArchived
-      ? rooms
-      : rooms.filter((r) => !r.archived || r.id === selectedRoomId);
+    const visible = showArchived ? rooms : rooms.filter((r) => !r.archived);
     return [...visible].sort((a, b) => b.updated_at - a.updated_at);
-  }, [rooms, showArchived, selectedRoomId]);
+  }, [rooms, showArchived]);
 
   const roomMessages = useMemo(
     () =>
@@ -214,6 +217,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
     return Array.from(found);
   }, [content, selectedTargets, knownPeerIds]);
 
+  const isArchivedRoom = Boolean(currentRoom?.archived);
   const isNewRoom = roomMessages.length === 0;
 
   const roomInitiatorPeerId = useMemo(() => {
@@ -307,9 +311,16 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
 
   const handleToggleArchive = async () => {
     if (!currentRoom || roomActionBusy) return;
+    const nextArchived = !currentRoom.archived;
     setRoomActionBusy(true);
     try {
-      await onUpdateRoom(currentRoom.id, { archived: !currentRoom.archived });
+      await onUpdateRoom(currentRoom.id, { archived: nextArchived });
+      if (nextArchived && !showArchived) {
+        const nextActive = rooms.find(
+          (r) => !r.archived && r.id !== currentRoom.id
+        );
+        onSelectRoom(nextActive?.id ?? "");
+      }
     } finally {
       setRoomActionBusy(false);
     }
@@ -356,6 +367,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
 
   const handleSubmit = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
+    if (isArchivedRoom) return;
     const trimmed = content.trim();
     if (!trimmed || sending) return;
 
@@ -423,9 +435,18 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
             <input
               type="checkbox"
               checked={showArchived}
-              onChange={(e) => setShowArchived(e.target.checked)}
+              onChange={(e) => {
+                const checked = e.target.checked;
+                setShowArchived(checked);
+                if (!checked && currentRoom?.archived) {
+                  const nextActive = rooms.find((r) => !r.archived);
+                  onSelectRoom(nextActive?.id ?? "");
+                }
+              }}
             />
-            {t.rooms.showArchived}
+            {archivedCount > 0
+              ? fmt(t.rooms.showArchivedCount, { count: archivedCount })
+              : t.rooms.showArchived}
           </label>
         </div>
         <div className="scroll-list">
@@ -445,7 +466,9 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
             </button>
           ) : sortedRooms.length === 0 ? (
             <div className="empty-state" style={{ padding: "24px 12px", fontSize: "var(--text-xs)" }}>
-              {t.rooms.emptyFilteredRooms}
+              {!showArchived && archivedCount > 0
+                ? t.rooms.noActiveRooms
+                : t.rooms.emptyFilteredRooms}
             </div>
           ) : (
             sortedRooms.map((room) => (
@@ -870,6 +893,23 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
         </div>
 
         {/* Composer */}
+        {isArchivedRoom ? (
+          <div className="composer-archived-banner" role="status">
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <Archive size={15} />
+              <span>{t.rooms.archivedReadOnlyNotice}</span>
+            </div>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={roomActionBusy}
+              onClick={() => void handleToggleArchive()}
+            >
+              <ArchiveRestore size={12} />
+              {t.rooms.unarchiveRoom}
+            </button>
+          </div>
+        ) : (
         <form className="composer" onSubmit={handleSubmit}>
           <div className="composer-toolbar">
             <div className="mention-chips">
@@ -1030,6 +1070,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
             </button>
           </div>
         </form>
+        )}
       </section>
     </div>
   );

@@ -79,7 +79,10 @@ export interface Messages {
     deliveryTooltipAttempts: string;
     deliveryStatus: Record<DeliveryStatus, string>;
     showArchived: string;
+    showArchivedCount: string;
     archivedBadge: string;
+    archivedReadOnlyNotice: string;
+    noActiveRooms: string;
     renameTitle: string;
     renameSave: string;
     renameCancel: string;
@@ -428,7 +431,12 @@ const EN_MESSAGES: Messages = {
       cancelled: "Cancelled",
     },
     showArchived: "Show archived",
+    showArchivedCount: "Show archived ({count})",
     archivedBadge: "Archived",
+    archivedReadOnlyNotice:
+      "This conversation is archived and cannot receive new messages. Unarchive it to continue.",
+    noActiveRooms:
+      "No active rooms. Check \"Show archived\" or click New to start one.",
     renameTitle: "Rename room",
     renameSave: "Save",
     renameCancel: "Cancel",
@@ -903,7 +911,10 @@ const ZH_MESSAGES: Messages = {
       cancelled: "已取消",
     },
     showArchived: "显示已归档",
+    showArchivedCount: "显示已归档 ({count})",
     archivedBadge: "已归档",
+    archivedReadOnlyNotice: "该对话已归档，无法发送新消息；如需继续请先取消归档。",
+    noActiveRooms: "暂无未归档对话，可勾选「显示已归档」查看历史或点击「新建」。",
     renameTitle: "重命名房间",
     renameSave: "保存",
     renameCancel: "取消",
