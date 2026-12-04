@@ -522,7 +522,7 @@ checksum = "3e44f110d1777dc6559a51e7d45083945ded4f1bf3305494350f693b6d20b9c8"
 
 [[package]]
 name = "flock-cli"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -540,7 +540,7 @@ dependencies = [
 
 [[package]]
 name = "flock-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "serde",
@@ -552,7 +552,7 @@ dependencies = [
 
 [[package]]
 name = "flock-hub"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -578,7 +578,7 @@ dependencies = [
 
 [[package]]
 name = "flock-installer"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "flock-core",
@@ -591,7 +591,7 @@ dependencies = [
 
 [[package]]
 name = "flock-sessiongraph"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "rayon",
  "rusqlite",
@@ -605,7 +605,7 @@ dependencies = [
 
 [[package]]
 name = "flock-store"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "flock-core",
