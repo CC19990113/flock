@@ -1,13 +1,16 @@
 use crate::antigravity::{
     list_conversations, scan_transcript_sessions_fallback, AntigravityInbox, AntigravityRegistry,
 };
+use crate::cli_runner::{is_cli_harness, sessiongraph_source_for_harness, CliRunner};
 use flock_core::{
     now_unix_secs, sessiongraph_config_path, sessiongraph_db_path, ApplyResult, DoctorReport,
     FlockError, HarnessDetection, HarnessKind, HarnessTarget, PeerProfile, PeerStatusSummary,
-    Result, RunState, SessionGraphProgressPayload, SessionGraphSourceProgress,
+    Result, RunState, SessionFilter, SessionGraphProgressPayload, SessionGraphSourceProgress,
     SessionGraphSyncRequest, SessionGraphUserConfig, SessionRef, WsAdapterMessage, WsUiEvent,
 };
-use flock_sessiongraph::{IndexProgress, IndexRequest, SessionGraphConfig, SessionGraphEngine};
+use flock_sessiongraph::{
+    IndexProgress, IndexRequest, SessionGraphConfig, SessionGraphEngine, SessionGraphQuery,
+};
 use flock_store::FlockStore;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -64,6 +67,7 @@ pub struct HubState {
     pub adapters: RwLock<HashMap<String, AdapterHandle>>,
     pub agy_registry: AntigravityRegistry,
     pub agy_inbox: AntigravityInbox,
+    pub cli_runner: Arc<CliRunner>,
     pub queue_notify: Arc<Notify>,
     pub harness_manager: Arc<dyn HarnessManager>,
     pub auth_token: Option<String>,
@@ -140,6 +144,34 @@ impl HubState {
         )
     }
 
+    /// Creates a [`HubState`] with a custom [`CliRunner`] (useful for deterministic tests).
+    pub fn with_cli_runner(store: FlockStore, cli_runner: Arc<CliRunner>) -> Arc<Self> {
+        Self::with_all_options(
+            store,
+            None,
+            isolated_test_sessiongraph(),
+            isolated_test_sg_config_path(),
+            Arc::new(LiveHarnessManager),
+            cli_runner,
+        )
+    }
+
+    /// Creates a [`HubState`] with custom [`SessionGraphEngine`] and [`CliRunner`] (useful for tests).
+    pub fn with_sessiongraph_and_cli_runner(
+        store: FlockStore,
+        sessiongraph: Arc<SessionGraphEngine>,
+        cli_runner: Arc<CliRunner>,
+    ) -> Arc<Self> {
+        Self::with_all_options(
+            store,
+            None,
+            sessiongraph,
+            isolated_test_sg_config_path(),
+            Arc::new(LiveHarnessManager),
+            cli_runner,
+        )
+    }
+
     /// Creates a production daemon [`HubState`] pointing SessionGraph at `sessiongraph_db_path()`
     /// and `sessiongraph_config_path()`.
     pub fn for_daemon(store: FlockStore, auth_token: Option<String>) -> Arc<Self> {
@@ -161,6 +193,24 @@ impl HubState {
         sessiongraph_config_path: PathBuf,
         harness_manager: Arc<dyn HarnessManager>,
     ) -> Arc<Self> {
+        Self::with_all_options(
+            store,
+            auth_token,
+            sessiongraph,
+            sessiongraph_config_path,
+            harness_manager,
+            Arc::new(CliRunner::new()),
+        )
+    }
+
+    pub fn with_all_options(
+        store: FlockStore,
+        auth_token: Option<String>,
+        sessiongraph: Arc<SessionGraphEngine>,
+        sessiongraph_config_path: PathBuf,
+        harness_manager: Arc<dyn HarnessManager>,
+        cli_runner: Arc<CliRunner>,
+    ) -> Arc<Self> {
         let (ui_tx, _) = broadcast::channel(512);
         Arc::new(Self {
             store,
@@ -170,6 +220,7 @@ impl HubState {
             adapters: RwLock::new(HashMap::new()),
             agy_registry: AntigravityRegistry::default(),
             agy_inbox: AntigravityInbox::default(),
+            cli_runner,
             queue_notify: Arc::new(Notify::new()),
             harness_manager,
             auth_token,
@@ -453,6 +504,10 @@ impl HubState {
                     .iter()
                     .any(|s| s.run_state != RunState::Offline)
             }
+            HarnessKind::ClaudeCode
+            | HarnessKind::Codex
+            | HarnessKind::OpenCode
+            | HarnessKind::GeminiCli => self.cli_runner.is_available(peer.harness_kind),
             HarnessKind::Remote => true,
             _ => false,
         }
@@ -619,6 +674,240 @@ impl HubState {
             return Ok(merged);
         }
 
+        if is_cli_harness(peer.harness_kind) {
+            return self.merge_cli_sessions(peer_id, peer.harness_kind).await;
+        }
+
         self.store.list_sessions(Some(peer_id))
     }
+
+    /// Lists sessions for `peer_id` applying `filter`. For CLI harnesses, merges live/stored
+    /// sessions with recent historical sessions from `SessionGraphEngine` so callers can pick
+    /// between `Existing { session_id }` and `New { cwd, title }`.
+    pub async fn list_sessions_filtered_for_peer(
+        &self,
+        peer_id: &str,
+        filter: &SessionFilter,
+    ) -> Result<Vec<SessionRef>> {
+        let peer = self
+            .store
+            .get_peer(peer_id)?
+            .ok_or_else(|| FlockError::NotFound(format!("unknown peer '{peer_id}'")))?;
+
+        if !is_cli_harness(peer.harness_kind) {
+            return self.store.list_sessions_filtered(Some(peer_id), filter);
+        }
+
+        let merged = self.merge_cli_sessions(peer_id, peer.harness_kind).await?;
+        Ok(apply_session_filter(merged, filter))
+    }
+
+    /// Resolves a session's working directory (`cwd`) from `flock-store` first,
+    /// falling back to `SessionGraphEngine` metadata when available.
+    pub async fn resolve_session_workspace(
+        &self,
+        peer_id: &str,
+        session_id: &str,
+    ) -> Option<String> {
+        if let Ok(Some(stored)) = self.store.get_session(peer_id, session_id) {
+            if let Some(wp) = stored
+                .workspace_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(wp.to_string());
+            }
+        }
+
+        let sg = Arc::clone(&self.sessiongraph);
+        let sid = session_id.to_string();
+        let res = tokio::task::spawn_blocking(move || {
+            sg.query(SessionGraphQuery {
+                operation: Some("session".to_string()),
+                session_id: Some(sid),
+                limit: Some(0),
+                ..Default::default()
+            })
+        })
+        .await
+        .ok()?
+        .ok()?;
+
+        res.pointer("/session/workspace")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    }
+
+    async fn merge_cli_sessions(
+        &self,
+        peer_id: &str,
+        harness_kind: HarnessKind,
+    ) -> Result<Vec<SessionRef>> {
+        let stored = self.store.list_sessions(Some(peer_id))?;
+        let cli_available = self.cli_runner.is_available(harness_kind);
+        let busy_ids = self.cli_runner.busy_sessions_for_peer(peer_id);
+
+        let mut by_id: HashMap<String, SessionRef> = HashMap::with_capacity(stored.len());
+        for mut s in stored {
+            if busy_ids.contains(&s.session_id) {
+                s.run_state = RunState::Busy;
+            }
+            by_id.insert(s.session_id.clone(), s);
+        }
+
+        if let Some(sg_source) = sessiongraph_source_for_harness(harness_kind) {
+            let sg = Arc::clone(&self.sessiongraph);
+            let source_owned = sg_source.to_string();
+            let sg_rows = tokio::task::spawn_blocking(move || {
+                sg.query(SessionGraphQuery {
+                    operation: Some("timeline".to_string()),
+                    source: Some(source_owned),
+                    limit: Some(200),
+                    ..Default::default()
+                })
+            })
+            .await;
+
+            if let Ok(Ok(val)) = sg_rows {
+                if let Some(arr) = val.get("sessions").and_then(Value::as_array) {
+                    for item in arr {
+                        let Some(sid) = item
+                            .get("sessionId")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        else {
+                            continue;
+                        };
+                        let title = item
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        let workspace = item
+                            .get("workspace")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        let raw_last_at = item
+                            .get("lastAt")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0);
+                        let updated_at = normalize_timestamp_secs(raw_last_at);
+
+                        if let Some(existing) = by_id.get_mut(sid) {
+                            if existing.title.is_none() {
+                                existing.title = title;
+                            }
+                            if existing.workspace_path.is_none() {
+                                existing.workspace_path = workspace;
+                            }
+                            if updated_at > existing.updated_at {
+                                existing.updated_at = updated_at;
+                            }
+                            if busy_ids.contains(sid) {
+                                existing.run_state = RunState::Busy;
+                            }
+                        } else {
+                            let run_state = if busy_ids.contains(sid) {
+                                RunState::Busy
+                            } else if cli_available {
+                                RunState::Idle
+                            } else {
+                                RunState::Offline
+                            };
+                            by_id.insert(
+                                sid.to_string(),
+                                SessionRef {
+                                    peer_id: peer_id.to_string(),
+                                    session_id: sid.to_string(),
+                                    title,
+                                    workspace_path: workspace,
+                                    run_state,
+                                    updated_at,
+                                    summary: None,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut merged: Vec<SessionRef> = by_id.into_values().collect();
+        merged.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
+        Ok(merged)
+    }
+}
+
+fn normalize_timestamp_secs(ts: i64) -> i64 {
+    if ts > 10_000_000_000 {
+        ts / 1000
+    } else {
+        ts
+    }
+}
+
+fn apply_session_filter(sessions: Vec<SessionRef>, filter: &SessionFilter) -> Vec<SessionRef> {
+    let wp_needle = filter
+        .workspace_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let q_needle = filter
+        .query
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let offset = filter.offset.unwrap_or(0);
+    let limit = filter.limit.unwrap_or(25).clamp(1, 200);
+
+    sessions
+        .into_iter()
+        .filter(|s| {
+            if let Some(rs) = filter.run_state {
+                if s.run_state != rs {
+                    return false;
+                }
+            }
+            if let Some(ref wp) = wp_needle {
+                let matches_wp = s
+                    .workspace_path
+                    .as_deref()
+                    .is_some_and(|w| w.to_ascii_lowercase().contains(wp));
+                if !matches_wp {
+                    return false;
+                }
+            }
+            if let Some(ref q) = q_needle {
+                let matches_q = s.session_id.to_ascii_lowercase().contains(q)
+                    || s.title
+                        .as_deref()
+                        .is_some_and(|t| t.to_ascii_lowercase().contains(q))
+                    || s.summary
+                        .as_deref()
+                        .is_some_and(|m| m.to_ascii_lowercase().contains(q))
+                    || s.workspace_path
+                        .as_deref()
+                        .is_some_and(|w| w.to_ascii_lowercase().contains(q));
+                if !matches_q {
+                    return false;
+                }
+            }
+            true
+        })
+        .skip(offset)
+        .take(limit)
+        .collect()
 }

@@ -96,10 +96,6 @@ pub async fn list_peer_sessions(
     Query(q): Query<PeerSessionsQuery>,
     State(state): State<Arc<HubState>>,
 ) -> ApiResult<Value> {
-    state
-        .store
-        .get_peer(&id)?
-        .ok_or_else(|| FlockError::NotFound(format!("unknown peer '{id}'")))?;
     let filter = SessionFilter {
         workspace_path: q.workspace_path,
         query: q.query,
@@ -107,7 +103,7 @@ pub async fn list_peer_sessions(
         limit: Some(q.limit.unwrap_or(25).clamp(1, 200)),
         offset: q.offset,
     };
-    let sessions = state.store.list_sessions_filtered(Some(&id), &filter)?;
+    let sessions = state.list_sessions_filtered_for_peer(&id, &filter).await?;
     Ok(Json(json!({
         "peer_id": id,
         "sessions": sessions,

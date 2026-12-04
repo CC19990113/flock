@@ -1,7 +1,7 @@
 use crate::queue::validate_and_enqueue;
 use crate::state::HubState;
 use flock_core::{
-    now_unix_secs, Attachment, FlockError, RunState, SendMessageRequest, SessionFilter,
+    now_unix_secs, Attachment, RunState, SendMessageRequest, SessionFilter,
     SessionRef, SessionStrategy, TargetRoute, WsUiEvent,
 };
 use flock_sessiongraph::{IndexRequest, SessionGraphError, SessionGraphQuery};
@@ -95,7 +95,7 @@ fn map_sg_err(err: SessionGraphError) -> ErrorData {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ListSessionsParams {
-    /// Target peer ID (e.g. "dsh" or "antigravity").
+    /// Target peer ID (e.g. "dsh", "antigravity", "claude", "codex", "opencode", or "gemini").
     pub peer_id: String,
     /// Optional workspace path substring filter.
     #[serde(default)]
@@ -182,7 +182,7 @@ pub struct McpAttachment {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct McpTargetRoute {
-    /// Target peer ID (e.g. "dsh" or "antigravity").
+    /// Target peer ID (e.g. "dsh", "antigravity", "claude", "codex", "opencode", or "gemini").
     pub peer_id: String,
     /// Session routing strategy: "auto", {"kind":"auto"}, {"kind":"new","title":"...","cwd":"..."}, or {"kind":"existing","session_id":"..."}.
     #[serde(default)]
@@ -256,22 +256,11 @@ impl FlockMcpServer {
         }))
     }
 
-    #[tool(description = "List known sessions/conversations and their Idle/Busy state for a given Flock peer, with optional workspace_path, query, run_state, limit, and offset filters.")]
+    #[tool(description = "List known sessions/conversations and their Idle/Busy state for a given Flock peer (including SessionGraph history for CLI peers), with optional workspace_path, query, run_state, limit, and offset filters.")]
     pub async fn flock_list_sessions(
         &self,
         Parameters(params): Parameters<ListSessionsParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        self.state
-            .store
-            .get_peer(&params.peer_id)
-            .map_err(map_flock_err)?
-            .ok_or_else(|| {
-                map_flock_err(FlockError::NotFound(format!(
-                    "unknown peer '{}'",
-                    params.peer_id
-                )))
-            })?;
-
         let run_state = match params.run_state.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             None => None,
             Some(raw) => {
@@ -295,8 +284,8 @@ impl FlockMcpServer {
         };
         let sessions = self
             .state
-            .store
-            .list_sessions_filtered(Some(&params.peer_id), &filter)
+            .list_sessions_filtered_for_peer(&params.peer_id, &filter)
+            .await
             .map_err(map_flock_err)?;
         json_result(json!({
             "peer_id": params.peer_id,
