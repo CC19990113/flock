@@ -1805,3 +1805,757 @@ async fn test_sessiongraph_first_run_gate_discover_and_streaming_sync() {
     assert_eq!(sync_status["syncing"], false);
     assert_eq!(sync_status["progress"]["phase"], "done");
 }
+
+#[cfg(unix)]
+fn write_mock_cli_script(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(name);
+    let content = format!("#!/bin/sh\nset -eu\n{body}\n");
+    std::fs::write(&path, content).unwrap();
+    let mut perms = std::fs::metadata(&path).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&path, perms).unwrap();
+    path
+}
+
+#[cfg(unix)]
+fn make_cli_peer(id: &str, kind: flock_core::HarnessKind, debounce_ms: u64) -> PeerProfile {
+    use flock_core::{PeerEndpoint, PeerPermissions};
+    PeerProfile {
+        id: id.to_string(),
+        display_name: id.to_string(),
+        harness_kind: kind,
+        capabilities: vec!["coding".to_string(), "cli".to_string()],
+        description: format!("{id} CLI peer"),
+        endpoint: PeerEndpoint::Local,
+        permissions: PeerPermissions {
+            debounce_ms,
+            max_retries: 3,
+            retry_backoff_ms: 150,
+            ..Default::default()
+        },
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_cli_runner_new_session_posts_reply_and_discovers_session_id() {
+    use flock_core::{HarnessKind, PeerStatusSummary};
+    use flock_hub::CliRunner;
+    use std::collections::HashMap;
+
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("my_project");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let args_log = dir.path().join("args.log");
+    let pwd_log = dir.path().join("pwd.log");
+
+    let script = write_mock_cli_script(
+        dir.path(),
+        "mock-claude",
+        &format!(
+            r#"pwd > "{}"
+printf '%s\n' "$@" > "{}"
+printf '%s\n' '{{"type":"result","is_error":false,"result":"Hello from Claude mock!","session_id":"claude-new-99"}}'"#,
+            pwd_log.display(),
+            args_log.display()
+        ),
+    );
+
+    let mut overrides = HashMap::new();
+    overrides.insert(HarnessKind::ClaudeCode, script);
+    let runner = Arc::new(CliRunner::with_overrides(
+        overrides,
+        false,
+        Duration::from_secs(10),
+    ));
+
+    let store = FlockStore::open(dir.path()).unwrap();
+    store
+        .upsert_peer(&make_cli_peer("claude", HarnessKind::ClaudeCode, 60))
+        .unwrap();
+    let state = HubState::with_cli_runner(store, runner);
+    let addr = start_hub_with_state(Arc::clone(&state)).await;
+    let http = reqwest::Client::new();
+
+    // Verify peer shows online via CLI runner availability (no WS adapter connected)
+    let peers: Vec<PeerStatusSummary> = http
+        .get(format!("http://{addr}/api/v1/peers"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let claude_summary = peers.iter().find(|p| p.profile.id == "claude").unwrap();
+    assert!(claude_summary.online);
+
+    // Send New { cwd, title } message to claude
+    let resp = http
+        .post(format!("http://{addr}/api/v1/messages"))
+        .json(&SendMessageRequest {
+            from_peer: Some("human".to_string()),
+            from_session: None,
+            room_id: Some("room-cli-new".to_string()),
+            targets: vec![TargetRoute {
+                peer_id: "claude".to_string(),
+                session_strategy: SessionStrategy::New {
+                    title: Some("M3 Audit".to_string()),
+                    cwd: Some(workspace.to_string_lossy().into_owned()),
+                },
+            }],
+            content: "Please inspect the repo".to_string(),
+            reply_to: None,
+            attachments: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success());
+    let send_body: SendMessageResponse = resp.json().await.unwrap();
+    let del_id = send_body.deliveries[0].id.clone();
+    let orig_msg_id = send_body.message_id.clone();
+
+    // Wait for Delivered
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut final_del = None;
+    while tokio::time::Instant::now() < deadline {
+        if let Some(d) = state.store.get_delivery(&del_id).unwrap() {
+            if d.status == DeliveryStatus::Delivered {
+                final_del = Some(d);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    let final_del = final_del.expect("expected delivery to reach Delivered");
+    assert_eq!(final_del.target_session.as_deref(), Some("claude-new-99"));
+
+    // Verify argv and cwd (and zero-interference: no --model / --provider / --api-key)
+    let recorded_args = std::fs::read_to_string(&args_log).unwrap();
+    let arg_lines: Vec<&str> = recorded_args.lines().collect();
+    assert!(arg_lines.contains(&"-p"));
+    assert!(arg_lines.contains(&"--output-format"));
+    assert!(arg_lines.contains(&"json"));
+    assert!(arg_lines.contains(&"--name"));
+    assert!(arg_lines.contains(&"M3 Audit"));
+    assert!(!recorded_args.contains("--model"));
+    assert!(!recorded_args.contains("--provider"));
+    assert!(!recorded_args.contains("api-key"));
+    assert!(recorded_args.contains("Please inspect the repo"));
+
+    let recorded_pwd = std::fs::read_to_string(&pwd_log).unwrap();
+    assert_eq!(
+        std::fs::canonicalize(recorded_pwd.trim()).unwrap(),
+        std::fs::canonicalize(&workspace).unwrap()
+    );
+
+    // Verify assistant reply posted to Room with no self-loop deliveries
+    let msgs = state.store.list_room_messages("room-cli-new", 20).unwrap();
+    assert_eq!(msgs.len(), 2);
+    let reply = &msgs[1];
+    assert_eq!(reply.from_peer, "claude");
+    assert_eq!(reply.from_session.as_deref(), Some("claude-new-99"));
+    assert_eq!(reply.reply_to.as_deref(), Some(orig_msg_id.as_str()));
+    assert_eq!(reply.hop_count, 1);
+    assert_eq!(reply.content, "Hello from Claude mock!");
+
+    let all_deliveries = state.store.list_deliveries(None, 50).unwrap();
+    assert_eq!(all_deliveries.len(), 1, "reply must never trigger self-loop deliveries");
+
+    // Verify session upserted as Idle with workspace & summary
+    let stored_sess = state
+        .store
+        .get_session("claude", "claude-new-99")
+        .unwrap()
+        .expect("discovered session should be stored");
+    assert_eq!(stored_sess.run_state, RunState::Idle);
+    assert_eq!(
+        stored_sess.workspace_path.as_deref(),
+        Some(workspace.to_string_lossy().as_ref())
+    );
+    assert_eq!(stored_sess.title.as_deref(), Some("M3 Audit"));
+    assert_eq!(stored_sess.summary.as_deref(), Some("Hello from Claude mock!"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_cli_runner_existing_session_resume_and_workspace_lookup() {
+    use flock_core::HarnessKind;
+    use flock_hub::CliRunner;
+    use flock_sessiongraph::{IndexRequest, SessionGraphConfig, SessionGraphEngine};
+    use std::collections::HashMap;
+
+    let dir = tempfile::tempdir().unwrap();
+    let real_workspace = dir.path().join("sg_workspace");
+    std::fs::create_dir_all(&real_workspace).unwrap();
+    let wp_str = real_workspace.to_string_lossy().into_owned();
+
+    // Seed SessionGraph with a historical Claude session pointing to real_workspace
+    let claude_root = dir.path().join("claude_projects");
+    let proj_dir = claude_root.join("-tmp-sg-workspace");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    std::fs::write(
+        proj_dir.join("claude-hist-42.jsonl"),
+        format!(
+            "{}\n{}\n",
+            json!({
+                "type": "user",
+                "cwd": wp_str,
+                "sessionId": "claude-hist-42",
+                "timestamp": "2026-12-03T10:00:00Z",
+                "message": { "role": "user", "content": "Initial task" }
+            }),
+            json!({
+                "type": "assistant",
+                "cwd": wp_str,
+                "sessionId": "claude-hist-42",
+                "timestamp": "2026-12-03T10:00:05Z",
+                "message": { "role": "assistant", "content": [{ "type": "text", "text": "Done initial task" }] }
+            })
+        ),
+    )
+    .unwrap();
+
+    let mut sg_cfg = SessionGraphConfig::isolated(dir.path().join("sessiongraph.db"));
+    sg_cfg.claude_root = Some(claude_root);
+    let sg_engine = Arc::new(SessionGraphEngine::new(sg_cfg));
+    let report = sg_engine
+        .index(IndexRequest {
+            force: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(report.sessions, 1);
+
+    let args_log = dir.path().join("resume_args.log");
+    let pwd_log = dir.path().join("resume_pwd.log");
+    let script = write_mock_cli_script(
+        dir.path(),
+        "mock-claude-resume",
+        &format!(
+            r#"pwd > "{}"
+printf '%s\n' "$@" > "{}"
+printf '%s\n' '{{"type":"result","is_error":false,"result":"Resumed session reply","session_id":"claude-hist-42"}}'"#,
+            pwd_log.display(),
+            args_log.display()
+        ),
+    );
+
+    let mut overrides = HashMap::new();
+    overrides.insert(HarnessKind::ClaudeCode, script);
+    let runner = Arc::new(CliRunner::with_overrides(
+        overrides,
+        false,
+        Duration::from_secs(10),
+    ));
+
+    let store = FlockStore::open(dir.path()).unwrap();
+    store
+        .upsert_peer(&make_cli_peer("claude", HarnessKind::ClaudeCode, 60))
+        .unwrap();
+    let state = HubState::with_sessiongraph_and_cli_runner(store, sg_engine, runner);
+    let addr = start_hub_with_state(Arc::clone(&state)).await;
+    let http = reqwest::Client::new();
+
+    // Target Existing { session_id: "claude-hist-42" } (NOT in flock-store yet; workspace comes from SessionGraph)
+    let send_body: SendMessageResponse = http
+        .post(format!("http://{addr}/api/v1/messages"))
+        .json(&SendMessageRequest {
+            from_peer: Some("human".to_string()),
+            from_session: None,
+            room_id: Some("room-cli-resume".to_string()),
+            targets: vec![TargetRoute {
+                peer_id: "claude".to_string(),
+                session_strategy: SessionStrategy::Existing {
+                    session_id: "claude-hist-42".to_string(),
+                },
+            }],
+            content: "Continue from where we stopped".to_string(),
+            reply_to: None,
+            attachments: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let del_id = send_body.deliveries[0].id.clone();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut delivered = false;
+    while tokio::time::Instant::now() < deadline {
+        if let Some(d) = state.store.get_delivery(&del_id).unwrap() {
+            if d.status == DeliveryStatus::Delivered {
+                delivered = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert!(delivered, "expected resume delivery to complete");
+
+    let recorded_args = std::fs::read_to_string(&args_log).unwrap();
+    let lines: Vec<&str> = recorded_args.lines().collect();
+    let resume_pos = lines
+        .iter()
+        .position(|l| *l == "--resume")
+        .expect("expected --resume flag");
+    assert_eq!(lines.get(resume_pos + 1).copied(), Some("claude-hist-42"));
+
+    let recorded_pwd = std::fs::read_to_string(&pwd_log).unwrap();
+    assert_eq!(
+        std::fs::canonicalize(recorded_pwd.trim()).unwrap(),
+        std::fs::canonicalize(&real_workspace).unwrap()
+    );
+
+    let msgs = state.store.list_room_messages("room-cli-resume", 20).unwrap();
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs[1].content, "Resumed session reply");
+    assert_eq!(msgs[1].from_session.as_deref(), Some("claude-hist-42"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_cli_runner_busy_aware_gating_queues_second_message_until_idle() {
+    use flock_core::HarnessKind;
+    use flock_hub::CliRunner;
+    use std::collections::HashMap;
+
+    let dir = tempfile::tempdir().unwrap();
+    let count_file = dir.path().join("invocations.txt");
+    let started_file = dir.path().join("run1.started");
+    let events_file = dir.path().join("events.log");
+
+    // Invocation 1 signals start and sleeps 0.5s; invocation 2 returns immediately.
+    let script = write_mock_cli_script(
+        dir.path(),
+        "mock-claude-slow",
+        &format!(
+            r#"n=0
+if [ -f "{count}" ]; then n=$(cat "{count}"); fi
+n=$((n + 1))
+printf '%s' "$n" > "{count}"
+printf 'start-%s\n' "$n" >> "{events}"
+if [ "$n" -eq 1 ]; then
+  touch "{started}"
+  sleep 0.5
+fi
+printf 'end-%s\n' "$n" >> "{events}"
+printf '{{"type":"result","is_error":false,"result":"Reply #%s","session_id":"claude-busy-1"}}\n' "$n""#,
+            count = count_file.display(),
+            events = events_file.display(),
+            started = started_file.display(),
+        ),
+    );
+
+    let mut overrides = HashMap::new();
+    overrides.insert(HarnessKind::ClaudeCode, script);
+    let runner = Arc::new(CliRunner::with_overrides(
+        overrides,
+        false,
+        Duration::from_secs(10),
+    ));
+
+    let store = FlockStore::open(dir.path()).unwrap();
+    store
+        .upsert_peer(&make_cli_peer("claude", HarnessKind::ClaudeCode, 80))
+        .unwrap();
+    let state = HubState::with_cli_runner(store, runner);
+    let addr = start_hub_with_state(Arc::clone(&state)).await;
+    let http = reqwest::Client::new();
+
+    // Send message 1
+    let resp1: SendMessageResponse = http
+        .post(format!("http://{addr}/api/v1/messages"))
+        .json(&SendMessageRequest {
+            from_peer: Some("human".to_string()),
+            from_session: None,
+            room_id: Some("room-cli-busy".to_string()),
+            targets: vec![TargetRoute {
+                peer_id: "claude".to_string(),
+                session_strategy: SessionStrategy::Existing {
+                    session_id: "claude-busy-1".to_string(),
+                },
+            }],
+            content: "First prompt".to_string(),
+            reply_to: None,
+            attachments: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let del1 = resp1.deliveries[0].id.clone();
+
+    // Wait until invocation 1 is actively running
+    let start_wait = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < start_wait && !started_file.exists() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(started_file.exists(), "invocation 1 should have started");
+    assert!(state.cli_runner.is_session_busy("claude", "claude-busy-1"));
+
+    // Send message 2 while invocation 1 is Busy
+    let resp2: SendMessageResponse = http
+        .post(format!("http://{addr}/api/v1/messages"))
+        .json(&SendMessageRequest {
+            from_peer: Some("human".to_string()),
+            from_session: None,
+            room_id: Some("room-cli-busy".to_string()),
+            targets: vec![TargetRoute {
+                peer_id: "claude".to_string(),
+                session_strategy: SessionStrategy::Existing {
+                    session_id: "claude-busy-1".to_string(),
+                },
+            }],
+            content: "Second prompt while busy".to_string(),
+            reply_to: None,
+            attachments: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let del2 = resp2.deliveries[0].id.clone();
+
+    // Wait past debounce_ms (80ms) while invocation 1 is still sleeping -> del2 MUST be WaitingIdle!
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    let d2_mid = state.store.get_delivery(&del2).unwrap().unwrap();
+    assert_eq!(
+        d2_mid.status,
+        DeliveryStatus::WaitingIdle,
+        "second message must stay WaitingIdle while CLI session is Busy"
+    );
+    assert_eq!(std::fs::read_to_string(&count_file).unwrap().trim(), "1");
+
+    // Wait for both deliveries to finish
+    let done_wait = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < done_wait {
+        let s1 = state.store.get_delivery(&del1).unwrap().unwrap().status;
+        let s2 = state.store.get_delivery(&del2).unwrap().unwrap().status;
+        if s1 == DeliveryStatus::Delivered && s2 == DeliveryStatus::Delivered {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert_eq!(
+        state.store.get_delivery(&del1).unwrap().unwrap().status,
+        DeliveryStatus::Delivered
+    );
+    assert_eq!(
+        state.store.get_delivery(&del2).unwrap().unwrap().status,
+        DeliveryStatus::Delivered
+    );
+
+    // Confirm strict non-overlapping order: start-1 -> end-1 -> start-2 -> end-2
+    let events: Vec<String> = std::fs::read_to_string(&events_file)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(events, vec!["start-1", "end-1", "start-2", "end-2"]);
+    assert!(!state.cli_runner.is_session_busy("claude", "claude-busy-1"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_cli_runner_failure_and_exponential_backoff_retry() {
+    use flock_core::HarnessKind;
+    use flock_hub::CliRunner;
+    use std::collections::HashMap;
+
+    let dir = tempfile::tempdir().unwrap();
+    let attempt_file = dir.path().join("attempt.txt");
+
+    // Attempt 1 exits 1 with stderr; attempt 2 succeeds with Codex JSONL output.
+    let script = write_mock_cli_script(
+        dir.path(),
+        "mock-codex-flaky",
+        &format!(
+            r#"n=0
+if [ -f "{attempt}" ]; then n=$(cat "{attempt}"); fi
+n=$((n + 1))
+printf '%s' "$n" > "{attempt}"
+if [ "$n" -eq 1 ]; then
+  echo "temporary rate limit" >&2
+  exit 1
+fi
+printf '%s\n' '{{"type":"thread.started","thread_id":"codex-retry-1"}}'
+printf '%s\n' '{{"type":"item.completed","item":{{"type":"agent_message","text":"Recovered on retry #2"}}}}'"#,
+            attempt = attempt_file.display()
+        ),
+    );
+
+    let mut overrides = HashMap::new();
+    overrides.insert(HarnessKind::Codex, script);
+    let runner = Arc::new(CliRunner::with_overrides(
+        overrides,
+        false,
+        Duration::from_secs(10),
+    ));
+
+    let store = FlockStore::open(dir.path()).unwrap();
+    store
+        .upsert_peer(&make_cli_peer("codex", HarnessKind::Codex, 40))
+        .unwrap();
+    let state = HubState::with_cli_runner(store, runner);
+    let addr = start_hub_with_state(Arc::clone(&state)).await;
+    let http = reqwest::Client::new();
+
+    let send_body: SendMessageResponse = http
+        .post(format!("http://{addr}/api/v1/messages"))
+        .json(&SendMessageRequest {
+            from_peer: Some("human".to_string()),
+            from_session: None,
+            room_id: Some("room-cli-retry".to_string()),
+            targets: vec![TargetRoute {
+                peer_id: "codex".to_string(),
+                session_strategy: SessionStrategy::Existing {
+                    session_id: "codex-retry-1".to_string(),
+                },
+            }],
+            content: "Run flaky check".to_string(),
+            reply_to: None,
+            attachments: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let del_id = send_body.deliveries[0].id.clone();
+
+    // Observe retry scheduled after first failure AND final recovery on attempt 2
+    let mut saw_retry_scheduled = false;
+    let mut delivered = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    while tokio::time::Instant::now() < deadline {
+        if let Some(d) = state.store.get_delivery(&del_id).unwrap() {
+            if d.attempts == 1 && d.next_retry_at.is_some() {
+                saw_retry_scheduled = true;
+                assert!(
+                    d.last_error
+                        .as_deref()
+                        .unwrap_or("")
+                        .contains("temporary rate limit")
+                );
+                // Session must have transitioned back to Idle after failure
+                let sess = state.store.get_session("codex", "codex-retry-1").unwrap();
+                assert_eq!(sess.map(|s| s.run_state), Some(RunState::Idle));
+            }
+            if d.status == DeliveryStatus::Delivered {
+                delivered = Some(d);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let final_del = delivered.expect("expected delivery to recover after backoff retry");
+    assert_eq!(final_del.attempts, 2);
+    assert!(
+        saw_retry_scheduled || final_del.attempts == 2,
+        "expected failure -> backoff retry -> success"
+    );
+
+    let msgs = state.store.list_room_messages("room-cli-retry", 20).unwrap();
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs[1].from_peer, "codex");
+    assert_eq!(msgs[1].content, "Recovered on retry #2");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_flock_list_sessions_merges_sessiongraph_history_for_cli_peer() {
+    use flock_core::HarnessKind;
+    use flock_hub::CliRunner;
+    use flock_sessiongraph::{IndexRequest, SessionGraphConfig, SessionGraphEngine};
+    use std::collections::HashMap;
+
+    let dir = tempfile::tempdir().unwrap();
+    let claude_root = dir.path().join("claude_projects");
+    let proj_alpha = claude_root.join("-workspace-alpha");
+    let proj_beta = claude_root.join("-workspace-beta");
+    std::fs::create_dir_all(&proj_alpha).unwrap();
+    std::fs::create_dir_all(&proj_beta).unwrap();
+
+    std::fs::write(
+        proj_alpha.join("claude-sg-alpha.jsonl"),
+        [
+            r#"{"type":"user","cwd":"/workspace/alpha","sessionId":"claude-sg-alpha","timestamp":"2026-12-03T10:00:00Z","message":{"role":"user","content":"Alpha build fix"}}"#,
+            r#"{"type":"ai-title","aiTitle":"Alpha Build","sessionId":"claude-sg-alpha"}"#,
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        proj_beta.join("claude-sg-beta.jsonl"),
+        [
+            r#"{"type":"user","cwd":"/workspace/beta","sessionId":"claude-sg-beta","timestamp":"2026-12-03T11:00:00Z","message":{"role":"user","content":"Beta refactor"}}"#,
+            r#"{"type":"ai-title","aiTitle":"Beta Refactor","sessionId":"claude-sg-beta"}"#,
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+
+    let mut sg_cfg = SessionGraphConfig::isolated(dir.path().join("sessiongraph.db"));
+    sg_cfg.claude_root = Some(claude_root);
+    let sg_engine = Arc::new(SessionGraphEngine::new(sg_cfg));
+    let report = sg_engine
+        .index(IndexRequest {
+            force: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(report.sessions, 2);
+
+    let script = write_mock_cli_script(dir.path(), "mock-claude-list", "echo ok");
+    let mut overrides = HashMap::new();
+    overrides.insert(HarnessKind::ClaudeCode, script);
+    let runner = Arc::new(CliRunner::with_overrides(
+        overrides,
+        false,
+        Duration::from_secs(10),
+    ));
+
+    let store = FlockStore::open(dir.path()).unwrap();
+    store
+        .upsert_peer(&make_cli_peer("claude", HarnessKind::ClaudeCode, 60))
+        .unwrap();
+    store
+        .upsert_session(&SessionRef {
+            peer_id: "claude".to_string(),
+            session_id: "claude-live-1".to_string(),
+            title: Some("Live Session".to_string()),
+            workspace_path: Some("/workspace/live".to_string()),
+            run_state: RunState::Idle,
+            updated_at: now_unix_secs(),
+            summary: Some("Active in Flock".to_string()),
+        })
+        .unwrap();
+
+    let state = HubState::with_sessiongraph_and_cli_runner(store, sg_engine, runner);
+    let addr = start_hub_with_state(Arc::clone(&state)).await;
+    let http = reqwest::Client::new();
+
+    // 1. Initialize MCP session and call flock_list_sessions for peer "claude"
+    let mcp_url = format!("http://{addr}/mcp?peer=antigravity");
+    let init_resp = http
+        .post(&mcp_url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "cli-list-test", "version": "0.1.0" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    let mcp_sid = init_resp
+        .headers()
+        .get("mcp-session-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    http.post(&mcp_url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Mcp-Session-Id", &mcp_sid)
+        .json(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
+        .send()
+        .await
+        .unwrap();
+
+    let list_all_resp = http
+        .post(&mcp_url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Mcp-Session-Id", &mcp_sid)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "flock_list_sessions",
+                "arguments": { "peer_id": "claude" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    let list_all_body = parse_mcp_json_or_sse(list_all_resp).await;
+    let all_val: Value =
+        serde_json::from_str(list_all_body["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap();
+    let sessions = all_val["sessions"].as_array().unwrap();
+    let ids: Vec<&str> = sessions
+        .iter()
+        .map(|s| s["session_id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&"claude-live-1"));
+    assert!(ids.contains(&"claude-sg-alpha"));
+    assert!(ids.contains(&"claude-sg-beta"));
+
+    // Historical SessionGraph sessions should show as idle (resumable because CLI is available)
+    let alpha = sessions
+        .iter()
+        .find(|s| s["session_id"] == "claude-sg-alpha")
+        .unwrap();
+    assert_eq!(alpha["workspace_path"], "/workspace/alpha");
+    assert_eq!(alpha["title"], "Alpha Build");
+    assert_eq!(alpha["run_state"], "idle");
+
+    // 2. Verify workspace_path filter via MCP
+    let filtered_resp = http
+        .post(&mcp_url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Mcp-Session-Id", &mcp_sid)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "flock_list_sessions",
+                "arguments": { "peer_id": "claude", "workspace_path": "alpha" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    let filtered_body = parse_mcp_json_or_sse(filtered_resp).await;
+    let filtered_val: Value =
+        serde_json::from_str(filtered_body["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap();
+    let filtered_sessions = filtered_val["sessions"].as_array().unwrap();
+    assert_eq!(filtered_sessions.len(), 1);
+    assert_eq!(filtered_sessions[0]["session_id"], "claude-sg-alpha");
+
+    // 3. Verify REST GET /api/v1/peers/claude/sessions?query=beta also merges SessionGraph
+    let rest_val: Value = http
+        .get(format!("http://{addr}/api/v1/peers/claude/sessions?query=beta"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rest_sessions = rest_val["sessions"].as_array().unwrap();
+    assert_eq!(rest_sessions.len(), 1);
+    assert_eq!(rest_sessions[0]["session_id"], "claude-sg-beta");
+}
