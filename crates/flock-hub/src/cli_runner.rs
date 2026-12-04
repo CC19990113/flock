@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
 /// Default execution timeout for headless CLI invocations (5 minutes).
@@ -43,6 +43,7 @@ pub fn sessiongraph_source_for_harness(kind: HarnessKind) -> Option<&'static str
 pub struct CliHarnessTemplate {
     pub kind: HarnessKind,
     pub binary_name: &'static str,
+    pub binary_aliases: &'static [&'static str],
     pub sessiongraph_source: &'static str,
 }
 
@@ -52,21 +53,25 @@ impl CliHarnessTemplate {
             HarnessKind::ClaudeCode => Some(Self {
                 kind,
                 binary_name: "claude",
+                binary_aliases: &["claude"],
                 sessiongraph_source: "claude",
             }),
             HarnessKind::Codex => Some(Self {
                 kind,
                 binary_name: "codex",
+                binary_aliases: &["codex"],
                 sessiongraph_source: "codex",
             }),
             HarnessKind::OpenCode => Some(Self {
                 kind,
                 binary_name: "opencode",
+                binary_aliases: &["opencode", "opencode-cli"],
                 sessiongraph_source: "opencode",
             }),
             HarnessKind::GeminiCli => Some(Self {
                 kind,
                 binary_name: "gemini",
+                binary_aliases: &["gemini"],
                 sessiongraph_source: "gemini",
             }),
             _ => None,
@@ -306,7 +311,10 @@ impl CliRunner {
         if !self.search_system_path {
             return None;
         }
-        find_binary_in_search_paths(template.binary_name)
+        template
+            .binary_aliases
+            .iter()
+            .find_map(|alias| find_binary_in_search_paths(alias))
     }
 
     /// Returns `true` if a runnable binary exists for `kind`.
@@ -379,11 +387,29 @@ impl CliRunner {
         })?;
 
         let args = template.build_args(&req.mode, &req.prompt);
+        let search_dirs = if self.search_system_path {
+            collect_cli_search_dirs()
+        } else {
+            Vec::new()
+        };
+        let spawn = prepare_cli_spawn(
+            &binary,
+            req.harness_kind,
+            &req.mode,
+            &req.prompt,
+            args,
+            &search_dirs,
+            cfg!(windows),
+        );
         let timeout = req.timeout.unwrap_or(self.default_timeout);
 
-        let mut cmd = Command::new(&binary);
-        cmd.args(&args)
-            .stdin(Stdio::null())
+        let mut cmd = Command::new(&spawn.program);
+        cmd.args(&spawn.args)
+            .stdin(if spawn.stdin_payload.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
@@ -409,6 +435,8 @@ impl CliRunner {
             peer = %req.peer_id,
             harness = %req.harness_kind,
             binary = %binary.display(),
+            program = %spawn.program.display(),
+            uses_stdin = spawn.stdin_payload.is_some(),
             cwd = ?req.mode.cwd(),
             timeout_secs = timeout.as_secs(),
             "cli_runner: spawning headless CLI"
@@ -418,9 +446,19 @@ impl CliRunner {
             FlockError::Internal(format!(
                 "failed to spawn CLI '{}' ({}): {e}",
                 template.binary_name,
-                binary.display()
+                spawn.program.display()
             ))
         })?;
+
+        if let Some(payload) = spawn.stdin_payload {
+            if let Some(mut child_stdin) = child.stdin.take() {
+                tokio::spawn(async move {
+                    let _ = child_stdin.write_all(payload.as_bytes()).await;
+                    let _ = child_stdin.flush().await;
+                    drop(child_stdin);
+                });
+            }
+        }
 
         let stdout = child.stdout.take().ok_or_else(|| {
             FlockError::Internal(format!(
@@ -1476,17 +1514,194 @@ fn first_non_empty_excerpt(text: &str) -> Option<String> {
     Some(excerpt)
 }
 
-fn find_binary_in_search_paths(binary_name: &str) -> Option<PathBuf> {
+fn collect_cli_search_dirs() -> Vec<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
-
     if let Some(path_var) = std::env::var_os("PATH") {
         candidates.extend(std::env::split_paths(&path_var));
     }
-
     let home = flock_core::paths::user_home_dir();
     candidates.extend(flock_core::paths::extra_cli_bin_dirs(&home));
+    candidates
+}
 
+fn find_binary_in_search_paths(binary_name: &str) -> Option<PathBuf> {
+    let candidates = collect_cli_search_dirs();
     find_binary_in_dirs(binary_name, &candidates, cfg!(windows))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedCliSpawn {
+    program: PathBuf,
+    args: Vec<String>,
+    stdin_payload: Option<String>,
+}
+
+fn is_windows_batch_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+}
+
+fn unwrap_node_cmd_shim(
+    cmd_path: &Path,
+    search_dirs: &[PathBuf],
+    windows_mode: bool,
+) -> Option<(PathBuf, Vec<String>)> {
+    let cmd_dir = cmd_path.parent()?;
+    let bytes = std::fs::read(cmd_path).ok()?;
+    let limit = bytes.len().min(32 * 1024);
+    let content = String::from_utf8_lossy(&bytes[..limit]);
+    if !content.to_ascii_lowercase().contains("node") {
+        return None;
+    }
+
+    // Collect double-quoted tokens first, then whitespace tokens.
+    let mut tokens: Vec<&str> = Vec::new();
+    let mut rest = content.as_ref();
+    while let Some(start) = rest.find('"') {
+        let after = &rest[start + 1..];
+        if let Some(end) = after.find('"') {
+            tokens.push(&after[..end]);
+            rest = &after[end + 1..];
+        } else {
+            break;
+        }
+    }
+    tokens.extend(content.split_whitespace());
+
+    let mut resolved_script: Option<PathBuf> = None;
+    for tok in tokens {
+        let clean = tok.trim_matches('"').trim();
+        let lower = clean.to_ascii_lowercase();
+        if !(lower.ends_with(".js") || lower.ends_with(".mjs") || lower.ends_with(".cjs")) {
+            continue;
+        }
+        let rel = if let Some(idx) = lower.find("%dp0%") {
+            &clean[idx + 5..]
+        } else if let Some(idx) = lower.find("%~dp0") {
+            &clean[idx + 5..]
+        } else {
+            continue;
+        };
+
+        let mut candidate = cmd_dir.to_path_buf();
+        for seg in rel.split(['\\', '/']) {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    candidate.pop();
+                }
+                other => candidate.push(other),
+            }
+        }
+        if candidate.is_file() {
+            resolved_script = Some(candidate);
+            break;
+        }
+    }
+
+    let script = resolved_script?;
+    let local_node = cmd_dir.join(if windows_mode { "node.exe" } else { "node" });
+    let node_bin = if (windows_mode && local_node.is_file())
+        || (!windows_mode && is_executable_file(&local_node))
+    {
+        local_node
+    } else {
+        find_binary_in_dirs("node", search_dirs, windows_mode)?
+    };
+
+    Some((node_bin, vec![script.to_string_lossy().into_owned()]))
+}
+
+fn prepare_cli_spawn(
+    binary: &Path,
+    kind: HarnessKind,
+    mode: &CliInvocationMode,
+    prompt: &str,
+    args: Vec<String>,
+    search_dirs: &[PathBuf],
+    windows_mode: bool,
+) -> ResolvedCliSpawn {
+    if is_windows_batch_file(binary) {
+        // Defense 1: Unwrap npm/pnpm/yarn `.cmd` shim directly to native `node.exe <script.js>`
+        // so Windows BatBadBut (no `\r`/`\n` in batch args) never blocks multiline prompts.
+        if let Some((node_bin, mut prefix_args)) =
+            unwrap_node_cmd_shim(binary, search_dirs, windows_mode)
+        {
+            prefix_args.extend(args);
+            return ResolvedCliSpawn {
+                program: node_bin,
+                args: prefix_args,
+                stdin_payload: None,
+            };
+        }
+
+        // Defense 2: For custom/non-Node `.cmd`/`.bat` files, move multiline prompts onto stdin
+        // when the CLI supports stdin, or sanitize newlines out of argv.
+        if args.iter().any(|a| a.contains('\n') || a.contains('\r')) {
+            match kind {
+                HarnessKind::ClaudeCode => {
+                    let mut stdin_args = CliHarnessTemplate::for_harness(kind)
+                        .map(|t| t.build_args(mode, ""))
+                        .unwrap_or(args);
+                    // Remove trailing empty prompt (and `--` if only placed before prompt)
+                    if stdin_args.last().is_some_and(|s| s.is_empty()) {
+                        stdin_args.pop();
+                        if stdin_args.last().is_some_and(|s| s == "--") {
+                            stdin_args.pop();
+                        }
+                    }
+                    return ResolvedCliSpawn {
+                        program: binary.to_path_buf(),
+                        args: stdin_args,
+                        stdin_payload: Some(prompt.to_string()),
+                    };
+                }
+                HarnessKind::GeminiCli => {
+                    let stdin_args = CliHarnessTemplate::for_harness(kind)
+                        .map(|t| t.build_args(mode, ""))
+                        .unwrap_or(args);
+                    return ResolvedCliSpawn {
+                        program: binary.to_path_buf(),
+                        args: stdin_args,
+                        stdin_payload: Some(prompt.to_string()),
+                    };
+                }
+                HarnessKind::Codex => {
+                    let mut stdin_args = CliHarnessTemplate::for_harness(kind)
+                        .map(|t| t.build_args(mode, "-"))
+                        .unwrap_or(args);
+                    if let Some(pos) = stdin_args.iter().position(|s| s == "--") {
+                        if stdin_args.get(pos + 1).is_some_and(|s| s == "-") {
+                            stdin_args.remove(pos);
+                        }
+                    }
+                    return ResolvedCliSpawn {
+                        program: binary.to_path_buf(),
+                        args: stdin_args,
+                        stdin_payload: Some(prompt.to_string()),
+                    };
+                }
+                _ => {
+                    let sanitized = args
+                        .into_iter()
+                        .map(|a| a.replace("\r\n", " ").replace(['\r', '\n'], " "))
+                        .collect();
+                    return ResolvedCliSpawn {
+                        program: binary.to_path_buf(),
+                        args: sanitized,
+                        stdin_payload: None,
+                    };
+                }
+            }
+        }
+    }
+
+    ResolvedCliSpawn {
+        program: binary.to_path_buf(),
+        args,
+        stdin_payload: None,
+    }
 }
 
 fn find_binary_in_dirs(
@@ -1873,5 +2088,130 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"Done checking.","sess
             find_binary_in_dirs("claude", &[dir], false),
             Some(exec)
         );
+    }
+
+    #[test]
+    fn test_unwrap_npm_claude_cmd_shim_resolves_node_and_cli_js() {
+        let tmp = tempfile::tempdir().unwrap();
+        let npm_dir = tmp.path().join("npm");
+        let node_dir = tmp.path().join("nodejs");
+        let cli_pkg = npm_dir
+            .join("node_modules")
+            .join("@anthropic-ai")
+            .join("claude-code");
+        std::fs::create_dir_all(&cli_pkg).unwrap();
+        std::fs::create_dir_all(&node_dir).unwrap();
+
+        let cli_js = cli_pkg.join("cli.js");
+        std::fs::write(&cli_js, "console.log('claude');\n").unwrap();
+        let node_exe = node_dir.join("node.exe");
+        std::fs::write(&node_exe, "MZ").unwrap();
+
+        let claude_cmd = npm_dir.join("claude.cmd");
+        std::fs::write(
+            &claude_cmd,
+            "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\nIF EXIST \"%dp0%\\node.exe\" (\r\n  SET \"_prog=%dp0%\\node.exe\"\r\n) ELSE (\r\n  SET \"_prog=node\"\r\n)\r\nendLocal & \"%_prog%\"  \"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\cli.js\" %*\r\n",
+        )
+        .unwrap();
+
+        let tpl = CliHarnessTemplate::for_harness(HarnessKind::ClaudeCode).unwrap();
+        let prompt = "[Flock message from @dsh in room r1]\nPlease check build.";
+        let args = tpl.build_args(
+            &CliInvocationMode::New {
+                cwd: None,
+                title: Some("Check".into()),
+            },
+            prompt,
+        );
+        let spawn = prepare_cli_spawn(
+            &claude_cmd,
+            HarnessKind::ClaudeCode,
+            &CliInvocationMode::New {
+                cwd: None,
+                title: Some("Check".into()),
+            },
+            prompt,
+            args.clone(),
+            &[node_dir],
+            true,
+        );
+
+        assert_eq!(spawn.program, node_exe);
+        assert_eq!(spawn.stdin_payload, None);
+        assert_eq!(spawn.args[0], cli_js.to_string_lossy());
+        assert_eq!(&spawn.args[1..], args.as_slice());
+        assert!(spawn.args.last().unwrap().contains('\n'));
+    }
+
+    #[test]
+    fn test_unwrap_pnpm_cmd_shim_with_tilde_dp0() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pnpm_dir = tmp.path().join("pnpm");
+        let pkg_dir = tmp.path().join("pkg");
+        std::fs::create_dir_all(&pnpm_dir).unwrap();
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+
+        let local_node = pnpm_dir.join("node.exe");
+        std::fs::write(&local_node, "MZ").unwrap();
+        let entry_mjs = pkg_dir.join("cli.mjs");
+        std::fs::write(&entry_mjs, "export {};\n").unwrap();
+        let shim = pnpm_dir.join("gemini.cmd");
+        std::fs::write(
+            &shim,
+            "@IF EXIST \"%~dp0\\node.exe\" (\r\n  @\"%~dp0\\node.exe\" \"%~dp0\\..\\pkg\\cli.mjs\" %*\r\n)\r\n",
+        )
+        .unwrap();
+
+        let unwrapped = unwrap_node_cmd_shim(&shim, &[], true).expect("pnpm shim unwrapped");
+        assert_eq!(unwrapped.0, local_node);
+        assert_eq!(unwrapped.1, vec![entry_mjs.to_string_lossy().into_owned()]);
+    }
+
+    #[test]
+    fn test_batch_fallback_uses_stdin_for_claude_gemini_codex_when_not_node_shim() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let custom_cmd = dir.join("custom.cmd");
+        std::fs::write(&custom_cmd, "@echo off\r\nmytool.exe %*\r\n").unwrap();
+        let prompt = "Line 1\nLine 2";
+
+        for kind in [
+            HarnessKind::ClaudeCode,
+            HarnessKind::GeminiCli,
+            HarnessKind::Codex,
+        ] {
+            let tpl = CliHarnessTemplate::for_harness(kind).unwrap();
+            let mode = CliInvocationMode::New {
+                cwd: None,
+                title: None,
+            };
+            let args = tpl.build_args(&mode, prompt);
+            let spawn = prepare_cli_spawn(&custom_cmd, kind, &mode, prompt, args, &[], true);
+            assert_eq!(spawn.program, custom_cmd);
+            assert_eq!(spawn.stdin_payload.as_deref(), Some(prompt));
+            assert!(
+                spawn.args.iter().all(|a| !a.contains('\n') && !a.contains('\r')),
+                "batch argv for {kind} must not contain newlines: {:?}",
+                spawn.args
+            );
+        }
+    }
+
+    #[test]
+    fn test_opencode_cli_alias_resolution() {
+        let tmp = tempfile::tempdir().unwrap();
+        let res_dir = tmp.path().join("OpenCode").join("resources");
+        std::fs::create_dir_all(&res_dir).unwrap();
+        let exe = res_dir.join("opencode-cli.exe");
+        std::fs::write(&exe, "MZ").unwrap();
+
+        let tpl = CliHarnessTemplate::for_harness(HarnessKind::OpenCode).unwrap();
+        let found = tpl
+            .binary_aliases
+            .iter()
+            .find_map(|alias| find_binary_in_dirs(alias, &[res_dir.clone()], true));
+        assert_eq!(found, Some(exe));
     }
 }
