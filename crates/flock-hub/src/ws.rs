@@ -166,16 +166,35 @@ async fn process_adapter_message(
             session_id,
             room_id,
             message_id,
+            kind,
             delta,
+            call_id,
+            tool_name,
+            tool_input,
+            tool_output,
+            is_error,
             ..
         } => {
-            state.broadcast_ui(WsUiEvent::StreamDelta(flock_core::StreamDeltaPayload {
-                peer_id: peer_id.to_string(),
-                session_id,
-                room_id,
-                message_id,
-                delta,
-            }));
+            let valid_room = room_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if let Some(room_id) = valid_room {
+                state.broadcast_ui(WsUiEvent::StreamDelta(flock_core::StreamDeltaPayload {
+                    peer_id: peer_id.to_string(),
+                    session_id,
+                    room_id: Some(room_id),
+                    message_id,
+                    kind,
+                    delta,
+                    call_id,
+                    tool_name,
+                    tool_input,
+                    tool_output,
+                    is_error,
+                }));
+            }
         }
         WsAdapterMessage::TurnCompleted {
             session_id,
@@ -194,6 +213,7 @@ async fn process_adapter_message(
         }
         WsAdapterMessage::ApprovalBlocked {
             session_id,
+            room_id,
             reason,
             request_id,
             ..
@@ -210,14 +230,22 @@ async fn process_adapter_message(
             };
             state.store.upsert_session(&updated)?;
             state.broadcast_ui(WsUiEvent::SessionUpdated(updated));
-            state.broadcast_ui(WsUiEvent::ApprovalBlocked(
-                flock_core::ApprovalBlockedPayload {
-                    peer_id: peer_id.to_string(),
-                    session_id,
-                    reason,
-                    request_id,
-                },
-            ));
+            let valid_room = room_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if let Some(room_id) = valid_room {
+                state.broadcast_ui(WsUiEvent::ApprovalBlocked(
+                    flock_core::ApprovalBlockedPayload {
+                        peer_id: peer_id.to_string(),
+                        session_id,
+                        room_id: Some(room_id),
+                        reason,
+                        request_id,
+                    },
+                ));
+            }
             state.queue_notify.notify_one();
         }
         WsAdapterMessage::RpcResponse {

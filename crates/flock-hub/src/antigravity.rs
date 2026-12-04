@@ -1,14 +1,17 @@
 use chrono::DateTime;
 use flock_core::{
     gemini_home, now_unix_ms, now_unix_secs, ChatMessage, FlockError,
-    RegisterAntigravityEnvRequest, Result, RunState, SessionRef, WaitInboxResponse,
+    RegisterAntigravityEnvRequest, Result, RunState, SessionRef, StreamDeltaKind,
+    StreamDeltaPayload, WaitInboxResponse, WsUiEvent,
 };
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
-use tokio::sync::{Mutex, Notify, RwLock};
+use std::time::{Duration, Instant};
+use tokio::sync::{broadcast, watch, Mutex, Notify, RwLock};
 
 #[derive(Clone)]
 pub struct AntigravityEnvEntry {
@@ -396,4 +399,366 @@ pub fn scan_transcript_sessions_fallback() -> Vec<SessionRef> {
     out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
     out.truncate(20);
     out
+}
+
+const AGY_TAIL_POLL_INTERVAL: Duration = Duration::from_millis(350);
+const AGY_TAIL_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+const AGY_TAIL_MAX_DURATION: Duration = Duration::from_secs(600);
+
+/// Near-real-time tailer for Antigravity `transcript.jsonl`, emitting thinking,
+/// tool_calls, and response content to `/ws/ui` only for Flock-initiated turns.
+#[derive(Default)]
+pub struct AntigravityTailManager {
+    active: Mutex<HashMap<String, watch::Sender<bool>>>,
+}
+
+impl AntigravityTailManager {
+    pub fn transcript_path(conversation_id: &str) -> PathBuf {
+        gemini_home()
+            .join("antigravity")
+            .join("brain")
+            .join(conversation_id)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl")
+    }
+
+    pub async fn start_tail(
+        &self,
+        ui_tx: broadcast::Sender<WsUiEvent>,
+        conversation_id: String,
+        room_id: String,
+        message_id: String,
+        from_start: bool,
+    ) {
+        let path = Self::transcript_path(&conversation_id);
+        self.start_tail_at_path(ui_tx, conversation_id, room_id, message_id, path, from_start)
+            .await;
+    }
+
+    pub async fn start_tail_at_path(
+        &self,
+        ui_tx: broadcast::Sender<WsUiEvent>,
+        conversation_id: String,
+        room_id: String,
+        message_id: String,
+        path: PathBuf,
+        from_start: bool,
+    ) {
+        let (tx, mut rx) = watch::channel(false);
+        {
+            let mut map = self.active.lock().await;
+            if let Some(prev) = map.insert(conversation_id.clone(), tx) {
+                let _ = prev.send(true);
+            }
+        }
+
+        let mut offset: u64 = if from_start {
+            0
+        } else {
+            std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0)
+        };
+
+        tokio::spawn(async move {
+            let started_at = Instant::now();
+            let mut last_activity = Instant::now();
+
+            loop {
+                if *rx.borrow() {
+                    break;
+                }
+                if started_at.elapsed() >= AGY_TAIL_MAX_DURATION
+                    || last_activity.elapsed() >= AGY_TAIL_IDLE_TIMEOUT
+                {
+                    break;
+                }
+
+                let read_res = read_appended_complete_lines(&path, &mut offset);
+                if !read_res.is_empty() {
+                    last_activity = Instant::now();
+                    for line in read_res {
+                        emit_antigravity_line_deltas(
+                            &ui_tx,
+                            &conversation_id,
+                            &room_id,
+                            &message_id,
+                            &line,
+                        );
+                    }
+                }
+
+                tokio::select! {
+                    changed = rx.changed() => {
+                        if changed.is_err() || *rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep(AGY_TAIL_POLL_INTERVAL) => {}
+                }
+            }
+        });
+    }
+
+    pub async fn stop_tail(&self, conversation_id: &str) {
+        let mut map = self.active.lock().await;
+        if let Some(tx) = map.remove(conversation_id) {
+            let _ = tx.send(true);
+        }
+    }
+}
+
+fn read_appended_complete_lines(path: &PathBuf, offset: &mut u64) -> Vec<String> {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return Vec::new();
+    };
+    let len = meta.len();
+    if len < *offset {
+        *offset = 0;
+    }
+    if len == *offset {
+        return Vec::new();
+    }
+
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    if file.seek(SeekFrom::Start(*offset)).is_err() {
+        return Vec::new();
+    }
+
+    let to_read = (len - *offset).min(1024 * 1024) as usize;
+    let mut buf = vec![0u8; to_read];
+    let Ok(n) = file.read(&mut buf) else {
+        return Vec::new();
+    };
+    if n == 0 {
+        return Vec::new();
+    }
+    buf.truncate(n);
+
+    // Advance offset ONLY through the last newline so partial writes wait for next poll.
+    let Some(last_nl) = buf.iter().rposition(|&b| b == b'\n') else {
+        return Vec::new();
+    };
+    let consumed = last_nl + 1;
+    *offset += consumed as u64;
+
+    String::from_utf8_lossy(&buf[..consumed])
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn emit_antigravity_line_deltas(
+    ui_tx: &broadcast::Sender<WsUiEvent>,
+    conversation_id: &str,
+    room_id: &str,
+    message_id: &str,
+    line: &str,
+) {
+    let Ok(val) = serde_json::from_str::<Value>(line) else {
+        return;
+    };
+    let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
+
+    let send_delta = |kind: StreamDeltaKind,
+                      delta: String,
+                      call_id: Option<String>,
+                      tool_name: Option<String>,
+                      tool_input: Option<String>,
+                      tool_output: Option<String>,
+                      is_error: Option<bool>| {
+        let _ = ui_tx.send(WsUiEvent::StreamDelta(StreamDeltaPayload {
+            peer_id: "antigravity".to_string(),
+            session_id: conversation_id.to_string(),
+            room_id: Some(room_id.to_string()),
+            message_id: Some(message_id.to_string()),
+            kind,
+            delta,
+            call_id,
+            tool_name,
+            tool_input,
+            tool_output,
+            is_error,
+        }));
+    };
+
+    match ev_type {
+        "PLANNER_RESPONSE" => {
+            if let Some(thinking) = val.get("thinking").and_then(Value::as_str) {
+                if !thinking.trim().is_empty() {
+                    send_delta(
+                        StreamDeltaKind::Thinking,
+                        thinking.to_string(),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    );
+                }
+            }
+            if let Some(calls) = val.get("tool_calls").and_then(Value::as_array) {
+                for call in calls {
+                    let name = call
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("tool")
+                        .to_string();
+                    let call_id = call
+                        .get("id")
+                        .or_else(|| call.get("call_id"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let input = call
+                        .get("args")
+                        .or_else(|| call.get("arguments"))
+                        .and_then(|v| {
+                            if v.is_null() {
+                                None
+                            } else if let Some(s) = v.as_str() {
+                                Some(s.to_string())
+                            } else {
+                                serde_json::to_string(v).ok()
+                            }
+                        });
+                    send_delta(
+                        StreamDeltaKind::ToolCall,
+                        String::new(),
+                        call_id,
+                        Some(name),
+                        input,
+                        None,
+                        None,
+                    );
+                }
+            }
+            if let Some(content) = val.get("content").and_then(Value::as_str) {
+                if !content.trim().is_empty() {
+                    send_delta(
+                        StreamDeltaKind::Text,
+                        content.to_string(),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    );
+                }
+            }
+        }
+        "TOOL_RESULT" | "tool_response" => {
+            let output = val
+                .get("output")
+                .or_else(|| val.get("content"))
+                .or_else(|| val.get("result"))
+                .map(|v| {
+                    if let Some(s) = v.as_str() {
+                        s.to_string()
+                    } else {
+                        serde_json::to_string(v).unwrap_or_default()
+                    }
+                })
+                .unwrap_or_default();
+            if !output.trim().is_empty() {
+                let call_id = val
+                    .get("call_id")
+                    .or_else(|| val.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let tool_name = val
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let is_error = val.get("is_error").and_then(Value::as_bool);
+                send_delta(
+                    StreamDeltaKind::ToolResult,
+                    String::new(),
+                    call_id,
+                    tool_name,
+                    None,
+                    Some(output),
+                    is_error,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[tokio::test]
+    async fn tail_manager_emits_steps_across_partial_writes_and_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transcript.jsonl");
+        std::fs::write(
+            &path,
+            "{\"step_index\":0,\"type\":\"PLANNER_RESPONSE\",\"thinking\":\"old\",\"content\":\"old\"}\n",
+        )
+        .unwrap();
+
+        let (ui_tx, mut ui_rx) = broadcast::channel(32);
+        let mgr = AntigravityTailManager::default();
+        mgr.start_tail_at_path(
+            ui_tx,
+            "conv-tail-1".to_string(),
+            "room-7".to_string(),
+            "msg-origin".to_string(),
+            path.clone(),
+            false,
+        )
+        .await;
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        // Write a partial line first, then finish the line.
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(b"{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"thinking\":\"check git\",")
+                .unwrap();
+            f.flush().unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(420)).await;
+        assert!(
+            ui_rx.try_recv().is_err(),
+            "partial line must not emit or advance past incomplete JSON"
+        );
+
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(
+                b"\"tool_calls\":[{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"git status\"}}],\"content\":\"Clean\"}\n",
+            )
+            .unwrap();
+            f.flush().unwrap();
+        }
+
+        let mut received = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && received.len() < 3 {
+            if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(500), ui_rx.recv()).await
+            {
+                if let WsUiEvent::StreamDelta(p) = ev {
+                    received.push(p);
+                }
+            }
+        }
+
+        mgr.stop_tail("conv-tail-1").await;
+
+        assert_eq!(received.len(), 3);
+        assert_eq!(received[0].kind, StreamDeltaKind::Thinking);
+        assert_eq!(received[0].delta, "check git");
+        assert_eq!(received[0].room_id.as_deref(), Some("room-7"));
+        assert_eq!(received[1].kind, StreamDeltaKind::ToolCall);
+        assert_eq!(received[1].tool_name.as_deref(), Some("run_command"));
+        assert_eq!(received[2].kind, StreamDeltaKind::Text);
+        assert_eq!(received[2].delta, "Clean");
+    }
 }

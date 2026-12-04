@@ -4,8 +4,10 @@ use axum::{
     Json, Router,
 };
 use flock_core::{
-    now_unix_secs, DeliveryRecord, DeliveryStatus, PeerProfile, RunState, SendMessageRequest,
-    SendMessageResponse, SessionRef, SessionStrategy, TargetRoute, WsAdapterMessage,
+    now_unix_ms, now_unix_secs, ChatMessage, DeliveryRecord, DeliveryStatus,
+    MessageWorkRecordResponse, PeerProfile, RunState, SendMessageRequest, SendMessageResponse,
+    SessionRef, SessionStrategy, StreamDeltaKind, TargetRoute, WorkStepKind, WsAdapterMessage,
+    WsUiEvent,
 };
 use flock_hub::{build_router, spawn_queue_worker, HubState};
 use flock_store::FlockStore;
@@ -1954,7 +1956,9 @@ printf '%s\n' '{{"type":"result","is_error":false,"result":"Hello from Claude mo
     let arg_lines: Vec<&str> = recorded_args.lines().collect();
     assert!(arg_lines.contains(&"-p"));
     assert!(arg_lines.contains(&"--output-format"));
-    assert!(arg_lines.contains(&"json"));
+    assert!(arg_lines.contains(&"stream-json"));
+    assert!(arg_lines.contains(&"--verbose"));
+    assert!(arg_lines.contains(&"--include-partial-messages"));
     assert!(arg_lines.contains(&"--name"));
     assert!(arg_lines.contains(&"M3 Audit"));
     assert!(!recorded_args.contains("--model"));
@@ -2782,4 +2786,188 @@ async fn test_ai_specified_room_title_on_create_and_placeholder_rename() {
         .unwrap();
     let renamed = state.store.get_room("room-placeholder-1").unwrap().unwrap();
     assert_eq!(renamed.title, "排查构建失败");
+}
+
+#[tokio::test]
+async fn test_ws_drops_non_flock_stream_and_approval_without_room_id() {
+    let (addr, state, _dir) = start_test_hub().await;
+    let mut ui_rx = state.ui_tx.subscribe();
+
+    let (adapter_tx, _) = connect_mock_adapter(&format!("ws://{addr}/ws/adapter/dsh")).await;
+
+    // Give adapter WS a moment to register
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // 1. Non-Flock StreamDelta (no room_id) and ApprovalBlocked (no room_id) must NOT broadcast to UI
+    adapter_tx
+        .send(WsAdapterMessage::StreamDelta {
+            peer_id: "dsh".to_string(),
+            session_id: "local-sess-1".to_string(),
+            room_id: None,
+            message_id: None,
+            kind: StreamDeltaKind::Text,
+            delta: "private local text".to_string(),
+            call_id: None,
+            tool_name: None,
+            tool_input: None,
+            tool_output: None,
+            is_error: None,
+        })
+        .await
+        .unwrap();
+
+    adapter_tx
+        .send(WsAdapterMessage::ApprovalBlocked {
+            peer_id: "dsh".to_string(),
+            session_id: "local-sess-1".to_string(),
+            room_id: None,
+            reason: "local bash command".to_string(),
+            request_id: Some("apr-local".to_string()),
+        })
+        .await
+        .unwrap();
+
+    // 2. Flock-bound StreamDelta (thinking + tool_call) and ApprovalBlocked WITH room_id MUST broadcast
+    adapter_tx
+        .send(WsAdapterMessage::StreamDelta {
+            peer_id: "dsh".to_string(),
+            session_id: "flock-sess-2".to_string(),
+            room_id: Some("room-live-1".to_string()),
+            message_id: Some("msg-1".to_string()),
+            kind: StreamDeltaKind::Thinking,
+            delta: "checking Cargo.toml".to_string(),
+            call_id: None,
+            tool_name: None,
+            tool_input: None,
+            tool_output: None,
+            is_error: None,
+        })
+        .await
+        .unwrap();
+
+    adapter_tx
+        .send(WsAdapterMessage::ApprovalBlocked {
+            peer_id: "dsh".to_string(),
+            session_id: "flock-sess-2".to_string(),
+            room_id: Some("room-live-1".to_string()),
+            reason: "run cargo test".to_string(),
+            request_id: Some("apr-flock".to_string()),
+        })
+        .await
+        .unwrap();
+
+    let mut seen_events = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(200), ui_rx.recv()).await {
+            Ok(Ok(ev)) => seen_events.push(ev),
+            _ => {
+                if seen_events.iter().any(|e| matches!(e, WsUiEvent::ApprovalBlocked(_)))
+                    && seen_events.iter().any(|e| matches!(e, WsUiEvent::StreamDelta(_)))
+                {
+                    break;
+                }
+            }
+        }
+    }
+
+    assert!(!seen_events.iter().any(|e| matches!(
+        e,
+        WsUiEvent::StreamDelta(p) if p.session_id == "local-sess-1"
+    )));
+    assert!(!seen_events.iter().any(|e| matches!(
+        e,
+        WsUiEvent::ApprovalBlocked(p) if p.session_id == "local-sess-1"
+    )));
+    assert!(seen_events.iter().any(|e| matches!(
+        e,
+        WsUiEvent::StreamDelta(p)
+            if p.session_id == "flock-sess-2"
+                && p.room_id.as_deref() == Some("room-live-1")
+                && p.kind == StreamDeltaKind::Thinking
+                && p.delta == "checking Cargo.toml"
+    )));
+    assert!(seen_events.iter().any(|e| matches!(
+        e,
+        WsUiEvent::ApprovalBlocked(p)
+            if p.session_id == "flock-sess-2" && p.room_id.as_deref() == Some("room-live-1")
+    )));
+
+    // Non-Flock session's run_state in store should still reflect WaitingApproval for queue safety
+    let local_sess = state
+        .store
+        .get_session("dsh", "local-sess-1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(local_sess.run_state, RunState::WaitingApproval);
+}
+
+#[tokio::test]
+async fn test_message_work_record_endpoint_reads_source_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = FlockStore::open(dir.path()).unwrap();
+
+    let claude_root = dir.path().join("claude_projects");
+    std::fs::create_dir_all(claude_root.join("proj-1")).unwrap();
+    let cl_log = [
+        r#"{"type":"user","timestamp":"2026-12-04T10:00:00Z","message":{"content":"Inspect routes.rs"}}"#,
+        r#"{"type":"assistant","timestamp":"2026-12-04T10:00:01Z","message":{"content":[{"type":"thinking","thinking":"Checking routes.rs endpoints"},{"type":"tool_use","id":"t-1","name":"Read","input":{"file_path":"routes.rs"}}]}}"#,
+        r#"{"type":"user","timestamp":"2026-12-04T10:00:02Z","message":{"content":[{"type":"tool_result","tool_use_id":"t-1","content":"pub async fn healthz() {}"}]}}"#,
+        r#"{"type":"assistant","timestamp":"2026-12-04T10:00:03Z","message":{"content":[{"type":"text","text":"All routes are healthy."}]}}"#,
+    ]
+    .join("\n");
+    std::fs::write(claude_root.join("proj-1").join("claude-wr-1.jsonl"), cl_log).unwrap();
+
+    let mut sg_cfg = flock_sessiongraph::SessionGraphConfig::isolated(dir.path().join("sg.db"));
+    sg_cfg.claude_root = Some(claude_root);
+    let sg = Arc::new(flock_sessiongraph::SessionGraphEngine::new(sg_cfg));
+
+    let state = HubState::with_sessiongraph(store, sg);
+    let room = state
+        .store
+        .ensure_room(Some("room-wr-1"), Some("Work Record Test"))
+        .unwrap();
+    let msg = ChatMessage {
+        id: "msg-wr-1".to_string(),
+        room_id: room.id.clone(),
+        from_peer: "claude".to_string(),
+        from_session: Some("claude-wr-1".to_string()),
+        content: "All routes are healthy.".to_string(),
+        reply_to: None,
+        hop_count: 1,
+        attachments: Vec::new(),
+        created_at: now_unix_ms(),
+    };
+    state.store.insert_message(&msg).unwrap();
+
+    let addr = start_hub_with_state(Arc::clone(&state)).await;
+    let http = reqwest::Client::new();
+
+    let resp: MessageWorkRecordResponse = http
+        .get(format!(
+            "http://{addr}/api/v1/rooms/room-wr-1/messages/msg-wr-1/work-record"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    assert!(resp.available);
+    assert_eq!(resp.source.as_deref(), Some("claude"));
+    assert_eq!(resp.session_id.as_deref(), Some("claude-wr-1"));
+    assert_eq!(resp.steps.len(), 3);
+    assert_eq!(resp.steps[0].kind, WorkStepKind::Thinking);
+    assert_eq!(
+        resp.steps[0].text.as_deref(),
+        Some("Checking routes.rs endpoints")
+    );
+    assert_eq!(resp.steps[1].kind, WorkStepKind::ToolCall);
+    assert_eq!(resp.steps[1].tool_name.as_deref(), Some("Read"));
+    assert_eq!(resp.steps[2].kind, WorkStepKind::ToolResult);
+    assert_eq!(
+        resp.steps[2].tool_output.as_deref(),
+        Some("pub async fn healthz() {}")
+    );
 }

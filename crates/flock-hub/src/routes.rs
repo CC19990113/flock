@@ -1,3 +1,4 @@
+use crate::cli_runner::sessiongraph_source_for_harness;
 use crate::error::HubHttpError;
 use crate::queue::validate_and_enqueue;
 use crate::state::HubState;
@@ -7,13 +8,16 @@ use axum::{
 };
 use flock_core::{
     now_unix_secs, ApplyResult, DeliveryRecord, DeliveryStatus, DoctorReport, FlockError,
-    HarnessActionRequest, HarnessDetection, HealthResponse, MessageSearchHit, PeerProfile,
-    PeerStatusSummary, RegisterAntigravityEnvRequest, Room, RoomDeletedPayload, RunState,
-    SendMessageRequest, SendMessageResponse, SessionFilter, SessionGraphSetupResponse,
-    SessionGraphSourceDiscovery, SessionGraphSyncRequest, SessionRef, StatusResponse,
-    UpdateRoomRequest, WaitInboxResponse, WsUiEvent,
+    HarnessActionRequest, HarnessDetection, HealthResponse, MessageSearchHit,
+    MessageWorkRecordResponse, PeerProfile, PeerStatusSummary, RegisterAntigravityEnvRequest,
+    Room, RoomDeletedPayload, RunState, SendMessageRequest, SendMessageResponse, SessionFilter,
+    SessionGraphSetupResponse, SessionGraphSourceDiscovery, SessionGraphSyncRequest, SessionRef,
+    StatusResponse, UpdateRoomRequest, WaitInboxResponse, WorkRecordStep, WorkStepKind, WsUiEvent,
 };
-use flock_sessiongraph::{IndexRequest, SessionGraphError, SessionGraphQuery};
+use flock_sessiongraph::{
+    IndexRequest, SessionGraphError, SessionGraphQuery, WorkRecordRequest,
+    WorkStepKind as SgWorkStepKind,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
@@ -171,6 +175,101 @@ pub async fn post_room_message(
     req.room_id = Some(id);
     let resp = validate_and_enqueue(&state, req).await?;
     Ok(Json(resp))
+}
+
+pub async fn get_message_work_record(
+    Path((room_id, message_id)): Path<(String, String)>,
+    State(state): State<Arc<HubState>>,
+) -> ApiResult<MessageWorkRecordResponse> {
+    let msg = state
+        .store
+        .get_message(&message_id)?
+        .filter(|m| m.room_id == room_id)
+        .ok_or_else(|| {
+            FlockError::NotFound(format!(
+                "unknown message '{message_id}' in room '{room_id}'"
+            ))
+        })?;
+
+    let Some(session_id) = msg
+        .from_session
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    else {
+        return Ok(Json(MessageWorkRecordResponse {
+            available: false,
+            source: None,
+            session_id: None,
+            turn: None,
+            steps: Vec::new(),
+            note: Some("Message has no attached source session_id".to_string()),
+        }));
+    };
+
+    if msg.from_peer == "human" {
+        return Ok(Json(MessageWorkRecordResponse {
+            available: false,
+            source: None,
+            session_id: Some(session_id),
+            turn: None,
+            steps: Vec::new(),
+            note: Some("Human messages have no model work record".to_string()),
+        }));
+    }
+
+    let source = if let Some(peer) = state.store.get_peer(&msg.from_peer)? {
+        sessiongraph_source_for_harness(peer.harness_kind).map(str::to_string)
+    } else {
+        match msg.from_peer.as_str() {
+            "dsh" | "antigravity" | "claude" | "codex" => Some(msg.from_peer.clone()),
+            _ => None,
+        }
+    };
+
+    let sg = Arc::clone(&state.sessiongraph);
+    let req = WorkRecordRequest {
+        source,
+        session_id,
+        target_time_ms: Some(msg.created_at),
+        message_content: Some(msg.content),
+        max_steps: Some(100),
+    };
+
+    let res = tokio::task::spawn_blocking(move || sg.read_work_record(&req))
+        .await
+        .map_err(|e| FlockError::Internal(format!("work record task join error: {e}")))?;
+
+    let steps = res
+        .steps
+        .into_iter()
+        .map(|s| WorkRecordStep {
+            seq: s.seq,
+            time: s.time,
+            kind: match s.kind {
+                SgWorkStepKind::Thinking => WorkStepKind::Thinking,
+                SgWorkStepKind::ToolCall => WorkStepKind::ToolCall,
+                SgWorkStepKind::ToolResult => WorkStepKind::ToolResult,
+                SgWorkStepKind::Text => WorkStepKind::Text,
+            },
+            text: s.text,
+            call_id: s.call_id,
+            tool_name: s.tool_name,
+            tool_input: s.tool_input,
+            tool_output: s.tool_output,
+            is_error: s.is_error,
+        })
+        .collect();
+
+    Ok(Json(MessageWorkRecordResponse {
+        available: res.available,
+        source: res.source,
+        session_id: res.session_id,
+        turn: res.turn,
+        steps,
+        note: res.note,
+    }))
 }
 
 pub async fn post_message(

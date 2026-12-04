@@ -1,10 +1,11 @@
-use flock_core::{FlockError, HarnessKind, Result};
+use flock_core::{FlockError, HarnessKind, Result, StreamDeltaKind};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
 
 /// Default execution timeout for headless CLI invocations (5 minutes).
@@ -78,10 +79,13 @@ impl CliHarnessTemplate {
         match self.kind {
             HarnessKind::ClaudeCode => {
                 // Verified via `claude --help`:
-                // -p/--print (boolean), --output-format json, -n/--name <name>, --resume <id>
+                // -p/--print (boolean), --output-format stream-json --verbose --include-partial-messages,
+                // -n/--name <name>, --resume <id>
                 args.push("-p".to_string());
                 args.push("--output-format".to_string());
-                args.push("json".to_string());
+                args.push("stream-json".to_string());
+                args.push("--verbose".to_string());
+                args.push("--include-partial-messages".to_string());
                 match mode {
                     CliInvocationMode::New { title, .. } => {
                         if let Some(t) = title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -121,11 +125,12 @@ impl CliHarnessTemplate {
             }
             HarnessKind::OpenCode => {
                 // Verified via `opencode run --help`:
-                // New:      opencode run --format json [--title <t>] [--dir <cwd>] <prompt>
-                // Existing: opencode run --format json --session <id> [--dir <cwd>] <prompt>
+                // New:      opencode run --format json --thinking [--title <t>] [--dir <cwd>] <prompt>
+                // Existing: opencode run --format json --thinking --session <id> [--dir <cwd>] <prompt>
                 args.push("run".to_string());
                 args.push("--format".to_string());
                 args.push("json".to_string());
+                args.push("--thinking".to_string());
                 match mode {
                     CliInvocationMode::New { cwd, title } => {
                         if let Some(t) = title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -153,8 +158,8 @@ impl CliHarnessTemplate {
             }
             HarnessKind::GeminiCli => {
                 // Verified via `gemini --help`:
-                // New:      gemini -p <prompt> --output-format json
-                // Existing: gemini --resume <id> -p <prompt> --output-format json
+                // New:      gemini -p <prompt> --output-format stream-json
+                // Existing: gemini --resume <id> -p <prompt> --output-format stream-json
                 if let CliInvocationMode::Existing { session_id, .. } = mode {
                     args.push("--resume".to_string());
                     args.push(session_id.clone());
@@ -162,7 +167,7 @@ impl CliHarnessTemplate {
                 args.push("-p".to_string());
                 args.push(prompt.to_string());
                 args.push("--output-format".to_string());
-                args.push("json".to_string());
+                args.push("stream-json".to_string());
             }
             _ => {}
         }
@@ -216,6 +221,21 @@ pub struct CliRunOutput {
     pub reply_text: String,
     pub session_id: Option<String>,
     pub exit_code: i32,
+}
+
+/// Real-time event emitted while reading a headless CLI's stdout line-by-line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliStreamEvent {
+    SessionDiscovered(String),
+    Delta {
+        kind: StreamDeltaKind,
+        delta: String,
+        call_id: Option<String>,
+        tool_name: Option<String>,
+        tool_input: Option<String>,
+        tool_output: Option<String>,
+        is_error: Option<bool>,
+    },
 }
 
 /// RAII guard holding an active CLI session slot. Automatically releases on drop.
@@ -335,6 +355,15 @@ impl CliRunner {
 
     /// Executes the target CLI non-interactively via `tokio::process::Command` (no shell).
     pub async fn run(&self, req: CliRunRequest) -> Result<CliRunOutput> {
+        self.run_streaming(req, |_| {}).await
+    }
+
+    /// Executes the target CLI non-interactively and streams parsed thinking, tool-call,
+    /// tool-result, and text events line-by-line as stdout arrives.
+    pub async fn run_streaming<F>(&self, req: CliRunRequest, mut on_event: F) -> Result<CliRunOutput>
+    where
+        F: FnMut(CliStreamEvent) + Send,
+    {
         let template = CliHarnessTemplate::for_harness(req.harness_kind).ok_or_else(|| {
             FlockError::InvalidRequest(format!(
                 "harness '{}' does not support CLI runner execution",
@@ -385,7 +414,7 @@ impl CliRunner {
             "cli_runner: spawning headless CLI"
         );
 
-        let child = cmd.spawn().map_err(|e| {
+        let mut child = cmd.spawn().map_err(|e| {
             FlockError::Internal(format!(
                 "failed to spawn CLI '{}' ({}): {e}",
                 template.binary_name,
@@ -393,15 +422,62 @@ impl CliRunner {
             ))
         })?;
 
-        let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
-            Ok(Ok(out)) => out,
+        let stdout = child.stdout.take().ok_or_else(|| {
+            FlockError::Internal(format!(
+                "failed to capture stdout for CLI '{}'",
+                template.binary_name
+            ))
+        })?;
+        let stderr = child.stderr.take();
+
+        // Drain stderr concurrently (bounded to 256 KiB) so pipe buffers never deadlock.
+        let stderr_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            if let Some(mut err) = stderr {
+                let mut chunk = [0u8; 4096];
+                while let Ok(n) = err.read(&mut chunk).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if buf.len() < 256 * 1024 {
+                        let remaining = (256usize * 1024).saturating_sub(buf.len());
+                        buf.extend_from_slice(&chunk[..n.min(remaining)]);
+                    }
+                }
+            }
+            String::from_utf8_lossy(&buf).to_string()
+        });
+
+        let mut parser = CliStreamParserState::new(req.harness_kind);
+        let mut raw_stdout = String::new();
+
+        let io_result = tokio::time::timeout(timeout, async {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Some(line) = lines.next_line().await? {
+                if !raw_stdout.is_empty() {
+                    raw_stdout.push('\n');
+                }
+                raw_stdout.push_str(&line);
+                parser.feed_line(&line, &mut on_event);
+            }
+            let status = child.wait().await?;
+            Ok::<_, std::io::Error>(status)
+        })
+        .await;
+
+        let status = match io_result {
+            Ok(Ok(status)) => status,
             Ok(Err(e)) => {
+                let _ = child.kill().await;
+                stderr_task.abort();
                 return Err(FlockError::Internal(format!(
                     "failed waiting for CLI '{}': {e}",
                     template.binary_name
                 )));
             }
             Err(_) => {
+                let _ = child.kill().await;
+                stderr_task.abort();
                 return Err(FlockError::Internal(format!(
                     "CLI '{}' timed out after {}s",
                     template.binary_name,
@@ -410,13 +486,12 @@ impl CliRunner {
             }
         };
 
-        let exit_code = output.status.code().unwrap_or(-1);
-        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        let stderr_text = stderr_task.await.unwrap_or_default();
+        let exit_code = status.code().unwrap_or(-1);
 
-        if !output.status.success() {
-            let detail = first_non_empty_excerpt(&stderr)
-                .or_else(|| first_non_empty_excerpt(&stdout))
+        if !status.success() {
+            let detail = first_non_empty_excerpt(&stderr_text)
+                .or_else(|| first_non_empty_excerpt(&raw_stdout))
                 .unwrap_or_else(|| "no error output".to_string());
             return Err(FlockError::Internal(format!(
                 "CLI '{}' exited with code {exit_code}: {detail}",
@@ -424,7 +499,29 @@ impl CliRunner {
             )));
         }
 
-        let parsed = parse_cli_stdout(req.harness_kind, &stdout)?;
+        // If raw stdout wasn't JSONL (e.g. single pretty JSON object or plain text),
+        // fall back to `parse_cli_stdout` so single-document and plain-text outputs keep working.
+        let parsed = if parser.parsed_any_json && serde_json::from_str::<Value>(raw_stdout.trim()).is_err() {
+            parser.finish()?
+        } else {
+            let single = parse_cli_stdout(req.harness_kind, &raw_stdout)?;
+            if !parser.emitted_any_delta && !single.reply_text.is_empty() {
+                if let Some(ref sid) = single.session_id {
+                    on_event(CliStreamEvent::SessionDiscovered(sid.clone()));
+                }
+                on_event(CliStreamEvent::Delta {
+                    kind: StreamDeltaKind::Text,
+                    delta: single.reply_text.clone(),
+                    call_id: None,
+                    tool_name: None,
+                    tool_input: None,
+                    tool_output: None,
+                    is_error: None,
+                });
+            }
+            single
+        };
+
         Ok(CliRunOutput {
             reply_text: parsed.reply_text,
             session_id: parsed.session_id,
@@ -437,6 +534,762 @@ impl CliRunner {
 pub struct ParsedCliStdout {
     pub reply_text: String,
     pub session_id: Option<String>,
+}
+
+struct CliStreamParserState {
+    kind: HarnessKind,
+    parsed_any_json: bool,
+    emitted_any_delta: bool,
+    session_id: Option<String>,
+    authoritative_result: Option<String>,
+    text_chunks: Vec<String>,
+    streamed_text_buf: String,
+    error_message: Option<String>,
+    saw_partial_stream: bool,
+    claude_blocks: HashMap<usize, (Option<String>, Option<String>)>,
+    streamed_tool_starts: HashSet<String>,
+    streamed_tool_inputs: HashSet<String>,
+    emitted_len_by_key: HashMap<String, usize>,
+    started_tools: HashSet<String>,
+    finished_tools: HashSet<String>,
+}
+
+impl CliStreamParserState {
+    fn new(kind: HarnessKind) -> Self {
+        Self {
+            kind,
+            parsed_any_json: false,
+            emitted_any_delta: false,
+            session_id: None,
+            authoritative_result: None,
+            text_chunks: Vec::new(),
+            streamed_text_buf: String::new(),
+            error_message: None,
+            saw_partial_stream: false,
+            claude_blocks: HashMap::new(),
+            streamed_tool_starts: HashSet::new(),
+            streamed_tool_inputs: HashSet::new(),
+            emitted_len_by_key: HashMap::new(),
+            started_tools: HashSet::new(),
+            finished_tools: HashSet::new(),
+        }
+    }
+
+    fn emit_delta<F: FnMut(CliStreamEvent)>(
+        &mut self,
+        on_event: &mut F,
+        kind: StreamDeltaKind,
+        delta: String,
+        call_id: Option<String>,
+        tool_name: Option<String>,
+        tool_input: Option<String>,
+        tool_output: Option<String>,
+        is_error: Option<bool>,
+    ) {
+        self.emitted_any_delta = true;
+        on_event(CliStreamEvent::Delta {
+            kind,
+            delta,
+            call_id,
+            tool_name,
+            tool_input,
+            tool_output,
+            is_error,
+        });
+    }
+
+    fn emit_unseen_suffix<F: FnMut(CliStreamEvent)>(
+        &mut self,
+        on_event: &mut F,
+        key: &str,
+        kind: StreamDeltaKind,
+        full_text: &str,
+    ) {
+        let prev = self.emitted_len_by_key.get(key).copied().unwrap_or(0);
+        if full_text.len() > prev && full_text.is_char_boundary(prev) {
+            let suffix = &full_text[prev..];
+            if !suffix.is_empty() {
+                self.emitted_len_by_key.insert(key.to_owned(), full_text.len());
+                self.emit_delta(
+                    on_event,
+                    kind,
+                    suffix.to_owned(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+            }
+        }
+    }
+
+    fn feed_line<F: FnMut(CliStreamEvent)>(&mut self, raw_line: &str, on_event: &mut F) {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            return;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        self.parsed_any_json = true;
+
+        if let Some(sid) = extract_session_id(&val) {
+            if self.session_id.as_deref() != Some(sid.as_str()) {
+                self.session_id = Some(sid.clone());
+                on_event(CliStreamEvent::SessionDiscovered(sid));
+            }
+        }
+
+        if val.get("is_error").and_then(Value::as_bool) == Some(true) {
+            self.error_message = extract_error_text(&val);
+        }
+
+        match self.kind {
+            HarnessKind::ClaudeCode => self.feed_claude(&val, on_event),
+            HarnessKind::Codex => self.feed_codex(&val, on_event),
+            HarnessKind::OpenCode => self.feed_opencode(&val, on_event),
+            HarnessKind::GeminiCli => self.feed_gemini(&val, on_event),
+            _ => {
+                if let Some(res) = extract_text_from_fields(&val, &["result", "response", "text"]) {
+                    self.text_chunks.push(res.clone());
+                    self.emit_delta(on_event, StreamDeltaKind::Text, res, None, None, None, None, None);
+                }
+            }
+        }
+    }
+
+    fn feed_claude<F: FnMut(CliStreamEvent)>(&mut self, val: &Value, on_event: &mut F) {
+        let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
+        if ev_type == "stream_event" {
+            let Some(ev) = val.get("event") else {
+                return;
+            };
+            self.saw_partial_stream = true;
+            let inner_type = ev.get("type").and_then(Value::as_str).unwrap_or("");
+            let index = ev.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+            match inner_type {
+                "content_block_start" => {
+                    if let Some(cb) = ev.get("content_block") {
+                        if cb.get("type").and_then(Value::as_str) == Some("tool_use") {
+                            let call_id = cb.get("id").and_then(Value::as_str).map(str::to_string);
+                            let name = cb.get("name").and_then(Value::as_str).map(str::to_string);
+                            self.claude_blocks
+                                .insert(index, (call_id.clone(), name.clone()));
+                            if let Some(ref cid) = call_id {
+                                self.streamed_tool_starts.insert(cid.clone());
+                            }
+                            self.emit_delta(
+                                on_event,
+                                StreamDeltaKind::ToolCall,
+                                String::new(),
+                                call_id,
+                                name,
+                                None,
+                                None,
+                                None,
+                            );
+                        }
+                    }
+                }
+                "content_block_delta" => {
+                    if let Some(delta_obj) = ev.get("delta") {
+                        match delta_obj.get("type").and_then(Value::as_str).unwrap_or("") {
+                            "text_delta" => {
+                                if let Some(t) = delta_obj.get("text").and_then(Value::as_str) {
+                                    if !t.is_empty() {
+                                        self.streamed_text_buf.push_str(t);
+                                        self.emit_delta(
+                                            on_event,
+                                            StreamDeltaKind::Text,
+                                            t.to_string(),
+                                            None,
+                                            None,
+                                            None,
+                                            None,
+                                            None,
+                                        );
+                                    }
+                                }
+                            }
+                            "thinking_delta" => {
+                                if let Some(t) = delta_obj.get("thinking").and_then(Value::as_str) {
+                                    if !t.is_empty() {
+                                        self.emit_delta(
+                                            on_event,
+                                            StreamDeltaKind::Thinking,
+                                            t.to_string(),
+                                            None,
+                                            None,
+                                            None,
+                                            None,
+                                            None,
+                                        );
+                                    }
+                                }
+                            }
+                            "input_json_delta" => {
+                                if let Some(partial) =
+                                    delta_obj.get("partial_json").and_then(Value::as_str)
+                                {
+                                    if !partial.is_empty() {
+                                        let (call_id, tool_name) = self
+                                            .claude_blocks
+                                            .get(&index)
+                                            .cloned()
+                                            .unwrap_or((None, None));
+                                        if let Some(ref cid) = call_id {
+                                            self.streamed_tool_inputs.insert(cid.clone());
+                                        }
+                                        self.emit_delta(
+                                            on_event,
+                                            StreamDeltaKind::ToolCall,
+                                            String::new(),
+                                            call_id,
+                                            tool_name,
+                                            Some(partial.to_string()),
+                                            None,
+                                            None,
+                                        );
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        if ev_type == "result" {
+            if let Some(res) = extract_text_from_fields(val, &["result", "response", "text"]) {
+                self.authoritative_result = Some(res);
+            }
+            return;
+        }
+
+        if ev_type == "assistant" {
+            if let Some(blocks) = val
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(Value::as_array)
+            {
+                for block in blocks {
+                    match block.get("type").and_then(Value::as_str).unwrap_or("") {
+                        "thinking" => {
+                            if !self.saw_partial_stream {
+                                if let Some(t) = block
+                                    .get("thinking")
+                                    .or_else(|| block.get("text"))
+                                    .and_then(Value::as_str)
+                                {
+                                    if !t.trim().is_empty() {
+                                        self.emit_delta(
+                                            on_event,
+                                            StreamDeltaKind::Thinking,
+                                            t.to_string(),
+                                            None,
+                                            None,
+                                            None,
+                                            None,
+                                            None,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        "tool_use" => {
+                            let call_id =
+                                block.get("id").and_then(Value::as_str).map(str::to_string);
+                            let name = block
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or("tool")
+                                .to_string();
+                            let already_input = call_id
+                                .as_deref()
+                                .is_some_and(|cid| self.streamed_tool_inputs.contains(cid));
+                            let already_started = call_id
+                                .as_deref()
+                                .is_some_and(|cid| self.streamed_tool_starts.contains(cid));
+                            if !already_input {
+                                let input_str = block.get("input").and_then(|v| {
+                                    if v.is_null() {
+                                        None
+                                    } else if let Some(s) = v.as_str() {
+                                        Some(s.to_string())
+                                    } else {
+                                        serde_json::to_string(v).ok()
+                                    }
+                                });
+                                if !already_started || input_str.is_some() {
+                                    if let Some(ref cid) = call_id {
+                                        self.streamed_tool_starts.insert(cid.clone());
+                                        if input_str.is_some() {
+                                            self.streamed_tool_inputs.insert(cid.clone());
+                                        }
+                                    }
+                                    self.emit_delta(
+                                        on_event,
+                                        StreamDeltaKind::ToolCall,
+                                        String::new(),
+                                        call_id,
+                                        Some(name),
+                                        input_str,
+                                        None,
+                                        None,
+                                    );
+                                }
+                            }
+                        }
+                        "text" => {
+                            if let Some(t) = block.get("text").and_then(Value::as_str) {
+                                if !t.trim().is_empty() {
+                                    self.text_chunks.push(t.to_string());
+                                    if !self.saw_partial_stream {
+                                        self.emit_delta(
+                                            on_event,
+                                            StreamDeltaKind::Text,
+                                            t.to_string(),
+                                            None,
+                                            None,
+                                            None,
+                                            None,
+                                            None,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            return;
+        }
+
+        if ev_type == "user" {
+            if let Some(blocks) = val
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(Value::as_array)
+            {
+                for block in blocks {
+                    if block.get("type").and_then(Value::as_str) == Some("tool_result") {
+                        let call_id = block
+                            .get("tool_use_id")
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        let output = block
+                            .get("content")
+                            .map(extract_any_text)
+                            .unwrap_or_default();
+                        let is_error = block.get("is_error").and_then(Value::as_bool);
+                        self.emit_delta(
+                            on_event,
+                            StreamDeltaKind::ToolResult,
+                            String::new(),
+                            call_id,
+                            None,
+                            None,
+                            Some(output),
+                            is_error,
+                        );
+                    }
+                }
+            }
+            return;
+        }
+
+        if let Some(res) = extract_text_from_fields(val, &["result", "response"]) {
+            self.authoritative_result = Some(res);
+        }
+    }
+
+    fn feed_codex<F: FnMut(CliStreamEvent)>(&mut self, val: &Value, on_event: &mut F) {
+        let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
+        if matches!(ev_type, "item.started" | "item.updated" | "item.completed") {
+            let Some(item) = val.get("item") else {
+                return;
+            };
+            let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+            let item_id = item
+                .get("id")
+                .or_else(|| item.get("call_id"))
+                .and_then(Value::as_str)
+                .unwrap_or(item_type)
+                .to_string();
+
+            match item_type {
+                "reasoning" => {
+                    let txt = extract_content_text(item)
+                        .or_else(|| extract_text_from_fields(item, &["text", "summary"]))
+                        .unwrap_or_else(|| extract_codex_summary_array(item));
+                    if !txt.is_empty() {
+                        let key = format!("reasoning:{item_id}");
+                        self.emit_unseen_suffix(on_event, &key, StreamDeltaKind::Thinking, &txt);
+                    }
+                }
+                "agent_message" | "message" | "assistant_message" => {
+                    if let Some(txt) = extract_content_text(item)
+                        .or_else(|| extract_text_from_fields(item, &["text", "output"]))
+                    {
+                        let key = format!("text:{item_id}");
+                        self.emit_unseen_suffix(on_event, &key, StreamDeltaKind::Text, &txt);
+                        if ev_type == "item.completed" {
+                            self.text_chunks.push(txt);
+                        }
+                    }
+                }
+                "command_execution" | "mcp_tool_call" | "function_call" | "custom_tool_call"
+                | "web_search_call" => {
+                    let tool_name = item
+                        .get("name")
+                        .or_else(|| item.get("tool"))
+                        .and_then(Value::as_str)
+                        .unwrap_or(if item_type == "command_execution" {
+                            "shell"
+                        } else if item_type == "web_search_call" {
+                            "web_search"
+                        } else {
+                            item_type
+                        })
+                        .to_string();
+                    let tool_input = item
+                        .get("command")
+                        .or_else(|| item.get("arguments"))
+                        .or_else(|| item.get("input"))
+                        .or_else(|| item.get("query"))
+                        .map(extract_any_text)
+                        .filter(|s| !s.trim().is_empty());
+                    if self.started_tools.insert(item_id.clone()) {
+                        self.emit_delta(
+                            on_event,
+                            StreamDeltaKind::ToolCall,
+                            String::new(),
+                            Some(item_id.clone()),
+                            Some(tool_name.clone()),
+                            tool_input,
+                            None,
+                            None,
+                        );
+                    }
+                    let output = item
+                        .get("aggregated_output")
+                        .or_else(|| item.get("output"))
+                        .or_else(|| item.get("result"))
+                        .map(extract_any_text)
+                        .filter(|s| !s.trim().is_empty());
+                    let is_err = item
+                        .get("exit_code")
+                        .and_then(Value::as_i64)
+                        .map(|c| c != 0)
+                        .or_else(|| item.get("status").and_then(Value::as_str).map(|s| s == "failed"));
+                    if (ev_type == "item.completed" || output.is_some())
+                        && self.finished_tools.insert(item_id.clone())
+                    {
+                        if output.is_some() || ev_type == "item.completed" {
+                            self.emit_delta(
+                                on_event,
+                                StreamDeltaKind::ToolResult,
+                                String::new(),
+                                Some(item_id),
+                                Some(tool_name),
+                                None,
+                                output.or_else(|| Some(String::new())),
+                                is_err,
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else if let Some(res) =
+            extract_text_from_fields(val, &["result", "response", "text", "output"])
+        {
+            self.text_chunks.push(res.clone());
+            self.emit_delta(on_event, StreamDeltaKind::Text, res, None, None, None, None, None);
+        }
+    }
+
+    fn feed_opencode<F: FnMut(CliStreamEvent)>(&mut self, val: &Value, on_event: &mut F) {
+        let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
+        let part = val.get("part");
+        let part_type = part
+            .and_then(|p| p.get("type"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+
+        if ev_type == "reasoning" || part_type == "reasoning" {
+            if let Some(txt) = part
+                .and_then(|p| extract_text_from_fields(p, &["text", "thinking", "delta"]))
+                .or_else(|| extract_text_from_fields(val, &["text", "thinking", "delta"]))
+            {
+                self.emit_delta(
+                    on_event,
+                    StreamDeltaKind::Thinking,
+                    txt,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+            }
+            return;
+        }
+
+        if matches!(ev_type, "tool_use" | "tool") || part_type == "tool" {
+            let p = part.unwrap_or(val);
+            let call_id = p
+                .get("callID")
+                .or_else(|| p.get("call_id"))
+                .or_else(|| p.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or("opencode-tool")
+                .to_string();
+            let tool_name = p
+                .get("tool")
+                .or_else(|| p.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("tool")
+                .to_string();
+            let state = p.get("state");
+            let tool_input = state
+                .and_then(|s| s.get("input"))
+                .or_else(|| p.get("input"))
+                .map(extract_any_text)
+                .filter(|s| !s.trim().is_empty());
+            if self.started_tools.insert(call_id.clone()) {
+                self.emit_delta(
+                    on_event,
+                    StreamDeltaKind::ToolCall,
+                    String::new(),
+                    Some(call_id.clone()),
+                    Some(tool_name.clone()),
+                    tool_input,
+                    None,
+                    None,
+                );
+            }
+            let status = state
+                .and_then(|s| s.get("status"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let output = state
+                .and_then(|s| s.get("output").or_else(|| s.get("error")))
+                .or_else(|| p.get("output"))
+                .map(extract_any_text);
+            let is_err = if status == "error" || state.and_then(|s| s.get("error")).is_some() {
+                Some(true)
+            } else if status == "completed" {
+                Some(false)
+            } else {
+                None
+            };
+            if (matches!(status, "completed" | "error") || output.is_some())
+                && self.finished_tools.insert(call_id.clone())
+            {
+                self.emit_delta(
+                    on_event,
+                    StreamDeltaKind::ToolResult,
+                    String::new(),
+                    Some(call_id),
+                    Some(tool_name),
+                    None,
+                    output,
+                    is_err,
+                );
+            }
+            return;
+        }
+
+        if ev_type == "text" {
+            if let Some(txt) = part
+                .and_then(|p| extract_text_from_fields(p, &["text", "content"]))
+                .or_else(|| extract_text_from_fields(val, &["text", "result", "response"]))
+            {
+                self.text_chunks.push(txt.clone());
+                self.emit_delta(
+                    on_event,
+                    StreamDeltaKind::Text,
+                    txt,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+            }
+        } else if let Some(res) = extract_text_from_fields(val, &["result", "response"]) {
+            self.authoritative_result = Some(res);
+        }
+    }
+
+    fn feed_gemini<F: FnMut(CliStreamEvent)>(&mut self, val: &Value, on_event: &mut F) {
+        let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
+        match ev_type {
+            "result" => {
+                if let Some(res) = extract_text_from_fields(val, &["response", "result", "text"]) {
+                    self.authoritative_result = Some(res);
+                }
+            }
+            "thought" | "thinking" => {
+                if let Some(t) = extract_text_from_fields(val, &["thought", "thinking", "content", "text"]) {
+                    self.emit_delta(
+                        on_event,
+                        StreamDeltaKind::Thinking,
+                        t,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    );
+                }
+            }
+            "tool_use" => {
+                let call_id = val
+                    .get("tool_id")
+                    .or_else(|| val.get("call_id"))
+                    .or_else(|| val.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let tool_name = val
+                    .get("tool_name")
+                    .or_else(|| val.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("tool")
+                    .to_string();
+                let tool_input = val
+                    .get("parameters")
+                    .or_else(|| val.get("input"))
+                    .or_else(|| val.get("args"))
+                    .map(extract_any_text)
+                    .filter(|s| !s.trim().is_empty());
+                self.emit_delta(
+                    on_event,
+                    StreamDeltaKind::ToolCall,
+                    String::new(),
+                    call_id,
+                    Some(tool_name),
+                    tool_input,
+                    None,
+                    None,
+                );
+            }
+            "tool_result" => {
+                let call_id = val
+                    .get("tool_id")
+                    .or_else(|| val.get("call_id"))
+                    .or_else(|| val.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let output = val
+                    .get("output")
+                    .or_else(|| val.get("result"))
+                    .or_else(|| val.get("error"))
+                    .map(extract_any_text)
+                    .unwrap_or_default();
+                let is_err = val
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .map(|s| s == "error")
+                    .or_else(|| val.get("is_error").and_then(Value::as_bool));
+                self.emit_delta(
+                    on_event,
+                    StreamDeltaKind::ToolResult,
+                    String::new(),
+                    call_id,
+                    val.get("tool_name").and_then(Value::as_str).map(str::to_string),
+                    None,
+                    Some(output),
+                    is_err,
+                );
+            }
+            "message" if val.get("role").and_then(Value::as_str) == Some("assistant") => {
+                if let Some(thought) = extract_text_from_fields(val, &["thought", "thinking"]) {
+                    self.emit_delta(
+                        on_event,
+                        StreamDeltaKind::Thinking,
+                        thought,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    );
+                }
+                let is_delta = val.get("delta").and_then(Value::as_bool) == Some(true);
+                let raw_txt = if is_delta {
+                    val.get("content")
+                        .or_else(|| val.get("text"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                } else {
+                    extract_content_text(val)
+                        .or_else(|| extract_text_from_fields(val, &["content", "text"]))
+                };
+                if let Some(txt) = raw_txt {
+                    if !txt.is_empty() {
+                        if is_delta {
+                            self.streamed_text_buf.push_str(&txt);
+                        } else {
+                            self.text_chunks.push(txt.clone());
+                        }
+                        self.emit_delta(
+                            on_event,
+                            StreamDeltaKind::Text,
+                            txt,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                        );
+                    }
+                }
+            }
+            _ => {
+                if let Some(res) = extract_text_from_fields(val, &["response", "result"]) {
+                    self.authoritative_result = Some(res);
+                }
+            }
+        }
+    }
+
+    fn finish(self) -> Result<ParsedCliStdout> {
+        if let Some(err) = self.error_message {
+            return Err(FlockError::Internal(format!("CLI reported error: {err}")));
+        }
+
+        let reply_text = self
+            .authoritative_result
+            .or_else(|| {
+                if !self.text_chunks.is_empty() {
+                    let joined = self
+                        .text_chunks
+                        .into_iter()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    (!joined.is_empty()).then_some(joined)
+                } else if !self.streamed_text_buf.trim().is_empty() {
+                    Some(self.streamed_text_buf.trim().to_string())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_default();
+
+        Ok(ParsedCliStdout {
+            reply_text,
+            session_id: self.session_id,
+        })
+    }
 }
 
 /// Parses structured JSON / JSONL (stream-json) output from CLI runners with safe plain-text fallback.
@@ -454,127 +1307,18 @@ pub fn parse_cli_stdout(kind: HarnessKind, stdout: &str) -> Result<ParsedCliStdo
         return parse_single_json_value(kind, &val, trimmed);
     }
 
-    // 2. Try parsing as newline-delimited JSON events (Codex `exec --json`, OpenCode `run --format json`, Claude `stream-json`).
-    let mut parsed_any_json = false;
-    let mut session_id: Option<String> = None;
-    let mut authoritative_result: Option<String> = None;
-    let mut text_chunks: Vec<String> = Vec::new();
-    let mut error_message: Option<String> = None;
-
+    // 2. Try parsing as newline-delimited JSON events (Codex `exec --json`, OpenCode `run --format json`, Claude/Gemini `stream-json`).
+    let mut parser = CliStreamParserState::new(kind);
     for raw_line in trimmed.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let Ok(val) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        parsed_any_json = true;
-
-        if let Some(sid) = extract_session_id(&val) {
-            session_id = Some(sid);
-        }
-
-        if val.get("is_error").and_then(Value::as_bool) == Some(true) {
-            error_message = extract_error_text(&val);
-        }
-
-        match kind {
-            HarnessKind::ClaudeCode => {
-                let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
-                if ev_type == "result" {
-                    if let Some(res) = extract_text_from_fields(&val, &["result", "response", "text"]) {
-                        authoritative_result = Some(res);
-                    }
-                } else if ev_type == "assistant" {
-                    if let Some(msg) = val.get("message") {
-                        if let Some(txt) = extract_content_text(msg) {
-                            text_chunks.push(txt);
-                        }
-                    }
-                } else if let Some(res) = extract_text_from_fields(&val, &["result", "response"]) {
-                    authoritative_result = Some(res);
-                }
-            }
-            HarnessKind::Codex => {
-                let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
-                if matches!(ev_type, "item.completed" | "item.updated") {
-                    if let Some(item) = val.get("item") {
-                        let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
-                        if matches!(item_type, "agent_message" | "message" | "assistant_message") {
-                            if let Some(txt) = extract_content_text(item)
-                                .or_else(|| extract_text_from_fields(item, &["text", "output"]))
-                            {
-                                text_chunks.push(txt);
-                            }
-                        }
-                    }
-                } else if let Some(res) =
-                    extract_text_from_fields(&val, &["result", "response", "text", "output"])
-                {
-                    text_chunks.push(res);
-                }
-            }
-            HarnessKind::OpenCode => {
-                let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
-                if ev_type == "text" {
-                    if let Some(txt) = val
-                        .get("part")
-                        .and_then(|p| extract_text_from_fields(p, &["text", "content"]))
-                        .or_else(|| extract_text_from_fields(&val, &["text", "result", "response"]))
-                    {
-                        text_chunks.push(txt);
-                    }
-                } else if let Some(res) = extract_text_from_fields(&val, &["result", "response"]) {
-                    authoritative_result = Some(res);
-                }
-            }
-            HarnessKind::GeminiCli => {
-                let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
-                if ev_type == "result" {
-                    if let Some(res) = extract_text_from_fields(&val, &["response", "result", "text"]) {
-                        authoritative_result = Some(res);
-                    }
-                } else if ev_type == "message"
-                    && val.get("role").and_then(Value::as_str) == Some("assistant")
-                {
-                    if let Some(txt) = extract_content_text(&val)
-                        .or_else(|| extract_text_from_fields(&val, &["content", "text"]))
-                    {
-                        text_chunks.push(txt);
-                    }
-                } else if let Some(res) = extract_text_from_fields(&val, &["response", "result"]) {
-                    authoritative_result = Some(res);
-                }
-            }
-            _ => {
-                if let Some(res) = extract_text_from_fields(&val, &["result", "response", "text"]) {
-                    text_chunks.push(res);
-                }
-            }
-        }
+        parser.feed_line(raw_line, &mut |_| {});
     }
 
-    if let Some(err) = error_message {
+    if let Some(ref err) = parser.error_message {
         return Err(FlockError::Internal(format!("CLI reported error: {err}")));
     }
 
-    if parsed_any_json {
-        let reply_text = authoritative_result
-            .or_else(|| {
-                let joined = text_chunks
-                    .into_iter()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                (!joined.is_empty()).then_some(joined)
-            })
-            .unwrap_or_default();
-        return Ok(ParsedCliStdout {
-            reply_text,
-            session_id,
-        });
+    if parser.parsed_any_json {
+        return parser.finish();
     }
 
     // 3. Safe plain-text fallback
@@ -678,6 +1422,43 @@ fn extract_content_text(val: &Value) -> Option<String> {
     }
 }
 
+fn extract_any_text(val: &Value) -> String {
+    match val {
+        Value::String(s) => s.clone(),
+        Value::Array(items) => {
+            let parts: Vec<String> = items
+                .iter()
+                .filter_map(|item| match item {
+                    Value::String(s) if !s.is_empty() => Some(s.clone()),
+                    Value::Object(_) => item
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    _ => None,
+                })
+                .collect();
+            if parts.is_empty() {
+                serde_json::to_string(val).unwrap_or_default()
+            } else {
+                parts.join("\n")
+            }
+        }
+        Value::Object(_) => serde_json::to_string(val).unwrap_or_default(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+fn extract_codex_summary_array(item: &Value) -> String {
+    let Some(arr) = item.get("summary").and_then(Value::as_array) else {
+        return String::new();
+    };
+    arr.iter()
+        .filter_map(|v| v.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn extract_error_text(val: &Value) -> Option<String> {
     extract_text_from_fields(val, &["error", "result", "message"])
         .or_else(|| {
@@ -769,7 +1550,16 @@ mod tests {
         );
         assert_eq!(
             new_args,
-            vec!["-p", "--output-format", "json", "--name", "Fix build", "hello world"]
+            vec![
+                "-p",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--include-partial-messages",
+                "--name",
+                "Fix build",
+                "hello world"
+            ]
         );
 
         let resume_args = tpl.build_args(
@@ -784,7 +1574,9 @@ mod tests {
             vec![
                 "-p",
                 "--output-format",
-                "json",
+                "stream-json",
+                "--verbose",
+                "--include-partial-messages",
                 "--resume",
                 "sess-123",
                 "--",
@@ -836,6 +1628,7 @@ mod tests {
                 "run",
                 "--format",
                 "json",
+                "--thinking",
                 "--session",
                 "ses_abc",
                 "--dir",
@@ -853,8 +1646,75 @@ mod tests {
                 },
                 "summarize"
             ),
-            vec!["--resume", "gem-1", "-p", "summarize", "--output-format", "json"]
+            vec!["--resume", "gem-1", "-p", "summarize", "--output-format", "stream-json"]
         );
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn test_cli_runner_streams_thinking_tools_and_text_line_by_line() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("mock-claude-stream");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"claude-stream-1"}'
+printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Analyzing "}}}'
+printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"tu-1","name":"Read"}}}'
+printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"Cargo.toml\"}"}}}'
+printf '%s\n' '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu-1","content":"name = \"flock\""}]}}'
+printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"Done checking."}}}'
+printf '%s\n' '{"type":"result","is_error":false,"result":"Done checking.","session_id":"claude-stream-1"}'
+"#,
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let mut overrides = HashMap::new();
+        overrides.insert(HarnessKind::ClaudeCode, script);
+        let runner = CliRunner::with_overrides(overrides, false, Duration::from_secs(5));
+
+        let mut events = Vec::new();
+        let out = runner
+            .run_streaming(
+                CliRunRequest {
+                    peer_id: "claude".to_string(),
+                    harness_kind: HarnessKind::ClaudeCode,
+                    mode: CliInvocationMode::New {
+                        cwd: None,
+                        title: None,
+                    },
+                    prompt: "audit".to_string(),
+                    timeout: None,
+                },
+                |ev| events.push(ev),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(out.reply_text, "Done checking.");
+        assert_eq!(out.session_id.as_deref(), Some("claude-stream-1"));
+        assert!(events.contains(&CliStreamEvent::SessionDiscovered("claude-stream-1".to_string())));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            CliStreamEvent::Delta { kind: StreamDeltaKind::Thinking, delta, .. } if delta == "Analyzing "
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            CliStreamEvent::Delta { kind: StreamDeltaKind::ToolCall, tool_name: Some(n), tool_input: Some(i), .. } if n == "Read" && i.contains("Cargo.toml")
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            CliStreamEvent::Delta { kind: StreamDeltaKind::ToolResult, tool_output: Some(o), .. } if o.contains("flock")
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            CliStreamEvent::Delta { kind: StreamDeltaKind::Text, delta, .. } if delta == "Done checking."
+        )));
     }
 
     #[test]

@@ -74,6 +74,10 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             "/api/v1/rooms/{id}/messages",
             get(routes::get_room_messages).post(routes::post_room_message),
         )
+        .route(
+            "/api/v1/rooms/{id}/messages/{message_id}/work-record",
+            get(routes::get_message_work_record),
+        )
         .route("/api/v1/messages", post(routes::post_message))
         .route("/api/v1/messages/search", get(routes::search_messages))
         .route("/api/v1/deliveries", get(routes::list_deliveries))

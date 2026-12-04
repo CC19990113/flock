@@ -1,5 +1,6 @@
 use crate::antigravity::{
     list_conversations, scan_transcript_sessions_fallback, AntigravityInbox, AntigravityRegistry,
+    AntigravityTailManager,
 };
 use crate::cli_runner::{is_cli_harness, sessiongraph_source_for_harness, CliRunner};
 use flock_core::{
@@ -67,6 +68,7 @@ pub struct HubState {
     pub adapters: RwLock<HashMap<String, AdapterHandle>>,
     pub agy_registry: AntigravityRegistry,
     pub agy_inbox: AntigravityInbox,
+    pub agy_tailer: AntigravityTailManager,
     pub cli_runner: Arc<CliRunner>,
     pub queue_notify: Arc<Notify>,
     pub harness_manager: Arc<dyn HarnessManager>,
@@ -220,6 +222,7 @@ impl HubState {
             adapters: RwLock::new(HashMap::new()),
             agy_registry: AntigravityRegistry::default(),
             agy_inbox: AntigravityInbox::default(),
+            agy_tailer: AntigravityTailManager::default(),
             cli_runner,
             queue_notify: Arc::new(Notify::new()),
             harness_manager,

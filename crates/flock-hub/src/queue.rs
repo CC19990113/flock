@@ -1,12 +1,12 @@
 use crate::antigravity::{create_conversation, get_conversation};
 use crate::cli_runner::{
-    is_cli_harness, CliInvocationMode, CliRunRequest, CliSessionBusyGuard,
+    is_cli_harness, CliInvocationMode, CliRunRequest, CliSessionBusyGuard, CliStreamEvent,
 };
 use crate::state::HubState;
 use flock_core::{
     now_unix_ms, now_unix_secs, ChatMessage, DeliveryRecord, DeliveryStatus, FlockError,
     HarnessKind, PeerEndpoint, PeerProfile, Result, RunState, SendMessageRequest,
-    SendMessageResponse, SessionRef, SessionStrategy, TargetRoute, WsUiEvent,
+    SendMessageResponse, SessionRef, SessionStrategy, StreamDeltaPayload, TargetRoute, WsUiEvent,
     DEFAULT_MAX_AUTONOMOUS_HOPS,
 };
 use serde_json::{json, Value};
@@ -300,6 +300,16 @@ pub async fn validate_and_enqueue(
         created_at: now_ms,
     };
     state.store.insert_message(&message)?;
+    if from_peer == "antigravity" {
+        if let Some(conv_id) = message
+            .from_session
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            state.agy_tailer.stop_tail(conv_id).await;
+        }
+    }
     state.broadcast_ui(WsUiEvent::MessageCreated(message.clone()));
 
     let mut deliveries = Vec::with_capacity(validated_targets.len());
@@ -996,6 +1006,16 @@ async fn dispatch_antigravity(
                 .agy_inbox
                 .push_messages(session_key, messages.to_vec())
                 .await;
+            state
+                .agy_tailer
+                .start_tail(
+                    state.ui_tx.clone(),
+                    session_key.to_string(),
+                    messages[0].room_id.clone(),
+                    messages[0].id.clone(),
+                    false,
+                )
+                .await;
             return Ok(Some(session_key.to_string()));
         }
 
@@ -1014,6 +1034,16 @@ async fn dispatch_antigravity(
                 };
                 let conv_id =
                     create_conversation(&state.http_client, &entry, title, prompt_text).await?;
+                state
+                    .agy_tailer
+                    .start_tail(
+                        state.ui_tx.clone(),
+                        conv_id.clone(),
+                        messages[0].room_id.clone(),
+                        messages[0].id.clone(),
+                        true,
+                    )
+                    .await;
                 return Ok(Some(conv_id));
             }
         }
@@ -1025,6 +1055,16 @@ async fn dispatch_antigravity(
         state
             .agy_inbox
             .push_messages(session_key, messages.to_vec())
+            .await;
+        state
+            .agy_tailer
+            .start_tail(
+                state.ui_tx.clone(),
+                session_key.to_string(),
+                messages[0].room_id.clone(),
+                messages[0].id.clone(),
+                false,
+            )
             .await;
         return Ok(Some(session_key.to_string()));
     }
@@ -1040,6 +1080,16 @@ async fn dispatch_antigravity(
         _ => None,
     };
     let conv_id = create_conversation(&state.http_client, &entry, title, prompt_text).await?;
+    state
+        .agy_tailer
+        .start_tail(
+            state.ui_tx.clone(),
+            conv_id.clone(),
+            messages[0].room_id.clone(),
+            messages[0].id.clone(),
+            true,
+        )
+        .await;
     Ok(Some(conv_id))
 }
 
@@ -1103,15 +1153,55 @@ async fn dispatch_cli_runner(
         state.broadcast_peer_update(&peer.id).await;
     }
 
+    let mut stream_session_id = if session_key != "__new__" {
+        session_key.to_string()
+    } else {
+        format!("pending-{}", first_delivery.id)
+    };
+    let ui_tx = state.ui_tx.clone();
+    let stream_peer_id = peer.id.clone();
+    let stream_room_id = first_msg.room_id.clone();
+    let stream_msg_id = first_msg.id.clone();
+
     let run_result = state
         .cli_runner
-        .run(CliRunRequest {
-            peer_id: peer.id.clone(),
-            harness_kind: peer.harness_kind,
-            mode: mode.clone(),
-            prompt: prompt_text.to_string(),
-            timeout: None,
-        })
+        .run_streaming(
+            CliRunRequest {
+                peer_id: peer.id.clone(),
+                harness_kind: peer.harness_kind,
+                mode: mode.clone(),
+                prompt: prompt_text.to_string(),
+                timeout: None,
+            },
+            move |ev| match ev {
+                CliStreamEvent::SessionDiscovered(sid) => {
+                    stream_session_id = sid;
+                }
+                CliStreamEvent::Delta {
+                    kind,
+                    delta,
+                    call_id,
+                    tool_name,
+                    tool_input,
+                    tool_output,
+                    is_error,
+                } => {
+                    let _ = ui_tx.send(WsUiEvent::StreamDelta(StreamDeltaPayload {
+                        peer_id: stream_peer_id.clone(),
+                        session_id: stream_session_id.clone(),
+                        room_id: Some(stream_room_id.clone()),
+                        message_id: Some(stream_msg_id.clone()),
+                        kind,
+                        delta,
+                        call_id,
+                        tool_name,
+                        tool_input,
+                        tool_output,
+                        is_error,
+                    }));
+                }
+            },
+        )
         .await;
 
     // Release busy guard before marking session Idle and notifying queue.
