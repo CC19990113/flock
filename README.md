@@ -55,9 +55,10 @@ Visit **[GitHub Releases](https://github.com/CC19990113/flock/releases/latest)**
 
 | Platform | Package | Notes |
 | --- | --- | --- |
-| **macOS Universal** (`arm64` + `x86_64`) | `Flock_0.1.0_universal.dmg` | Drag `Flock.app` to `/Applications`. Ad-hoc signed: on first launch, run `xattr -cr /Applications/Flock.app`. |
-| **Windows x64** (NSIS Installer) | `Flock_0.1.0_x64-setup.exe` | Recommended Windows installer; resolves paths under `%USERPROFILE%` (`C:\Users\<user>\.config\flock`). |
-| **Windows x64** (MSI Installer) | `Flock_0.1.0_x64_en-US.msi` | Enterprise MSI package. |
+| **macOS Apple Silicon** (M-series, `arm64`) | `Flock_0.1.1_arm64.dmg` | Drag `Flock.app` to `/Applications`. Ad-hoc signed: on first launch, run `xattr -cr /Applications/Flock.app`. |
+| **macOS Intel** (`x86_64`) | `Flock_0.1.1_x86_64.dmg` | Drag `Flock.app` to `/Applications`. Ad-hoc signed: on first launch, run `xattr -cr /Applications/Flock.app`. |
+| **Windows x64** (NSIS Installer) | `Flock_0.1.1_x64-setup.exe` | Recommended Windows installer; resolves paths under `%USERPROFILE%` (`C:\Users\<user>\.config\flock`). |
+| **Windows x64** (MSI Installer) | `Flock_0.1.1_x64_en-US.msi` | Enterprise MSI package. |
 | **Windows x64** (Standalone CLI) | `flock.exe` | Standalone CLI & `flockd` daemon binary. |
 
 Verify checksums with `SHA256SUMS.txt` attached to each release.
@@ -149,10 +150,13 @@ cd ../../adapters/dsh-plugin-flock && pnpm install && pnpm build && pnpm test
 cd ../../apps/flock-desktop && pnpm install && pnpm build
 ```
 
-### Package macOS Universal `.dmg`
+### Package macOS `.dmg` (Apple Silicon / Intel)
 ```bash
-./scripts/package-macos-app.sh
-# Outputs: dist/Flock_0.1.0_universal.dmg
+./scripts/package-macos-app.sh --target arm64
+./scripts/package-macos-app.sh --target x86_64
+# Outputs:
+#   dist/Flock_0.1.1_arm64.dmg
+#   dist/Flock_0.1.1_x86_64.dmg
 ```
 
 ### Package Windows `.exe` / `.msi`
