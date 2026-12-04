@@ -123,6 +123,203 @@ fn get_daemon_urls() -> serde_json::Value {
     })
 }
 
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(((input.len() + 2) / 3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn image_mime_for_path(path: &std::path::Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("svg") => "image/svg+xml",
+        _ => "image/png",
+    }
+}
+
+fn file_to_data_url(path: &std::path::Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.is_empty() || bytes.len() > 2 * 1024 * 1024 {
+        return None;
+    }
+    let mime = image_mime_for_path(path);
+    Some(format!("data:{mime};base64,{}", base64_encode(&bytes)))
+}
+
+fn expand_tilde(raw: &str) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(raw)
+}
+
+fn resolve_peers_toml_avatar(flock_home: &std::path::Path, key: &str) -> Option<String> {
+    let raw = std::fs::read_to_string(flock_home.join("peers.toml")).ok()?;
+    let mut in_target_peer = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("[[peers]]") {
+            in_target_peer = false;
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            let k = k.trim();
+            let v = v.trim().trim_matches('"').trim_matches('\'');
+            if k == "id" {
+                in_target_peer = v == key;
+            } else if in_target_peer && k == "avatar" && !v.is_empty() {
+                if v.starts_with("data:image/")
+                    || v.starts_with("http://")
+                    || v.starts_with("https://")
+                {
+                    return Some(v.to_string());
+                }
+                let path = expand_tilde(v);
+                if let Some(url) = file_to_data_url(&path) {
+                    return Some(url);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn resolve_custom_avatar(flock_home: &std::path::Path, key: &str) -> Option<String> {
+    let avatars_dir = flock_home.join("avatars");
+    for ext in ["png", "jpg", "jpeg", "webp", "svg"] {
+        let candidate = avatars_dir.join(format!("{key}.{ext}"));
+        if candidate.is_file() {
+            if let Some(url) = file_to_data_url(&candidate) {
+                return Some(url);
+            }
+        }
+    }
+    resolve_peers_toml_avatar(flock_home, key)
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_macos_app_icon(flock_home: &std::path::Path, key: &str) -> Option<String> {
+    let apps: &[&str] = match key {
+        "antigravity" => &["/Applications/Antigravity.app"],
+        "dsh" => &["/Applications/DeepSeek Harness.app"],
+        "claude" => &["/Applications/Claude.app"],
+        "gemini" => &["/Applications/Gemini.app"],
+        "codex" => &["/Applications/Codex.app", "/Applications/ChatGPT.app"],
+        "opencode" => &["/Applications/OpenCode.app"],
+        _ => &[],
+    };
+
+    let mut icns_path: Option<PathBuf> = None;
+    for app in apps {
+        let res_dir = PathBuf::from(app).join("Contents").join("Resources");
+        if !res_dir.is_dir() {
+            continue;
+        }
+        for name in ["icon.icns", "AppIcon.icns", "electron.icns"] {
+            let p = res_dir.join(name);
+            if p.is_file() {
+                icns_path = Some(p);
+                break;
+            }
+        }
+        if icns_path.is_none() {
+            if let Ok(entries) = std::fs::read_dir(&res_dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.extension().and_then(|e| e.to_str()) == Some("icns") && p.is_file() {
+                        icns_path = Some(p);
+                        break;
+                    }
+                }
+            }
+        }
+        if icns_path.is_some() {
+            break;
+        }
+    }
+
+    let icns = icns_path?;
+    let cache_dir = flock_home.join("cache").join("avatars");
+    let _ = std::fs::create_dir_all(&cache_dir);
+    let cache_png = cache_dir.join(format!("{key}.png"));
+
+    let need_refresh = match (
+        std::fs::metadata(&cache_png).and_then(|m| m.modified()),
+        std::fs::metadata(&icns).and_then(|m| m.modified()),
+    ) {
+        (Ok(cache_mtime), Ok(icns_mtime)) => cache_mtime < icns_mtime,
+        _ => true,
+    };
+
+    if need_refresh {
+        let status = Command::new("/usr/bin/sips")
+            .args(["-s", "format", "png", "-z", "96", "96"])
+            .arg(&icns)
+            .arg("--out")
+            .arg(&cache_png)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .ok()?;
+        if !status.success() {
+            return None;
+        }
+    }
+
+    file_to_data_url(&cache_png)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn resolve_macos_app_icon(_flock_home: &std::path::Path, _key: &str) -> Option<String> {
+    None
+}
+
+#[tauri::command]
+fn get_peer_avatars() -> std::collections::HashMap<String, String> {
+    let home = flock_home_dir();
+    let mut map = std::collections::HashMap::new();
+    for key in ["antigravity", "dsh", "claude", "codex", "opencode", "gemini", "human"] {
+        if let Some(url) = resolve_custom_avatar(&home, key).or_else(|| {
+            if key == "human" {
+                None
+            } else {
+                resolve_macos_app_icon(&home, key)
+            }
+        }) {
+            map.insert(key.to_string(), url);
+        }
+    }
+    map
+}
+
 #[tauri::command]
 fn hide_to_tray(app: AppHandle) {
     hide_main_window(&app);
@@ -541,6 +738,7 @@ pub fn run() {
         .manage(DaemonChild(Mutex::new(None)))
         .invoke_handler(tauri::generate_handler![
             get_daemon_urls,
+            get_peer_avatars,
             hide_to_tray,
             show_console,
             sync_app_preferences
