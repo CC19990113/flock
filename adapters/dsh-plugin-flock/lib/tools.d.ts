@@ -17,6 +17,11 @@ export interface FlockToolsOptions {
     readonly authToken?: string;
     readonly fetchImpl?: typeof fetch;
     readonly onLog?: (message: string) => void;
+    readonly onFlockSendSuccess?: (info: {
+        readonly sessionId?: string;
+        readonly roomId: string;
+        readonly messageId: string;
+    }) => void;
 }
 export declare function createFlockToolDefinitions(options?: FlockToolsOptions): ToolDefinition[];
 export declare function registerFlockTools(tools: ToolsService | undefined, options?: FlockToolsOptions): Disposer;

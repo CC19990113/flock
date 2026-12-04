@@ -20,6 +20,11 @@ export interface FlockToolsOptions {
   readonly authToken?: string
   readonly fetchImpl?: typeof fetch
   readonly onLog?: (message: string) => void
+  readonly onFlockSendSuccess?: (info: {
+    readonly sessionId?: string
+    readonly roomId: string
+    readonly messageId: string
+  }) => void
 }
 
 async function requestJson(
@@ -323,9 +328,19 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
         authTokenOverride,
       )) as Record<string, unknown> | null
 
+      const messageId = typeof res?.message_id === 'string' ? res.message_id : ''
+      const resolvedRoomId = typeof res?.room_id === 'string' ? res.room_id : (roomId ?? '')
+      if (resolvedRoomId) {
+        options.onFlockSendSuccess?.({
+          sessionId: fromSession,
+          roomId: resolvedRoomId,
+          messageId,
+        })
+      }
+
       return {
-        message_id: typeof res?.message_id === 'string' ? res.message_id : '',
-        room_id: typeof res?.room_id === 'string' ? res.room_id : (roomId ?? ''),
+        message_id: messageId,
+        room_id: resolvedRoomId,
         deliveries: Array.isArray(res?.deliveries) ? res.deliveries : [],
       }
     },

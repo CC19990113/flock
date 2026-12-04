@@ -25,6 +25,8 @@ export interface SessionSummary {
   readonly runState?: string
   readonly summary?: string
   readonly agentPreset?: string
+  readonly origin?: string
+  readonly parentSession?: string
 }
 
 /**
@@ -97,6 +99,8 @@ export interface SessionsService {
           readonly cwd?: string
           readonly title?: string
           readonly agentPreset?: string
+          readonly origin?: string
+          readonly parentSession?: string
         }
       }
     | undefined
@@ -143,7 +147,13 @@ export interface FlockContext {
     name: 'session/created',
     listener: (session: {
       readonly id?: string
-      readonly header?: { readonly cwd?: string; readonly title?: string; readonly agentPreset?: string }
+      readonly header?: {
+        readonly cwd?: string
+        readonly title?: string
+        readonly agentPreset?: string
+        readonly origin?: string
+        readonly parentSession?: string
+      }
     }) => void,
   ): (() => void) | void
   on(
@@ -178,8 +188,28 @@ export interface AssistantStreamPayload {
 export interface StreamFrame {
   /** Session the frame belongs to, when the payload names one. */
   sessionId?: string
-  /** User-visible `text-delta` output (reasoning deltas are excluded). */
+  /** User-visible `text-delta` output (reasoning deltas are excluded from `text`). */
   text?: string
+  /** Reasoning / thinking delta text. */
+  thinking?: string
+  /** Tool call invocation chunk (`tool-call`, `tool-call-start`, `tool-input-start`). */
+  toolCall?: {
+    callId?: string
+    name: string
+    input?: string
+  }
+  /** Incremental tool call input delta (`tool-input-delta`, `tool-call-delta`). */
+  toolInputDelta?: {
+    callId?: string
+    delta: string
+  }
+  /** Tool execution result chunk (`tool-result`). */
+  toolResult?: {
+    callId?: string
+    name?: string
+    output: string
+    isError?: boolean
+  }
   /** True only when `frame.type === 'end'`. */
   completed?: boolean
   /** True when `frame.type === 'start'`. */
@@ -188,6 +218,38 @@ export interface StreamFrame {
   chunkType?: string
   /** Diagnostic shape when a frame carries no chunk. */
   frameShape?: string
+}
+
+function readOptionalString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 ? value : undefined
+}
+
+function stringifyToolValue(value: unknown): string | undefined {
+  if (typeof value === 'string') return value
+  if (value === undefined || value === null) return undefined
+  try {
+    return JSON.stringify(value)
+  } catch {
+    return String(value)
+  }
+}
+
+function extractToolOutputText(item: Record<string, unknown>): string {
+  const candidate = item.output ?? item.result ?? item.content ?? item.error
+  if (typeof candidate === 'string') return candidate
+  if (Array.isArray(candidate)) {
+    const parts: string[] = []
+    for (const block of candidate) {
+      if (typeof block === 'object' && block !== null) {
+        const rec = block as Record<string, unknown>
+        if (typeof rec.text === 'string' && rec.text.length > 0) {
+          parts.push(rec.text)
+        }
+      }
+    }
+    if (parts.length > 0) return parts.join('\n')
+  }
+  return stringifyToolValue(candidate) ?? ''
 }
 
 /**
@@ -200,10 +262,10 @@ export function sessionIdOf(agent: unknown): string | undefined {
 }
 
 /**
- * Extract the session, visible text, and lifecycle signal from an `agent/assistant-stream` payload.
+ * Extract the session, visible text, thinking, tool events, and lifecycle signal from an `agent/assistant-stream` payload.
  *
  * Reuses the exact defensive parsing pattern from `dsh-wechat`:
- * - Extracts ONLY `text-delta` text (excluding `reasoning-delta`, `block-start`, `block-end`, `finish`, `usage`).
+ * - Separates `text-delta` from `reasoning-delta`, `tool-call*`, and `tool-result`.
  * - Marks `completed: true` ONLY when `frame.type === 'end'` (never on `finish` or `block-end`).
  * - Marks `started: true` when `frame.type === 'start'`.
  */
@@ -233,13 +295,99 @@ export function readStreamFrame(payload: AssistantStreamPayload): StreamFrame {
   }
 
   const item = chunk as Record<string, unknown>
-  const observed: StreamFrame = { ...withId, chunkType: String(item.type) }
+  const chunkType = String(item.type)
+  const observed: StreamFrame = { ...withId, chunkType }
 
-  switch (item.type) {
-    case 'text-delta':
-      return typeof item.text === 'string' ? { ...withId, text: item.text, ...observed } : observed
+  switch (chunkType) {
+    case 'text-delta': {
+      const text =
+        typeof item.text === 'string'
+          ? item.text
+          : typeof item.delta === 'string'
+            ? item.delta
+            : undefined
+      return text !== undefined ? { ...withId, text, ...observed } : observed
+    }
+    case 'reasoning-delta':
+    case 'reasoning': {
+      const thinking =
+        typeof item.text === 'string'
+          ? item.text
+          : typeof item.delta === 'string'
+            ? item.delta
+            : undefined
+      return thinking !== undefined ? { ...withId, thinking, ...observed } : observed
+    }
+    case 'tool-call':
+    case 'tool-call-start':
+    case 'tool-input-start': {
+      const name =
+        readOptionalString(item.toolName) ??
+        readOptionalString(item.name) ??
+        'tool'
+      const callId =
+        readOptionalString(item.toolCallId) ??
+        readOptionalString(item.callId) ??
+        readOptionalString(item.id)
+      const input = stringifyToolValue(item.arguments ?? item.args ?? item.input)
+      return {
+        ...observed,
+        toolCall: {
+          ...(callId !== undefined ? { callId } : {}),
+          name,
+          ...(input !== undefined ? { input } : {}),
+        },
+      }
+    }
+    case 'tool-input-delta':
+    case 'tool-call-delta': {
+      const callId =
+        readOptionalString(item.toolCallId) ??
+        readOptionalString(item.callId) ??
+        readOptionalString(item.id)
+      const delta =
+        typeof item.delta === 'string'
+          ? item.delta
+          : typeof item.argsTextDelta === 'string'
+            ? item.argsTextDelta
+            : typeof item.input === 'string'
+              ? item.input
+              : ''
+      return delta.length > 0
+        ? {
+            ...observed,
+            toolInputDelta: {
+              ...(callId !== undefined ? { callId } : {}),
+              delta,
+            },
+          }
+        : observed
+    }
+    case 'tool-result': {
+      const callId =
+        readOptionalString(item.toolCallId) ??
+        readOptionalString(item.callId) ??
+        readOptionalString(item.id)
+      const name = readOptionalString(item.toolName) ?? readOptionalString(item.name)
+      const output = extractToolOutputText(item)
+      const isError =
+        typeof item.isError === 'boolean'
+          ? item.isError
+          : typeof item.is_error === 'boolean'
+            ? item.is_error
+            : undefined
+      return {
+        ...observed,
+        toolResult: {
+          ...(callId !== undefined ? { callId } : {}),
+          ...(name !== undefined ? { name } : {}),
+          output,
+          ...(isError !== undefined ? { isError } : {}),
+        },
+      }
+    }
     default:
-      // `reasoning-delta`, `block-start`, `block-end`, `usage`, `finish`, etc.
+      // `block-start`, `block-end`, `usage`, `finish`, etc.
       // Only `end` closes the turn; `finish` fires per model step across tool calls.
       return observed
   }

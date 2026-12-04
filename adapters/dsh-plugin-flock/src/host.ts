@@ -38,6 +38,7 @@ import {
   type RpcRequestMessage,
   type RunState,
   type SessionRef,
+  type StreamDeltaKind,
 } from './ws-client.ts'
 
 /** Cordis plugin name. */
@@ -63,6 +64,14 @@ export interface FlockInternals {
 interface TurnState {
   started: boolean
   buffer: string
+  roomId?: string
+  messageId?: string
+  toolNames: Map<string, string>
+}
+
+interface PendingFlockTurn {
+  roomId: string
+  messageId?: string
 }
 
 interface SessionMetadata {
@@ -70,6 +79,13 @@ interface SessionMetadata {
   workspacePath?: string
   summary?: string
   runState: RunState
+}
+
+function isSubagentHeader(origin?: string, parentSession?: string): boolean {
+  if (typeof origin === 'string' && origin.trim().toLowerCase() === 'subagent') {
+    return true
+  }
+  return typeof parentSession === 'string' && parentSession.trim().length > 0
 }
 
 function normalizeRunState(raw: unknown): RunState | undefined {
@@ -110,7 +126,7 @@ export class FlockRuntime {
   readonly #onLog?: (message: string) => void
   readonly #turns = new Map<string, TurnState>()
   readonly #sessionMeta = new Map<string, SessionMetadata>()
-  readonly #sessionRoomHints = new Map<string, { roomId?: string; messageId?: string }>()
+  readonly #pendingFlockTurns = new Map<string, PendingFlockTurn>()
 
   constructor(
     ctx: FlockContext,
@@ -149,6 +165,7 @@ export class FlockRuntime {
   stop(): void {
     this.#wsClient.stop()
     this.#turns.clear()
+    this.#pendingFlockTurns.clear()
   }
 
   registerTools(): Disposer {
@@ -158,7 +175,24 @@ export class FlockRuntime {
       authToken: this.#authToken,
       fetchImpl: this.#fetchImpl,
       onLog: this.#onLog,
+      onFlockSendSuccess: (info) => {
+        if (info.sessionId) {
+          this.bindSessionToFlockRoom(info.sessionId, info.roomId, info.messageId)
+        }
+      },
     })
+  }
+
+  bindSessionToFlockRoom(sessionId: string, roomId: string, messageId?: string): void {
+    const trimmedRoom = roomId.trim()
+    if (!trimmedRoom) return
+    const turn = this.#turns.get(sessionId)
+    if (turn !== undefined) {
+      turn.roomId = trimmedRoom
+      if (messageId !== undefined && messageId.trim().length > 0) {
+        turn.messageId = messageId.trim()
+      }
+    }
   }
 
   async listSessions(): Promise<SessionRef[]> {
@@ -177,6 +211,14 @@ export class FlockRuntime {
       if (archived.has(item.sessionId)) continue
 
       const liveHeader = this.#ctx.sessions.get(item.sessionId)?.header
+      if (
+        isSubagentHeader(
+          optionalString(item.origin) ?? optionalString(liveHeader?.origin),
+          optionalString(item.parentSession) ?? optionalString(liveHeader?.parentSession),
+        )
+      ) {
+        continue
+      }
       const tracked = this.#sessionMeta.get(item.sessionId)
 
       const workspacePath =
@@ -338,8 +380,8 @@ export class FlockRuntime {
     const roomId = optionalString(params.room_id) ?? optionalString(params.roomId)
     const messageId = optionalString(params.message_id) ?? optionalString(params.messageId)
 
-    if (roomId !== undefined || messageId !== undefined) {
-      this.#sessionRoomHints.set(sessionId, { roomId, messageId })
+    if (roomId !== undefined) {
+      this.#pendingFlockTurns.set(sessionId, { roomId, messageId })
     }
 
     // ALWAYS use mode: 'queue' so we NEVER interrupt an in-flight DSH turn.
@@ -372,69 +414,214 @@ export class FlockRuntime {
 
     await this.#ctx.sessionController.cancel({ sessionId })
     this.#turns.delete(sessionId)
-    this.#sessionRoomHints.delete(sessionId)
+    this.#pendingFlockTurns.delete(sessionId)
     this.#emitSessionState(sessionId, 'idle')
     return { cancelled: true, session_id: sessionId }
+  }
+
+  #ensureTurn(sessionId: string): TurnState {
+    let turn = this.#turns.get(sessionId)
+    if (turn === undefined) {
+      const pending = this.#pendingFlockTurns.get(sessionId)
+      if (pending !== undefined) {
+        this.#pendingFlockTurns.delete(sessionId)
+      }
+      turn = {
+        started: true,
+        buffer: '',
+        ...(pending !== undefined ? { roomId: pending.roomId, messageId: pending.messageId } : {}),
+        toolNames: new Map(),
+      }
+      this.#turns.set(sessionId, turn)
+    } else if (!turn.started) {
+      turn.started = true
+    }
+    return turn
+  }
+
+  #activeFlockRoomId(sessionId: string): string | undefined {
+    return this.#turns.get(sessionId)?.roomId ?? this.#pendingFlockTurns.get(sessionId)?.roomId
+  }
+
+  #isSubagentSession(sessionId: string): boolean {
+    const header = this.#ctx.sessions.get(sessionId)?.header
+    return isSubagentHeader(header?.origin, header?.parentSession)
+  }
+
+  #sendStreamDelta(
+    sessionId: string,
+    turn: TurnState,
+    fields: {
+      readonly kind: StreamDeltaKind
+      readonly delta: string
+      readonly call_id?: string
+      readonly tool_name?: string
+      readonly tool_input?: string
+      readonly tool_output?: string
+      readonly is_error?: boolean
+    },
+  ): void {
+    if (turn.roomId === undefined) return
+    this.#wsClient.send({
+      type: 'stream_delta',
+      peer_id: this.#peerId,
+      session_id: sessionId,
+      room_id: turn.roomId,
+      ...(turn.messageId !== undefined ? { message_id: turn.messageId } : {}),
+      ...fields,
+    })
   }
 
   onAssistantFrame(payload: AssistantStreamPayload): void {
     const parsed = readStreamFrame(payload)
     const sessionId = parsed.sessionId
     if (sessionId === undefined) return
+    if (this.#isSubagentSession(sessionId)) return
 
     let turn = this.#turns.get(sessionId)
 
     if (parsed.started) {
-      turn = { started: true, buffer: '' }
-      this.#turns.set(sessionId, turn)
-      this.#emitSessionState(sessionId, 'busy')
-      return
-    }
-
-    if (parsed.text !== undefined) {
       if (turn === undefined) {
-        turn = { started: true, buffer: '' }
-        this.#turns.set(sessionId, turn)
-        this.#emitSessionState(sessionId, 'busy')
-      } else if (!turn.started) {
+        turn = this.#ensureTurn(sessionId)
+      } else {
         turn.started = true
-        this.#emitSessionState(sessionId, 'busy')
+        turn.buffer = ''
       }
-      turn.buffer += parsed.text
-      const hint = this.#sessionRoomHints.get(sessionId)
-      this.#wsClient.send({
-        type: 'stream_delta',
-        peer_id: this.#peerId,
-        session_id: sessionId,
-        ...(hint?.roomId !== undefined ? { room_id: hint.roomId } : {}),
-        ...(hint?.messageId !== undefined ? { message_id: hint.messageId } : {}),
-        delta: parsed.text,
-      })
+      this.#emitSessionState(sessionId, 'busy')
       return
     }
 
     if (parsed.completed) {
       const content = turn?.buffer ?? ''
-      const hint = this.#sessionRoomHints.get(sessionId)
+      const roomId = turn?.roomId
       this.#turns.delete(sessionId)
-      this.#sessionRoomHints.delete(sessionId)
-      this.#wsClient.send({
-        type: 'turn_completed',
-        peer_id: this.#peerId,
-        session_id: sessionId,
-        ...(hint?.roomId !== undefined ? { room_id: hint.roomId } : {}),
-        content,
-      })
+      if (roomId !== undefined) {
+        this.#wsClient.send({
+          type: 'turn_completed',
+          peer_id: this.#peerId,
+          session_id: sessionId,
+          room_id: roomId,
+          content,
+        })
+      }
       this.#emitSessionState(sessionId, 'idle')
       return
     }
 
-    // For `reasoning-delta`, `block-start`, `block-end`, `finish`, `usage`, etc.:
-    // Mark busy if a turn started without an explicit `start` frame, but NEVER
-    // emit reasoning text as stream_delta and NEVER flush on `finish` or `block-end`.
+    const ensureActiveTurn = (): TurnState => {
+      const wasActive = turn !== undefined && turn.started
+      const active = this.#ensureTurn(sessionId)
+      if (!wasActive) this.#emitSessionState(sessionId, 'busy')
+      return active
+    }
+
+    if (parsed.thinking !== undefined) {
+      const active = ensureActiveTurn()
+      this.#sendStreamDelta(sessionId, active, {
+        kind: 'thinking',
+        delta: parsed.thinking,
+      })
+      return
+    }
+
+    if (parsed.toolCall !== undefined) {
+      const active = ensureActiveTurn()
+      if (parsed.toolCall.callId !== undefined) {
+        active.toolNames.set(parsed.toolCall.callId, parsed.toolCall.name)
+      }
+      this.#sendStreamDelta(sessionId, active, {
+        kind: 'tool_call',
+        delta: '',
+        ...(parsed.toolCall.callId !== undefined ? { call_id: parsed.toolCall.callId } : {}),
+        tool_name: parsed.toolCall.name,
+        ...(parsed.toolCall.input !== undefined ? { tool_input: parsed.toolCall.input } : {}),
+      })
+      return
+    }
+
+    if (parsed.toolInputDelta !== undefined) {
+      const active = ensureActiveTurn()
+      const toolName =
+        parsed.toolInputDelta.callId !== undefined
+          ? active.toolNames.get(parsed.toolInputDelta.callId)
+          : undefined
+      this.#sendStreamDelta(sessionId, active, {
+        kind: 'tool_call',
+        delta: '',
+        ...(parsed.toolInputDelta.callId !== undefined
+          ? { call_id: parsed.toolInputDelta.callId }
+          : {}),
+        ...(toolName !== undefined ? { tool_name: toolName } : {}),
+        tool_input: parsed.toolInputDelta.delta,
+      })
+      return
+    }
+
+    if (parsed.toolResult !== undefined) {
+      const active = ensureActiveTurn()
+      const toolName =
+        parsed.toolResult.name ??
+        (parsed.toolResult.callId !== undefined
+          ? active.toolNames.get(parsed.toolResult.callId)
+          : undefined)
+      this.#sendStreamDelta(sessionId, active, {
+        kind: 'tool_result',
+        delta: '',
+        ...(parsed.toolResult.callId !== undefined ? { call_id: parsed.toolResult.callId } : {}),
+        ...(toolName !== undefined ? { tool_name: toolName } : {}),
+        tool_output: parsed.toolResult.output,
+        ...(parsed.toolResult.isError !== undefined ? { is_error: parsed.toolResult.isError } : {}),
+      })
+      return
+    }
+
+    if (parsed.text !== undefined) {
+      const active = ensureActiveTurn()
+      active.buffer += parsed.text
+      this.#sendStreamDelta(sessionId, active, {
+        kind: 'text',
+        delta: parsed.text,
+      })
+      return
+    }
+
+    // For `block-start`, `block-end`, `finish`, `usage`, etc.:
+    // Mark busy if a turn started without an explicit `start` frame, and NEVER
+    // flush on `finish` or `block-end`.
     if (parsed.chunkType !== undefined && turn === undefined) {
-      this.#turns.set(sessionId, { started: true, buffer: '' })
+      this.#ensureTurn(sessionId)
       this.#emitSessionState(sessionId, 'busy')
+    }
+  }
+
+  async #runBlockedWaterfall<T>(
+    sessionId: string | undefined,
+    reason: string,
+    requestId: string | undefined,
+    next: () => Promise<T>,
+  ): Promise<T> {
+    const isSubagent = sessionId !== undefined && this.#isSubagentSession(sessionId)
+    const roomId = sessionId !== undefined && !isSubagent ? this.#activeFlockRoomId(sessionId) : undefined
+
+    if (sessionId !== undefined && !isSubagent) {
+      if (roomId !== undefined) {
+        this.#notifyApprovalBlocked(sessionId, roomId, reason, requestId)
+      } else {
+        this.#emitSessionState(sessionId, 'waiting_approval')
+      }
+    }
+
+    try {
+      const outcome = await next()
+      if (sessionId !== undefined && !isSubagent && this.#turns.has(sessionId)) {
+        this.#emitSessionState(sessionId, 'busy')
+      }
+      return outcome
+    } catch (error) {
+      if (sessionId !== undefined && !isSubagent) {
+        this.#emitSessionState(sessionId, 'idle')
+      }
+      throw error
     }
   }
 
@@ -448,25 +635,8 @@ export class FlockRuntime {
         optionalString(record.reason) ??
         optionalString(record.command)
       const requestId = optionalString(record.requestId) ?? optionalString(record.id)
-
       const reason = `Approval required${toolName ? ` for ${toolName}` : ''}${detail ? `: ${detail}` : ''}`
-
-      if (sessionId !== undefined) {
-        this.#notifyApprovalBlocked(sessionId, reason, requestId)
-      }
-
-      try {
-        const outcome = await next()
-        if (sessionId !== undefined && this.#turns.has(sessionId)) {
-          this.#emitSessionState(sessionId, 'busy')
-        }
-        return outcome
-      } catch (error) {
-        if (sessionId !== undefined) {
-          this.#emitSessionState(sessionId, 'idle')
-        }
-        throw error
-      }
+      return await this.#runBlockedWaterfall(sessionId, reason, requestId, next)
     }
   }
 
@@ -481,33 +651,22 @@ export class FlockRuntime {
         optionalString(firstQuestion?.question) ??
         optionalString(firstQuestion?.prompt)
       const requestId = optionalString(record.requestId) ?? optionalString(record.id)
-
       const reason = `User input required (${questions.length || 1} question${questions.length === 1 ? '' : 's'})${promptText ? `: ${promptText}` : ''}`
-
-      if (sessionId !== undefined) {
-        this.#notifyApprovalBlocked(sessionId, reason, requestId)
-      }
-
-      try {
-        const outcome = await next()
-        if (sessionId !== undefined && this.#turns.has(sessionId)) {
-          this.#emitSessionState(sessionId, 'busy')
-        }
-        return outcome
-      } catch (error) {
-        if (sessionId !== undefined) {
-          this.#emitSessionState(sessionId, 'idle')
-        }
-        throw error
-      }
+      return await this.#runBlockedWaterfall(sessionId, reason, requestId, next)
     }
   }
 
-  #notifyApprovalBlocked(sessionId: string, reason: string, requestId?: string): void {
+  #notifyApprovalBlocked(
+    sessionId: string,
+    roomId: string,
+    reason: string,
+    requestId?: string,
+  ): void {
     this.#wsClient.send({
       type: 'approval_blocked',
       peer_id: this.#peerId,
       session_id: sessionId,
+      room_id: roomId,
       reason,
       ...(requestId !== undefined ? { request_id: requestId } : {}),
     })
@@ -516,6 +675,9 @@ export class FlockRuntime {
 
   #emitSessionState(sessionId: string, runState: RunState): void {
     const header = this.#ctx.sessions.get(sessionId)?.header
+    if (isSubagentHeader(header?.origin, header?.parentSession)) {
+      return
+    }
     const prev = this.#sessionMeta.get(sessionId)
     const title = prev?.title ?? optionalString(header?.title)
     const workspacePath = prev?.workspacePath ?? optionalString(header?.cwd)

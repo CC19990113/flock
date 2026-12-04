@@ -23,6 +23,8 @@ export interface SessionSummary {
     readonly runState?: string;
     readonly summary?: string;
     readonly agentPreset?: string;
+    readonly origin?: string;
+    readonly parentSession?: string;
 }
 /**
  * The communication-only subset of DSH's session controller.
@@ -93,6 +95,8 @@ export interface SessionsService {
             readonly cwd?: string;
             readonly title?: string;
             readonly agentPreset?: string;
+            readonly origin?: string;
+            readonly parentSession?: string;
         };
     } | undefined;
 }
@@ -136,6 +140,8 @@ export interface FlockContext {
             readonly cwd?: string;
             readonly title?: string;
             readonly agentPreset?: string;
+            readonly origin?: string;
+            readonly parentSession?: string;
         };
     }) => void): (() => void) | void;
     on(name: 'agent/assistant-stream', listener: (payload: AssistantStreamPayload) => void, options?: {
@@ -168,8 +174,28 @@ export interface AssistantStreamPayload {
 export interface StreamFrame {
     /** Session the frame belongs to, when the payload names one. */
     sessionId?: string;
-    /** User-visible `text-delta` output (reasoning deltas are excluded). */
+    /** User-visible `text-delta` output (reasoning deltas are excluded from `text`). */
     text?: string;
+    /** Reasoning / thinking delta text. */
+    thinking?: string;
+    /** Tool call invocation chunk (`tool-call`, `tool-call-start`, `tool-input-start`). */
+    toolCall?: {
+        callId?: string;
+        name: string;
+        input?: string;
+    };
+    /** Incremental tool call input delta (`tool-input-delta`, `tool-call-delta`). */
+    toolInputDelta?: {
+        callId?: string;
+        delta: string;
+    };
+    /** Tool execution result chunk (`tool-result`). */
+    toolResult?: {
+        callId?: string;
+        name?: string;
+        output: string;
+        isError?: boolean;
+    };
     /** True only when `frame.type === 'end'`. */
     completed?: boolean;
     /** True when `frame.type === 'start'`. */
@@ -184,10 +210,10 @@ export interface StreamFrame {
  */
 export declare function sessionIdOf(agent: unknown): string | undefined;
 /**
- * Extract the session, visible text, and lifecycle signal from an `agent/assistant-stream` payload.
+ * Extract the session, visible text, thinking, tool events, and lifecycle signal from an `agent/assistant-stream` payload.
  *
  * Reuses the exact defensive parsing pattern from `dsh-wechat`:
- * - Extracts ONLY `text-delta` text (excluding `reasoning-delta`, `block-start`, `block-end`, `finish`, `usage`).
+ * - Separates `text-delta` from `reasoning-delta`, `tool-call*`, and `tool-result`.
  * - Marks `completed: true` ONLY when `frame.type === 'end'` (never on `finish` or `block-end`).
  * - Marks `started: true` when `frame.type === 'start'`.
  */

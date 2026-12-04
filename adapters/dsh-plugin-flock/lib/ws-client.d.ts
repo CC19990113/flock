@@ -17,6 +17,7 @@ export interface SessionRef {
     readonly updated_at: number;
     readonly summary?: string;
 }
+export type StreamDeltaKind = 'text' | 'thinking' | 'tool_call' | 'tool_result' | 'status';
 export type WsAdapterOutboundMessage = {
     readonly type: 'hello';
     readonly peer_id: string;
@@ -40,7 +41,13 @@ export type WsAdapterOutboundMessage = {
     readonly session_id: string;
     readonly room_id?: string;
     readonly message_id?: string;
+    readonly kind?: StreamDeltaKind;
     readonly delta: string;
+    readonly call_id?: string;
+    readonly tool_name?: string;
+    readonly tool_input?: string;
+    readonly tool_output?: string;
+    readonly is_error?: boolean;
 } | {
     readonly type: 'turn_completed';
     readonly peer_id: string;
@@ -51,6 +58,7 @@ export type WsAdapterOutboundMessage = {
     readonly type: 'approval_blocked';
     readonly peer_id: string;
     readonly session_id: string;
+    readonly room_id?: string;
     readonly reason: string;
     readonly request_id?: string;
 } | {

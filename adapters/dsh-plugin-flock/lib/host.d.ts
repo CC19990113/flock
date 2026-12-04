@@ -43,6 +43,7 @@ export declare class FlockRuntime {
     start(): void;
     stop(): void;
     registerTools(): Disposer;
+    bindSessionToFlockRoom(sessionId: string, roomId: string, messageId?: string): void;
     listSessions(): Promise<SessionRef[]>;
     publishSessionsSnapshot(): Promise<void>;
     handleRpcRequest(req: RpcRequestMessage): Promise<unknown>;

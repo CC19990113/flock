@@ -35,7 +35,7 @@ interface MockHostOptions {
   sessions?: SessionSummary[]
   archivedSessionIds?: string[]
   withoutWorkspaceRegistry?: boolean
-  sessionHeaders?: Record<string, { cwd?: string; title?: string }>
+  sessionHeaders?: Record<string, { cwd?: string; title?: string; origin?: string; parentSession?: string }>
 }
 
 function createMockHost(opts: MockHostOptions = {}) {
@@ -567,7 +567,7 @@ test('connects with exponential backoff when flockd starts later, handles RPCs, 
       { type: 'text', text: 'Please review crates/flock-hub' },
     ])
 
-    // 6) assistant-stream: { global: true }, reasoning-delta excluded, flush ONLY on `end` (not `finish`/`block-end`)
+    // 6) assistant-stream: { global: true }, forwards thinking/tool/text deltas with room_id, flushes text ONLY on `end` (not `finish`/`block-end`)
     const streamReg = host.listeners.get('agent/assistant-stream')?.[0]
     assert.equal(streamReg?.options?.global, true)
 
@@ -576,6 +576,29 @@ test('connects with exponential backoff when flockd starts later, handles RPCs, 
     host.emitStream({
       agent: { session: { id: 'sess-active-1' } },
       frame: { type: 'chunk', chunk: { type: 'reasoning-delta', text: 'internal thoughts' } },
+    })
+    host.emitStream({
+      agent: { session: { id: 'sess-active-1' } },
+      frame: {
+        type: 'chunk',
+        chunk: {
+          type: 'tool-call',
+          toolCallId: 'call-1',
+          toolName: 'read_file',
+          arguments: { path: 'Cargo.toml' },
+        },
+      },
+    })
+    host.emitStream({
+      agent: { session: { id: 'sess-active-1' } },
+      frame: {
+        type: 'chunk',
+        chunk: {
+          type: 'tool-result',
+          toolCallId: 'call-1',
+          output: [{ type: 'text', text: '[package]\nname = "flock"' }],
+        },
+      },
     })
     host.emitStream({
       agent: { session: { id: 'sess-active-1' } },
@@ -598,42 +621,8 @@ test('connects with exponential backoff when flockd starts later, handles RPCs, 
     await new Promise((r) => setTimeout(r, 40))
     const midEvents = receivedWs.slice(beforeStream)
     assert.equal(midEvents.some((m) => m.type === 'turn_completed'), false)
-    assert.equal(
-      midEvents.some((m) => m.type === 'stream_delta' && String(m.delta).includes('internal thoughts')),
-      false,
-    )
 
-    // Now send `end` frame -> flushes full text-delta buffer + transitions to Idle.
-    host.emitStream({ agent: { session: { id: 'sess-active-1' } }, frame: { type: 'end' } })
-    await waitFor(
-      () =>
-        receivedWs
-          .slice(beforeStream)
-          .find((m) => m.type === 'turn_completed' && m.session_id === 'sess-active-1'),
-      2_000,
-      'turn_completed on end frame',
-    )
-
-    const streamEvents = receivedWs.slice(beforeStream)
-    assert.equal(
-      streamEvents.some(
-        (m) => m.type === 'session_state_changed' && m.session_id === 'sess-active-1' && m.run_state === 'busy',
-      ),
-      true,
-    )
-    const deltas = streamEvents.filter((m) => m.type === 'stream_delta').map((m) => m.delta)
-    assert.deepEqual(deltas, ['Hello ', 'Flock!'])
-    const completed = streamEvents.find((m) => m.type === 'turn_completed')
-    assert.equal(completed?.content, 'Hello Flock!')
-    assert.equal(completed?.room_id, 'room-9')
-    assert.equal(
-      streamEvents.some(
-        (m) => m.type === 'session_state_changed' && m.session_id === 'sess-active-1' && m.run_state === 'idle',
-      ),
-      true,
-    )
-
-    // 7) approval/request & user-questions/request: global + prepend, emit approval_blocked + WaitingApproval, UNCONDITIONALLY call next()
+    // 7) approval/request & user-questions/request during active Flock turn emit approval_blocked with room_id and call next()
     const approvalReg = host.listeners.get('approval/request')?.[0]
     assert.equal(approvalReg?.options?.global, true)
     assert.equal(approvalReg?.options?.prepend, true)
@@ -663,6 +652,10 @@ test('connects with exponential backoff when flockd starts later, handles RPCs, 
       2_000,
       'approval_blocked event',
     )
+    const approvalMsg = receivedWs
+      .slice(beforeApproval)
+      .find((m) => m.type === 'approval_blocked' && m.request_id === 'apr-1')
+    assert.equal(approvalMsg?.room_id, 'room-9')
     assert.equal(
       receivedWs
         .slice(beforeApproval)
@@ -692,6 +685,51 @@ test('connects with exponential backoff when flockd starts later, handles RPCs, 
           .find((m) => m.type === 'approval_blocked' && m.request_id === 'q-1'),
       2_000,
       'question approval_blocked event',
+    )
+
+    // Now send `end` frame -> flushes full text-delta buffer + transitions to Idle.
+    host.emitStream({ agent: { session: { id: 'sess-active-1' } }, frame: { type: 'end' } })
+    await waitFor(
+      () =>
+        receivedWs
+          .slice(beforeStream)
+          .find((m) => m.type === 'turn_completed' && m.session_id === 'sess-active-1'),
+      2_000,
+      'turn_completed on end frame',
+    )
+
+    const streamEvents = receivedWs.slice(beforeStream)
+    assert.equal(
+      streamEvents.some(
+        (m) => m.type === 'session_state_changed' && m.session_id === 'sess-active-1' && m.run_state === 'busy',
+      ),
+      true,
+    )
+    const thinkingDeltas = streamEvents
+      .filter((m) => m.type === 'stream_delta' && m.kind === 'thinking')
+      .map((m) => m.delta)
+    assert.deepEqual(thinkingDeltas, ['internal thoughts'])
+    const toolCalls = streamEvents.filter((m) => m.type === 'stream_delta' && m.kind === 'tool_call')
+    assert.equal(toolCalls.length, 1)
+    assert.equal(toolCalls[0].tool_name, 'read_file')
+    assert.equal(toolCalls[0].call_id, 'call-1')
+    assert.equal(toolCalls[0].room_id, 'room-9')
+    const toolResults = streamEvents.filter((m) => m.type === 'stream_delta' && m.kind === 'tool_result')
+    assert.equal(toolResults.length, 1)
+    assert.equal(toolResults[0].tool_name, 'read_file')
+    assert.equal(toolResults[0].tool_output, '[package]\nname = "flock"')
+    const textDeltas = streamEvents
+      .filter((m) => m.type === 'stream_delta' && m.kind === 'text')
+      .map((m) => m.delta)
+    assert.deepEqual(textDeltas, ['Hello ', 'Flock!'])
+    const completed = streamEvents.find((m) => m.type === 'turn_completed')
+    assert.equal(completed?.content, 'Hello Flock!')
+    assert.equal(completed?.room_id, 'room-9')
+    assert.equal(
+      streamEvents.some(
+        (m) => m.type === 'session_state_changed' && m.session_id === 'sess-active-1' && m.run_state === 'idle',
+      ),
+      true,
     )
 
     // 8) RPC: cancel_session
@@ -797,7 +835,7 @@ test('create_session falls back to cwd when workspaceRegistry is absent (never p
   }
 })
 
-test('readStreamFrame extracts only text-delta and marks completed only on end', () => {
+test('readStreamFrame extracts text, thinking, tool calls/results and marks completed only on end', () => {
   assert.deepEqual(
     readStreamFrame({ agent: { session: { id: 's1' } }, frame: { type: 'start' } }),
     { sessionId: 's1', started: true, frameShape: 'frame:type;type=start' },
@@ -807,7 +845,49 @@ test('readStreamFrame extracts only text-delta and marks completed only on end',
       agent: { session: { id: 's1' } },
       frame: { type: 'chunk', chunk: { type: 'reasoning-delta', text: 'secret' } },
     }),
-    { sessionId: 's1', chunkType: 'reasoning-delta' },
+    { sessionId: 's1', chunkType: 'reasoning-delta', thinking: 'secret' },
+  )
+  assert.deepEqual(
+    readStreamFrame({
+      agent: { session: { id: 's1' } },
+      frame: {
+        type: 'chunk',
+        chunk: { type: 'tool-call', toolCallId: 'c1', toolName: 'bash', input: { cmd: 'ls' } },
+      },
+    }),
+    {
+      sessionId: 's1',
+      chunkType: 'tool-call',
+      toolCall: { callId: 'c1', name: 'bash', input: '{"cmd":"ls"}' },
+    },
+  )
+  assert.deepEqual(
+    readStreamFrame({
+      agent: { session: { id: 's1' } },
+      frame: {
+        type: 'chunk',
+        chunk: { type: 'tool-input-delta', toolCallId: 'c1', delta: ' --all' },
+      },
+    }),
+    {
+      sessionId: 's1',
+      chunkType: 'tool-input-delta',
+      toolInputDelta: { callId: 'c1', delta: ' --all' },
+    },
+  )
+  assert.deepEqual(
+    readStreamFrame({
+      agent: { session: { id: 's1' } },
+      frame: {
+        type: 'chunk',
+        chunk: { type: 'tool-result', toolCallId: 'c1', output: 'ok', isError: false },
+      },
+    }),
+    {
+      sessionId: 's1',
+      chunkType: 'tool-result',
+      toolResult: { callId: 'c1', output: 'ok', isError: false },
+    },
   )
   assert.deepEqual(
     readStreamFrame({
@@ -1043,6 +1123,131 @@ test('supports 6-harness target strategies (Existing / New { cwd }) and preserve
       { peer_id: 'opencode', session_strategy: { kind: 'auto' } },
       { peer_id: 'gemini', session_strategy: { kind: 'new', cwd: '/tmp/ws' } },
     ])
+  } finally {
+    host.disposeAll()
+    await server.close()
+  }
+})
+
+test('filters non-Flock sessions and AgentTeam subagents while binding active turns on flock_send', async () => {
+  const server = await startMockFlockServer()
+  const host = createMockHost({
+    sessions: [
+      { sessionId: 'main-local', title: 'Local Chat', updatedAt: 1000, runState: 'idle' },
+      {
+        sessionId: 'team-sub-1',
+        title: 'Worker 1',
+        updatedAt: 1001,
+        runState: 'busy',
+        origin: 'subagent',
+        parentSession: 'main-local',
+      },
+      {
+        sessionId: 'team-sub-2',
+        title: 'Worker 2',
+        updatedAt: 1002,
+        runState: 'busy',
+        parentSession: 'main-local',
+      },
+    ],
+    sessionHeaders: {
+      'team-sub-1': { origin: 'subagent', parentSession: 'main-local' },
+    },
+  })
+
+  apply(host.ctx, {
+    wsUrl: server.wsUrl,
+    httpUrl: server.httpUrl,
+    initialBackoffMs: 50,
+  })
+
+  try {
+    const snap = await waitFor(
+      () => server.receivedWs.find((m) => m.type === 'sessions_snapshot'),
+      3_000,
+      'initial sessions_snapshot',
+    )
+    assert.deepEqual(
+      (snap.sessions as Array<{ session_id: string }>).map((s) => s.session_id),
+      ['main-local'],
+    )
+
+    const beforeLocal = server.receivedWs.length
+
+    // Subagent stream & approval emit ZERO events to Flock.
+    host.emitStream({ agent: { session: { id: 'team-sub-1' } }, frame: { type: 'start' } })
+    host.emitStream({
+      agent: { session: { id: 'team-sub-1' } },
+      frame: { type: 'chunk', chunk: { type: 'text-delta', text: 'subagent chatter' } },
+    })
+    host.emitStream({ agent: { session: { id: 'team-sub-1' } }, frame: { type: 'end' } })
+    await host.runWaterfall(
+      'approval/request',
+      { agent: { session: { id: 'team-sub-1' } }, toolName: 'bash', requestId: 'sub-apr' },
+      async () => ({ decision: 'allow' }),
+    )
+
+    // Non-Flock local session emits session_state_changed (for queue safety) but NO stream_delta / turn_completed / approval_blocked.
+    host.emitStream({ agent: { session: { id: 'main-local' } }, frame: { type: 'start' } })
+    host.emitStream({
+      agent: { session: { id: 'main-local' } },
+      frame: { type: 'chunk', chunk: { type: 'reasoning-delta', text: 'local secret' } },
+    })
+    host.emitStream({
+      agent: { session: { id: 'main-local' } },
+      frame: { type: 'chunk', chunk: { type: 'text-delta', text: 'local reply' } },
+    })
+    await host.runWaterfall(
+      'approval/request',
+      { agent: { session: { id: 'main-local' } }, toolName: 'bash', requestId: 'local-apr' },
+      async () => ({ decision: 'allow' }),
+    )
+
+    await waitFor(
+      () =>
+        server.receivedWs
+          .slice(beforeLocal)
+          .find((m) => m.type === 'session_state_changed' && m.session_id === 'main-local' && m.run_state === 'waiting_approval'),
+      2_000,
+      'local waiting_approval state',
+    )
+
+    const localEvents = server.receivedWs.slice(beforeLocal)
+    assert.equal(localEvents.some((m) => m.session_id === 'team-sub-1'), false)
+    assert.equal(localEvents.some((m) => m.type === 'stream_delta'), false)
+    assert.equal(localEvents.some((m) => m.type === 'turn_completed'), false)
+    assert.equal(localEvents.some((m) => m.type === 'approval_blocked'), false)
+
+    // Calling flock_send during an active turn binds subsequent frames of that turn to room_id.
+    const sendTool = host.registeredTools.get('flock_send')!.def
+    await sendTool.execute(
+      {
+        room_id: 'room-9',
+        targets: [{ peer_id: 'claude', session_strategy: { kind: 'auto' } }],
+        content: 'Check this',
+      },
+      { agent: { session: { id: 'main-local' } } },
+    )
+
+    const beforeBound = server.receivedWs.length
+    host.emitStream({
+      agent: { session: { id: 'main-local' } },
+      frame: { type: 'chunk', chunk: { type: 'text-delta', text: 'bound tail' } },
+    })
+    host.emitStream({ agent: { session: { id: 'main-local' } }, frame: { type: 'end' } })
+
+    await waitFor(
+      () =>
+        server.receivedWs
+          .slice(beforeBound)
+          .find((m) => m.type === 'turn_completed' && m.room_id === 'room-9'),
+      2_000,
+      'bound turn_completed',
+    )
+    const boundDelta = server.receivedWs
+      .slice(beforeBound)
+      .find((m) => m.type === 'stream_delta' && m.room_id === 'room-9')
+    assert.equal(boundDelta?.delta, 'bound tail')
   } finally {
     host.disposeAll()
     await server.close()
