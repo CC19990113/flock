@@ -84,6 +84,20 @@ export interface Messages {
     copiedFallbackToast: string;
     copiedSessionToast: string;
     openFailedToast: string;
+    workRecord: {
+      toggle: string;
+      liveLabel: string;
+      thinking: string;
+      toolCall: string;
+      toolResult: string;
+      loading: string;
+      empty: string;
+      summary: string;
+      streamingThinking: string;
+      runningTool: string;
+      input: string;
+      output: string;
+    };
   };
   roster: {
     peersHeading: string;
@@ -419,6 +433,20 @@ const EN_MESSAGES: Messages = {
     copiedFallbackToast: "Copied resume command to clipboard",
     copiedSessionToast: "Copied session ID to clipboard",
     openFailedToast: "Failed to open target app",
+    workRecord: {
+      toggle: "Work log",
+      liveLabel: "Working trace",
+      thinking: "Thinking",
+      toolCall: "Tool call",
+      toolResult: "Tool result",
+      loading: "Loading work log from source session...",
+      empty: "No thinking or tool steps recorded for this turn.",
+      summary: "{steps} steps",
+      streamingThinking: "Thinking...",
+      runningTool: "Running...",
+      input: "Input",
+      output: "Output",
+    },
   },
   roster: {
     peersHeading: "Peers ({count})",
@@ -874,6 +902,20 @@ const ZH_MESSAGES: Messages = {
     copiedFallbackToast: "已复制恢复命令到剪贴板",
     copiedSessionToast: "已复制会话 ID 到剪贴板",
     openFailedToast: "打开原端失败",
+    workRecord: {
+      toggle: "工作记录",
+      liveLabel: "执行轨迹",
+      thinking: "思考过程",
+      toolCall: "工具调用",
+      toolResult: "工具返回",
+      loading: "正在从源会话日志加载工作记录...",
+      empty: "该回合源日志中无思考或工具调用记录。",
+      summary: "{steps} 步",
+      streamingThinking: "思考中...",
+      runningTool: "执行中...",
+      input: "输入参数",
+      output: "返回结果",
+    },
   },
   roster: {
     peersHeading: "节点 ({count})",

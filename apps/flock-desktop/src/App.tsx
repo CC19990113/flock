@@ -42,6 +42,7 @@ import type {
   ChatMessage,
   DeliveryRecord,
   HealthResponse,
+  LiveStreamState,
   PeerProfile,
   PeerStatusSummary,
   Room,
@@ -50,8 +51,133 @@ import type {
   SessionRef,
   StreamDeltaPayload,
   UpdateRoomRequest,
+  WorkRecordStep,
   WsUiEvent,
 } from "./types";
+
+function mergeStreamDelta(
+  prev: Record<string, LiveStreamState>,
+  delta: StreamDeltaPayload
+): Record<string, LiveStreamState> {
+  const roomId = delta.room_id?.trim();
+  if (!roomId) return prev;
+
+  const key = delta.message_id
+    ? `${delta.peer_id}:msg:${delta.message_id}`
+    : `${delta.peer_id}:${delta.session_id}`;
+  const now = Date.now();
+  const existing: LiveStreamState = prev[key] ?? {
+    key,
+    peer_id: delta.peer_id,
+    session_id: delta.session_id,
+    room_id: roomId,
+    message_id: delta.message_id ?? null,
+    text: "",
+    steps: [],
+    updated_at: now,
+  };
+
+  const kind = delta.kind ?? "text";
+  let nextText = existing.text;
+  const nextSteps = [...existing.steps];
+
+  if (kind === "text") {
+    nextText += delta.delta;
+  } else if (kind === "thinking") {
+    if (delta.delta) {
+      const last = nextSteps[nextSteps.length - 1];
+      if (last && last.kind === "thinking") {
+        nextSteps[nextSteps.length - 1] = {
+          ...last,
+          text: (last.text ?? "") + delta.delta,
+          time: now,
+        };
+      } else {
+        nextSteps.push({
+          seq: nextSteps.length + 1,
+          time: now,
+          kind: "thinking",
+          text: delta.delta,
+        });
+      }
+    }
+  } else if (kind === "tool_call") {
+    const callId = delta.call_id ?? null;
+    const matchIdx =
+      callId !== null
+        ? nextSteps.findIndex((s) => s.kind === "tool_call" && s.call_id === callId)
+        : -1;
+    if (matchIdx !== -1) {
+      const target = nextSteps[matchIdx];
+      nextSteps[matchIdx] = {
+        ...target,
+        tool_name: delta.tool_name || target.tool_name,
+        tool_input: delta.tool_input
+          ? (target.tool_input ?? "") + delta.tool_input
+          : target.tool_input,
+        time: now,
+      };
+    } else {
+      nextSteps.push({
+        seq: nextSteps.length + 1,
+        time: now,
+        kind: "tool_call",
+        call_id: callId,
+        tool_name: delta.tool_name ?? "tool",
+        tool_input: delta.tool_input ?? null,
+      });
+    }
+  } else if (kind === "tool_result") {
+    const callId = delta.call_id ?? null;
+    let matchIdx =
+      callId !== null
+        ? nextSteps.findIndex((s) => s.kind === "tool_call" && s.call_id === callId)
+        : -1;
+    if (matchIdx === -1 && delta.tool_name) {
+      for (let i = nextSteps.length - 1; i >= 0; i--) {
+        if (
+          nextSteps[i].kind === "tool_call" &&
+          nextSteps[i].tool_name === delta.tool_name &&
+          nextSteps[i].tool_output == null
+        ) {
+          matchIdx = i;
+          break;
+        }
+      }
+    }
+    if (matchIdx !== -1) {
+      const target = nextSteps[matchIdx];
+      nextSteps[matchIdx] = {
+        ...target,
+        tool_output: delta.tool_output ?? target.tool_output ?? "",
+        is_error: delta.is_error ?? target.is_error,
+        time: now,
+      };
+    } else {
+      nextSteps.push({
+        seq: nextSteps.length + 1,
+        time: now,
+        kind: "tool_result",
+        call_id: callId,
+        tool_name: delta.tool_name ?? null,
+        tool_output: delta.tool_output ?? "",
+        is_error: delta.is_error ?? null,
+      });
+    }
+  }
+
+  return {
+    ...prev,
+    [key]: {
+      ...existing,
+      session_id: delta.session_id || existing.session_id,
+      room_id: roomId,
+      text: nextText,
+      steps: nextSteps,
+      updated_at: now,
+    },
+  };
+}
 
 type NavTab =
   | "rooms"
@@ -93,8 +219,11 @@ export const App: React.FC = () => {
   const [selectedRoomId, setSelectedRoomId] = useState<string>("");
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [deliveries, setDeliveries] = useState<DeliveryRecord[]>([]);
-  const [streamBuffers, setStreamBuffers] = useState<Record<string, StreamDeltaPayload>>({});
+  const [liveStreams, setLiveStreams] = useState<Record<string, LiveStreamState>>({});
+  const [recentWorkRecords, setRecentWorkRecords] = useState<Record<string, WorkRecordStep[]>>({});
   const [approvalAlerts, setApprovalAlerts] = useState<ApprovalBlockedPayload[]>([]);
+  const liveStreamsRef = useRef(liveStreams);
+  liveStreamsRef.current = liveStreams;
 
   const [togglingPause, setTogglingPause] = useState(false);
   const [sgSetup, setSgSetup] = useState<SessionGraphSetupResponse | null>(null);
@@ -272,14 +401,25 @@ export const App: React.FC = () => {
                 return next;
               });
               if (sess.run_state === "idle" || sess.run_state === "offline") {
-                const key = `${sess.peer_id}:${sess.session_id}`;
-                setStreamBuffers((prev) => {
-                  if (!(key in prev)) return prev;
-                  const next = { ...prev };
-                  delete next[key];
-                  return next;
+                setLiveStreams((prev) => {
+                  let changed = false;
+                  const next: Record<string, LiveStreamState> = {};
+                  for (const [k, s] of Object.entries(prev)) {
+                    if (s.peer_id === sess.peer_id && s.session_id === sess.session_id) {
+                      changed = true;
+                    } else {
+                      next[k] = s;
+                    }
+                  }
+                  return changed ? next : prev;
                 });
               }
+              setApprovalAlerts((prev) => {
+                const filtered = prev.filter(
+                  (a) => !(a.peer_id === sess.peer_id && a.session_id === sess.session_id)
+                );
+                return filtered.length === prev.length ? prev : filtered;
+              });
               break;
             }
             case "sessions_batch": {
@@ -288,20 +428,25 @@ export const App: React.FC = () => {
                 ...batch.sessions,
                 ...prev.filter((s) => s.peer_id !== batch.peer_id),
               ]);
-              setStreamBuffers((prev) => {
-                let changed = false;
-                const next = { ...prev };
-                for (const s of batch.sessions) {
-                  if (s.run_state === "idle" || s.run_state === "offline") {
-                    const key = `${s.peer_id}:${s.session_id}`;
-                    if (key in next) {
-                      delete next[key];
+              const inactiveIds = new Set(
+                batch.sessions
+                  .filter((s) => s.run_state === "idle" || s.run_state === "offline")
+                  .map((s) => s.session_id)
+              );
+              if (inactiveIds.size > 0) {
+                setLiveStreams((prev) => {
+                  let changed = false;
+                  const next: Record<string, LiveStreamState> = {};
+                  for (const [k, s] of Object.entries(prev)) {
+                    if (s.peer_id === batch.peer_id && inactiveIds.has(s.session_id)) {
                       changed = true;
+                    } else {
+                      next[k] = s;
                     }
                   }
-                }
-                return changed ? next : prev;
-              });
+                  return changed ? next : prev;
+                });
+              }
               break;
             }
             case "room_updated": {
@@ -333,12 +478,33 @@ export const App: React.FC = () => {
                 if (prev.some((m) => m.id === msg.id)) return prev;
                 return [...prev, msg];
               });
-              if (msg.from_session) {
-                const key = `${msg.from_peer}:${msg.from_session}`;
-                setStreamBuffers((prev) => {
-                  if (!(key in prev)) return prev;
+              const currentStreams = liveStreamsRef.current;
+              const matchedKeys: string[] = [];
+              let capturedSteps: WorkRecordStep[] = [];
+              for (const [k, s] of Object.entries(currentStreams)) {
+                if (s.room_id === msg.room_id && s.peer_id === msg.from_peer) {
+                  const sessionMatch =
+                    Boolean(msg.from_session) && s.session_id === msg.from_session;
+                  const replyMatch =
+                    Boolean(msg.reply_to) && s.message_id === msg.reply_to;
+                  if (sessionMatch || replyMatch) {
+                    matchedKeys.push(k);
+                    if (s.steps.length > capturedSteps.length) {
+                      capturedSteps = s.steps;
+                    }
+                  }
+                }
+              }
+              if (capturedSteps.length > 0) {
+                setRecentWorkRecords((prev) => ({
+                  ...prev,
+                  [msg.id]: capturedSteps,
+                }));
+              }
+              if (matchedKeys.length > 0) {
+                setLiveStreams((prev) => {
                   const next = { ...prev };
-                  delete next[key];
+                  for (const k of matchedKeys) delete next[k];
                   return next;
                 });
               }
@@ -374,20 +540,12 @@ export const App: React.FC = () => {
             }
             case "stream_delta": {
               const delta = parsed.payload;
-              const key = `${delta.peer_id}:${delta.session_id}`;
-              setStreamBuffers((prev) => {
-                const existing = prev[key];
-                return {
-                  ...prev,
-                  [key]: {
-                    ...delta,
-                    delta: (existing?.delta ?? "") + delta.delta,
-                  },
-                };
-              });
+              if (!delta.room_id?.trim()) break;
+              setLiveStreams((prev) => mergeStreamDelta(prev, delta));
               break;
             }
             case "approval_blocked": {
+              if (!parsed.payload.room_id?.trim()) break;
               setApprovalAlerts((prev) => [...prev.slice(-4), parsed.payload]);
               break;
             }
@@ -928,7 +1086,8 @@ export const App: React.FC = () => {
                 deliveries={deliveries}
                 peers={peers}
                 sessions={sessions}
-                streamBuffers={streamBuffers}
+                liveStreams={liveStreams}
+                recentWorkRecords={recentWorkRecords}
                 approvalAlerts={approvalAlerts}
                 paused={paused}
                 onUpdateRoom={handleUpdateRoom}

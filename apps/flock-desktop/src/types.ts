@@ -212,17 +212,65 @@ export interface UiSnapshotPayload {
   deliveries: DeliveryRecord[];
 }
 
+export type StreamDeltaKind =
+  | "text"
+  | "thinking"
+  | "tool_call"
+  | "tool_result"
+  | "status";
+
+export type WorkStepKind = "thinking" | "tool_call" | "tool_result" | "text";
+
+export interface WorkRecordStep {
+  seq: number;
+  time: number;
+  kind: WorkStepKind;
+  text?: string | null;
+  call_id?: string | null;
+  tool_name?: string | null;
+  tool_input?: string | null;
+  tool_output?: string | null;
+  is_error?: boolean | null;
+}
+
+export interface MessageWorkRecordResponse {
+  available: boolean;
+  source?: string | null;
+  session_id?: string | null;
+  turn?: number | null;
+  steps: WorkRecordStep[];
+  note?: string | null;
+}
+
 export interface StreamDeltaPayload {
   peer_id: string;
   session_id: string;
   room_id?: string | null;
   message_id?: string | null;
+  kind?: StreamDeltaKind;
   delta: string;
+  call_id?: string | null;
+  tool_name?: string | null;
+  tool_input?: string | null;
+  tool_output?: string | null;
+  is_error?: boolean | null;
+}
+
+export interface LiveStreamState {
+  key: string;
+  peer_id: string;
+  session_id: string;
+  room_id: string;
+  message_id?: string | null;
+  text: string;
+  steps: WorkRecordStep[];
+  updated_at: number;
 }
 
 export interface ApprovalBlockedPayload {
   peer_id: string;
   session_id: string;
+  room_id?: string | null;
   reason: string;
   request_id?: string | null;
 }

@@ -19,6 +19,7 @@ import {
 } from "../harnesses";
 import { SelectDropdown } from "./Dropdown";
 import { PeerAvatar } from "./PeerAvatar";
+import { WorkRecordPanel } from "./WorkRecordPanel";
 import { usePreferences } from "../PreferencesContext";
 import { fmt } from "../i18n";
 import type {
@@ -26,12 +27,13 @@ import type {
   ChatMessage,
   DeliveryRecord,
   DeliveryStatus,
+  LiveStreamState,
   MessageSearchHit,
   PeerStatusSummary,
   Room,
   SessionRef,
-  StreamDeltaPayload,
   UpdateRoomRequest,
+  WorkRecordStep,
 } from "../types";
 
 interface OpenInHarnessResult {
@@ -82,7 +84,8 @@ interface RoomsViewProps {
   deliveries: DeliveryRecord[];
   peers: PeerStatusSummary[];
   sessions: SessionRef[];
-  streamBuffers: Record<string, StreamDeltaPayload>;
+  liveStreams: Record<string, LiveStreamState>;
+  recentWorkRecords: Record<string, WorkRecordStep[]>;
   approvalAlerts: ApprovalBlockedPayload[];
   paused: boolean;
   onUpdateRoom: (id: string, body: UpdateRoomRequest) => Promise<void>;
@@ -108,7 +111,8 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
   deliveries,
   peers,
   sessions,
-  streamBuffers,
+  liveStreams,
+  recentWorkRecords,
   approvalAlerts,
   paused,
   onUpdateRoom,
@@ -191,10 +195,17 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
 
   const activeStreams = useMemo(
     () =>
-      Object.values(streamBuffers).filter(
-        (s) => s.delta.length > 0 && (!s.room_id || s.room_id === selectedRoomId)
+      Object.values(liveStreams).filter(
+        (s) =>
+          s.room_id === selectedRoomId &&
+          (s.text.length > 0 || s.steps.length > 0)
       ),
-    [streamBuffers, selectedRoomId]
+    [liveStreams, selectedRoomId]
+  );
+
+  const roomApprovalAlerts = useMemo(
+    () => approvalAlerts.filter((a) => a.room_id === selectedRoomId),
+    [approvalAlerts, selectedRoomId]
   );
 
   useEffect(() => {
@@ -660,17 +671,17 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
           </div>
         )}
 
-        {approvalAlerts.length > 0 && (
+        {roomApprovalAlerts.length > 0 && (
           <div className="banner offline">
             <div className="banner-left">
               <AlertTriangle size={15} />
               <span>
                 <strong>{t.rooms.approvalBlocked}</strong>{" "}
-                {approvalAlerts[approvalAlerts.length - 1].peer_id} (
+                {roomApprovalAlerts[roomApprovalAlerts.length - 1].peer_id} (
                 <span className="mono">
-                  {approvalAlerts[approvalAlerts.length - 1].session_id}
+                  {roomApprovalAlerts[roomApprovalAlerts.length - 1].session_id}
                 </span>
-                ) — {approvalAlerts[approvalAlerts.length - 1].reason}
+                ) — {roomApprovalAlerts[roomApprovalAlerts.length - 1].reason}
               </span>
             </div>
           </div>
@@ -760,6 +771,15 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
                           </div>
                         </div>
 
+                        {!isHuman && msg.from_session && (
+                          <WorkRecordPanel
+                            roomId={selectedRoomId}
+                            messageId={msg.id}
+                            streaming={false}
+                            steps={recentWorkRecords[msg.id]}
+                          />
+                        )}
+
                         <div className="msg-body">{msg.content}</div>
 
                         {msgDeliveries.length > 0 && (
@@ -794,7 +814,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
                 const streamKind = resolvePeerHarnessKind(stream.peer_id, peers);
                 return (
                   <article
-                    key={`${stream.peer_id}:${stream.session_id}`}
+                    key={stream.key}
                     className="msg-card streaming"
                   >
                     <div className="msg-card-row">
@@ -807,7 +827,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
                       <div className="msg-card-main">
                         <div className="msg-head">
                           <div className="msg-sender">
-                            <span>{stream.peer_id}</span>
+                            <span>@{stream.peer_id}</span>
                             <button
                               type="button"
                               className="pill accent mono msg-session-copy-pill"
@@ -836,7 +856,19 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
                             </button>
                           </div>
                         </div>
-                        <div className="msg-body">{stream.delta}</div>
+                        {stream.steps.length > 0 && (
+                          <WorkRecordPanel
+                            roomId={selectedRoomId}
+                            streaming={true}
+                            steps={stream.steps}
+                          />
+                        )}
+                        {stream.text.length > 0 && (
+                          <div className="msg-body">
+                            {stream.text}
+                            <span className="stream-cursor" aria-hidden="true" />
+                          </div>
+                        )}
                       </div>
                     </div>
                   </article>

@@ -7,6 +7,7 @@ import type {
   HarnessTarget,
   HealthResponse,
   MessageSearchHit,
+  MessageWorkRecordResponse,
   PeerProfile,
   PeerStatusSummary,
   Room,
@@ -186,6 +187,10 @@ export const api = {
     unwrapList<ChatMessage>(
       await request<unknown>(`/api/v1/rooms/${encodeURIComponent(roomId)}/messages`),
       "messages"
+    ),
+  getMessageWorkRecord: (roomId: string, messageId: string) =>
+    request<MessageWorkRecordResponse>(
+      `/api/v1/rooms/${encodeURIComponent(roomId)}/messages/${encodeURIComponent(messageId)}/work-record`
     ),
   searchMessages: async (
     query: string,
