@@ -496,6 +496,11 @@ export const App: React.FC = () => {
     [deliveries]
   );
 
+  const activeRoomsCount = useMemo(
+    () => rooms.filter((r) => !r.archived).length,
+    [rooms]
+  );
+
   const handleTogglePause = async () => {
     setTogglingPause(true);
     try {
@@ -613,7 +618,9 @@ export const App: React.FC = () => {
               <MessageSquare size={15} />
               {t.app.tabs.rooms.nav}
             </span>
-            <span className="nav-badge">{rooms.length}</span>
+            {activeRoomsCount > 0 && (
+              <span className="nav-badge">{activeRoomsCount}</span>
+            )}
           </button>
 
           <button
