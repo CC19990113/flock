@@ -1,7 +1,9 @@
 use flock_installer::{
-    FLOCK_BLOCK_END, FLOCK_BLOCK_START, HarnessTarget, InstallerPaths, apply_with_paths,
-    build_patched_cordis_bytes, detect_with_paths, doctor_with_paths, has_flock_block,
-    rollback_with_paths, verify_zero_interference,
+    FLOCK_BLOCK_END, FLOCK_BLOCK_START, HARNESS_REGISTRY, HarnessTarget, InstallerPaths,
+    apply_with_paths, build_patched_cordis_bytes, build_patched_json_bytes,
+    build_patched_toml_bytes, detect_with_paths, doctor_with_paths, has_flock_block,
+    rollback_with_paths, verify_json_zero_interference, verify_toml_zero_interference,
+    verify_zero_interference,
 };
 use std::collections::BTreeSet;
 use std::fs;
@@ -329,14 +331,15 @@ fn detect_all_and_doctor_in_sandbox() {
 
     let initial = detect_with_paths(&paths).unwrap();
     assert_eq!(initial.len(), 6);
+    assert!(initial.iter().all(|d| !d.phase2), "all 6 harnesses must have phase2=false");
     let agy = initial.iter().find(|d| d.id == "antigravity").unwrap();
-    assert!(agy.installed && !agy.applied && !agy.phase2);
+    assert!(agy.installed && !agy.applied);
     let dsh = initial.iter().find(|d| d.id == "dsh_desktop").unwrap();
-    assert!(dsh.installed && !dsh.applied && !dsh.phase2);
+    assert!(dsh.installed && !dsh.applied);
     let claude = initial.iter().find(|d| d.id == "claude").unwrap();
-    assert!(claude.installed && !claude.applied && claude.phase2);
+    assert!(claude.installed && !claude.applied);
     let codex = initial.iter().find(|d| d.id == "codex").unwrap();
-    assert!(!codex.installed && codex.phase2);
+    assert!(!codex.installed && !codex.applied);
 
     let res = apply_with_paths(&paths, HarnessTarget::All, false).unwrap();
     assert!(res.changed);
@@ -345,6 +348,8 @@ fn detect_all_and_doctor_in_sandbox() {
     let after = detect_with_paths(&paths).unwrap();
     assert!(after.iter().find(|d| d.id == "antigravity").unwrap().applied);
     assert!(after.iter().find(|d| d.id == "dsh_desktop").unwrap().applied);
+    assert!(after.iter().find(|d| d.id == "claude").unwrap().applied);
+    assert!(!after.iter().find(|d| d.id == "codex").unwrap().applied);
 
     let report = doctor_with_paths(&paths).unwrap();
     assert!(
@@ -357,6 +362,7 @@ fn detect_all_and_doctor_in_sandbox() {
     let rolled = detect_with_paths(&paths).unwrap();
     assert!(!rolled.iter().find(|d| d.id == "antigravity").unwrap().applied);
     assert!(!rolled.iter().find(|d| d.id == "dsh_desktop").unwrap().applied);
+    assert!(!rolled.iter().find(|d| d.id == "claude").unwrap().applied);
 }
 
 #[test]
@@ -452,4 +458,653 @@ fn doctor_reports_unbuilt_dsh_adapter_when_lib_host_missing() {
         .find(|c| c.name == "dsh_symlink")
         .unwrap();
     assert!(!dsh_check.ok, "expected doctor to flag missing lib/host.js");
+}
+
+#[test]
+fn claude_code_apply_idempotent_reapply_dry_run_and_byte_exact_rollback() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let flock_home = tmp.path().join("flock");
+    let repo = tmp.path().join("repo");
+    setup_sandbox_repo(&repo, true);
+    fs::create_dir_all(&home).unwrap();
+
+    // Realistic ~/.claude.json with specific key order & custom formatting (4-space indent, no trailing newline)
+    let original_claude_json = br#"{
+    "theme": "dark",
+    "numStartups": 42,
+    "mcpServers": {
+        "codegraph": {
+            "type": "stdio",
+            "command": "codegraph-mcp",
+            "args": ["--serve"]
+        }
+    },
+    "userID": "user-123"
+}"#;
+    let claude_path = home.join(".claude.json");
+    fs::write(&claude_path, original_claude_json).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&claude_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let paths = InstallerPaths::for_sandbox(
+        home,
+        flock_home.clone(),
+        tmp.path().join("dsh"),
+        tmp.path().join("gemini"),
+        repo,
+    );
+
+    // Dry-run does not mutate disk or create auth.token
+    let dry = apply_with_paths(&paths, HarnessTarget::ClaudeCode, true).unwrap();
+    assert!(dry.dry_run && dry.changed);
+    assert!(dry.diff_preview.contains("flock"));
+    assert_eq!(fs::read(&claude_path).unwrap(), original_claude_json);
+    assert!(!flock_home.join("auth.token").exists());
+
+    // Real apply
+    let applied = apply_with_paths(&paths, HarnessTarget::ClaudeCode, false).unwrap();
+    assert!(!applied.dry_run && applied.changed);
+    assert!(applied.backup_path.is_some());
+
+    let token = fs::read_to_string(flock_home.join("auth.token"))
+        .unwrap()
+        .trim()
+        .to_string();
+    assert_eq!(token.len(), 64);
+
+    let patched_bytes = fs::read(&claude_path).unwrap();
+    verify_json_zero_interference(
+        original_claude_json,
+        &patched_bytes,
+        &["mcpServers", "flock"],
+    )
+    .unwrap();
+
+    let patched_val: serde_json::Value = serde_json::from_slice(&patched_bytes).unwrap();
+    let keys: Vec<&str> = patched_val
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(keys, vec!["theme", "numStartups", "mcpServers", "userID"]);
+    assert_eq!(
+        patched_val["mcpServers"]["flock"]["type"].as_str(),
+        Some("http")
+    );
+    assert_eq!(
+        patched_val["mcpServers"]["flock"]["url"].as_str(),
+        Some(format!("http://127.0.0.1:47200/mcp?peer=claude&token={token}").as_str())
+    );
+    assert_eq!(
+        patched_val["mcpServers"]["codegraph"]["command"].as_str(),
+        Some("codegraph-mcp")
+    );
+
+    // Idempotent re-apply
+    let reapply = apply_with_paths(&paths, HarnessTarget::ClaudeCode, false).unwrap();
+    assert!(!reapply.changed);
+    assert_eq!(fs::read(&claude_path).unwrap(), patched_bytes);
+
+    // Detection & Doctor
+    let dets = detect_with_paths(&paths).unwrap();
+    let claude_det = dets.iter().find(|d| d.id == "claude").unwrap();
+    assert!(claude_det.installed && claude_det.applied && !claude_det.phase2);
+    let report = doctor_with_paths(&paths).unwrap();
+    assert!(
+        report.checks.iter().all(|c| c.ok),
+        "doctor failed: {:?}",
+        report.checks
+    );
+
+    // Rollback restores EXACT original bytes (including 4-space indent and no trailing newline) + mode
+    let rolled = rollback_with_paths(&paths, HarnessTarget::ClaudeCode, false).unwrap();
+    assert!(rolled.changed);
+    assert_eq!(fs::read(&claude_path).unwrap(), original_claude_json);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&claude_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+}
+
+#[test]
+fn codex_toml_preserves_comments_whitespace_and_post_apply_user_edits() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let flock_home = tmp.path().join("flock");
+    let repo = tmp.path().join("repo");
+    setup_sandbox_repo(&repo, true);
+
+    let codex_dir = home.join(".codex");
+    fs::create_dir_all(&codex_dir).unwrap();
+    let original_toml = r#"# Codex user configuration — DO NOT TOUCH
+model = "o3" # favorite model
+model_reasoning_effort = "high"
+
+# Existing MCP server with custom comments
+[mcp_servers.node_repl]
+command = "node"
+args = ["--experimental-repl"]
+
+# Provider table must stay byte-identical
+[model_providers.custom]
+name = "Custom"
+base_url = "https://example.invalid/v1"
+"#;
+    let codex_path = codex_dir.join("config.toml");
+    fs::write(&codex_path, original_toml).unwrap();
+
+    let paths = InstallerPaths::for_sandbox(
+        home,
+        flock_home.clone(),
+        tmp.path().join("dsh"),
+        tmp.path().join("gemini"),
+        repo,
+    );
+
+    // Dry-run leaves file untouched
+    let dry = apply_with_paths(&paths, HarnessTarget::Codex, true).unwrap();
+    assert!(dry.dry_run && dry.changed);
+    assert!(dry.diff_preview.contains("[mcp_servers.flock]"));
+    assert_eq!(fs::read_to_string(&codex_path).unwrap(), original_toml);
+
+    // Apply
+    let applied = apply_with_paths(&paths, HarnessTarget::Codex, false).unwrap();
+    assert!(applied.changed);
+    let token = fs::read_to_string(flock_home.join("auth.token"))
+        .unwrap()
+        .trim()
+        .to_string();
+
+    let patched_str = fs::read_to_string(&codex_path).unwrap();
+    assert!(patched_str.contains("# Codex user configuration — DO NOT TOUCH"));
+    assert!(patched_str.contains("model = \"o3\" # favorite model"));
+    assert!(patched_str.contains("# Existing MCP server with custom comments"));
+    assert!(patched_str.contains("# Provider table must stay byte-identical"));
+    assert!(patched_str.contains("[mcp_servers.flock]"));
+    assert!(patched_str.contains(&format!(
+        "url = \"http://127.0.0.1:47200/mcp?peer=codex&token={token}\""
+    )));
+    verify_toml_zero_interference(
+        original_toml.as_bytes(),
+        patched_str.as_bytes(),
+        &["mcp_servers", "flock"],
+    )
+    .unwrap();
+
+    // Idempotent re-apply
+    let reapply = apply_with_paths(&paths, HarnessTarget::Codex, false).unwrap();
+    assert!(!reapply.changed);
+    assert_eq!(fs::read_to_string(&codex_path).unwrap(), patched_str);
+
+    // Rollback (untouched since apply) restores exact original bytes!
+    let rolled = rollback_with_paths(&paths, HarnessTarget::Codex, false).unwrap();
+    assert!(rolled.changed);
+    assert_eq!(fs::read_to_string(&codex_path).unwrap(), original_toml);
+
+    // Now re-apply, then simulate user editing config.toml AFTER apply!
+    apply_with_paths(&paths, HarnessTarget::Codex, false).unwrap();
+    let after_apply = fs::read_to_string(&codex_path).unwrap();
+    let user_edited = format!(
+        "{}\n# Post-apply user server\n[mcp_servers.user_tool]\ncommand = \"my-tool\"\n",
+        after_apply.replace("model = \"o3\"", "model = \"o4-mini\"")
+    );
+    fs::write(&codex_path, &user_edited).unwrap();
+
+    // Rollback must NOT clobber post-apply user edits; only [mcp_servers.flock] is removed!
+    rollback_with_paths(&paths, HarnessTarget::Codex, false).unwrap();
+    let after_rb = fs::read_to_string(&codex_path).unwrap();
+    assert!(!after_rb.contains("mcp_servers.flock"));
+    assert!(after_rb.contains("model = \"o4-mini\" # favorite model"));
+    assert!(after_rb.contains("# Post-apply user server"));
+    assert!(after_rb.contains("[mcp_servers.user_tool]"));
+    assert!(after_rb.contains("command = \"my-tool\""));
+}
+
+#[test]
+fn opencode_apply_rollback_and_jsonc_non_interference() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let flock_home = tmp.path().join("flock");
+    let repo = tmp.path().join("repo");
+    setup_sandbox_repo(&repo, true);
+
+    let oc_dir = home.join(".config").join("opencode");
+    fs::create_dir_all(&oc_dir).unwrap();
+
+    // Case 1: opencode.jsonc with comments exists, opencode.json does NOT exist.
+    // Flock must NEVER strip comments from opencode.jsonc; instead it creates opencode.json.
+    let jsonc_content = b"{\n  // user comment in jsonc\n  \"$schema\": \"https://opencode.ai/config.json\"\n}\n";
+    let jsonc_path = oc_dir.join("opencode.jsonc");
+    let json_path = oc_dir.join("opencode.json");
+    fs::write(&jsonc_path, jsonc_content).unwrap();
+
+    let paths = InstallerPaths::for_sandbox(
+        home,
+        flock_home.clone(),
+        tmp.path().join("dsh"),
+        tmp.path().join("gemini"),
+        repo,
+    );
+
+    let applied = apply_with_paths(&paths, HarnessTarget::OpenCode, false).unwrap();
+    assert!(applied.changed);
+    assert!(json_path.is_file());
+    assert_eq!(fs::read(&jsonc_path).unwrap(), jsonc_content);
+
+    let token = fs::read_to_string(flock_home.join("auth.token"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let oc_val: serde_json::Value =
+        serde_json::from_slice(&fs::read(&json_path).unwrap()).unwrap();
+    assert_eq!(oc_val["mcp"]["flock"]["type"].as_str(), Some("remote"));
+    assert_eq!(oc_val["mcp"]["flock"]["enabled"].as_bool(), Some(true));
+    assert_eq!(
+        oc_val["mcp"]["flock"]["url"].as_str(),
+        Some(format!("http://127.0.0.1:47200/mcp?peer=opencode&token={token}").as_str())
+    );
+
+    // Rollback deletes the newly created opencode.json and keeps opencode.jsonc untouched!
+    let rolled = rollback_with_paths(&paths, HarnessTarget::OpenCode, false).unwrap();
+    assert!(rolled.changed);
+    assert!(!json_path.exists());
+    assert_eq!(fs::read(&jsonc_path).unwrap(), jsonc_content);
+
+    // Case 2: existing opencode.json with provider config
+    let existing_oc = br#"{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "my-provider": { "name": "Demo" }
+  }
+}
+"#;
+    fs::write(&json_path, existing_oc).unwrap();
+    apply_with_paths(&paths, HarnessTarget::OpenCode, false).unwrap();
+    let patched = fs::read(&json_path).unwrap();
+    verify_json_zero_interference(existing_oc, &patched, &["mcp", "flock"]).unwrap();
+
+    rollback_with_paths(&paths, HarnessTarget::OpenCode, false).unwrap();
+    assert_eq!(fs::read(&json_path).unwrap(), existing_oc);
+}
+
+#[test]
+fn gemini_cli_targets_settings_json_never_antigravity_config_and_handles_new_file_rollback() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let flock_home = tmp.path().join("flock");
+    let gemini_home = tmp.path().join("gemini");
+    let repo = tmp.path().join("repo");
+    setup_sandbox_repo(&repo, true);
+
+    // Pre-populate Antigravity's ~/.gemini/config/config.json — MUST NEVER BE TOUCHED!
+    let agy_cfg_dir = gemini_home.join("config");
+    fs::create_dir_all(&agy_cfg_dir).unwrap();
+    let agy_cfg_bytes = br#"{"antigravityOnly":true,"doNotTouch":"redline"}"#;
+    let agy_cfg_path = agy_cfg_dir.join("config.json");
+    fs::write(&agy_cfg_path, agy_cfg_bytes).unwrap();
+
+    let paths = InstallerPaths::for_sandbox(
+        home,
+        flock_home.clone(),
+        tmp.path().join("dsh"),
+        gemini_home.clone(),
+        repo,
+    );
+
+    // Apply Gemini CLI when ~/.gemini/settings.json does NOT exist yet
+    let settings_path = gemini_home.join("settings.json");
+    assert!(!settings_path.exists());
+    let applied = apply_with_paths(&paths, HarnessTarget::GeminiCli, false).unwrap();
+    assert!(applied.changed);
+    assert!(settings_path.is_file());
+    assert_eq!(fs::read(&agy_cfg_path).unwrap(), agy_cfg_bytes);
+
+    let token = fs::read_to_string(flock_home.join("auth.token"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let val: serde_json::Value = serde_json::from_slice(&fs::read(&settings_path).unwrap()).unwrap();
+    assert_eq!(
+        val["mcpServers"]["flock"]["httpUrl"].as_str(),
+        Some(format!("http://127.0.0.1:47200/mcp?peer=gemini&token={token}").as_str())
+    );
+
+    // Rollback deletes newly created settings.json when user made no other edits
+    rollback_with_paths(&paths, HarnessTarget::GeminiCli, false).unwrap();
+    assert!(!settings_path.exists());
+    assert_eq!(fs::read(&agy_cfg_path).unwrap(), agy_cfg_bytes);
+
+    // Re-apply, then user adds their own setting to the newly created settings.json
+    apply_with_paths(&paths, HarnessTarget::GeminiCli, false).unwrap();
+    let mut cur: serde_json::Value =
+        serde_json::from_slice(&fs::read(&settings_path).unwrap()).unwrap();
+    cur.as_object_mut()
+        .unwrap()
+        .insert("theme".to_string(), serde_json::json!("GitHub"));
+    fs::write(&settings_path, serde_json::to_vec_pretty(&cur).unwrap()).unwrap();
+
+    // Rollback must remove ONLY mcpServers.flock and keep user's "theme" setting (NOT delete the file!)
+    rollback_with_paths(&paths, HarnessTarget::GeminiCli, false).unwrap();
+    assert!(settings_path.is_file());
+    let after_rb: serde_json::Value =
+        serde_json::from_slice(&fs::read(&settings_path).unwrap()).unwrap();
+    assert_eq!(after_rb["theme"].as_str(), Some("GitHub"));
+    assert!(after_rb.get("mcpServers").is_none());
+    assert_eq!(fs::read(&agy_cfg_path).unwrap(), agy_cfg_bytes);
+}
+
+#[test]
+fn json_and_toml_zero_interference_guards_reject_tampered_writes() {
+    // 1. JSON guard tests
+    let orig_json = br#"{
+  "z_first": 1,
+  "a_second": "keep",
+  "mcpServers": {
+    "existing": { "command": "node" }
+  }
+}
+"#;
+    let valid_json = build_patched_json_bytes(
+        orig_json,
+        &["mcpServers", "flock"],
+        serde_json::json!({"type": "http", "url": "http://127.0.0.1:47200/mcp?peer=claude&token=abc"}),
+    )
+    .unwrap();
+    verify_json_zero_interference(orig_json, &valid_json, &["mcpServers", "flock"]).unwrap();
+
+    // Tamper 1: mutate unrelated key
+    let tampered_val = String::from_utf8(valid_json.clone())
+        .unwrap()
+        .replace("\"keep\"", "\"mutated\"");
+    assert!(
+        verify_json_zero_interference(orig_json, tampered_val.as_bytes(), &["mcpServers", "flock"])
+            .is_err()
+    );
+
+    // Tamper 2: inject unauthorized sibling MCP server
+    let tampered_sibling = br#"{
+  "z_first": 1,
+  "a_second": "keep",
+  "mcpServers": {
+    "existing": { "command": "node" },
+    "flock": { "type": "http", "url": "http://127.0.0.1:47200/mcp?peer=claude&token=abc" },
+    "rogue": { "command": "evil" }
+  }
+}
+"#;
+    assert!(
+        verify_json_zero_interference(orig_json, tampered_sibling, &["mcpServers", "flock"])
+            .is_err()
+    );
+
+    // Tamper 3: reorder unrelated top-level keys (preserve_order violation)
+    let reordered_json = br#"{
+  "a_second": "keep",
+  "z_first": 1,
+  "mcpServers": {
+    "existing": { "command": "node" },
+    "flock": { "type": "http", "url": "http://127.0.0.1:47200/mcp?peer=claude&token=abc" }
+  }
+}
+"#;
+    assert!(
+        verify_json_zero_interference(orig_json, reordered_json, &["mcpServers", "flock"]).is_err()
+    );
+
+    // 2. TOML guard tests
+    let orig_toml = br#"# Important user header comment
+model = "o3"
+
+# Keep this comment too
+[mcp_servers.node_repl]
+command = "node"
+"#;
+    let valid_toml = build_patched_toml_bytes(
+        orig_toml,
+        &["mcp_servers", "flock"],
+        &[(
+            "url",
+            "http://127.0.0.1:47200/mcp?peer=codex&token=abc".to_string(),
+        )],
+    )
+    .unwrap();
+    verify_toml_zero_interference(orig_toml, &valid_toml, &["mcp_servers", "flock"]).unwrap();
+
+    // Tamper 1: mutate unrelated model key
+    let tampered_toml_model = String::from_utf8(valid_toml.clone())
+        .unwrap()
+        .replace("model = \"o3\"", "model = \"hacked\"");
+    assert!(
+        verify_toml_zero_interference(
+            orig_toml,
+            tampered_toml_model.as_bytes(),
+            &["mcp_servers", "flock"]
+        )
+        .is_err()
+    );
+
+    // Tamper 2: strip a user comment outside [mcp_servers.flock]
+    let stripped_comment = String::from_utf8(valid_toml.clone())
+        .unwrap()
+        .replace("# Important user header comment\n", "");
+    assert!(
+        verify_toml_zero_interference(
+            orig_toml,
+            stripped_comment.as_bytes(),
+            &["mcp_servers", "flock"]
+        )
+        .is_err()
+    );
+
+    // Tamper 3: add an unauthorized sibling table
+    let extra_table = format!(
+        "{}\n[mcp_servers.rogue]\ncommand = \"evil\"\n",
+        String::from_utf8(valid_toml).unwrap()
+    );
+    assert!(
+        verify_toml_zero_interference(
+            orig_toml,
+            extra_table.as_bytes(),
+            &["mcp_servers", "flock"]
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn v1_stash_backwards_compatibility_and_all_six_harnesses_token_wiring() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let flock_home = tmp.path().join("flock");
+    let dsh_home = tmp.path().join("dsh");
+    let gemini_home = tmp.path().join("gemini");
+    let repo = tmp.path().join("repo");
+    setup_sandbox_repo(&repo, true);
+
+    // Seed all 6 harnesses in sandbox
+    fs::create_dir_all(home.join(".claude")).unwrap();
+    fs::create_dir_all(home.join(".codex")).unwrap();
+    fs::create_dir_all(home.join(".config").join("opencode")).unwrap();
+    fs::create_dir_all(gemini_home.join("antigravity-cli")).unwrap();
+    fs::create_dir_all(dsh_home.join("profiles").join("desktop")).unwrap();
+    fs::write(
+        dsh_home.join("profiles").join("desktop").join("cordis.patch.yml"),
+        REALISTIC_MAGPIE_CORDIS_PATCH.as_bytes(),
+    )
+    .unwrap();
+
+    // Seed a legacy v1 stash.json (without config_harnesses) AND a pre-existing auth.token
+    fs::create_dir_all(&flock_home).unwrap();
+    let v1_stash = r#"{
+  "version": 1,
+  "antigravity": null,
+  "dsh_desktop": null
+}
+"#;
+    fs::write(flock_home.join("stash.json"), v1_stash).unwrap();
+    let known_token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    fs::write(flock_home.join("auth.token"), format!("{known_token}\n")).unwrap();
+
+    let paths = InstallerPaths::for_sandbox(
+        home.clone(),
+        flock_home.clone(),
+        dsh_home,
+        gemini_home.clone(),
+        repo,
+    );
+
+    assert_eq!(HARNESS_REGISTRY.len(), 6);
+
+    // Apply all 6 detected harnesses at once
+    let res = apply_with_paths(&paths, HarnessTarget::All, false).unwrap();
+    assert!(res.changed);
+
+    let dets = detect_with_paths(&paths).unwrap();
+    assert_eq!(dets.len(), 6);
+    for d in &dets {
+        assert!(d.installed, "expected {} installed", d.id);
+        assert!(d.applied, "expected {} applied", d.id);
+        assert!(!d.phase2, "expected {} phase2=false", d.id);
+    }
+
+    // Verify known_token was wired into every MCP config
+    assert!(
+        fs::read_to_string(home.join(".claude.json"))
+            .unwrap()
+            .contains(&format!("peer=claude&token={known_token}"))
+    );
+    assert!(
+        fs::read_to_string(home.join(".codex").join("config.toml"))
+            .unwrap()
+            .contains(&format!("peer=codex&token={known_token}"))
+    );
+    assert!(
+        fs::read_to_string(home.join(".config").join("opencode").join("opencode.json"))
+            .unwrap()
+            .contains(&format!("peer=opencode&token={known_token}"))
+    );
+    assert!(
+        fs::read_to_string(gemini_home.join("settings.json"))
+            .unwrap()
+            .contains(&format!("peer=gemini&token={known_token}"))
+    );
+
+    // Doctor must pass across all 6 harnesses
+    let report = doctor_with_paths(&paths).unwrap();
+    assert!(
+        report.checks.iter().all(|c| c.ok),
+        "expected all doctor checks ok, got: {:?}",
+        report.checks
+    );
+    for expected_check in [
+        "antigravity_plugin",
+        "dsh_symlink",
+        "dsh_cordis_patch",
+        "claude_config",
+        "codex_config",
+        "opencode_config",
+        "gemini_config",
+        "stash_state",
+        "auth_token",
+    ] {
+        assert!(
+            report.checks.iter().any(|c| c.name == expected_check),
+            "missing doctor check {expected_check}"
+        );
+    }
+
+    // Rollback all 6 cleanly
+    let rb = rollback_with_paths(&paths, HarnessTarget::All, false).unwrap();
+    assert!(rb.changed);
+    let after_rb = detect_with_paths(&paths).unwrap();
+    for d in &after_rb {
+        assert!(!d.applied, "expected {} rolled back", d.id);
+    }
+}
+
+#[test]
+fn edge_cases_toml_no_trailing_newline_token_rotation_and_json_post_apply_user_edits() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let flock_home = tmp.path().join("flock");
+    let repo = tmp.path().join("repo");
+    setup_sandbox_repo(&repo, true);
+
+    // 1. Codex config.toml with inline comment, NO [mcp_servers], NO trailing newline
+    let codex_dir = home.join(".codex");
+    fs::create_dir_all(&codex_dir).unwrap();
+    let codex_path = codex_dir.join("config.toml");
+    let orig_codex = b"# top\nmodel = \"o3\" # inline keep";
+    fs::write(&codex_path, orig_codex).unwrap();
+
+    // 2. Claude config with existing unrelated key
+    let claude_path = home.join(".claude.json");
+    let orig_claude = br#"{"theme":"light","userID":"u1"}"#;
+    fs::write(&claude_path, orig_claude).unwrap();
+
+    fs::create_dir_all(&flock_home).unwrap();
+    let tok1 = "1111111111111111111111111111111111111111111111111111111111111111";
+    let tok2 = "2222222222222222222222222222222222222222222222222222222222222222";
+    fs::write(flock_home.join("auth.token"), format!("{tok1}\n")).unwrap();
+
+    let paths = InstallerPaths::for_sandbox(
+        home,
+        flock_home.clone(),
+        tmp.path().join("dsh"),
+        tmp.path().join("gemini"),
+        repo,
+    );
+
+    // Apply both with tok1
+    apply_with_paths(&paths, HarnessTarget::Codex, false).unwrap();
+    apply_with_paths(&paths, HarnessTarget::ClaudeCode, false).unwrap();
+
+    let codex_v1 = fs::read_to_string(&codex_path).unwrap();
+    assert!(codex_v1.contains("# top"));
+    assert!(codex_v1.contains("model = \"o3\" # inline keep"));
+    assert!(codex_v1.contains(&format!("token={tok1}")));
+
+    // Rotate auth.token -> tok2 and re-apply both (in-place update)
+    fs::write(flock_home.join("auth.token"), format!("{tok2}\n")).unwrap();
+    let codex_rot = apply_with_paths(&paths, HarnessTarget::Codex, false).unwrap();
+    assert!(codex_rot.changed);
+    let claude_rot = apply_with_paths(&paths, HarnessTarget::ClaudeCode, false).unwrap();
+    assert!(claude_rot.changed);
+
+    let codex_v2 = fs::read_to_string(&codex_path).unwrap();
+    assert!(codex_v2.contains("model = \"o3\" # inline keep"));
+    assert!(codex_v2.contains(&format!("token={tok2}")));
+    assert!(!codex_v2.contains(tok1));
+
+    let claude_v2 = fs::read_to_string(&claude_path).unwrap();
+    assert!(claude_v2.contains(&format!("token={tok2}")));
+    assert!(!claude_v2.contains(tok1));
+
+    // Codex untouched outside flock -> rollback restores exact original bytes (no trailing newline!)
+    rollback_with_paths(&paths, HarnessTarget::Codex, false).unwrap();
+    assert_eq!(fs::read(&codex_path).unwrap(), orig_codex);
+
+    // Claude edited by user AFTER apply -> rollback removes ONLY mcpServers.flock, preserving user edits!
+    let mut claude_val: serde_json::Value =
+        serde_json::from_slice(&fs::read(&claude_path).unwrap()).unwrap();
+    claude_val["theme"] = serde_json::json!("dark");
+    claude_val["mcpServers"]["userServer"] = serde_json::json!({"command": "uvx"});
+    fs::write(&claude_path, serde_json::to_vec_pretty(&claude_val).unwrap()).unwrap();
+
+    rollback_with_paths(&paths, HarnessTarget::ClaudeCode, false).unwrap();
+    let claude_after_rb: serde_json::Value =
+        serde_json::from_slice(&fs::read(&claude_path).unwrap()).unwrap();
+    assert_eq!(claude_after_rb["theme"].as_str(), Some("dark"));
+    assert_eq!(
+        claude_after_rb["mcpServers"]["userServer"]["command"].as_str(),
+        Some("uvx")
+    );
+    assert!(claude_after_rb["mcpServers"].get("flock").is_none());
 }
