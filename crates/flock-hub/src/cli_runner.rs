@@ -358,6 +358,10 @@ impl CliRunner {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(windows)]
+        {
+            cmd.creation_flags(0x0800_0000);
+        }
 
         if let Some(cwd) = req.mode.cwd() {
             let cwd_path = Path::new(cwd);
@@ -698,20 +702,34 @@ fn find_binary_in_search_paths(binary_name: &str) -> Option<PathBuf> {
         candidates.extend(std::env::split_paths(&path_var));
     }
 
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        candidates.push(home.join(".local").join("bin"));
-    }
-    candidates.push(PathBuf::from("/usr/local/bin"));
-    candidates.push(PathBuf::from("/opt/homebrew/bin"));
+    let home = flock_core::paths::user_home_dir();
+    candidates.extend(flock_core::paths::extra_cli_bin_dirs(&home));
 
+    find_binary_in_dirs(binary_name, &candidates, cfg!(windows))
+}
+
+fn find_binary_in_dirs(
+    binary_name: &str,
+    dirs: &[PathBuf],
+    windows_mode: bool,
+) -> Option<PathBuf> {
     let mut seen = HashSet::new();
-    for dir in candidates {
+    for dir in dirs {
         if !seen.insert(dir.clone()) {
             continue;
         }
-        let full = dir.join(binary_name);
-        if is_executable_file(&full) {
-            return Some(full);
+        if windows_mode {
+            for ext in [".exe", ".cmd", ".bat", ".com"] {
+                let candidate = dir.join(format!("{binary_name}{ext}"));
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        } else {
+            let full = dir.join(binary_name);
+            if is_executable_file(&full) {
+                return Some(full);
+            }
         }
     }
     None
@@ -934,6 +952,66 @@ mod tests {
         assert!(
             err.to_string().contains("timed out"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_find_binary_in_dirs_windows_extensions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let npm_dir = tmp.path().join("npm");
+        let bin_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&npm_dir).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        // Extensionless POSIX shim must be skipped in windows_mode in favor of .cmd
+        std::fs::write(npm_dir.join("gemini"), "#!/bin/sh\n").unwrap();
+        std::fs::write(npm_dir.join("gemini.cmd"), "@echo off\r\n").unwrap();
+        assert_eq!(
+            find_binary_in_dirs("gemini", &[npm_dir.clone()], true),
+            Some(npm_dir.join("gemini.cmd"))
+        );
+
+        // .exe beats .cmd when both exist in the same directory
+        std::fs::write(bin_dir.join("claude.cmd"), "@echo off\r\n").unwrap();
+        std::fs::write(bin_dir.join("claude.exe"), "MZ").unwrap();
+        assert_eq!(
+            find_binary_in_dirs("claude", &[bin_dir.clone()], true),
+            Some(bin_dir.join("claude.exe"))
+        );
+
+        // .bat fallback works when neither .exe nor .cmd exists
+        std::fs::write(bin_dir.join("codex.bat"), "@echo off\r\n").unwrap();
+        assert_eq!(
+            find_binary_in_dirs("codex", &[bin_dir.clone()], true),
+            Some(bin_dir.join("codex.bat"))
+        );
+
+        // Bare shim alone does NOT count as runnable in windows_mode
+        std::fs::write(bin_dir.join("opencode"), "#!/bin/sh\n").unwrap();
+        assert_eq!(find_binary_in_dirs("opencode", &[bin_dir], true), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_find_binary_in_dirs_unix_executable_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let non_exec = dir.join("codex");
+        std::fs::write(&non_exec, "#!/bin/sh\n").unwrap();
+        assert_eq!(find_binary_in_dirs("codex", &[dir.clone()], false), None);
+
+        let exec = dir.join("claude");
+        std::fs::write(&exec, "#!/bin/sh\n").unwrap();
+        let mut perms = std::fs::metadata(&exec).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&exec, perms).unwrap();
+        assert_eq!(
+            find_binary_in_dirs("claude", &[dir], false),
+            Some(exec)
         );
     }
 }
