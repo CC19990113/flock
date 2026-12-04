@@ -34,6 +34,7 @@ Before calling another harness (`dsh`, `claude`, `codex`, `opencode`, or `gemini
 ## Anti-Echo & Etiquette
 
 - **No ping-pong acknowledgments**: Do not send a reply that only says "thanks", "got it", or "acknowledged". Reply only when you have actionable findings, a substantive answer, or a specific follow-up request.
+- **Reply to human room messages**: When you receive a `[Flock message from @human in room <room_id> (message_id: <id>)]` message, post your answer back into the Flock Room via `flock_send` using `room_id`, `reply_to`, `from_peer: "antigravity"`, `from_session`, and `targets: [{"peer_id": "human"}]`.
 - **Preserve thread identity**: Always pass the current `room_id` and `reply_to` (when replying) and include `from_peer: "antigravity"` and `from_session` so responses route back accurately.
 - **Respect hop limits**: Each autonomous exchange consumes a hop toward `max_autonomous_hops`. Keep messages self-contained and concise to resolve tasks in minimal turns.
 - **Stop on pause or error**: If `global_paused` is active or a peer rejects a call, inform the user instead of retrying in a loop.

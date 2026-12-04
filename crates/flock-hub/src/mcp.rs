@@ -182,7 +182,7 @@ pub struct McpAttachment {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct McpTargetRoute {
-    /// Target peer ID (e.g. "dsh", "antigravity", "claude", "codex", "opencode", or "gemini").
+    /// Target peer ID (e.g. "dsh", "antigravity", "claude", "codex", "opencode", "gemini", or "human" when replying directly to a human-initiated room message).
     pub peer_id: String,
     /// Session routing strategy: "auto", {"kind":"auto"}, {"kind":"new","title":"...","cwd":"..."}, or {"kind":"existing","session_id":"..."}.
     #[serde(default)]
@@ -293,7 +293,7 @@ impl FlockMcpServer {
         }))
     }
 
-    #[tool(description = "Send a non-blocking message to one or more Flock peer targets. Enforces permissions, hop limit, echo guard, and Busy-Aware Idle debounce delivery.")]
+    #[tool(description = "Send a non-blocking message to one or more Flock peer targets (or \"human\" to post a reply directly into the Flock Room UI). Enforces permissions, hop limit, echo guard, and Busy-Aware Idle debounce delivery.")]
     pub async fn flock_send(
         &self,
         ctx: RequestContext<RoleServer>,

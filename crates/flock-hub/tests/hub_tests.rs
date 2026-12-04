@@ -2559,3 +2559,81 @@ async fn test_flock_list_sessions_merges_sessiongraph_history_for_cli_peer() {
     assert_eq!(rest_sessions.len(), 1);
     assert_eq!(rest_sessions[0]["session_id"], "claude-sg-beta");
 }
+
+#[tokio::test]
+async fn test_peer_can_reply_directly_to_human_in_room() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = FlockStore::open(dir.path()).unwrap();
+    let state = HubState::new(store);
+    let addr = start_hub_with_state(Arc::clone(&state)).await;
+    let http = reqwest::Client::new();
+
+    let room = state.store.ensure_room(Some("room-human-reply"), None).unwrap();
+    let human_msg = flock_core::ChatMessage {
+        id: "msg-human-1".to_string(),
+        room_id: room.id.clone(),
+        from_peer: "human".to_string(),
+        from_session: None,
+        content: "hello antigravity".to_string(),
+        reply_to: None,
+        hop_count: 0,
+        attachments: Vec::new(),
+        created_at: flock_core::now_unix_ms(),
+    };
+    state.store.insert_message(&human_msg).unwrap();
+
+    // Peer replies directly to "human" -> stored in room and marked Delivered immediately
+    let reply_resp: SendMessageResponse = http
+        .post(format!("http://{addr}/api/v1/messages"))
+        .json(&SendMessageRequest {
+            from_peer: Some("antigravity".to_string()),
+            from_session: Some("conv-123".to_string()),
+            room_id: Some(room.id.clone()),
+            targets: vec![TargetRoute {
+                peer_id: "human".to_string(),
+                session_strategy: SessionStrategy::Auto,
+            }],
+            content: "hello human from room!".to_string(),
+            reply_to: Some(human_msg.id.clone()),
+            attachments: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    assert_eq!(reply_resp.room_id, room.id);
+    assert_eq!(reply_resp.deliveries.len(), 1);
+    assert_eq!(reply_resp.deliveries[0].target_peer, "human");
+    assert_eq!(reply_resp.deliveries[0].status, DeliveryStatus::Delivered);
+    assert_eq!(reply_resp.deliveries[0].attempts, 1);
+    assert!(reply_resp.deliveries[0].delivered_at.is_some());
+
+    let msgs = state.store.list_room_messages(&room.id, 10).unwrap();
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs[1].from_peer, "antigravity");
+    assert_eq!(msgs[1].reply_to.as_deref(), Some("msg-human-1"));
+    assert_eq!(msgs[1].hop_count, 1);
+
+    // human -> human must still be rejected with 400
+    let bad_resp = http
+        .post(format!("http://{addr}/api/v1/messages"))
+        .json(&SendMessageRequest {
+            from_peer: Some("human".to_string()),
+            from_session: None,
+            room_id: Some(room.id),
+            targets: vec![TargetRoute {
+                peer_id: "human".to_string(),
+                session_strategy: SessionStrategy::Auto,
+            }],
+            content: "self ping".to_string(),
+            reply_to: None,
+            attachments: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status().as_u16(), 400);
+}

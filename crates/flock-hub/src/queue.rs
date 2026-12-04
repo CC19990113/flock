@@ -7,6 +7,7 @@ use flock_core::{
     now_unix_ms, now_unix_secs, ChatMessage, DeliveryRecord, DeliveryStatus, FlockError,
     HarnessKind, PeerEndpoint, PeerProfile, Result, RunState, SendMessageRequest,
     SendMessageResponse, SessionRef, SessionStrategy, TargetRoute, WsUiEvent,
+    DEFAULT_MAX_AUTONOMOUS_HOPS,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
@@ -87,10 +88,49 @@ pub async fn validate_and_enqueue(
     let normalized_content = req.content.trim();
 
     // Validate every target before writing anything
-    let mut validated_targets: Vec<(TargetRoute, PeerProfile, Option<String>)> =
+    let mut validated_targets: Vec<(TargetRoute, Option<PeerProfile>, Option<String>)> =
         Vec::with_capacity(req.targets.len());
 
     for target in &req.targets {
+        if target.peer_id.trim().eq_ignore_ascii_case("human") {
+            if is_human {
+                return Err(FlockError::InvalidRequest(
+                    "human cannot send a message to human".to_string(),
+                ));
+            }
+            let max_hops = caller_profile
+                .as_ref()
+                .map(|c| c.permissions.max_autonomous_hops)
+                .unwrap_or(DEFAULT_MAX_AUTONOMOUS_HOPS);
+            if hop_count > max_hops {
+                return Err(FlockError::HopLimitExceeded {
+                    hops: hop_count,
+                    max_hops,
+                });
+            }
+            if !normalized_content.is_empty() {
+                let is_echo = recent_msgs.iter().any(|m| {
+                    (now_ms - m.created_at) <= ECHO_GUARD_WINDOW_MS
+                        && m.content.trim() == normalized_content
+                        && (m.from_peer == from_peer || m.from_peer == "human")
+                });
+                if is_echo {
+                    return Err(FlockError::EchoGuard(format!(
+                        "duplicate or echoed message between '{from_peer}' and 'human' suppressed"
+                    )));
+                }
+            }
+            validated_targets.push((
+                TargetRoute {
+                    peer_id: "human".to_string(),
+                    session_strategy: SessionStrategy::Auto,
+                },
+                None,
+                None,
+            ));
+            continue;
+        }
+
         let target_peer = state
             .store
             .get_peer(&target.peer_id)?
@@ -191,7 +231,7 @@ pub async fn validate_and_enqueue(
             }
         }
 
-        validated_targets.push((target.clone(), target_peer, resolved_session));
+        validated_targets.push((target.clone(), Some(target_peer), resolved_session));
     }
 
     let message = ChatMessage {
@@ -209,7 +249,9 @@ pub async fn validate_and_enqueue(
     state.broadcast_ui(WsUiEvent::MessageCreated(message.clone()));
 
     let mut deliveries = Vec::with_capacity(validated_targets.len());
-    for (target, _peer, resolved_session) in validated_targets {
+    let mut has_queued = false;
+    for (target, peer_opt, resolved_session) in validated_targets {
+        let is_human_target = peer_opt.is_none();
         let delivery = DeliveryRecord {
             id: format!("del-{}", Uuid::new_v4()),
             message_id: message.id.clone(),
@@ -218,21 +260,28 @@ pub async fn validate_and_enqueue(
             target_peer: target.peer_id,
             target_session: resolved_session,
             session_strategy: target.session_strategy,
-            status: DeliveryStatus::Queued,
-            attempts: 0,
+            status: if is_human_target {
+                DeliveryStatus::Delivered
+            } else {
+                has_queued = true;
+                DeliveryStatus::Queued
+            },
+            attempts: if is_human_target { 1 } else { 0 },
             last_error: None,
             debounce_until: None,
             next_retry_at: None,
             created_at: now_ms,
             updated_at: now_ms,
-            delivered_at: None,
+            delivered_at: if is_human_target { Some(now_ms) } else { None },
         };
         state.store.insert_delivery(&delivery)?;
         state.broadcast_ui(WsUiEvent::DeliveryUpdated(delivery.clone()));
         deliveries.push(delivery);
     }
 
-    state.queue_notify.notify_one();
+    if has_queued {
+        state.queue_notify.notify_one();
+    }
 
     Ok(SendMessageResponse {
         message_id: message.id,
