@@ -1,0 +1,76 @@
+name: Build Windows Installer
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build DSH Flock adapter
+        shell: pwsh
+        run: |
+          Push-Location adapters/dsh-plugin-flock
+          pnpm install
+          pnpm build
+          Pop-Location
+
+      - name: Build flock-cli (Windows release)
+        run: cargo build --release -p flock-cli
+
+      - name: Stage Windows bundled resources
+        shell: pwsh
+        run: |
+          $resDir = "apps/flock-desktop/src-tauri/win-resources"
+          if (Test-Path $resDir) { Remove-Item -Recurse -Force $resDir }
+          New-Item -ItemType Directory -Force -Path "$resDir/adapters/antigravity-flock" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$resDir/adapters/dsh-plugin-flock/node_modules" | Out-Null
+
+          Copy-Item "target/release/flock.exe" "$resDir/flock.exe"
+
+          Copy-Item "adapters/antigravity-flock/plugin.json" "$resDir/adapters/antigravity-flock/"
+          Copy-Item "adapters/antigravity-flock/mcp_config.json" "$resDir/adapters/antigravity-flock/"
+          Copy-Item -Recurse "adapters/antigravity-flock/assets" "$resDir/adapters/antigravity-flock/assets"
+          Copy-Item -Recurse "adapters/antigravity-flock/rules" "$resDir/adapters/antigravity-flock/rules"
+          Copy-Item -Recurse "adapters/antigravity-flock/skills" "$resDir/adapters/antigravity-flock/skills"
+
+          Copy-Item "adapters/dsh-plugin-flock/package.json" "$resDir/adapters/dsh-plugin-flock/"
+          Copy-Item "adapters/dsh-plugin-flock/cordis.patch.yml" "$resDir/adapters/dsh-plugin-flock/"
+          Copy-Item -Recurse "adapters/dsh-plugin-flock/lib" "$resDir/adapters/dsh-plugin-flock/lib"
+
+          $wsTarget = (Resolve-Path "adapters/dsh-plugin-flock/node_modules/ws").Path
+          Copy-Item -Recurse $wsTarget "$resDir/adapters/dsh-plugin-flock/node_modules/ws"
+
+      - name: Install desktop dependencies & build Windows installers
+        shell: pwsh
+        run: |
+          Push-Location apps/flock-desktop
+          pnpm install
+          pnpm tauri build --config src-tauri/tauri.windows.conf.json --bundles nsis,msi
+          Pop-Location
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: flock-windows-x64
+          path: |
+            apps/flock-desktop/src-tauri/target/release/bundle/nsis/*.exe
+            apps/flock-desktop/src-tauri/target/release/bundle/msi/*.msi
+            target/release/flock.exe
+          if-no-files-found: error

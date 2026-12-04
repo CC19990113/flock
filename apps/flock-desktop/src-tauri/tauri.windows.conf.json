@@ -1,0 +1,24 @@
+{
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Flock",
+        "titleBarStyle": "Visible",
+        "hiddenTitle": false,
+        "width": 1180,
+        "height": 780,
+        "minWidth": 900,
+        "minHeight": 620,
+        "resizable": true,
+        "visible": true
+      }
+    ]
+  },
+  "bundle": {
+    "resources": {
+      "win-resources/flock.exe": "flock.exe",
+      "win-resources/adapters": "adapters"
+    }
+  }
+}
