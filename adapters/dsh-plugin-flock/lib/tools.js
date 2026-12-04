@@ -48,7 +48,12 @@ function normalizeTargets(raw) {
         }
         if (typeof strategy === 'object') {
             const s = strategy;
-            const kind = typeof s.kind === 'string' ? s.kind.toLowerCase() : '';
+            const rawKind = typeof s.kind === 'string'
+                ? s.kind
+                : typeof s.type === 'string'
+                    ? s.type
+                    : '';
+            const kind = rawKind.toLowerCase();
             if (kind === 'new') {
                 return {
                     peer_id: peerId,
@@ -76,7 +81,7 @@ export function createFlockToolDefinitions(options = {}) {
     const fetchImpl = options.fetchImpl ?? globalThis.fetch;
     const rosterTool = {
         name: 'flock_roster',
-        description: 'List all peer harnesses registered in Flock (e.g. antigravity, dsh), their online state, capabilities, permissions, and whether Flock global pause is active.',
+        description: 'List all peer harnesses registered in Flock (antigravity, dsh, claude, codex, opencode, gemini, and any custom peers), their online state, capabilities, permissions, and whether Flock global pause is active.',
         parameters: {
             type: 'object',
             properties: {},
@@ -106,13 +111,13 @@ export function createFlockToolDefinitions(options = {}) {
     };
     const listSessionsTool = {
         name: 'flock_list_sessions',
-        description: 'List active/known sessions for a Flock peer (such as antigravity or dsh), with optional workspace_path, query, run_state, and limit filters.',
+        description: 'List live and recent historical sessions and workspaces for any Flock peer (antigravity, dsh, claude, codex, opencode, gemini) to decide between Existing vs New session strategies, with optional workspace_path, query, run_state, and limit filters.',
         parameters: {
             type: 'object',
             properties: {
                 peer_id: {
                     type: 'string',
-                    description: 'Target peer identifier (e.g. "antigravity" or "dsh").',
+                    description: 'Target peer identifier (e.g. "antigravity", "dsh", "claude", "codex", "opencode", or "gemini").',
                 },
                 workspace_path: {
                     type: 'string',
@@ -179,18 +184,21 @@ export function createFlockToolDefinitions(options = {}) {
     };
     const sendTool = {
         name: 'flock_send',
-        description: 'Send a non-blocking message to one or more Flock peer targets (e.g. antigravity). Automatically attaches this DSH session ID so replies route back to this window.',
+        description: 'Send a non-blocking message to one or more Flock peer targets (antigravity, claude, codex, opencode, gemini, etc.) using Auto, Existing { session_id }, or New { title, cwd } session strategies. Automatically attaches this DSH session ID so replies route back to this window.',
         parameters: {
             type: 'object',
             properties: {
                 targets: {
                     type: 'array',
-                    description: 'Recipient target routes, e.g. [{ "peer_id": "antigravity", "session_strategy": { "kind": "auto" } }].',
+                    description: 'Recipient target routes, e.g. [{ "peer_id": "claude", "session_strategy": { "kind": "existing", "session_id": "..." } }] or [{ "peer_id": "codex", "session_strategy": { "kind": "new", "cwd": "/path/to/repo" } }].',
                     items: {
                         type: 'object',
                         properties: {
                             peer_id: { type: 'string' },
-                            session_strategy: { type: 'object' },
+                            session_strategy: {
+                                type: 'object',
+                                description: 'Session routing strategy: { "kind": "auto" }, { "kind": "existing", "session_id": "<id>" }, or { "kind": "new", "title": "...", "cwd": "/abs/path" }.',
+                            },
                         },
                         required: ['peer_id'],
                     },

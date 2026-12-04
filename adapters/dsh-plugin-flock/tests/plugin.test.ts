@@ -989,3 +989,60 @@ test('attaches Bearer auth token from FLOCK_HOME/auth.token and supports session
     rmSync(tmpHome, { recursive: true, force: true })
   }
 })
+
+test('supports 6-harness target strategies (Existing / New { cwd }) and preserves zero-interference tool schemas', async () => {
+  const server = await startMockFlockServer()
+  const host = createMockHost()
+
+  apply(host.ctx, {
+    wsUrl: server.wsUrl,
+    httpUrl: server.httpUrl,
+    initialBackoffMs: 50,
+  })
+
+  try {
+    const rosterTool = host.registeredTools.get('flock_roster')!.def
+    const listTool = host.registeredTools.get('flock_list_sessions')!.def
+    const sendTool = host.registeredTools.get('flock_send')!.def
+
+    for (const peerName of ['antigravity', 'dsh', 'claude', 'codex', 'opencode', 'gemini']) {
+      assert.match(rosterTool.description, new RegExp(peerName, 'i'))
+      assert.match(listTool.description, new RegExp(peerName, 'i'))
+    }
+    for (const tool of [rosterTool, listTool, sendTool]) {
+      const schemaText = JSON.stringify(tool.parameters)
+      assert.doesNotMatch(schemaText, /api[_-]?key|provider|model|preset/i)
+    }
+
+    await sendTool.execute(
+      {
+        targets: [
+          { peer_id: 'claude', session_strategy: { type: 'Existing', session_id: 'claude-s1' } },
+          {
+            peer_id: 'codex',
+            session_strategy: { type: 'New', title: 'Audit', cwd: '/Users/admin/www/flock' },
+          },
+          { peer_id: 'opencode', session_strategy: { kind: 'auto' } },
+          { peer_id: 'gemini', session_strategy: { kind: 'new', cwd: '/tmp/ws' } },
+        ],
+        content: 'Cross-harness check',
+      },
+      { agent: { session: { id: 'dsh-origin-multi' } } },
+    )
+
+    const sentReq = server.httpRequests.find((r) => r.url === '/api/v1/messages')
+    assert.ok(sentReq)
+    assert.deepEqual((sentReq.body as Record<string, unknown>).targets, [
+      { peer_id: 'claude', session_strategy: { kind: 'existing', session_id: 'claude-s1' } },
+      {
+        peer_id: 'codex',
+        session_strategy: { kind: 'new', title: 'Audit', cwd: '/Users/admin/www/flock' },
+      },
+      { peer_id: 'opencode', session_strategy: { kind: 'auto' } },
+      { peer_id: 'gemini', session_strategy: { kind: 'new', cwd: '/tmp/ws' } },
+    ])
+  } finally {
+    host.disposeAll()
+    await server.close()
+  }
+})
