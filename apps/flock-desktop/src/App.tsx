@@ -22,11 +22,10 @@ import {
   isTauriEnv,
 } from "./api";
 import { usePreferences } from "./PreferencesContext";
-import { getHarnessMeta, normalizeHarnessKind } from "./harnesses";
 import { fmt } from "./i18n";
 import { ActivityView } from "./components/ActivityView";
 import { HarnessesView } from "./components/HarnessesView";
-import { RoomsView, type RoomPreselect } from "./components/RoomsView";
+import { RoomsView } from "./components/RoomsView";
 import { RosterView } from "./components/RosterView";
 import { SessionGraphView } from "./components/SessionGraphView";
 import { SessionGraphWizard } from "./components/SessionGraphWizard";
@@ -43,7 +42,6 @@ import type {
   SessionGraphSetupResponse,
   SessionRef,
   StreamDeltaPayload,
-  TargetRoute,
   UpdateRoomRequest,
   WsUiEvent,
 } from "./types";
@@ -68,14 +66,13 @@ export const App: React.FC = () => {
   const [peers, setPeers] = useState<PeerStatusSummary[]>([]);
   const [sessions, setSessions] = useState<SessionRef[]>([]);
   const [rooms, setRooms] = useState<Room[]>([]);
-  const [selectedRoomId, setSelectedRoomId] = useState<string>("default");
+  const [selectedRoomId, setSelectedRoomId] = useState<string>("");
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [deliveries, setDeliveries] = useState<DeliveryRecord[]>([]);
   const [streamBuffers, setStreamBuffers] = useState<Record<string, StreamDeltaPayload>>({});
   const [approvalAlerts, setApprovalAlerts] = useState<ApprovalBlockedPayload[]>([]);
 
   const [togglingPause, setTogglingPause] = useState(false);
-  const [pendingPreselect, setPendingPreselect] = useState<RoomPreselect | null>(null);
   const [sgSetup, setSgSetup] = useState<SessionGraphSetupResponse | null>(null);
   const [sgSyncing, setSgSyncing] = useState(false);
   const [sgProgress, setSgProgress] = useState<SessionGraphProgressPayload | null>(null);
@@ -129,13 +126,11 @@ export const App: React.FC = () => {
 
       const activeFallbackRoom = rms.find((r) => !r.archived)?.id ?? "";
       const targetRoom =
-        selectedRoomRef.current === ""
+        rms.length === 0
           ? ""
           : rms.some((r) => r.id === selectedRoomRef.current)
             ? selectedRoomRef.current
-            : selectedRoomRef.current === "default"
-              ? activeFallbackRoom
-              : selectedRoomRef.current;
+            : activeFallbackRoom;
 
       if (targetRoom !== selectedRoomRef.current) {
         setSelectedRoomId(targetRoom);
@@ -210,8 +205,13 @@ export const App: React.FC = () => {
               setSessions(snap.sessions);
               setRooms(snap.rooms);
               setDeliveries(snap.deliveries);
-              if (snap.rooms.length > 0 && !snap.rooms.some((r) => r.id === selectedRoomRef.current)) {
-                setSelectedRoomId(snap.rooms[0].id);
+              if (snap.rooms.length === 0) {
+                if (selectedRoomRef.current !== "") {
+                  setSelectedRoomId("");
+                }
+              } else if (!snap.rooms.some((r) => r.id === selectedRoomRef.current)) {
+                const nextActive = snap.rooms.find((r) => !r.archived)?.id ?? "";
+                setSelectedRoomId(nextActive);
               }
               break;
             }
@@ -286,7 +286,7 @@ export const App: React.FC = () => {
               setRooms((prev) => {
                 const remaining = prev.filter((r) => r.id !== deletedId);
                 if (selectedRoomRef.current === deletedId) {
-                  setSelectedRoomId(remaining[0]?.id ?? "default");
+                  setSelectedRoomId(remaining[0]?.id ?? "");
                 }
                 return remaining;
               });
@@ -507,23 +507,6 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleSendMessage = async (
-    roomId: string,
-    content: string,
-    targets: TargetRoute[]
-  ) => {
-    const res = await api.sendRoomMessage(roomId, {
-      from_peer: "human",
-      room_id: roomId,
-      targets,
-      content,
-    });
-    if (res.room_id && res.room_id !== selectedRoomId) {
-      setSelectedRoomId(res.room_id);
-    }
-    await refreshAll();
-  };
-
   const handleSavePeer = async (peer: PeerProfile) => {
     await api.updatePeer(peer.id, peer);
     await refreshAll();
@@ -552,33 +535,6 @@ export const App: React.FC = () => {
   const handleDeleteRoom = async (id: string) => {
     await api.deleteRoom(id);
     await refreshAll();
-  };
-
-  const handleContinueInRoom = (hit: {
-    sessionId: string;
-    source: string;
-    workspace?: string;
-    title?: string;
-  }) => {
-    if (hit.source === "flock_rooms") {
-      setSelectedRoomId(hit.sessionId);
-      setActiveTab("rooms");
-      return;
-    }
-    const normalizedKind = normalizeHarnessKind(hit.source);
-    const meta = getHarnessMeta(normalizedKind);
-    const matchedPeer =
-      peers.find((p) => p.id === hit.source) ??
-      peers.find((p) => p.id === meta.defaultPeerId) ??
-      peers.find((p) => p.harness_kind === normalizedKind);
-    setPendingPreselect({
-      peerId: matchedPeer?.id ?? (normalizedKind !== "remote" ? meta.defaultPeerId : undefined),
-      sessionId: hit.sessionId,
-      title: hit.title,
-      workspace: hit.workspace,
-      nonce: Date.now(),
-    });
-    setActiveTab("rooms");
   };
 
   const handleHideToTray = async () => {
@@ -869,10 +825,8 @@ export const App: React.FC = () => {
               streamBuffers={streamBuffers}
               approvalAlerts={approvalAlerts}
               paused={paused}
-              onSendMessage={handleSendMessage}
               onUpdateRoom={handleUpdateRoom}
               onDeleteRoom={handleDeleteRoom}
-              pendingPreselect={pendingPreselect}
               peerAvatars={peerAvatars}
             />
           )}
@@ -882,7 +836,6 @@ export const App: React.FC = () => {
               online={online}
               syncing={sgSyncing}
               onOpenWizard={handleOpenWizard}
-              onContinueInRoom={handleContinueInRoom}
             />
           )}
 

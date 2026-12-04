@@ -1,6 +1,7 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
-  ArrowRightCircle,
+  Check,
+  Copy,
   Database,
   FolderGit2,
   History,
@@ -27,12 +28,6 @@ interface SessionGraphViewProps {
   online: boolean;
   syncing?: boolean;
   onOpenWizard?: () => void;
-  onContinueInRoom: (hit: {
-    sessionId: string;
-    source: string;
-    workspace?: string;
-    title?: string;
-  }) => void;
 }
 
 const SOURCE_TONE: Record<string, string> = {
@@ -71,7 +66,6 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
   online,
   syncing,
   onOpenWizard,
-  onContinueInRoom,
 }) => {
   const { t, resolvedLocale } = usePreferences();
 
@@ -90,6 +84,52 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
   const [reindexing, setReindexing] = useState(false);
   const [reindexNotice, setReindexNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopySessionId = async (key: string, sessionId: string) => {
+    let copied = false;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(sessionId);
+        copied = true;
+      }
+    } catch {
+      // Fall back to textarea copy below
+    }
+    if (!copied) {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = sessionId;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        copied = document.execCommand("copy");
+        document.body.removeChild(ta);
+      } catch {
+        copied = false;
+      }
+    }
+    if (copied) {
+      setCopiedKey(key);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedKey(null);
+        copyTimerRef.current = null;
+      }, 1800);
+    }
+  };
 
   const loadMeta = useCallback(async () => {
     if (!online) return;
@@ -404,85 +444,43 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
             <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
               {hits.map((hit, index) => {
                 const tone = SOURCE_TONE[hit.source] ?? "slate";
-                const kindLabel = t.sessiongraph.kindLabels[hit.kind] ?? hit.kind;
+                const rowKey = `${hit.source}:${hit.sessionId}:${hit.seq}:${index}`;
+                const isCopied = copiedKey === rowKey;
+                const titleText = hit.title || t.sessiongraph.untitledSession;
                 return (
-                  <article
-                    key={`${hit.source}:${hit.sessionId}:${hit.seq}:${index}`}
-                    style={{
-                      background: "var(--bg-elevated)",
-                      border: "1px solid var(--border-subtle)",
-                      borderRadius: 9,
-                      padding: "11px 14px",
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: 7,
-                    }}
-                  >
-                    <div
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: 10,
-                        flexWrap: "wrap",
-                      }}
-                    >
-                      <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
+                  <article key={rowKey} className="sg-hit-card">
+                    <div className="sg-hit-head">
+                      <div className="sg-hit-title-group">
                         <span className={`pill ${tone}`}>{sourceLabel(hit.source)}</span>
-                        <span className="pill slate">{kindLabel}</span>
-                        <span style={{ fontWeight: 600 }}>
-                          {hit.title || t.sessiongraph.untitledSession}
-                        </span>
-                        <span className="mono" style={{ color: "var(--text-muted)" }}>
-                          {hit.sessionId.slice(0, 16)}
+                        <span className="sg-hit-title" title={titleText}>
+                          {titleText}
                         </span>
                       </div>
-
-                      <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                        <span className="mono" style={{ color: "var(--text-muted)" }}>
-                          {formatDateTime(hit.time, resolvedLocale)}
-                        </span>
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-primary"
-                          onClick={() =>
-                            onContinueInRoom({
-                              sessionId: hit.sessionId,
-                              source: hit.source,
-                              workspace: hit.workspace,
-                              title: hit.title,
-                            })
-                          }
-                        >
-                          <ArrowRightCircle size={13} />
-                          {t.sessiongraph.continueInRoom}
-                        </button>
-                      </div>
+                      <span className="sg-hit-time mono">
+                        {formatDateTime(hit.time, resolvedLocale)}
+                      </span>
                     </div>
 
-                    <div
-                      style={{
-                        fontSize: "var(--text-sm)",
-                        color: "var(--text-primary)",
-                        lineHeight: 1.5,
-                        whiteSpace: "pre-wrap",
-                        wordBreak: "break-word",
-                      }}
-                    >
+                    <div className="sg-session-row">
+                      <button
+                        type="button"
+                        className={`sg-session-copy-btn ${isCopied ? "copied" : ""}`}
+                        title={t.sessiongraph.copySessionTooltip}
+                        onClick={() => void handleCopySessionId(rowKey, hit.sessionId)}
+                      >
+                        {isCopied ? <Check size={12} /> : <Copy size={12} />}
+                        <span>{hit.sessionId}</span>
+                        {isCopied && <span>· {t.sessiongraph.copiedBadge}</span>}
+                      </button>
+                    </div>
+
+                    <div className="sg-hit-snippet">
                       {renderHighlightedSnippet(hit.snippet)}
                     </div>
 
                     {hit.workspace && (
-                      <div
-                        className="mono"
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          gap: 5,
-                          color: "var(--text-muted)",
-                        }}
-                      >
-                        <FolderGit2 size={12} />
+                      <div className="sg-hit-workspace mono" title={hit.workspace}>
+                        <FolderGit2 size={12} style={{ flexShrink: 0 }} />
                         <span>{hit.workspace}</span>
                       </div>
                     )}

@@ -43,45 +43,21 @@ export interface Messages {
   };
   rooms: {
     roomsHeading: string;
-    newRoomTitle: string;
-    newRoomBtn: string;
-    defaultRoomSub: string;
-    newBadge: string;
     roomFallbackTitle: string;
     roomMeta: string;
     roomMetaSingular: string;
     killSwitchPill: string;
     approvalBlocked: string;
     emptyTitle: string;
-    emptyDescPrefix: string;
-    emptyDescOr: string;
-    emptyDescSuffix: string;
     humanSender: string;
     hopBadge: string;
     streaming: string;
-    routeTo: string;
-    strategyAria: string;
-    strategyAuto: string;
-    strategyNew: string;
-    strategyExisting: string;
-    newCwdAria: string;
-    newCwdPlaceholder: string;
-    sessionAria: string;
-    chooseSession: string;
-    composerPlaceholder: string;
-    composerPlaceholderExisting: string;
-    composerPlaceholderNew: string;
-    defaultInitiatorHint: string;
-    newRoomMentionRequired: string;
-    send: string;
-    sending: string;
     deliveryTooltipError: string;
     deliveryTooltipAttempts: string;
     deliveryStatus: Record<DeliveryStatus, string>;
     showArchived: string;
     showArchivedCount: string;
     archivedBadge: string;
-    archivedReadOnlyNotice: string;
     noActiveRooms: string;
     renameTitle: string;
     renameSave: string;
@@ -99,6 +75,15 @@ export interface Messages {
     searchCurrentRoom: string;
     jumpToRoom: string;
     emptyFilteredRooms: string;
+    openInApp: string;
+    openInTerminalTitle: string;
+    openGuiAppTitle: string;
+    openedTerminalToast: string;
+    openedAppCopiedToast: string;
+    openedAppToast: string;
+    copiedFallbackToast: string;
+    copiedSessionToast: string;
+    openFailedToast: string;
   };
   roster: {
     peersHeading: string;
@@ -235,10 +220,10 @@ export interface Messages {
     emptyPromptTitle: string;
     emptyPromptDesc: string;
     noResults: string;
-    continueInRoom: string;
     untitledSession: string;
     setupSourcesBtn: string;
-    kindLabels: Record<string, string>;
+    copySessionTooltip: string;
+    copiedBadge: string;
   };
   wizard: {
     title: string;
@@ -382,43 +367,15 @@ const EN_MESSAGES: Messages = {
   },
   rooms: {
     roomsHeading: "Rooms ({count})",
-    newRoomTitle: "Start a new conversation room",
-    newRoomBtn: "New",
-    defaultRoomSub: "Send a message to begin",
-    newBadge: "New",
     roomFallbackTitle: "Room: {id}",
     roomMeta: "room_id: {id} · {count} messages",
     roomMetaSingular: "room_id: {id} · {count} message",
     killSwitchPill: "Kill Switch Active — Deliveries Queued",
     approvalBlocked: "Approval Blocked:",
-    emptyTitle: "No messages in this room yet",
-    emptyDescPrefix: "Mention",
-    emptyDescOr: "or",
-    emptyDescSuffix:
-      "below to route a message through Flock's Busy-Aware Delivery Queue.",
+    emptyTitle: "Waiting for agents to collaborate",
     humanSender: "Human",
     hopBadge: "hop #{count}",
     streaming: "Streaming...",
-    routeTo: "Route to:",
-    strategyAria: "Session routing strategy",
-    strategyAuto: "Session: Auto",
-    strategyNew: "Session: New",
-    strategyExisting: "Session: Existing",
-    newCwdAria: "Working directory for new session",
-    newCwdPlaceholder: "Working dir (optional cwd)...",
-    sessionAria: "Select target session",
-    chooseSession: "Choose session...",
-    composerPlaceholder:
-      "Write a message with @antigravity, @dsh, @claude, @codex, @opencode, or @gemini (Cmd+Enter to send)...",
-    composerPlaceholderExisting:
-      "Reply to @{peer} (initiator), or @mention another agent (Cmd+Enter to send)...",
-    composerPlaceholderNew:
-      "First message: @mention an agent (e.g. @antigravity, @dsh, @claude) to start (Cmd+Enter)...",
-    defaultInitiatorHint: "Default target: @{peer} (room initiator)",
-    newRoomMentionRequired:
-      "First message in a new room must @mention an agent (e.g. @antigravity, @dsh, @claude).",
-    send: "Send",
-    sending: "Sending...",
     deliveryTooltipError: "Error: {error}",
     deliveryTooltipAttempts: "Attempts: {attempts}",
     deliveryStatus: {
@@ -433,10 +390,8 @@ const EN_MESSAGES: Messages = {
     showArchived: "Show archived",
     showArchivedCount: "Show archived ({count})",
     archivedBadge: "Archived",
-    archivedReadOnlyNotice:
-      "This conversation is archived and cannot receive new messages. Unarchive it to continue.",
     noActiveRooms:
-      "No active rooms. Check \"Show archived\" or click New to start one.",
+      "No active rooms. Check \"Show archived\" to view history.",
     renameTitle: "Rename room",
     renameSave: "Save",
     renameCancel: "Cancel",
@@ -452,7 +407,16 @@ const EN_MESSAGES: Messages = {
     searchAllRooms: "All rooms",
     searchCurrentRoom: "This room",
     jumpToRoom: "Open Room",
-    emptyFilteredRooms: "No active rooms. Toggle \"Show archived\" or create a new room.",
+    emptyFilteredRooms: "No active rooms. Toggle \"Show archived\" to view archived rooms.",
+    openInApp: "Open in App",
+    openInTerminalTitle: "Open terminal and resume this session",
+    openGuiAppTitle: "Activate app and copy session ID",
+    openedTerminalToast: "Opened {target} in Terminal",
+    openedAppCopiedToast: "Activated {target} and copied session ID",
+    openedAppToast: "Activated {target}",
+    copiedFallbackToast: "Copied resume command to clipboard",
+    copiedSessionToast: "Copied session ID to clipboard",
+    openFailedToast: "Failed to open target app",
   },
   roster: {
     peersHeading: "Peers ({count})",
@@ -641,17 +605,12 @@ const EN_MESSAGES: Messages = {
     truncatedNote: "Showing top matches",
     emptyPromptTitle: "Search across all your AI harness histories",
     emptyPromptDesc:
-      "Find past discussions, tool calls, and decisions across DSH, Codex, Antigravity, Claude Code, and Flock rooms — then continue straight in a room.",
+      "Find past discussions, tool calls, and decisions across DSH, Codex, Antigravity, Claude Code, and Flock rooms.",
     noResults: "No matching entries found for \"{query}\".",
-    continueInRoom: "Continue in Room",
     untitledSession: "Untitled session",
     setupSourcesBtn: "Setup & Sync Sources",
-    kindLabels: {
-      user: "User",
-      assistant: "Assistant",
-      tool: "Tool",
-      title: "Title",
-    },
+    copySessionTooltip: "Click to copy full session ID",
+    copiedBadge: "Copied",
   },
   wizard: {
     title: "SessionGraph Setup & Live Sync",
@@ -863,42 +822,15 @@ const ZH_MESSAGES: Messages = {
   },
   rooms: {
     roomsHeading: "房间 ({count})",
-    newRoomTitle: "新建对话房间",
-    newRoomBtn: "新建",
-    defaultRoomSub: "发送一条消息即可开始",
-    newBadge: "新建",
     roomFallbackTitle: "房间：{id}",
     roomMeta: "room_id: {id} · 共 {count} 条消息",
     roomMetaSingular: "room_id: {id} · 共 {count} 条消息",
     killSwitchPill: "熔断开启中 — 消息已暂存队列",
     approvalBlocked: "等待人工审批：",
-    emptyTitle: "当前房间暂无消息",
-    emptyDescPrefix: "在下方输入",
-    emptyDescOr: "或",
-    emptyDescSuffix: "即可通过 Flock 空闲防抖队列投递给对应端。",
+    emptyTitle: "等待 Agent 发起协作",
     humanSender: "Human",
     hopBadge: "第 {count} 跳",
     streaming: "流式输出中...",
-    routeTo: "路由目标：",
-    strategyAria: "会话路由策略",
-    strategyAuto: "会话：自动选择",
-    strategyNew: "会话：新建窗口",
-    strategyExisting: "会话：复用已有",
-    newCwdAria: "新建会话工作目录",
-    newCwdPlaceholder: "工作目录（可选 cwd）...",
-    sessionAria: "选择目标会话",
-    chooseSession: "选择会话...",
-    composerPlaceholder:
-      "输入消息并 @antigravity、@dsh、@claude、@codex、@opencode 或 @gemini（Cmd+Enter 发送）...",
-    composerPlaceholderExisting:
-      "直接发给发起人 @{peer}，或输入 @其他端 指定目标（Cmd+Enter 发送）...",
-    composerPlaceholderNew:
-      "新建房间首条消息需先 @ 一个模型（如 @antigravity、@dsh、@claude），Cmd+Enter 发送...",
-    defaultInitiatorHint: "默认发给发起人 @{peer}",
-    newRoomMentionRequired:
-      "新建房间首次发消息必须先 @ 一个模型/Agent（如 @antigravity、@dsh、@claude）。",
-    send: "发送",
-    sending: "发送中...",
     deliveryTooltipError: "错误：{error}",
     deliveryTooltipAttempts: "尝试次数：{attempts}",
     deliveryStatus: {
@@ -913,8 +845,7 @@ const ZH_MESSAGES: Messages = {
     showArchived: "显示已归档",
     showArchivedCount: "显示已归档 ({count})",
     archivedBadge: "已归档",
-    archivedReadOnlyNotice: "该对话已归档，无法发送新消息；如需继续请先取消归档。",
-    noActiveRooms: "暂无未归档对话，可勾选「显示已归档」查看历史或点击「新建」。",
+    noActiveRooms: "暂无未归档房间，可勾选「显示已归档」查看历史。",
     renameTitle: "重命名房间",
     renameSave: "保存",
     renameCancel: "取消",
@@ -930,7 +861,16 @@ const ZH_MESSAGES: Messages = {
     searchAllRooms: "全部房间",
     searchCurrentRoom: "当前房间",
     jumpToRoom: "打开房间",
-    emptyFilteredRooms: "暂无活跃房间，可勾选「显示已归档」或点击新建房间。",
+    emptyFilteredRooms: "暂无活跃房间，可勾选「显示已归档」查看历史。",
+    openInApp: "打开原端",
+    openInTerminalTitle: "在终端恢复并进入该会话",
+    openGuiAppTitle: "唤起原应用并复制会话 ID",
+    openedTerminalToast: "已在终端恢复并打开 {target}",
+    openedAppCopiedToast: "已唤起 {target} 并复制会话 ID",
+    openedAppToast: "已唤起 {target}",
+    copiedFallbackToast: "已复制恢复命令到剪贴板",
+    copiedSessionToast: "已复制会话 ID 到剪贴板",
+    openFailedToast: "打开原端失败",
   },
   roster: {
     peersHeading: "节点 ({count})",
@@ -1117,17 +1057,12 @@ const ZH_MESSAGES: Messages = {
     truncatedNote: "仅显示前排匹配结果",
     emptyPromptTitle: "统一检索跨端 AI 协作历史",
     emptyPromptDesc:
-      "在 DSH、Codex、Antigravity、Claude Code 与 Flock 房间历史中检索过往讨论、工具调用与决策，并一键带入实时房间继续对话。",
+      "在 DSH、Codex、Antigravity、Claude Code 与 Flock 房间历史中检索过往讨论、工具调用与决策。",
     noResults: "未找到与「{query}」匹配的记录。",
-    continueInRoom: "在房间中继续",
     untitledSession: "未命名会话",
     setupSourcesBtn: "配置同步源",
-    kindLabels: {
-      user: "用户",
-      assistant: "助手",
-      tool: "工具",
-      title: "标题",
-    },
+    copySessionTooltip: "点击复制完整 Session ID",
+    copiedBadge: "已复制",
   },
   wizard: {
     title: "SessionGraph 初始化与实时同步",
