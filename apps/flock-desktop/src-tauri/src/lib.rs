@@ -30,22 +30,47 @@ fn flock_ws_url() -> String {
     format!("ws://{}/ws/ui", flock_base_addr())
 }
 
+fn resolve_home_dir(
+    prefer_windows: bool,
+    home: Option<std::ffi::OsString>,
+    userprofile: Option<std::ffi::OsString>,
+    homedrive: Option<std::ffi::OsString>,
+    homepath: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    let home = home.filter(|v| !v.is_empty());
+    let userprofile = userprofile.filter(|v| !v.is_empty());
+    let homedrive = homedrive.filter(|v| !v.is_empty());
+    let homepath = homepath.filter(|v| !v.is_empty());
+
+    let drive_path = match (homedrive, homepath) {
+        (Some(drive), Some(path)) => {
+            let mut combined = drive;
+            combined.push(path);
+            Some(PathBuf::from(combined))
+        }
+        _ => None,
+    };
+
+    if prefer_windows {
+        return userprofile
+            .map(PathBuf::from)
+            .or(drive_path)
+            .or_else(|| home.map(PathBuf::from));
+    }
+
+    home.map(PathBuf::from)
+        .or_else(|| userprofile.map(PathBuf::from))
+        .or(drive_path)
+}
+
 fn user_home_dir_fallback() -> Option<PathBuf> {
-    if let Some(val) = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .filter(|v| !v.is_empty())
-    {
-        return Some(PathBuf::from(val));
-    }
-    if let (Some(drive), Some(path)) = (
-        std::env::var_os("HOMEDRIVE").filter(|v| !v.is_empty()),
-        std::env::var_os("HOMEPATH").filter(|v| !v.is_empty()),
-    ) {
-        let mut combined = PathBuf::from(drive);
-        combined.push(path);
-        return Some(combined);
-    }
-    None
+    resolve_home_dir(
+        cfg!(windows),
+        std::env::var_os("HOME"),
+        std::env::var_os("USERPROFILE"),
+        std::env::var_os("HOMEDRIVE"),
+        std::env::var_os("HOMEPATH"),
+    )
 }
 
 fn flock_home_dir() -> PathBuf {
@@ -186,13 +211,17 @@ fn file_to_data_url(path: &std::path::Path) -> Option<String> {
     Some(format!("data:{mime};base64,{}", base64_encode(&bytes)))
 }
 
-fn expand_tilde(raw: &str) -> PathBuf {
-    if let Some(rest) = raw.strip_prefix("~/") {
-        if let Ok(home) = std::env::var("HOME") {
-            return PathBuf::from(home).join(rest);
+fn expand_tilde_with_home(raw: &str, home: Option<PathBuf>) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        if let Some(home_dir) = home {
+            return home_dir.join(rest);
         }
     }
     PathBuf::from(raw)
+}
+
+fn expand_tilde(raw: &str) -> PathBuf {
+    expand_tilde_with_home(raw, user_home_dir_fallback())
 }
 
 fn resolve_peers_toml_avatar(flock_home: &std::path::Path, key: &str) -> Option<String> {
@@ -1256,5 +1285,37 @@ mod tests {
         assert_eq!(cmd_missing, Some("codex resume 'abc'".to_string()));
 
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn resolve_home_and_expand_tilde_support_windows_and_unix() {
+        assert_eq!(
+            resolve_home_dir(
+                true,
+                Some(std::ffi::OsString::from("/c/msys")),
+                Some(std::ffi::OsString::from(r"C:\Users\win")),
+                None,
+                None,
+            ),
+            Some(PathBuf::from(r"C:\Users\win"))
+        );
+        assert_eq!(
+            resolve_home_dir(
+                false,
+                Some(std::ffi::OsString::from("/Users/mac")),
+                Some(std::ffi::OsString::from("/ignored")),
+                None,
+                None,
+            ),
+            Some(PathBuf::from("/Users/mac"))
+        );
+        assert_eq!(
+            expand_tilde_with_home(r"~\.config\flock\avatar.png", Some(PathBuf::from("/home/u"))),
+            PathBuf::from("/home/u").join(r".config\flock\avatar.png")
+        );
+        assert_eq!(
+            expand_tilde_with_home("~/.config/flock/avatar.png", Some(PathBuf::from("/home/u"))),
+            PathBuf::from("/home/u").join(".config/flock/avatar.png")
+        );
     }
 }

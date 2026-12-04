@@ -366,7 +366,7 @@ export const SessionGraphWizard: React.FC<SessionGraphWizardProps> = ({
                           {src.workspaces_sample.slice(0, 3).map((ws) => (
                             <span key={ws} className="pill slate mono">
                               <FolderGit2 size={10} />
-                              {ws.split("/").filter(Boolean).pop() || ws}
+                              {ws.split(/[/\\]/).filter(Boolean).pop() || ws}
                             </span>
                           ))}
                         </div>
