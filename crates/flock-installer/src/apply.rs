@@ -848,7 +848,7 @@ fn apply_dsh_desktop(
             fs::create_dir_all(parent)?;
         }
         if fs::symlink_metadata(&link_path).is_ok() {
-            fs::remove_file(&link_path)?;
+            remove_symlink(&link_path)?;
         }
         create_symlink(&src, &link_path)?;
     }
@@ -982,7 +982,7 @@ fn rollback_dsh_desktop(
     }
 
     if symlink_exists {
-        fs::remove_file(&link_path)?;
+        remove_symlink(&link_path)?;
     }
 
     if cordis_changed {
@@ -1130,12 +1130,43 @@ fn create_symlink(src: &Path, dst: &Path) -> Result<()> {
         std::os::unix::fs::symlink(src, dst)?;
         Ok(())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        if std::os::windows::fs::symlink_dir(src, dst).is_ok() {
+            return Ok(());
+        }
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(dst)
+            .arg(src)
+            .status()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(FlockError::Internal(format!(
+                "failed to create Windows directory junction {} -> {}",
+                dst.display(),
+                src.display()
+            )))
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (src, dst);
         Err(FlockError::Internal(
-            "symlinks are only supported on Unix platforms".to_string(),
+            "symlinks are not supported on this platform".to_string(),
         ))
+    }
+}
+
+fn remove_symlink(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        fs::remove_dir(path).or_else(|_| fs::remove_file(path))
+    }
+    #[cfg(not(windows))]
+    {
+        fs::remove_file(path)
     }
 }
 

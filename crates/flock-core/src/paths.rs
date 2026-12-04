@@ -9,12 +9,24 @@ pub const DEFAULT_DEBOUNCE_MS: u64 = 2000;
 pub const DEFAULT_MAX_RETRIES: u32 = 3;
 pub const DEFAULT_RETRY_BACKOFF_MS: u64 = 3000;
 
-/// Returns the user's home directory, respecting `HOME` on Unix.
+/// Returns the user's home directory, respecting `HOME` on Unix and `USERPROFILE` /
+/// `HOMEDRIVE`+`HOMEPATH` on Windows.
 pub fn user_home_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
+    if let Some(val) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(val);
+    }
+    if let Some(val) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+        return PathBuf::from(val);
+    }
+    if let (Some(drive), Some(path)) = (
+        std::env::var_os("HOMEDRIVE").filter(|v| !v.is_empty()),
+        std::env::var_os("HOMEPATH").filter(|v| !v.is_empty()),
+    ) {
+        let mut combined = PathBuf::from(drive);
+        combined.push(path);
+        return combined;
+    }
+    PathBuf::from(".")
 }
 
 /// Returns `$FLOCK_HOME` or `~/.config/flock`.

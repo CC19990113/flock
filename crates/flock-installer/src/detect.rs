@@ -204,9 +204,21 @@ fn format_config_details(
 fn find_binary_in_path(bin_name: &str, path_env: Option<&str>) -> Option<PathBuf> {
     let path_str = path_env?;
     for dir in std::env::split_paths(path_str) {
-        let candidate = dir.join(bin_name);
-        if candidate.is_file() {
-            return Some(candidate);
+        #[cfg(windows)]
+        {
+            for ext in ["", ".exe", ".cmd", ".bat"] {
+                let candidate = dir.join(format!("{bin_name}{ext}"));
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let candidate = dir.join(bin_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
         }
     }
     None

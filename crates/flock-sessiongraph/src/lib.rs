@@ -846,10 +846,21 @@ fn now_millis() -> i64 {
 }
 
 fn default_user_home() -> Option<PathBuf> {
-    std::env::var_os("HOME")
+    if let Some(val) = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
+    {
+        return Some(PathBuf::from(val));
+    }
+    if let (Some(drive), Some(path)) = (
+        std::env::var_os("HOMEDRIVE").filter(|v| !v.is_empty()),
+        std::env::var_os("HOMEPATH").filter(|v| !v.is_empty()),
+    ) {
+        let mut combined = PathBuf::from(drive);
+        combined.push(path);
+        return Some(combined);
+    }
+    None
 }
 
 fn default_flock_home() -> PathBuf {

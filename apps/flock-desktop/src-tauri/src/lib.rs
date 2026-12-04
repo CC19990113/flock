@@ -30,6 +30,24 @@ fn flock_ws_url() -> String {
     format!("ws://{}/ws/ui", flock_base_addr())
 }
 
+fn user_home_dir_fallback() -> Option<PathBuf> {
+    if let Some(val) = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+    {
+        return Some(PathBuf::from(val));
+    }
+    if let (Some(drive), Some(path)) = (
+        std::env::var_os("HOMEDRIVE").filter(|v| !v.is_empty()),
+        std::env::var_os("HOMEPATH").filter(|v| !v.is_empty()),
+    ) {
+        let mut combined = PathBuf::from(drive);
+        combined.push(path);
+        return Some(combined);
+    }
+    None
+}
+
 fn flock_home_dir() -> PathBuf {
     if let Ok(val) = std::env::var("FLOCK_HOME") {
         let trimmed = val.trim();
@@ -37,11 +55,8 @@ fn flock_home_dir() -> PathBuf {
             return PathBuf::from(trimmed);
         }
     }
-    if let Ok(home) = std::env::var("HOME") {
-        let trimmed = home.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed).join(".config").join("flock");
-        }
+    if let Some(home) = user_home_dir_fallback() {
+        return home.join(".config").join("flock");
     }
     PathBuf::from(".config/flock")
 }
@@ -718,6 +733,8 @@ fn update_tray_ui(app: &AppHandle) {
 }
 
 fn resolve_flock_binary() -> Option<PathBuf> {
+    const FLOCK_BIN_NAME: &str = if cfg!(windows) { "flock.exe" } else { "flock" };
+
     if let Ok(env_bin) = std::env::var("FLOCK_BIN") {
         let p = PathBuf::from(env_bin.trim());
         if p.exists() {
@@ -727,21 +744,25 @@ fn resolve_flock_binary() -> Option<PathBuf> {
 
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let sibling = dir.join("flock");
+            let sibling = dir.join(FLOCK_BIN_NAME);
             if sibling.exists() {
                 return Some(sibling);
+            }
+            let resource_bin = dir.join("resources").join(FLOCK_BIN_NAME);
+            if resource_bin.exists() {
+                return Some(resource_bin);
             }
         }
     }
 
-    if let Ok(home) = std::env::var("HOME") {
-        let cargo_bin = PathBuf::from(home).join(".cargo/bin/flock");
+    if let Some(home) = user_home_dir_fallback() {
+        let cargo_bin = home.join(".cargo").join("bin").join(FLOCK_BIN_NAME);
         if cargo_bin.exists() {
             return Some(cargo_bin);
         }
     }
 
-    Some(PathBuf::from("flock"))
+    Some(PathBuf::from(FLOCK_BIN_NAME))
 }
 
 async fn ensure_daemon_running(app: AppHandle) {
@@ -770,12 +791,18 @@ async fn ensure_daemon_running(app: AppHandle) {
         Err(_) => (Stdio::null(), Stdio::null()),
     };
 
-    match Command::new(&bin)
-        .arg("daemon")
+    let mut cmd = Command::new(&bin);
+    cmd.arg("daemon")
         .stdin(Stdio::null())
         .stdout(stdout_cfg)
-        .stderr(stderr_cfg)
-        .spawn()
+        .stderr(stderr_cfg);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+
+    match cmd.spawn()
     {
         Ok(child) => {
             if let Some(state) = app.try_state::<DaemonChild>() {

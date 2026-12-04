@@ -28,8 +28,26 @@ impl InstallerPaths {
             dsh_home: dsh_home(),
             gemini_home: gemini_home(),
             repo_root: resolve_repo_root(),
-            antigravity_app: Some(PathBuf::from("/Applications/Antigravity.app")),
-            dsh_app: Some(PathBuf::from("/Applications/DeepSeek Harness.app")),
+            antigravity_app: {
+                #[cfg(target_os = "macos")]
+                {
+                    Some(PathBuf::from("/Applications/Antigravity.app"))
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    None
+                }
+            },
+            dsh_app: {
+                #[cfg(target_os = "macos")]
+                {
+                    Some(PathBuf::from("/Applications/DeepSeek Harness.app"))
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    None
+                }
+            },
             probe_processes: true,
             path_env: std::env::var("PATH").ok(),
         }
@@ -170,6 +188,10 @@ pub fn resolve_adapters_root_from_exe(exe: &Path) -> Option<PathBuf> {
         let resources = ancestor.join("Resources");
         if has_adapters_dir(&resources) {
             return Some(resources);
+        }
+        let resources_lower = ancestor.join("resources");
+        if has_adapters_dir(&resources_lower) {
+            return Some(resources_lower);
         }
     }
     None

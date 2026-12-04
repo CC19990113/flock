@@ -645,13 +645,17 @@ export const App: React.FC = () => {
   }, [sgProgress]);
 
   const tauriEnv = isTauriEnv();
+  const isMacTauri =
+    tauriEnv &&
+    typeof navigator !== "undefined" &&
+    /Mac/i.test(navigator.platform || navigator.userAgent);
   const meta = t.app.tabs[activeTab];
 
   return (
-    <div className={`app-shell ${tauriEnv ? "tauri-overlay" : ""}`}>
+    <div className={`app-shell ${isMacTauri ? "tauri-overlay" : ""}`}>
       {/* Sidebar */}
       <aside className="sidebar">
-        {tauriEnv && <div className="sidebar-drag-strip" data-tauri-drag-region />}
+        {isMacTauri && <div className="sidebar-drag-strip" data-tauri-drag-region />}
         <div className="brand">
           <div className="brand-mark" aria-hidden="true">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.3" strokeLinecap="round" strokeLinejoin="round">
