@@ -114,7 +114,9 @@ pub fn doctor_with_paths(paths: &InstallerPaths) -> Result<DoctorReport> {
     let dsh_link = paths.dsh_node_modules_link();
     if dsh_profile.is_dir() {
         let link_meta = fs::symlink_metadata(&dsh_link).ok();
-        let is_symlink = link_meta.as_ref().is_some_and(|m| m.file_type().is_symlink());
+        let is_symlink = link_meta
+            .as_ref()
+            .is_some_and(crate::detect::is_link_or_junction);
         let link_resolves = dsh_link.exists();
         let built_exists = dsh_link.join("lib").join("host.js").is_file();
         let (ok, msg) = if !is_symlink && link_meta.is_none() {

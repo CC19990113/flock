@@ -763,7 +763,7 @@ fn apply_dsh_desktop(
 
     let link_path = paths.dsh_node_modules_link();
     if let Ok(meta) = fs::symlink_metadata(&link_path)
-        && !meta.file_type().is_symlink()
+        && !crate::detect::is_link_or_junction(&meta)
     {
         return Err(FlockError::InvalidRequest(format!(
             "refusing to replace non-symlink path at {}",
@@ -906,7 +906,7 @@ fn rollback_dsh_desktop(
 
     let symlink_exists = fs::symlink_metadata(&link_path)
         .ok()
-        .is_some_and(|m| m.file_type().is_symlink());
+        .is_some_and(|m| crate::detect::is_link_or_junction(&m));
 
     let current_bytes = if cordis_path.exists() {
         fs::read(&cordis_path)?
@@ -1109,13 +1109,13 @@ fn is_symlink_to(link_path: &Path, expected_target: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(link_path) else {
         return false;
     };
-    if !meta.file_type().is_symlink() {
+    if !crate::detect::is_link_or_junction(&meta) {
         return false;
     }
-    let Ok(raw_target) = fs::read_link(link_path) else {
-        return false;
-    };
-    if raw_target == expected_target {
+    if fs::read_link(link_path)
+        .ok()
+        .is_some_and(|raw| raw == expected_target)
+    {
         return true;
     }
     match (fs::canonicalize(link_path), fs::canonicalize(expected_target)) {
@@ -1135,10 +1135,12 @@ fn create_symlink(src: &Path, dst: &Path) -> Result<()> {
         if std::os::windows::fs::symlink_dir(src, dst).is_ok() {
             return Ok(());
         }
+        use std::os::windows::process::CommandExt;
         let status = std::process::Command::new("cmd")
             .args(["/C", "mklink", "/J"])
             .arg(dst)
             .arg(src)
+            .creation_flags(0x0800_0000)
             .status()?;
         if status.success() {
             Ok(())

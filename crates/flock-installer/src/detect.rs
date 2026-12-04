@@ -82,7 +82,7 @@ fn detect_dsh_desktop(paths: &InstallerPaths, desc: &HarnessDescriptor) -> Harne
     let symlink_meta = fs::symlink_metadata(&link_path).ok();
     let symlink_ok = symlink_meta
         .as_ref()
-        .is_some_and(|m| m.file_type().is_symlink())
+        .is_some_and(is_link_or_junction)
         && link_path.exists();
 
     let cordis_path = paths.dsh_cordis_patch_path();
@@ -126,10 +126,9 @@ fn detect_config_harness<F>(
 where
     F: Fn(&[u8]) -> bool,
 {
-    let path_env = paths.path_env.as_deref();
     let bin_path = desc
         .cli_binary
-        .and_then(|bin| find_binary_in_path(bin, path_env));
+        .and_then(|bin| find_binary_for_paths(bin, paths));
     let config_path = desc
         .config_path(paths)
         .unwrap_or_else(|| paths.home_dir.clone());
@@ -139,7 +138,11 @@ where
         HarnessTarget::ClaudeCode => paths.claude_dir().exists(),
         HarnessTarget::Codex => paths.codex_dir().exists(),
         HarnessTarget::OpenCode => paths.opencode_dir().exists(),
-        HarnessTarget::GeminiCli => paths.gemini_cli_dir().exists(),
+        HarnessTarget::GeminiCli => {
+            paths.gemini_cli_dir().exists()
+                || paths.gemini_home.join("oauth_creds.json").is_file()
+                || paths.gemini_home.join("tmp").is_dir()
+        }
         _ => false,
     };
 
@@ -201,20 +204,49 @@ fn format_config_details(
     parts.join(", ")
 }
 
-fn find_binary_in_path(bin_name: &str, path_env: Option<&str>) -> Option<PathBuf> {
-    let path_str = path_env?;
-    for dir in std::env::split_paths(path_str) {
-        #[cfg(windows)]
-        {
-            for ext in ["", ".exe", ".cmd", ".bat"] {
+/// Returns `true` if `meta` is a symbolic link or a Windows NTFS reparse point / junction.
+pub(crate) fn is_link_or_junction(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn find_binary_for_paths(bin_name: &str, paths: &InstallerPaths) -> Option<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(path_str) = paths.path_env.as_deref() {
+        dirs.extend(std::env::split_paths(path_str));
+    }
+    dirs.extend(paths.extra_bin_dirs.iter().cloned());
+    find_binary_in_dirs(bin_name, &dirs, cfg!(windows))
+}
+
+fn find_binary_in_dirs(
+    bin_name: &str,
+    dirs: &[PathBuf],
+    windows_mode: bool,
+) -> Option<PathBuf> {
+    let mut seen = std::collections::HashSet::new();
+    for dir in dirs {
+        if !seen.insert(dir.clone()) {
+            continue;
+        }
+        if windows_mode {
+            for ext in [".exe", ".cmd", ".bat", ".com"] {
                 let candidate = dir.join(format!("{bin_name}{ext}"));
                 if candidate.is_file() {
                     return Some(candidate);
                 }
             }
-        }
-        #[cfg(not(windows))]
-        {
+        } else {
             let candidate = dir.join(bin_name);
             if candidate.is_file() {
                 return Some(candidate);
@@ -238,5 +270,44 @@ fn is_process_running(pattern: &str) -> bool {
     {
         let _ = pattern;
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_binary_in_dirs_prefers_windows_extensions_over_bare_shims() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("npm");
+        fs::create_dir_all(&dir).unwrap();
+
+        fs::write(dir.join("codex"), "#!/bin/sh\n").unwrap();
+        assert_eq!(find_binary_in_dirs("codex", &[dir.clone()], true), None);
+
+        fs::write(dir.join("codex.bat"), "@echo off\r\n").unwrap();
+        assert_eq!(
+            find_binary_in_dirs("codex", &[dir.clone()], true),
+            Some(dir.join("codex.bat"))
+        );
+
+        fs::write(dir.join("codex.cmd"), "@echo off\r\n").unwrap();
+        assert_eq!(
+            find_binary_in_dirs("codex", &[dir.clone()], true),
+            Some(dir.join("codex.cmd"))
+        );
+
+        fs::write(dir.join("codex.exe"), "MZ").unwrap();
+        assert_eq!(
+            find_binary_in_dirs("codex", &[dir.clone()], true),
+            Some(dir.join("codex.exe"))
+        );
+
+        // Non-Windows mode matches bare binary
+        assert_eq!(
+            find_binary_in_dirs("codex", &[dir.clone()], false),
+            Some(dir.join("codex"))
+        );
     }
 }

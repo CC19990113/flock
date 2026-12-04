@@ -1175,3 +1175,137 @@ fn resolves_bundled_adapters_from_macos_app_resources() {
     let resolved = flock_installer::paths::resolve_adapters_root_from_exe(&exe);
     assert_eq!(resolved.as_deref(), Some(resources.as_path()));
 }
+
+#[test]
+fn detects_cli_via_extra_bin_dirs_when_path_env_is_none() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let bin_dir = tmp.path().join("extra-bin");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&bin_dir).unwrap();
+
+    #[cfg(windows)]
+    fs::write(bin_dir.join("claude.exe"), "MZ").unwrap();
+    #[cfg(not(windows))]
+    fs::write(bin_dir.join("claude"), "#!/bin/sh\n").unwrap();
+
+    let mut paths = InstallerPaths::for_sandbox(
+        home,
+        tmp.path().join("flock"),
+        tmp.path().join("dsh"),
+        tmp.path().join("gemini"),
+        tmp.path().join("repo"),
+    );
+    assert!(paths.path_env.is_none());
+    paths.extra_bin_dirs = vec![bin_dir.clone()];
+
+    let dets = detect_with_paths(&paths).unwrap();
+    let claude = dets.iter().find(|d| d.id == "claude").unwrap();
+    assert!(claude.installed);
+    assert!(claude.details.contains("bin="));
+    assert!(claude.details.contains(&bin_dir.display().to_string()));
+}
+
+#[test]
+fn custom_config_dirs_detect_apply_and_rollback() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let flock_home = tmp.path().join("flock");
+    let custom_claude = tmp.path().join("custom-claude");
+    let custom_codex = tmp.path().join("custom-codex");
+    let custom_opencode = tmp.path().join("custom-opencode");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&flock_home).unwrap();
+    fs::create_dir_all(&custom_claude).unwrap();
+    fs::create_dir_all(&custom_codex).unwrap();
+    fs::create_dir_all(&custom_opencode).unwrap();
+
+    fs::write(custom_claude.join(".claude.json"), "{}\n").unwrap();
+    fs::write(custom_codex.join("config.toml"), "model = \"o3\"\n").unwrap();
+    fs::write(custom_opencode.join("opencode.json"), "{}\n").unwrap();
+    fs::write(
+        flock_home.join("auth.token"),
+        "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\n",
+    )
+    .unwrap();
+
+    let mut paths = InstallerPaths::for_sandbox(
+        home.clone(),
+        flock_home,
+        tmp.path().join("dsh"),
+        tmp.path().join("gemini"),
+        tmp.path().join("repo"),
+    );
+    paths.claude_config_dir = Some(custom_claude.clone());
+    paths.codex_home = Some(custom_codex.clone());
+    paths.opencode_config_dir = Some(custom_opencode.clone());
+
+    let dets_before = detect_with_paths(&paths).unwrap();
+    for id in ["claude", "codex", "opencode"] {
+        let det = dets_before.iter().find(|d| d.id == id).unwrap();
+        assert!(det.installed, "{id} should be detected via custom dir");
+        assert!(!det.applied, "{id} should not be applied yet");
+    }
+
+    apply_with_paths(&paths, HarnessTarget::ClaudeCode, false).unwrap();
+    apply_with_paths(&paths, HarnessTarget::Codex, false).unwrap();
+    apply_with_paths(&paths, HarnessTarget::OpenCode, false).unwrap();
+
+    // Default home paths must remain untouched
+    assert!(!home.join(".claude.json").exists());
+    assert!(!home.join(".codex").exists());
+    assert!(!home.join(".config").join("opencode").exists());
+
+    let dets_after = detect_with_paths(&paths).unwrap();
+    for id in ["claude", "codex", "opencode"] {
+        assert!(
+            dets_after.iter().find(|d| d.id == id).unwrap().applied,
+            "{id} should be applied in custom dir"
+        );
+    }
+
+    rollback_with_paths(&paths, HarnessTarget::ClaudeCode, false).unwrap();
+    rollback_with_paths(&paths, HarnessTarget::Codex, false).unwrap();
+    rollback_with_paths(&paths, HarnessTarget::OpenCode, false).unwrap();
+
+    assert_eq!(fs::read_to_string(custom_claude.join(".claude.json")).unwrap(), "{}\n");
+    assert_eq!(
+        fs::read_to_string(custom_codex.join("config.toml")).unwrap(),
+        "model = \"o3\"\n"
+    );
+    assert_eq!(fs::read_to_string(custom_opencode.join("opencode.json")).unwrap(), "{}\n");
+}
+
+#[test]
+fn gemini_cli_detects_tmp_or_oauth_without_antigravity_false_positive() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let gemini_home = tmp.path().join("gemini");
+    fs::create_dir_all(&home).unwrap();
+    // Only Antigravity config exists inside gemini_home -> must NOT mark Gemini CLI installed
+    fs::create_dir_all(gemini_home.join("config")).unwrap();
+    fs::create_dir_all(gemini_home.join("antigravity")).unwrap();
+
+    let paths = InstallerPaths::for_sandbox(
+        home,
+        tmp.path().join("flock"),
+        tmp.path().join("dsh"),
+        gemini_home.clone(),
+        tmp.path().join("repo"),
+    );
+
+    let dets_agy_only = detect_with_paths(&paths).unwrap();
+    assert!(dets_agy_only.iter().find(|d| d.id == "antigravity").unwrap().installed);
+    assert!(!dets_agy_only.iter().find(|d| d.id == "gemini").unwrap().installed);
+
+    // Creating ~/.gemini/tmp marks Gemini CLI installed
+    fs::create_dir_all(gemini_home.join("tmp")).unwrap();
+    let dets_with_tmp = detect_with_paths(&paths).unwrap();
+    assert!(dets_with_tmp.iter().find(|d| d.id == "gemini").unwrap().installed);
+
+    // Removing tmp and adding oauth_creds.json also marks Gemini CLI installed
+    fs::remove_dir_all(gemini_home.join("tmp")).unwrap();
+    fs::write(gemini_home.join("oauth_creds.json"), "{}").unwrap();
+    let dets_with_oauth = detect_with_paths(&paths).unwrap();
+    assert!(dets_with_oauth.iter().find(|d| d.id == "gemini").unwrap().installed);
+}

@@ -1,4 +1,6 @@
-use flock_core::paths::{dsh_home, flock_home, gemini_home, user_home_dir};
+use flock_core::paths::{
+    dsh_home, extra_cli_bin_dirs, flock_home, gemini_home, opencode_config_dir, user_home_dir,
+};
 use flock_core::{FlockError, Result};
 use std::path::{Path, PathBuf};
 
@@ -11,6 +13,10 @@ pub struct InstallerPaths {
     pub flock_home: PathBuf,
     pub dsh_home: PathBuf,
     pub gemini_home: PathBuf,
+    pub claude_config_dir: Option<PathBuf>,
+    pub codex_home: Option<PathBuf>,
+    pub opencode_config_dir: Option<PathBuf>,
+    pub extra_bin_dirs: Vec<PathBuf>,
     pub repo_root: Option<PathBuf>,
     pub antigravity_app: Option<PathBuf>,
     pub dsh_app: Option<PathBuf>,
@@ -20,20 +26,42 @@ pub struct InstallerPaths {
 
 impl InstallerPaths {
     /// Builds [`InstallerPaths`] from `FLOCK_HOME`, `DSH_HOME`, `GEMINI_HOME`,
-    /// `FLOCK_REPO_ROOT`, `HOME`, and `PATH`.
+    /// `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `OPENCODE_CONFIG_DIR`,
+    /// `FLOCK_REPO_ROOT`, `USERPROFILE`/`HOME`, and `PATH`.
     pub fn from_env() -> Self {
+        let home_dir = user_home_dir();
+        let extra_bin_dirs = extra_cli_bin_dirs(&home_dir);
         Self {
-            home_dir: user_home_dir(),
+            home_dir,
             flock_home: flock_home(),
             dsh_home: dsh_home(),
             gemini_home: gemini_home(),
+            claude_config_dir: std::env::var_os("CLAUDE_CONFIG_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
+            codex_home: std::env::var_os("CODEX_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
+            opencode_config_dir: Some(opencode_config_dir()),
+            extra_bin_dirs,
             repo_root: resolve_repo_root(),
             antigravity_app: {
                 #[cfg(target_os = "macos")]
                 {
                     Some(PathBuf::from("/Applications/Antigravity.app"))
                 }
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(target_os = "windows")]
+                {
+                    resolve_windows_app_exe(&[
+                        &["Programs", "Antigravity", "Antigravity.exe"],
+                        &["Antigravity", "Antigravity.exe"],
+                    ])
+                    .or_else(|| {
+                        let pf = PathBuf::from(r"C:\Program Files\Antigravity\Antigravity.exe");
+                        pf.is_file().then_some(pf)
+                    })
+                }
+                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
                 {
                     None
                 }
@@ -43,7 +71,14 @@ impl InstallerPaths {
                 {
                     Some(PathBuf::from("/Applications/DeepSeek Harness.app"))
                 }
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(target_os = "windows")]
+                {
+                    resolve_windows_app_exe(&[
+                        &["Programs", "DeepSeek Harness", "DeepSeek Harness.exe"],
+                        &["DeepSeek Harness", "DeepSeek Harness.exe"],
+                    ])
+                }
+                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
                 {
                     None
                 }
@@ -66,6 +101,10 @@ impl InstallerPaths {
             flock_home,
             dsh_home,
             gemini_home,
+            claude_config_dir: None,
+            codex_home: None,
+            opencode_config_dir: None,
+            extra_bin_dirs: Vec::new(),
             repo_root: Some(repo_root),
             antigravity_app: None,
             dsh_app: None,
@@ -121,15 +160,22 @@ impl InstallerPaths {
     }
 
     pub fn claude_dir(&self) -> PathBuf {
-        self.home_dir.join(".claude")
+        self.claude_config_dir
+            .clone()
+            .unwrap_or_else(|| self.home_dir.join(".claude"))
     }
 
     pub fn claude_config_path(&self) -> PathBuf {
+        if let Some(dir) = &self.claude_config_dir {
+            return dir.join(".claude.json");
+        }
         self.home_dir.join(".claude.json")
     }
 
     pub fn codex_dir(&self) -> PathBuf {
-        self.home_dir.join(".codex")
+        self.codex_home
+            .clone()
+            .unwrap_or_else(|| self.home_dir.join(".codex"))
     }
 
     pub fn codex_config_path(&self) -> PathBuf {
@@ -137,7 +183,9 @@ impl InstallerPaths {
     }
 
     pub fn opencode_dir(&self) -> PathBuf {
-        self.home_dir.join(".config").join("opencode")
+        self.opencode_config_dir
+            .clone()
+            .unwrap_or_else(|| self.home_dir.join(".config").join("opencode"))
     }
 
     /// Resolves OpenCode's JSON config path.
@@ -197,6 +245,22 @@ pub fn resolve_adapters_root_from_exe(exe: &Path) -> Option<PathBuf> {
     None
 }
 
+#[cfg(target_os = "windows")]
+fn resolve_windows_app_exe(rel_candidates: &[&[&str]]) -> Option<PathBuf> {
+    let local_appdata = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty())?;
+    let base = PathBuf::from(local_appdata);
+    for parts in rel_candidates {
+        let mut candidate = base.clone();
+        for part in *parts {
+            candidate.push(part);
+        }
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 /// Resolves the Flock source repository or bundled resources root from `FLOCK_REPO_ROOT`,
 /// current working directory ancestors, current executable bundle/ancestors, or `CARGO_MANIFEST_DIR`.
 pub fn resolve_repo_root() -> Option<PathBuf> {
@@ -227,5 +291,21 @@ pub fn resolve_repo_root() -> Option<PathBuf> {
         return Some(root.to_path_buf());
     }
 
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_windows_app_exe(rel_candidates: &[&[&str]]) -> Option<PathBuf> {
+    let local_appdata = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty())?;
+    let base = PathBuf::from(local_appdata);
+    for parts in rel_candidates {
+        let mut candidate = base.clone();
+        for part in *parts {
+            candidate.push(part);
+        }
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
     None
 }
