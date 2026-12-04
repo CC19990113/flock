@@ -1,6 +1,7 @@
 use crate::guard::{has_flock_block, json_has_key_path, toml_has_table_path};
 use crate::paths::InstallerPaths;
 use crate::registry::{HARNESS_REGISTRY, HarnessDescriptor, HarnessIntegrationKind};
+use flock_core::paths::read_auth_token;
 use flock_core::{HarnessDetection, HarnessTarget, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -34,8 +35,13 @@ fn detect_antigravity(paths: &InstallerPaths, desc: &HarnessDescriptor) -> Harne
     let installed = gemini_exists || app_exists;
 
     let plugin_dir = paths.antigravity_plugin_dest();
-    let applied = plugin_dir.join("plugin.json").is_file()
+    let files_present = plugin_dir.join("plugin.json").is_file()
         && plugin_dir.join("mcp_config.json").is_file();
+    let token_synced = !files_present
+        || fs::read(plugin_dir.join("mcp_config.json"))
+            .map(|b| config_has_current_token(paths, &b))
+            .unwrap_or(false);
+    let applied = files_present && token_synced;
 
     let running = if paths.probe_processes {
         is_process_running("Antigravity.app/Contents/MacOS")
@@ -43,7 +49,7 @@ fn detect_antigravity(paths: &InstallerPaths, desc: &HarnessDescriptor) -> Harne
         false
     };
 
-    let details = format!(
+    let mut details = format!(
         "gemini_home={} (exists={}), plugin_dir={} (applied={}), app_bundle={}",
         paths.gemini_home.display(),
         gemini_exists,
@@ -51,6 +57,9 @@ fn detect_antigravity(paths: &InstallerPaths, desc: &HarnessDescriptor) -> Harne
         applied,
         app_exists
     );
+    if files_present && !token_synced {
+        details.push_str(", token_stale=true");
+    }
 
     HarnessDetection {
         id: desc.id.to_string(),
@@ -136,11 +145,21 @@ where
 
     let installed = config_exists || extra_dir_exists || bin_path.is_some();
 
-    let applied = fs::read(&config_path)
-        .map(|bytes| has_flock_entry(&bytes))
-        .unwrap_or(false);
+    let raw_bytes = fs::read(&config_path).ok();
+    let entry_present = raw_bytes.as_deref().is_some_and(has_flock_entry);
+    let token_synced = !entry_present
+        || raw_bytes
+            .as_deref()
+            .is_some_and(|bytes| config_has_current_token(paths, bytes));
+    let applied = entry_present && token_synced;
 
-    let details = format_config_details(&config_path, config_exists, applied, bin_path.as_deref());
+    let details = format_config_details(
+        &config_path,
+        config_exists,
+        applied,
+        entry_present && !token_synced,
+        bin_path.as_deref(),
+    );
 
     HarnessDetection {
         id: desc.id.to_string(),
@@ -153,10 +172,18 @@ where
     }
 }
 
+fn config_has_current_token(paths: &InstallerPaths, bytes: &[u8]) -> bool {
+    match read_auth_token(&paths.flock_home) {
+        Some(token) => String::from_utf8_lossy(bytes).contains(&format!("token={token}")),
+        None => true,
+    }
+}
+
 fn format_config_details(
     config_path: &Path,
     config_exists: bool,
     applied: bool,
+    token_stale: bool,
     bin_path: Option<&Path>,
 ) -> String {
     let mut parts = vec![format!(
@@ -165,6 +192,9 @@ fn format_config_details(
         config_exists,
         applied
     )];
+    if token_stale {
+        parts.push("token_stale=true".to_string());
+    }
     if let Some(bin) = bin_path {
         parts.push(format!("bin={}", bin.display()));
     }

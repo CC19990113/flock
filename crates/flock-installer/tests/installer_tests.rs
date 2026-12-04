@@ -1108,3 +1108,54 @@ fn edge_cases_toml_no_trailing_newline_token_rotation_and_json_post_apply_user_e
     );
     assert!(claude_after_rb["mcpServers"].get("flock").is_none());
 }
+
+#[test]
+fn detect_flags_stale_auth_token_and_reapply_resyncs() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let flock_home = tmp.path().join("flock");
+    let gemini_home = tmp.path().join("gemini");
+    let repo = tmp.path().join("repo");
+    setup_sandbox_repo(&repo, true);
+
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&gemini_home).unwrap();
+    fs::create_dir_all(&flock_home).unwrap();
+    fs::write(home.join(".claude.json"), "{}\n").unwrap();
+
+    let tok1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let tok2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    fs::write(flock_home.join("auth.token"), format!("{tok1}\n")).unwrap();
+
+    let paths = InstallerPaths::for_sandbox(
+        home,
+        flock_home.clone(),
+        tmp.path().join("dsh"),
+        gemini_home,
+        repo,
+    );
+
+    apply_with_paths(&paths, HarnessTarget::Antigravity, false).unwrap();
+    apply_with_paths(&paths, HarnessTarget::ClaudeCode, false).unwrap();
+
+    let dets_v1 = detect_with_paths(&paths).unwrap();
+    assert!(dets_v1.iter().find(|d| d.id == "antigravity").unwrap().applied);
+    assert!(dets_v1.iter().find(|d| d.id == "claude").unwrap().applied);
+
+    // Rotate auth.token without re-applying yet -> detect must report applied=false + token_stale=true
+    fs::write(flock_home.join("auth.token"), format!("{tok2}\n")).unwrap();
+    let dets_stale = detect_with_paths(&paths).unwrap();
+    let agy_stale = dets_stale.iter().find(|d| d.id == "antigravity").unwrap();
+    let claude_stale = dets_stale.iter().find(|d| d.id == "claude").unwrap();
+    assert!(!agy_stale.applied);
+    assert!(agy_stale.details.contains("token_stale=true"));
+    assert!(!claude_stale.applied);
+    assert!(claude_stale.details.contains("token_stale=true"));
+
+    // Re-applying syncs the new token and clears stale status
+    apply_with_paths(&paths, HarnessTarget::Antigravity, false).unwrap();
+    apply_with_paths(&paths, HarnessTarget::ClaudeCode, false).unwrap();
+    let dets_v2 = detect_with_paths(&paths).unwrap();
+    assert!(dets_v2.iter().find(|d| d.id == "antigravity").unwrap().applied);
+    assert!(dets_v2.iter().find(|d| d.id == "claude").unwrap().applied);
+}
