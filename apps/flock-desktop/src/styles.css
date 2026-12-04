@@ -1421,7 +1421,7 @@ tr:last-child td {
 
 .sg-orbit-svg {
   width: 100%;
-  max-width: 480px;
+  max-width: 540px;
   height: auto;
   display: block;
 }
@@ -1459,7 +1459,7 @@ tr:last-child td {
 
 .sg-per-source-list {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
   gap: 8px;
 }
 
@@ -1479,6 +1479,7 @@ tr:last-child td {
   align-items: center;
   justify-content: space-between;
   gap: 6px;
+  white-space: nowrap;
 }
 
 .sg-progress-track {

@@ -54,11 +54,12 @@ const SOURCE_SHORT: Record<string, string> = {
 };
 
 const ORBIT_COORDS: Array<{ x: number; y: number }> = [
-  { x: 76, y: 48 },
-  { x: 384, y: 48 },
-  { x: 64, y: 186 },
-  { x: 396, y: 186 },
-  { x: 230, y: 26 },
+  { x: 86, y: 54 },
+  { x: 434, y: 54 },
+  { x: 80, y: 196 },
+  { x: 440, y: 196 },
+  { x: 260, y: 26 },
+  { x: 260, y: 216 },
 ];
 
 function computeProgressPct(progress: SessionGraphProgressPayload | null): number {
@@ -423,7 +424,7 @@ export const SessionGraphWizard: React.FC<SessionGraphWizardProps> = ({
               {/* Animated Orbital Constellation SVG Graph */}
               <div className="sg-orbit-wrap">
                 <svg
-                  viewBox="0 0 460 230"
+                  viewBox="0 0 520 240"
                   className="sg-orbit-svg"
                   role="img"
                   aria-label={t.wizard.syncingTitle}
@@ -443,12 +444,12 @@ export const SessionGraphWizard: React.FC<SessionGraphWizardProps> = ({
                     </radialGradient>
                   </defs>
 
-                  <circle cx="230" cy="118" r="82" fill="url(#sgCoreGlow)" />
+                  <circle cx="260" cy="124" r="82" fill="url(#sgCoreGlow)" />
 
-                  {activePerSource.slice(0, 5).map((sp, idx) => {
+                  {activePerSource.slice(0, 6).map((sp, idx) => {
                     const pos = ORBIT_COORDS[idx] ?? ORBIT_COORDS[0];
-                    const cx = 230;
-                    const cy = 118;
+                    const cx = 260;
+                    const cy = 124;
                     const midX = (pos.x + cx) / 2;
                     const midY = (pos.y + cy) / 2 - (pos.y < cy ? 16 : -16);
                     const pathD = `M ${pos.x} ${pos.y} Q ${midX} ${midY} ${cx} ${cy}`;
@@ -488,7 +489,7 @@ export const SessionGraphWizard: React.FC<SessionGraphWizardProps> = ({
                   })}
 
                   {/* Central Flock Core Hub */}
-                  <g transform="translate(230, 118)">
+                  <g transform="translate(260, 124)">
                     <circle
                       r={ringRadius}
                       fill="var(--bg-surface)"
@@ -528,7 +529,7 @@ export const SessionGraphWizard: React.FC<SessionGraphWizardProps> = ({
                   </g>
 
                   {/* Radial Source Nodes */}
-                  {activePerSource.slice(0, 5).map((sp, idx) => {
+                  {activePerSource.slice(0, 6).map((sp, idx) => {
                     const pos = ORBIT_COORDS[idx] ?? ORBIT_COORDS[0];
                     const isSourceActive =
                       sp.status === "parsing" || sp.status === "scanning";
@@ -536,36 +537,43 @@ export const SessionGraphWizard: React.FC<SessionGraphWizardProps> = ({
                     const nodeColor = isSourceDone
                       ? "var(--green)"
                       : SOURCE_COLOR[sp.source] ?? "var(--accent)";
+                    const label = SOURCE_SHORT[sp.source] ?? sp.source;
+                    const countText = `${sp.processed}/${sp.discovered}`;
+                    const estTextWidth = Math.max(label.length * 6.8, countText.length * 6.4);
+                    const pillW = Math.max(110, Math.min(152, Math.ceil(estTextWidth + 42)));
+                    const halfW = pillW / 2;
+                    const dotX = -halfW + 15;
+                    const textX = -halfW + 26;
                     return (
                       <g key={sp.source} transform={`translate(${pos.x}, ${pos.y})`}>
                         <rect
-                          x="-44"
-                          y="-17"
-                          width="88"
-                          height="34"
-                          rx="17"
+                          x={-halfW}
+                          y="-19"
+                          width={pillW}
+                          height="38"
+                          rx="19"
                           fill="var(--bg-surface)"
                           stroke={isSourceActive || isSourceDone ? nodeColor : "var(--border-strong)"}
                           strokeWidth={isSourceActive ? 2 : 1.2}
                         />
-                        <circle cx="-27" cy="0" r="4.5" fill={nodeColor} />
+                        <circle cx={dotX} cy="0" r="4.5" fill={nodeColor} />
                         <text
-                          x="-17"
+                          x={textX}
                           y="-2"
                           fill="var(--text-primary)"
                           fontSize="10.5"
                           fontWeight="650"
                         >
-                          {SOURCE_SHORT[sp.source] ?? sp.source}
+                          {label}
                         </text>
                         <text
-                          x="-17"
-                          y="10"
+                          x={textX}
+                          y="11"
                           fill="var(--text-muted)"
                           fontSize="9"
                           className="mono"
                         >
-                          {sp.processed}/{sp.discovered}
+                          {countText}
                         </text>
                       </g>
                     );
@@ -613,11 +621,19 @@ export const SessionGraphWizard: React.FC<SessionGraphWizardProps> = ({
                   return (
                     <div key={sp.source} className="sg-per-source-row">
                       <div className="sg-per-source-top">
-                        <span style={{ fontWeight: 600 }}>
+                        <span style={{ fontWeight: 600, flexShrink: 0, whiteSpace: "nowrap" }}>
                           {SOURCE_SHORT[sp.source] ?? sp.source}
                         </span>
-                        <span className="mono" style={{ color: "var(--text-muted)" }}>
-                          {sp.processed}/{sp.discovered} · {sp.entries} · {statusLabel}
+                        <span
+                          className="mono"
+                          style={{
+                            color: "var(--text-muted)",
+                            whiteSpace: "nowrap",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                          }}
+                        >
+                          {sp.processed}/{sp.discovered} · {sp.entries.toLocaleString()} · {statusLabel}
                         </span>
                       </div>
                       <div className="sg-progress-track">
