@@ -42,7 +42,7 @@ impl FlockStore {
             peers_toml_path: None,
         };
         store.init_schema()?;
-        store.seed_default_peers_if_empty()?;
+        store.seed_missing_default_peers()?;
         Ok(store)
     }
 
@@ -189,29 +189,59 @@ impl FlockStore {
     }
 
     fn sync_peers_on_boot(&self) -> Result<()> {
+        let mut toml_existed = false;
         if let Some(ref toml_path) = self.peers_toml_path {
             if toml_path.exists() {
+                toml_existed = true;
                 let raw = std::fs::read_to_string(toml_path)?;
                 let cfg: PeersConfig = toml::from_str(&raw)
                     .map_err(|e| FlockError::Storage(format!("invalid peers.toml: {e}")))?;
                 for peer in cfg.peers {
                     self.upsert_peer_db_only(&peer)?;
                 }
-                return Ok(());
             }
         }
-        self.seed_default_peers_if_empty()?;
-        self.write_peers_toml()?;
+        let inserted = self.seed_missing_default_peers()?;
+        if !toml_existed || inserted > 0 {
+            self.write_peers_toml()?;
+        }
         Ok(())
     }
 
-    fn seed_default_peers_if_empty(&self) -> Result<()> {
-        if self.list_peers()?.is_empty() {
-            for peer in default_peers() {
-                self.upsert_peer_db_only(&peer)?;
+    fn seed_missing_default_peers(&self) -> Result<usize> {
+        let mut inserted = 0;
+        for peer in default_peers() {
+            if self.insert_peer_if_missing_db_only(&peer)? {
+                inserted += 1;
             }
         }
-        Ok(())
+        Ok(inserted)
+    }
+
+    fn insert_peer_if_missing_db_only(&self, peer: &PeerProfile) -> Result<bool> {
+        let conn = self.lock_conn()?;
+        let kind_json = serde_json::to_string(&peer.harness_kind)?;
+        let caps_json = serde_json::to_string(&peer.capabilities)?;
+        let endpoint_json = serde_json::to_string(&peer.endpoint)?;
+        let perms_json = serde_json::to_string(&peer.permissions)?;
+        let now = now_unix_ms();
+        let rows = conn
+            .execute(
+                "INSERT OR IGNORE INTO peers (id, display_name, harness_kind, capabilities_json, description, endpoint_json, permissions_json, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    peer.id,
+                    peer.display_name,
+                    kind_json,
+                    caps_json,
+                    peer.description,
+                    endpoint_json,
+                    perms_json,
+                    now
+                ],
+            )
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(rows > 0)
     }
 
     fn write_peers_toml(&self) -> Result<()> {

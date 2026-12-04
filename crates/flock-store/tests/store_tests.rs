@@ -12,23 +12,23 @@ fn test_peers_sessions_rooms_fts_and_recovery() {
 
     // Default peers seeded + peers.toml written
     let peers = store.list_peers().unwrap();
-    assert_eq!(peers.len(), 2);
+    assert_eq!(peers.len(), 6);
     assert!(dir.path().join("peers.toml").exists());
 
     // Custom peer upsert & delete
     let custom = PeerProfile {
-        id: "claude".to_string(),
-        display_name: "Claude Code".to_string(),
-        harness_kind: HarnessKind::ClaudeCode,
+        id: "custom-remote".to_string(),
+        display_name: "Custom Remote".to_string(),
+        harness_kind: HarnessKind::Remote,
         capabilities: vec!["cli".to_string()],
-        description: "Claude CLI".to_string(),
+        description: "Custom Remote Peer".to_string(),
         endpoint: PeerEndpoint::Local,
         permissions: PeerPermissions::default(),
     };
     store.upsert_peer(&custom).unwrap();
-    assert!(store.get_peer("claude").unwrap().is_some());
-    assert!(store.delete_peer("claude").unwrap());
-    assert!(store.get_peer("claude").unwrap().is_none());
+    assert!(store.get_peer("custom-remote").unwrap().is_some());
+    assert!(store.delete_peer("custom-remote").unwrap());
+    assert!(store.get_peer("custom-remote").unwrap().is_none());
 
     // Kill switch
     assert!(!store.is_paused().unwrap());
@@ -391,4 +391,60 @@ fn test_delivery_retry_scheduling_and_manual_retry() {
         .unwrap()
         .is_none());
     assert!(store.retry_delivery("missing").unwrap().is_none());
+}
+
+#[test]
+fn test_boot_seeds_missing_default_peers_without_overwriting_existing() {
+    let dir = tempfile::tempdir().unwrap();
+    let legacy_peers_toml = r#"
+[[peers]]
+id = "antigravity"
+display_name = "My Custom Antigravity"
+harness_kind = "antigravity"
+capabilities = ["coding", "custom"]
+description = "User customized description"
+
+[peers.endpoint]
+kind = "local"
+
+[peers.permissions]
+can_be_called = false
+can_initiate = true
+allow_new_session = false
+allow_reuse_session = true
+max_autonomous_hops = 2
+debounce_ms = 5000
+max_retries = 1
+retry_backoff_ms = 1000
+"#;
+    std::fs::write(dir.path().join("peers.toml"), legacy_peers_toml).unwrap();
+
+    let store = FlockStore::open(dir.path()).unwrap();
+    let peers = store.list_peers().unwrap();
+    assert_eq!(peers.len(), 6);
+
+    // Existing user-configured peer must remain intact
+    let agy = store.get_peer("antigravity").unwrap().unwrap();
+    assert_eq!(agy.display_name, "My Custom Antigravity");
+    assert_eq!(agy.description, "User customized description");
+    assert!(!agy.permissions.can_be_called);
+    assert!(!agy.permissions.allow_new_session);
+    assert_eq!(agy.permissions.debounce_ms, 5000);
+
+    // Newly seeded default peers must all be present
+    for expected in ["dsh", "claude", "codex", "opencode", "gemini"] {
+        assert!(
+            store.get_peer(expected).unwrap().is_some(),
+            "expected missing default peer {expected} to be seeded"
+        );
+    }
+
+    // Re-opening must preserve both custom peer and seeded defaults
+    drop(store);
+    let reopened = FlockStore::open(dir.path()).unwrap();
+    assert_eq!(reopened.list_peers().unwrap().len(), 6);
+    assert_eq!(
+        reopened.get_peer("antigravity").unwrap().unwrap().display_name,
+        "My Custom Antigravity"
+    );
 }

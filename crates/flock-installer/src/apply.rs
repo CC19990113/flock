@@ -25,6 +25,9 @@ pub fn apply_with_paths(
         HarnessTarget::Antigravity => apply_antigravity(paths, dry_run, None),
         HarnessTarget::DshDesktop => apply_dsh_desktop(paths, dry_run, None),
         HarnessTarget::All => apply_all(paths, dry_run),
+        other => Err(FlockError::InvalidRequest(format!(
+            "installer target {other} is not yet wired"
+        ))),
     }
 }
 
@@ -38,6 +41,9 @@ pub fn rollback_with_paths(
         HarnessTarget::Antigravity => rollback_antigravity(paths, dry_run, None),
         HarnessTarget::DshDesktop => rollback_dsh_desktop(paths, dry_run, None),
         HarnessTarget::All => rollback_all(paths, dry_run),
+        other => Err(FlockError::InvalidRequest(format!(
+            "installer target {other} is not yet wired"
+        ))),
     }
 }
 
