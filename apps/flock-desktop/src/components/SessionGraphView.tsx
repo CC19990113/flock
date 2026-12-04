@@ -40,6 +40,8 @@ const SOURCE_TONE: Record<string, string> = {
   antigravity: "green",
   codex: "blue",
   claude: "amber",
+  opencode: "teal",
+  gemini: "purple",
   flock_rooms: "slate",
 };
 
@@ -203,8 +205,9 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
   };
 
   const sourceLabel = (src: string): string => {
-    if (src in t.sessiongraph.sources) {
-      return t.sessiongraph.sources[src as SessionGraphSource];
+    const map = t.sessiongraph.sources as Record<string, string>;
+    if (src in map) {
+      return map[src];
     }
     return src;
   };

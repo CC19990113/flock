@@ -1,8 +1,14 @@
 import React, { useEffect, useState } from "react";
 import { Plus, Save, Shield, Trash2, Users } from "lucide-react";
 import { usePreferences } from "../PreferencesContext";
+import {
+  getHarnessLabel,
+  getHarnessMeta,
+  getHarnessShortLabel,
+  LOCAL_HARNESS_KINDS,
+} from "../harnesses";
 import { fmt } from "../i18n";
-import type { PeerProfile, PeerStatusSummary } from "../types";
+import type { HarnessKind, PeerProfile, PeerStatusSummary } from "../types";
 
 interface RosterViewProps {
   peers: PeerStatusSummary[];
@@ -174,31 +180,36 @@ export const RosterView: React.FC<RosterViewProps> = ({
           </button>
         </div>
         <div className="scroll-list">
-          {peers.map((peer) => (
-            <button
-              key={peer.id}
-              type="button"
-              className={`list-row ${!isNew && selectedId === peer.id ? "active" : ""}`}
-              onClick={() => selectExistingPeer(peer.id)}
-            >
-              <div className="list-row-top">
-                <span className="list-row-title" style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                  <span className={`dot ${peer.online ? "green" : "gray"}`} />
-                  {peer.display_name}
-                </span>
-                <span className="pill slate">{peer.harness_kind}</span>
-              </div>
-              <div className="list-row-sub">
-                <span className="mono">@{peer.id}</span>
-                <span>
-                  {fmt(t.roster.peerSubStats, {
-                    sessions: peer.active_sessions,
-                    queued: peer.queued_deliveries,
-                  })}
-                </span>
-              </div>
-            </button>
-          ))}
+          {peers.map((peer) => {
+            const meta = getHarnessMeta(peer.harness_kind);
+            return (
+              <button
+                key={peer.id}
+                type="button"
+                className={`list-row ${!isNew && selectedId === peer.id ? "active" : ""}`}
+                onClick={() => selectExistingPeer(peer.id)}
+              >
+                <div className="list-row-top">
+                  <span className="list-row-title" style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    <span className={`dot ${peer.online ? "green" : "gray"}`} />
+                    {peer.display_name}
+                  </span>
+                  <span className={`pill ${meta.tone}`}>
+                    {getHarnessShortLabel(t, peer.harness_kind)}
+                  </span>
+                </div>
+                <div className="list-row-sub">
+                  <span className="mono">@{peer.id}</span>
+                  <span>
+                    {fmt(t.roster.peerSubStats, {
+                      sessions: peer.active_sessions,
+                      queued: peer.queued_deliveries,
+                    })}
+                  </span>
+                </div>
+              </button>
+            );
+          })}
         </div>
       </aside>
 
@@ -222,8 +233,13 @@ export const RosterView: React.FC<RosterViewProps> = ({
                 }}
               >
                 <div>
-                  <div style={{ fontSize: "var(--text-lg)", fontWeight: 650 }}>
-                    {isNew ? t.roster.newPeerTitle : draft.display_name}
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <span style={{ fontSize: "var(--text-lg)", fontWeight: 650 }}>
+                      {isNew ? t.roster.newPeerTitle : draft.display_name}
+                    </span>
+                    <span className={`pill ${getHarnessMeta(draft.harness_kind).tone}`}>
+                      {getHarnessLabel(t, draft.harness_kind)}
+                    </span>
                   </div>
                   <div className="mono" style={{ color: "var(--text-muted)" }}>
                     @{draft.id || "new-peer"} · {draft.harness_kind}
@@ -284,6 +300,33 @@ export const RosterView: React.FC<RosterViewProps> = ({
                     }
                   />
                 </label>
+
+                {isNew && (
+                  <label className="field full">
+                    <span className="field-label">{t.roster.harnessKindLabel}</span>
+                    <select
+                      className="select"
+                      value={draft.harness_kind}
+                      onChange={(e) => {
+                        const kind = e.target.value as HarnessKind;
+                        setDraft({
+                          ...draft,
+                          harness_kind: kind,
+                          endpoint:
+                            kind === "remote"
+                              ? { kind: "remote", url: "http://127.0.0.1:47200" }
+                              : { kind: "local" },
+                        });
+                      }}
+                    >
+                      {[...LOCAL_HARNESS_KINDS, "remote" as HarnessKind].map((kind) => (
+                        <option key={kind} value={kind}>
+                          {getHarnessLabel(t, kind)} ({kind})
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
 
                 <label className="field full">
                   <span className="field-label">{t.roster.descriptionLabel}</span>

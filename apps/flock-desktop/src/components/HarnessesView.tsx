@@ -10,6 +10,12 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api";
+import {
+  getHarnessLabel,
+  getHarnessMeta,
+  getHarnessRestartNotice,
+  toHarnessTarget,
+} from "../harnesses";
 import { usePreferences } from "../PreferencesContext";
 import type {
   ApplyResult,
@@ -20,13 +26,6 @@ import type {
 
 interface HarnessesViewProps {
   online: boolean;
-}
-
-function toHarnessTarget(id: string): HarnessTarget {
-  const norm = id.toLowerCase();
-  if (norm.includes("antigravity")) return "antigravity";
-  if (norm.includes("dsh")) return "dsh_desktop";
-  return "all";
 }
 
 export const HarnessesView: React.FC<HarnessesViewProps> = ({ online }) => {
@@ -95,11 +94,7 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({ online }) => {
       setPreview(null);
       setLastActionMsg(result.message);
       if (result.needs_restart) {
-        setRestartPrompt(
-          target === "antigravity"
-            ? t.harnesses.restartAntigravity
-            : t.harnesses.restartDsh
-        );
+        setRestartPrompt(getHarnessRestartNotice(t, target));
       }
       await loadHarnesses();
     } catch (err) {
@@ -254,13 +249,31 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({ online }) => {
       <div className="card-grid">
         {harnesses.map((h) => {
           const target = toHarnessTarget(h.id);
+          const meta = getHarnessMeta(h.id);
+          const displayLabel = getHarnessLabel(t, h.id) || h.name;
           return (
             <article key={h.id} className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
               <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 8 }}>
                 <div>
-                  <div style={{ fontWeight: 650, fontSize: "var(--text-md)" }}>{h.name}</div>
-                  <div className="mono" style={{ color: "var(--text-muted)" }}>
-                    {h.id}
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <span
+                      className="sg-source-dot"
+                      style={{ background: meta.colorVar }}
+                      aria-hidden="true"
+                    />
+                    <span style={{ fontWeight: 650, fontSize: "var(--text-md)" }}>
+                      {displayLabel}
+                    </span>
+                  </div>
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 6,
+                      marginTop: 3,
+                    }}
+                  >
+                    <span className={`pill ${meta.tone} mono`}>{h.id}</span>
                   </div>
                 </div>
                 <div style={{ display: "flex", gap: 5, flexWrap: "wrap", justifyContent: "flex-end" }}>
@@ -368,7 +381,10 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({ online }) => {
                 {preview.mode === "apply"
                   ? t.harnesses.previewTitleApply
                   : t.harnesses.previewTitleRollback}{" "}
-                <span className="mono">{preview.result.target}</span>
+                <span>{getHarnessLabel(t, preview.result.target)}</span>{" "}
+                <span className="mono" style={{ color: "var(--text-muted)", fontWeight: 500 }}>
+                  ({preview.result.target})
+                </span>
               </span>
               <button
                 type="button"

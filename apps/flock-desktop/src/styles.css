@@ -37,6 +37,10 @@
   --red-soft: rgba(220, 38, 38, 0.12);
   --blue: #2563eb;
   --blue-soft: rgba(37, 99, 235, 0.12);
+  --teal: #0d9488;
+  --teal-soft: rgba(13, 148, 136, 0.13);
+  --purple: #7c3aed;
+  --purple-soft: rgba(124, 58, 237, 0.13);
   --slate-soft: rgba(100, 116, 139, 0.12);
 
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.05);
@@ -71,6 +75,10 @@
   --red-soft: rgba(248, 113, 113, 0.15);
   --blue: #60a5fa;
   --blue-soft: rgba(96, 165, 250, 0.15);
+  --teal: #2dd4bf;
+  --teal-soft: rgba(45, 212, 191, 0.15);
+  --purple: #a78bfa;
+  --purple-soft: rgba(167, 139, 250, 0.16);
   --slate-soft: rgba(148, 163, 184, 0.14);
 
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.25);
@@ -106,6 +114,10 @@
     --red-soft: rgba(248, 113, 113, 0.15);
     --blue: #60a5fa;
     --blue-soft: rgba(96, 165, 250, 0.15);
+    --teal: #2dd4bf;
+    --teal-soft: rgba(45, 212, 191, 0.15);
+    --purple: #a78bfa;
+    --purple-soft: rgba(167, 139, 250, 0.16);
     --slate-soft: rgba(148, 163, 184, 0.14);
 
     --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.25);
@@ -451,6 +463,8 @@ select {
 .pill.amber { background: var(--amber-soft); color: var(--amber); }
 .pill.red { background: var(--red-soft); color: var(--red); }
 .pill.blue { background: var(--blue-soft); color: var(--blue); }
+.pill.teal { background: var(--teal-soft); color: var(--teal); }
+.pill.purple { background: var(--purple-soft); color: var(--purple); }
 .pill.slate { background: var(--slate-soft); color: var(--text-secondary); }
 .pill.accent { background: var(--accent-soft); color: var(--accent); }
 

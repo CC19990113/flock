@@ -164,7 +164,14 @@ export interface SendMessageResponse {
   deliveries: DeliveryRecord[];
 }
 
-export type HarnessTarget = "all" | "antigravity" | "dsh_desktop";
+export type HarnessTarget =
+  | "all"
+  | "antigravity"
+  | "dsh_desktop"
+  | "claude_code"
+  | "codex"
+  | "open_code"
+  | "gemini_cli";
 
 export interface HarnessDetection {
   id: string;

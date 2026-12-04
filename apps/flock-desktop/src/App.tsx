@@ -22,6 +22,7 @@ import {
   isTauriEnv,
 } from "./api";
 import { usePreferences } from "./PreferencesContext";
+import { getHarnessMeta, normalizeHarnessKind } from "./harnesses";
 import { fmt } from "./i18n";
 import { ActivityView } from "./components/ActivityView";
 import { HarnessesView } from "./components/HarnessesView";
@@ -34,7 +35,6 @@ import type {
   ApprovalBlockedPayload,
   ChatMessage,
   DeliveryRecord,
-  HarnessKind,
   HealthResponse,
   PeerProfile,
   PeerStatusSummary,
@@ -540,17 +540,14 @@ export const App: React.FC = () => {
       setActiveTab("rooms");
       return;
     }
-    const SOURCE_HARNESS_MAP: Record<string, HarnessKind> = {
-      dsh: "dsh_desktop",
-      antigravity: "antigravity",
-      claude: "claude_code",
-      codex: "codex",
-    };
+    const normalizedKind = normalizeHarnessKind(hit.source);
+    const meta = getHarnessMeta(normalizedKind);
     const matchedPeer =
       peers.find((p) => p.id === hit.source) ??
-      peers.find((p) => p.harness_kind === SOURCE_HARNESS_MAP[hit.source]);
+      peers.find((p) => p.id === meta.defaultPeerId) ??
+      peers.find((p) => p.harness_kind === normalizedKind);
     setPendingPreselect({
-      peerId: matchedPeer?.id,
+      peerId: matchedPeer?.id ?? (normalizedKind !== "remote" ? meta.defaultPeerId : undefined),
       sessionId: hit.sessionId,
       title: hit.title,
       workspace: hit.workspace,

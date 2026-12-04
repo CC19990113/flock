@@ -38,6 +38,8 @@ const SOURCE_COLOR: Record<string, string> = {
   antigravity: "var(--green)",
   codex: "var(--blue)",
   claude: "var(--amber)",
+  opencode: "var(--teal)",
+  gemini: "var(--purple)",
   flock_rooms: "var(--text-secondary)",
 };
 
@@ -46,6 +48,8 @@ const SOURCE_SHORT: Record<string, string> = {
   codex: "Codex",
   antigravity: "Antigravity",
   claude: "Claude",
+  opencode: "OpenCode",
+  gemini: "Gemini",
   flock_rooms: "Rooms",
 };
 

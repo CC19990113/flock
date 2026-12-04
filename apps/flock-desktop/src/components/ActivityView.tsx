@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { Ban, Clock, Cpu, RefreshCw, RotateCcw, Search, X } from "lucide-react";
 import { api, formatTimestamp } from "../api";
+import { getHarnessMeta, getHarnessShortLabel, resolvePeerHarnessKind } from "../harnesses";
 import { usePreferences } from "../PreferencesContext";
 import { fmt } from "../i18n";
 import type {
@@ -237,12 +238,21 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
                 {sortedSessions.map((s) => {
                   const tone = RUN_STATE_TONE[s.run_state] ?? "slate";
                   const label = t.activity.runState[s.run_state] ?? s.run_state;
+                  const peerKind = resolvePeerHarnessKind(s.peer_id, peers);
+                  const peerMeta = getHarnessMeta(peerKind);
                   return (
                     <tr key={`${s.peer_id}:${s.session_id}`}>
                       <td>
                         <span className={`pill ${tone}`}>{label}</span>
                       </td>
-                      <td style={{ fontWeight: 600 }}>@{s.peer_id}</td>
+                      <td>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                          <span style={{ fontWeight: 600 }}>@{s.peer_id}</span>
+                          <span className={`pill ${peerMeta.tone}`}>
+                            {getHarnessShortLabel(t, peerKind)}
+                          </span>
+                        </div>
+                      </td>
                       <td className="mono">{s.session_id}</td>
                       <td>
                         <div>{s.title || t.activity.untitledSession}</div>

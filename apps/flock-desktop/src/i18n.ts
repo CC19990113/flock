@@ -1,4 +1,4 @@
-import type { DeliveryStatus, RunState } from "./types";
+import type { DeliveryStatus, HarnessKind, HarnessTarget, RunState } from "./types";
 import type {
   FontFamilyId,
   FontSizeId,
@@ -64,6 +64,8 @@ export interface Messages {
     strategyAuto: string;
     strategyNew: string;
     strategyExisting: string;
+    newCwdAria: string;
+    newCwdPlaceholder: string;
     sessionAria: string;
     chooseSession: string;
     composerPlaceholder: string;
@@ -104,6 +106,7 @@ export interface Messages {
     savedFeedback: string;
     peerIdLabel: string;
     peerIdPlaceholder: string;
+    harnessKindLabel: string;
     displayNameLabel: string;
     displayNamePlaceholder: string;
     descriptionLabel: string;
@@ -137,6 +140,10 @@ export interface Messages {
     restartRequired: string;
     restartAntigravity: string;
     restartDsh: string;
+    restartMessages: Record<HarnessTarget, string>;
+    allTargetsLabel: string;
+    labels: Record<HarnessKind, string>;
+    shortLabels: Record<HarnessKind, string>;
     dismiss: string;
     phase2Badge: string;
     installedBadge: string;
@@ -206,7 +213,10 @@ export interface Messages {
     searching: string;
     sourceLabel: string;
     sourceAll: string;
-    sources: Record<"dsh" | "codex" | "antigravity" | "claude" | "flock_rooms", string>;
+    sources: Record<
+      "dsh" | "codex" | "antigravity" | "claude" | "opencode" | "gemini" | "flock_rooms",
+      string
+    >;
     workspacePlaceholder: string;
     reindexBtn: string;
     reindexing: string;
@@ -387,10 +397,12 @@ const EN_MESSAGES: Messages = {
     strategyAuto: "Session: Auto",
     strategyNew: "Session: New",
     strategyExisting: "Session: Existing",
+    newCwdAria: "Working directory for new session",
+    newCwdPlaceholder: "Working dir (optional cwd)...",
     sessionAria: "Select target session",
     chooseSession: "Choose session...",
     composerPlaceholder:
-      "Write a message with @antigravity or @dsh (Cmd+Enter to send)...",
+      "Write a message with @antigravity, @dsh, @claude, @codex, @opencode, or @gemini (Cmd+Enter to send)...",
     send: "Send",
     sending: "Sending...",
     deliveryTooltipError: "Error: {error}",
@@ -436,7 +448,8 @@ const EN_MESSAGES: Messages = {
     savingBtn: "Saving...",
     savedFeedback: "Saved profile for @{id}.",
     peerIdLabel: "Peer ID",
-    peerIdPlaceholder: "e.g. antigravity or remote-worker",
+    peerIdPlaceholder: "e.g. antigravity, claude, codex, or remote-worker",
+    harnessKindLabel: "Harness Type",
     displayNameLabel: "Display Name",
     displayNamePlaceholder: "Human-readable name",
     descriptionLabel: "Description",
@@ -458,7 +471,7 @@ const EN_MESSAGES: Messages = {
     debounceLabel: "Idle Debounce (ms)",
     allowedCallersLabel:
       "Allowed Callers (comma-separated peer IDs; leave empty for any)",
-    allowedCallersPlaceholder: "e.g. antigravity, dsh, human",
+    allowedCallersPlaceholder: "e.g. antigravity, dsh, claude, codex, opencode, gemini, human",
   },
   harnesses: {
     headerTitle: "Harness Detection & Zero-Interference Installer",
@@ -474,6 +487,40 @@ const EN_MESSAGES: Messages = {
       "Antigravity plugin files updated. Reload the Antigravity window if the Flock MCP server does not appear automatically.",
     restartDsh:
       "DeepSeek Harness (DSH Desktop) patch updated. Please restart DeepSeek Harness Desktop so it loads the dsh-plugin-flock bundle.",
+    restartMessages: {
+      all: "Harness integrations updated. Reload or restart any open desktop/CLI harness sessions so they pick up the updated Flock MCP configuration.",
+      antigravity:
+        "Antigravity plugin files updated. Reload the Antigravity window if the Flock MCP server does not appear automatically.",
+      dsh_desktop:
+        "DeepSeek Harness (DSH Desktop) patch updated. Please restart DeepSeek Harness Desktop so it loads the dsh-plugin-flock bundle.",
+      claude_code:
+        "Claude Code MCP configuration updated (~/.claude.json). Start a new `claude` session or reload MCP servers to activate Flock.",
+      codex:
+        "Codex MCP configuration updated (~/.codex/config.toml). Start a new `codex` session to load the Flock MCP server.",
+      open_code:
+        "OpenCode MCP configuration updated (~/.config/opencode). Start a new `opencode` session to load the Flock MCP server.",
+      gemini_cli:
+        "Gemini CLI MCP configuration updated (~/.gemini/settings.json). Start a new `gemini` session to load the Flock MCP server.",
+    },
+    allTargetsLabel: "All Harnesses",
+    labels: {
+      antigravity: "Antigravity",
+      dsh_desktop: "DSH Desktop",
+      claude_code: "Claude Code",
+      codex: "Codex",
+      open_code: "OpenCode",
+      gemini_cli: "Gemini CLI",
+      remote: "Remote Peer",
+    },
+    shortLabels: {
+      antigravity: "Antigravity",
+      dsh_desktop: "DSH",
+      claude_code: "Claude",
+      codex: "Codex",
+      open_code: "OpenCode",
+      gemini_cli: "Gemini",
+      remote: "Remote",
+    },
     dismiss: "Dismiss",
     phase2Badge: "Phase 2 Preview",
     installedBadge: "Installed",
@@ -561,6 +608,8 @@ const EN_MESSAGES: Messages = {
       codex: "Codex",
       antigravity: "Antigravity",
       claude: "Claude Code",
+      opencode: "OpenCode",
+      gemini: "Gemini CLI",
       flock_rooms: "Flock Rooms",
     },
     workspacePlaceholder: "Filter workspace path...",
@@ -816,10 +865,12 @@ const ZH_MESSAGES: Messages = {
     strategyAuto: "会话：自动选择",
     strategyNew: "会话：新建窗口",
     strategyExisting: "会话：复用已有",
+    newCwdAria: "新建会话工作目录",
+    newCwdPlaceholder: "工作目录（可选 cwd）...",
     sessionAria: "选择目标会话",
     chooseSession: "选择会话...",
     composerPlaceholder:
-      "输入消息并 @antigravity 或 @dsh（Cmd+Enter 发送）...",
+      "输入消息并 @antigravity、@dsh、@claude、@codex、@opencode 或 @gemini（Cmd+Enter 发送）...",
     send: "发送",
     sending: "发送中...",
     deliveryTooltipError: "错误：{error}",
@@ -864,7 +915,8 @@ const ZH_MESSAGES: Messages = {
     savingBtn: "保存中...",
     savedFeedback: "已保存 @{id} 的通信配置。",
     peerIdLabel: "Peer ID",
-    peerIdPlaceholder: "例如 antigravity 或 remote-worker",
+    peerIdPlaceholder: "例如 antigravity、claude、codex 或 remote-worker",
+    harnessKindLabel: "Harness 类型",
     displayNameLabel: "显示名称",
     displayNamePlaceholder: "便于识别的名称",
     descriptionLabel: "节点描述",
@@ -885,7 +937,7 @@ const ZH_MESSAGES: Messages = {
     maxHopsLabel: "最大自治跳数",
     debounceLabel: "空闲防抖时长 (ms)",
     allowedCallersLabel: "允许的调用方（逗号分隔 peer ID，留空表示不限）",
-    allowedCallersPlaceholder: "例如 antigravity, dsh, human",
+    allowedCallersPlaceholder: "例如 antigravity, dsh, claude, codex, opencode, gemini, human",
   },
   harnesses: {
     headerTitle: "Harness 检测与零侵入安装器",
@@ -901,6 +953,40 @@ const ZH_MESSAGES: Messages = {
       "Antigravity 插件已更新。如果未自动出现 Flock MCP 服务，请重载 Antigravity 窗口。",
     restartDsh:
       "DeepSeek Harness (DSH Desktop) 补丁已更新。请重启 DSH Desktop 以加载 dsh-plugin-flock。",
+    restartMessages: {
+      all: "目标端接入配置已更新。请重载或重启已打开的桌面端 / CLI 会话，以加载最新的 Flock MCP 配置。",
+      antigravity:
+        "Antigravity 插件已更新。如果未自动出现 Flock MCP 服务，请重载 Antigravity 窗口。",
+      dsh_desktop:
+        "DeepSeek Harness (DSH Desktop) 补丁已更新。请重启 DSH Desktop 以加载 dsh-plugin-flock。",
+      claude_code:
+        "Claude Code MCP 配置已更新（~/.claude.json）。请开启新的 `claude` 会话或重载 MCP 服务以启用 Flock。",
+      codex:
+        "Codex MCP 配置已更新（~/.codex/config.toml）。请开启新的 `codex` 会话以加载 Flock MCP 服务。",
+      open_code:
+        "OpenCode MCP 配置已更新（~/.config/opencode）。请开启新的 `opencode` 会话以加载 Flock MCP 服务。",
+      gemini_cli:
+        "Gemini CLI MCP 配置已更新（~/.gemini/settings.json）。请开启新的 `gemini` 会话以加载 Flock MCP 服务。",
+    },
+    allTargetsLabel: "全部 Harness",
+    labels: {
+      antigravity: "Antigravity",
+      dsh_desktop: "DSH Desktop",
+      claude_code: "Claude Code",
+      codex: "Codex",
+      open_code: "OpenCode",
+      gemini_cli: "Gemini CLI",
+      remote: "远程节点",
+    },
+    shortLabels: {
+      antigravity: "Antigravity",
+      dsh_desktop: "DSH",
+      claude_code: "Claude",
+      codex: "Codex",
+      open_code: "OpenCode",
+      gemini_cli: "Gemini",
+      remote: "远程",
+    },
     dismiss: "知道了",
     phase2Badge: "Phase 2 规划",
     installedBadge: "已安装",
@@ -988,6 +1074,8 @@ const ZH_MESSAGES: Messages = {
       codex: "Codex",
       antigravity: "Antigravity",
       claude: "Claude Code",
+      opencode: "OpenCode",
+      gemini: "Gemini CLI",
       flock_rooms: "Flock 房间",
     },
     workspacePlaceholder: "按工作区路径过滤...",

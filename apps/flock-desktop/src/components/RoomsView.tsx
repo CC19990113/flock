@@ -13,6 +13,12 @@ import {
   X,
 } from "lucide-react";
 import { api, formatTimestamp } from "../api";
+import {
+  getHarnessLabel,
+  getHarnessMeta,
+  getHarnessShortLabel,
+  resolvePeerHarnessKind,
+} from "../harnesses";
 import { usePreferences } from "../PreferencesContext";
 import { fmt } from "../i18n";
 import type {
@@ -90,6 +96,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
   const [selectedTargets, setSelectedTargets] = useState<string[]>([]);
   const [strategyKind, setStrategyKind] = useState<"auto" | "new" | "existing">("auto");
   const [existingSessionId, setExistingSessionId] = useState("");
+  const [newSessionCwd, setNewSessionCwd] = useState("");
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
   const [showArchived, setShowArchived] = useState(false);
@@ -122,6 +129,9 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
     if (pendingPreselect.sessionId) {
       setStrategyKind("existing");
       setExistingSessionId(pendingPreselect.sessionId);
+    }
+    if (pendingPreselect.workspace) {
+      setNewSessionCwd(pendingPreselect.workspace);
     }
   }, [pendingPreselect]);
 
@@ -191,6 +201,15 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
     const targetSet = new Set(parsedMentionTargets);
     return sessions.filter((s) => targetSet.has(s.peer_id));
   }, [sessions, parsedMentionTargets]);
+
+  const knownWorkspaces = useMemo(() => {
+    const seen = new Set<string>();
+    for (const s of sessions) {
+      const ws = s.workspace_path?.trim();
+      if (ws) seen.add(ws);
+    }
+    return Array.from(seen).slice(0, 30);
+  }, [sessions]);
 
   const toggleTargetChip = (peerId: string) => {
     setSelectedTargets((prev) =>
@@ -281,9 +300,12 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
         ? parsedMentionTargets
         : peers.filter((p) => p.permissions.can_be_called).map((p) => p.id).slice(0, 1);
 
+    const trimmedCwd = newSessionCwd.trim();
     const strategy: SessionStrategy =
       strategyKind === "new"
-        ? { kind: "new" }
+        ? trimmedCwd
+          ? { kind: "new", cwd: trimmedCwd }
+          : { kind: "new" }
         : strategyKind === "existing" && existingSessionId
         ? { kind: "existing", session_id: existingSessionId }
         : { kind: "auto" };
@@ -656,11 +678,15 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
             <div className="empty-state">
               <Sparkles size={24} />
               <div style={{ fontWeight: 600 }}>{t.rooms.emptyTitle}</div>
-              <div style={{ maxWidth: 420 }}>
+              <div style={{ maxWidth: 460 }}>
                 {t.rooms.emptyDescPrefix}{" "}
-                <span className="mono">@antigravity</span>{" "}
+                <span className="mono">@antigravity</span>,{" "}
+                <span className="mono">@dsh</span>,{" "}
+                <span className="mono">@claude</span>,{" "}
+                <span className="mono">@codex</span>,{" "}
+                <span className="mono">@opencode</span>{" "}
                 {t.rooms.emptyDescOr}{" "}
-                <span className="mono">@dsh</span>{" "}
+                <span className="mono">@gemini</span>{" "}
                 {t.rooms.emptyDescSuffix}
               </div>
             </div>
@@ -669,6 +695,10 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
               {roomMessages.map((msg) => {
                 const msgDeliveries = deliveriesByMessage.get(msg.id) ?? [];
                 const isHuman = msg.from_peer === "human";
+                const senderKind = isHuman
+                  ? null
+                  : resolvePeerHarnessKind(msg.from_peer, peers);
+                const senderMeta = senderKind ? getHarnessMeta(senderKind) : null;
                 return (
                   <article
                     key={msg.id}
@@ -676,7 +706,12 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
                   >
                     <div className="msg-head">
                       <div className="msg-sender">
-                        <span>{isHuman ? t.rooms.humanSender : msg.from_peer}</span>
+                        <span>{isHuman ? t.rooms.humanSender : `@${msg.from_peer}`}</span>
+                        {senderMeta && senderKind && (
+                          <span className={`pill ${senderMeta.tone}`}>
+                            {getHarnessShortLabel(t, senderKind)}
+                          </span>
+                        )}
                         {msg.from_session && (
                           <span className="pill slate mono">
                             {msg.from_session.slice(0, 12)}
@@ -755,23 +790,35 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
               </span>
               {peers.map((peer) => {
                 const isSelected = parsedMentionTargets.includes(peer.id);
+                const meta = getHarnessMeta(peer.harness_kind);
                 return (
                   <button
                     key={peer.id}
                     type="button"
                     className={`chip-btn ${isSelected ? "selected" : ""}`}
                     onClick={() => toggleTargetChip(peer.id)}
+                    title={`${peer.display_name} (${getHarnessLabel(t, peer.harness_kind)})`}
                   >
                     <span
                       className={`dot ${peer.online ? "green" : "gray"}`}
                     />
-                    @{peer.id}
+                    <span>@{peer.id}</span>
+                    <span
+                      className="sg-source-dot"
+                      style={{
+                        width: 6,
+                        height: 6,
+                        background: meta.colorVar,
+                        opacity: peer.online ? 1 : 0.45,
+                      }}
+                      aria-hidden="true"
+                    />
                   </button>
                 );
               })}
             </div>
 
-            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
               <select
                 className="select"
                 style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
@@ -786,10 +833,30 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
                 <option value="existing">{t.rooms.strategyExisting}</option>
               </select>
 
+              {strategyKind === "new" && (
+                <>
+                  <input
+                    type="text"
+                    list="room-new-cwd-list"
+                    className="input mono"
+                    style={{ padding: "3px 8px", fontSize: "var(--text-xs)", width: 200 }}
+                    value={newSessionCwd}
+                    onChange={(e) => setNewSessionCwd(e.target.value)}
+                    placeholder={t.rooms.newCwdPlaceholder}
+                    aria-label={t.rooms.newCwdAria}
+                  />
+                  <datalist id="room-new-cwd-list">
+                    {knownWorkspaces.map((ws) => (
+                      <option key={ws} value={ws} />
+                    ))}
+                  </datalist>
+                </>
+              )}
+
               {strategyKind === "existing" && (
                 <select
                   className="select"
-                  style={{ padding: "3px 8px", fontSize: "var(--text-xs)", maxWidth: 200 }}
+                  style={{ padding: "3px 8px", fontSize: "var(--text-xs)", maxWidth: 240 }}
                   value={existingSessionId}
                   onChange={(e) => setExistingSessionId(e.target.value)}
                   aria-label={t.rooms.sessionAria}
@@ -803,11 +870,21 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
                         {existingSessionId}
                       </option>
                     )}
-                  {availableSessionsForTargets.map((s) => (
-                    <option key={`${s.peer_id}:${s.session_id}`} value={s.session_id}>
-                      {s.peer_id}: {s.title || s.session_id.slice(0, 12)} ({s.run_state})
-                    </option>
-                  ))}
+                  {availableSessionsForTargets.map((s) => {
+                    const wsBase = s.workspace_path
+                      ? s.workspace_path.split("/").filter(Boolean).pop()
+                      : undefined;
+                    const labelParts = [
+                      `@${s.peer_id}: ${s.title || s.session_id.slice(0, 12)}`,
+                      wsBase ? `[${wsBase}]` : null,
+                      `(${s.run_state})`,
+                    ].filter(Boolean);
+                    return (
+                      <option key={`${s.peer_id}:${s.session_id}`} value={s.session_id}>
+                        {labelParts.join(" ")}
+                      </option>
+                    );
+                  })}
                 </select>
               )}
             </div>
