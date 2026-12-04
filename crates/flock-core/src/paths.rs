@@ -1,4 +1,5 @@
 use crate::Result;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
@@ -9,24 +10,136 @@ pub const DEFAULT_DEBOUNCE_MS: u64 = 2000;
 pub const DEFAULT_MAX_RETRIES: u32 = 3;
 pub const DEFAULT_RETRY_BACKOFF_MS: u64 = 3000;
 
-/// Returns the user's home directory, respecting `HOME` on Unix and `USERPROFILE` /
-/// `HOMEDRIVE`+`HOMEPATH` on Windows.
-pub fn user_home_dir() -> PathBuf {
-    if let Some(val) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(val);
-    }
-    if let Some(val) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
-        return PathBuf::from(val);
-    }
-    if let (Some(drive), Some(path)) = (
-        std::env::var_os("HOMEDRIVE").filter(|v| !v.is_empty()),
-        std::env::var_os("HOMEPATH").filter(|v| !v.is_empty()),
-    ) {
-        let mut combined = PathBuf::from(drive);
-        combined.push(path);
-        return combined;
+fn resolve_home_dir(
+    prefer_windows: bool,
+    home: Option<OsString>,
+    userprofile: Option<OsString>,
+    homedrive: Option<OsString>,
+    homepath: Option<OsString>,
+) -> PathBuf {
+    let home = home.filter(|v| !v.is_empty());
+    let userprofile = userprofile.filter(|v| !v.is_empty());
+    let homedrive = homedrive.filter(|v| !v.is_empty());
+    let homepath = homepath.filter(|v| !v.is_empty());
+
+    let drive_path = match (homedrive, homepath) {
+        (Some(drive), Some(path)) => {
+            let mut combined = drive;
+            combined.push(path);
+            Some(PathBuf::from(combined))
+        }
+        _ => None,
+    };
+
+    if prefer_windows {
+        if let Some(val) = userprofile {
+            return PathBuf::from(val);
+        }
+        if let Some(combined) = drive_path {
+            return combined;
+        }
+        if let Some(val) = home {
+            return PathBuf::from(val);
+        }
+    } else {
+        if let Some(val) = home {
+            return PathBuf::from(val);
+        }
+        if let Some(val) = userprofile {
+            return PathBuf::from(val);
+        }
+        if let Some(combined) = drive_path {
+            return combined;
+        }
     }
     PathBuf::from(".")
+}
+
+/// Returns the user's home directory, prioritizing `USERPROFILE` / `HOMEDRIVE`+`HOMEPATH`
+/// on Windows and `HOME` on Unix.
+pub fn user_home_dir() -> PathBuf {
+    resolve_home_dir(
+        cfg!(windows),
+        std::env::var_os("HOME"),
+        std::env::var_os("USERPROFILE"),
+        std::env::var_os("HOMEDRIVE"),
+        std::env::var_os("HOMEPATH"),
+    )
+}
+
+/// Returns `$CLAUDE_CONFIG_DIR` or `~/.claude`.
+pub fn claude_config_dir() -> PathBuf {
+    if let Some(val) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(val);
+    }
+    user_home_dir().join(".claude")
+}
+
+/// Returns `$CODEX_HOME` or `~/.codex`.
+pub fn codex_home() -> PathBuf {
+    if let Some(val) = std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(val);
+    }
+    user_home_dir().join(".codex")
+}
+
+/// Returns `$OPENCODE_CONFIG_DIR`, `$XDG_CONFIG_HOME/opencode`, or `~/.config/opencode`
+/// (with `%APPDATA%\opencode` fallback on Windows if `~/.config/opencode` does not exist).
+pub fn opencode_config_dir() -> PathBuf {
+    if let Some(val) = std::env::var_os("OPENCODE_CONFIG_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(val);
+    }
+    if let Some(val) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(val).join("opencode");
+    }
+    let default_dir = user_home_dir().join(".config").join("opencode");
+    #[cfg(windows)]
+    {
+        if !default_dir.exists() {
+            if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+                let win_dir = PathBuf::from(appdata).join("opencode");
+                if win_dir.exists() {
+                    return win_dir;
+                }
+            }
+        }
+    }
+    default_dir
+}
+
+/// Returns standard per-user / package-manager CLI binary directories to search
+/// in addition to `PATH`.
+pub fn extra_cli_bin_dirs(home: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    #[cfg(windows)]
+    {
+        dirs.push(home.join(".local").join("bin"));
+        if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+            let appdata_path = PathBuf::from(appdata);
+            dirs.push(appdata_path.join("npm"));
+            dirs.push(appdata_path.join("pnpm"));
+        }
+        if let Some(local_appdata) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            let local_path = PathBuf::from(local_appdata);
+            dirs.push(local_path.join("pnpm"));
+            dirs.push(local_path.join("Microsoft").join("WinGet").join("Links"));
+        }
+        dirs.push(home.join(".bun").join("bin"));
+        dirs.push(home.join(".opencode").join("bin"));
+        dirs.push(home.join("scoop").join("shims"));
+        dirs.push(home.join(".cargo").join("bin"));
+        dirs.push(home.join(".volta").join("bin"));
+    }
+    #[cfg(not(windows))]
+    {
+        dirs.push(home.join(".local").join("bin"));
+        dirs.push(home.join(".opencode").join("bin"));
+        dirs.push(home.join(".bun").join("bin"));
+        dirs.push(home.join(".cargo").join("bin"));
+        dirs.push(PathBuf::from("/usr/local/bin"));
+        dirs.push(PathBuf::from("/opt/homebrew/bin"));
+    }
+    dirs
 }
 
 /// Returns `$FLOCK_HOME` or `~/.config/flock`.
@@ -221,5 +334,72 @@ mod tests {
         assert!(read_auth_token(&tmp).is_none());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_resolve_home_dir_windows_and_unix_precedence() {
+        // On Windows, USERPROFILE must beat Git Bash / MSYS2 HOME
+        assert_eq!(
+            resolve_home_dir(
+                true,
+                Some(OsString::from("/c/msys-home")),
+                Some(OsString::from(r"C:\Users\alice")),
+                Some(OsString::from("D:")),
+                Some(OsString::from(r"\Users\fallback")),
+            ),
+            PathBuf::from(r"C:\Users\alice")
+        );
+
+        // On Windows, empty USERPROFILE falls back to HOMEDRIVE+HOMEPATH before HOME
+        assert_eq!(
+            resolve_home_dir(
+                true,
+                Some(OsString::from("/c/msys-home")),
+                Some(OsString::from("")),
+                Some(OsString::from("C:")),
+                Some(OsString::from(r"\Users\alice")),
+            ),
+            PathBuf::from(r"C:\Users\alice")
+        );
+
+        // On Windows, fallback to HOME if both USERPROFILE and HOMEDRIVE+HOMEPATH are empty
+        assert_eq!(
+            resolve_home_dir(
+                true,
+                Some(OsString::from("/home/alice")),
+                None,
+                Some(OsString::from("")),
+                Some(OsString::from(r"\Users\alice")),
+            ),
+            PathBuf::from("/home/alice")
+        );
+
+        // On Unix, HOME must beat USERPROFILE
+        assert_eq!(
+            resolve_home_dir(
+                false,
+                Some(OsString::from("/Users/alice")),
+                Some(OsString::from("/ignored")),
+                None,
+                None,
+            ),
+            PathBuf::from("/Users/alice")
+        );
+
+        // Fallback to "." when nothing is set
+        assert_eq!(
+            resolve_home_dir(true, None, None, None, None),
+            PathBuf::from(".")
+        );
+    }
+
+    #[test]
+    fn test_extra_cli_bin_dirs_includes_user_local_bin() {
+        let home = PathBuf::from("/tmp/fake-home");
+        let dirs = extra_cli_bin_dirs(&home);
+        assert!(dirs.contains(&home.join(".local").join("bin")));
+        assert!(dirs.contains(&home.join(".cargo").join("bin")));
+        assert!(dirs.contains(&home.join(".bun").join("bin")));
+        assert!(dirs.contains(&home.join(".opencode").join("bin")));
     }
 }
