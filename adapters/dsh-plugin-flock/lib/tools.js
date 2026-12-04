@@ -184,13 +184,13 @@ export function createFlockToolDefinitions(options = {}) {
     };
     const sendTool = {
         name: 'flock_send',
-        description: 'Send a non-blocking message to one or more Flock peer targets (antigravity, claude, codex, opencode, gemini, etc.) using Auto, Existing { session_id }, or New { title, cwd } session strategies. Automatically attaches this DSH session ID so replies route back to this window.',
+        description: 'Send a non-blocking message to one or more Flock peer targets (antigravity, claude, codex, opencode, gemini, or "human" when replying directly in a Flock room) using Auto, Existing { session_id }, or New { title, cwd } session strategies. Automatically attaches this DSH session ID so replies route back to this window.',
         parameters: {
             type: 'object',
             properties: {
                 targets: {
                     type: 'array',
-                    description: 'Recipient target routes, e.g. [{ "peer_id": "claude", "session_strategy": { "kind": "existing", "session_id": "..." } }] or [{ "peer_id": "codex", "session_strategy": { "kind": "new", "cwd": "/path/to/repo" } }].',
+                    description: 'Recipient target routes, e.g. [{ "peer_id": "claude", "session_strategy": { "kind": "existing", "session_id": "..." } }] or [{ "peer_id": "codex", "session_strategy": { "kind": "new", "cwd": "/path/to/repo" } }], or [{ "peer_id": "human" }] when replying to a human-initiated room.',
                     items: {
                         type: 'object',
                         properties: {
@@ -210,6 +210,10 @@ export function createFlockToolDefinitions(options = {}) {
                 room_id: {
                     type: 'string',
                     description: 'Optional room ID to post into; omit to let Flock resolve/create one.',
+                },
+                room_title: {
+                    type: 'string',
+                    description: 'Concise descriptive conversation title chosen by the AI (e.g. "Fix Flock topbar zoom"). Always provide when starting a new room or when the current room still has a placeholder title.',
                 },
                 reply_to: {
                     type: 'string',
@@ -240,6 +244,9 @@ export function createFlockToolDefinitions(options = {}) {
             const roomId = typeof args.room_id === 'string' && args.room_id.trim().length > 0
                 ? args.room_id.trim()
                 : undefined;
+            const roomTitle = typeof args.room_title === 'string' && args.room_title.trim().length > 0
+                ? args.room_title.trim()
+                : undefined;
             const replyTo = typeof args.reply_to === 'string' && args.reply_to.trim().length > 0
                 ? args.reply_to.trim()
                 : undefined;
@@ -248,6 +255,7 @@ export function createFlockToolDefinitions(options = {}) {
                 from_peer: peerId,
                 ...(fromSession !== undefined ? { from_session: fromSession } : {}),
                 ...(roomId !== undefined ? { room_id: roomId } : {}),
+                ...(roomTitle !== undefined ? { room_title: roomTitle } : {}),
                 targets,
                 content,
                 ...(replyTo !== undefined ? { reply_to: replyTo } : {}),

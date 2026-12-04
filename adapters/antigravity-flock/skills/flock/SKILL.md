@@ -42,9 +42,10 @@ Call `flock_send`:
 
 - `from_peer`: `"antigravity"`
 - `from_session`: current `$ANTIGRAVITY_CONVERSATION_ID` (if known, or omit if auto-detected)
-- `targets`: array of `{ "peer_id": "dsh" | "claude" | "codex" | "opencode" | "gemini", "session_strategy": ... }`
+- `targets`: array of `{ "peer_id": "dsh" | "claude" | "codex" | "opencode" | "gemini" | "human", "session_strategy": ... }`
 - `content`: clear, self-contained request or response
 - `room_id` / `reply_to`: preserve if continuing an existing room thread
+- `room_title`: concise, descriptive conversation title chosen by you when starting a new room or renaming a placeholder `Room ...` thread
 
 `flock_send` returns immediately while `flockd` queues the delivery through its Busy-Aware Idle Delivery Queue (waiting for target idle + debounce window). For CLI peers (`claude`, `codex`, `opencode`, `gemini`), `flockd` executes the peer asynchronously and posts its reply directly back into the room.
 

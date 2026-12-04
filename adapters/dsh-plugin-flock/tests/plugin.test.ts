@@ -1026,12 +1026,14 @@ test('supports 6-harness target strategies (Existing / New { cwd }) and preserve
           { peer_id: 'gemini', session_strategy: { kind: 'new', cwd: '/tmp/ws' } },
         ],
         content: 'Cross-harness check',
+        room_title: 'Cross-harness audit',
       },
       { agent: { session: { id: 'dsh-origin-multi' } } },
     )
 
     const sentReq = server.httpRequests.find((r) => r.url === '/api/v1/messages')
     assert.ok(sentReq)
+    assert.equal((sentReq.body as Record<string, unknown>).room_title, 'Cross-harness audit')
     assert.deepEqual((sentReq.body as Record<string, unknown>).targets, [
       { peer_id: 'claude', session_strategy: { kind: 'existing', session_id: 'claude-s1' } },
       {
