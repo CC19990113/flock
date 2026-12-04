@@ -844,10 +844,13 @@ export const App: React.FC = () => {
               peers={peers}
               onSavePeer={handleSavePeer}
               onDeletePeer={handleDeletePeer}
+              peerAvatars={peerAvatars}
             />
           )}
 
-          {activeTab === "harnesses" && <HarnessesView online={online} />}
+          {activeTab === "harnesses" && (
+            <HarnessesView online={online} peerAvatars={peerAvatars} />
+          )}
 
           {activeTab === "activity" && (
             <ActivityView

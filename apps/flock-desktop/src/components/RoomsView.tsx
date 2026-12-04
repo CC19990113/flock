@@ -17,6 +17,7 @@ import {
   getHarnessShortLabel,
   resolvePeerHarnessKind,
 } from "../harnesses";
+import { SelectDropdown } from "./Dropdown";
 import { PeerAvatar } from "./PeerAvatar";
 import { usePreferences } from "../PreferencesContext";
 import { fmt } from "../i18n";
@@ -550,17 +551,20 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
               onChange={(e) => setSearchQuery(e.target.value)}
             />
           </div>
-          <select
-            className="select"
-            style={{ height: 28, padding: "4px 8px", paddingRight: 26, fontSize: "var(--text-xs)" }}
+          <SelectDropdown
+            size="sm"
             value={searchScope}
-            onChange={(e) => setSearchScope(e.target.value as "all" | "current")}
-          >
-            <option value="all">{t.rooms.searchAllRooms}</option>
-            {selectedRoomId && (
-              <option value="current">{t.rooms.searchCurrentRoom}</option>
-            )}
-          </select>
+            options={
+              selectedRoomId
+                ? [
+                    { value: "all", label: t.rooms.searchAllRooms },
+                    { value: "current", label: t.rooms.searchCurrentRoom },
+                  ]
+                : [{ value: "all", label: t.rooms.searchAllRooms }]
+            }
+            onChange={(val) => setSearchScope(val as "all" | "current")}
+            minWidth={112}
+          />
           <button
             type="submit"
             className="btn btn-sm"

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { Plus, Save, Shield, Trash2, Users } from "lucide-react";
 import { usePreferences } from "../PreferencesContext";
 import {
@@ -8,12 +8,15 @@ import {
   LOCAL_HARNESS_KINDS,
 } from "../harnesses";
 import { fmt } from "../i18n";
+import { MultiSelectDropdown, SelectDropdown, type DropdownOption } from "./Dropdown";
+import { PeerAvatar } from "./PeerAvatar";
 import type { HarnessKind, PeerProfile, PeerStatusSummary } from "../types";
 
 interface RosterViewProps {
   peers: PeerStatusSummary[];
   onSavePeer: (peer: PeerProfile) => Promise<void>;
   onDeletePeer: (id: string) => Promise<void>;
+  peerAvatars?: Record<string, string>;
 }
 
 const DEFAULT_NEW_PEER: PeerProfile = {
@@ -38,17 +41,25 @@ export const RosterView: React.FC<RosterViewProps> = ({
   peers,
   onSavePeer,
   onDeletePeer,
+  peerAvatars,
 }) => {
   const { t } = usePreferences();
   const [selectedId, setSelectedId] = useState<string>("");
   const [draft, setDraft] = useState<PeerProfile | null>(null);
   const [isNew, setIsNew] = useState(false);
   const [newCap, setNewCap] = useState("");
-  const [allowedCallersText, setAllowedCallersText] = useState("");
+  const [allowedCallers, setAllowedCallers] = useState<string[]>([]);
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<{ kind: "ok" | "err"; text: string } | null>(
     null
   );
+
+  const resolveAvatarUrl = (peerId: string, kind: HarnessKind) => {
+    if (!peerAvatars) return undefined;
+    if (peerAvatars[peerId]) return peerAvatars[peerId];
+    const defaultId = getHarnessMeta(kind).defaultPeerId;
+    return peerAvatars[defaultId];
+  };
 
   useEffect(() => {
     if (isNew) return;
@@ -71,10 +82,10 @@ export const RosterView: React.FC<RosterViewProps> = ({
         permissions: { ...found.permissions },
       };
       setDraft(profile);
-      setAllowedCallersText(
+      setAllowedCallers(
         profile.permissions.allowed_callers
-          ? profile.permissions.allowed_callers.join(", ")
-          : ""
+          ? [...profile.permissions.allowed_callers]
+          : []
       );
       setFeedback(null);
     }
@@ -84,7 +95,7 @@ export const RosterView: React.FC<RosterViewProps> = ({
     setIsNew(true);
     setSelectedId("");
     setDraft(structuredClone(DEFAULT_NEW_PEER));
-    setAllowedCallersText("");
+    setAllowedCallers([]);
     setFeedback(null);
   };
 
@@ -116,10 +127,9 @@ export const RosterView: React.FC<RosterViewProps> = ({
     setSaving(true);
     setFeedback(null);
     try {
-      const callers = allowedCallersText
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean);
+      const callers = Array.from(
+        new Set(allowedCallers.map((s) => s.trim()).filter(Boolean))
+      );
 
       const payload: PeerProfile = {
         ...draft,
@@ -167,6 +177,44 @@ export const RosterView: React.FC<RosterViewProps> = ({
       setSaving(false);
     }
   };
+
+  const callerOptions: DropdownOption[] = useMemo(
+    () =>
+      peers
+        .filter((p) => !draft || p.id !== draft.id)
+        .map((p) => ({
+          value: p.id,
+          label: p.display_name,
+          description: `@${p.id}`,
+          icon: (
+            <PeerAvatar
+              peerId={p.id}
+              harnessKind={p.harness_kind}
+              avatarUrl={resolveAvatarUrl(p.id, p.harness_kind)}
+              size={18}
+            />
+          ),
+        })),
+    [peers, draft?.id, peerAvatars]
+  );
+
+  const harnessKindOptions: DropdownOption[] = useMemo(
+    () =>
+      [...LOCAL_HARNESS_KINDS, "remote" as HarnessKind].map((kind) => ({
+        value: kind,
+        label: getHarnessLabel(t, kind),
+        description: kind,
+        icon: (
+          <PeerAvatar
+            peerId={getHarnessMeta(kind).defaultPeerId}
+            harnessKind={kind}
+            avatarUrl={resolveAvatarUrl(getHarnessMeta(kind).defaultPeerId, kind)}
+            size={18}
+          />
+        ),
+      })),
+    [t, peerAvatars]
+  );
 
   return (
     <div className="split-view">
@@ -302,13 +350,14 @@ export const RosterView: React.FC<RosterViewProps> = ({
                 </label>
 
                 {isNew && (
-                  <label className="field full">
+                  <div className="field full">
                     <span className="field-label">{t.roster.harnessKindLabel}</span>
-                    <select
-                      className="select"
+                    <SelectDropdown
                       value={draft.harness_kind}
-                      onChange={(e) => {
-                        const kind = e.target.value as HarnessKind;
+                      options={harnessKindOptions}
+                      ariaLabel={t.roster.harnessKindLabel}
+                      onChange={(val) => {
+                        const kind = val as HarnessKind;
                         setDraft({
                           ...draft,
                           harness_kind: kind,
@@ -318,14 +367,8 @@ export const RosterView: React.FC<RosterViewProps> = ({
                               : { kind: "local" },
                         });
                       }}
-                    >
-                      {[...LOCAL_HARNESS_KINDS, "remote" as HarnessKind].map((kind) => (
-                        <option key={kind} value={kind}>
-                          {getHarnessLabel(t, kind)} ({kind})
-                        </option>
-                      ))}
-                    </select>
-                  </label>
+                    />
+                  </div>
                 )}
 
                 <label className="field full">
@@ -525,15 +568,18 @@ export const RosterView: React.FC<RosterViewProps> = ({
                   />
                 </label>
 
-                <label className="field full">
+                <div className="field full">
                   <span className="field-label">{t.roster.allowedCallersLabel}</span>
-                  <input
-                    className="input mono"
-                    value={allowedCallersText}
+                  <MultiSelectDropdown
+                    values={allowedCallers}
+                    options={callerOptions}
+                    onChange={setAllowedCallers}
                     placeholder={t.roster.allowedCallersPlaceholder}
-                    onChange={(e) => setAllowedCallersText(e.target.value)}
+                    emptyText={t.roster.allowedCallersEmpty}
+                    clearLabel={t.roster.clearSelection}
+                    ariaLabel={t.roster.allowedCallersLabel}
                   />
-                </label>
+                </div>
               </div>
             </div>
           </form>

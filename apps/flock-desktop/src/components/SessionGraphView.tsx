@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
   Copy,
@@ -13,6 +13,7 @@ import {
 import { api, formatBytes, formatDateTime } from "../api";
 import { usePreferences } from "../PreferencesContext";
 import { fmt } from "../i18n";
+import { SelectDropdown, type DropdownOption } from "./Dropdown";
 import type {
   SessionGraphHit,
   SessionGraphIndexResponse,
@@ -252,6 +253,17 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
     return src;
   };
 
+  const sourceOptions: DropdownOption[] = useMemo(
+    () => [
+      { value: "", label: t.sessiongraph.sourceAll },
+      ...SOURCES.map((src) => ({
+        value: src,
+        label: t.sessiongraph.sources[src],
+      })),
+    ],
+    [t.sessiongraph.sourceAll, t.sessiongraph.sources]
+  );
+
   return (
     <div className="page-scroll">
       {/* Search & Index Controls Card */}
@@ -336,19 +348,13 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
             />
           </div>
 
-          <select
-            className="select"
-            aria-label={t.sessiongraph.sourceLabel}
+          <SelectDropdown
             value={sourceFilter}
-            onChange={(e) => setSourceFilter(e.target.value)}
-          >
-            <option value="">{t.sessiongraph.sourceAll}</option>
-            {SOURCES.map((src) => (
-              <option key={src} value={src}>
-                {t.sessiongraph.sources[src]}
-              </option>
-            ))}
-          </select>
+            options={sourceOptions}
+            onChange={setSourceFilter}
+            ariaLabel={t.sessiongraph.sourceLabel}
+            minWidth={146}
+          />
 
           <input
             type="text"

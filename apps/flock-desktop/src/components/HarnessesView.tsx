@@ -17,6 +17,7 @@ import {
   toHarnessTarget,
 } from "../harnesses";
 import { usePreferences } from "../PreferencesContext";
+import { PeerAvatar } from "./PeerAvatar";
 import type {
   ApplyResult,
   DoctorReport,
@@ -26,10 +27,16 @@ import type {
 
 interface HarnessesViewProps {
   online: boolean;
+  peerAvatars?: Record<string, string>;
 }
 
-export const HarnessesView: React.FC<HarnessesViewProps> = ({ online }) => {
+export const HarnessesView: React.FC<HarnessesViewProps> = ({
+  online,
+  peerAvatars,
+}) => {
   const { t } = usePreferences();
+  const resolveAvatarUrl = (hId: string, defaultPeerId: string) =>
+    peerAvatars?.[hId] ?? peerAvatars?.[defaultPeerId];
   const [harnesses, setHarnesses] = useState<HarnessDetection[]>([]);
   const [doctor, setDoctor] = useState<DoctorReport | null>(null);
   const [loading, setLoading] = useState(false);
@@ -254,26 +261,27 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({ online }) => {
           return (
             <article key={h.id} className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
               <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 8 }}>
-                <div>
-                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                    <span
-                      className="sg-source-dot"
-                      style={{ background: meta.colorVar }}
-                      aria-hidden="true"
-                    />
-                    <span style={{ fontWeight: 650, fontSize: "var(--text-md)" }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+                  <PeerAvatar
+                    peerId={displayLabel}
+                    harnessKind={meta.kind}
+                    avatarUrl={resolveAvatarUrl(h.id, meta.defaultPeerId)}
+                    size={34}
+                  />
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontWeight: 650, fontSize: "var(--text-md)", lineHeight: 1.25 }}>
                       {displayLabel}
-                    </span>
-                  </div>
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      gap: 6,
-                      marginTop: 3,
-                    }}
-                  >
-                    <span className={`pill ${meta.tone} mono`}>{h.id}</span>
+                    </div>
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 6,
+                        marginTop: 4,
+                      }}
+                    >
+                      <span className={`pill ${meta.tone} mono`}>{h.id}</span>
+                    </div>
                   </div>
                 </div>
                 <div style={{ display: "flex", gap: 5, flexWrap: "wrap", justifyContent: "flex-end" }}>
