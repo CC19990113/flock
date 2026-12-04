@@ -10,6 +10,7 @@
 //! Always writes ONLY to the configured `index_path` (default `$FLOCK_HOME/sessiongraph.db`).
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -106,12 +107,20 @@ impl Default for SessionGraphConfig {
     fn default() -> Self {
         let flock_home = default_flock_home();
         let home = default_user_home();
+        let codex_root = std::env::var_os("CODEX_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| home.as_ref().map(|h| h.join(".codex")));
+        let claude_root = std::env::var_os("CLAUDE_CONFIG_DIR")
+            .filter(|v| !v.is_empty())
+            .map(|v| PathBuf::from(v).join("projects"))
+            .or_else(|| home.map(|h| h.join(".claude").join("projects")));
         Self {
             index_path: flock_home.join("sessiongraph.db"),
             dsh_sessions_root: Some(default_dsh_home().join("sessions")),
-            codex_root: home.as_ref().map(|h| h.join(".codex")),
+            codex_root,
             antigravity_root: Some(default_gemini_home().join("antigravity").join("brain")),
-            claude_root: home.map(|h| h.join(".claude").join("projects")),
+            claude_root,
             flock_db_path: Some(flock_home.join("flock.db")),
             num_threads: DEFAULT_NUM_THREADS,
             max_entry_chars: DEFAULT_MAX_ENTRY_CHARS,
@@ -815,7 +824,7 @@ fn in_scope(opts: &IndexRequest, workspace: &str, id: &str) -> bool {
 pub fn matches_workspace(filter: Option<&str>, workspace: &str) -> bool {
     match filter {
         None => true,
-        Some(value) => match value.strip_suffix('/') {
+        Some(value) => match value.strip_suffix('/').or_else(|| value.strip_suffix('\\')) {
             Some(exact) => workspace == exact,
             None => workspace == value || workspace.starts_with(value),
         },
@@ -845,22 +854,47 @@ fn now_millis() -> i64 {
         .unwrap_or(0)
 }
 
-fn default_user_home() -> Option<PathBuf> {
-    if let Some(val) = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .filter(|v| !v.is_empty())
-    {
-        return Some(PathBuf::from(val));
+fn resolve_user_home(
+    prefer_windows: bool,
+    home: Option<OsString>,
+    userprofile: Option<OsString>,
+    homedrive: Option<OsString>,
+    homepath: Option<OsString>,
+) -> Option<PathBuf> {
+    let home = home.filter(|v| !v.is_empty());
+    let userprofile = userprofile.filter(|v| !v.is_empty());
+    let homedrive = homedrive.filter(|v| !v.is_empty());
+    let homepath = homepath.filter(|v| !v.is_empty());
+
+    let drive_path = match (homedrive, homepath) {
+        (Some(drive), Some(path)) => {
+            let mut combined = drive;
+            combined.push(path);
+            Some(PathBuf::from(combined))
+        }
+        _ => None,
+    };
+
+    if prefer_windows {
+        return userprofile
+            .map(PathBuf::from)
+            .or(drive_path)
+            .or_else(|| home.map(PathBuf::from));
     }
-    if let (Some(drive), Some(path)) = (
-        std::env::var_os("HOMEDRIVE").filter(|v| !v.is_empty()),
-        std::env::var_os("HOMEPATH").filter(|v| !v.is_empty()),
-    ) {
-        let mut combined = PathBuf::from(drive);
-        combined.push(path);
-        return Some(combined);
-    }
-    None
+
+    home.map(PathBuf::from)
+        .or_else(|| userprofile.map(PathBuf::from))
+        .or(drive_path)
+}
+
+pub(crate) fn default_user_home() -> Option<PathBuf> {
+    resolve_user_home(
+        cfg!(windows),
+        std::env::var_os("HOME"),
+        std::env::var_os("USERPROFILE"),
+        std::env::var_os("HOMEDRIVE"),
+        std::env::var_os("HOMEPATH"),
+    )
 }
 
 fn default_flock_home() -> PathBuf {
@@ -1524,5 +1558,47 @@ mod tests {
             })
             .unwrap();
         assert_eq!(claude_hits["total"], 0);
+    }
+
+    #[test]
+    fn matches_workspace_handles_unix_and_windows_trailing_separators() {
+        assert!(matches_workspace(Some(r"C:\Users\dev\proj\"), r"C:\Users\dev\proj"));
+        assert!(!matches_workspace(Some(r"C:\Users\dev\proj\"), r"C:\Users\dev\proj\sub"));
+        assert!(matches_workspace(Some(r"C:\Users\dev\proj"), r"C:\Users\dev\proj\sub"));
+        assert!(matches_workspace(Some("/Users/dev/proj/"), "/Users/dev/proj"));
+    }
+
+    #[test]
+    fn resolve_user_home_respects_platform_precedence() {
+        assert_eq!(
+            resolve_user_home(
+                true,
+                Some(OsString::from("/c/msys")),
+                Some(OsString::from(r"C:\Users\win")),
+                None,
+                None,
+            ),
+            Some(PathBuf::from(r"C:\Users\win"))
+        );
+        assert_eq!(
+            resolve_user_home(
+                true,
+                Some(OsString::from("/c/msys")),
+                Some(OsString::from("")),
+                Some(OsString::from("C:")),
+                Some(OsString::from(r"\Users\win")),
+            ),
+            Some(PathBuf::from(r"C:\Users\win"))
+        );
+        assert_eq!(
+            resolve_user_home(
+                false,
+                Some(OsString::from("/Users/mac")),
+                Some(OsString::from("/ignored")),
+                None,
+                None,
+            ),
+            Some(PathBuf::from("/Users/mac"))
+        );
     }
 }

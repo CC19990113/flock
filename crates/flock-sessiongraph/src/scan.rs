@@ -1,6 +1,6 @@
 //! Source scanner trait and built-in scanners for DSH and Codex logs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -158,7 +158,19 @@ impl SessionSourceScanner for CodexScanner {
         let Some(root) = config.codex_root.as_deref() else {
             return Vec::new();
         };
-        scan_codex_sessions(root)
+        let mut found = scan_codex_sessions(root);
+        if should_probe_wsl(root) {
+            let mut seen: HashSet<String> = found.iter().map(|s| s.source_path.clone()).collect();
+            for wsl_home in running_wsl_home_dirs() {
+                let wsl_codex = wsl_home.join(".codex");
+                for item in scan_codex_sessions(&wsl_codex) {
+                    if seen.insert(item.source_path.clone()) {
+                        found.push(item);
+                    }
+                }
+            }
+        }
+        found
     }
 
     fn parse(
@@ -395,6 +407,103 @@ pub fn read_codex_titles(codex_root: &Path) -> HashMap<String, String> {
     titles
 }
 
+/// Parses `wsl.exe --list --running --quiet` stdout, handling both UTF-16LE (with or
+/// without BOM, as Windows `wsl.exe` emits by default) and UTF-8.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn parse_wsl_list_output(raw: &[u8]) -> Vec<String> {
+    let text = if raw.starts_with(&[0xFF, 0xFE]) {
+        let u16s: Vec<u16> = raw[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&u16s)
+    } else if raw.len() >= 2 && raw.len() % 2 == 0 && raw.iter().skip(1).step_by(2).any(|&b| b == 0)
+    {
+        let u16s: Vec<u16> = raw
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&u16s)
+    } else {
+        String::from_utf8_lossy(raw).into_owned()
+    };
+
+    text.lines()
+        .map(|line| line.trim_matches(|c: char| c.is_whitespace() || c == '\0'))
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Only probe running WSL distros on Windows when `configured_root` points inside the real
+/// user home directory, keeping isolated/TempDir tests completely hermetic.
+pub(crate) fn should_probe_wsl(configured_root: &Path) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    let Some(home) = crate::default_user_home() else {
+        return false;
+    };
+    configured_root.starts_with(&home)
+}
+
+/// Discovers `/home/<user>` directories inside already-running WSL distributions without
+/// waking stopped VMs. Returns empty on non-Windows hosts or when WSL is absent/idle.
+pub(crate) fn running_wsl_home_dirs() -> Vec<PathBuf> {
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        let Ok(output) = Command::new("wsl.exe")
+            .args(["--list", "--running", "--quiet"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000)
+            .output()
+        else {
+            return Vec::new();
+        };
+        if !output.status.success() {
+            return Vec::new();
+        }
+
+        let mut homes = Vec::new();
+        for distro in parse_wsl_list_output(&output.stdout) {
+            let unc_localhost = PathBuf::from(format!(r"\\wsl.localhost\{distro}\home"));
+            let home_root = if unc_localhost.is_dir() {
+                unc_localhost
+            } else {
+                let unc_legacy = PathBuf::from(format!(r"\\wsl$\{distro}\home"));
+                if unc_legacy.is_dir() {
+                    unc_legacy
+                } else {
+                    continue;
+                }
+            };
+            let Ok(entries) = fs::read_dir(&home_root) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                if !is_dir {
+                    continue;
+                }
+                if entry.file_name().to_string_lossy() == "lost+found" {
+                    continue;
+                }
+                homes.push(entry.path());
+            }
+        }
+        homes
+    }
+}
+
 /// Modification time in epoch milliseconds, or 0 if unavailable.
 pub(crate) fn mtime_millis(metadata: &fs::Metadata) -> i64 {
     metadata
@@ -433,5 +542,31 @@ mod tests {
         let found = scan_codex_sessions(&root);
         assert_eq!(found.len(), 2);
         assert_eq!(found[0].source, "codex");
+    }
+
+    #[test]
+    fn parses_wsl_list_output_utf16le_and_utf8() {
+        // UTF-16LE with BOM
+        let mut with_bom = vec![0xFFu8, 0xFEu8];
+        for unit in "Ubuntu-24.04\r\nDebian\r\n\r\n".encode_utf16() {
+            with_bom.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(
+            parse_wsl_list_output(&with_bom),
+            vec!["Ubuntu-24.04", "Debian"]
+        );
+
+        // UTF-16LE without BOM
+        let mut no_bom = Vec::new();
+        for unit in "Ubuntu\r\n".encode_utf16() {
+            no_bom.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(parse_wsl_list_output(&no_bom), vec!["Ubuntu"]);
+
+        // Plain UTF-8
+        assert_eq!(
+            parse_wsl_list_output(b"Ubuntu\n  Arch  \n\n"),
+            vec!["Ubuntu", "Arch"]
+        );
     }
 }

@@ -1243,7 +1243,7 @@ fn workspace_clause(column: &str, workspace: Option<&str>) -> Option<(String, St
     if workspace.is_empty() {
         return None;
     }
-    if workspace.ends_with('/') {
+    if workspace.ends_with('/') || workspace.ends_with('\\') {
         Some((
             format!("{column} LIKE ? ESCAPE '\\'"),
             format!("{}%", escape_like(workspace)),
@@ -1720,4 +1720,21 @@ fn envelope(entries: Vec<(&str, Value)>) -> Value {
         map.insert(key.to_owned(), value);
     }
     Value::Object(map)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::workspace_clause;
+
+    #[test]
+    fn workspace_clause_supports_windows_trailing_backslash() {
+        let (sql, param) = workspace_clause("workspace", Some(r"C:\Users\dev_1\proj\")).unwrap();
+        assert_eq!(sql, "workspace LIKE ? ESCAPE '\\'");
+        assert_eq!(param, r"C:\\Users\\dev\_1\\proj\\%");
+
+        let (exact_sql, exact_param) =
+            workspace_clause("workspace", Some(r"C:\Users\dev\proj")).unwrap();
+        assert_eq!(exact_sql, "workspace = ?");
+        assert_eq!(exact_param, r"C:\Users\dev\proj");
+    }
 }

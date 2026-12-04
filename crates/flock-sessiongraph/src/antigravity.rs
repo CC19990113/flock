@@ -309,6 +309,22 @@ fn read_brain_title(brain_dir: &Path) -> Option<String> {
     None
 }
 
+fn is_abs_fs_path(s: &str) -> bool {
+    if s.starts_with('/') {
+        return true;
+    }
+    let bytes = s.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+fn contains_gemini_dir(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    lower.contains("/.gemini/") || lower.contains("\\.gemini\\")
+}
+
 fn collect_candidate_paths(args: Option<&Value>, out: &mut Vec<String>) {
     let Some(obj) = args.and_then(Value::as_object) else {
         return;
@@ -316,7 +332,7 @@ fn collect_candidate_paths(args: Option<&Value>, out: &mut Vec<String>) {
     for key in ["Path", "Directory", "SearchDirectory", "Cwd", "TargetFile", "cwd", "path"] {
         if let Some(raw) = obj.get(key).and_then(Value::as_str) {
             let unquoted = raw.trim().trim_matches('"').trim();
-            if unquoted.starts_with('/') && !unquoted.contains("/.gemini/") {
+            if is_abs_fs_path(unquoted) && !contains_gemini_dir(unquoted) {
                 out.push(unquoted.to_owned());
             }
         }
@@ -374,5 +390,17 @@ mod tests {
                 ("title", "实现会话检索"),
             ]
         );
+    }
+
+    #[test]
+    fn collects_windows_drive_paths_and_skips_gemini_dir() {
+        let mut out = Vec::new();
+        let args = serde_json::json!({
+            "Path": r"C:\Users\dev\.gemini\antigravity\brain\abc\task.md",
+            "TargetFile": r"C:\Users\dev\flock\Cargo.toml",
+            "cwd": r"D:/work/repo",
+        });
+        collect_candidate_paths(Some(&args), &mut out);
+        assert_eq!(out, vec![r"C:\Users\dev\flock\Cargo.toml".to_owned(), r"D:/work/repo".to_owned()]);
     }
 }

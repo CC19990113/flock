@@ -1,6 +1,7 @@
 //! Scan and parse Claude Code JSONL transcripts:
 //! `~/.claude/projects/<project_slug>/<session_id>.jsonl`.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -41,7 +42,19 @@ impl SessionSourceScanner for ClaudeScanner {
         let Some(root) = config.claude_root.as_deref() else {
             return Vec::new();
         };
-        scan_claude_sessions(root)
+        let mut found = scan_claude_sessions(root);
+        if crate::scan::should_probe_wsl(root) {
+            let mut seen: HashSet<String> = found.iter().map(|s| s.source_path.clone()).collect();
+            for wsl_home in crate::scan::running_wsl_home_dirs() {
+                let wsl_claude = wsl_home.join(".claude").join("projects");
+                for item in scan_claude_sessions(&wsl_claude) {
+                    if seen.insert(item.source_path.clone()) {
+                        found.push(item);
+                    }
+                }
+            }
+        }
+        found
     }
 
     fn parse(
