@@ -200,6 +200,9 @@ pub struct SendParams {
     /// Optional room ID to continue an existing conversation thread.
     #[serde(default)]
     pub room_id: Option<String>,
+    /// Concise descriptive conversation title chosen by the AI (e.g. "Fix Flock topbar zoom"). Provide when starting a new room or naming a room with a placeholder title.
+    #[serde(default)]
+    pub room_title: Option<String>,
     /// Destination peer routes.
     pub targets: Vec<McpTargetRoute>,
     /// Message text to deliver.
@@ -336,6 +339,7 @@ impl FlockMcpServer {
                 from_peer,
                 from_session: params.from_session,
                 room_id: params.room_id,
+                room_title: params.room_title,
                 targets,
                 content: params.content,
                 reply_to: params.reply_to,

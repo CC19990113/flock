@@ -214,6 +214,9 @@ struct SendArgs {
     /// Room ID to post into
     #[arg(long)]
     room: Option<String>,
+    /// Optional concise conversation title for the room
+    #[arg(long)]
+    room_title: Option<String>,
     /// Existing target session ID (sets Existing session strategy)
     #[arg(long)]
     session: Option<String>,
@@ -693,6 +696,7 @@ async fn main() -> Result<()> {
                 from_peer: args.from,
                 from_session: args.from_session,
                 room_id: args.room,
+                room_title: args.room_title,
                 targets,
                 content,
                 reply_to: args.reply_to,

@@ -60,7 +60,61 @@ pub async fn validate_and_enqueue(
         None
     };
 
-    let room = state.store.ensure_room(req.room_id.as_deref(), None)?;
+    let explicit_title = req
+        .room_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let initial_title = explicit_title
+        .clone()
+        .or_else(|| {
+            req.targets.iter().find_map(|t| match &t.session_strategy {
+                SessionStrategy::New { title: Some(tit), .. } => {
+                    let trimmed = tit.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    }
+                }
+                _ => None,
+            })
+        })
+        .or_else(|| derive_room_title_from_content(&req.content));
+
+    let existed = req
+        .room_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|id| state.store.get_room(id).ok().flatten())
+        .is_some();
+
+    let mut room = state
+        .store
+        .ensure_room(req.room_id.as_deref(), initial_title.as_deref())?;
+
+    if room.archived {
+        return Err(FlockError::InvalidRequest(format!(
+            "room '{}' is archived; unarchive it before sending messages",
+            room.id
+        )));
+    }
+
+    if existed {
+        if let Some(ref new_title) = explicit_title {
+            if room.title == room.id || room.title.starts_with("Room ") {
+                if let Some(updated) = state.store.update_room(&room.id, Some(new_title), None)? {
+                    room = updated;
+                    state.broadcast_ui(WsUiEvent::RoomUpdated(room.clone()));
+                }
+            }
+        }
+    } else {
+        state.broadcast_ui(WsUiEvent::RoomUpdated(room.clone()));
+    }
 
     // Compute autonomous hop count
     let hop_count = if is_human {
@@ -1150,6 +1204,40 @@ async fn dispatch_cli_runner(
     state.queue_notify.notify_one();
 
     Ok(Some(resolved_session_id))
+}
+
+fn derive_room_title_from_content(content: &str) -> Option<String> {
+    let first_line = content
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    let mut tokens: Vec<&str> = first_line.split_whitespace().collect();
+    while let Some(first) = tokens.first() {
+        let is_mention = first.starts_with('@')
+            && first.len() > 1
+            && first[1..]
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+        if is_mention {
+            tokens.remove(0);
+        } else {
+            break;
+        }
+    }
+    let cleaned = if tokens.is_empty() {
+        first_line.to_string()
+    } else {
+        tokens.join(" ")
+    };
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut short: String = trimmed.chars().take(36).collect();
+    if trimmed.chars().count() > 36 {
+        short.push_str("...");
+    }
+    Some(short)
 }
 
 fn summarize_cli_reply(text: &str) -> Option<String> {

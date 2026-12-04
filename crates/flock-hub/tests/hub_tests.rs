@@ -130,6 +130,7 @@ async fn test_busy_aware_3_msgs_debounce_reset_and_single_batch() {
                 }],
                 content: format!("batch-part-{i}"),
                 reply_to: None,
+                room_title: None,
                 attachments: None,
             })
             .send()
@@ -283,6 +284,7 @@ async fn test_kill_switch_pause_and_resume() {
             }],
             content: "hold while paused".to_string(),
             reply_to: None,
+            room_title: None,
             attachments: None,
         })
         .send()
@@ -333,6 +335,7 @@ async fn test_hop_limit_permissions_and_echo_guard() {
             }],
             content: "start chain".to_string(),
             reply_to: None,
+            room_title: None,
             attachments: None,
         })
         .send()
@@ -355,6 +358,7 @@ async fn test_hop_limit_permissions_and_echo_guard() {
             }],
             content: "hop 1".to_string(),
             reply_to: Some(r0.message_id),
+            room_title: None,
             attachments: None,
         })
         .send()
@@ -377,6 +381,7 @@ async fn test_hop_limit_permissions_and_echo_guard() {
             }],
             content: "hop 2".to_string(),
             reply_to: Some(r1.message_id),
+            room_title: None,
             attachments: None,
         })
         .send()
@@ -399,6 +404,7 @@ async fn test_hop_limit_permissions_and_echo_guard() {
             }],
             content: "hop 3".to_string(),
             reply_to: Some(r2.message_id),
+            room_title: None,
             attachments: None,
         })
         .send()
@@ -419,6 +425,7 @@ async fn test_hop_limit_permissions_and_echo_guard() {
             }],
             content: "self".to_string(),
             reply_to: None,
+            room_title: None,
             attachments: None,
         })
         .send()
@@ -439,6 +446,7 @@ async fn test_hop_limit_permissions_and_echo_guard() {
             }],
             content: "ping-pong".to_string(),
             reply_to: None,
+            room_title: None,
             attachments: None,
         })
         .send()
@@ -458,6 +466,7 @@ async fn test_hop_limit_permissions_and_echo_guard() {
             }],
             content: "ping-pong".to_string(),
             reply_to: None,
+            room_title: None,
             attachments: None,
         })
         .send()
@@ -481,6 +490,7 @@ async fn test_hop_limit_permissions_and_echo_guard() {
             }],
             content: "blocked".to_string(),
             reply_to: None,
+            room_title: None,
             attachments: None,
         })
         .send()
@@ -838,6 +848,7 @@ async fn test_antigravity_register_env_wait_inbox_and_zero_interference_ls() {
             }],
             content: "reply from dsh".to_string(),
             reply_to: None,
+            room_title: None,
             attachments: None,
         })
         .send()
@@ -863,6 +874,7 @@ async fn test_antigravity_register_env_wait_inbox_and_zero_interference_ls() {
             }],
             content: "spawn new agy conversation".to_string(),
             reply_to: None,
+            room_title: None,
             attachments: None,
         })
         .send()
@@ -952,6 +964,7 @@ async fn test_room_affinity_routes_reply_to_origin_waiter() {
             }],
             content: "ping from conv-origin".to_string(),
             reply_to: None,
+            room_title: None,
             attachments: None,
         })
         .send()
@@ -975,6 +988,7 @@ async fn test_room_affinity_routes_reply_to_origin_waiter() {
             }],
             content: "pong back to origin".to_string(),
             reply_to: None,
+            room_title: None,
             attachments: None,
         })
         .send()
@@ -1325,6 +1339,7 @@ async fn test_delivery_retry_backoff_and_manual_retry() {
             }],
             content: "retry test".to_string(),
             reply_to: None,
+            room_title: None,
             attachments: None,
         })
         .send()
@@ -1395,6 +1410,7 @@ async fn test_room_update_delete_and_message_search() {
             }],
             content: "请优化广告投放预算分配".to_string(),
             reply_to: None,
+            room_title: None,
             attachments: None,
         })
         .send()
@@ -1416,6 +1432,7 @@ async fn test_room_update_delete_and_message_search() {
             }],
             content: "Run search benchmark suite".to_string(),
             reply_to: None,
+            room_title: None,
             attachments: None,
         })
         .send()
@@ -1906,6 +1923,7 @@ printf '%s\n' '{{"type":"result","is_error":false,"result":"Hello from Claude mo
             }],
             content: "Please inspect the repo".to_string(),
             reply_to: None,
+            room_title: None,
             attachments: None,
         })
         .send()
@@ -2073,6 +2091,7 @@ printf '%s\n' '{{"type":"result","is_error":false,"result":"Resumed session repl
             }],
             content: "Continue from where we stopped".to_string(),
             reply_to: None,
+            room_title: None,
             attachments: None,
         })
         .send()
@@ -2181,6 +2200,7 @@ printf '{{"type":"result","is_error":false,"result":"Reply #%s","session_id":"cl
             }],
             content: "First prompt".to_string(),
             reply_to: None,
+            room_title: None,
             attachments: None,
         })
         .send()
@@ -2214,6 +2234,7 @@ printf '{{"type":"result","is_error":false,"result":"Reply #%s","session_id":"cl
             }],
             content: "Second prompt while busy".to_string(),
             reply_to: None,
+            room_title: None,
             attachments: None,
         })
         .send()
@@ -2322,6 +2343,7 @@ printf '%s\n' '{{"type":"item.completed","item":{{"type":"agent_message","text":
             }],
             content: "Run flaky check".to_string(),
             reply_to: None,
+            room_title: None,
             attachments: None,
         })
         .send()
@@ -2595,6 +2617,7 @@ async fn test_peer_can_reply_directly_to_human_in_room() {
             }],
             content: "hello human from room!".to_string(),
             reply_to: Some(human_msg.id.clone()),
+            room_title: None,
             attachments: None,
         })
         .send()
@@ -2630,10 +2653,133 @@ async fn test_peer_can_reply_directly_to_human_in_room() {
             }],
             content: "self ping".to_string(),
             reply_to: None,
+            room_title: None,
             attachments: None,
         })
         .send()
         .await
         .unwrap();
     assert_eq!(bad_resp.status().as_u16(), 400);
+}
+
+#[tokio::test]
+async fn test_archived_room_rejects_messages_until_unarchived() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = FlockStore::open(dir.path()).unwrap();
+    let state = HubState::new(store);
+    let addr = start_hub_with_state(Arc::clone(&state)).await;
+    let http = reqwest::Client::new();
+
+    let room = state.store.ensure_room(Some("room-archived-guard"), Some("Archive Test")).unwrap();
+    state.store.update_room(&room.id, None, Some(true)).unwrap();
+
+    let blocked = http
+        .post(format!("http://{addr}/api/v1/messages"))
+        .json(&SendMessageRequest {
+            from_peer: Some("human".to_string()),
+            from_session: None,
+            room_id: Some(room.id.clone()),
+            room_title: None,
+            targets: vec![TargetRoute {
+                peer_id: "dsh".to_string(),
+                session_strategy: SessionStrategy::Auto,
+            }],
+            content: "should be blocked".to_string(),
+            reply_to: None,
+            attachments: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked.status().as_u16(), 400);
+    let blocked_body: Value = blocked.json().await.unwrap();
+    assert!(blocked_body["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("archived"));
+
+    state.store.update_room(&room.id, None, Some(false)).unwrap();
+    let allowed = http
+        .post(format!("http://{addr}/api/v1/messages"))
+        .json(&SendMessageRequest {
+            from_peer: Some("human".to_string()),
+            from_session: None,
+            room_id: Some(room.id.clone()),
+            room_title: None,
+            targets: vec![TargetRoute {
+                peer_id: "dsh".to_string(),
+                session_strategy: SessionStrategy::Auto,
+            }],
+            content: "now allowed".to_string(),
+            reply_to: None,
+            attachments: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(allowed.status().as_u16(), 200);
+}
+
+#[tokio::test]
+async fn test_ai_specified_room_title_on_create_and_placeholder_rename() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = FlockStore::open(dir.path()).unwrap();
+    let state = HubState::new(store);
+    let addr = start_hub_with_state(Arc::clone(&state)).await;
+    let http = reqwest::Client::new();
+
+    // 1. AI specifies room_title when creating a new room
+    let resp: SendMessageResponse = http
+        .post(format!("http://{addr}/api/v1/messages"))
+        .json(&SendMessageRequest {
+            from_peer: Some("antigravity".to_string()),
+            from_session: Some("conv-1".to_string()),
+            room_id: Some("room-ai-named".to_string()),
+            room_title: Some("上海周末天气查询".to_string()),
+            targets: vec![TargetRoute {
+                peer_id: "dsh".to_string(),
+                session_strategy: SessionStrategy::Auto,
+            }],
+            content: "帮我查一下上海周末天气".to_string(),
+            reply_to: None,
+            attachments: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resp.room_id, "room-ai-named");
+    let created = state.store.get_room("room-ai-named").unwrap().unwrap();
+    assert_eq!(created.title, "上海周末天气查询");
+
+    // 2. Placeholder "Room ..." title gets renamed when AI supplies room_title
+    state
+        .store
+        .ensure_room(Some("room-placeholder-1"), None)
+        .unwrap();
+    let _resp2: SendMessageResponse = http
+        .post(format!("http://{addr}/api/v1/messages"))
+        .json(&SendMessageRequest {
+            from_peer: Some("antigravity".to_string()),
+            from_session: Some("conv-1".to_string()),
+            room_id: Some("room-placeholder-1".to_string()),
+            room_title: Some("排查构建失败".to_string()),
+            targets: vec![TargetRoute {
+                peer_id: "human".to_string(),
+                session_strategy: SessionStrategy::Auto,
+            }],
+            content: "构建问题已定位".to_string(),
+            reply_to: None,
+            attachments: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let renamed = state.store.get_room("room-placeholder-1").unwrap().unwrap();
+    assert_eq!(renamed.title, "排查构建失败");
 }

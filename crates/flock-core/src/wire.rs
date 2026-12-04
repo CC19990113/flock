@@ -39,6 +39,8 @@ pub struct SendMessageRequest {
     pub from_session: Option<String>,
     #[serde(default)]
     pub room_id: Option<String>,
+    #[serde(default)]
+    pub room_title: Option<String>,
     pub targets: Vec<TargetRoute>,
     pub content: String,
     #[serde(default)]
