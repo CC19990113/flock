@@ -28,6 +28,7 @@ pub mod parse;
 pub mod query;
 pub mod scan;
 pub mod tokenize;
+pub mod work_record;
 pub mod write;
 
 pub use antigravity::AntigravityScanner;
@@ -37,6 +38,10 @@ pub use parse::{ParseLimits, ParsedEntry, ParsedSession};
 pub use scan::{
     default_scanners, CodexScanner, DiscoveredPayload, DiscoveredSession, DshScanner,
     SessionSourceScanner,
+};
+pub use work_record::{
+    read_work_record_with_config, WorkRecordRequest, WorkRecordResult, WorkRecordStep,
+    WorkStepKind,
 };
 
 /// Default cap on stored message text, in UTF-16 code units.
