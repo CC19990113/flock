@@ -1,0 +1,939 @@
+use flock_core::{FlockError, HarnessKind, Result};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::process::Command;
+
+/// Default execution timeout for headless CLI invocations (5 minutes).
+pub const DEFAULT_CLI_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Returns `true` if the harness is a locally invocable CLI agent.
+pub fn is_cli_harness(kind: HarnessKind) -> bool {
+    matches!(
+        kind,
+        HarnessKind::ClaudeCode
+            | HarnessKind::Codex
+            | HarnessKind::OpenCode
+            | HarnessKind::GeminiCli
+    )
+}
+
+/// Maps a [`HarnessKind`] to its corresponding SessionGraph `source` identifier.
+pub fn sessiongraph_source_for_harness(kind: HarnessKind) -> Option<&'static str> {
+    match kind {
+        HarnessKind::ClaudeCode => Some("claude"),
+        HarnessKind::Codex => Some("codex"),
+        HarnessKind::OpenCode => Some("opencode"),
+        HarnessKind::GeminiCli => Some("gemini"),
+        HarnessKind::DshDesktop => Some("dsh"),
+        HarnessKind::Antigravity => Some("antigravity"),
+        HarnessKind::Remote => None,
+    }
+}
+
+/// Declarative template metadata for a CLI harness.
+///
+/// Zero-Interference Invariant: templates NEVER pass model, provider, API key,
+/// or preset flags — each CLI uses its own user-configured defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CliHarnessTemplate {
+    pub kind: HarnessKind,
+    pub binary_name: &'static str,
+    pub sessiongraph_source: &'static str,
+}
+
+impl CliHarnessTemplate {
+    pub fn for_harness(kind: HarnessKind) -> Option<Self> {
+        match kind {
+            HarnessKind::ClaudeCode => Some(Self {
+                kind,
+                binary_name: "claude",
+                sessiongraph_source: "claude",
+            }),
+            HarnessKind::Codex => Some(Self {
+                kind,
+                binary_name: "codex",
+                sessiongraph_source: "codex",
+            }),
+            HarnessKind::OpenCode => Some(Self {
+                kind,
+                binary_name: "opencode",
+                sessiongraph_source: "opencode",
+            }),
+            HarnessKind::GeminiCli => Some(Self {
+                kind,
+                binary_name: "gemini",
+                sessiongraph_source: "gemini",
+            }),
+            _ => None,
+        }
+    }
+
+    /// Builds argv for non-interactive headless execution without any shell interpolation.
+    pub fn build_args(&self, mode: &CliInvocationMode, prompt: &str) -> Vec<String> {
+        let mut args = Vec::new();
+        match self.kind {
+            HarnessKind::ClaudeCode => {
+                // Verified via `claude --help`:
+                // -p/--print (boolean), --output-format json, -n/--name <name>, --resume <id>
+                args.push("-p".to_string());
+                args.push("--output-format".to_string());
+                args.push("json".to_string());
+                match mode {
+                    CliInvocationMode::New { title, .. } => {
+                        if let Some(t) = title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                            args.push("--name".to_string());
+                            args.push(t.to_string());
+                        }
+                    }
+                    CliInvocationMode::Existing { session_id, .. } => {
+                        args.push("--resume".to_string());
+                        args.push(session_id.clone());
+                    }
+                }
+                if prompt.starts_with('-') {
+                    args.push("--".to_string());
+                }
+                args.push(prompt.to_string());
+            }
+            HarnessKind::Codex => {
+                // OpenAI Codex CLI headless convention:
+                // New:      codex exec --json <prompt>
+                // Existing: codex exec resume <session_id> --json <prompt>
+                args.push("exec".to_string());
+                match mode {
+                    CliInvocationMode::New { .. } => {
+                        args.push("--json".to_string());
+                    }
+                    CliInvocationMode::Existing { session_id, .. } => {
+                        args.push("resume".to_string());
+                        args.push(session_id.clone());
+                        args.push("--json".to_string());
+                    }
+                }
+                if prompt.starts_with('-') {
+                    args.push("--".to_string());
+                }
+                args.push(prompt.to_string());
+            }
+            HarnessKind::OpenCode => {
+                // Verified via `opencode run --help`:
+                // New:      opencode run --format json [--title <t>] [--dir <cwd>] <prompt>
+                // Existing: opencode run --format json --session <id> [--dir <cwd>] <prompt>
+                args.push("run".to_string());
+                args.push("--format".to_string());
+                args.push("json".to_string());
+                match mode {
+                    CliInvocationMode::New { cwd, title } => {
+                        if let Some(t) = title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                            args.push("--title".to_string());
+                            args.push(t.to_string());
+                        }
+                        if let Some(dir) = cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                            args.push("--dir".to_string());
+                            args.push(dir.to_string());
+                        }
+                    }
+                    CliInvocationMode::Existing { session_id, cwd } => {
+                        args.push("--session".to_string());
+                        args.push(session_id.clone());
+                        if let Some(dir) = cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                            args.push("--dir".to_string());
+                            args.push(dir.to_string());
+                        }
+                    }
+                }
+                if prompt.starts_with('-') {
+                    args.push("--".to_string());
+                }
+                args.push(prompt.to_string());
+            }
+            HarnessKind::GeminiCli => {
+                // Verified via `gemini --help`:
+                // New:      gemini -p <prompt> --output-format json
+                // Existing: gemini --resume <id> -p <prompt> --output-format json
+                if let CliInvocationMode::Existing { session_id, .. } = mode {
+                    args.push("--resume".to_string());
+                    args.push(session_id.clone());
+                }
+                args.push("-p".to_string());
+                args.push(prompt.to_string());
+                args.push("--output-format".to_string());
+                args.push("json".to_string());
+            }
+            _ => {}
+        }
+        args
+    }
+}
+
+/// Whether the CLI invocation starts a new session or resumes an existing one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliInvocationMode {
+    New {
+        cwd: Option<String>,
+        title: Option<String>,
+    },
+    Existing {
+        session_id: String,
+        cwd: Option<String>,
+    },
+}
+
+impl CliInvocationMode {
+    pub fn cwd(&self) -> Option<&str> {
+        match self {
+            Self::New { cwd, .. } | Self::Existing { cwd, .. } => {
+                cwd.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            }
+        }
+    }
+
+    pub fn title(&self) -> Option<&str> {
+        match self {
+            Self::New { title, .. } => title.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            Self::Existing { .. } => None,
+        }
+    }
+}
+
+/// Parameters for a single headless CLI execution.
+#[derive(Debug, Clone)]
+pub struct CliRunRequest {
+    pub peer_id: String,
+    pub harness_kind: HarnessKind,
+    pub mode: CliInvocationMode,
+    pub prompt: String,
+    pub timeout: Option<Duration>,
+}
+
+/// Parsed output from a completed CLI execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliRunOutput {
+    pub reply_text: String,
+    pub session_id: Option<String>,
+    pub exit_code: i32,
+}
+
+/// RAII guard holding an active CLI session slot. Automatically releases on drop.
+pub struct CliSessionBusyGuard {
+    active_sessions: Arc<Mutex<HashSet<(String, String)>>>,
+    key: (String, String),
+}
+
+impl Drop for CliSessionBusyGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.active_sessions.lock() {
+            guard.remove(&self.key);
+        }
+    }
+}
+
+/// Universal headless CLI runner with binary resolution, timeout enforcement,
+/// structured output parsing, and per-session busy state tracking.
+pub struct CliRunner {
+    binary_overrides: HashMap<HarnessKind, PathBuf>,
+    search_system_path: bool,
+    default_timeout: Duration,
+    active_sessions: Arc<Mutex<HashSet<(String, String)>>>,
+}
+
+impl Default for CliRunner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CliRunner {
+    /// Creates a production [`CliRunner`] resolving binaries from `PATH` and standard user/Homebrew paths.
+    pub fn new() -> Self {
+        Self {
+            binary_overrides: HashMap::new(),
+            search_system_path: true,
+            default_timeout: DEFAULT_CLI_TIMEOUT,
+            active_sessions: Arc::new(Mutex::new(HashSet::new())),
+        }
+    }
+
+    /// Creates a [`CliRunner`] with explicit binary overrides (useful for deterministic tests).
+    pub fn with_overrides(
+        binary_overrides: HashMap<HarnessKind, PathBuf>,
+        search_system_path: bool,
+        default_timeout: Duration,
+    ) -> Self {
+        Self {
+            binary_overrides,
+            search_system_path,
+            default_timeout,
+            active_sessions: Arc::new(Mutex::new(HashSet::new())),
+        }
+    }
+
+    pub fn default_timeout(&self) -> Duration {
+        self.default_timeout
+    }
+
+    /// Resolves the executable path for `kind`, checking explicit overrides first,
+    /// then `PATH`, `~/.local/bin`, `/usr/local/bin`, and `/opt/homebrew/bin`.
+    pub fn resolve_binary(&self, kind: HarnessKind) -> Option<PathBuf> {
+        let template = CliHarnessTemplate::for_harness(kind)?;
+        if let Some(override_path) = self.binary_overrides.get(&kind) {
+            return is_executable_file(override_path).then(|| override_path.clone());
+        }
+        if !self.search_system_path {
+            return None;
+        }
+        find_binary_in_search_paths(template.binary_name)
+    }
+
+    /// Returns `true` if a runnable binary exists for `kind`.
+    pub fn is_available(&self, kind: HarnessKind) -> bool {
+        self.resolve_binary(kind).is_some()
+    }
+
+    /// Attempts to mark `(peer_id, session_id)` as busy. Returns `None` if already busy.
+    pub fn try_acquire_session(
+        &self,
+        peer_id: &str,
+        session_id: &str,
+    ) -> Option<CliSessionBusyGuard> {
+        let key = (peer_id.to_string(), session_id.to_string());
+        let mut guard = self.active_sessions.lock().ok()?;
+        if !guard.insert(key.clone()) {
+            return None;
+        }
+        Some(CliSessionBusyGuard {
+            active_sessions: Arc::clone(&self.active_sessions),
+            key,
+        })
+    }
+
+    /// Returns `true` if `(peer_id, session_id)` currently has an in-flight CLI run.
+    pub fn is_session_busy(&self, peer_id: &str, session_id: &str) -> bool {
+        self.active_sessions
+            .lock()
+            .map(|guard| guard.contains(&(peer_id.to_string(), session_id.to_string())))
+            .unwrap_or(false)
+    }
+
+    /// Returns all currently busy session IDs for `peer_id`.
+    pub fn busy_sessions_for_peer(&self, peer_id: &str) -> HashSet<String> {
+        self.active_sessions
+            .lock()
+            .map(|guard| {
+                guard
+                    .iter()
+                    .filter(|(p, _)| p == peer_id)
+                    .map(|(_, s)| s.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Executes the target CLI non-interactively via `tokio::process::Command` (no shell).
+    pub async fn run(&self, req: CliRunRequest) -> Result<CliRunOutput> {
+        let template = CliHarnessTemplate::for_harness(req.harness_kind).ok_or_else(|| {
+            FlockError::InvalidRequest(format!(
+                "harness '{}' does not support CLI runner execution",
+                req.harness_kind
+            ))
+        })?;
+
+        let binary = self.resolve_binary(req.harness_kind).ok_or_else(|| {
+            FlockError::Internal(format!(
+                "CLI binary '{}' for harness '{}' is not installed or not executable",
+                template.binary_name, req.harness_kind
+            ))
+        })?;
+
+        let args = template.build_args(&req.mode, &req.prompt);
+        let timeout = req.timeout.unwrap_or(self.default_timeout);
+
+        let mut cmd = Command::new(&binary);
+        cmd.args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        if let Some(cwd) = req.mode.cwd() {
+            let cwd_path = Path::new(cwd);
+            if cwd_path.is_dir() {
+                cmd.current_dir(cwd_path);
+            } else {
+                tracing::debug!(
+                    peer = %req.peer_id,
+                    cwd = %cwd,
+                    "cli_runner: requested cwd does not exist on disk; inheriting process cwd"
+                );
+            }
+        }
+
+        tracing::info!(
+            peer = %req.peer_id,
+            harness = %req.harness_kind,
+            binary = %binary.display(),
+            cwd = ?req.mode.cwd(),
+            timeout_secs = timeout.as_secs(),
+            "cli_runner: spawning headless CLI"
+        );
+
+        let child = cmd.spawn().map_err(|e| {
+            FlockError::Internal(format!(
+                "failed to spawn CLI '{}' ({}): {e}",
+                template.binary_name,
+                binary.display()
+            ))
+        })?;
+
+        let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
+            Ok(Ok(out)) => out,
+            Ok(Err(e)) => {
+                return Err(FlockError::Internal(format!(
+                    "failed waiting for CLI '{}': {e}",
+                    template.binary_name
+                )));
+            }
+            Err(_) => {
+                return Err(FlockError::Internal(format!(
+                    "CLI '{}' timed out after {}s",
+                    template.binary_name,
+                    timeout.as_secs()
+                )));
+            }
+        };
+
+        let exit_code = output.status.code().unwrap_or(-1);
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+
+        if !output.status.success() {
+            let detail = first_non_empty_excerpt(&stderr)
+                .or_else(|| first_non_empty_excerpt(&stdout))
+                .unwrap_or_else(|| "no error output".to_string());
+            return Err(FlockError::Internal(format!(
+                "CLI '{}' exited with code {exit_code}: {detail}",
+                template.binary_name
+            )));
+        }
+
+        let parsed = parse_cli_stdout(req.harness_kind, &stdout)?;
+        Ok(CliRunOutput {
+            reply_text: parsed.reply_text,
+            session_id: parsed.session_id,
+            exit_code,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedCliStdout {
+    pub reply_text: String,
+    pub session_id: Option<String>,
+}
+
+/// Parses structured JSON / JSONL (stream-json) output from CLI runners with safe plain-text fallback.
+pub fn parse_cli_stdout(kind: HarnessKind, stdout: &str) -> Result<ParsedCliStdout> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return Ok(ParsedCliStdout {
+            reply_text: String::new(),
+            session_id: None,
+        });
+    }
+
+    // 1. Try parsing the entire output as a single JSON document (Claude `--output-format json`, Gemini `--output-format json`).
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        return parse_single_json_value(kind, &val, trimmed);
+    }
+
+    // 2. Try parsing as newline-delimited JSON events (Codex `exec --json`, OpenCode `run --format json`, Claude `stream-json`).
+    let mut parsed_any_json = false;
+    let mut session_id: Option<String> = None;
+    let mut authoritative_result: Option<String> = None;
+    let mut text_chunks: Vec<String> = Vec::new();
+    let mut error_message: Option<String> = None;
+
+    for raw_line in trimmed.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        parsed_any_json = true;
+
+        if let Some(sid) = extract_session_id(&val) {
+            session_id = Some(sid);
+        }
+
+        if val.get("is_error").and_then(Value::as_bool) == Some(true) {
+            error_message = extract_error_text(&val);
+        }
+
+        match kind {
+            HarnessKind::ClaudeCode => {
+                let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
+                if ev_type == "result" {
+                    if let Some(res) = extract_text_from_fields(&val, &["result", "response", "text"]) {
+                        authoritative_result = Some(res);
+                    }
+                } else if ev_type == "assistant" {
+                    if let Some(msg) = val.get("message") {
+                        if let Some(txt) = extract_content_text(msg) {
+                            text_chunks.push(txt);
+                        }
+                    }
+                } else if let Some(res) = extract_text_from_fields(&val, &["result", "response"]) {
+                    authoritative_result = Some(res);
+                }
+            }
+            HarnessKind::Codex => {
+                let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
+                if matches!(ev_type, "item.completed" | "item.updated") {
+                    if let Some(item) = val.get("item") {
+                        let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+                        if matches!(item_type, "agent_message" | "message" | "assistant_message") {
+                            if let Some(txt) = extract_content_text(item)
+                                .or_else(|| extract_text_from_fields(item, &["text", "output"]))
+                            {
+                                text_chunks.push(txt);
+                            }
+                        }
+                    }
+                } else if let Some(res) =
+                    extract_text_from_fields(&val, &["result", "response", "text", "output"])
+                {
+                    text_chunks.push(res);
+                }
+            }
+            HarnessKind::OpenCode => {
+                let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
+                if ev_type == "text" {
+                    if let Some(txt) = val
+                        .get("part")
+                        .and_then(|p| extract_text_from_fields(p, &["text", "content"]))
+                        .or_else(|| extract_text_from_fields(&val, &["text", "result", "response"]))
+                    {
+                        text_chunks.push(txt);
+                    }
+                } else if let Some(res) = extract_text_from_fields(&val, &["result", "response"]) {
+                    authoritative_result = Some(res);
+                }
+            }
+            HarnessKind::GeminiCli => {
+                let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
+                if ev_type == "result" {
+                    if let Some(res) = extract_text_from_fields(&val, &["response", "result", "text"]) {
+                        authoritative_result = Some(res);
+                    }
+                } else if ev_type == "message"
+                    && val.get("role").and_then(Value::as_str) == Some("assistant")
+                {
+                    if let Some(txt) = extract_content_text(&val)
+                        .or_else(|| extract_text_from_fields(&val, &["content", "text"]))
+                    {
+                        text_chunks.push(txt);
+                    }
+                } else if let Some(res) = extract_text_from_fields(&val, &["response", "result"]) {
+                    authoritative_result = Some(res);
+                }
+            }
+            _ => {
+                if let Some(res) = extract_text_from_fields(&val, &["result", "response", "text"]) {
+                    text_chunks.push(res);
+                }
+            }
+        }
+    }
+
+    if let Some(err) = error_message {
+        return Err(FlockError::Internal(format!("CLI reported error: {err}")));
+    }
+
+    if parsed_any_json {
+        let reply_text = authoritative_result
+            .or_else(|| {
+                let joined = text_chunks
+                    .into_iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                (!joined.is_empty()).then_some(joined)
+            })
+            .unwrap_or_default();
+        return Ok(ParsedCliStdout {
+            reply_text,
+            session_id,
+        });
+    }
+
+    // 3. Safe plain-text fallback
+    Ok(ParsedCliStdout {
+        reply_text: trimmed.to_string(),
+        session_id: None,
+    })
+}
+
+fn parse_single_json_value(
+    _kind: HarnessKind,
+    val: &Value,
+    raw_fallback: &str,
+) -> Result<ParsedCliStdout> {
+    if val.get("is_error").and_then(Value::as_bool) == Some(true) {
+        let err = extract_error_text(val).unwrap_or_else(|| "unknown CLI error".to_string());
+        return Err(FlockError::Internal(format!("CLI reported error: {err}")));
+    }
+
+    let session_id = extract_session_id(val);
+    let reply_text = extract_text_from_fields(val, &["result", "response", "text", "output"])
+        .or_else(|| val.get("message").and_then(extract_content_text))
+        .or_else(|| val.get("part").and_then(|p| extract_text_from_fields(p, &["text"])))
+        .or_else(|| extract_content_text(val))
+        .unwrap_or_else(|| {
+            if let Some(s) = val.as_str() {
+                s.to_string()
+            } else {
+                raw_fallback.to_string()
+            }
+        });
+
+    Ok(ParsedCliStdout {
+        reply_text: reply_text.trim().to_string(),
+        session_id,
+    })
+}
+
+fn extract_session_id(val: &Value) -> Option<String> {
+    for key in ["session_id", "sessionId", "sessionID", "thread_id", "threadId"] {
+        if let Some(s) = val
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.to_string());
+        }
+    }
+    for container in ["part", "session", "metadata"] {
+        if let Some(inner) = val.get(container) {
+            for key in ["session_id", "sessionId", "sessionID", "id", "thread_id"] {
+                if let Some(s) = inner
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(s.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_text_from_fields(val: &Value, fields: &[&str]) -> Option<String> {
+    for field in fields {
+        if let Some(s) = val
+            .get(*field)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+fn extract_content_text(val: &Value) -> Option<String> {
+    match val.get("content") {
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Some(Value::Array(blocks)) => {
+            let parts: Vec<&str> = blocks
+                .iter()
+                .filter_map(|b| {
+                    let btype = b.get("type").and_then(Value::as_str).unwrap_or("text");
+                    if !matches!(btype, "text" | "output_text") {
+                        return None;
+                    }
+                    b.get("text")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .collect();
+            (!parts.is_empty()).then(|| parts.join("\n"))
+        }
+        _ => None,
+    }
+}
+
+fn extract_error_text(val: &Value) -> Option<String> {
+    extract_text_from_fields(val, &["error", "result", "message"])
+        .or_else(|| {
+            val.get("error")
+                .and_then(|e| extract_text_from_fields(e, &["message", "detail"]))
+        })
+}
+
+fn first_non_empty_excerpt(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let excerpt: String = trimmed.chars().take(400).collect();
+    Some(excerpt)
+}
+
+fn find_binary_in_search_paths(binary_name: &str) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+
+    if let Some(path_var) = std::env::var_os("PATH") {
+        candidates.extend(std::env::split_paths(&path_var));
+    }
+
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        candidates.push(home.join(".local").join("bin"));
+    }
+    candidates.push(PathBuf::from("/usr/local/bin"));
+    candidates.push(PathBuf::from("/opt/homebrew/bin"));
+
+    let mut seen = HashSet::new();
+    for dir in candidates {
+        if !seen.insert(dir.clone()) {
+            continue;
+        }
+        let full = dir.join(binary_name);
+        if is_executable_file(&full) {
+            return Some(full);
+        }
+    }
+    None
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_claude_template_args_zero_interference() {
+        let tpl = CliHarnessTemplate::for_harness(HarnessKind::ClaudeCode).unwrap();
+        let new_args = tpl.build_args(
+            &CliInvocationMode::New {
+                cwd: Some("/tmp/proj".into()),
+                title: Some("Fix build".into()),
+            },
+            "hello world",
+        );
+        assert_eq!(
+            new_args,
+            vec!["-p", "--output-format", "json", "--name", "Fix build", "hello world"]
+        );
+
+        let resume_args = tpl.build_args(
+            &CliInvocationMode::Existing {
+                session_id: "sess-123".into(),
+                cwd: Some("/tmp/proj".into()),
+            },
+            "-flag-like prompt",
+        );
+        assert_eq!(
+            resume_args,
+            vec![
+                "-p",
+                "--output-format",
+                "json",
+                "--resume",
+                "sess-123",
+                "--",
+                "-flag-like prompt"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_codex_opencode_gemini_template_args() {
+        let codex = CliHarnessTemplate::for_harness(HarnessKind::Codex).unwrap();
+        assert_eq!(
+            codex.build_args(
+                &CliInvocationMode::New {
+                    cwd: None,
+                    title: None,
+                },
+                "check tests"
+            ),
+            vec!["exec", "--json", "check tests"]
+        );
+        assert_eq!(
+            codex.build_args(
+                &CliInvocationMode::Existing {
+                    session_id: "019d2d03-6b7c-7f50-94f2-0df2a1c99a49".into(),
+                    cwd: None,
+                },
+                "continue"
+            ),
+            vec![
+                "exec",
+                "resume",
+                "019d2d03-6b7c-7f50-94f2-0df2a1c99a49",
+                "--json",
+                "continue"
+            ]
+        );
+
+        let opencode = CliHarnessTemplate::for_harness(HarnessKind::OpenCode).unwrap();
+        assert_eq!(
+            opencode.build_args(
+                &CliInvocationMode::Existing {
+                    session_id: "ses_abc".into(),
+                    cwd: Some("/repo".into()),
+                },
+                "status?"
+            ),
+            vec![
+                "run",
+                "--format",
+                "json",
+                "--session",
+                "ses_abc",
+                "--dir",
+                "/repo",
+                "status?"
+            ]
+        );
+
+        let gemini = CliHarnessTemplate::for_harness(HarnessKind::GeminiCli).unwrap();
+        assert_eq!(
+            gemini.build_args(
+                &CliInvocationMode::Existing {
+                    session_id: "gem-1".into(),
+                    cwd: None,
+                },
+                "summarize"
+            ),
+            vec!["--resume", "gem-1", "-p", "summarize", "--output-format", "json"]
+        );
+    }
+
+    #[test]
+    fn test_parse_stdout_formats() {
+        // Claude single JSON
+        let claude = parse_cli_stdout(
+            HarnessKind::ClaudeCode,
+            r#"{"type":"result","is_error":false,"result":"All checks pass.","session_id":"c-uuid-1"}"#,
+        )
+        .unwrap();
+        assert_eq!(claude.reply_text, "All checks pass.");
+        assert_eq!(claude.session_id.as_deref(), Some("c-uuid-1"));
+
+        // Codex JSONL
+        let codex = parse_cli_stdout(
+            HarnessKind::Codex,
+            concat!(
+                "{\"type\":\"thread.started\",\"thread_id\":\"codex-99\"}\n",
+                "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"Fixed bug.\"}}\n"
+            ),
+        )
+        .unwrap();
+        assert_eq!(codex.reply_text, "Fixed bug.");
+        assert_eq!(codex.session_id.as_deref(), Some("codex-99"));
+
+        // OpenCode JSONL
+        let opencode = parse_cli_stdout(
+            HarnessKind::OpenCode,
+            concat!(
+                "{\"type\":\"step_start\",\"sessionID\":\"ses_007\"}\n",
+                "{\"type\":\"text\",\"sessionID\":\"ses_007\",\"part\":{\"type\":\"text\",\"text\":\"Done!\"}}\n"
+            ),
+        )
+        .unwrap();
+        assert_eq!(opencode.reply_text, "Done!");
+        assert_eq!(opencode.session_id.as_deref(), Some("ses_007"));
+
+        // Gemini single JSON
+        let gemini = parse_cli_stdout(
+            HarnessKind::GeminiCli,
+            r#"{"session_id":"gem-42","response":"Summary ready."}"#,
+        )
+        .unwrap();
+        assert_eq!(gemini.reply_text, "Summary ready.");
+        assert_eq!(gemini.session_id.as_deref(), Some("gem-42"));
+
+        // Plain text fallback
+        let plain = parse_cli_stdout(HarnessKind::ClaudeCode, "Plain reply line\n").unwrap();
+        assert_eq!(plain.reply_text, "Plain reply line");
+        assert_eq!(plain.session_id, None);
+    }
+
+    #[test]
+    fn test_busy_guard_lifecycle() {
+        let runner = CliRunner::with_overrides(HashMap::new(), false, Duration::from_secs(5));
+        assert!(!runner.is_session_busy("claude", "s1"));
+        {
+            let _g = runner.try_acquire_session("claude", "s1").expect("first acquire");
+            assert!(runner.is_session_busy("claude", "s1"));
+            assert!(runner.try_acquire_session("claude", "s1").is_none());
+        }
+        assert!(!runner.is_session_busy("claude", "s1"));
+        assert!(runner.try_acquire_session("claude", "s1").is_some());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_cli_runner_enforces_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("hang-cli");
+        std::fs::write(&script, "#!/bin/sh\nsleep 10\n").unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let mut overrides = HashMap::new();
+        overrides.insert(HarnessKind::GeminiCli, script);
+        let runner = CliRunner::with_overrides(overrides, false, Duration::from_millis(150));
+
+        let err = runner
+            .run(CliRunRequest {
+                peer_id: "gemini".to_string(),
+                harness_kind: HarnessKind::GeminiCli,
+                mode: CliInvocationMode::New {
+                    cwd: None,
+                    title: None,
+                },
+                prompt: "slow prompt".to_string(),
+                timeout: None,
+            })
+            .await
+            .expect_err("expected timeout error");
+        assert!(
+            err.to_string().contains("timed out"),
+            "unexpected error: {err}"
+        );
+    }
+}

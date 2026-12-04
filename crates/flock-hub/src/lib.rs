@@ -1,5 +1,6 @@
 pub mod antigravity;
 pub mod auth;
+pub mod cli_runner;
 pub mod error;
 pub mod mcp;
 pub mod queue;
@@ -18,6 +19,10 @@ use axum::{
 use std::sync::Arc;
 use tokio::net::TcpListener;
 
+pub use cli_runner::{
+    is_cli_harness, sessiongraph_source_for_harness, CliHarnessTemplate, CliInvocationMode,
+    CliRunOutput, CliRunRequest, CliRunner,
+};
 pub use queue::spawn_queue_worker;
 pub use state::{HarnessManager, HubState, LiveHarnessManager};
 
