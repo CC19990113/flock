@@ -35,12 +35,19 @@ struct Cli {
     command: Commands,
 }
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum CliTarget {
     All,
     Antigravity,
+    #[value(alias = "dsh", alias = "dsh_desktop")]
     DshDesktop,
-    Dsh,
+    #[value(alias = "claude", alias = "claude_code")]
+    ClaudeCode,
+    Codex,
+    #[value(alias = "opencode", alias = "open_code")]
+    OpenCode,
+    #[value(alias = "gemini", alias = "gemini_cli")]
+    GeminiCli,
 }
 
 impl From<CliTarget> for HarnessTarget {
@@ -48,7 +55,11 @@ impl From<CliTarget> for HarnessTarget {
         match value {
             CliTarget::All => HarnessTarget::All,
             CliTarget::Antigravity => HarnessTarget::Antigravity,
-            CliTarget::DshDesktop | CliTarget::Dsh => HarnessTarget::DshDesktop,
+            CliTarget::DshDesktop => HarnessTarget::DshDesktop,
+            CliTarget::ClaudeCode => HarnessTarget::ClaudeCode,
+            CliTarget::Codex => HarnessTarget::Codex,
+            CliTarget::OpenCode => HarnessTarget::OpenCode,
+            CliTarget::GeminiCli => HarnessTarget::GeminiCli,
         }
     }
 }
@@ -72,6 +83,7 @@ enum Commands {
     Detect,
     /// Install/apply Flock adapter wiring for harnesses (Zero-Interference guarded)
     Apply {
+        /// Target harness (all, antigravity, dsh/dsh-desktop, claude/claude-code, codex, opencode/open-code, gemini/gemini-cli)
         #[arg(value_enum, default_value_t = CliTarget::All)]
         target: CliTarget,
         #[arg(long)]
@@ -79,6 +91,7 @@ enum Commands {
     },
     /// Roll back Flock adapter wiring from backups
     Rollback {
+        /// Target harness (all, antigravity, dsh/dsh-desktop, claude/claude-code, codex, opencode/open-code, gemini/gemini-cli)
         #[arg(value_enum, default_value_t = CliTarget::All)]
         target: CliTarget,
         #[arg(long)]
@@ -189,7 +202,7 @@ struct SessiongraphArgs {
 
 #[derive(Args)]
 struct SendArgs {
-    /// Target peer ID (repeatable)
+    /// Target peer ID (repeatable, e.g. antigravity, dsh, claude, codex, opencode, gemini)
     #[arg(long = "to", required = true)]
     targets: Vec<String>,
     /// Sender peer ID (defaults to "human")
@@ -1155,5 +1168,102 @@ mod tests {
         assert!(!backup_log_path(&log_path, 4).exists());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cli_apply_and_rollback_accept_all_six_harness_targets_and_aliases() {
+        let cases = [
+            ("all", HarnessTarget::All),
+            ("antigravity", HarnessTarget::Antigravity),
+            ("dsh", HarnessTarget::DshDesktop),
+            ("dsh-desktop", HarnessTarget::DshDesktop),
+            ("dsh_desktop", HarnessTarget::DshDesktop),
+            ("claude", HarnessTarget::ClaudeCode),
+            ("claude-code", HarnessTarget::ClaudeCode),
+            ("claude_code", HarnessTarget::ClaudeCode),
+            ("codex", HarnessTarget::Codex),
+            ("opencode", HarnessTarget::OpenCode),
+            ("open-code", HarnessTarget::OpenCode),
+            ("open_code", HarnessTarget::OpenCode),
+            ("gemini", HarnessTarget::GeminiCli),
+            ("gemini-cli", HarnessTarget::GeminiCli),
+            ("gemini_cli", HarnessTarget::GeminiCli),
+        ];
+
+        for (arg, expected) in cases {
+            let parsed_apply =
+                Cli::try_parse_from(["flock", "apply", arg, "--dry-run"]).unwrap_or_else(|e| {
+                    panic!("expected `flock apply {arg} --dry-run` to parse: {e}")
+                });
+            match parsed_apply.command {
+                Commands::Apply { target, dry_run } => {
+                    assert_eq!(HarnessTarget::from(target), expected, "apply arg={arg}");
+                    assert!(dry_run);
+                }
+                _ => panic!("expected Commands::Apply"),
+            }
+
+            let parsed_rollback =
+                Cli::try_parse_from(["flock", "rollback", arg]).unwrap_or_else(|e| {
+                    panic!("expected `flock rollback {arg}` to parse: {e}")
+                });
+            match parsed_rollback.command {
+                Commands::Rollback { target, dry_run } => {
+                    assert_eq!(HarnessTarget::from(target), expected, "rollback arg={arg}");
+                    assert!(!dry_run);
+                }
+                _ => panic!("expected Commands::Rollback"),
+            }
+        }
+    }
+
+    #[test]
+    fn cli_send_parses_cli_peer_with_new_session_cwd_and_existing_session() {
+        let parsed_new = Cli::try_parse_from([
+            "flock",
+            "send",
+            "--to",
+            "claude",
+            "--to",
+            "codex",
+            "--new-session",
+            "--cwd",
+            "/tmp/repo",
+            "--title",
+            "Review",
+            "Check",
+            "diff",
+        ])
+        .unwrap();
+        match parsed_new.command {
+            Commands::Send(args) => {
+                assert_eq!(args.targets, vec!["claude", "codex"]);
+                assert!(args.new_session);
+                assert_eq!(args.cwd.as_deref(), Some("/tmp/repo"));
+                assert_eq!(args.title.as_deref(), Some("Review"));
+                assert_eq!(args.message, vec!["Check", "diff"]);
+            }
+            _ => panic!("expected Commands::Send"),
+        }
+
+        let parsed_existing = Cli::try_parse_from([
+            "flock",
+            "send",
+            "--to",
+            "gemini",
+            "--session",
+            "gem-sess-1",
+            "--content",
+            "Resume task",
+        ])
+        .unwrap();
+        match parsed_existing.command {
+            Commands::Send(args) => {
+                assert_eq!(args.targets, vec!["gemini"]);
+                assert_eq!(args.session.as_deref(), Some("gem-sess-1"));
+                assert_eq!(args.content.as_deref(), Some("Resume task"));
+            }
+            _ => panic!("expected Commands::Send"),
+        }
     }
 }
