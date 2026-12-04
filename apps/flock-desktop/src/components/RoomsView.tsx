@@ -678,12 +678,16 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
 
         <div className="chat-timeline">
           {!selectedRoomId || (roomMessages.length === 0 && activeStreams.length === 0) ? (
-            <div className="empty-state">
+            <div key={selectedRoomId || "__empty__"} className="empty-state detail-stage">
               <Sparkles size={22} />
               <div style={{ fontWeight: 600 }}>{t.rooms.emptyTitle}</div>
             </div>
           ) : (
-            <>
+            <div
+              key={selectedRoomId}
+              className="detail-stage"
+              style={{ display: "flex", flexDirection: "column", gap: 12 }}
+            >
               {roomMessages.map((msg) => {
                 const msgDeliveries = deliveriesByMessage.get(msg.id) ?? [];
                 const isHuman = msg.from_peer === "human";
@@ -838,7 +842,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
                   </article>
                 );
               })}
-            </>
+            </div>
           )}
           <div ref={timelineEndRef} />
         </div>

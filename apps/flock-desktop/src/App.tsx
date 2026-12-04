@@ -1,4 +1,11 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   Activity,
   History,
@@ -54,9 +61,26 @@ type NavTab =
   | "activity"
   | "settings";
 
+const TAB_ORDER: NavTab[] = [
+  "rooms",
+  "sessiongraph",
+  "roster",
+  "harnesses",
+  "activity",
+  "settings",
+];
+
 export const App: React.FC = () => {
   const { t } = usePreferences();
   const [activeTab, setActiveTab] = useState<NavTab>("rooms");
+  const [tabDirection, setTabDirection] = useState<"down" | "up">("down");
+  const navRailRef = useRef<HTMLDivElement | null>(null);
+  const navItemRefs = useRef<Partial<Record<NavTab, HTMLButtonElement | null>>>({});
+  const [navIndicator, setNavIndicator] = useState<{
+    top: number;
+    height: number;
+    ready: boolean;
+  }>({ top: 0, height: 0, ready: false });
   const [online, setOnline] = useState(false);
   const [reconnecting, setReconnecting] = useState(true);
   const [health, setHealth] = useState<HealthResponse | null>(null);
@@ -82,6 +106,16 @@ export const App: React.FC = () => {
   const setupCheckedRef = useRef(false);
   const selectedRoomRef = useRef(selectedRoomId);
   selectedRoomRef.current = selectedRoomId;
+
+  const switchTab = useCallback((next: NavTab) => {
+    setActiveTab((prev) => {
+      if (prev === next) return prev;
+      const prevIdx = TAB_ORDER.indexOf(prev);
+      const nextIdx = TAB_ORDER.indexOf(next);
+      setTabDirection(nextIdx >= prevIdx ? "down" : "up");
+      return next;
+    });
+  }, []);
 
   useEffect(() => {
     if (!isTauriEnv()) return;
@@ -501,6 +535,33 @@ export const App: React.FC = () => {
     [rooms]
   );
 
+  useLayoutEffect(() => {
+    const updateIndicator = () => {
+      const rail = navRailRef.current;
+      const btn = navItemRefs.current[activeTab];
+      if (!rail || !btn) return;
+      const railRect = rail.getBoundingClientRect();
+      const btnRect = btn.getBoundingClientRect();
+      setNavIndicator({
+        top: btnRect.top - railRect.top,
+        height: btn.offsetHeight,
+        ready: true,
+      });
+    };
+
+    updateIndicator();
+    window.addEventListener("resize", updateIndicator);
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined" && navRailRef.current) {
+      ro = new ResizeObserver(updateIndicator);
+      ro.observe(navRailRef.current);
+    }
+    return () => {
+      window.removeEventListener("resize", updateIndicator);
+      ro?.disconnect();
+    };
+  }, [activeTab, t, activeRoomsCount, pendingDeliveriesCount, peers.length]);
+
   const handleTogglePause = async () => {
     setTogglingPause(true);
     try {
@@ -564,7 +625,7 @@ export const App: React.FC = () => {
   const handleOpenSearchFromWizard = () => {
     setWizardOpen(false);
     setWizardDismissed(true);
-    setActiveTab("sessiongraph");
+    switchTab("sessiongraph");
   };
 
   const syncPercent = useMemo(() => {
@@ -607,86 +668,115 @@ export const App: React.FC = () => {
           </div>
         </div>
 
-        <div className="nav-section-label">{t.app.navConsole}</div>
-        <nav className="nav-list">
-          <button
-            type="button"
-            className={`nav-item ${activeTab === "rooms" ? "active" : ""}`}
-            onClick={() => setActiveTab("rooms")}
-          >
-            <span className="nav-item-left">
-              <MessageSquare size={15} />
-              {t.app.tabs.rooms.nav}
-            </span>
-            {activeRoomsCount > 0 && (
-              <span className="nav-badge">{activeRoomsCount}</span>
-            )}
-          </button>
+        <div className="nav-rail" ref={navRailRef}>
+          <div
+            className="nav-active-pill"
+            aria-hidden="true"
+            style={{
+              transform: `translateY(${navIndicator.top}px)`,
+              height: navIndicator.height,
+              opacity: navIndicator.ready ? 1 : 0,
+            }}
+          />
+          <div className="nav-section-label">{t.app.navConsole}</div>
+          <nav className="nav-list">
+            <button
+              ref={(el) => {
+                navItemRefs.current.rooms = el;
+              }}
+              type="button"
+              className={`nav-item ${activeTab === "rooms" ? "active" : ""}`}
+              onClick={() => switchTab("rooms")}
+            >
+              <span className="nav-item-left">
+                <MessageSquare size={15} />
+                {t.app.tabs.rooms.nav}
+              </span>
+              {activeRoomsCount > 0 && (
+                <span className="nav-badge">{activeRoomsCount}</span>
+              )}
+            </button>
 
-          <button
-            type="button"
-            className={`nav-item ${activeTab === "sessiongraph" ? "active" : ""}`}
-            onClick={() => setActiveTab("sessiongraph")}
-          >
-            <span className="nav-item-left">
-              <History size={15} />
-              {t.app.tabs.sessiongraph.nav}
-            </span>
-          </button>
+            <button
+              ref={(el) => {
+                navItemRefs.current.sessiongraph = el;
+              }}
+              type="button"
+              className={`nav-item ${activeTab === "sessiongraph" ? "active" : ""}`}
+              onClick={() => switchTab("sessiongraph")}
+            >
+              <span className="nav-item-left">
+                <History size={15} />
+                {t.app.tabs.sessiongraph.nav}
+              </span>
+            </button>
 
-          <button
-            type="button"
-            className={`nav-item ${activeTab === "roster" ? "active" : ""}`}
-            onClick={() => setActiveTab("roster")}
-          >
-            <span className="nav-item-left">
-              <Users size={15} />
-              {t.app.tabs.roster.nav}
-            </span>
-            <span className="nav-badge">{peers.length}</span>
-          </button>
+            <button
+              ref={(el) => {
+                navItemRefs.current.roster = el;
+              }}
+              type="button"
+              className={`nav-item ${activeTab === "roster" ? "active" : ""}`}
+              onClick={() => switchTab("roster")}
+            >
+              <span className="nav-item-left">
+                <Users size={15} />
+                {t.app.tabs.roster.nav}
+              </span>
+              <span className="nav-badge">{peers.length}</span>
+            </button>
 
-          <button
-            type="button"
-            className={`nav-item ${activeTab === "harnesses" ? "active" : ""}`}
-            onClick={() => setActiveTab("harnesses")}
-          >
-            <span className="nav-item-left">
-              <Plug size={15} />
-              {t.app.tabs.harnesses.nav}
-            </span>
-          </button>
+            <button
+              ref={(el) => {
+                navItemRefs.current.harnesses = el;
+              }}
+              type="button"
+              className={`nav-item ${activeTab === "harnesses" ? "active" : ""}`}
+              onClick={() => switchTab("harnesses")}
+            >
+              <span className="nav-item-left">
+                <Plug size={15} />
+                {t.app.tabs.harnesses.nav}
+              </span>
+            </button>
 
-          <button
-            type="button"
-            className={`nav-item ${activeTab === "activity" ? "active" : ""}`}
-            onClick={() => setActiveTab("activity")}
-          >
-            <span className="nav-item-left">
-              <Activity size={15} />
-              {t.app.tabs.activity.nav}
-            </span>
-            {pendingDeliveriesCount > 0 && (
-              <span className="nav-badge">{pendingDeliveriesCount}</span>
-            )}
-          </button>
-        </nav>
+            <button
+              ref={(el) => {
+                navItemRefs.current.activity = el;
+              }}
+              type="button"
+              className={`nav-item ${activeTab === "activity" ? "active" : ""}`}
+              onClick={() => switchTab("activity")}
+            >
+              <span className="nav-item-left">
+                <Activity size={15} />
+                {t.app.tabs.activity.nav}
+              </span>
+              {pendingDeliveriesCount > 0 && (
+                <span className="nav-badge">{pendingDeliveriesCount}</span>
+              )}
+            </button>
+          </nav>
 
-        <div className="nav-section-label" style={{ marginTop: 12 }}>
-          {t.app.navPreferences}
+          <div className="nav-section-label" style={{ marginTop: 12 }}>
+            {t.app.navPreferences}
+          </div>
+          <nav className="nav-list">
+            <button
+              ref={(el) => {
+                navItemRefs.current.settings = el;
+              }}
+              type="button"
+              className={`nav-item ${activeTab === "settings" ? "active" : ""}`}
+              onClick={() => switchTab("settings")}
+            >
+              <span className="nav-item-left">
+                <Settings size={15} />
+                {t.app.tabs.settings.nav}
+              </span>
+            </button>
+          </nav>
         </div>
-        <nav className="nav-list">
-          <button
-            type="button"
-            className={`nav-item ${activeTab === "settings" ? "active" : ""}`}
-            onClick={() => setActiveTab("settings")}
-          >
-            <span className="nav-item-left">
-              <Settings size={15} />
-              {t.app.tabs.settings.nav}
-            </span>
-          </button>
-        </nav>
 
         <div className="sidebar-footer">
           <div className="daemon-meta">
@@ -730,7 +820,11 @@ export const App: React.FC = () => {
           className="topbar"
           data-tauri-drag-region={tauriEnv ? "" : undefined}
         >
-          <div className="topbar-left" data-tauri-drag-region={tauriEnv ? "" : undefined}>
+          <div
+            key={activeTab}
+            className="topbar-left topbar-stage"
+            data-tauri-drag-region={tauriEnv ? "" : undefined}
+          >
             <span className="topbar-title" data-tauri-drag-region={tauriEnv ? "" : undefined}>
               {meta.title}
             </span>
@@ -820,59 +914,61 @@ export const App: React.FC = () => {
         )}
 
         <main className="content-body">
-          {activeTab === "rooms" && (
-            <RoomsView
-              rooms={rooms}
-              selectedRoomId={selectedRoomId}
-              onSelectRoom={setSelectedRoomId}
-              messages={messages}
-              deliveries={deliveries}
-              peers={peers}
-              sessions={sessions}
-              streamBuffers={streamBuffers}
-              approvalAlerts={approvalAlerts}
-              paused={paused}
-              onUpdateRoom={handleUpdateRoom}
-              onDeleteRoom={handleDeleteRoom}
-              peerAvatars={peerAvatars}
-            />
-          )}
+          <div key={activeTab} className={`tab-stage tab-stage-${tabDirection}`}>
+            {activeTab === "rooms" && (
+              <RoomsView
+                rooms={rooms}
+                selectedRoomId={selectedRoomId}
+                onSelectRoom={setSelectedRoomId}
+                messages={messages}
+                deliveries={deliveries}
+                peers={peers}
+                sessions={sessions}
+                streamBuffers={streamBuffers}
+                approvalAlerts={approvalAlerts}
+                paused={paused}
+                onUpdateRoom={handleUpdateRoom}
+                onDeleteRoom={handleDeleteRoom}
+                peerAvatars={peerAvatars}
+              />
+            )}
 
-          {activeTab === "sessiongraph" && (
-            <SessionGraphView
-              online={online}
-              syncing={sgSyncing}
-              onOpenWizard={handleOpenWizard}
-            />
-          )}
+            {activeTab === "sessiongraph" && (
+              <SessionGraphView
+                online={online}
+                syncing={sgSyncing}
+                onOpenWizard={handleOpenWizard}
+              />
+            )}
 
-          {activeTab === "roster" && (
-            <RosterView
-              peers={peers}
-              onSavePeer={handleSavePeer}
-              onDeletePeer={handleDeletePeer}
-              peerAvatars={peerAvatars}
-            />
-          )}
+            {activeTab === "roster" && (
+              <RosterView
+                peers={peers}
+                onSavePeer={handleSavePeer}
+                onDeletePeer={handleDeletePeer}
+                peerAvatars={peerAvatars}
+              />
+            )}
 
-          {activeTab === "harnesses" && (
-            <HarnessesView online={online} peerAvatars={peerAvatars} />
-          )}
+            {activeTab === "harnesses" && (
+              <HarnessesView online={online} peerAvatars={peerAvatars} />
+            )}
 
-          {activeTab === "activity" && (
-            <ActivityView
-              sessions={sessions}
-              peers={peers}
-              deliveries={deliveries}
-              onCancelDelivery={handleCancelDelivery}
-              onRetryDelivery={handleRetryDelivery}
-              onRefresh={refreshAll}
-            />
-          )}
+            {activeTab === "activity" && (
+              <ActivityView
+                sessions={sessions}
+                peers={peers}
+                deliveries={deliveries}
+                onCancelDelivery={handleCancelDelivery}
+                onRetryDelivery={handleRetryDelivery}
+                onRefresh={refreshAll}
+              />
+            )}
 
-          {activeTab === "settings" && (
-            <SettingsView online={online} onOpenWizard={handleOpenWizard} />
-          )}
+            {activeTab === "settings" && (
+              <SettingsView online={online} onOpenWizard={handleOpenWizard} />
+            )}
+          </div>
         </main>
       </div>
 

@@ -264,13 +264,18 @@ export const RosterView: React.FC<RosterViewProps> = ({
       {/* Profile & Permissions Editor (Communication-Only) */}
       <section className="page-scroll">
         {!draft ? (
-          <div className="empty-state">
+          <div key="__empty__" className="empty-state detail-stage">
             <Users size={26} />
             <div style={{ fontWeight: 600 }}>{t.roster.emptyTitle}</div>
             <div>{t.roster.emptyDesc}</div>
           </div>
         ) : (
-          <form onSubmit={handleSave} style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+          <form
+            key={isNew ? "__new__" : selectedId || "__draft__"}
+            className="detail-stage"
+            onSubmit={handleSave}
+            style={{ display: "flex", flexDirection: "column", gap: 16 }}
+          >
             <div className="card">
               <div
                 style={{
