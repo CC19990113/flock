@@ -91,6 +91,60 @@ pub struct WaitInboxResponse {
     pub timed_out: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamDeltaKind {
+    #[default]
+    Text,
+    Thinking,
+    ToolCall,
+    ToolResult,
+    Status,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkStepKind {
+    Thinking,
+    ToolCall,
+    ToolResult,
+    Text,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkRecordStep {
+    pub seq: i64,
+    pub time: i64,
+    pub kind: WorkStepKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_input: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_output: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_error: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageWorkRecordResponse {
+    pub available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<i64>,
+    #[serde(default)]
+    pub steps: Vec<WorkRecordStep>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
 /// WebSocket protocol for `/ws/adapter/:peer_id`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -124,7 +178,20 @@ pub enum WsAdapterMessage {
         room_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message_id: Option<String>,
+        #[serde(default)]
+        kind: StreamDeltaKind,
+        #[serde(default)]
         delta: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_input: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_output: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        is_error: Option<bool>,
     },
     TurnCompleted {
         peer_id: String,
@@ -136,6 +203,8 @@ pub enum WsAdapterMessage {
     ApprovalBlocked {
         peer_id: String,
         session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        room_id: Option<String>,
         reason: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request_id: Option<String>,
@@ -179,13 +248,28 @@ pub struct StreamDeltaPayload {
     pub room_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_id: Option<String>,
+    #[serde(default)]
+    pub kind: StreamDeltaKind,
+    #[serde(default)]
     pub delta: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_input: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_output: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_error: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApprovalBlockedPayload {
     pub peer_id: String,
     pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_id: Option<String>,
     pub reason: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
@@ -300,4 +384,92 @@ pub enum WsUiEvent {
     ApprovalBlocked(ApprovalBlockedPayload),
     PauseChanged(PauseChangedPayload),
     SessionGraphProgress(SessionGraphProgressPayload),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_stream_delta_and_approval_deserialize_compatibly() {
+        let old_delta = r#"{"type":"stream_delta","peer_id":"dsh","session_id":"s1","delta":"hello"}"#;
+        let msg: WsAdapterMessage = serde_json::from_str(old_delta).expect("old stream_delta");
+        match msg {
+            WsAdapterMessage::StreamDelta {
+                kind,
+                delta,
+                room_id,
+                tool_name,
+                ..
+            } => {
+                assert_eq!(kind, StreamDeltaKind::Text);
+                assert_eq!(delta, "hello");
+                assert_eq!(room_id, None);
+                assert_eq!(tool_name, None);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        let old_approval = r#"{"type":"approval_blocked","peer_id":"dsh","session_id":"s1","reason":"confirm"}"#;
+        let msg2: WsAdapterMessage =
+            serde_json::from_str(old_approval).expect("old approval_blocked");
+        match msg2 {
+            WsAdapterMessage::ApprovalBlocked {
+                room_id, reason, ..
+            } => {
+                assert_eq!(room_id, None);
+                assert_eq!(reason, "confirm");
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn extended_stream_delta_and_work_record_roundtrip() {
+        let payload = StreamDeltaPayload {
+            peer_id: "claude".to_string(),
+            session_id: "sess-1".to_string(),
+            room_id: Some("room-1".to_string()),
+            message_id: Some("msg-1".to_string()),
+            kind: StreamDeltaKind::ToolCall,
+            delta: String::new(),
+            call_id: Some("call-9".to_string()),
+            tool_name: Some("read_file".to_string()),
+            tool_input: Some(r#"{"path":"Cargo.toml"}"#.to_string()),
+            tool_output: None,
+            is_error: None,
+        };
+        let encoded = serde_json::to_string(&WsUiEvent::StreamDelta(payload)).unwrap();
+        let decoded: WsUiEvent = serde_json::from_str(&encoded).unwrap();
+        match decoded {
+            WsUiEvent::StreamDelta(p) => {
+                assert_eq!(p.kind, StreamDeltaKind::ToolCall);
+                assert_eq!(p.tool_name.as_deref(), Some("read_file"));
+                assert_eq!(p.room_id.as_deref(), Some("room-1"));
+            }
+            _ => panic!("expected StreamDelta"),
+        }
+
+        let work = MessageWorkRecordResponse {
+            available: true,
+            source: Some("dsh".to_string()),
+            session_id: Some("sess-1".to_string()),
+            turn: Some(2),
+            steps: vec![WorkRecordStep {
+                seq: 10,
+                time: 123456,
+                kind: WorkStepKind::Thinking,
+                text: Some("checking Cargo.toml".to_string()),
+                call_id: None,
+                tool_name: None,
+                tool_input: None,
+                tool_output: None,
+                is_error: None,
+            }],
+            note: None,
+        };
+        let encoded_work = serde_json::to_string(&work).unwrap();
+        let decoded_work: MessageWorkRecordResponse = serde_json::from_str(&encoded_work).unwrap();
+        assert_eq!(decoded_work, work);
+    }
 }
