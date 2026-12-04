@@ -55,10 +55,10 @@ Flock **仅管理通信路由与只读历史索引**，绝不读取、修改或�
 
 | 平台 | 安装包 | 说明 |
 | --- | --- | --- |
-| **macOS Apple Silicon**（M 芯片，`arm64`） | `Flock_0.1.2_arm64.dmg` | 拖入 `/Applications` 即可；当前为 ad-hoc 签名，首次打开前请执行一次 `xattr -cr /Applications/Flock.app`。 |
-| **macOS Intel**（`x86_64`） | `Flock_0.1.2_x86_64.dmg` | 拖入 `/Applications` 即可；当前为 ad-hoc 签名，首次打开前请执行一次 `xattr -cr /Applications/Flock.app`。 |
-| **Windows x64**（NSIS 安装包） | `Flock_0.1.2_x64-setup.exe` | 推荐 Windows 安装包；自动适配 `%USERPROFILE%`（`C:\Users\<user>\.config\flock`）。 |
-| **Windows x64**（MSI 安装包） | `Flock_0.1.2_x64_en-US.msi` | 企业级 MSI 安装包。 |
+| **macOS Apple Silicon**（M 芯片，`arm64`） | `Flock_0.1.3_arm64.dmg` | 拖入 `/Applications` 即可；当前为 ad-hoc 签名，首次打开前请执行一次 `xattr -cr /Applications/Flock.app`。 |
+| **macOS Intel**（`x86_64`） | `Flock_0.1.3_x86_64.dmg` | 拖入 `/Applications` 即可；当前为 ad-hoc 签名，首次打开前请执行一次 `xattr -cr /Applications/Flock.app`。 |
+| **Windows x64**（NSIS 安装包） | `Flock_0.1.3_x64-setup.exe` | 推荐 Windows 安装包；自动适配 `%USERPROFILE%`（`C:\Users\<user>\.config\flock`）。 |
+| **Windows x64**（MSI 安装包） | `Flock_0.1.3_x64_en-US.msi` | 企业级 MSI 安装包。 |
 | **Windows x64**（独立 CLI） | `flock.exe` | 独立 CLI 与 `flockd` 守护进程单文件。 |
 
 每次发布均附带 `SHA256SUMS.txt` 供校验。
@@ -155,8 +155,8 @@ cd ../../apps/flock-desktop && pnpm install && pnpm build
 ./scripts/package-macos-app.sh --target arm64
 ./scripts/package-macos-app.sh --target x86_64
 # 产物：
-#   dist/Flock_0.1.2_arm64.dmg
-#   dist/Flock_0.1.2_x86_64.dmg
+#   dist/Flock_0.1.3_arm64.dmg
+#   dist/Flock_0.1.3_x86_64.dmg
 ```
 
 ### 打包 Windows `.exe` / `.msi`
