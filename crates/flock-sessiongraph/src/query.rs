@@ -151,6 +151,7 @@ fn kind_weight(kind: &str) -> f64 {
     match kind {
         "user" => 1.0,
         "title" => 1.1,
+        "session_link" => 1.1,
         "assistant" => 1.2,
         "tool" => 1.5,
         _ => 1.0,
@@ -1344,7 +1345,7 @@ fn optional_text(value: &Option<String>) -> Option<&str> {
 
 fn validate_kind(kind: &str) -> QResult<()> {
     match kind {
-        "user" | "assistant" | "tool" | "title" => Ok(()),
+        "user" | "assistant" | "tool" | "title" | "session_link" => Ok(()),
         _ => Err(corrupt(format!(
             "an indexed entry has an unknown kind \"{kind}\""
         ))),

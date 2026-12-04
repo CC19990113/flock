@@ -5,7 +5,7 @@
 //! - `codex` (`~/.codex`, rollout logs + `session_index.jsonl`)
 //! - `antigravity` (`$GEMINI_HOME/antigravity/brain/*/.system_generated/logs/transcript.jsonl`)
 //! - `claude` (`~/.claude/projects/*/*.jsonl`)
-//! - `flock_rooms` (read-only `$FLOCK_HOME/flock.db` `rooms` & `messages`)
+//! - `flock_rooms` (read-only `$FLOCK_HOME/flock.db` room titles & participating session-ID links)
 //!
 //! Always writes ONLY to the configured `index_path` (default `$FLOCK_HOME/sessiongraph.db`).
 
@@ -1005,7 +1005,8 @@ mod tests {
             let conn = Connection::open(&flock_db).unwrap();
             conn.execute_batch(
                 "CREATE TABLE rooms (id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
-                 CREATE TABLE messages (id TEXT PRIMARY KEY, room_id TEXT NOT NULL, from_peer TEXT NOT NULL, from_session TEXT, content TEXT NOT NULL, reply_to TEXT, hop_count INTEGER NOT NULL DEFAULT 0, attachments_json TEXT NOT NULL DEFAULT '[]', created_at INTEGER NOT NULL);",
+                 CREATE TABLE messages (id TEXT PRIMARY KEY, room_id TEXT NOT NULL, from_peer TEXT NOT NULL, from_session TEXT, content TEXT NOT NULL, reply_to TEXT, hop_count INTEGER NOT NULL DEFAULT 0, attachments_json TEXT NOT NULL DEFAULT '[]', created_at INTEGER NOT NULL);
+                 CREATE TABLE deliveries (id TEXT PRIMARY KEY, message_id TEXT NOT NULL, room_id TEXT NOT NULL, from_peer TEXT NOT NULL, target_peer TEXT NOT NULL, target_session TEXT, session_strategy_json TEXT NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, debounce_until INTEGER, next_retry_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, delivered_at INTEGER);",
             )
             .unwrap();
             conn.execute(
@@ -1014,13 +1015,18 @@ mod tests {
             )
             .unwrap();
             conn.execute(
-                "INSERT INTO messages (id, room_id, from_peer, content, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params!["m1", "room-alpha", "human", "请同步广告投放方案", 3010i64],
+                "INSERT INTO messages (id, room_id, from_peer, from_session, content, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params!["m1", "room-alpha", "human", Option::<&str>::None, "请同步广告投放方案", 3010i64],
             )
             .unwrap();
             conn.execute(
-                "INSERT INTO messages (id, room_id, from_peer, content, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params!["m2", "room-alpha", "codex", "收到，已同步到工作区", 3020i64],
+                "INSERT INTO messages (id, room_id, from_peer, from_session, content, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params!["m2", "room-alpha", "codex", Some("sess-codex-002"), "收到，已同步到工作区", 3020i64],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO deliveries (id, message_id, room_id, from_peer, target_peer, target_session, session_strategy_json, status, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params!["d1", "m1", "room-alpha", "human", "dsh", Some("sess-dsh-linked"), r#"{"kind":"auto"}"#, "delivered", 3015i64, 3018i64],
             )
             .unwrap();
         }
@@ -1057,6 +1063,7 @@ mod tests {
         assert_eq!(inc.updated, 0);
 
         // Op 1: search (default operation when operation == None) with Chinese bigram query
+        // Message body content is NOT duplicated into flock_rooms, so "广告投放" matches only DSH.
         let search_res = engine
             .query(SessionGraphQuery {
                 operation: None,
@@ -1066,17 +1073,35 @@ mod tests {
             })
             .unwrap();
         assert_eq!(search_res["operation"], "search");
-        assert_eq!(search_res["total"], 2);
-        let hit_sources: HashSet<&str> = search_res["hits"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|h| h["source"].as_str().unwrap())
-            .collect();
-        assert!(hit_sources.contains("dsh"));
-        assert!(hit_sources.contains("flock_rooms"));
+        assert_eq!(search_res["total"], 1);
+        assert_eq!(search_res["hits"][0]["source"], "dsh");
 
-        // Op 2: session
+        // Participating session IDs ARE indexed as links in flock_rooms (both messages.from_session & deliveries.target_session)
+        let link_hit_from = engine
+            .query(SessionGraphQuery {
+                operation: Some("search".to_owned()),
+                query: Some("sess-codex-002".to_owned()),
+                limit: Some(10),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(link_hit_from["total"], 1);
+        assert_eq!(link_hit_from["hits"][0]["source"], "flock_rooms");
+        assert_eq!(link_hit_from["hits"][0]["sessionId"], "room-alpha");
+
+        let link_hit_target = engine
+            .query(SessionGraphQuery {
+                operation: Some("search".to_owned()),
+                query: Some("sess-dsh-linked".to_owned()),
+                limit: Some(10),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(link_hit_target["total"], 1);
+        assert_eq!(link_hit_target["hits"][0]["source"], "flock_rooms");
+        assert_eq!(link_hit_target["hits"][0]["sessionId"], "room-alpha");
+
+        // Op 2: session (title + 2 session_link pointers, no duplicated message bodies)
         let sess_res = engine
             .query(SessionGraphQuery {
                 operation: Some("session".to_owned()),
@@ -1086,7 +1111,11 @@ mod tests {
             .unwrap();
         assert_eq!(sess_res["operation"], "session");
         assert_eq!(sess_res["session"]["source"], "flock_rooms");
-        assert_eq!(sess_res["entries"].as_array().unwrap().len(), 3);
+        let room_entries = sess_res["entries"].as_array().unwrap();
+        assert_eq!(room_entries.len(), 3);
+        assert_eq!(room_entries[0]["kind"], "title");
+        assert_eq!(room_entries[1]["kind"], "session_link");
+        assert_eq!(room_entries[2]["kind"], "session_link");
 
         // Op 3: event (both DSH compressed log and flock_rooms)
         let ev_res = engine
@@ -1318,11 +1347,11 @@ mod tests {
         assert_eq!(r1.added, 2);
         assert_eq!(r1.sessions, 2);
 
-        // Append a new message to flock.db and delete the dsh file
+        // Append a new message with from_session to flock.db and delete the dsh file
         {
             let conn = Connection::open(&flock_db).unwrap();
             conn.execute(
-                "INSERT INTO messages (id, room_id, from_peer, content, created_at) VALUES ('m2', 'r1', 'antigravity', '增量更新成功', 200)",
+                "INSERT INTO messages (id, room_id, from_peer, from_session, content, created_at) VALUES ('m2', 'r1', 'antigravity', 'sess-ag-inc-99', '增量更新成功', 200)",
                 [],
             )
             .unwrap();
@@ -1336,14 +1365,23 @@ mod tests {
         assert_eq!(r2.removed, 1);
         assert_eq!(r2.sessions, 1);
 
-        let hits = engine
+        let link_hits = engine
+            .query(SessionGraphQuery {
+                query: Some("sess-ag-inc-99".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(link_hits["total"], 1);
+        assert_eq!(link_hits["hits"][0]["sessionId"], "r1");
+
+        // Message body must NOT be duplicated into sessiongraph.db
+        let body_hits = engine
             .query(SessionGraphQuery {
                 query: Some("增量更新".to_owned()),
                 ..Default::default()
             })
             .unwrap();
-        assert_eq!(hits["total"], 1);
-        assert_eq!(hits["hits"][0]["sessionId"], "r1");
+        assert_eq!(body_hits["total"], 0);
     }
 
     #[test]

@@ -1,5 +1,9 @@
-//! Read-only scanner and parser for Flock room conversations (`$FLOCK_HOME/flock.db`).
+//! Read-only scanner and parser for Flock room collaboration links (`$FLOCK_HOME/flock.db`).
+//!
+//! Indexes ONLY room titles and participating `(peer_id, session_id)` pointers (never message body
+//! text) so cross-agent links are searchable by session ID without duplicating harness logs.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
@@ -10,6 +14,9 @@ use crate::SessionGraphConfig;
 
 /// Synthetic source path prefix for Flock room entries in the sessiongraph index.
 pub const FLOCK_ROOM_SOURCE_PREFIX: &str = "flock-room://";
+
+/// Versioned size offset so existing `flock_rooms` rows incrementally reindex into pointer-only form.
+const FLOCK_ROOM_LINK_SCHEMA_TAG: i64 = 2_000_000_000;
 
 /// Built-in read-only scanner for `$FLOCK_HOME/flock.db` `rooms` and `messages`.
 #[derive(Debug, Default, Clone, Copy)]
@@ -57,11 +64,35 @@ pub fn scan_flock_rooms(flock_db_path: &Path) -> Vec<DiscoveredSession> {
     let Ok(conn) = open_flock_ro(flock_db_path) else {
         return Vec::new();
     };
+
+    let mut deliv_stats: HashMap<String, (i64, i64)> = HashMap::new();
+    if has_table(&conn, "deliveries") {
+        if let Ok(mut dstmt) = conn.prepare(
+            "SELECT room_id,
+                    COUNT(DISTINCT NULLIF(TRIM(target_session), '')) AS distinct_targets,
+                    COALESCE(MAX(updated_at), 0) AS max_deliv_at
+               FROM deliveries
+              GROUP BY room_id",
+        ) {
+            if let Ok(drows) = dstmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            }) {
+                for (room_id, count, max_at) in drows.flatten() {
+                    deliv_stats.insert(room_id, (count, max_at));
+                }
+            }
+        }
+    }
+
     let Ok(mut stmt) = conn.prepare(
         "SELECT r.id, r.title, r.created_at, r.updated_at,
                 COUNT(m.id) AS msg_count,
                 COALESCE(MAX(m.created_at), r.updated_at) AS max_msg_at,
-                COALESCE(SUM(LENGTH(m.content)), 0) AS total_chars
+                COUNT(DISTINCT NULLIF(TRIM(m.from_session), '')) AS distinct_from_sessions
            FROM rooms r
            LEFT JOIN messages m ON m.room_id = r.id
           GROUP BY r.id
@@ -86,11 +117,25 @@ pub fn scan_flock_rooms(flock_db_path: &Path) -> Vec<DiscoveredSession> {
 
     let mut found = Vec::new();
     for row in rows.flatten() {
-        let (room_id, title, _created_at, updated_at, msg_count, max_msg_at, total_chars) = row;
-        let mtime = updated_at.max(max_msg_at);
-        let size = msg_count
-            .saturating_mul(1_000_000)
-            .saturating_add(total_chars)
+        let (
+            room_id,
+            title,
+            _created_at,
+            updated_at,
+            msg_count,
+            max_msg_at,
+            distinct_from_sessions,
+        ) = row;
+        let (distinct_target_sessions, max_deliv_at) =
+            deliv_stats.get(&room_id).copied().unwrap_or((0, 0));
+        let mtime = updated_at.max(max_msg_at).max(max_deliv_at);
+        let size = FLOCK_ROOM_LINK_SCHEMA_TAG
+            .saturating_add(msg_count.saturating_mul(10_000))
+            .saturating_add(
+                distinct_from_sessions
+                    .saturating_add(distinct_target_sessions)
+                    .saturating_mul(100),
+            )
             .saturating_add(title.len() as i64);
         found.push(DiscoveredSession {
             source: "flock_rooms",
@@ -113,7 +158,8 @@ pub fn scan_flock_rooms(flock_db_path: &Path) -> Vec<DiscoveredSession> {
     found
 }
 
-/// Read one Flock room and its messages from `flock.db` (read-only).
+/// Read one Flock room's title and participating `(peer_id, session_id)` links from `flock.db`.
+/// Message content is intentionally NOT indexed here to avoid duplicating native harness logs.
 pub fn parse_flock_room(
     flock_db_path: &Path,
     room_id: &str,
@@ -135,7 +181,7 @@ pub fn parse_flock_room(
 
     let mut stmt = conn
         .prepare(
-            "SELECT from_peer, content, created_at
+            "SELECT from_peer, from_session, created_at
                FROM messages
               WHERE room_id = ?1
               ORDER BY created_at ASC, rowid ASC",
@@ -146,48 +192,88 @@ pub fn parse_flock_room(
         .query_map(params![room_id], |row| {
             Ok((
                 row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(1)?,
                 row.get::<_, i64>(2)?,
             ))
         })
         .map_err(|e| format!("iterate room messages {room_id}: {e}"))?;
 
-    let mut entries: Vec<ParsedEntry> = Vec::new();
     let mut last_at = updated_at.max(created_at);
     let mut turns = 0i64;
+    let mut seen_links: HashSet<(String, String)> = HashSet::new();
+    let mut links: Vec<(String, String, i64)> = Vec::new();
 
-    for (idx, row) in rows.enumerate() {
-        let (from_peer, content, msg_time) =
+    let mut record_link = |peer: &str, session: Option<&str>, seen_at: i64| {
+        let peer_trimmed = peer.trim();
+        let Some(sess_raw) = session else {
+            return;
+        };
+        let sess_trimmed = sess_raw.trim();
+        if peer_trimmed.is_empty() || sess_trimmed.is_empty() {
+            return;
+        }
+        let key = (peer_trimmed.to_owned(), sess_trimmed.to_owned());
+        if seen_links.insert(key.clone()) {
+            links.push((key.0, key.1, seen_at));
+        }
+    };
+
+    for row in rows {
+        let (from_peer, from_session, msg_time) =
             row.map_err(|e| format!("row in room {room_id}: {e}"))?;
         if msg_time > last_at {
             last_at = msg_time;
         }
-        if content.trim().is_empty() {
-            continue;
-        }
         turns += 1;
+        record_link(&from_peer, from_session.as_deref(), msg_time);
+    }
+
+    if has_table(&conn, "deliveries") {
+        let mut dstmt = conn
+            .prepare(
+                "SELECT target_peer, target_session, updated_at
+                   FROM deliveries
+                  WHERE room_id = ?1
+                  ORDER BY created_at ASC, rowid ASC",
+            )
+            .map_err(|e| format!("query room deliveries {room_id}: {e}"))?;
+
+        let drows = dstmt
+            .query_map(params![room_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(|e| format!("iterate room deliveries {room_id}: {e}"))?;
+
+        for row in drows {
+            let (target_peer, target_session, deliv_time) =
+                row.map_err(|e| format!("delivery row in room {room_id}: {e}"))?;
+            if deliv_time > last_at {
+                last_at = deliv_time;
+            }
+            record_link(&target_peer, target_session.as_deref(), deliv_time);
+        }
+    }
+
+    let mut entries: Vec<ParsedEntry> = Vec::new();
+    let title = (!raw_title.trim().is_empty()).then(|| raw_title.trim().to_owned());
+    push_title_entry(&mut entries, &title, 0, last_at, limits.max_entry_chars);
+
+    for (idx, (peer_id, session_id, seen_at)) in links.into_iter().enumerate() {
         let seq = (idx + 1) as i64;
-        let kind = if from_peer.eq_ignore_ascii_case("human")
-            || from_peer.eq_ignore_ascii_case("user")
-        {
-            "user"
-        } else {
-            "assistant"
-        };
-        let text = format!("[{from_peer}] {content}");
         push_entry(
             &mut entries,
-            kind,
-            text,
+            "session_link",
+            format!("@{peer_id} {session_id}"),
             seq,
-            msg_time,
-            Some(seq),
+            seen_at,
+            None,
             limits.max_entry_chars,
         );
     }
-
-    let title = (!raw_title.trim().is_empty()).then(|| raw_title.trim().to_owned());
-    push_title_entry(&mut entries, &title, 0, last_at, limits.max_entry_chars);
 
     Ok(ParsedSession {
         id: room_id.to_owned(),
@@ -252,6 +338,18 @@ pub(crate) fn read_flock_room_raw_events(
         out.push((seq, created_at, "room/message".to_owned(), record));
     }
     Ok(out)
+}
+
+fn has_table(conn: &Connection, table_name: &str) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+        params![table_name],
+        |_| Ok(()),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .is_some()
 }
 
 fn open_flock_ro(path: &Path) -> Result<Connection, String> {
