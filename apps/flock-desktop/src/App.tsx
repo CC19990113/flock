@@ -566,16 +566,6 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleToggleMaximize = async () => {
-    if (!isTauriEnv()) return;
-    try {
-      const { getCurrentWindow } = await import("@tauri-apps/api/window");
-      await getCurrentWindow().toggleMaximize();
-    } catch {
-      // Ignore outside Tauri
-    }
-  };
-
   const handleOpenWizard = () => {
     setWizardOpen(true);
   };
@@ -751,14 +741,6 @@ export const App: React.FC = () => {
         <header
           className="topbar"
           data-tauri-drag-region={tauriEnv ? "" : undefined}
-          onDoubleClick={(e) => {
-            if (
-              tauriEnv &&
-              !(e.target as HTMLElement).closest("button,a,input,select")
-            ) {
-              void handleToggleMaximize();
-            }
-          }}
         >
           <div className="topbar-left" data-tauri-drag-region={tauriEnv ? "" : undefined}>
             <span className="topbar-title" data-tauri-drag-region={tauriEnv ? "" : undefined}>
