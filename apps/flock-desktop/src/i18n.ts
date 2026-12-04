@@ -69,6 +69,10 @@ export interface Messages {
     sessionAria: string;
     chooseSession: string;
     composerPlaceholder: string;
+    composerPlaceholderExisting: string;
+    composerPlaceholderNew: string;
+    defaultInitiatorHint: string;
+    newRoomMentionRequired: string;
     send: string;
     sending: string;
     deliveryTooltipError: string;
@@ -403,6 +407,13 @@ const EN_MESSAGES: Messages = {
     chooseSession: "Choose session...",
     composerPlaceholder:
       "Write a message with @antigravity, @dsh, @claude, @codex, @opencode, or @gemini (Cmd+Enter to send)...",
+    composerPlaceholderExisting:
+      "Reply to @{peer} (initiator), or @mention another agent (Cmd+Enter to send)...",
+    composerPlaceholderNew:
+      "First message: @mention an agent (e.g. @antigravity, @dsh, @claude) to start (Cmd+Enter)...",
+    defaultInitiatorHint: "Default target: @{peer} (room initiator)",
+    newRoomMentionRequired:
+      "First message in a new room must @mention an agent (e.g. @antigravity, @dsh, @claude).",
     send: "Send",
     sending: "Sending...",
     deliveryTooltipError: "Error: {error}",
@@ -871,6 +882,13 @@ const ZH_MESSAGES: Messages = {
     chooseSession: "选择会话...",
     composerPlaceholder:
       "输入消息并 @antigravity、@dsh、@claude、@codex、@opencode 或 @gemini（Cmd+Enter 发送）...",
+    composerPlaceholderExisting:
+      "直接发给发起人 @{peer}，或输入 @其他端 指定目标（Cmd+Enter 发送）...",
+    composerPlaceholderNew:
+      "新建房间首条消息需先 @ 一个模型（如 @antigravity、@dsh、@claude），Cmd+Enter 发送...",
+    defaultInitiatorHint: "默认发给发起人 @{peer}",
+    newRoomMentionRequired:
+      "新建房间首次发消息必须先 @ 一个模型/Agent（如 @antigravity、@dsh、@claude）。",
     send: "发送",
     sending: "发送中...",
     deliveryTooltipError: "错误：{error}",

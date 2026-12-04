@@ -19,6 +19,7 @@ import {
   getHarnessShortLabel,
   resolvePeerHarnessKind,
 } from "../harnesses";
+import { PeerAvatar } from "./PeerAvatar";
 import { usePreferences } from "../PreferencesContext";
 import { fmt } from "../i18n";
 import type {
@@ -63,6 +64,7 @@ interface RoomsViewProps {
   onUpdateRoom: (id: string, body: UpdateRoomRequest) => Promise<void>;
   onDeleteRoom: (id: string) => Promise<void>;
   pendingPreselect?: RoomPreselect | null;
+  peerAvatars?: Record<string, string>;
 }
 
 const DELIVERY_TONE: Record<DeliveryStatus, string> = {
@@ -90,6 +92,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
   onUpdateRoom,
   onDeleteRoom,
   pendingPreselect,
+  peerAvatars,
 }) => {
   const { t, resolvedLocale } = usePreferences();
   const [content, setContent] = useState("");
@@ -145,6 +148,11 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
     setDraftRoomTitle(currentRoom?.title || selectedRoomId);
   }, [selectedRoomId, currentRoom?.title]);
 
+  useEffect(() => {
+    setSelectedTargets([]);
+    setSendError(null);
+  }, [selectedRoomId]);
+
   const sortedRooms = useMemo(() => {
     const visible = showArchived
       ? rooms
@@ -184,6 +192,16 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
 
   const knownPeerIds = useMemo(() => new Set(peers.map((p) => p.id)), [peers]);
 
+  const resolveAvatarUrl = (peerId: string, kind?: ReturnType<typeof resolvePeerHarnessKind> | null) => {
+    if (!peerAvatars) return undefined;
+    if (peerAvatars[peerId]) return peerAvatars[peerId];
+    if (kind) {
+      const defaultId = getHarnessMeta(kind).defaultPeerId;
+      if (peerAvatars[defaultId]) return peerAvatars[defaultId];
+    }
+    return undefined;
+  };
+
   const parsedMentionTargets = useMemo(() => {
     const found = new Set<string>(selectedTargets);
     const matches = content.matchAll(/@([a-zA-Z0-9_-]+)/g);
@@ -196,11 +214,49 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
     return Array.from(found);
   }, [content, selectedTargets, knownPeerIds]);
 
+  const isNewRoom = roomMessages.length === 0;
+
+  const roomInitiatorPeerId = useMemo(() => {
+    if (roomMessages.length === 0) return null;
+    const firstMsg = roomMessages[0];
+    if (firstMsg.from_peer !== "human" && knownPeerIds.has(firstMsg.from_peer)) {
+      return firstMsg.from_peer;
+    }
+    const firstDeliveries = deliveriesByMessage.get(firstMsg.id) ?? [];
+    for (const d of firstDeliveries) {
+      if (d.target_peer !== "human" && knownPeerIds.has(d.target_peer)) {
+        return d.target_peer;
+      }
+    }
+    for (const m of roomMessages) {
+      if (m.from_peer !== "human" && knownPeerIds.has(m.from_peer)) {
+        return m.from_peer;
+      }
+    }
+    for (const m of firstMsg.content.matchAll(/@([a-zA-Z0-9_-]+)/g)) {
+      const candidate = m[1].toLowerCase();
+      if (knownPeerIds.has(candidate)) {
+        return candidate;
+      }
+    }
+    return null;
+  }, [roomMessages, deliveriesByMessage, knownPeerIds]);
+
+  const effectiveTargetIds = useMemo(() => {
+    if (parsedMentionTargets.length > 0) {
+      return parsedMentionTargets;
+    }
+    if (!isNewRoom && roomInitiatorPeerId) {
+      return [roomInitiatorPeerId];
+    }
+    return [];
+  }, [parsedMentionTargets, isNewRoom, roomInitiatorPeerId]);
+
   const availableSessionsForTargets = useMemo(() => {
-    if (parsedMentionTargets.length === 0) return sessions;
-    const targetSet = new Set(parsedMentionTargets);
+    if (effectiveTargetIds.length === 0) return sessions;
+    const targetSet = new Set(effectiveTargetIds);
     return sessions.filter((s) => targetSet.has(s.peer_id));
-  }, [sessions, parsedMentionTargets]);
+  }, [sessions, effectiveTargetIds]);
 
   const knownWorkspaces = useMemo(() => {
     const seen = new Set<string>();
@@ -212,12 +268,20 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
   }, [sessions]);
 
   const toggleTargetChip = (peerId: string) => {
-    setSelectedTargets((prev) =>
-      prev.includes(peerId)
-        ? prev.filter((id) => id !== peerId)
-        : [...prev, peerId]
-    );
-    if (!content.includes(`@${peerId}`)) {
+    setSendError(null);
+    if (parsedMentionTargets.includes(peerId)) {
+      setSelectedTargets((prev) => prev.filter((id) => id !== peerId));
+      const escaped = peerId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      setContent((prev) =>
+        prev
+          .replace(new RegExp(`(^|\\s)@${escaped}(?=\\s|$)`, "gi"), "$1")
+          .replace(/[ \t]{2,}/g, " ")
+          .trimStart()
+      );
+      return;
+    }
+    setSelectedTargets((prev) => [...prev, peerId]);
+    if (!content.toLowerCase().includes(`@${peerId}`)) {
       setContent((prev) =>
         prev.trim().length === 0 ? `@${peerId} ` : `${prev.trimEnd()} @${peerId} `
       );
@@ -295,10 +359,10 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
     const trimmed = content.trim();
     if (!trimmed || sending) return;
 
-    const targetIds =
-      parsedMentionTargets.length > 0
-        ? parsedMentionTargets
-        : peers.filter((p) => p.permissions.can_be_called).map((p) => p.id).slice(0, 1);
+    if (effectiveTargetIds.length === 0) {
+      setSendError(t.rooms.newRoomMentionRequired);
+      return;
+    }
 
     const trimmedCwd = newSessionCwd.trim();
     const strategy: SessionStrategy =
@@ -310,7 +374,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
         ? { kind: "existing", session_id: existingSessionId }
         : { kind: "auto" };
 
-    const targets: TargetRoute[] = targetIds.map((peer_id) => ({
+    const targets: TargetRoute[] = effectiveTargetIds.map((peer_id) => ({
       peer_id,
       session_strategy: strategy,
     }));
@@ -704,78 +768,102 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
                     key={msg.id}
                     className={`msg-card ${isHuman ? "human" : ""}`}
                   >
-                    <div className="msg-head">
-                      <div className="msg-sender">
-                        <span>{isHuman ? t.rooms.humanSender : `@${msg.from_peer}`}</span>
-                        {senderMeta && senderKind && (
-                          <span className={`pill ${senderMeta.tone}`}>
-                            {getHarnessShortLabel(t, senderKind)}
-                          </span>
-                        )}
-                        {msg.from_session && (
-                          <span className="pill slate mono">
-                            {msg.from_session.slice(0, 12)}
-                          </span>
-                        )}
-                        {msg.hop_count > 0 && (
-                          <span className="pill accent">
-                            {fmt(t.rooms.hopBadge, { count: msg.hop_count })}
-                          </span>
-                        )}
-                      </div>
-                      <span
-                        className="mono"
-                        style={{ color: "var(--text-muted)" }}
-                      >
-                        {formatTimestamp(msg.created_at, resolvedLocale)}
-                      </span>
-                    </div>
-
-                    <div className="msg-body">{msg.content}</div>
-
-                    {msgDeliveries.length > 0 && (
-                      <div className="msg-deliveries">
-                        {msgDeliveries.map((d) => (
+                    <div className="msg-card-row">
+                      <PeerAvatar
+                        peerId={isHuman ? t.rooms.humanSender : msg.from_peer}
+                        harnessKind={senderKind}
+                        avatarUrl={resolveAvatarUrl(msg.from_peer, senderKind)}
+                        size={32}
+                        isHuman={isHuman}
+                      />
+                      <div className="msg-card-main">
+                        <div className="msg-head">
+                          <div className="msg-sender">
+                            <span>{isHuman ? t.rooms.humanSender : `@${msg.from_peer}`}</span>
+                            {senderMeta && senderKind && (
+                              <span className={`pill ${senderMeta.tone}`}>
+                                {getHarnessShortLabel(t, senderKind)}
+                              </span>
+                            )}
+                            {msg.from_session && (
+                              <span className="pill slate mono">
+                                {msg.from_session.slice(0, 12)}
+                              </span>
+                            )}
+                            {msg.hop_count > 0 && (
+                              <span className="pill accent">
+                                {fmt(t.rooms.hopBadge, { count: msg.hop_count })}
+                              </span>
+                            )}
+                          </div>
                           <span
-                            key={d.id}
-                            className={`pill ${DELIVERY_TONE[d.status] ?? "slate"}`}
-                            title={
-                              d.last_error
-                                ? fmt(t.rooms.deliveryTooltipError, {
-                                    error: d.last_error,
-                                  })
-                                : fmt(t.rooms.deliveryTooltipAttempts, {
-                                    attempts: d.attempts,
-                                  })
-                            }
+                            className="mono"
+                            style={{ color: "var(--text-muted)" }}
                           >
-                            → {d.target_peer}:{" "}
-                            {t.rooms.deliveryStatus[d.status] ?? d.status}
+                            {formatTimestamp(msg.created_at, resolvedLocale)}
                           </span>
-                        ))}
+                        </div>
+
+                        <div className="msg-body">{msg.content}</div>
+
+                        {msgDeliveries.length > 0 && (
+                          <div className="msg-deliveries">
+                            {msgDeliveries.map((d) => (
+                              <span
+                                key={d.id}
+                                className={`pill ${DELIVERY_TONE[d.status] ?? "slate"}`}
+                                title={
+                                  d.last_error
+                                    ? fmt(t.rooms.deliveryTooltipError, {
+                                        error: d.last_error,
+                                      })
+                                    : fmt(t.rooms.deliveryTooltipAttempts, {
+                                        attempts: d.attempts,
+                                      })
+                                }
+                              >
+                                → {d.target_peer}:{" "}
+                                {t.rooms.deliveryStatus[d.status] ?? d.status}
+                              </span>
+                            ))}
+                          </div>
+                        )}
                       </div>
-                    )}
+                    </div>
                   </article>
                 );
               })}
 
-              {activeStreams.map((stream) => (
-                <article
-                  key={`${stream.peer_id}:${stream.session_id}`}
-                  className="msg-card streaming"
-                >
-                  <div className="msg-head">
-                    <div className="msg-sender">
-                      <span>{stream.peer_id}</span>
-                      <span className="pill accent mono">
-                        {stream.session_id.slice(0, 12)}
-                      </span>
-                      <span className="pill blue">{t.rooms.streaming}</span>
+              {activeStreams.map((stream) => {
+                const streamKind = resolvePeerHarnessKind(stream.peer_id, peers);
+                return (
+                  <article
+                    key={`${stream.peer_id}:${stream.session_id}`}
+                    className="msg-card streaming"
+                  >
+                    <div className="msg-card-row">
+                      <PeerAvatar
+                        peerId={stream.peer_id}
+                        harnessKind={streamKind}
+                        avatarUrl={resolveAvatarUrl(stream.peer_id, streamKind)}
+                        size={32}
+                      />
+                      <div className="msg-card-main">
+                        <div className="msg-head">
+                          <div className="msg-sender">
+                            <span>{stream.peer_id}</span>
+                            <span className="pill accent mono">
+                              {stream.session_id.slice(0, 12)}
+                            </span>
+                            <span className="pill blue">{t.rooms.streaming}</span>
+                          </div>
+                        </div>
+                        <div className="msg-body">{stream.delta}</div>
+                      </div>
                     </div>
-                  </div>
-                  <div className="msg-body">{stream.delta}</div>
-                </article>
-              ))}
+                  </article>
+                );
+              })}
             </>
           )}
           <div ref={timelineEndRef} />
@@ -790,27 +878,29 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
               </span>
               {peers.map((peer) => {
                 const isSelected = parsedMentionTargets.includes(peer.id);
-                const meta = getHarnessMeta(peer.harness_kind);
+                const isDefaultInitiator =
+                  !isNewRoom &&
+                  parsedMentionTargets.length === 0 &&
+                  peer.id === roomInitiatorPeerId;
                 return (
                   <button
                     key={peer.id}
                     type="button"
-                    className={`chip-btn ${isSelected ? "selected" : ""}`}
+                    className={`chip-btn ${isSelected ? "selected" : ""} ${
+                      isDefaultInitiator ? "default-target" : ""
+                    }`}
                     onClick={() => toggleTargetChip(peer.id)}
                     title={`${peer.display_name} (${getHarnessLabel(t, peer.harness_kind)})`}
                   >
-                    <span
-                      className={`dot ${peer.online ? "green" : "gray"}`}
+                    <PeerAvatar
+                      peerId={peer.id}
+                      harnessKind={peer.harness_kind}
+                      avatarUrl={resolveAvatarUrl(peer.id, peer.harness_kind)}
+                      size={16}
                     />
                     <span>@{peer.id}</span>
                     <span
-                      className="sg-source-dot"
-                      style={{
-                        width: 6,
-                        height: 6,
-                        background: meta.colorVar,
-                        opacity: peer.online ? 1 : 0.45,
-                      }}
+                      className={`dot ${peer.online ? "green" : "gray"}`}
                       aria-hidden="true"
                     />
                   </button>
@@ -890,6 +980,18 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
             </div>
           </div>
 
+          {!isNewRoom && roomInitiatorPeerId && parsedMentionTargets.length === 0 && (
+            <div className="composer-route-hint">
+              {fmt(t.rooms.defaultInitiatorHint, { peer: roomInitiatorPeerId })}
+            </div>
+          )}
+
+          {isNewRoom && parsedMentionTargets.length === 0 && (
+            <div className="composer-route-hint warn">
+              {t.rooms.newRoomMentionRequired}
+            </div>
+          )}
+
           {sendError && (
             <div style={{ color: "var(--red)", fontSize: "var(--text-sm)" }}>{sendError}</div>
           )}
@@ -897,9 +999,20 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
           <div className="composer-row">
             <textarea
               className="composer-textarea"
-              placeholder={t.rooms.composerPlaceholder}
+              placeholder={
+                isNewRoom
+                  ? t.rooms.composerPlaceholderNew
+                  : roomInitiatorPeerId
+                    ? fmt(t.rooms.composerPlaceholderExisting, {
+                        peer: roomInitiatorPeerId,
+                      })
+                    : t.rooms.composerPlaceholder
+              }
               value={content}
-              onChange={(e) => setContent(e.target.value)}
+              onChange={(e) => {
+                setContent(e.target.value);
+                if (sendError) setSendError(null);
+              }}
               onKeyDown={(e) => {
                 if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
                   e.preventDefault();
@@ -910,7 +1023,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
             <button
               type="submit"
               className="btn btn-primary"
-              disabled={sending || !content.trim()}
+              disabled={sending || !content.trim() || effectiveTargetIds.length === 0}
             >
               <Send size={14} />
               {sending ? t.rooms.sending : t.rooms.send}

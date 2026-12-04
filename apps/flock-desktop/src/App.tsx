@@ -81,9 +81,29 @@ export const App: React.FC = () => {
   const [sgProgress, setSgProgress] = useState<SessionGraphProgressPayload | null>(null);
   const [wizardOpen, setWizardOpen] = useState(false);
   const [wizardDismissed, setWizardDismissed] = useState(false);
+  const [peerAvatars, setPeerAvatars] = useState<Record<string, string>>({});
   const setupCheckedRef = useRef(false);
   const selectedRoomRef = useRef(selectedRoomId);
   selectedRoomRef.current = selectedRoomId;
+
+  useEffect(() => {
+    if (!isTauriEnv()) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const { invoke } = await import("@tauri-apps/api/core");
+        const avatars = await invoke<Record<string, string>>("get_peer_avatars");
+        if (!cancelled && avatars) {
+          setPeerAvatars(avatars);
+        }
+      } catch {
+        // Ignore outside Tauri
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const refreshAll = useCallback(async () => {
     try {
@@ -848,6 +868,7 @@ export const App: React.FC = () => {
               onUpdateRoom={handleUpdateRoom}
               onDeleteRoom={handleDeleteRoom}
               pendingPreselect={pendingPreselect}
+              peerAvatars={peerAvatars}
             />
           )}
 

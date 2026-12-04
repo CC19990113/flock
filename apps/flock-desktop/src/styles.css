@@ -600,6 +600,91 @@ select {
   margin-bottom: 6px;
 }
 
+.msg-card-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+}
+
+.msg-card-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.peer-avatar {
+  flex-shrink: 0;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  overflow: hidden;
+  user-select: none;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+}
+
+.peer-avatar.has-img {
+  background: var(--bg-surface);
+  padding: 0;
+}
+
+.peer-avatar-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.peer-avatar.human {
+  background: var(--accent-soft);
+  border-color: rgba(99, 102, 241, 0.35);
+  color: var(--accent);
+}
+
+.peer-avatar.tone-green {
+  background: var(--green-soft);
+  border-color: rgba(34, 197, 94, 0.35);
+  color: var(--green);
+}
+
+.peer-avatar.tone-accent {
+  background: var(--accent-soft);
+  border-color: rgba(99, 102, 241, 0.35);
+  color: var(--accent);
+}
+
+.peer-avatar.tone-amber {
+  background: rgba(245, 158, 11, 0.14);
+  border-color: rgba(245, 158, 11, 0.38);
+  color: var(--amber);
+}
+
+.peer-avatar.tone-blue {
+  background: rgba(59, 130, 246, 0.14);
+  border-color: rgba(59, 130, 246, 0.38);
+  color: var(--blue);
+}
+
+.peer-avatar.tone-teal {
+  background: rgba(20, 184, 166, 0.14);
+  border-color: rgba(20, 184, 166, 0.38);
+  color: var(--teal);
+}
+
+.peer-avatar.tone-purple {
+  background: rgba(168, 85, 247, 0.14);
+  border-color: rgba(168, 85, 247, 0.38);
+  color: var(--purple);
+}
+
+.peer-avatar.tone-slate {
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+}
+
 .msg-sender {
   display: flex;
   align-items: center;
@@ -670,6 +755,21 @@ select {
   border-color: var(--accent);
   color: var(--accent);
   font-weight: 600;
+}
+
+.chip-btn.default-target {
+  border-style: dashed;
+  border-color: var(--accent);
+  color: var(--text-primary);
+}
+
+.composer-route-hint {
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
+.composer-route-hint.warn {
+  color: var(--amber);
 }
 
 .composer-row {

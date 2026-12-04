@@ -1,0 +1,87 @@
+import React, { useEffect, useState } from "react";
+import { User } from "lucide-react";
+import { getHarnessMeta } from "../harnesses";
+import type { HarnessKind } from "../types";
+
+interface PeerAvatarProps {
+  peerId: string;
+  harnessKind?: HarnessKind | null;
+  avatarUrl?: string;
+  size?: number;
+  isHuman?: boolean;
+}
+
+const HARNESS_MONOGRAM: Record<HarnessKind, string> = {
+  antigravity: "AG",
+  dsh_desktop: "DS",
+  claude_code: "CL",
+  codex: "CX",
+  open_code: "OC",
+  gemini_cli: "GM",
+  remote: "RM",
+};
+
+export const PeerAvatar: React.FC<PeerAvatarProps> = ({
+  peerId,
+  harnessKind,
+  avatarUrl,
+  size = 32,
+  isHuman = false,
+}) => {
+  const [imgFailed, setImgFailed] = useState(false);
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [avatarUrl]);
+
+  if (avatarUrl && !imgFailed) {
+    return (
+      <span
+        className={`peer-avatar has-img ${isHuman ? "human" : ""}`}
+        style={{ width: size, height: size }}
+        title={peerId}
+      >
+        <img
+          src={avatarUrl}
+          alt={peerId}
+          className="peer-avatar-img"
+          onError={() => setImgFailed(true)}
+        />
+      </span>
+    );
+  }
+
+  if (isHuman) {
+    return (
+      <span
+        className="peer-avatar human"
+        style={{ width: size, height: size }}
+        title={peerId}
+        aria-hidden="true"
+      >
+        <User size={Math.max(11, Math.round(size * 0.56))} />
+      </span>
+    );
+  }
+
+  const meta = getHarnessMeta(harnessKind ?? peerId);
+  const monogram =
+    meta.kind !== "remote"
+      ? HARNESS_MONOGRAM[meta.kind]
+      : peerId.replace(/^@/, "").slice(0, 2).toUpperCase() || "AI";
+
+  return (
+    <span
+      className={`peer-avatar tone-${meta.tone}`}
+      style={{
+        width: size,
+        height: size,
+        fontSize: Math.max(9, Math.round(size * 0.36)),
+      }}
+      title={peerId}
+      aria-hidden="true"
+    >
+      {monogram}
+    </span>
+  );
+};
