@@ -120,6 +120,8 @@ export interface Messages {
     debounceLabel: string;
     allowedCallersLabel: string;
     allowedCallersPlaceholder: string;
+    allowedCallersEmpty: string;
+    clearSelection: string;
   };
   harnesses: {
     headerTitle: string;
@@ -452,9 +454,10 @@ const EN_MESSAGES: Messages = {
     allowReuseSessionDesc: "Permit injecting into existing idle sessions",
     maxHopsLabel: "Max Autonomous Hops",
     debounceLabel: "Idle Debounce (ms)",
-    allowedCallersLabel:
-      "Allowed Callers (comma-separated peer IDs; leave empty for any)",
-    allowedCallersPlaceholder: "e.g. antigravity, dsh, claude, codex, opencode, gemini, human",
+    allowedCallersLabel: "Allowed Callers (leave empty for any)",
+    allowedCallersPlaceholder: "Any peer (select peers to restrict callers)",
+    allowedCallersEmpty: "No other peers available",
+    clearSelection: "Clear",
   },
   harnesses: {
     headerTitle: "Harness Detection & Zero-Interference Installer",
@@ -905,8 +908,10 @@ const ZH_MESSAGES: Messages = {
     allowReuseSessionDesc: "允许注入到空闲的现有会话中",
     maxHopsLabel: "最大自治跳数",
     debounceLabel: "空闲防抖时长 (ms)",
-    allowedCallersLabel: "允许的调用方（逗号分隔 peer ID，留空表示不限）",
-    allowedCallersPlaceholder: "例如 antigravity, dsh, claude, codex, opencode, gemini, human",
+    allowedCallersLabel: "允许的调用方（留空表示不限）",
+    allowedCallersPlaceholder: "不限（点击从节点中多选限制调用方）",
+    allowedCallersEmpty: "暂无其他可选节点",
+    clearSelection: "清空",
   },
   harnesses: {
     headerTitle: "Harness 检测与零侵入安装器",
