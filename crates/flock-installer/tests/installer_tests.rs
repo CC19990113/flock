@@ -1159,3 +1159,19 @@ fn detect_flags_stale_auth_token_and_reapply_resyncs() {
     assert!(dets_v2.iter().find(|d| d.id == "antigravity").unwrap().applied);
     assert!(dets_v2.iter().find(|d| d.id == "claude").unwrap().applied);
 }
+
+#[test]
+fn resolves_bundled_adapters_from_macos_app_resources() {
+    let tmp = TempDir::new().unwrap();
+    let app_contents = tmp.path().join("Flock.app").join("Contents");
+    let exe = app_contents.join("MacOS").join("flock");
+    let resources = app_contents.join("Resources");
+
+    fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    fs::write(&exe, b"binary").unwrap();
+    fs::create_dir_all(resources.join("adapters").join("antigravity-flock")).unwrap();
+    fs::create_dir_all(resources.join("adapters").join("dsh-plugin-flock")).unwrap();
+
+    let resolved = flock_installer::paths::resolve_adapters_root_from_exe(&exe);
+    assert_eq!(resolved.as_deref(), Some(resources.as_path()));
+}

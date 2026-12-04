@@ -160,8 +160,23 @@ fn has_adapters_dir(dir: &Path) -> bool {
         || dir.join("adapters").join("dsh-plugin-flock").is_dir()
 }
 
-/// Resolves the Flock source repository root from `FLOCK_REPO_ROOT`, current working
-/// directory ancestors, current executable ancestors, or `CARGO_MANIFEST_DIR`.
+/// Resolves a directory containing `adapters/{antigravity-flock,dsh-plugin-flock}`
+/// from an executable path (either a repo checkout or a macOS `Flock.app/Contents/Resources` bundle).
+pub fn resolve_adapters_root_from_exe(exe: &Path) -> Option<PathBuf> {
+    for ancestor in exe.ancestors() {
+        if has_adapters_dir(ancestor) {
+            return Some(ancestor.to_path_buf());
+        }
+        let resources = ancestor.join("Resources");
+        if has_adapters_dir(&resources) {
+            return Some(resources);
+        }
+    }
+    None
+}
+
+/// Resolves the Flock source repository or bundled resources root from `FLOCK_REPO_ROOT`,
+/// current working directory ancestors, current executable bundle/ancestors, or `CARGO_MANIFEST_DIR`.
 pub fn resolve_repo_root() -> Option<PathBuf> {
     if let Some(val) = std::env::var_os("FLOCK_REPO_ROOT").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(val));
@@ -176,10 +191,8 @@ pub fn resolve_repo_root() -> Option<PathBuf> {
     }
 
     if let Ok(exe) = std::env::current_exe() {
-        for ancestor in exe.ancestors() {
-            if has_adapters_dir(ancestor) {
-                return Some(ancestor.to_path_buf());
-            }
+        if let Some(root) = resolve_adapters_root_from_exe(&exe) {
+            return Some(root);
         }
     }
 
