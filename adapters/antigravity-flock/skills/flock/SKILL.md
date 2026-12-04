@@ -23,6 +23,7 @@ flock agy register-env
 ```
 
 Verify the command exits `0`. (`flock agy register-env` reads `ANTIGRAVITY_CONVERSATION_ID`, `ANTIGRAVITY_LS_ADDRESS`, `ANTIGRAVITY_CSRF_TOKEN`, and optional `ANTIGRAVITY_PROJECT_ID` from your shell environment.)
+On Windows, if `flock` is not yet in `PATH` in an already-open shell, invoke `%LOCALAPPDATA%\Flock\resources\flock.exe` (or `%ProgramFiles%\Flock\resources\flock.exe`).
 
 ## Step 2: Discover Peers, Workspaces, and Target Sessions
 

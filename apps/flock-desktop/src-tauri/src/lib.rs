@@ -794,7 +794,51 @@ fn resolve_flock_binary() -> Option<PathBuf> {
     Some(PathBuf::from(FLOCK_BIN_NAME))
 }
 
+#[cfg(windows)]
+fn ensure_flock_dir_on_user_path(bin_path: &std::path::Path) {
+    use std::os::windows::process::CommandExt;
+
+    if !bin_path.is_file() {
+        return;
+    }
+    let Some(bin_dir) = bin_path.parent() else {
+        return;
+    };
+    let dir_str = bin_dir.to_string_lossy().trim_end_matches(['\\', '/']).to_string();
+    if dir_str.is_empty() {
+        return;
+    }
+
+    if let Some(current_path) = std::env::var_os("PATH") {
+        let already_in_proc = std::env::split_paths(&current_path).any(|p| {
+            p.to_string_lossy()
+                .trim_end_matches(['\\', '/'])
+                .eq_ignore_ascii_case(&dir_str)
+        });
+        if already_in_proc {
+            return;
+        }
+    }
+
+    let script = r#"$d=$env:FLOCK_PATH_DIR; if(-not $d){exit 0}; $cur=[Environment]::GetEnvironmentVariable('Path','User'); $parts=@(); if($cur){$parts=$cur -split ';' | Where-Object { $_.Trim() -ne '' }}; $exists=$false; foreach($p in $parts){ if($p.Trim().TrimEnd('\','/') -ieq $d){ $exists=$true; break } }; if(-not $exists){ $next=($parts + $d) -join ';'; [Environment]::SetEnvironmentVariable('Path',$next,'User') }"#;
+    let _ = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script])
+        .env("FLOCK_PATH_DIR", &dir_str)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(0x0800_0000)
+        .status();
+}
+
 async fn ensure_daemon_running(app: AppHandle) {
+    #[cfg(windows)]
+    if let Some(bin) = resolve_flock_binary() {
+        if bin.is_file() {
+            tokio::task::spawn_blocking(move || ensure_flock_dir_on_user_path(&bin));
+        }
+    }
+
     let client = reqwest::Client::builder()
         .timeout(Duration::from_millis(1200))
         .build()
