@@ -1,12 +1,15 @@
 use crate::detect::detect_with_paths;
 use crate::guard::{
-    build_patched_cordis_bytes, build_unpatched_cordis_bytes, format_diff_preview, has_flock_block,
-    verify_zero_interference,
+    build_patched_cordis_bytes, build_patched_json_bytes, build_patched_toml_bytes,
+    build_unpatched_cordis_bytes, build_unpatched_json_bytes, build_unpatched_toml_bytes,
+    format_diff_preview, has_flock_block, json_has_key_path, toml_has_table_path,
+    verify_json_zero_interference, verify_toml_zero_interference, verify_zero_interference,
 };
 use crate::paths::InstallerPaths;
+use crate::registry::{HARNESS_REGISTRY, HarnessDescriptor, HarnessIntegrationKind};
 use crate::stash::{
-    AntigravityStash, DshDesktopStash, allocate_backup_dir, atomic_write_bytes, load_stash,
-    save_stash,
+    AntigravityStash, ConfigFileStash, DshDesktopStash, allocate_backup_dir, atomic_write_bytes,
+    load_stash, save_stash,
 };
 use flock_core::paths::{load_or_create_auth_token, now_unix_secs, read_auth_token};
 use flock_core::{ApplyResult, FlockError, HarnessTarget, Result};
@@ -21,14 +24,13 @@ pub fn apply_with_paths(
     target: HarnessTarget,
     dry_run: bool,
 ) -> Result<ApplyResult> {
-    match target {
-        HarnessTarget::Antigravity => apply_antigravity(paths, dry_run, None),
-        HarnessTarget::DshDesktop => apply_dsh_desktop(paths, dry_run, None),
-        HarnessTarget::All => apply_all(paths, dry_run),
-        other => Err(FlockError::InvalidRequest(format!(
-            "installer target {other} is not yet wired"
-        ))),
+    if target == HarnessTarget::All {
+        return apply_all(paths, dry_run);
     }
+    let desc = HarnessDescriptor::find_by_target(target).ok_or_else(|| {
+        FlockError::InvalidRequest(format!("unsupported harness target: {target}"))
+    })?;
+    apply_descriptor(paths, desc, dry_run, None)
 }
 
 /// Rolls back Flock harness integrations for `target`, restoring exact pre-Flock state.
@@ -37,26 +39,53 @@ pub fn rollback_with_paths(
     target: HarnessTarget,
     dry_run: bool,
 ) -> Result<ApplyResult> {
-    match target {
-        HarnessTarget::Antigravity => rollback_antigravity(paths, dry_run, None),
-        HarnessTarget::DshDesktop => rollback_dsh_desktop(paths, dry_run, None),
-        HarnessTarget::All => rollback_all(paths, dry_run),
-        other => Err(FlockError::InvalidRequest(format!(
-            "installer target {other} is not yet wired"
-        ))),
+    if target == HarnessTarget::All {
+        return rollback_all(paths, dry_run);
+    }
+    let desc = HarnessDescriptor::find_by_target(target).ok_or_else(|| {
+        FlockError::InvalidRequest(format!("unsupported harness target: {target}"))
+    })?;
+    rollback_descriptor(paths, desc, dry_run, None)
+}
+
+fn apply_descriptor(
+    paths: &InstallerPaths,
+    desc: &HarnessDescriptor,
+    dry_run: bool,
+    shared_backup: Option<&Path>,
+) -> Result<ApplyResult> {
+    match desc.integration {
+        HarnessIntegrationKind::AntigravityPlugin => apply_antigravity(paths, dry_run, shared_backup),
+        HarnessIntegrationKind::DshDesktopCordis => apply_dsh_desktop(paths, dry_run, shared_backup),
+        HarnessIntegrationKind::JsonMcpConfig { .. }
+        | HarnessIntegrationKind::TomlMcpConfig { .. } => {
+            apply_config_harness(paths, desc, dry_run, shared_backup)
+        }
+    }
+}
+
+fn rollback_descriptor(
+    paths: &InstallerPaths,
+    desc: &HarnessDescriptor,
+    dry_run: bool,
+    shared_backup: Option<&Path>,
+) -> Result<ApplyResult> {
+    match desc.integration {
+        HarnessIntegrationKind::AntigravityPlugin => {
+            rollback_antigravity(paths, dry_run, shared_backup)
+        }
+        HarnessIntegrationKind::DshDesktopCordis => {
+            rollback_dsh_desktop(paths, dry_run, shared_backup)
+        }
+        HarnessIntegrationKind::JsonMcpConfig { .. }
+        | HarnessIntegrationKind::TomlMcpConfig { .. } => {
+            rollback_config_harness(paths, desc, dry_run, shared_backup)
+        }
     }
 }
 
 fn apply_all(paths: &InstallerPaths, dry_run: bool) -> Result<ApplyResult> {
     let detections = detect_with_paths(paths)?;
-    let agy_installed = detections
-        .iter()
-        .find(|d| d.id == "antigravity")
-        .is_some_and(|d| d.installed);
-    let dsh_installed = detections
-        .iter()
-        .find(|d| d.id == "dsh_desktop")
-        .is_some_and(|d| d.installed);
 
     let shared_backup = if dry_run {
         None
@@ -64,23 +93,32 @@ fn apply_all(paths: &InstallerPaths, dry_run: bool) -> Result<ApplyResult> {
         Some(allocate_backup_dir(paths)?)
     };
 
-    let agy_res = if agy_installed {
-        Some(apply_antigravity(paths, dry_run, shared_backup.as_deref())?)
-    } else {
-        None
-    };
+    let mut per_harness: Vec<(&'static str, Option<ApplyResult>)> =
+        Vec::with_capacity(HARNESS_REGISTRY.len());
 
-    let dsh_res = if dsh_installed {
-        Some(apply_dsh_desktop(paths, dry_run, shared_backup.as_deref())?)
-    } else {
-        None
-    };
+    for desc in HARNESS_REGISTRY {
+        let installed = detections
+            .iter()
+            .find(|d| d.id == desc.id)
+            .is_some_and(|d| d.installed);
+        if installed {
+            let res = apply_descriptor(paths, desc, dry_run, shared_backup.as_deref())?;
+            per_harness.push((desc.id, Some(res)));
+        } else {
+            per_harness.push((desc.id, None));
+        }
+    }
 
     if let Some(ref dir) = shared_backup {
         cleanup_empty_dir(dir);
     }
 
-    Ok(combine_results(HarnessTarget::All, dry_run, agy_res, dsh_res, "apply"))
+    Ok(combine_results(
+        HarnessTarget::All,
+        dry_run,
+        per_harness,
+        "apply",
+    ))
 }
 
 fn rollback_all(paths: &InstallerPaths, dry_run: bool) -> Result<ApplyResult> {
@@ -90,16 +128,13 @@ fn rollback_all(paths: &InstallerPaths, dry_run: bool) -> Result<ApplyResult> {
         Some(allocate_backup_dir(paths)?)
     };
 
-    let agy_res = Some(rollback_antigravity(
-        paths,
-        dry_run,
-        shared_backup.as_deref(),
-    )?);
-    let dsh_res = Some(rollback_dsh_desktop(
-        paths,
-        dry_run,
-        shared_backup.as_deref(),
-    )?);
+    let mut per_harness: Vec<(&'static str, Option<ApplyResult>)> =
+        Vec::with_capacity(HARNESS_REGISTRY.len());
+
+    for desc in HARNESS_REGISTRY {
+        let res = rollback_descriptor(paths, desc, dry_run, shared_backup.as_deref())?;
+        per_harness.push((desc.id, Some(res)));
+    }
 
     if let Some(ref dir) = shared_backup {
         cleanup_empty_dir(dir);
@@ -108,8 +143,7 @@ fn rollback_all(paths: &InstallerPaths, dry_run: bool) -> Result<ApplyResult> {
     Ok(combine_results(
         HarnessTarget::All,
         dry_run,
-        agy_res,
-        dsh_res,
+        per_harness,
         "rollback",
     ))
 }
@@ -117,8 +151,7 @@ fn rollback_all(paths: &InstallerPaths, dry_run: bool) -> Result<ApplyResult> {
 fn combine_results(
     target: HarnessTarget,
     dry_run: bool,
-    agy: Option<ApplyResult>,
-    dsh: Option<ApplyResult>,
+    results: Vec<(&'static str, Option<ApplyResult>)>,
     op: &str,
 ) -> ApplyResult {
     let mut diffs = Vec::new();
@@ -127,32 +160,20 @@ fn combine_results(
     let mut needs_restart = false;
     let mut backup_path = None;
 
-    if let Some(r) = agy {
-        changed |= r.changed;
-        needs_restart |= r.needs_restart;
-        if backup_path.is_none() {
-            backup_path = r.backup_path.clone();
+    for (id, res) in results {
+        if let Some(r) = res {
+            changed |= r.changed;
+            needs_restart |= r.needs_restart;
+            if backup_path.is_none() {
+                backup_path = r.backup_path.clone();
+            }
+            if !r.diff_preview.is_empty() {
+                diffs.push(r.diff_preview);
+            }
+            msgs.push(format!("{id}: {}", r.message));
+        } else {
+            msgs.push(format!("{id}: not detected, skipped {op}"));
         }
-        if !r.diff_preview.is_empty() {
-            diffs.push(r.diff_preview);
-        }
-        msgs.push(format!("antigravity: {}", r.message));
-    } else {
-        msgs.push(format!("antigravity: not detected, skipped {op}"));
-    }
-
-    if let Some(r) = dsh {
-        changed |= r.changed;
-        needs_restart |= r.needs_restart;
-        if backup_path.is_none() {
-            backup_path = r.backup_path.clone();
-        }
-        if !r.diff_preview.is_empty() {
-            diffs.push(r.diff_preview);
-        }
-        msgs.push(format!("dsh_desktop: {}", r.message));
-    } else {
-        msgs.push(format!("dsh_desktop: not detected, skipped {op}"));
     }
 
     ApplyResult {
@@ -163,6 +184,383 @@ fn combine_results(
         backup_path,
         needs_restart,
         message: msgs.join("; "),
+    }
+}
+
+fn apply_config_harness(
+    paths: &InstallerPaths,
+    desc: &HarnessDescriptor,
+    dry_run: bool,
+    shared_backup: Option<&Path>,
+) -> Result<ApplyResult> {
+    let config_path = desc.config_path(paths).ok_or_else(|| {
+        FlockError::Internal(format!("harness `{}` has no config_path", desc.id))
+    })?;
+
+    // Hard Zero-Interference Redline: never touch Antigravity's ~/.gemini/config/config.json.
+    let forbidden_agy_config = paths.gemini_home.join("config").join("config.json");
+    if config_path == forbidden_agy_config {
+        return Err(FlockError::InvalidRequest(format!(
+            "refusing to write forbidden Antigravity config path {}",
+            config_path.display()
+        )));
+    }
+
+    let existed_before = config_path.is_file();
+    let original_bytes = if existed_before {
+        fs::read(&config_path)?
+    } else {
+        Vec::new()
+    };
+
+    let token = if dry_run {
+        read_auth_token(&paths.flock_home).unwrap_or_else(|| "<generated-on-apply>".to_string())
+    } else {
+        load_or_create_auth_token(&paths.flock_home)?
+    };
+
+    let (proposed_bytes, parent_existed_before) = match desc.integration {
+        HarnessIntegrationKind::JsonMcpConfig { key_path, .. } => {
+            let entry = desc.build_json_entry(&token).ok_or_else(|| {
+                FlockError::Internal(format!("failed to build JSON entry for {}", desc.id))
+            })?;
+            let parent_existed = existed_before
+                && key_path.len() >= 2
+                && json_has_key_path(&original_bytes, &key_path[..key_path.len() - 1]);
+            let proposed = build_patched_json_bytes(&original_bytes, key_path, entry)?;
+            (proposed, parent_existed)
+        }
+        HarnessIntegrationKind::TomlMcpConfig { table_path, .. } => {
+            let entries = desc.build_toml_entries(&token).ok_or_else(|| {
+                FlockError::Internal(format!("failed to build TOML entries for {}", desc.id))
+            })?;
+            let parent_existed = existed_before
+                && table_path.len() >= 2
+                && toml_has_table_path(&original_bytes, &table_path[..table_path.len() - 1]);
+            let proposed = build_patched_toml_bytes(&original_bytes, table_path, &entries)?;
+            (proposed, parent_existed)
+        }
+        _ => {
+            return Err(FlockError::Internal(format!(
+                "apply_config_harness called for non-config harness {}",
+                desc.id
+            )));
+        }
+    };
+
+    if existed_before && proposed_bytes == original_bytes {
+        return Ok(ApplyResult {
+            target: desc.target,
+            dry_run,
+            changed: false,
+            diff_preview: String::new(),
+            backup_path: None,
+            needs_restart: false,
+            message: format!("{} Flock MCP config is already up to date.", desc.name),
+        });
+    }
+
+    let label = config_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(desc.id);
+    let diff_preview = format_diff_preview(label, &original_bytes, &proposed_bytes);
+
+    if dry_run {
+        return Ok(ApplyResult {
+            target: desc.target,
+            dry_run: true,
+            changed: true,
+            diff_preview,
+            backup_path: None,
+            needs_restart: false,
+            message: format!(
+                "Dry-run: would register Flock MCP server in {}",
+                config_path.display()
+            ),
+        });
+    }
+
+    // Re-verify Zero-Interference immediately before any disk write.
+    match desc.integration {
+        HarnessIntegrationKind::JsonMcpConfig { key_path, .. } => {
+            verify_json_zero_interference(&original_bytes, &proposed_bytes, key_path)?;
+        }
+        HarnessIntegrationKind::TomlMcpConfig { table_path, .. } => {
+            verify_toml_zero_interference(&original_bytes, &proposed_bytes, table_path)?;
+        }
+        _ => {}
+    }
+
+    let backup_root = match shared_backup {
+        Some(dir) => dir.to_path_buf(),
+        None => allocate_backup_dir(paths)?,
+    };
+
+    let mut current_backup_file: Option<String> = None;
+    if existed_before {
+        let backup_file = backup_root.join(format!("{}-{label}", desc.id));
+        atomic_write_bytes(&backup_file, &original_bytes, Some(&config_path))?;
+        current_backup_file = Some(backup_file.display().to_string());
+    }
+
+    atomic_write_bytes(
+        &config_path,
+        &proposed_bytes,
+        existed_before.then_some(config_path.as_path()),
+    )?;
+
+    let mut stash = load_stash(paths)?;
+    let prev = stash.config_harnesses.get(desc.id).cloned();
+    let (orig_existed, orig_parent_existed, orig_backup_file) = match prev {
+        Some(p) => (
+            p.existed_before,
+            p.parent_key_existed_before,
+            p.backup_file.or(current_backup_file.clone()),
+        ),
+        None => (
+            existed_before,
+            parent_existed_before,
+            current_backup_file.clone(),
+        ),
+    };
+
+    stash.version = stash.version.max(2);
+    stash.config_harnesses.insert(
+        desc.id.to_string(),
+        ConfigFileStash {
+            applied_at: now_unix_secs(),
+            harness_id: desc.id.to_string(),
+            config_path: config_path.display().to_string(),
+            existed_before: orig_existed,
+            parent_key_existed_before: orig_parent_existed,
+            backup_file: orig_backup_file,
+        },
+    );
+    save_stash(paths, &stash)?;
+    cleanup_empty_dir(&backup_root);
+
+    Ok(ApplyResult {
+        target: desc.target,
+        dry_run: false,
+        changed: true,
+        diff_preview,
+        backup_path: current_backup_file,
+        needs_restart: false,
+        message: format!(
+            "Registered Flock MCP server for {} in {}.",
+            desc.name,
+            config_path.display()
+        ),
+    })
+}
+
+enum RollbackPlan {
+    DeleteFile,
+    WriteBytes { bytes: Vec<u8>, restored_from_backup: bool },
+}
+
+fn rollback_config_harness(
+    paths: &InstallerPaths,
+    desc: &HarnessDescriptor,
+    dry_run: bool,
+    shared_backup: Option<&Path>,
+) -> Result<ApplyResult> {
+    let mut stash = load_stash(paths)?;
+    let stashed = stash.config_harnesses.get(desc.id).cloned();
+
+    let config_path = stashed
+        .as_ref()
+        .map(|s| PathBuf::from(&s.config_path))
+        .or_else(|| desc.config_path(paths))
+        .ok_or_else(|| {
+            FlockError::Internal(format!("harness `{}` has no config_path", desc.id))
+        })?;
+
+    let file_exists = config_path.is_file();
+    let current_bytes = if file_exists {
+        fs::read(&config_path)?
+    } else {
+        Vec::new()
+    };
+
+    let has_entry = file_exists
+        && match desc.integration {
+            HarnessIntegrationKind::JsonMcpConfig { key_path, .. } => {
+                json_has_key_path(&current_bytes, key_path)
+            }
+            HarnessIntegrationKind::TomlMcpConfig { table_path, .. } => {
+                toml_has_table_path(&current_bytes, table_path)
+            }
+            _ => false,
+        };
+
+    if !has_entry && stashed.is_none() {
+        return Ok(ApplyResult {
+            target: desc.target,
+            dry_run,
+            changed: false,
+            diff_preview: String::new(),
+            backup_path: None,
+            needs_restart: false,
+            message: format!(
+                "{} Flock MCP config is not applied; nothing to roll back.",
+                desc.name
+            ),
+        });
+    }
+
+    let prune_empty_parent = stashed
+        .as_ref()
+        .map(|s| !s.parent_key_existed_before)
+        .unwrap_or(true);
+
+    let (stripped_bytes, stripped_is_empty) = if has_entry {
+        match desc.integration {
+            HarnessIntegrationKind::JsonMcpConfig { key_path, .. } => {
+                build_unpatched_json_bytes(&current_bytes, key_path, prune_empty_parent)?
+            }
+            HarnessIntegrationKind::TomlMcpConfig { table_path, .. } => {
+                build_unpatched_toml_bytes(&current_bytes, table_path, prune_empty_parent)?
+            }
+            _ => (current_bytes.clone(), false),
+        }
+    } else {
+        (current_bytes.clone(), current_bytes.is_empty())
+    };
+
+    // Choose rollback plan:
+    // 1. If Flock created the file and user did not add other settings, delete it.
+    // 2. If file existed before AND current file has no user edits outside Flock's entry,
+    //    restore the pre-Flock backup byte-for-byte.
+    // 3. Otherwise (user edited file after apply), write cleanly stripped bytes so user edits stay intact.
+    let plan = if !file_exists {
+        None
+    } else if stashed.as_ref().is_some_and(|s| !s.existed_before) && stripped_is_empty {
+        Some(RollbackPlan::DeleteFile)
+    } else if let Some(ref s) = stashed
+        && s.existed_before
+        && let Some(ref backup_path_str) = s.backup_file
+        && let Ok(backup_bytes) = fs::read(backup_path_str)
+        && matches_pre_flock_backup(desc, &backup_bytes, &current_bytes)
+    {
+        Some(RollbackPlan::WriteBytes {
+            bytes: backup_bytes,
+            restored_from_backup: true,
+        })
+    } else if has_entry {
+        Some(RollbackPlan::WriteBytes {
+            bytes: stripped_bytes,
+            restored_from_backup: false,
+        })
+    } else {
+        None
+    };
+
+    let label = config_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(desc.id);
+
+    let (changed, diff_preview, action_desc) = match &plan {
+        None => (false, String::new(), "cleared stale stash metadata"),
+        Some(RollbackPlan::DeleteFile) => (
+            true,
+            format!(
+                "--- {}\n+++ /dev/null\n{}",
+                config_path.display(),
+                format_diff_preview(label, &current_bytes, b"")
+            ),
+            "removed newly created config file",
+        ),
+        Some(RollbackPlan::WriteBytes {
+            bytes,
+            restored_from_backup,
+        }) => {
+            let changed = bytes != &current_bytes;
+            let diff = format_diff_preview(label, &current_bytes, bytes);
+            let msg = if *restored_from_backup {
+                "restored byte-exact pre-Flock backup"
+            } else {
+                "removed Flock MCP entry while preserving post-apply user edits"
+            };
+            (changed, diff, msg)
+        }
+    };
+
+    if dry_run {
+        return Ok(ApplyResult {
+            target: desc.target,
+            dry_run: true,
+            changed: changed || stashed.is_some(),
+            diff_preview,
+            backup_path: None,
+            needs_restart: false,
+            message: format!(
+                "Dry-run: would roll back {} at {} ({action_desc}).",
+                desc.name,
+                config_path.display()
+            ),
+        });
+    }
+
+    let backup_root = match shared_backup {
+        Some(dir) => dir.to_path_buf(),
+        None => allocate_backup_dir(paths)?,
+    };
+    let mut rollback_backup = None;
+    if changed && file_exists {
+        let pre_rb = backup_root.join(format!("{}-{label}.pre-rollback", desc.id));
+        atomic_write_bytes(&pre_rb, &current_bytes, Some(&config_path))?;
+        rollback_backup = Some(pre_rb.display().to_string());
+    }
+
+    match plan {
+        None => {}
+        Some(RollbackPlan::DeleteFile) => {
+            if config_path.exists() {
+                fs::remove_file(&config_path)?;
+            }
+        }
+        Some(RollbackPlan::WriteBytes { bytes, .. }) => {
+            if bytes != current_bytes {
+                atomic_write_bytes(&config_path, &bytes, Some(&config_path))?;
+            }
+        }
+    }
+
+    stash.config_harnesses.remove(desc.id);
+    save_stash(paths, &stash)?;
+    cleanup_empty_dir(&backup_root);
+
+    Ok(ApplyResult {
+        target: desc.target,
+        dry_run: false,
+        changed: changed || stashed.is_some(),
+        diff_preview,
+        backup_path: rollback_backup,
+        needs_restart: false,
+        message: format!(
+            "Rolled back {} at {} ({action_desc}).",
+            desc.name,
+            config_path.display()
+        ),
+    })
+}
+
+fn matches_pre_flock_backup(
+    desc: &HarnessDescriptor,
+    backup_bytes: &[u8],
+    current_bytes: &[u8],
+) -> bool {
+    match desc.integration {
+        HarnessIntegrationKind::JsonMcpConfig { key_path, .. } => {
+            verify_json_zero_interference(backup_bytes, current_bytes, key_path).is_ok()
+        }
+        HarnessIntegrationKind::TomlMcpConfig { table_path, .. } => {
+            verify_toml_zero_interference(backup_bytes, current_bytes, table_path).is_ok()
+        }
+        _ => false,
     }
 }
 

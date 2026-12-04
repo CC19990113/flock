@@ -1,13 +1,19 @@
-use crate::guard::{has_flock_block, strip_flock_block_bytes};
+use crate::guard::{
+    build_unpatched_json_bytes, build_unpatched_toml_bytes, has_flock_block, json_get_key_path,
+    strip_flock_block_bytes, toml_get_string, toml_has_table_path,
+};
 use crate::paths::InstallerPaths;
+use crate::registry::{HARNESS_REGISTRY, HarnessDescriptor, HarnessIntegrationKind};
 use crate::stash::load_stash;
 use flock_core::paths::read_auth_token;
 use flock_core::{DoctorCheck, DoctorReport, Result};
 use std::fs;
 
-/// Runs diagnostic checks across Flock paths, adapters, symlinks, and Zero-Interference invariants.
+/// Runs diagnostic checks across all 6 Flock harnesses, adapters, symlinks, stash state,
+/// auth token readiness, and Zero-Interference invariants.
 pub fn doctor_with_paths(paths: &InstallerPaths) -> Result<DoctorReport> {
     let mut checks = Vec::new();
+    let mut any_mcp_applied = false;
 
     // 1. FLOCK_HOME
     let flock_home_ok = paths.flock_home.exists()
@@ -58,6 +64,7 @@ pub fn doctor_with_paths(paths: &InstallerPaths) -> Result<DoctorReport> {
     let plugin_json_path = agy_dest.join("plugin.json");
     let mcp_json_path = agy_dest.join("mcp_config.json");
     if plugin_json_path.is_file() {
+        any_mcp_applied = true;
         let plugin_valid = fs::read_to_string(&plugin_json_path)
             .ok()
             .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
@@ -201,18 +208,40 @@ pub fn doctor_with_paths(paths: &InstallerPaths) -> Result<DoctorReport> {
         });
     }
 
-    // 6. stash.json integrity
+    // 6. CLI Config Harnesses (Claude Code, Codex, OpenCode, Gemini CLI)
+    for desc in HARNESS_REGISTRY {
+        if matches!(
+            desc.integration,
+            HarnessIntegrationKind::JsonMcpConfig { .. }
+                | HarnessIntegrationKind::TomlMcpConfig { .. }
+        ) {
+            let (check, applied) = check_config_harness(paths, desc, auth_token.as_deref());
+            any_mcp_applied |= applied;
+            checks.push(check);
+        }
+    }
+
+    // 7. stash.json integrity
     match load_stash(paths) {
-        Ok(stash) => checks.push(DoctorCheck {
-            name: "stash_state".to_string(),
-            ok: true,
-            message: format!(
-                "stash.json valid (antigravity={}, dsh_desktop={})",
-                stash.antigravity.is_some(),
-                stash.dsh_desktop.is_some()
-            ),
-            target: None,
-        }),
+        Ok(stash) => {
+            let config_ids: Vec<&str> = stash
+                .config_harnesses
+                .keys()
+                .map(String::as_str)
+                .collect();
+            checks.push(DoctorCheck {
+                name: "stash_state".to_string(),
+                ok: true,
+                message: format!(
+                    "stash.json v{} valid (antigravity={}, dsh_desktop={}, config_harnesses=[{}])",
+                    stash.version,
+                    stash.antigravity.is_some(),
+                    stash.dsh_desktop.is_some(),
+                    config_ids.join(", ")
+                ),
+                target: None,
+            });
+        }
         Err(e) => checks.push(DoctorCheck {
             name: "stash_state".to_string(),
             ok: false,
@@ -221,7 +250,7 @@ pub fn doctor_with_paths(paths: &InstallerPaths) -> Result<DoctorReport> {
         }),
     }
 
-    // 7. Auth token readiness
+    // 8. Auth token readiness
     let token_path = paths.flock_home.join("auth.token");
     match auth_token {
         Some(tok) => checks.push(DoctorCheck {
@@ -234,14 +263,14 @@ pub fn doctor_with_paths(paths: &InstallerPaths) -> Result<DoctorReport> {
             ),
             target: None,
         }),
-        None if plugin_json_path.is_file() => checks.push(DoctorCheck {
+        None if any_mcp_applied => checks.push(DoctorCheck {
             name: "auth_token".to_string(),
             ok: false,
             message: format!(
-                "auth.token missing at {} while Antigravity plugin is installed; run `flock apply antigravity` or `flock daemon`",
+                "auth.token missing at {} while an MCP harness is applied; run `flock apply` or `flock daemon`",
                 token_path.display()
             ),
-            target: Some("antigravity".to_string()),
+            target: None,
         }),
         None => checks.push(DoctorCheck {
             name: "auth_token".to_string(),
@@ -255,4 +284,204 @@ pub fn doctor_with_paths(paths: &InstallerPaths) -> Result<DoctorReport> {
     }
 
     Ok(DoctorReport { checks })
+}
+
+fn check_config_harness(
+    paths: &InstallerPaths,
+    desc: &HarnessDescriptor,
+    auth_token: Option<&str>,
+) -> (DoctorCheck, bool) {
+    let check_name = format!("{}_config", desc.id);
+    let Some(config_path) = desc.config_path(paths) else {
+        return (
+            DoctorCheck {
+                name: check_name,
+                ok: false,
+                message: format!("no config path configured for {}", desc.name),
+                target: Some(desc.id.to_string()),
+            },
+            false,
+        );
+    };
+
+    if !config_path.is_file() {
+        return (
+            DoctorCheck {
+                name: check_name,
+                ok: true,
+                message: format!(
+                    "{} config not present at {}",
+                    desc.name,
+                    config_path.display()
+                ),
+                target: Some(desc.id.to_string()),
+            },
+            false,
+        );
+    }
+
+    let bytes = match fs::read(&config_path) {
+        Ok(b) => b,
+        Err(e) => {
+            return (
+                DoctorCheck {
+                    name: check_name,
+                    ok: false,
+                    message: format!("failed to read {}: {e}", config_path.display()),
+                    target: Some(desc.id.to_string()),
+                },
+                false,
+            );
+        }
+    };
+
+    match desc.integration {
+        HarnessIntegrationKind::JsonMcpConfig {
+            key_path,
+            url_field,
+            ..
+        } => {
+            let val = match serde_json::from_slice::<serde_json::Value>(&bytes) {
+                Ok(v) if v.is_object() => v,
+                Ok(_) => {
+                    return (
+                        DoctorCheck {
+                            name: check_name,
+                            ok: false,
+                            message: format!(
+                                "{} is not a top-level JSON object",
+                                config_path.display()
+                            ),
+                            target: Some(desc.id.to_string()),
+                        },
+                        false,
+                    );
+                }
+                Err(e) => {
+                    return (
+                        DoctorCheck {
+                            name: check_name,
+                            ok: false,
+                            message: format!(
+                                "{} contains invalid JSON: {e}",
+                                config_path.display()
+                            ),
+                            target: Some(desc.id.to_string()),
+                        },
+                        false,
+                    );
+                }
+            };
+
+            let Some(flock_entry) = json_get_key_path(&val, key_path) else {
+                return (
+                    DoctorCheck {
+                        name: check_name,
+                        ok: true,
+                        message: format!(
+                            "{} valid JSON at {} (flock_applied=false)",
+                            desc.name,
+                            config_path.display()
+                        ),
+                        target: Some(desc.id.to_string()),
+                    },
+                    false,
+                );
+            };
+
+            let zi_ok = build_unpatched_json_bytes(&bytes, key_path, false).is_ok();
+            let url = flock_entry.get(url_field).and_then(|v| v.as_str());
+            let has_url = url.is_some();
+            let token_ok = match (auth_token, url) {
+                (Some(tok), Some(u)) => u.contains(&format!("token={tok}")),
+                _ => has_url,
+            };
+
+            (
+                DoctorCheck {
+                    name: check_name,
+                    ok: zi_ok && has_url && token_ok,
+                    message: format!(
+                        "{} at {} (flock_applied=true, url_valid={}, token_wired={}, zero_interference={})",
+                        desc.name,
+                        config_path.display(),
+                        has_url,
+                        token_ok,
+                        zi_ok
+                    ),
+                    target: Some(desc.id.to_string()),
+                },
+                true,
+            )
+        }
+        HarnessIntegrationKind::TomlMcpConfig {
+            table_path,
+            url_field,
+        } => {
+            if let Err(e) = std::str::from_utf8(&bytes)
+                .map_err(|e| e.to_string())
+                .and_then(|s| s.parse::<toml_edit::DocumentMut>().map_err(|e| e.to_string()))
+            {
+                return (
+                    DoctorCheck {
+                        name: check_name,
+                        ok: false,
+                        message: format!("{} contains invalid TOML: {e}", config_path.display()),
+                        target: Some(desc.id.to_string()),
+                    },
+                    false,
+                );
+            }
+
+            if !toml_has_table_path(&bytes, table_path) {
+                return (
+                    DoctorCheck {
+                        name: check_name,
+                        ok: true,
+                        message: format!(
+                            "{} valid TOML at {} (flock_applied=false)",
+                            desc.name,
+                            config_path.display()
+                        ),
+                        target: Some(desc.id.to_string()),
+                    },
+                    false,
+                );
+            }
+
+            let zi_ok = build_unpatched_toml_bytes(&bytes, table_path, false).is_ok();
+            let url = toml_get_string(&bytes, table_path, url_field);
+            let has_url = url.is_some();
+            let token_ok = match (auth_token, url.as_deref()) {
+                (Some(tok), Some(u)) => u.contains(&format!("token={tok}")),
+                _ => has_url,
+            };
+
+            (
+                DoctorCheck {
+                    name: check_name,
+                    ok: zi_ok && has_url && token_ok,
+                    message: format!(
+                        "{} at {} (flock_applied=true, url_valid={}, token_wired={}, zero_interference={})",
+                        desc.name,
+                        config_path.display(),
+                        has_url,
+                        token_ok,
+                        zi_ok
+                    ),
+                    target: Some(desc.id.to_string()),
+                },
+                true,
+            )
+        }
+        _ => (
+            DoctorCheck {
+                name: check_name,
+                ok: true,
+                message: format!("{} checked via dedicated adapter check", desc.name),
+                target: Some(desc.id.to_string()),
+            },
+            false,
+        ),
+    }
 }

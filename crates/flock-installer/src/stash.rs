@@ -3,6 +3,7 @@ use chrono::Utc;
 use flock_core::paths::now_unix_secs;
 use flock_core::{FlockError, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -28,20 +29,35 @@ pub struct DshDesktopStash {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConfigFileStash {
+    pub applied_at: i64,
+    pub harness_id: String,
+    pub config_path: String,
+    pub existed_before: bool,
+    #[serde(default)]
+    pub parent_key_existed_before: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_file: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StashState {
     pub version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub antigravity: Option<AntigravityStash>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dsh_desktop: Option<DshDesktopStash>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub config_harnesses: BTreeMap<String, ConfigFileStash>,
 }
 
 impl Default for StashState {
     fn default() -> Self {
         Self {
-            version: 1,
+            version: 2,
             antigravity: None,
             dsh_desktop: None,
+            config_harnesses: BTreeMap::new(),
         }
     }
 }

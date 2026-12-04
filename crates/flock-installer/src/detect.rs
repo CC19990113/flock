@@ -1,21 +1,31 @@
-use crate::guard::has_flock_block;
+use crate::guard::{has_flock_block, json_has_key_path, toml_has_table_path};
 use crate::paths::InstallerPaths;
-use flock_core::{HarnessDetection, Result};
+use crate::registry::{HARNESS_REGISTRY, HarnessDescriptor, HarnessIntegrationKind};
+use flock_core::{HarnessDetection, HarnessTarget, Result};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Detects installed, applied, and running status for Antigravity, DSH Desktop,
-/// and Phase 2 read-only harnesses.
+/// Detects installed, applied, and running status for all 6 Flock harnesses.
 pub fn detect_with_paths(paths: &InstallerPaths) -> Result<Vec<HarnessDetection>> {
-    let mut results = Vec::with_capacity(6);
-    results.push(detect_antigravity(paths));
-    results.push(detect_dsh_desktop(paths));
-    results.extend(detect_phase2_harnesses(paths));
+    let mut results = Vec::with_capacity(HARNESS_REGISTRY.len());
+    for desc in HARNESS_REGISTRY {
+        let det = match desc.integration {
+            HarnessIntegrationKind::AntigravityPlugin => detect_antigravity(paths, desc),
+            HarnessIntegrationKind::DshDesktopCordis => detect_dsh_desktop(paths, desc),
+            HarnessIntegrationKind::JsonMcpConfig { key_path, .. } => {
+                detect_config_harness(paths, desc, |bytes| json_has_key_path(bytes, key_path))
+            }
+            HarnessIntegrationKind::TomlMcpConfig { table_path, .. } => {
+                detect_config_harness(paths, desc, |bytes| toml_has_table_path(bytes, table_path))
+            }
+        };
+        results.push(det);
+    }
     Ok(results)
 }
 
-fn detect_antigravity(paths: &InstallerPaths) -> HarnessDetection {
+fn detect_antigravity(paths: &InstallerPaths, desc: &HarnessDescriptor) -> HarnessDetection {
     let app_exists = paths
         .antigravity_app
         .as_ref()
@@ -43,8 +53,8 @@ fn detect_antigravity(paths: &InstallerPaths) -> HarnessDetection {
     );
 
     HarnessDetection {
-        id: "antigravity".to_string(),
-        name: "Antigravity".to_string(),
+        id: desc.id.to_string(),
+        name: desc.name.to_string(),
         installed,
         applied,
         running,
@@ -53,7 +63,7 @@ fn detect_antigravity(paths: &InstallerPaths) -> HarnessDetection {
     }
 }
 
-fn detect_dsh_desktop(paths: &InstallerPaths) -> HarnessDetection {
+fn detect_dsh_desktop(paths: &InstallerPaths, desc: &HarnessDescriptor) -> HarnessDetection {
     let app_exists = paths.dsh_app.as_ref().is_some_and(|p| p.exists());
     let profile_dir = paths.dsh_profile_dir();
     let profile_exists = profile_dir.is_dir();
@@ -89,8 +99,8 @@ fn detect_dsh_desktop(paths: &InstallerPaths) -> HarnessDetection {
     );
 
     HarnessDetection {
-        id: "dsh_desktop".to_string(),
-        name: "DeepSeek Harness Desktop".to_string(),
+        id: desc.id.to_string(),
+        name: desc.name.to_string(),
         installed,
         applied,
         running,
@@ -99,87 +109,69 @@ fn detect_dsh_desktop(paths: &InstallerPaths) -> HarnessDetection {
     }
 }
 
-fn detect_phase2_harnesses(paths: &InstallerPaths) -> Vec<HarnessDetection> {
+fn detect_config_harness<F>(
+    paths: &InstallerPaths,
+    desc: &HarnessDescriptor,
+    has_flock_entry: F,
+) -> HarnessDetection
+where
+    F: Fn(&[u8]) -> bool,
+{
     let path_env = paths.path_env.as_deref();
+    let bin_path = desc
+        .cli_binary
+        .and_then(|bin| find_binary_in_path(bin, path_env));
+    let config_path = desc
+        .config_path(paths)
+        .unwrap_or_else(|| paths.home_dir.clone());
+    let config_exists = config_path.is_file();
 
-    let claude_dir = paths.home_dir.join(".claude");
-    let claude_bin = find_binary_in_path("claude", path_env);
-    let claude_installed = claude_dir.exists() || claude_bin.is_some();
+    let extra_dir_exists = match desc.target {
+        HarnessTarget::ClaudeCode => paths.claude_dir().exists(),
+        HarnessTarget::Codex => paths.codex_dir().exists(),
+        HarnessTarget::OpenCode => paths.opencode_dir().exists(),
+        HarnessTarget::GeminiCli => paths.gemini_cli_dir().exists(),
+        _ => false,
+    };
 
-    let codex_dir = paths.home_dir.join(".codex");
-    let codex_bin = find_binary_in_path("codex", path_env);
-    let codex_installed = codex_dir.exists() || codex_bin.is_some();
+    let installed = config_exists || extra_dir_exists || bin_path.is_some();
 
-    let opencode_dir = paths.home_dir.join(".config").join("opencode");
-    let opencode_bin = find_binary_in_path("opencode", path_env);
-    let opencode_installed = opencode_dir.exists() || opencode_bin.is_some();
+    let applied = fs::read(&config_path)
+        .map(|bytes| has_flock_entry(&bytes))
+        .unwrap_or(false);
 
-    let gemini_cli_dir = paths.gemini_home.join("antigravity-cli");
-    let gemini_settings = paths.gemini_home.join("settings.json");
-    let gemini_bin = find_binary_in_path("gemini", path_env);
-    let gemini_installed =
-        gemini_cli_dir.exists() || gemini_settings.exists() || gemini_bin.is_some();
+    let details = format_config_details(&config_path, config_exists, applied, bin_path.as_deref());
 
-    vec![
-        HarnessDetection {
-            id: "claude".to_string(),
-            name: "Claude Code".to_string(),
-            installed: claude_installed,
-            applied: false,
-            running: false,
-            details: phase2_details("Claude Code", &claude_dir, claude_bin.as_deref()),
-            phase2: true,
-        },
-        HarnessDetection {
-            id: "codex".to_string(),
-            name: "Codex".to_string(),
-            installed: codex_installed,
-            applied: false,
-            running: false,
-            details: phase2_details("Codex", &codex_dir, codex_bin.as_deref()),
-            phase2: true,
-        },
-        HarnessDetection {
-            id: "opencode".to_string(),
-            name: "OpenCode".to_string(),
-            installed: opencode_installed,
-            applied: false,
-            running: false,
-            details: phase2_details("OpenCode", &opencode_dir, opencode_bin.as_deref()),
-            phase2: true,
-        },
-        HarnessDetection {
-            id: "gemini".to_string(),
-            name: "Gemini CLI".to_string(),
-            installed: gemini_installed,
-            applied: false,
-            running: false,
-            details: phase2_details("Gemini CLI", &gemini_cli_dir, gemini_bin.as_deref()),
-            phase2: true,
-        },
-    ]
+    HarnessDetection {
+        id: desc.id.to_string(),
+        name: desc.name.to_string(),
+        installed,
+        applied,
+        running: false,
+        details,
+        phase2: false,
+    }
 }
 
-fn phase2_details(label: &str, config_dir: &Path, bin_path: Option<&Path>) -> String {
-    let mut parts = Vec::new();
-    if config_dir.exists() {
-        parts.push(format!("config={}", config_dir.display()));
-    }
+fn format_config_details(
+    config_path: &Path,
+    config_exists: bool,
+    applied: bool,
+    bin_path: Option<&Path>,
+) -> String {
+    let mut parts = vec![format!(
+        "config={} (exists={}, applied={})",
+        config_path.display(),
+        config_exists,
+        applied
+    )];
     if let Some(bin) = bin_path {
         parts.push(format!("bin={}", bin.display()));
     }
-    if parts.is_empty() {
-        format!("Phase 2 read-only detection: {label} not found")
-    } else {
-        format!(
-            "Phase 2 read-only detection ({}): {}",
-            label,
-            parts.join(", ")
-        )
-    }
+    parts.join(", ")
 }
 
-fn find_binary_in_path(bin_name: &str, path_env: Option<&str>) -> Option<std::path::PathBuf> {
+fn find_binary_in_path(bin_name: &str, path_env: Option<&str>) -> Option<PathBuf> {
     let path_str = path_env?;
     for dir in std::env::split_paths(path_str) {
         let candidate = dir.join(bin_name);

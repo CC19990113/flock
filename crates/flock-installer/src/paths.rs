@@ -101,6 +101,58 @@ impl InstallerPaths {
         })?;
         Ok(root.join("adapters").join("dsh-plugin-flock"))
     }
+
+    pub fn claude_dir(&self) -> PathBuf {
+        self.home_dir.join(".claude")
+    }
+
+    pub fn claude_config_path(&self) -> PathBuf {
+        self.home_dir.join(".claude.json")
+    }
+
+    pub fn codex_dir(&self) -> PathBuf {
+        self.home_dir.join(".codex")
+    }
+
+    pub fn codex_config_path(&self) -> PathBuf {
+        self.codex_dir().join("config.toml")
+    }
+
+    pub fn opencode_dir(&self) -> PathBuf {
+        self.home_dir.join(".config").join("opencode")
+    }
+
+    /// Resolves OpenCode's JSON config path.
+    /// Prefers `opencode.json` if it exists; falls back to `opencode.jsonc` ONLY if
+    /// `opencode.json` does not exist AND `opencode.jsonc` parses cleanly as pure JSON
+    /// (so user comments in `.jsonc` are never stripped); otherwise targets `opencode.json`.
+    pub fn opencode_config_path(&self) -> PathBuf {
+        let dir = self.opencode_dir();
+        let json_path = dir.join("opencode.json");
+        if json_path.exists() {
+            return json_path;
+        }
+        let jsonc_path = dir.join("opencode.jsonc");
+        if jsonc_path.is_file()
+            && std::fs::read(&jsonc_path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .is_some()
+        {
+            return jsonc_path;
+        }
+        json_path
+    }
+
+    pub fn gemini_cli_dir(&self) -> PathBuf {
+        self.gemini_home.join("antigravity-cli")
+    }
+
+    /// Gemini CLI user settings file (`~/.gemini/settings.json`).
+    /// Zero-Interference Redline: NEVER touches `~/.gemini/config/config.json` (Antigravity's config).
+    pub fn gemini_settings_path(&self) -> PathBuf {
+        self.gemini_home.join("settings.json")
+    }
 }
 
 fn has_adapters_dir(dir: &Path) -> bool {
