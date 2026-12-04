@@ -128,8 +128,13 @@ where
     F: Fn(&[u8]) -> bool,
 {
     let bin_path = desc
-        .cli_binary
-        .and_then(|bin| find_binary_for_paths(bin, paths));
+        .cli_binary_aliases
+        .iter()
+        .find_map(|bin| find_binary_for_paths(bin, paths))
+        .or_else(|| {
+            desc.cli_binary
+                .and_then(|bin| find_binary_for_paths(bin, paths))
+        });
     let config_path = desc
         .config_path(paths)
         .unwrap_or_else(|| paths.home_dir.clone());
@@ -221,13 +226,23 @@ pub(crate) fn is_link_or_junction(meta: &fs::Metadata) -> bool {
     false
 }
 
-fn find_binary_for_paths(bin_name: &str, paths: &InstallerPaths) -> Option<PathBuf> {
+fn find_binary_for_paths_mode(
+    bin_names: &[&str],
+    paths: &InstallerPaths,
+    windows_mode: bool,
+) -> Option<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(path_str) = paths.path_env.as_deref() {
         dirs.extend(std::env::split_paths(path_str));
     }
     dirs.extend(paths.extra_bin_dirs.iter().cloned());
-    find_binary_in_dirs(bin_name, &dirs, cfg!(windows))
+    bin_names
+        .iter()
+        .find_map(|bin_name| find_binary_in_dirs(bin_name, &dirs, windows_mode))
+}
+
+fn find_binary_for_paths(bin_name: &str, paths: &InstallerPaths) -> Option<PathBuf> {
+    find_binary_for_paths_mode(&[bin_name], paths, cfg!(windows))
 }
 
 fn find_binary_in_dirs(
@@ -310,5 +325,26 @@ mod tests {
             find_binary_in_dirs("codex", &[dir.clone()], false),
             Some(dir.join("codex"))
         );
+    }
+
+    #[test]
+    fn detects_opencode_cli_alias_in_windows_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let res_dir = tmp.path().join("OpenCode").join("resources");
+        fs::create_dir_all(&res_dir).unwrap();
+        fs::write(res_dir.join("opencode-cli.exe"), "MZ").unwrap();
+
+        let mut paths = InstallerPaths::for_sandbox(
+            tmp.path().to_path_buf(),
+            tmp.path().join("flock"),
+            tmp.path().join("dsh"),
+            tmp.path().join("gemini"),
+            tmp.path().to_path_buf(),
+        );
+        paths.extra_bin_dirs = vec![res_dir.clone()];
+        let desc = HarnessDescriptor::find_by_id("opencode").unwrap();
+
+        let found = find_binary_for_paths_mode(desc.cli_binary_aliases, &paths, true);
+        assert_eq!(found, Some(res_dir.join("opencode-cli.exe")));
     }
 }

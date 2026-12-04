@@ -39,6 +39,7 @@ pub struct HarnessDescriptor {
     pub name: &'static str,
     pub target: HarnessTarget,
     pub cli_binary: Option<&'static str>,
+    pub cli_binary_aliases: &'static [&'static str],
     pub integration: HarnessIntegrationKind,
 }
 
@@ -50,6 +51,7 @@ pub const HARNESS_REGISTRY: &[HarnessDescriptor] = &[
         name: "Antigravity",
         target: HarnessTarget::Antigravity,
         cli_binary: None,
+        cli_binary_aliases: &[],
         integration: HarnessIntegrationKind::AntigravityPlugin,
     },
     HarnessDescriptor {
@@ -58,6 +60,7 @@ pub const HARNESS_REGISTRY: &[HarnessDescriptor] = &[
         name: "DeepSeek Harness Desktop",
         target: HarnessTarget::DshDesktop,
         cli_binary: None,
+        cli_binary_aliases: &[],
         integration: HarnessIntegrationKind::DshDesktopCordis,
     },
     HarnessDescriptor {
@@ -66,6 +69,7 @@ pub const HARNESS_REGISTRY: &[HarnessDescriptor] = &[
         name: "Claude Code",
         target: HarnessTarget::ClaudeCode,
         cli_binary: Some("claude"),
+        cli_binary_aliases: &["claude"],
         integration: HarnessIntegrationKind::JsonMcpConfig {
             key_path: &["mcpServers", "flock"],
             url_field: "url",
@@ -79,6 +83,7 @@ pub const HARNESS_REGISTRY: &[HarnessDescriptor] = &[
         name: "Codex",
         target: HarnessTarget::Codex,
         cli_binary: Some("codex"),
+        cli_binary_aliases: &["codex"],
         integration: HarnessIntegrationKind::TomlMcpConfig {
             table_path: &["mcp_servers", "flock"],
             url_field: "url",
@@ -90,6 +95,7 @@ pub const HARNESS_REGISTRY: &[HarnessDescriptor] = &[
         name: "OpenCode",
         target: HarnessTarget::OpenCode,
         cli_binary: Some("opencode"),
+        cli_binary_aliases: &["opencode", "opencode-cli"],
         integration: HarnessIntegrationKind::JsonMcpConfig {
             key_path: &["mcp", "flock"],
             url_field: "url",
@@ -103,6 +109,7 @@ pub const HARNESS_REGISTRY: &[HarnessDescriptor] = &[
         name: "Gemini CLI",
         target: HarnessTarget::GeminiCli,
         cli_binary: Some("gemini"),
+        cli_binary_aliases: &["gemini"],
         integration: HarnessIntegrationKind::JsonMcpConfig {
             key_path: &["mcpServers", "flock"],
             url_field: "httpUrl",
