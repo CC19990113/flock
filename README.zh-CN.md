@@ -160,12 +160,12 @@ cd ../../apps/flock-desktop && pnpm install && pnpm build
 ```
 
 ### 打包 Windows `.exe` / `.msi`
-Windows 安装包由 [`.github/workflows/build-windows.yml`](./.github/workflows/build-windows.yml) 在 `windows-latest` 原生编出（使用 `tauri.windows.conf.json`），也可在 Windows 本机执行：
+Windows 安装包由 [`.github/workflows/build-windows.yml`](./.github/workflows/build-windows.yml) 在 `windows-latest` 原生编出（使用 `tauri.windows.bundle.conf.json`），也可在 Windows 本机执行：
 ```powershell
 cd adapters/dsh-plugin-flock; pnpm install; pnpm build; cd ../..
 cargo build --release -p flock-cli
 # 将 target/release/flock.exe 与 adapters/ 放入 apps/flock-desktop/src-tauri/win-resources/
-cd apps/flock-desktop; pnpm install; pnpm tauri build --config src-tauri/tauri.windows.conf.json --bundles nsis,msi
+cd apps/flock-desktop; pnpm install; pnpm tauri build --config src-tauri/tauri.windows.bundle.conf.json --bundles nsis,msi
 ```
 
 ---

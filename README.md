@@ -160,12 +160,12 @@ cd ../../apps/flock-desktop && pnpm install && pnpm build
 ```
 
 ### Package Windows `.exe` / `.msi`
-Windows installers are built natively on `windows-latest` via [`.github/workflows/build-windows.yml`](./.github/workflows/build-windows.yml) (`tauri.windows.conf.json`), or locally on Windows:
+Windows installers are built natively on `windows-latest` via [`.github/workflows/build-windows.yml`](./.github/workflows/build-windows.yml) (`tauri.windows.bundle.conf.json`), or locally on Windows:
 ```powershell
 cd adapters/dsh-plugin-flock; pnpm install; pnpm build; cd ../..
 cargo build --release -p flock-cli
 # Stage target/release/flock.exe & adapters/ into apps/flock-desktop/src-tauri/win-resources/
-cd apps/flock-desktop; pnpm install; pnpm tauri build --config src-tauri/tauri.windows.conf.json --bundles nsis,msi
+cd apps/flock-desktop; pnpm install; pnpm tauri build --config src-tauri/tauri.windows.bundle.conf.json --bundles nsis,msi
 ```
 
 ---
