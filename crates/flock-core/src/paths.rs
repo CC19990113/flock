@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 pub const DEFAULT_FLOCK_ADDR: &str = "127.0.0.1:47200";
-pub const DEFAULT_MAX_AUTONOMOUS_HOPS: u32 = 8;
+pub const DEFAULT_MAX_AUTONOMOUS_HOPS: u32 = 20;
 pub const DEFAULT_DEBOUNCE_MS: u64 = 2000;
 pub const DEFAULT_MAX_RETRIES: u32 = 3;
 pub const DEFAULT_RETRY_BACKOFF_MS: u64 = 3000;
