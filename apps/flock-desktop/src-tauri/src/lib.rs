@@ -341,27 +341,303 @@ fn resolve_macos_app_icon(flock_home: &std::path::Path, key: &str) -> Option<Str
     file_to_data_url(&cache_png)
 }
 
-#[cfg(not(target_os = "macos"))]
-fn resolve_macos_app_icon(_flock_home: &std::path::Path, _key: &str) -> Option<String> {
-    None
+#[allow(dead_code)]
+fn parse_windows_display_icon(raw: &str) -> Option<(String, i32)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let (path_part, icon_index) = if let Some((lhs, rhs)) = trimmed.rsplit_once(',') {
+        if let Ok(idx) = rhs.trim().parse::<i32>() {
+            (lhs.trim(), idx)
+        } else {
+            (trimmed, 0)
+        }
+    } else {
+        (trimmed, 0)
+    };
+
+    let clean_path = path_part
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .trim();
+    if clean_path.is_empty() {
+        return None;
+    }
+
+    Some((clean_path.to_string(), icon_index))
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_windows_app_icons(
+    flock_home: &std::path::Path,
+    keys: &[&str],
+) -> std::collections::HashMap<String, String> {
+    use std::os::windows::process::CommandExt;
+
+    let mut out = std::collections::HashMap::new();
+    if keys.is_empty() {
+        return out;
+    }
+
+    let cache_dir = flock_home.join("cache").join("avatars");
+    if std::fs::create_dir_all(&cache_dir).is_err() {
+        return out;
+    }
+
+    let keys_joined = keys.join(",");
+    let script = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$cacheDir = $env:FLOCK_AVATAR_CACHE_DIR
+$keysRaw = $env:FLOCK_AVATAR_KEYS
+if (-not $cacheDir -or -not $keysRaw) { exit 0 }
+
+Add-Type -AssemblyName System.Drawing
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class FlockIconExtract {
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+  public static extern uint PrivateExtractIconsW(string lpszFile, int nIconIndex, int cxIcon, int cyIcon, IntPtr[] phicon, uint[] piconid, uint nIcons, uint flags);
+  [DllImport("user32.dll")]
+  public static extern bool DestroyIcon(IntPtr hIcon);
+}
+"@
+
+$regItems = @()
+foreach ($rp in @(
+  'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+  'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+  'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+)) {
+  $items = Get-ItemProperty -Path $rp -ErrorAction SilentlyContinue
+  if ($items) { $regItems += $items }
+}
+
+function Parse-DisplayIcon([string]$raw) {
+  if ([string]::IsNullOrWhiteSpace($raw)) { return $null }
+  $t = $raw.Trim()
+  $idx = 0
+  $pathPart = $t
+  $lastComma = $t.LastIndexOf(',')
+  if ($lastComma -gt 0) {
+    $rhs = $t.Substring($lastComma + 1).Trim()
+    $parsed = 0
+    if ([int]::TryParse($rhs, [ref]$parsed)) {
+      $idx = $parsed
+      $pathPart = $t.Substring(0, $lastComma)
+    }
+  }
+  $clean = $pathPart.Trim().Trim('"', "'").Trim()
+  if (-not $clean) { return $null }
+  return @{ Path = $clean; Index = $idx }
+}
+
+function Find-RegIcon([string]$pattern, [string[]]$exeNames) {
+  foreach ($item in $regItems) {
+    $dn = [string]$item.DisplayName
+    if (-not $dn -or ($dn -notmatch $pattern)) { continue }
+    $parsed = Parse-DisplayIcon ([string]$item.DisplayIcon)
+    if ($parsed -and (Test-Path -LiteralPath $parsed.Path -PathType Leaf)) {
+      return $parsed
+    }
+    $loc = ([string]$item.InstallLocation).Trim().Trim('"', "'").Trim()
+    if ($loc) {
+      foreach ($exe in $exeNames) {
+        $cand = Join-Path $loc $exe
+        if (Test-Path -LiteralPath $cand -PathType Leaf) {
+          return @{ Path = $cand; Index = 0 }
+        }
+      }
+    }
+  }
+  return $null
+}
+
+function Resolve-Source([string]$key) {
+  switch ($key) {
+    'antigravity' {
+      $reg = Find-RegIcon 'Antigravity' @('Antigravity.exe')
+      if ($reg) { return $reg }
+      foreach ($p in @(
+        "$env:LOCALAPPDATA\Programs\antigravity\Antigravity.exe",
+        "$env:LOCALAPPDATA\Antigravity\Antigravity.exe",
+        "$env:ProgramFiles\Antigravity\Antigravity.exe"
+      )) {
+        if ($p -and (Test-Path -LiteralPath $p -PathType Leaf)) { return @{ Path = $p; Index = 0 } }
+      }
+    }
+    'dsh' {
+      $reg = Find-RegIcon 'DeepSeek Harness' @('DeepSeek Harness.exe')
+      if ($reg) { return $reg }
+      foreach ($p in @(
+        "$env:LOCALAPPDATA\Programs\DeepSeek Harness\DeepSeek Harness.exe",
+        "$env:LOCALAPPDATA\DeepSeek Harness\DeepSeek Harness.exe"
+      )) {
+        if ($p -and (Test-Path -LiteralPath $p -PathType Leaf)) { return @{ Path = $p; Index = 0 } }
+      }
+    }
+    'claude' {
+      $reg = Find-RegIcon '^Claude' @('Claude.exe', 'claude.exe')
+      if ($reg) { return $reg }
+      $cands = @(
+        "$env:LOCALAPPDATA\AnthropicClaude\Claude.exe",
+        "$env:LOCALAPPDATA\Programs\claude-code\claude.exe",
+        "$env:APPDATA\npm\node_modules\@anthropic-ai\claude-code\bin\claude.exe"
+      )
+      $extRoot = "$env:USERPROFILE\.vscode\extensions"
+      if (Test-Path -LiteralPath $extRoot -PathType Container) {
+        $exts = Get-ChildItem -LiteralPath $extRoot -Directory -Filter 'anthropic.claude-code-*' | Sort-Object Name -Descending
+        foreach ($ext in $exts) {
+          $cands += (Join-Path $ext.FullName 'resources\native-binary\claude.exe')
+        }
+      }
+      foreach ($p in $cands) {
+        if ($p -and (Test-Path -LiteralPath $p -PathType Leaf)) { return @{ Path = $p; Index = 0 } }
+      }
+    }
+    'codex' {
+      $reg = Find-RegIcon 'Codex|ChatGPT' @('Codex.exe', 'codex.exe', 'ChatGPT.exe')
+      if ($reg) { return $reg }
+      $p = "$env:LOCALAPPDATA\Microsoft\WindowsApps\codex.exe"
+      if (Test-Path -LiteralPath $p -PathType Leaf) { return @{ Path = $p; Index = 0 } }
+    }
+    'opencode' {
+      $reg = Find-RegIcon 'OpenCode' @('OpenCode.exe', 'opencode-cli.exe')
+      if ($reg) { return $reg }
+      foreach ($p in @(
+        "$env:LOCALAPPDATA\Programs\OpenCode\OpenCode.exe",
+        "$env:LOCALAPPDATA\Programs\OpenCode\resources\opencode-cli.exe",
+        "$env:ProgramFiles\OpenCode\OpenCode.exe"
+      )) {
+        if ($p -and (Test-Path -LiteralPath $p -PathType Leaf)) { return @{ Path = $p; Index = 0 } }
+      }
+    }
+    'gemini' {
+      $reg = Find-RegIcon 'Gemini' @('Gemini.exe')
+      if ($reg) { return $reg }
+      $p = "$env:LOCALAPPDATA\Programs\Gemini\Gemini.exe"
+      if (Test-Path -LiteralPath $p -PathType Leaf) { return @{ Path = $p; Index = 0 } }
+    }
+  }
+  return $null
+}
+
+foreach ($key in ($keysRaw -split ',')) {
+  if (-not $key) { continue }
+  $resolved = Resolve-Source $key
+  if (-not $resolved) { continue }
+  $src = $resolved.Path
+  $idx = [int]$resolved.Index
+  $outFile = Join-Path $cacheDir "$key.png"
+
+  $srcItem = Get-Item -LiteralPath $src -ErrorAction SilentlyContinue
+  $outItem = Get-Item -LiteralPath $outFile -ErrorAction SilentlyContinue
+  if ($outItem -and $srcItem -and $outItem.Length -gt 0 -and ($outItem.LastWriteTimeUtc -ge $srcItem.LastWriteTimeUtc)) {
+    continue
+  }
+
+  $h = New-Object IntPtr[] 1
+  $id = New-Object uint32[] 1
+  $cnt = [FlockIconExtract]::PrivateExtractIconsW($src, $idx, 96, 96, $h, $id, 1, 0)
+  $icon = $null
+  $ownsHandle = $false
+  if ($cnt -gt 0 -and $h[0] -ne [IntPtr]::Zero) {
+    $icon = [System.Drawing.Icon]::FromHandle($h[0])
+    $ownsHandle = $true
+  } else {
+    $icon = [System.Drawing.Icon]::ExtractAssociatedIcon($src)
+  }
+  if (-not $icon) { continue }
+
+  try {
+    $bmp = $icon.ToBitmap()
+    try {
+      $tmp = "$outFile.tmp.$PID"
+      $bmp.Save($tmp, [System.Drawing.Imaging.ImageFormat]::Png)
+      if (Test-Path -LiteralPath $tmp -PathType Leaf) {
+        Move-Item -LiteralPath $tmp -Destination $outFile -Force
+      }
+    } finally {
+      $bmp.Dispose()
+    }
+  } finally {
+    $icon.Dispose()
+    if ($ownsHandle -and $h[0] -ne [IntPtr]::Zero) {
+      [FlockIconExtract]::DestroyIcon($h[0]) | Out-Null
+    }
+  }
+}
+"#;
+
+    let _ = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            script,
+        ])
+        .env("FLOCK_AVATAR_CACHE_DIR", &cache_dir)
+        .env("FLOCK_AVATAR_KEYS", &keys_joined)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(0x0800_0000)
+        .status();
+
+    for key in keys {
+        let cache_png = cache_dir.join(format!("{key}.png"));
+        if let Some(url) = file_to_data_url(&cache_png) {
+            out.insert((*key).to_string(), url);
+        }
+    }
+    out
 }
 
 #[tauri::command]
-fn get_peer_avatars() -> std::collections::HashMap<String, String> {
-    let home = flock_home_dir();
-    let mut map = std::collections::HashMap::new();
-    for key in ["antigravity", "dsh", "claude", "codex", "opencode", "gemini", "human"] {
-        if let Some(url) = resolve_custom_avatar(&home, key).or_else(|| {
-            if key == "human" {
-                None
-            } else {
-                resolve_macos_app_icon(&home, key)
+async fn get_peer_avatars() -> std::collections::HashMap<String, String> {
+    tokio::task::spawn_blocking(|| {
+        let home = flock_home_dir();
+        let mut map = std::collections::HashMap::new();
+        let mut missing_apps = Vec::new();
+
+        for key in ["antigravity", "dsh", "claude", "codex", "opencode", "gemini", "human"] {
+            if let Some(url) = resolve_custom_avatar(&home, key) {
+                map.insert(key.to_string(), url);
+            } else if key != "human" {
+                missing_apps.push(key);
             }
-        }) {
-            map.insert(key.to_string(), url);
         }
-    }
-    map
+
+        #[cfg(target_os = "macos")]
+        {
+            for key in missing_apps {
+                if let Some(url) = resolve_macos_app_icon(&home, key) {
+                    map.insert(key.to_string(), url);
+                }
+            }
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            for (k, url) in resolve_windows_app_icons(&home, &missing_apps) {
+                map.insert(k, url);
+            }
+        }
+
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            let _ = &missing_apps;
+        }
+
+        map
+    })
+    .await
+    .unwrap_or_default()
 }
 
 #[tauri::command]
@@ -1415,5 +1691,58 @@ mod tests {
             normalize_windows_path_entry(std::path::Path::new("   ")),
             None
         );
+    }
+
+    #[test]
+    fn parse_windows_display_icon_handles_quotes_indices_and_plain_paths() {
+        assert_eq!(
+            parse_windows_display_icon(r#""E:\dsh\DeepSeek Harness.exe",0"#),
+            Some((r"E:\dsh\DeepSeek Harness.exe".to_string(), 0))
+        );
+        assert_eq!(
+            parse_windows_display_icon(
+                r"C:\Users\cc\AppData\Local\Programs\antigravity\Antigravity.exe,0"
+            ),
+            Some((
+                r"C:\Users\cc\AppData\Local\Programs\antigravity\Antigravity.exe".to_string(),
+                0
+            ))
+        );
+        assert_eq!(
+            parse_windows_display_icon(r"C:\app\app.exe,-101"),
+            Some((r"C:\app\app.exe".to_string(), -101))
+        );
+        assert_eq!(
+            parse_windows_display_icon(r"C:\app\icon.ico"),
+            Some((r"C:\app\icon.ico".to_string(), 0))
+        );
+        assert_eq!(parse_windows_display_icon(""), None);
+        assert_eq!(parse_windows_display_icon(",0"), None);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn resolve_windows_app_icons_extracts_installed_apps_into_temp_cache() {
+        let dir = std::env::temp_dir().join(format!(
+            "flock_win_icon_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let icons = resolve_windows_app_icons(&dir, &["antigravity", "dsh", "claude"]);
+        for url in icons.values() {
+            assert!(
+                url.starts_with("data:image/png;base64,"),
+                "expected PNG data URL"
+            );
+        }
+        // On a machine with any of these installed, verify cache file was persisted.
+        if !icons.is_empty() {
+            let cache_dir = dir.join("cache").join("avatars");
+            assert!(cache_dir.is_dir());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
