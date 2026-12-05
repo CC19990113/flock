@@ -1542,22 +1542,10 @@ fn is_windows_batch_file(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
 }
 
-fn unwrap_node_cmd_shim(
-    cmd_path: &Path,
-    search_dirs: &[PathBuf],
-    windows_mode: bool,
-) -> Option<(PathBuf, Vec<String>)> {
-    let cmd_dir = cmd_path.parent()?;
-    let bytes = std::fs::read(cmd_path).ok()?;
-    let limit = bytes.len().min(32 * 1024);
-    let content = String::from_utf8_lossy(&bytes[..limit]);
-    if !content.to_ascii_lowercase().contains("node") {
-        return None;
-    }
-
+fn collect_cmd_tokens(content: &str) -> Vec<&str> {
     // Collect double-quoted tokens first, then whitespace tokens.
-    let mut tokens: Vec<&str> = Vec::new();
-    let mut rest = content.as_ref();
+    let mut tokens = Vec::new();
+    let mut rest = content;
     while let Some(start) = rest.find('"') {
         let after = &rest[start + 1..];
         if let Some(end) = after.find('"') {
@@ -1568,12 +1556,19 @@ fn unwrap_node_cmd_shim(
         }
     }
     tokens.extend(content.split_whitespace());
+    tokens
+}
 
-    let mut resolved_script: Option<PathBuf> = None;
+fn resolve_dp0_target(
+    cmd_dir: &Path,
+    tokens: &[&str],
+    extensions: &[&str],
+    skip_file_names: &[&str],
+) -> Option<PathBuf> {
     for tok in tokens {
         let clean = tok.trim_matches('"').trim();
         let lower = clean.to_ascii_lowercase();
-        if !(lower.ends_with(".js") || lower.ends_with(".mjs") || lower.ends_with(".cjs")) {
+        if !extensions.iter().any(|ext| lower.ends_with(ext)) {
             continue;
         }
         let rel = if let Some(idx) = lower.find("%dp0%") {
@@ -1595,12 +1590,34 @@ fn unwrap_node_cmd_shim(
             }
         }
         if candidate.is_file() {
-            resolved_script = Some(candidate);
-            break;
+            let skipped = candidate
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| {
+                    skip_file_names
+                        .iter()
+                        .any(|skip| name.eq_ignore_ascii_case(skip))
+                });
+            if !skipped {
+                return Some(candidate);
+            }
         }
     }
+    None
+}
 
-    let script = resolved_script?;
+fn unwrap_node_cmd_shim_from_content(
+    cmd_dir: &Path,
+    content: &str,
+    tokens: &[&str],
+    search_dirs: &[PathBuf],
+    windows_mode: bool,
+) -> Option<(PathBuf, Vec<String>)> {
+    if !content.to_ascii_lowercase().contains("node") {
+        return None;
+    }
+
+    let script = resolve_dp0_target(cmd_dir, tokens, &[".js", ".mjs", ".cjs"], &[])?;
     let local_node = cmd_dir.join(if windows_mode { "node.exe" } else { "node" });
     let node_bin = if (windows_mode && local_node.is_file())
         || (!windows_mode && is_executable_file(&local_node))
@@ -1611,6 +1628,51 @@ fn unwrap_node_cmd_shim(
     };
 
     Some((node_bin, vec![script.to_string_lossy().into_owned()]))
+}
+
+#[cfg(test)]
+fn unwrap_node_cmd_shim(
+    cmd_path: &Path,
+    search_dirs: &[PathBuf],
+    windows_mode: bool,
+) -> Option<(PathBuf, Vec<String>)> {
+    let cmd_dir = cmd_path.parent()?;
+    let bytes = std::fs::read(cmd_path).ok()?;
+    let limit = bytes.len().min(32 * 1024);
+    let content = String::from_utf8_lossy(&bytes[..limit]);
+    let tokens = collect_cmd_tokens(&content);
+    unwrap_node_cmd_shim_from_content(cmd_dir, &content, &tokens, search_dirs, windows_mode)
+}
+
+/// Unwrap a Windows `.cmd`/`.bat` shim directly to a native executable so BatBadBut
+/// (`\r`/`\n` rejection in batch arguments) never blocks multiline prompts.
+fn unwrap_windows_cmd_shim(
+    cmd_path: &Path,
+    search_dirs: &[PathBuf],
+    windows_mode: bool,
+) -> Option<(PathBuf, Vec<String>)> {
+    let cmd_dir = cmd_path.parent()?;
+    let bytes = std::fs::read(cmd_path).ok()?;
+    let limit = bytes.len().min(32 * 1024);
+    let content = String::from_utf8_lossy(&bytes[..limit]);
+    let tokens = collect_cmd_tokens(&content);
+
+    // Check Node (.js/.mjs/.cjs) shims first so `IF EXIST "%dp0%\node.exe"` never shadows the script.
+    if let Some(unwrapped) =
+        unwrap_node_cmd_shim_from_content(cmd_dir, &content, &tokens, search_dirs, windows_mode)
+    {
+        return Some(unwrapped);
+    }
+
+    // Native executable (.exe/.com) shims (e.g. npm Claude Code 2.x `"%dp0%\...\claude.exe" %*`).
+    // Skip `node.exe`/`node.com` so a broken Node shim with a missing `.js` falls back to Defense 2.
+    let exe = resolve_dp0_target(
+        cmd_dir,
+        &tokens,
+        &[".exe", ".com"],
+        &["node.exe", "node.com"],
+    )?;
+    Some((exe, Vec::new()))
 }
 
 fn prepare_cli_spawn(
@@ -1624,13 +1686,14 @@ fn prepare_cli_spawn(
 ) -> ResolvedCliSpawn {
     if is_windows_batch_file(binary) {
         // Defense 1: Unwrap npm/pnpm/yarn `.cmd` shim directly to native `node.exe <script.js>`
-        // so Windows BatBadBut (no `\r`/`\n` in batch args) never blocks multiline prompts.
-        if let Some((node_bin, mut prefix_args)) =
-            unwrap_node_cmd_shim(binary, search_dirs, windows_mode)
+        // or native `.exe`/`.com` binary so Windows BatBadBut (no `\r`/`\n` in batch args) never
+        // blocks multiline prompts.
+        if let Some((program, mut prefix_args)) =
+            unwrap_windows_cmd_shim(binary, search_dirs, windows_mode)
         {
             prefix_args.extend(args);
             return ResolvedCliSpawn {
-                program: node_bin,
+                program,
                 args: prefix_args,
                 stdin_payload: None,
             };
@@ -2165,6 +2228,113 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"Done checking.","sess
         let unwrapped = unwrap_node_cmd_shim(&shim, &[], true).expect("pnpm shim unwrapped");
         assert_eq!(unwrapped.0, local_node);
         assert_eq!(unwrapped.1, vec![entry_mjs.to_string_lossy().into_owned()]);
+    }
+
+    #[test]
+    fn test_unwrap_npm_claude_cmd_shim_resolves_native_exe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let npm_dir = tmp.path().join("npm");
+        let bin_dir = npm_dir
+            .join("node_modules")
+            .join("@anthropic-ai")
+            .join("claude-code")
+            .join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let claude_exe = bin_dir.join("claude.exe");
+        std::fs::write(&claude_exe, "MZ").unwrap();
+
+        let claude_cmd = npm_dir.join("claude.cmd");
+        std::fs::write(
+            &claude_cmd,
+            "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe\"   %*\r\n",
+        )
+        .unwrap();
+
+        let tpl = CliHarnessTemplate::for_harness(HarnessKind::ClaudeCode).unwrap();
+        let mode = CliInvocationMode::New {
+            cwd: None,
+            title: Some("Check".into()),
+        };
+        let prompt = "[Flock message from @dsh in room r1]\nPlease check build.";
+        let args = tpl.build_args(&mode, prompt);
+        let spawn = prepare_cli_spawn(
+            &claude_cmd,
+            HarnessKind::ClaudeCode,
+            &mode,
+            prompt,
+            args.clone(),
+            &[],
+            true,
+        );
+
+        assert_eq!(spawn.program, claude_exe);
+        assert_eq!(spawn.args, args);
+        assert_eq!(spawn.stdin_payload, None);
+        assert!(spawn.args.last().unwrap().contains('\n'));
+    }
+
+    #[test]
+    fn test_unwrap_windows_cmd_shim_tilde_dp0_native_exe_and_com() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root_dir = tmp.path().join("shim");
+        let bin_dir = root_dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let tool_exe = bin_dir.join("tool.exe");
+        std::fs::write(&tool_exe, "MZ").unwrap();
+        let exe_shim = root_dir.join("tool.cmd");
+        std::fs::write(&exe_shim, "@echo off\r\n\"%~dp0\\bin\\tool.exe\" %*\r\n").unwrap();
+
+        assert_eq!(
+            unwrap_windows_cmd_shim(&exe_shim, &[], true),
+            Some((tool_exe, Vec::new()))
+        );
+
+        let helper_com = bin_dir.join("helper.COM");
+        std::fs::write(&helper_com, "MZ").unwrap();
+        let com_shim = root_dir.join("helper.cmd");
+        std::fs::write(&com_shim, "@echo off\r\n%~dp0\\bin\\helper.COM %*\r\n").unwrap();
+
+        assert_eq!(
+            unwrap_windows_cmd_shim(&com_shim, &[], true),
+            Some((helper_com, Vec::new()))
+        );
+    }
+
+    #[test]
+    fn test_unwrap_windows_cmd_shim_missing_exe_falls_back_to_defense_2() {
+        let tmp = tempfile::tempdir().unwrap();
+        let npm_dir = tmp.path().join("npm");
+        std::fs::create_dir_all(&npm_dir).unwrap();
+
+        let claude_cmd = npm_dir.join("claude.cmd");
+        std::fs::write(
+            &claude_cmd,
+            "@ECHO off\r\n\"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe\"   %*\r\n",
+        )
+        .unwrap();
+
+        let tpl = CliHarnessTemplate::for_harness(HarnessKind::ClaudeCode).unwrap();
+        let mode = CliInvocationMode::New {
+            cwd: None,
+            title: None,
+        };
+        let prompt = "Line 1\nLine 2";
+        let args = tpl.build_args(&mode, prompt);
+        let spawn = prepare_cli_spawn(
+            &claude_cmd,
+            HarnessKind::ClaudeCode,
+            &mode,
+            prompt,
+            args,
+            &[],
+            true,
+        );
+
+        assert_eq!(spawn.program, claude_cmd);
+        assert_eq!(spawn.stdin_payload.as_deref(), Some(prompt));
+        assert!(spawn.args.iter().all(|a| !a.contains('\n') && !a.contains('\r')));
     }
 
     #[test]
