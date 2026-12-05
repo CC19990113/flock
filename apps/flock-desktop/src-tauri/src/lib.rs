@@ -503,6 +503,19 @@ function Resolve-Source([string]$key) {
       if ($reg) { return $reg }
       $p = "$env:LOCALAPPDATA\Microsoft\WindowsApps\codex.exe"
       if (Test-Path -LiteralPath $p -PathType Leaf) { return @{ Path = $p; Index = 0 } }
+      $pkgReg = 'Registry::HKEY_CURRENT_USER\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages'
+      if (Test-Path -LiteralPath $pkgReg) {
+        $pkgs = Get-ChildItem -LiteralPath $pkgReg -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -like 'OpenAI.Codex_*' } | Sort-Object PSChildName -Descending
+        foreach ($pkg in $pkgs) {
+          $root = (Get-ItemProperty -LiteralPath $pkg.PSPath -Name 'PackageRootFolder' -ErrorAction SilentlyContinue).PackageRootFolder
+          if ($root) {
+            foreach ($rel in @('app\Codex.exe', 'app\resources\codex.exe')) {
+              $cand = Join-Path $root $rel
+              if (Test-Path -LiteralPath $cand -PathType Leaf) { return @{ Path = $cand; Index = 0 } }
+            }
+          }
+        }
+      }
     }
     'opencode' {
       $reg = Find-RegIcon 'OpenCode' @('OpenCode.exe', 'opencode-cli.exe')
