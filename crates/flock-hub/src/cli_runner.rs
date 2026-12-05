@@ -119,16 +119,18 @@ impl CliHarnessTemplate {
             }
             HarnessKind::Codex => {
                 // OpenAI Codex CLI headless convention:
-                // New:      codex exec --json <prompt>
-                // Existing: codex exec resume <session_id> --json <prompt>
+                // New:      codex exec --skip-git-repo-check --json <prompt>
+                // Existing: codex exec resume <session_id> --skip-git-repo-check --json <prompt>
                 args.push("exec".to_string());
                 match mode {
                     CliInvocationMode::New { .. } => {
+                        args.push("--skip-git-repo-check".to_string());
                         args.push("--json".to_string());
                     }
                     CliInvocationMode::Existing { session_id, .. } => {
                         args.push("resume".to_string());
                         args.push(session_id.clone());
+                        args.push("--skip-git-repo-check".to_string());
                         args.push("--json".to_string());
                     }
                 }
@@ -1887,7 +1889,7 @@ mod tests {
                 },
                 "check tests"
             ),
-            vec!["exec", "--json", "check tests"]
+            vec!["exec", "--skip-git-repo-check", "--json", "check tests"]
         );
         assert_eq!(
             codex.build_args(
@@ -1901,6 +1903,7 @@ mod tests {
                 "exec",
                 "resume",
                 "019d2d03-6b7c-7f50-94f2-0df2a1c99a49",
+                "--skip-git-repo-check",
                 "--json",
                 "continue"
             ]

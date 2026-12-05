@@ -122,6 +122,153 @@ fn non_empty_env_path(key: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+fn collect_msix_package_sub_dirs(
+    packages: &[(String, PathBuf)],
+    prefix: &str,
+    rel_segments: &[&str],
+) -> Vec<PathBuf> {
+    let mut matching: Vec<(&str, &PathBuf)> = packages
+        .iter()
+        .filter(|(name, _)| {
+            name.get(..prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        })
+        .map(|(name, root)| (name.as_str(), root))
+        .collect();
+    matching.sort_by(|a, b| b.0.cmp(a.0));
+    matching
+        .into_iter()
+        .filter_map(|(_, root)| {
+            let mut candidate = root.clone();
+            for seg in rel_segments {
+                candidate.push(seg);
+            }
+            candidate.is_dir().then_some(candidate)
+        })
+        .collect()
+}
+
+#[cfg(windows)]
+fn windows_msix_packages_from_registry(prefix: &str) -> Vec<(String, PathBuf)> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_READ, REG_EXPAND_SZ, REG_SZ, RegCloseKey, RegEnumKeyExW,
+        RegOpenKeyExW, RegQueryValueExW,
+    };
+
+    fn to_wide_nul(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(Some(0)).collect()
+    }
+
+    let subkey_w = to_wide_nul(
+        r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages",
+    );
+    let value_w = to_wide_nul("PackageRootFolder");
+
+    let mut root_key: HKEY = std::ptr::null_mut();
+    let open_rc =
+        unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey_w.as_ptr(), 0, KEY_READ, &mut root_key) };
+    if open_rc != ERROR_SUCCESS || root_key.is_null() {
+        return Vec::new();
+    }
+
+    let mut results = Vec::new();
+    let mut index: u32 = 0;
+    loop {
+        let mut name_buf = vec![0u16; 512];
+        let mut name_len = name_buf.len() as u32;
+        let enum_rc = unsafe {
+            RegEnumKeyExW(
+                root_key,
+                index,
+                name_buf.as_mut_ptr(),
+                &mut name_len,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        index += 1;
+
+        if enum_rc == ERROR_NO_MORE_ITEMS {
+            break;
+        }
+        if enum_rc == ERROR_MORE_DATA {
+            continue;
+        }
+        if enum_rc != ERROR_SUCCESS {
+            break;
+        }
+
+        let pkg_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+        if !pkg_name
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        {
+            continue;
+        }
+
+        let pkg_sub_w = to_wide_nul(&pkg_name);
+        let mut pkg_key: HKEY = std::ptr::null_mut();
+        let pkg_rc = unsafe {
+            RegOpenKeyExW(root_key, pkg_sub_w.as_ptr(), 0, KEY_READ, &mut pkg_key)
+        };
+        if pkg_rc != ERROR_SUCCESS || pkg_key.is_null() {
+            continue;
+        }
+
+        let mut val_type: u32 = 0;
+        let mut byte_len: u32 = 0;
+        let size_rc = unsafe {
+            RegQueryValueExW(
+                pkg_key,
+                value_w.as_ptr(),
+                std::ptr::null_mut(),
+                &mut val_type,
+                std::ptr::null_mut(),
+                &mut byte_len,
+            )
+        };
+        if size_rc == ERROR_SUCCESS
+            && (val_type == REG_SZ || val_type == REG_EXPAND_SZ)
+            && byte_len > 0
+        {
+            let mut data_w = vec![0u16; (byte_len as usize).div_ceil(2)];
+            let mut actual_bytes = (data_w.len() * 2) as u32;
+            let read_rc = unsafe {
+                RegQueryValueExW(
+                    pkg_key,
+                    value_w.as_ptr(),
+                    std::ptr::null_mut(),
+                    &mut val_type,
+                    data_w.as_mut_ptr() as *mut u8,
+                    &mut actual_bytes,
+                )
+            };
+            if read_rc == ERROR_SUCCESS {
+                let u16_len = (actual_bytes as usize / 2).min(data_w.len());
+                let raw = String::from_utf16_lossy(&data_w[..u16_len]);
+                let trimmed = raw.trim_end_matches('\0').trim();
+                if !trimmed.is_empty() {
+                    results.push((pkg_name, PathBuf::from(trimmed)));
+                }
+            }
+        }
+
+        unsafe {
+            RegCloseKey(pkg_key);
+        }
+    }
+
+    unsafe {
+        RegCloseKey(root_key);
+    }
+    results
+}
+
 fn extra_cli_bin_dirs_with_env(
     windows_mode: bool,
     home: &Path,
@@ -182,6 +329,17 @@ fn extra_cli_bin_dirs_with_env(
             ext_dirs.sort_by(|a, b| b.cmp(a));
             dirs.extend(ext_dirs);
         }
+
+        // Microsoft Store MSIX Codex Desktop bundled CLI (newest version first)
+        #[cfg(windows)]
+        {
+            let msix_pkgs = windows_msix_packages_from_registry("OpenAI.Codex_");
+            dirs.extend(collect_msix_package_sub_dirs(
+                &msix_pkgs,
+                "OpenAI.Codex_",
+                &["app", "resources"],
+            ));
+        }
     } else {
         dirs.push(home.join(".local").join("bin"));
         dirs.push(home.join(".opencode").join("bin"));
@@ -189,6 +347,7 @@ fn extra_cli_bin_dirs_with_env(
         dirs.push(home.join(".cargo").join("bin"));
         dirs.push(PathBuf::from("/usr/local/bin"));
         dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        dirs.push(PathBuf::from("/Applications/Codex.app/Contents/Resources"));
     }
     dirs
 }
@@ -528,6 +687,44 @@ mod tests {
         let pos_v2 = dirs.iter().position(|p| p == &vscode_v2).expect("v2 present");
         let pos_v1 = dirs.iter().position(|p| p == &vscode_v1).expect("v1 present");
         assert!(pos_v2 < pos_v1, "newer VS Code extension should appear first");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_collect_msix_package_sub_dirs_filters_and_sorts_newest_first() {
+        let tmp = std::env::temp_dir().join(format!("flock-msix-dirs-{}", Uuid::new_v4()));
+        let codex_v1 = tmp.join("OpenAI.Codex_26.1100.0_x64__abc");
+        let codex_v2 = tmp.join("OpenAI.Codex_26.1201.5006.0_x64__abc");
+        let runtime_pkg = tmp.join("OpenAI.CodexPrimaryRuntime.v26_x64__xyz");
+
+        std::fs::create_dir_all(codex_v1.join("app").join("resources")).unwrap();
+        std::fs::create_dir_all(codex_v2.join("app").join("resources")).unwrap();
+        std::fs::create_dir_all(runtime_pkg.join("app").join("resources")).unwrap();
+
+        let packages = vec![
+            (
+                "OpenAI.CodexPrimaryRuntime.v26_x64__xyz".to_string(),
+                runtime_pkg,
+            ),
+            (
+                "OpenAI.Codex_26.1100.0_x64__abc".to_string(),
+                codex_v1.clone(),
+            ),
+            (
+                "OpenAI.Codex_26.1201.5006.0_x64__abc".to_string(),
+                codex_v2.clone(),
+            ),
+        ];
+
+        let dirs = collect_msix_package_sub_dirs(&packages, "OpenAI.Codex_", &["app", "resources"]);
+        assert_eq!(
+            dirs,
+            vec![
+                codex_v2.join("app").join("resources"),
+                codex_v1.join("app").join("resources"),
+            ]
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
