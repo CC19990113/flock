@@ -18,6 +18,14 @@ use uuid::Uuid;
 
 const ECHO_GUARD_WINDOW_MS: i64 = 60_000;
 
+/// Quiet gap (90s) after which a new top-level (`reply_to: None`) peer message in a room
+/// starts a fresh round (`hop_count = 1`) instead of inheriting hops from finished earlier rounds.
+const HOP_NEW_ROUND_IDLE_MS: i64 = 90_000;
+
+/// Room-wide silence window (5 minutes) after which even an explicit `reply_to` resets
+/// the autonomous hop counter so long-lived rooms are never permanently bricked.
+const HOP_ROOM_COOLDOWN_MS: i64 = 300_000;
+
 pub async fn validate_and_enqueue(
     state: &Arc<HubState>,
     req: SendMessageRequest,
@@ -116,29 +124,34 @@ pub async fn validate_and_enqueue(
         state.broadcast_ui(WsUiEvent::RoomUpdated(room.clone()));
     }
 
-    // Compute autonomous hop count
-    let hop_count = if is_human {
-        0
-    } else if let Some(ref parent_id) = req.reply_to {
-        state
-            .store
-            .get_message(parent_id)?
-            .map(|m| m.hop_count.saturating_add(1))
-            .unwrap_or(1)
+    let now_ms = now_unix_ms();
+
+    // Compute autonomous hop count (reset across quiet inter-round gaps so multi-round rooms never brick)
+    let latest_room_msg = if !is_human {
+        state.store.list_room_messages(&room.id, 1)?.pop()
     } else {
-        let recent = state.store.list_room_messages(&room.id, 1)?;
-        match recent.last() {
-            Some(last) if last.from_peer != "human" => last.hop_count.saturating_add(1),
-            _ => 1,
-        }
+        None
     };
+    let parent_msg = if !is_human {
+        match req.reply_to.as_deref() {
+            Some(parent_id) => state.store.get_message(parent_id)?,
+            None => None,
+        }
+    } else {
+        None
+    };
+    let hop_count = compute_autonomous_hop_count(
+        is_human,
+        now_ms,
+        parent_msg.as_ref(),
+        latest_room_msg.as_ref(),
+    );
 
     let recent_msgs = if !is_human {
         state.store.list_room_messages(&room.id, 12)?
     } else {
         Vec::new()
     };
-    let now_ms = now_unix_ms();
     let normalized_content = req.content.trim();
 
     // Validate every target before writing anything
@@ -1476,6 +1489,34 @@ pub(crate) fn should_skip_cli_stdout_reply(
         .unwrap_or(false)
 }
 
+fn compute_autonomous_hop_count(
+    is_human: bool,
+    now_ms: i64,
+    parent_msg: Option<&ChatMessage>,
+    latest_room_msg: Option<&ChatMessage>,
+) -> u32 {
+    if is_human {
+        return 0;
+    }
+    if let Some(latest) = latest_room_msg {
+        if now_ms.saturating_sub(latest.created_at) >= HOP_ROOM_COOLDOWN_MS {
+            return 1;
+        }
+    }
+    if let Some(parent) = parent_msg {
+        return parent.hop_count.saturating_add(1);
+    }
+    match latest_room_msg {
+        Some(last)
+            if last.from_peer != "human"
+                && now_ms.saturating_sub(last.created_at) < HOP_NEW_ROUND_IDLE_MS =>
+        {
+            last.hop_count.saturating_add(1)
+        }
+        _ => 1,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1539,5 +1580,58 @@ mod tests {
             "claude",
             started_at
         ));
+    }
+
+    #[test]
+    fn test_compute_autonomous_hop_count_resets_across_rounds_and_preserves_loop_guard() {
+        let make_msg = |id: &str, from_peer: &str, hop_count: u32, created_at: i64| ChatMessage {
+            id: id.to_string(),
+            room_id: "room-1".to_string(),
+            from_peer: from_peer.to_string(),
+            from_session: None,
+            content: "msg".to_string(),
+            reply_to: None,
+            hop_count,
+            attachments: Vec::new(),
+            created_at,
+        };
+
+        let now = 10_000_000i64;
+        let active_parent = make_msg("m-parent", "dsh", 8, now - 120_000);
+        let active_latest = make_msg("m-latest", "dsh", 8, now - 20_000);
+
+        // Human always resets to 0 regardless of room history
+        assert_eq!(
+            compute_autonomous_hop_count(true, now, Some(&active_parent), Some(&active_latest)),
+            0
+        );
+
+        // Explicit reply_to within active room cooldown increments parent's hop_count
+        // even when that specific parent message is 2 minutes old
+        assert_eq!(
+            compute_autonomous_hop_count(false, now, Some(&active_parent), Some(&active_latest)),
+            9
+        );
+
+        // Omitting reply_to within < 90s still increments latest peer message's hop_count
+        assert_eq!(
+            compute_autonomous_hop_count(false, now, None, Some(&active_latest)),
+            9
+        );
+
+        // Omitting reply_to after >= 90s quiet starts a fresh round at hop=1
+        let quiet_latest = make_msg("m-quiet", "dsh", 8, now - HOP_NEW_ROUND_IDLE_MS);
+        assert_eq!(
+            compute_autonomous_hop_count(false, now, None, Some(&quiet_latest)),
+            1
+        );
+
+        // Explicit reply_to after >= 5m room-wide silence also resets to hop=1
+        let stale_latest = make_msg("m-stale", "dsh", 8, now - HOP_ROOM_COOLDOWN_MS);
+        let stale_parent = make_msg("m-stale-p", "codex", 8, now - HOP_ROOM_COOLDOWN_MS - 1_000);
+        assert_eq!(
+            compute_autonomous_hop_count(false, now, Some(&stale_parent), Some(&stale_latest)),
+            1
+        );
     }
 }
