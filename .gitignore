@@ -5,8 +5,10 @@ node_modules/
 dist/
 apps/flock-desktop/src-tauri/target/
 apps/flock-desktop/src-tauri/win-resources/
+apps/flock-desktop/src-tauri/gen/
 *.db
 *.db-wal
 *.db-shm
 .env
 *.token
+.codegraph/
