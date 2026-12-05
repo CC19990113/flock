@@ -290,6 +290,8 @@ export const RosterView: React.FC<RosterViewProps> = ({
                   display: "flex",
                   alignItems: "center",
                   justifyContent: "space-between",
+                  flexWrap: "wrap",
+                  gap: 10,
                   marginBottom: 14,
                 }}
               >

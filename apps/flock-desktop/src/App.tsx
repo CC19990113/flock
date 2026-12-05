@@ -1020,7 +1020,11 @@ export const App: React.FC = () => {
             <span className="topbar-title" data-tauri-drag-region={tauriEnv ? "" : undefined}>
               {meta.title}
             </span>
-            <span className="topbar-sub" data-tauri-drag-region={tauriEnv ? "" : undefined}>
+            <span
+              className="topbar-sub"
+              title={meta.subtitle}
+              data-tauri-drag-region={tauriEnv ? "" : undefined}
+            >
               {meta.subtitle}
             </span>
           </div>

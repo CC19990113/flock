@@ -401,7 +401,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
                   )}
                 </div>
                 <div className="list-row-sub">
-                  <span className="mono">{room.id}</span>
+                  <span className="mono" title={room.id}>{room.id}</span>
                   <span>{formatTimestamp(room.updated_at, resolvedLocale)}</span>
                 </div>
               </button>
@@ -413,7 +413,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
       {/* Active Room Timeline (Read-Only Observation) */}
       <section className="chat-pane">
         <div className="chat-header" style={{ gap: 12, flexWrap: "wrap" }}>
-          <div style={{ minWidth: 0, flex: "1 1 220px" }}>
+          <div style={{ minWidth: 0, flex: "1 1 180px" }}>
             {editingRoomTitle ? (
               <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                 <input
@@ -455,8 +455,8 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
                 </button>
               </div>
             ) : (
-              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                <span style={{ fontWeight: 650, fontSize: "var(--text-md)" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", minWidth: 0 }}>
+                <span style={{ fontWeight: 650, fontSize: "var(--text-md)", overflowWrap: "anywhere" }}>
                   {currentRoom
                     ? currentRoom.title ||
                       fmt(t.rooms.roomFallbackTitle, { id: selectedRoomId })
@@ -484,7 +484,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
               </div>
             )}
             {selectedRoomId && (
-              <div className="mono" style={{ color: "var(--text-muted)" }}>
+              <div className="mono" style={{ color: "var(--text-muted)", overflowWrap: "anywhere" }}>
                 {fmt(
                   roomMessages.length === 1
                     ? t.rooms.roomMetaSingular
@@ -541,7 +541,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
             flexWrap: "wrap",
           }}
         >
-          <div style={{ position: "relative", flex: "1 1 220px" }}>
+          <div style={{ position: "relative", flex: "1 1 160px", minWidth: 0 }}>
             <Search
               size={13}
               style={{

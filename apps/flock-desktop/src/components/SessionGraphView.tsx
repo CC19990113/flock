@@ -326,7 +326,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
             alignItems: "center",
           }}
         >
-          <div style={{ position: "relative", flex: "2 1 280px" }}>
+          <div style={{ position: "relative", flex: "2 1 200px", minWidth: 0 }}>
             <Search
               size={14}
               style={{
