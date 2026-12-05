@@ -38,8 +38,16 @@ pub fn sessiongraph_source_for_harness(kind: HarnessKind) -> Option<&'static str
 /// Comma-separated Flock MCP tools allowed during headless Claude Code runs.
 ///
 /// Zero-Interference Invariant: strictly grants Flock's own communication/discovery
-/// tools (`mcp__flock__*`) and never alters model, provider, preset, or workspace edit/bash permissions.
+/// tools (`mcp__flock__*`) plus read-only built-ins (`Read,Glob,Grep`), and never alters
+/// model, provider, preset, permission-mode, or workspace edit/bash permissions.
 pub const CLAUDE_FLOCK_MCP_ALLOWED_TOOLS: &str = "mcp__flock__flock_roster,mcp__flock__flock_list_sessions,mcp__flock__flock_sessiongraph,mcp__flock__flock_send,mcp__flock__flock_room_history,mcp__flock__flock_report_status";
+
+/// Safe read-only built-in tools additionally allowed in headless Claude Code runs.
+pub const CLAUDE_READONLY_BUILTIN_TOOLS: &str = "Read,Glob,Grep";
+
+fn claude_headless_allowed_tools() -> String {
+    format!("{CLAUDE_FLOCK_MCP_ALLOWED_TOOLS},{CLAUDE_READONLY_BUILTIN_TOOLS}")
+}
 
 /// Declarative template metadata for a CLI harness.
 ///
@@ -89,13 +97,19 @@ impl CliHarnessTemplate {
         let mut args = Vec::new();
         match self.kind {
             HarnessKind::ClaudeCode => {
-                // Verified via `claude --help`:
-                // -p/--print (boolean), --allowedTools <tools...> (before --output-format so it
-                // never consumes positional <prompt>), --output-format stream-json --verbose
-                // --include-partial-messages, -n/--name <name>, --resume <id>
+                // Verified via `claude --help` and empirical Windows `claude -p` tests:
+                // -p/--print (boolean), --allowedTools <tools...> and --add-dir <dir> (variadic,
+                // so both MUST appear before --output-format and never right before <prompt>),
+                // --output-format stream-json --verbose --include-partial-messages,
+                // -n/--name <name>, --resume <id>.
+                // Zero-Interference: never pass --permission-mode, --model, or Write/Edit/Bash.
                 args.push("-p".to_string());
                 args.push("--allowedTools".to_string());
-                args.push(CLAUDE_FLOCK_MCP_ALLOWED_TOOLS.to_string());
+                args.push(claude_headless_allowed_tools());
+                if let Some(dir) = mode.cwd() {
+                    args.push("--add-dir".to_string());
+                    args.push(dir.to_string());
+                }
                 args.push("--output-format".to_string());
                 args.push("stream-json".to_string());
                 args.push("--verbose".to_string());
@@ -1963,6 +1977,12 @@ mod tests {
     #[test]
     fn test_claude_template_args_zero_interference() {
         let tpl = CliHarnessTemplate::for_harness(HarnessKind::ClaudeCode).unwrap();
+        let expected_tools = claude_headless_allowed_tools();
+        assert!(expected_tools.contains("Read,Glob,Grep"));
+        assert!(!expected_tools.contains("Write"));
+        assert!(!expected_tools.contains("Edit"));
+        assert!(!expected_tools.contains("Bash"));
+
         let new_args = tpl.build_args(
             &CliInvocationMode::New {
                 cwd: Some("/tmp/proj".into()),
@@ -1975,7 +1995,9 @@ mod tests {
             vec![
                 "-p",
                 "--allowedTools",
-                CLAUDE_FLOCK_MCP_ALLOWED_TOOLS,
+                &expected_tools,
+                "--add-dir",
+                "/tmp/proj",
                 "--output-format",
                 "stream-json",
                 "--verbose",
@@ -1983,6 +2005,27 @@ mod tests {
                 "--name",
                 "Fix build",
                 "hello world"
+            ]
+        );
+
+        let new_no_cwd_args = tpl.build_args(
+            &CliInvocationMode::New {
+                cwd: None,
+                title: None,
+            },
+            "hello",
+        );
+        assert_eq!(
+            new_no_cwd_args,
+            vec![
+                "-p",
+                "--allowedTools",
+                &expected_tools,
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--include-partial-messages",
+                "hello"
             ]
         );
 
@@ -1998,7 +2041,9 @@ mod tests {
             vec![
                 "-p",
                 "--allowedTools",
-                CLAUDE_FLOCK_MCP_ALLOWED_TOOLS,
+                &expected_tools,
+                "--add-dir",
+                "/tmp/proj",
                 "--output-format",
                 "stream-json",
                 "--verbose",
@@ -2009,6 +2054,12 @@ mod tests {
                 "-flag-like prompt"
             ]
         );
+
+        for args in [&new_args, &new_no_cwd_args, &resume_args] {
+            assert!(!args.contains(&"--permission-mode".to_string()));
+            assert!(!args.contains(&"--model".to_string()));
+            assert!(!args.contains(&"--dangerously-skip-permissions".to_string()));
+        }
     }
 
     #[test]
