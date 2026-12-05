@@ -38,7 +38,7 @@ Flock manages **communication routing and read-only session indexing only**. It 
 | --- | --- | --- | --- | --- |
 | **Antigravity IDE** | Plugin + MCP + Rules | `~/.gemini/config/plugins/flock/` | Activate app + copy `session_id` | Yes (`antigravity`) |
 | **DeepSeek Harness (DSH)** | Cordis plugin + WebSocket | `~/.dsh/profiles/desktop/` (fenced `cordis.patch.yml`) | Activate app + copy `session_id` | Yes (`dsh`) |
-| **Claude Code** | JSON MCP (`preserve_order`) | `~/.claude.json` | Terminal `claude --resume <id>` | Yes (`claude`) |
+| **Claude Code** | JSON MCP (`preserve_order`) | `~/.claude.json` + `~/.claude/settings.json` (`permissions.allow`) | Terminal `claude --resume <id>` | Yes (`claude`) |
 | **Codex CLI** | TOML (`toml_edit`, preserves comments) | `~/.codex/config.toml` | Terminal `codex resume <id>` | Yes (`codex`) |
 | **OpenCode** | JSON MCP (`preserve_order`) | `~/.config/opencode/opencode.json` | Terminal `opencode --session <id>` | — |
 | **Gemini CLI** | JSON MCP (`preserve_order`) | `~/.gemini/settings.json` | Terminal `gemini --resume <id>` | — |
@@ -55,10 +55,10 @@ Visit **[GitHub Releases](https://github.com/CC19990113/flock/releases/latest)**
 
 | Platform | Package | Notes |
 | --- | --- | --- |
-| **macOS Apple Silicon** (M-series, `arm64`) | `Flock_0.1.3_arm64.dmg` | Drag `Flock.app` to `/Applications`. Ad-hoc signed: on first launch, run `xattr -cr /Applications/Flock.app`. |
-| **macOS Intel** (`x86_64`) | `Flock_0.1.3_x86_64.dmg` | Drag `Flock.app` to `/Applications`. Ad-hoc signed: on first launch, run `xattr -cr /Applications/Flock.app`. |
-| **Windows x64** (NSIS Installer) | `Flock_0.1.3_x64-setup.exe` | Recommended Windows installer; resolves paths under `%USERPROFILE%` (`C:\Users\<user>\.config\flock`). |
-| **Windows x64** (MSI Installer) | `Flock_0.1.3_x64_en-US.msi` | Enterprise MSI package. |
+| **macOS Apple Silicon** (M-series, `arm64`) | `Flock_0.1.4_arm64.dmg` | Drag `Flock.app` to `/Applications`. Ad-hoc signed: on first launch, run `xattr -cr /Applications/Flock.app`. |
+| **macOS Intel** (`x86_64`) | `Flock_0.1.4_x86_64.dmg` | Drag `Flock.app` to `/Applications`. Ad-hoc signed: on first launch, run `xattr -cr /Applications/Flock.app`. |
+| **Windows x64** (NSIS Installer) | `Flock_0.1.4_x64-setup.exe` | Recommended Windows installer; resolves paths under `%USERPROFILE%` (`C:\Users\<user>\.config\flock`). |
+| **Windows x64** (MSI Installer) | `Flock_0.1.4_x64_en-US.msi` | Enterprise MSI package. |
 | **Windows x64** (Standalone CLI) | `flock.exe` | Standalone CLI & `flockd` daemon binary. |
 
 Verify checksums with `SHA256SUMS.txt` attached to each release.
@@ -155,8 +155,8 @@ cd ../../apps/flock-desktop && pnpm install && pnpm build
 ./scripts/package-macos-app.sh --target arm64
 ./scripts/package-macos-app.sh --target x86_64
 # Outputs:
-#   dist/Flock_0.1.3_arm64.dmg
-#   dist/Flock_0.1.3_x86_64.dmg
+#   dist/Flock_0.1.4_arm64.dmg
+#   dist/Flock_0.1.4_x86_64.dmg
 ```
 
 ### Package Windows `.exe` / `.msi`
