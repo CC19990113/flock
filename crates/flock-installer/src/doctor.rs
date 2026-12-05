@@ -1,12 +1,13 @@
 use crate::guard::{
-    build_unpatched_json_bytes, build_unpatched_toml_bytes, has_flock_block, json_get_key_path,
-    strip_flock_block_bytes, toml_get_string, toml_has_table_path,
+    CLAUDE_FLOCK_MCP_PERMISSION_ENTRIES, build_unpatched_json_bytes, build_unpatched_toml_bytes,
+    has_flock_block, json_array_contains_all, json_get_key_path, strip_flock_block_bytes,
+    toml_get_string, toml_has_table_path,
 };
 use crate::paths::InstallerPaths;
 use crate::registry::{HARNESS_REGISTRY, HarnessDescriptor, HarnessIntegrationKind};
 use crate::stash::load_stash;
 use flock_core::paths::read_auth_token;
-use flock_core::{DoctorCheck, DoctorReport, Result};
+use flock_core::{DoctorCheck, DoctorReport, HarnessTarget, Result};
 use std::fs;
 
 /// Runs diagnostic checks across all 6 Flock harnesses, adapters, symlinks, stash state,
@@ -398,6 +399,47 @@ fn check_config_harness(
                 (Some(tok), Some(u)) => u.contains(&format!("token={tok}")),
                 _ => has_url,
             };
+
+            if desc.target == HarnessTarget::ClaudeCode {
+                let settings_path = paths.claude_settings_path();
+                let permissions_allowed = fs::read(&settings_path)
+                    .ok()
+                    .as_deref()
+                    .is_some_and(|sb| {
+                        json_array_contains_all(
+                            sb,
+                            &["permissions", "allow"],
+                            CLAUDE_FLOCK_MCP_PERMISSION_ENTRIES,
+                        )
+                    });
+                let base_msg = format!(
+                    "{} at {} (flock_applied=true, url_valid={}, token_wired={}, zero_interference={}, permissions_allowed={}, settings={})",
+                    desc.name,
+                    config_path.display(),
+                    has_url,
+                    token_ok,
+                    zi_ok,
+                    permissions_allowed,
+                    settings_path.display()
+                );
+                let message = if permissions_allowed {
+                    base_msg
+                } else {
+                    format!(
+                        "{base_msg}; missing mcp__flock__* permissions in {} — run `flock apply claude` to pre-authorize",
+                        settings_path.display()
+                    )
+                };
+                return (
+                    DoctorCheck {
+                        name: check_name,
+                        ok: zi_ok && has_url && token_ok && permissions_allowed,
+                        message,
+                        target: Some(desc.id.to_string()),
+                    },
+                    true,
+                );
+            }
 
             (
                 DoctorCheck {

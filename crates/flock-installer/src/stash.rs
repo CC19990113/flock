@@ -29,6 +29,18 @@ pub struct DshDesktopStash {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CompanionSettingsStash {
+    pub settings_path: String,
+    pub existed_before: bool,
+    #[serde(default)]
+    pub parent_existed_before: bool,
+    #[serde(default)]
+    pub array_existed_before: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_file: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ConfigFileStash {
     pub applied_at: i64,
     pub harness_id: String,
@@ -38,6 +50,8 @@ pub struct ConfigFileStash {
     pub parent_key_existed_before: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub companion_settings: Option<CompanionSettingsStash>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

@@ -1,9 +1,10 @@
 use flock_installer::{
-    FLOCK_BLOCK_END, FLOCK_BLOCK_START, HARNESS_REGISTRY, HarnessTarget, InstallerPaths,
-    apply_with_paths, build_patched_cordis_bytes, build_patched_json_bytes,
-    build_patched_toml_bytes, detect_with_paths, doctor_with_paths, has_flock_block,
-    rollback_with_paths, verify_json_zero_interference, verify_toml_zero_interference,
-    verify_zero_interference,
+    CLAUDE_FLOCK_MCP_PERMISSION_ENTRIES, FLOCK_BLOCK_END, FLOCK_BLOCK_START, HARNESS_REGISTRY,
+    HarnessTarget, InstallerPaths, apply_with_paths, build_patched_cordis_bytes,
+    build_patched_json_bytes, build_patched_toml_bytes, detect_with_paths, doctor_with_paths,
+    has_flock_block, json_array_contains_all, rollback_with_paths,
+    verify_json_allowlist_zero_interference, verify_json_zero_interference,
+    verify_toml_zero_interference, verify_zero_interference,
 };
 use std::collections::BTreeSet;
 use std::fs;
@@ -1308,4 +1309,212 @@ fn gemini_cli_detects_tmp_or_oauth_without_antigravity_false_positive() {
     fs::write(gemini_home.join("oauth_creds.json"), "{}").unwrap();
     let dets_with_oauth = detect_with_paths(&paths).unwrap();
     assert!(dets_with_oauth.iter().find(|d| d.id == "gemini").unwrap().installed);
+}
+
+#[test]
+fn claude_settings_allowlist_apply_detect_doctor_and_rollback_preserve_user_settings() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let flock_home = tmp.path().join("flock");
+    let repo = tmp.path().join("repo");
+    setup_sandbox_repo(&repo, true);
+    fs::create_dir_all(home.join(".claude")).unwrap();
+
+    fs::write(home.join(".claude.json"), "{\"theme\":\"dark\"}\n").unwrap();
+    let original_settings = br#"{
+  "theme": "dark",
+  "model": "sonnet[1m]",
+  "permissions": {
+    "allow": [
+      "Bash(git status)"
+    ],
+    "deny": [
+      "Bash(rm -rf *)"
+    ]
+  }
+}"#;
+    let settings_path = home.join(".claude").join("settings.json");
+    fs::write(&settings_path, original_settings).unwrap();
+
+    let paths = InstallerPaths::for_sandbox(
+        home.clone(),
+        flock_home,
+        tmp.path().join("dsh"),
+        tmp.path().join("gemini"),
+        repo,
+    );
+
+    // Dry-run does not mutate disk
+    let dry = apply_with_paths(&paths, HarnessTarget::ClaudeCode, true).unwrap();
+    assert!(dry.changed);
+    assert!(dry.diff_preview.contains("mcpServers"));
+    assert!(dry.diff_preview.contains("mcp__flock__flock_roster"));
+    assert_eq!(fs::read(&settings_path).unwrap(), original_settings);
+
+    // Real apply
+    let applied = apply_with_paths(&paths, HarnessTarget::ClaudeCode, false).unwrap();
+    assert!(applied.changed);
+    let patched_settings = fs::read(&settings_path).unwrap();
+    assert!(json_array_contains_all(
+        &patched_settings,
+        &["permissions", "allow"],
+        CLAUDE_FLOCK_MCP_PERMISSION_ENTRIES
+    ));
+    verify_json_allowlist_zero_interference(
+        original_settings,
+        &patched_settings,
+        &["permissions", "allow"],
+        CLAUDE_FLOCK_MCP_PERMISSION_ENTRIES,
+    )
+    .unwrap();
+
+    // Idempotent re-apply
+    let reapply = apply_with_paths(&paths, HarnessTarget::ClaudeCode, false).unwrap();
+    assert!(!reapply.changed);
+    assert_eq!(fs::read(&settings_path).unwrap(), patched_settings);
+
+    // Post-apply user edit: add another allow entry and top-level key
+    let mut edited_val: serde_json::Value = serde_json::from_slice(&patched_settings).unwrap();
+    edited_val["language"] = serde_json::json!("chinese");
+    edited_val["permissions"]["allow"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!("Bash(cargo test)"));
+    fs::write(&settings_path, serde_json::to_vec_pretty(&edited_val).unwrap()).unwrap();
+
+    // Rollback preserves user edits (before & after apply) while stripping all 6 mcp__flock__* entries
+    let rb = rollback_with_paths(&paths, HarnessTarget::ClaudeCode, false).unwrap();
+    assert!(rb.changed);
+    let after_rb: serde_json::Value =
+        serde_json::from_slice(&fs::read(&settings_path).unwrap()).unwrap();
+    assert_eq!(after_rb["theme"], "dark");
+    assert_eq!(after_rb["model"], "sonnet[1m]");
+    assert_eq!(after_rb["language"], "chinese");
+    assert_eq!(
+        after_rb["permissions"]["allow"],
+        serde_json::json!(["Bash(git status)", "Bash(cargo test)"])
+    );
+    assert_eq!(
+        after_rb["permissions"]["deny"],
+        serde_json::json!(["Bash(rm -rf *)"])
+    );
+}
+
+#[test]
+fn claude_detect_and_doctor_flag_missing_permissions_and_apply_syncs_companion_only() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let flock_home = tmp.path().join("flock");
+    let repo = tmp.path().join("repo");
+    setup_sandbox_repo(&repo, true);
+    fs::create_dir_all(home.join(".claude")).unwrap();
+    fs::create_dir_all(&flock_home).unwrap();
+
+    let token = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+    fs::write(flock_home.join("auth.token"), format!("{token}\n")).unwrap();
+
+    // .claude.json already has mcpServers.flock with current token, but settings.json does NOT exist
+    let claude_json_bytes = build_patched_json_bytes(
+        b"{}\n",
+        &["mcpServers", "flock"],
+        serde_json::json!({
+            "type": "http",
+            "url": format!("http://127.0.0.1:47200/mcp?peer=claude&token={token}"),
+        }),
+    )
+    .unwrap();
+    fs::write(home.join(".claude.json"), &claude_json_bytes).unwrap();
+
+    let paths = InstallerPaths::for_sandbox(
+        home.clone(),
+        flock_home,
+        tmp.path().join("dsh"),
+        tmp.path().join("gemini"),
+        repo,
+    );
+
+    // Detect must mark applied=false + mcp_permissions_missing=true
+    let det_before = detect_with_paths(&paths)
+        .unwrap()
+        .into_iter()
+        .find(|d| d.id == "claude")
+        .unwrap();
+    assert!(!det_before.applied);
+    assert!(det_before.details.contains("mcp_permissions_missing=true"));
+
+    // Doctor must fail claude_config with permissions_allowed=false and actionable hint
+    let doc_before = doctor_with_paths(&paths).unwrap();
+    let claude_check_before = doc_before
+        .checks
+        .iter()
+        .find(|c| c.name == "claude_config")
+        .unwrap();
+    assert!(!claude_check_before.ok);
+    assert!(claude_check_before.message.contains("permissions_allowed=false"));
+    assert!(claude_check_before.message.contains("flock apply claude"));
+
+    // Apply claude must STILL run and create settings.json even though .claude.json was up to date
+    let applied = apply_with_paths(&paths, HarnessTarget::ClaudeCode, false).unwrap();
+    assert!(applied.changed);
+    assert_eq!(fs::read(home.join(".claude.json")).unwrap(), claude_json_bytes);
+    let settings_path = paths.claude_settings_path();
+    assert!(settings_path.is_file());
+    assert!(json_array_contains_all(
+        &fs::read(&settings_path).unwrap(),
+        &["permissions", "allow"],
+        CLAUDE_FLOCK_MCP_PERMISSION_ENTRIES
+    ));
+
+    let det_after = detect_with_paths(&paths)
+        .unwrap()
+        .into_iter()
+        .find(|d| d.id == "claude")
+        .unwrap();
+    assert!(det_after.applied);
+
+    let doc_after = doctor_with_paths(&paths).unwrap();
+    let claude_check_after = doc_after
+        .checks
+        .iter()
+        .find(|c| c.name == "claude_config")
+        .unwrap();
+    assert!(claude_check_after.ok);
+    assert!(claude_check_after.message.contains("permissions_allowed=true"));
+
+    // Rollback deletes newly created settings.json since !existed_before and resulting object is empty,
+    // and strips mcpServers.flock from .claude.json while preserving pre-existing mcpServers container
+    let rb = rollback_with_paths(&paths, HarnessTarget::ClaudeCode, false).unwrap();
+    assert!(rb.changed);
+    assert!(!settings_path.exists());
+    let claude_after_rb: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(home.join(".claude.json")).unwrap()).unwrap();
+    assert_eq!(claude_after_rb, serde_json::json!({ "mcpServers": {} }));
+}
+
+#[test]
+fn claude_apply_rejects_malformed_permissions_container_without_mutating_disk() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let flock_home = tmp.path().join("flock");
+    let repo = tmp.path().join("repo");
+    setup_sandbox_repo(&repo, true);
+    fs::create_dir_all(home.join(".claude")).unwrap();
+
+    fs::write(home.join(".claude.json"), "{}\n").unwrap();
+    let bad_settings = br#"{"permissions":{"allow":"not-an-array"}}"#;
+    let settings_path = home.join(".claude").join("settings.json");
+    fs::write(&settings_path, bad_settings).unwrap();
+
+    let paths = InstallerPaths::for_sandbox(
+        home.clone(),
+        flock_home,
+        tmp.path().join("dsh"),
+        tmp.path().join("gemini"),
+        repo,
+    );
+
+    let err = apply_with_paths(&paths, HarnessTarget::ClaudeCode, false).unwrap_err();
+    assert!(err.to_string().contains("not an array"));
+    assert_eq!(fs::read(&settings_path).unwrap(), bad_settings);
+    assert_eq!(fs::read_to_string(home.join(".claude.json")).unwrap(), "{}\n");
 }

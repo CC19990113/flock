@@ -7,6 +7,16 @@ pub const FLOCK_BLOCK_END: &str = "# <<< flock-managed <<<";
 pub const FLOCK_DSH_PATCH_LINE: &str =
     "- insert: [{ id: dsh-plugin-flock, name: 'dsh-plugin-flock' }]";
 
+/// Canonical Flock MCP tool permission entries registered in Claude Code's `~/.claude/settings.json` (`permissions.allow`).
+pub const CLAUDE_FLOCK_MCP_PERMISSION_ENTRIES: &[&str] = &[
+    "mcp__flock__flock_roster",
+    "mcp__flock__flock_list_sessions",
+    "mcp__flock__flock_sessiongraph",
+    "mcp__flock__flock_send",
+    "mcp__flock__flock_room_history",
+    "mcp__flock__flock_report_status",
+];
+
 /// Returns the canonical 3-line fenced YAML block inserted into `cordis.patch.yml`.
 pub fn canonical_flock_block() -> String {
     format!("{FLOCK_BLOCK_START}\n{FLOCK_DSH_PATCH_LINE}\n{FLOCK_BLOCK_END}\n")
@@ -418,6 +428,390 @@ pub fn build_unpatched_json_bytes(
 
     verify_json_zero_interference(&restored, current_bytes, flock_key_path)?;
     Ok((restored, is_empty))
+}
+
+/// Returns `true` if `bytes` parses as JSON and the array at `array_path` contains every string in `required`.
+pub fn json_array_contains_all(bytes: &[u8], array_path: &[&str], required: &[&str]) -> bool {
+    if array_path.is_empty() {
+        return false;
+    }
+    let Ok(val) = serde_json::from_slice::<JsonValue>(bytes) else {
+        return false;
+    };
+    let Some(arr) = json_get_key_path(&val, array_path).and_then(JsonValue::as_array) else {
+        return false;
+    };
+    required
+        .iter()
+        .all(|req| arr.iter().any(|item| item.as_str() == Some(*req)))
+}
+
+/// Returns `true` if `bytes` parses as JSON and the array at `array_path` contains any string in `entries`.
+pub fn json_array_contains_any(bytes: &[u8], array_path: &[&str], entries: &[&str]) -> bool {
+    if array_path.is_empty() {
+        return false;
+    }
+    let Ok(val) = serde_json::from_slice::<JsonValue>(bytes) else {
+        return false;
+    };
+    let Some(arr) = json_get_key_path(&val, array_path).and_then(JsonValue::as_array) else {
+        return false;
+    };
+    entries
+        .iter()
+        .any(|entry| arr.iter().any(|item| item.as_str() == Some(*entry)))
+}
+
+fn strip_managed_array_entries_with_prune(
+    val: &mut JsonValue,
+    array_path: &[&str],
+    managed_entries: &[&str],
+    prune_empty_array: bool,
+    prune_empty_parents: &[bool],
+) -> bool {
+    if array_path.is_empty() {
+        return false;
+    }
+    let Some(obj) = val.as_object_mut() else {
+        return false;
+    };
+    if array_path.len() == 1 {
+        let key = array_path[0];
+        let Some(JsonValue::Array(arr)) = obj.get_mut(key) else {
+            return false;
+        };
+        let before = arr.len();
+        arr.retain(|item| item.as_str().is_none_or(|s| !managed_entries.contains(&s)));
+        let removed = arr.len() != before;
+        if prune_empty_array && arr.is_empty() {
+            obj.shift_remove(key);
+            return true;
+        }
+        return removed;
+    }
+
+    let Some(child) = obj.get_mut(array_path[0]) else {
+        return false;
+    };
+    let removed = strip_managed_array_entries_with_prune(
+        child,
+        &array_path[1..],
+        managed_entries,
+        prune_empty_array,
+        &prune_empty_parents[1..],
+    );
+    if removed
+        && prune_empty_parents.first().copied().unwrap_or(false)
+        && child.as_object().is_some_and(|m| m.is_empty())
+    {
+        obj.shift_remove(array_path[0]);
+    }
+    removed
+}
+
+/// HARD JSON ALLOWLIST ZERO-INTERFERENCE GUARD:
+/// Strips ONLY `managed_entries` strings from the JSON array at `array_path` in both
+/// `original_bytes` and `proposed_bytes` (pruning newly-created empty `allow`/`permissions`
+/// containers ONLY when absent in `original_bytes`), and asserts strict JSON tree + key-order
+/// equality on every other key, value, and user array entry.
+pub fn verify_json_allowlist_zero_interference(
+    original_bytes: &[u8],
+    proposed_bytes: &[u8],
+    array_path: &[&str],
+    managed_entries: &[&str],
+) -> Result<()> {
+    if array_path.is_empty() {
+        return Err(FlockError::InvalidRequest(
+            "array_path must not be empty".to_string(),
+        ));
+    }
+
+    let mut orig_val = parse_json_object(original_bytes, "original JSON settings")?;
+    let mut prop_val = parse_json_object(proposed_bytes, "proposed JSON settings")?;
+
+    let prune_array_in_prop = json_get_key_path(&orig_val, array_path).is_none();
+    let mut prune_parents_in_prop = Vec::with_capacity(array_path.len());
+    for depth in 1..array_path.len() {
+        let existed_in_orig = json_get_key_path(&orig_val, &array_path[..depth]).is_some();
+        prune_parents_in_prop.push(!existed_in_orig);
+    }
+    prune_parents_in_prop.push(false);
+
+    let no_prune = vec![false; array_path.len()];
+    strip_managed_array_entries_with_prune(
+        &mut orig_val,
+        array_path,
+        managed_entries,
+        false,
+        &no_prune,
+    );
+    strip_managed_array_entries_with_prune(
+        &mut prop_val,
+        array_path,
+        managed_entries,
+        prune_array_in_prop,
+        &prune_parents_in_prop,
+    );
+
+    if !json_strict_eq_preserving_order(&orig_val, &prop_val) {
+        return Err(FlockError::InvalidRequest(format!(
+            "zero-interference guard rejected JSON settings write: non-flock keys, values, key order, or array entries differ outside `{}`",
+            array_path.join(".")
+        )));
+    }
+
+    Ok(())
+}
+
+/// Produces the proposed JSON settings bytes with missing `managed_entries` appended to the array
+/// at `array_path`, preserving existing keys/order and user entries, and validates through
+/// [`verify_json_allowlist_zero_interference`].
+pub fn build_patched_json_allowlist_bytes(
+    original_bytes: &[u8],
+    array_path: &[&str],
+    managed_entries: &[&str],
+) -> Result<Vec<u8>> {
+    if array_path.is_empty() {
+        return Err(FlockError::InvalidRequest(
+            "array_path must not be empty".to_string(),
+        ));
+    }
+
+    let mut val = parse_json_object(original_bytes, "existing JSON settings")?;
+
+    // Byte-exact idempotency: if all managed entries are already present in the array, return untouched.
+    if json_get_key_path(&val, array_path)
+        .and_then(JsonValue::as_array)
+        .is_some_and(|arr| {
+            managed_entries
+                .iter()
+                .all(|req| arr.iter().any(|item| item.as_str() == Some(*req)))
+        })
+    {
+        return Ok(original_bytes.to_vec());
+    }
+
+    let mut cur = &mut val;
+    for &seg in &array_path[..array_path.len() - 1] {
+        let obj = cur.as_object_mut().ok_or_else(|| {
+            FlockError::InvalidRequest(format!(
+                "JSON settings parent `{seg}` is not an object"
+            ))
+        })?;
+        if !obj.contains_key(seg) {
+            obj.insert(seg.to_string(), JsonValue::Object(Map::new()));
+        }
+        cur = obj.get_mut(seg).ok_or_else(|| {
+            FlockError::Internal(format!("failed to navigate JSON segment `{seg}`"))
+        })?;
+        if !cur.is_object() {
+            return Err(FlockError::InvalidRequest(format!(
+                "JSON settings key `{seg}` exists but is not an object; refusing to overwrite"
+            )));
+        }
+    }
+
+    let leaf = array_path[array_path.len() - 1];
+    let leaf_parent = cur.as_object_mut().ok_or_else(|| {
+        FlockError::InvalidRequest(format!(
+            "JSON settings parent for `{leaf}` is not an object"
+        ))
+    })?;
+    if !leaf_parent.contains_key(leaf) {
+        leaf_parent.insert(leaf.to_string(), JsonValue::Array(Vec::new()));
+    }
+    let arr = leaf_parent
+        .get_mut(leaf)
+        .and_then(JsonValue::as_array_mut)
+        .ok_or_else(|| {
+            FlockError::InvalidRequest(format!(
+                "JSON settings key `{leaf}` exists but is not an array; refusing to overwrite"
+            ))
+        })?;
+
+    for &entry in managed_entries {
+        if !arr.iter().any(|item| item.as_str() == Some(entry)) {
+            arr.push(JsonValue::String(entry.to_string()));
+        }
+    }
+
+    let mut proposed = serde_json::to_vec_pretty(&val)?;
+    proposed.push(b'\n');
+
+    verify_json_allowlist_zero_interference(original_bytes, &proposed, array_path, managed_entries)?;
+    Ok(proposed)
+}
+
+/// Removes ONLY `managed_entries` from the JSON array at `array_path` in `current_bytes`,
+/// preserving all user entries, keys, and order, returning `(restored_bytes, is_empty_object)`.
+pub fn build_unpatched_json_allowlist_bytes(
+    current_bytes: &[u8],
+    array_path: &[&str],
+    managed_entries: &[&str],
+    prune_empty_array: bool,
+    prune_empty_parent: bool,
+) -> Result<(Vec<u8>, bool)> {
+    if array_path.is_empty() {
+        return Err(FlockError::InvalidRequest(
+            "array_path must not be empty".to_string(),
+        ));
+    }
+
+    let mut val = parse_json_object(current_bytes, "current JSON settings")?;
+    let Some(existing_arr) = json_get_key_path(&val, array_path).and_then(JsonValue::as_array)
+    else {
+        let is_empty = val.as_object().is_some_and(|m| m.is_empty());
+        return Ok((current_bytes.to_vec(), is_empty));
+    };
+
+    let has_managed = managed_entries
+        .iter()
+        .any(|entry| existing_arr.iter().any(|item| item.as_str() == Some(*entry)));
+    if !has_managed {
+        let is_empty = val.as_object().is_some_and(|m| m.is_empty());
+        return Ok((current_bytes.to_vec(), is_empty));
+    }
+
+    let mut prune_parents = vec![prune_empty_parent; array_path.len()];
+    if let Some(last) = prune_parents.last_mut() {
+        *last = false;
+    }
+    strip_managed_array_entries_with_prune(
+        &mut val,
+        array_path,
+        managed_entries,
+        prune_empty_array,
+        &prune_parents,
+    );
+
+    let is_empty = val.as_object().is_some_and(|m| m.is_empty());
+    let mut restored = serde_json::to_vec_pretty(&val)?;
+    restored.push(b'\n');
+
+    verify_json_allowlist_zero_interference(&restored, current_bytes, array_path, managed_entries)?;
+    Ok((restored, is_empty))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allowlist_helpers_patch_unpatch_idempotency_and_zero_interference() {
+        let original = br#"{
+  "theme": "dark",
+  "model": "sonnet[1m]",
+  "permissions": {
+    "allow": [
+      "Bash(git status)",
+      "mcp__flock__flock_send"
+    ],
+    "deny": ["Bash(rm -rf *)"]
+  }
+}"#;
+        assert!(json_array_contains_any(
+            original,
+            &["permissions", "allow"],
+            CLAUDE_FLOCK_MCP_PERMISSION_ENTRIES
+        ));
+        assert!(!json_array_contains_all(
+            original,
+            &["permissions", "allow"],
+            CLAUDE_FLOCK_MCP_PERMISSION_ENTRIES
+        ));
+
+        let patched = build_patched_json_allowlist_bytes(
+            original,
+            &["permissions", "allow"],
+            CLAUDE_FLOCK_MCP_PERMISSION_ENTRIES,
+        )
+        .unwrap();
+        assert!(json_array_contains_all(
+            &patched,
+            &["permissions", "allow"],
+            CLAUDE_FLOCK_MCP_PERMISSION_ENTRIES
+        ));
+
+        // Preserves user entries and exact order before appending missing Flock entries
+        let val: JsonValue = serde_json::from_slice(&patched).unwrap();
+        let allow = val["permissions"]["allow"].as_array().unwrap();
+        assert_eq!(allow[0], "Bash(git status)");
+        assert_eq!(allow[1], "mcp__flock__flock_send");
+        assert_eq!(allow.len(), 7);
+        assert_eq!(val["permissions"]["deny"][0], "Bash(rm -rf *)");
+        assert_eq!(val["theme"], "dark");
+        assert_eq!(val["model"], "sonnet[1m]");
+
+        // Byte-exact idempotency
+        let repatched = build_patched_json_allowlist_bytes(
+            &patched,
+            &["permissions", "allow"],
+            CLAUDE_FLOCK_MCP_PERMISSION_ENTRIES,
+        )
+        .unwrap();
+        assert_eq!(repatched, patched);
+
+        // Unpatch removes only managed entries and preserves user entries
+        let (unpatched, is_empty) = build_unpatched_json_allowlist_bytes(
+            &patched,
+            &["permissions", "allow"],
+            CLAUDE_FLOCK_MCP_PERMISSION_ENTRIES,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(!is_empty);
+        let unpatched_val: JsonValue = serde_json::from_slice(&unpatched).unwrap();
+        assert_eq!(
+            unpatched_val["permissions"]["allow"],
+            serde_json::json!(["Bash(git status)"])
+        );
+
+        // Guard rejects tampered theme, extra unmanaged allow entry, or key reordering
+        let tampered_theme = String::from_utf8(patched.clone())
+            .unwrap()
+            .replace("\"dark\"", "\"light\"");
+        assert!(
+            verify_json_allowlist_zero_interference(
+                original,
+                tampered_theme.as_bytes(),
+                &["permissions", "allow"],
+                CLAUDE_FLOCK_MCP_PERMISSION_ENTRIES
+            )
+            .is_err()
+        );
+
+        let tampered_allow = String::from_utf8(patched.clone())
+            .unwrap()
+            .replace("\"mcp__flock__flock_roster\"", "\"Bash(*)\"");
+        assert!(
+            verify_json_allowlist_zero_interference(
+                original,
+                tampered_allow.as_bytes(),
+                &["permissions", "allow"],
+                CLAUDE_FLOCK_MCP_PERMISSION_ENTRIES
+            )
+            .is_err()
+        );
+
+        // Refuses non-object permissions or non-array allow
+        assert!(
+            build_patched_json_allowlist_bytes(
+                br#"{"permissions":"bad"}"#,
+                &["permissions", "allow"],
+                CLAUDE_FLOCK_MCP_PERMISSION_ENTRIES
+            )
+            .is_err()
+        );
+        assert!(
+            build_patched_json_allowlist_bytes(
+                br#"{"permissions":{"allow":"bad"}}"#,
+                &["permissions", "allow"],
+                CLAUDE_FLOCK_MCP_PERMISSION_ENTRIES
+            )
+            .is_err()
+        );
+    }
 }
 
 // ============================================================================

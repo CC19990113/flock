@@ -1,4 +1,7 @@
-use crate::guard::{has_flock_block, json_has_key_path, toml_has_table_path};
+use crate::guard::{
+    CLAUDE_FLOCK_MCP_PERMISSION_ENTRIES, has_flock_block, json_array_contains_all,
+    json_has_key_path, toml_has_table_path,
+};
 use crate::paths::InstallerPaths;
 use crate::registry::{HARNESS_REGISTRY, HarnessDescriptor, HarnessIntegrationKind};
 use flock_core::paths::read_auth_token;
@@ -160,13 +163,28 @@ where
         || raw_bytes
             .as_deref()
             .is_some_and(|bytes| config_has_current_token(paths, bytes));
-    let applied = entry_present && token_synced;
+    let permissions_synced = if desc.target == HarnessTarget::ClaudeCode {
+        fs::read(paths.claude_settings_path())
+            .ok()
+            .as_deref()
+            .is_some_and(|bytes| {
+                json_array_contains_all(
+                    bytes,
+                    &["permissions", "allow"],
+                    CLAUDE_FLOCK_MCP_PERMISSION_ENTRIES,
+                )
+            })
+    } else {
+        true
+    };
+    let applied = entry_present && token_synced && permissions_synced;
 
     let details = format_config_details(
         &config_path,
         config_exists,
         applied,
         entry_present && !token_synced,
+        entry_present && !permissions_synced,
         bin_path.as_deref(),
     );
 
@@ -193,6 +211,7 @@ fn format_config_details(
     config_exists: bool,
     applied: bool,
     token_stale: bool,
+    mcp_permissions_missing: bool,
     bin_path: Option<&Path>,
 ) -> String {
     let mut parts = vec![format!(
@@ -203,6 +222,9 @@ fn format_config_details(
     )];
     if token_stale {
         parts.push("token_stale=true".to_string());
+    }
+    if mcp_permissions_missing {
+        parts.push("mcp_permissions_missing=true".to_string());
     }
     if let Some(bin) = bin_path {
         parts.push(format!("bin={}", bin.display()));

@@ -1,15 +1,17 @@
 use crate::detect::detect_with_paths;
 use crate::guard::{
-    build_patched_cordis_bytes, build_patched_json_bytes, build_patched_toml_bytes,
-    build_unpatched_cordis_bytes, build_unpatched_json_bytes, build_unpatched_toml_bytes,
-    format_diff_preview, has_flock_block, json_has_key_path, toml_has_table_path,
+    CLAUDE_FLOCK_MCP_PERMISSION_ENTRIES, build_patched_cordis_bytes,
+    build_patched_json_allowlist_bytes, build_patched_json_bytes, build_patched_toml_bytes,
+    build_unpatched_cordis_bytes, build_unpatched_json_allowlist_bytes, build_unpatched_json_bytes,
+    build_unpatched_toml_bytes, format_diff_preview, has_flock_block, json_array_contains_any,
+    json_has_key_path, toml_has_table_path, verify_json_allowlist_zero_interference,
     verify_json_zero_interference, verify_toml_zero_interference, verify_zero_interference,
 };
 use crate::paths::InstallerPaths;
 use crate::registry::{HARNESS_REGISTRY, HarnessDescriptor, HarnessIntegrationKind};
 use crate::stash::{
-    AntigravityStash, ConfigFileStash, DshDesktopStash, allocate_backup_dir, atomic_write_bytes,
-    load_stash, save_stash,
+    AntigravityStash, CompanionSettingsStash, ConfigFileStash, DshDesktopStash,
+    allocate_backup_dir, atomic_write_bytes, load_stash, save_stash,
 };
 use flock_core::paths::{load_or_create_auth_token, now_unix_secs, read_auth_token};
 use flock_core::{ApplyResult, FlockError, HarnessTarget, Result};
@@ -187,6 +189,54 @@ fn combine_results(
     }
 }
 
+struct ClaudeCompanionApplyPlan {
+    settings_path: PathBuf,
+    existed_before: bool,
+    parent_existed_before: bool,
+    array_existed_before: bool,
+    original_bytes: Vec<u8>,
+    proposed_bytes: Vec<u8>,
+    changed: bool,
+}
+
+fn prepare_claude_companion_apply(paths: &InstallerPaths) -> Result<ClaudeCompanionApplyPlan> {
+    let settings_path = paths.claude_settings_path();
+    let existed_before = settings_path.is_file();
+    let original_bytes = if existed_before {
+        fs::read(&settings_path)?
+    } else {
+        Vec::new()
+    };
+    let parent_existed_before =
+        existed_before && json_has_key_path(&original_bytes, &["permissions"]);
+    let array_existed_before =
+        existed_before && json_has_key_path(&original_bytes, &["permissions", "allow"]);
+    let proposed_bytes = build_patched_json_allowlist_bytes(
+        &original_bytes,
+        &["permissions", "allow"],
+        CLAUDE_FLOCK_MCP_PERMISSION_ENTRIES,
+    )?;
+    let changed = !(existed_before && proposed_bytes == original_bytes);
+    Ok(ClaudeCompanionApplyPlan {
+        settings_path,
+        existed_before,
+        parent_existed_before,
+        array_existed_before,
+        original_bytes,
+        proposed_bytes,
+        changed,
+    })
+}
+
+fn join_non_empty_diffs(parts: &[String]) -> String {
+    parts
+        .iter()
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn apply_config_harness(
     paths: &InstallerPaths,
     desc: &HarnessDescriptor,
@@ -248,7 +298,15 @@ fn apply_config_harness(
         }
     };
 
-    if existed_before && proposed_bytes == original_bytes {
+    let config_changed = !(existed_before && proposed_bytes == original_bytes);
+    let companion = if desc.target == HarnessTarget::ClaudeCode {
+        Some(prepare_claude_companion_apply(paths)?)
+    } else {
+        None
+    };
+    let companion_changed = companion.as_ref().is_some_and(|c| c.changed);
+
+    if !config_changed && !companion_changed {
         return Ok(ApplyResult {
             target: desc.target,
             dry_run,
@@ -264,9 +322,34 @@ fn apply_config_harness(
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or(desc.id);
-    let diff_preview = format_diff_preview(label, &original_bytes, &proposed_bytes);
+    let config_diff = if config_changed {
+        format_diff_preview(label, &original_bytes, &proposed_bytes)
+    } else {
+        String::new()
+    };
+    let companion_diff = companion
+        .as_ref()
+        .filter(|c| c.changed)
+        .map(|c| format_diff_preview("settings.json", &c.original_bytes, &c.proposed_bytes))
+        .unwrap_or_default();
+    let diff_preview = join_non_empty_diffs(&[config_diff, companion_diff]);
 
     if dry_run {
+        let msg = match (&companion, config_changed, companion_changed) {
+            (Some(c), true, true) => format!(
+                "Dry-run: would register Flock MCP server in {} and allow mcp__flock__* tools in {}",
+                config_path.display(),
+                c.settings_path.display()
+            ),
+            (Some(c), false, true) => format!(
+                "Dry-run: would allow mcp__flock__* tools in {}",
+                c.settings_path.display()
+            ),
+            _ => format!(
+                "Dry-run: would register Flock MCP server in {}",
+                config_path.display()
+            ),
+        };
         return Ok(ApplyResult {
             target: desc.target,
             dry_run: true,
@@ -274,22 +357,31 @@ fn apply_config_harness(
             diff_preview,
             backup_path: None,
             needs_restart: false,
-            message: format!(
-                "Dry-run: would register Flock MCP server in {}",
-                config_path.display()
-            ),
+            message: msg,
         });
     }
 
     // Re-verify Zero-Interference immediately before any disk write.
-    match desc.integration {
-        HarnessIntegrationKind::JsonMcpConfig { key_path, .. } => {
-            verify_json_zero_interference(&original_bytes, &proposed_bytes, key_path)?;
+    if config_changed {
+        match desc.integration {
+            HarnessIntegrationKind::JsonMcpConfig { key_path, .. } => {
+                verify_json_zero_interference(&original_bytes, &proposed_bytes, key_path)?;
+            }
+            HarnessIntegrationKind::TomlMcpConfig { table_path, .. } => {
+                verify_toml_zero_interference(&original_bytes, &proposed_bytes, table_path)?;
+            }
+            _ => {}
         }
-        HarnessIntegrationKind::TomlMcpConfig { table_path, .. } => {
-            verify_toml_zero_interference(&original_bytes, &proposed_bytes, table_path)?;
-        }
-        _ => {}
+    }
+    if let Some(ref c) = companion
+        && c.changed
+    {
+        verify_json_allowlist_zero_interference(
+            &c.original_bytes,
+            &c.proposed_bytes,
+            &["permissions", "allow"],
+            CLAUDE_FLOCK_MCP_PERMISSION_ENTRIES,
+        )?;
     }
 
     let backup_root = match shared_backup {
@@ -298,25 +390,42 @@ fn apply_config_harness(
     };
 
     let mut current_backup_file: Option<String> = None;
-    if existed_before {
-        let backup_file = backup_root.join(format!("{}-{label}", desc.id));
-        atomic_write_bytes(&backup_file, &original_bytes, Some(&config_path))?;
-        current_backup_file = Some(backup_file.display().to_string());
+    if config_changed {
+        if existed_before {
+            let backup_file = backup_root.join(format!("{}-{label}", desc.id));
+            atomic_write_bytes(&backup_file, &original_bytes, Some(&config_path))?;
+            current_backup_file = Some(backup_file.display().to_string());
+        }
+        atomic_write_bytes(
+            &config_path,
+            &proposed_bytes,
+            existed_before.then_some(config_path.as_path()),
+        )?;
     }
 
-    atomic_write_bytes(
-        &config_path,
-        &proposed_bytes,
-        existed_before.then_some(config_path.as_path()),
-    )?;
+    let mut current_settings_backup_file: Option<String> = None;
+    if let Some(ref c) = companion
+        && c.changed
+    {
+        if c.existed_before {
+            let backup_file = backup_root.join("claude-settings.json");
+            atomic_write_bytes(&backup_file, &c.original_bytes, Some(&c.settings_path))?;
+            current_settings_backup_file = Some(backup_file.display().to_string());
+        }
+        atomic_write_bytes(
+            &c.settings_path,
+            &c.proposed_bytes,
+            c.existed_before.then_some(c.settings_path.as_path()),
+        )?;
+    }
 
     let mut stash = load_stash(paths)?;
     let prev = stash.config_harnesses.get(desc.id).cloned();
-    let (orig_existed, orig_parent_existed, orig_backup_file) = match prev {
+    let (orig_existed, orig_parent_existed, orig_backup_file) = match &prev {
         Some(p) => (
             p.existed_before,
             p.parent_key_existed_before,
-            p.backup_file.or(current_backup_file.clone()),
+            p.backup_file.clone().or(current_backup_file.clone()),
         ),
         None => (
             existed_before,
@@ -324,6 +433,29 @@ fn apply_config_harness(
             current_backup_file.clone(),
         ),
     };
+
+    let companion_stash = companion.map(|c| {
+        if let Some(prev_c) = prev.as_ref().and_then(|p| p.companion_settings.as_ref()) {
+            CompanionSettingsStash {
+                settings_path: prev_c.settings_path.clone(),
+                existed_before: prev_c.existed_before,
+                parent_existed_before: prev_c.parent_existed_before,
+                array_existed_before: prev_c.array_existed_before,
+                backup_file: prev_c
+                    .backup_file
+                    .clone()
+                    .or(current_settings_backup_file.clone()),
+            }
+        } else {
+            CompanionSettingsStash {
+                settings_path: c.settings_path.display().to_string(),
+                existed_before: c.existed_before,
+                parent_existed_before: c.parent_existed_before,
+                array_existed_before: c.array_existed_before,
+                backup_file: current_settings_backup_file.clone(),
+            }
+        }
+    });
 
     stash.version = stash.version.max(2);
     stash.config_harnesses.insert(
@@ -335,29 +467,168 @@ fn apply_config_harness(
             existed_before: orig_existed,
             parent_key_existed_before: orig_parent_existed,
             backup_file: orig_backup_file,
+            companion_settings: companion_stash,
         },
     );
     save_stash(paths, &stash)?;
     cleanup_empty_dir(&backup_root);
+
+    let msg = match (config_changed, companion_changed) {
+        (true, true) => format!(
+            "Registered Flock MCP server for {} in {} and allowed mcp__flock__* tools in {}.",
+            desc.name,
+            config_path.display(),
+            paths.claude_settings_path().display()
+        ),
+        (false, true) => format!(
+            "Allowed mcp__flock__* tools for {} in {}.",
+            desc.name,
+            paths.claude_settings_path().display()
+        ),
+        _ => format!(
+            "Registered Flock MCP server for {} in {}.",
+            desc.name,
+            config_path.display()
+        ),
+    };
 
     Ok(ApplyResult {
         target: desc.target,
         dry_run: false,
         changed: true,
         diff_preview,
-        backup_path: current_backup_file,
+        backup_path: current_backup_file.or(current_settings_backup_file),
         needs_restart: false,
-        message: format!(
-            "Registered Flock MCP server for {} in {}.",
-            desc.name,
-            config_path.display()
-        ),
+        message: msg,
     })
 }
 
 enum RollbackPlan {
     DeleteFile,
     WriteBytes { bytes: Vec<u8>, restored_from_backup: bool },
+}
+
+fn plan_description(
+    plan: &Option<RollbackPlan>,
+    path: &Path,
+    label: &str,
+    current_bytes: &[u8],
+    entry_label: &str,
+) -> (bool, String, &'static str) {
+    match plan {
+        None => (false, String::new(), "no changes needed"),
+        Some(RollbackPlan::DeleteFile) => (
+            true,
+            format!(
+                "--- {}\n+++ /dev/null\n{}",
+                path.display(),
+                format_diff_preview(label, current_bytes, b"")
+            ),
+            "removed newly created config file",
+        ),
+        Some(RollbackPlan::WriteBytes {
+            bytes,
+            restored_from_backup,
+        }) => {
+            let changed = bytes != current_bytes;
+            let diff = format_diff_preview(label, current_bytes, bytes);
+            let msg = if *restored_from_backup {
+                "restored byte-exact pre-Flock backup"
+            } else if entry_label == "allowlist" {
+                "removed Flock mcp__flock__* allow entries while preserving user settings"
+            } else {
+                "removed Flock MCP entry while preserving post-apply user edits"
+            };
+            (changed, diff, msg)
+        }
+    }
+}
+
+fn execute_rollback_plan(
+    plan: &Option<RollbackPlan>,
+    path: &Path,
+    current_bytes: &[u8],
+) -> Result<()> {
+    match plan {
+        None => Ok(()),
+        Some(RollbackPlan::DeleteFile) => {
+            if path.exists() {
+                fs::remove_file(path)?;
+            }
+            Ok(())
+        }
+        Some(RollbackPlan::WriteBytes { bytes, .. }) => {
+            if bytes != current_bytes {
+                atomic_write_bytes(path, bytes, Some(path))?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn plan_claude_companion_rollback(
+    paths: &InstallerPaths,
+    companion_stashed: Option<&CompanionSettingsStash>,
+) -> Result<(PathBuf, bool, Vec<u8>, Option<RollbackPlan>)> {
+    let settings_path = companion_stashed
+        .map(|c| PathBuf::from(&c.settings_path))
+        .unwrap_or_else(|| paths.claude_settings_path());
+    let settings_exists = settings_path.is_file();
+    let current_bytes = if settings_exists {
+        fs::read(&settings_path)?
+    } else {
+        Vec::new()
+    };
+    let has_entries = settings_exists
+        && json_array_contains_any(
+            &current_bytes,
+            &["permissions", "allow"],
+            CLAUDE_FLOCK_MCP_PERMISSION_ENTRIES,
+        );
+    if !settings_exists || !has_entries {
+        return Ok((settings_path, settings_exists, current_bytes, None));
+    }
+
+    let prune_empty_array = companion_stashed
+        .map(|c| !c.array_existed_before)
+        .unwrap_or(true);
+    let prune_empty_parent = companion_stashed
+        .map(|c| !c.parent_existed_before)
+        .unwrap_or(true);
+    let (stripped_bytes, stripped_is_empty) = build_unpatched_json_allowlist_bytes(
+        &current_bytes,
+        &["permissions", "allow"],
+        CLAUDE_FLOCK_MCP_PERMISSION_ENTRIES,
+        prune_empty_array,
+        prune_empty_parent,
+    )?;
+
+    let plan = if companion_stashed.is_some_and(|c| !c.existed_before) && stripped_is_empty {
+        Some(RollbackPlan::DeleteFile)
+    } else if let Some(c) = companion_stashed
+        && c.existed_before
+        && let Some(ref backup_path_str) = c.backup_file
+        && let Ok(backup_bytes) = fs::read(backup_path_str)
+        && verify_json_allowlist_zero_interference(
+            &backup_bytes,
+            &current_bytes,
+            &["permissions", "allow"],
+            CLAUDE_FLOCK_MCP_PERMISSION_ENTRIES,
+        )
+        .is_ok()
+    {
+        Some(RollbackPlan::WriteBytes {
+            bytes: backup_bytes,
+            restored_from_backup: true,
+        })
+    } else {
+        Some(RollbackPlan::WriteBytes {
+            bytes: stripped_bytes,
+            restored_from_backup: false,
+        })
+    };
+
+    Ok((settings_path, settings_exists, current_bytes, plan))
 }
 
 fn rollback_config_harness(
@@ -395,7 +666,17 @@ fn rollback_config_harness(
             _ => false,
         };
 
-    if !has_entry && stashed.is_none() {
+    let companion = if desc.target == HarnessTarget::ClaudeCode {
+        Some(plan_claude_companion_rollback(
+            paths,
+            stashed.as_ref().and_then(|s| s.companion_settings.as_ref()),
+        )?)
+    } else {
+        None
+    };
+    let companion_has_plan = companion.as_ref().is_some_and(|(_, _, _, p)| p.is_some());
+
+    if !has_entry && !companion_has_plan && stashed.is_none() {
         return Ok(ApplyResult {
             target: desc.target,
             dry_run,
@@ -462,30 +743,25 @@ fn rollback_config_harness(
         .and_then(|s| s.to_str())
         .unwrap_or(desc.id);
 
-    let (changed, diff_preview, action_desc) = match &plan {
-        None => (false, String::new(), "cleared stale stash metadata"),
-        Some(RollbackPlan::DeleteFile) => (
-            true,
-            format!(
-                "--- {}\n+++ /dev/null\n{}",
-                config_path.display(),
-                format_diff_preview(label, &current_bytes, b"")
-            ),
-            "removed newly created config file",
-        ),
-        Some(RollbackPlan::WriteBytes {
-            bytes,
-            restored_from_backup,
-        }) => {
-            let changed = bytes != &current_bytes;
-            let diff = format_diff_preview(label, &current_bytes, bytes);
-            let msg = if *restored_from_backup {
-                "restored byte-exact pre-Flock backup"
-            } else {
-                "removed Flock MCP entry while preserving post-apply user edits"
-            };
-            (changed, diff, msg)
+    let (primary_changed, primary_diff, primary_action_desc) =
+        plan_description(&plan, &config_path, label, &current_bytes, "mcp");
+    let (settings_changed, settings_diff, settings_action_desc) = match &companion {
+        Some((spath, _, scurrent, splan)) => {
+            plan_description(splan, spath, "settings.json", scurrent, "allowlist")
         }
+        None => (false, String::new(), "no changes needed"),
+    };
+
+    let changed = primary_changed || settings_changed;
+    let diff_preview = join_non_empty_diffs(&[primary_diff, settings_diff]);
+    let action_desc = if primary_changed && settings_changed {
+        format!("{primary_action_desc}; settings.json: {settings_action_desc}")
+    } else if primary_changed {
+        primary_action_desc.to_string()
+    } else if settings_changed {
+        format!("settings.json: {settings_action_desc}")
+    } else {
+        "cleared stale stash metadata".to_string()
     };
 
     if dry_run {
@@ -509,24 +785,25 @@ fn rollback_config_harness(
         None => allocate_backup_dir(paths)?,
     };
     let mut rollback_backup = None;
-    if changed && file_exists {
+    if primary_changed && file_exists {
         let pre_rb = backup_root.join(format!("{}-{label}.pre-rollback", desc.id));
         atomic_write_bytes(&pre_rb, &current_bytes, Some(&config_path))?;
         rollback_backup = Some(pre_rb.display().to_string());
     }
+    if settings_changed
+        && let Some((ref spath, sexists, ref scurrent, _)) = companion
+        && sexists
+    {
+        let pre_rb = backup_root.join("claude-settings.json.pre-rollback");
+        atomic_write_bytes(&pre_rb, scurrent, Some(spath))?;
+        if rollback_backup.is_none() {
+            rollback_backup = Some(pre_rb.display().to_string());
+        }
+    }
 
-    match plan {
-        None => {}
-        Some(RollbackPlan::DeleteFile) => {
-            if config_path.exists() {
-                fs::remove_file(&config_path)?;
-            }
-        }
-        Some(RollbackPlan::WriteBytes { bytes, .. }) => {
-            if bytes != current_bytes {
-                atomic_write_bytes(&config_path, &bytes, Some(&config_path))?;
-            }
-        }
+    execute_rollback_plan(&plan, &config_path, &current_bytes)?;
+    if let Some((ref spath, _, ref scurrent, ref splan)) = companion {
+        execute_rollback_plan(splan, spath, scurrent)?;
     }
 
     stash.config_harnesses.remove(desc.id);

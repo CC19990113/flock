@@ -165,6 +165,10 @@ impl InstallerPaths {
             .unwrap_or_else(|| self.home_dir.join(".claude"))
     }
 
+    pub fn claude_settings_path(&self) -> PathBuf {
+        self.claude_dir().join("settings.json")
+    }
+
     pub fn claude_config_path(&self) -> PathBuf {
         if let Some(dir) = &self.claude_config_dir {
             return dir.join(".claude.json");
