@@ -6,8 +6,8 @@ use crate::state::HubState;
 use flock_core::{
     now_unix_ms, now_unix_secs, ChatMessage, DeliveryRecord, DeliveryStatus, FlockError,
     HarnessKind, PeerEndpoint, PeerProfile, Result, RunState, SendMessageRequest,
-    SendMessageResponse, SessionRef, SessionStrategy, StreamDeltaPayload, TargetRoute, WsUiEvent,
-    DEFAULT_MAX_AUTONOMOUS_HOPS,
+    SendMessageResponse, SessionFilter, SessionRef, SessionStrategy, StreamDeltaPayload,
+    TargetRoute, WsUiEvent, DEFAULT_MAX_AUTONOMOUS_HOPS,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
@@ -260,6 +260,8 @@ pub async fn validate_and_enqueue(
             &target.session_strategy,
             &room.id,
             req.reply_to.as_deref(),
+            &from_peer,
+            req.from_session.as_deref(),
         )
         .await?;
 
@@ -367,12 +369,90 @@ pub async fn validate_and_enqueue(
     })
 }
 
+fn is_new_session_key(session_key: &str) -> bool {
+    session_key == "__new__" || session_key.starts_with("__new__:")
+}
+
+fn normalize_workspace_for_compare(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        let mut s = trimmed.replace('/', "\\");
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            s = rest.to_string();
+        }
+        while s.len() > 3 && s.ends_with('\\') {
+            s.pop();
+        }
+        if s.len() == 2 && s.as_bytes()[1] == b':' {
+            s.push('\\');
+        }
+        Some(s.to_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        let mut s = trimmed.to_string();
+        while s.len() > 1 && s.ends_with('/') {
+            s.pop();
+        }
+        Some(s)
+    }
+}
+
+fn workspaces_match(a: &str, b: &str) -> bool {
+    match (
+        normalize_workspace_for_compare(a),
+        normalize_workspace_for_compare(b),
+    ) {
+        (Some(na), Some(nb)) => na == nb,
+        _ => false,
+    }
+}
+
+async fn resolve_caller_workspace(
+    state: &Arc<HubState>,
+    from_peer: &str,
+    from_session: Option<&str>,
+) -> Option<String> {
+    if from_peer == "human" {
+        return None;
+    }
+    let sid = from_session.map(str::trim).filter(|s| !s.is_empty())?;
+    state.resolve_session_workspace(from_peer, sid).await
+}
+
+async fn resolve_new_cli_cwd(
+    state: &Arc<HubState>,
+    explicit_cwd: Option<&str>,
+    from_peer: &str,
+    from_session: Option<&str>,
+) -> Option<String> {
+    if let Some(dir) = explicit_cwd.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(dir.to_string());
+    }
+    if let Some(caller_wp) = resolve_caller_workspace(state, from_peer, from_session).await {
+        if std::path::Path::new(&caller_wp).is_dir() {
+            return Some(caller_wp);
+        }
+    }
+    let home = flock_core::user_home_dir();
+    if home.is_dir() {
+        return Some(home.to_string_lossy().into_owned());
+    }
+    None
+}
+
 async fn resolve_initial_session(
     state: &Arc<HubState>,
     peer: &PeerProfile,
     strategy: &SessionStrategy,
     room_id: &str,
     reply_to: Option<&str>,
+    from_peer: &str,
+    from_session: Option<&str>,
 ) -> Result<Option<String>> {
     match strategy {
         SessionStrategy::Existing { session_id } => Ok(Some(session_id.clone())),
@@ -425,6 +505,36 @@ async fn resolve_initial_session(
                     .await
                 {
                     return Ok(Some(sid));
+                }
+            }
+
+            // 3c. For non-Codex CLI peers (e.g. Claude Code, OpenCode, Gemini CLI), when no
+            // room-local affinity exists yet, align with the caller's workspace instead of
+            // hijacking an unrelated repository's idle session.
+            if is_cli_harness(peer.harness_kind) && peer.harness_kind != HarnessKind::Codex {
+                if let Some(caller_wp) =
+                    resolve_caller_workspace(state, from_peer, from_session).await
+                {
+                    let cli_sessions = state
+                        .list_sessions_filtered_for_peer(
+                            &peer.id,
+                            &SessionFilter {
+                                limit: Some(200),
+                                ..Default::default()
+                            },
+                        )
+                        .await?;
+                    if let Some(matched) = cli_sessions.iter().find(|s| {
+                        s.run_state == RunState::Idle
+                            && s.workspace_path
+                                .as_deref()
+                                .is_some_and(|wp| workspaces_match(wp, &caller_wp))
+                    }) {
+                        return Ok(Some(matched.session_id.clone()));
+                    }
+                    if peer.permissions.allow_new_session {
+                        return Ok(None);
+                    }
                 }
             }
 
@@ -539,18 +649,21 @@ pub async fn run_queue_tick(state: &Arc<HubState>) -> Result<Option<Instant>> {
         }
         if d.target_session.is_none() && matches!(d.session_strategy, SessionStrategy::Auto) {
             if let Ok(Some(peer)) = state.store.get_peer(&d.target_peer) {
-                let reply_to = state
-                    .store
-                    .get_message(&d.message_id)
-                    .ok()
-                    .flatten()
-                    .and_then(|m| m.reply_to);
+                let msg = state.store.get_message(&d.message_id).ok().flatten();
+                let reply_to = msg.as_ref().and_then(|m| m.reply_to.as_deref());
+                let from_peer = msg
+                    .as_ref()
+                    .map(|m| m.from_peer.as_str())
+                    .unwrap_or(d.from_peer.as_str());
+                let from_session = msg.as_ref().and_then(|m| m.from_session.as_deref());
                 if let Ok(Some(resolved)) = resolve_initial_session(
                     state,
                     &peer,
                     &d.session_strategy,
                     &d.room_id,
-                    reply_to.as_deref(),
+                    reply_to,
+                    from_peer,
+                    from_session,
                 )
                 .await
                 {
@@ -573,7 +686,7 @@ pub async fn run_queue_tick(state: &Arc<HubState>) -> Result<Option<Instant>> {
         let session_key = d
             .target_session
             .clone()
-            .unwrap_or_else(|| "__new__".to_string());
+            .unwrap_or_else(|| format!("__new__:{}", d.room_id));
         groups
             .entry((d.target_peer.clone(), session_key))
             .or_default()
@@ -656,14 +769,13 @@ pub async fn run_queue_tick(state: &Arc<HubState>) -> Result<Option<Instant>> {
         };
 
         if now_ms >= deadline_ms && !debouncing_batch.is_empty() {
-            // For CLI harnesses targeting an existing session without a live WS adapter,
-            // synchronously acquire the in-memory busy slot BEFORE spawning so concurrent
-            // deliveries cannot race through `is_target_idle`.
+            // For CLI harnesses without a live WS adapter, synchronously acquire the in-memory
+            // busy slot BEFORE spawning (including per-room `__new__:{room_id}` slots) so
+            // concurrent deliveries cannot race through `is_target_idle`.
             let ws_connected = state.adapters.read().await.contains_key(&peer.id);
             let cli_busy_guard = if matches!(peer.endpoint, PeerEndpoint::Local)
                 && !ws_connected
                 && is_cli_harness(peer.harness_kind)
-                && session_key != "__new__"
             {
                 match state.cli_runner.try_acquire_session(&peer.id, &session_key) {
                     Some(guard) => Some(guard),
@@ -769,7 +881,7 @@ async fn is_target_idle(
 
     let ws_connected = state.adapters.read().await.contains_key(&peer.id);
 
-    if session_key == "__new__" {
+    if is_new_session_key(session_key) {
         if !peer.permissions.allow_new_session {
             return Ok(false);
         }
@@ -783,7 +895,11 @@ async fn is_target_idle(
             | HarnessKind::Codex
             | HarnessKind::OpenCode
             | HarnessKind::GeminiCli => {
-                Ok(ws_connected || state.cli_runner.is_available(peer.harness_kind))
+                if ws_connected {
+                    return Ok(true);
+                }
+                Ok(state.cli_runner.is_available(peer.harness_kind)
+                    && !state.cli_runner.is_session_busy(&peer.id, session_key))
             }
             _ => Ok(ws_connected),
         };
@@ -917,7 +1033,7 @@ async fn dispatch_batch(
                         &state,
                         &peer,
                         &session_key,
-                        first_delivery,
+                        &batch,
                         first_msg,
                         &prompt_text,
                         cli_busy_guard,
@@ -973,7 +1089,7 @@ async fn dispatch_ws_adapter(
     first_msg: &ChatMessage,
     prompt_text: &str,
 ) -> Result<Option<String>> {
-    let target_session = if session_key != "__new__" {
+    let target_session = if !is_new_session_key(session_key) {
         session_key.to_string()
     } else {
         let (title, cwd) = match &first_delivery.session_strategy {
@@ -1023,7 +1139,7 @@ async fn dispatch_antigravity(
     messages: &[ChatMessage],
     prompt_text: &str,
 ) -> Result<Option<String>> {
-    if session_key != "__new__" {
+    if !is_new_session_key(session_key) {
         if state.agy_inbox.has_waiter(session_key).await {
             state
                 .agy_inbox
@@ -1120,16 +1236,25 @@ async fn dispatch_cli_runner(
     state: &Arc<HubState>,
     peer: &PeerProfile,
     session_key: &str,
-    first_delivery: &DeliveryRecord,
+    batch: &[DeliveryRecord],
     first_msg: &ChatMessage,
     prompt_text: &str,
     mut cli_busy_guard: Option<CliSessionBusyGuard>,
 ) -> Result<Option<String>> {
-    let mode = if session_key == "__new__" {
-        let (title, cwd) = match &first_delivery.session_strategy {
+    let first_delivery = &batch[0];
+    let is_new = is_new_session_key(session_key);
+    let mode = if is_new {
+        let (title, explicit_cwd) = match &first_delivery.session_strategy {
             SessionStrategy::New { title, cwd } => (title.clone(), cwd.clone()),
             _ => (None, None),
         };
+        let cwd = resolve_new_cli_cwd(
+            state,
+            explicit_cwd.as_deref(),
+            &first_msg.from_peer,
+            first_msg.from_session.as_deref(),
+        )
+        .await;
         CliInvocationMode::New { cwd, title }
     } else {
         let cwd = state.resolve_session_workspace(&peer.id, session_key).await;
@@ -1139,7 +1264,7 @@ async fn dispatch_cli_runner(
         }
     };
 
-    if session_key != "__new__" && cli_busy_guard.is_none() {
+    if cli_busy_guard.is_none() {
         let guard = state
             .cli_runner
             .try_acquire_session(&peer.id, session_key)
@@ -1152,13 +1277,13 @@ async fn dispatch_cli_runner(
         cli_busy_guard = Some(guard);
     }
 
-    let existing_session = if session_key != "__new__" {
+    let existing_session = if !is_new {
         state.store.get_session(&peer.id, session_key).ok().flatten()
     } else {
         None
     };
 
-    if session_key != "__new__" {
+    if !is_new {
         let busy_session = SessionRef {
             peer_id: peer.id.clone(),
             session_id: session_key.to_string(),
@@ -1176,7 +1301,7 @@ async fn dispatch_cli_runner(
         state.broadcast_peer_update(&peer.id).await;
     }
 
-    let mut stream_session_id = if session_key != "__new__" {
+    let mut stream_session_id = if !is_new {
         session_key.to_string()
     } else {
         format!("pending-{}", first_delivery.id)
@@ -1186,6 +1311,17 @@ async fn dispatch_cli_runner(
     let stream_room_id = first_msg.room_id.clone();
     let stream_msg_id = first_msg.id.clone();
     let dispatch_started_at = now_unix_ms();
+
+    let discovered_guard: Arc<std::sync::Mutex<Option<CliSessionBusyGuard>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let discovered_sid: Arc<std::sync::Mutex<Option<String>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let batch_ids: Vec<String> = batch.iter().map(|d| d.id.clone()).collect();
+    let state_cb = Arc::clone(state);
+    let discovered_guard_cb = Arc::clone(&discovered_guard);
+    let discovered_sid_cb = Arc::clone(&discovered_sid);
+    let mode_cwd_cb = mode.cwd().map(str::to_string);
+    let mode_title_cb = mode.title().map(str::to_string);
 
     let run_result = state
         .cli_runner
@@ -1199,7 +1335,51 @@ async fn dispatch_cli_runner(
             },
             move |ev| match ev {
                 CliStreamEvent::SessionDiscovered(sid) => {
-                    stream_session_id = sid;
+                    stream_session_id = sid.clone();
+                    let is_first_discovery = discovered_sid_cb
+                        .lock()
+                        .map(|mut g| {
+                            if g.as_deref() == Some(sid.as_str()) {
+                                false
+                            } else {
+                                *g = Some(sid.clone());
+                                true
+                            }
+                        })
+                        .unwrap_or(false);
+                    if is_new && is_first_discovery {
+                        if let Some(guard) =
+                            state_cb.cli_runner.try_acquire_session(&stream_peer_id, &sid)
+                        {
+                            if let Ok(mut g) = discovered_guard_cb.lock() {
+                                *g = Some(guard);
+                            }
+                        }
+                        for did in &batch_ids {
+                            if let Ok(Some(updated)) = state_cb.store.update_delivery(
+                                did,
+                                DeliveryStatus::Dispatched,
+                                Some(&sid),
+                                None,
+                                None,
+                                None,
+                                None,
+                            ) {
+                                let _ = ui_tx.send(WsUiEvent::DeliveryUpdated(updated));
+                            }
+                        }
+                        let busy_session = SessionRef {
+                            peer_id: stream_peer_id.clone(),
+                            session_id: sid,
+                            title: mode_title_cb.clone(),
+                            workspace_path: mode_cwd_cb.clone(),
+                            run_state: RunState::Busy,
+                            updated_at: now_unix_secs(),
+                            summary: None,
+                        };
+                        let _ = state_cb.store.upsert_session(&busy_session);
+                        let _ = ui_tx.send(WsUiEvent::SessionUpdated(busy_session));
+                    }
                 }
                 CliStreamEvent::Delta {
                     kind,
@@ -1228,13 +1408,16 @@ async fn dispatch_cli_runner(
         )
         .await;
 
-    // Release busy guard before marking session Idle and notifying queue.
+    // Release busy guards before marking session Idle and notifying queue.
     drop(cli_busy_guard);
+    if let Ok(mut g) = discovered_guard.lock() {
+        g.take();
+    }
 
     let output = match run_result {
         Ok(out) => out,
         Err(err) => {
-            if session_key != "__new__" {
+            if !is_new {
                 let idle_session = SessionRef {
                     peer_id: peer.id.clone(),
                     session_id: session_key.to_string(),
@@ -1246,6 +1429,19 @@ async fn dispatch_cli_runner(
                     run_state: RunState::Idle,
                     updated_at: now_unix_secs(),
                     summary: existing_session.as_ref().and_then(|s| s.summary.clone()),
+                };
+                let _ = state.store.upsert_session(&idle_session);
+                state.broadcast_ui(WsUiEvent::SessionUpdated(idle_session));
+                state.broadcast_peer_update(&peer.id).await;
+            } else if let Some(sid) = discovered_sid.lock().ok().and_then(|g| g.clone()) {
+                let idle_session = SessionRef {
+                    peer_id: peer.id.clone(),
+                    session_id: sid,
+                    title: mode.title().map(str::to_string),
+                    workspace_path: mode.cwd().map(str::to_string),
+                    run_state: RunState::Idle,
+                    updated_at: now_unix_secs(),
+                    summary: None,
                 };
                 let _ = state.store.upsert_session(&idle_session);
                 state.broadcast_ui(WsUiEvent::SessionUpdated(idle_session));
@@ -1262,7 +1458,7 @@ async fn dispatch_cli_runner(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .or_else(|| (session_key != "__new__").then(|| session_key.to_string()))
+        .or_else(|| (!is_new).then(|| session_key.to_string()))
         .unwrap_or_else(|| format!("{}-{}", peer.id, Uuid::new_v4()));
 
     let reply_trimmed = output.reply_text.trim();
@@ -1285,7 +1481,7 @@ async fn dispatch_cli_runner(
         state.broadcast_ui(WsUiEvent::MessageCreated(reply_msg));
     }
 
-    if session_key != "__new__" && resolved_session_id != session_key {
+    if !is_new && resolved_session_id != session_key {
         if let Ok(Some(mut old)) = state.store.get_session(&peer.id, session_key) {
             old.run_state = RunState::Idle;
             old.updated_at = now_unix_secs();
