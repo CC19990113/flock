@@ -1,0 +1,47 @@
+name: Build macOS DMGs
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-macos:
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Rust stable toolchain (arm64 + x86_64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Install JS dependencies
+        run: |
+          (cd adapters/dsh-plugin-flock && pnpm install)
+          (cd apps/flock-desktop && pnpm install)
+
+      - name: Build split-arch macOS DMGs sequentially
+        run: |
+          chmod +x scripts/package-macos-app.sh
+          ./scripts/package-macos-app.sh --target arm64
+          ./scripts/package-macos-app.sh --target x86_64
+          ls -lh dist/Flock_*_*.dmg
+
+      - name: Upload macOS DMG artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: flock-macos-dmgs
+          path: |
+            dist/Flock_*_arm64.dmg
+            dist/Flock_*_x86_64.dmg
+          if-no-files-found: error
