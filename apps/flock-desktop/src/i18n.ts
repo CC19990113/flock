@@ -181,6 +181,8 @@ export interface Messages {
     cancel: string;
     confirmApply: string;
     confirmRollback: string;
+    emptyTitle: string;
+    emptyDesc: string;
   };
   activity: {
     sessionsHeading: string;
@@ -564,6 +566,9 @@ const EN_MESSAGES: Messages = {
     cancel: "Cancel",
     confirmApply: "Confirm & Apply",
     confirmRollback: "Confirm Rollback",
+    emptyTitle: "No installed harnesses detected",
+    emptyDesc:
+      "Install a supported GUI, TUI, or CLI harness (Antigravity, DSH Desktop, Claude Code, Codex, OpenCode, or Gemini CLI) and click Refresh.",
   },
   activity: {
     sessionsHeading: "Live Peer Sessions ({count})",
@@ -1032,6 +1037,9 @@ const ZH_MESSAGES: Messages = {
     cancel: "取消",
     confirmApply: "确认并应用",
     confirmRollback: "确认回滚",
+    emptyTitle: "未检测到本机已安装的接入端",
+    emptyDesc:
+      "安装任意支持的 GUI、TUI 或 CLI（Antigravity、DSH Desktop、Claude Code、Codex、OpenCode、Gemini CLI）后点击刷新即可显示。",
   },
   activity: {
     sessionsHeading: "活跃节点会话 ({count})",

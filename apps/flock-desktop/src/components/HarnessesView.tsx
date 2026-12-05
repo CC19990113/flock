@@ -48,6 +48,7 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
   } | null>(null);
   const [restartPrompt, setRestartPrompt] = useState<string | null>(null);
   const [lastActionMsg, setLastActionMsg] = useState<string | null>(null);
+  const visibleHarnesses = harnesses.filter((h) => h.installed || h.applied);
 
   const loadHarnesses = async () => {
     setLoading(true);
@@ -169,7 +170,7 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
             type="button"
             className="btn btn-sm"
             onClick={() => void handleDryRun("all", "apply")}
-            disabled={!online || busyAction !== null}
+            disabled={!online || busyAction !== null || visibleHarnesses.length === 0}
           >
             <Eye size={13} />
             {t.harnesses.previewDiffAll}
@@ -178,7 +179,7 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
             type="button"
             className="btn btn-primary btn-sm"
             onClick={() => void handleExecute("all", "apply")}
-            disabled={!online || busyAction !== null}
+            disabled={!online || busyAction !== null || visibleHarnesses.length === 0}
           >
             <Play size={13} />
             {t.harnesses.applyAll}
@@ -187,7 +188,7 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
             type="button"
             className="btn btn-danger btn-sm"
             onClick={() => void handleDryRun("all", "rollback")}
-            disabled={!online || busyAction !== null}
+            disabled={!online || busyAction !== null || visibleHarnesses.length === 0}
           >
             <RotateCcw size={13} />
             {t.harnesses.rollbackAll}
@@ -253,8 +254,27 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
       )}
 
       {/* Detected Harnesses Grid */}
-      <div className="card-grid">
-        {harnesses.map((h) => {
+      {!loading && visibleHarnesses.length === 0 ? (
+        <div
+          className="card"
+          style={{
+            textAlign: "center",
+            padding: "28px 20px",
+            display: "flex",
+            flexDirection: "column",
+            gap: 6,
+          }}
+        >
+          <div style={{ fontWeight: 650, fontSize: "var(--text-md)" }}>
+            {t.harnesses.emptyTitle}
+          </div>
+          <div style={{ color: "var(--text-muted)", fontSize: "var(--text-base)" }}>
+            {t.harnesses.emptyDesc}
+          </div>
+        </div>
+      ) : (
+        <div className="card-grid">
+          {visibleHarnesses.map((h) => {
           const target = toHarnessTarget(h.id);
           const meta = getHarnessMeta(h.id);
           const displayLabel = getHarnessLabel(t, h.id) || h.name;
@@ -336,7 +356,8 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
             </article>
           );
         })}
-      </div>
+        </div>
+      )}
 
       {/* Doctor Report */}
       {doctor && (
