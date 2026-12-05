@@ -1,0 +1,8 @@
+{
+  "bundle": {
+    "resources": {
+      "win-resources/flock.exe": "flock.exe",
+      "win-resources/adapters": "adapters"
+    }
+  }
+}

@@ -62,7 +62,7 @@ jobs:
         run: |
           Push-Location apps/flock-desktop
           pnpm install
-          pnpm tauri build --config src-tauri/tauri.windows.conf.json --bundles nsis,msi
+          pnpm tauri build --config src-tauri/tauri.windows.bundle.conf.json --bundles nsis,msi
           Pop-Location
 
       - name: Upload Windows artifacts
