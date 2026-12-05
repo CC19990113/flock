@@ -35,6 +35,12 @@ pub fn sessiongraph_source_for_harness(kind: HarnessKind) -> Option<&'static str
     }
 }
 
+/// Comma-separated Flock MCP tools allowed during headless Claude Code runs.
+///
+/// Zero-Interference Invariant: strictly grants Flock's own communication/discovery
+/// tools (`mcp__flock__*`) and never alters model, provider, preset, or workspace edit/bash permissions.
+pub const CLAUDE_FLOCK_MCP_ALLOWED_TOOLS: &str = "mcp__flock__flock_roster,mcp__flock__flock_list_sessions,mcp__flock__flock_sessiongraph,mcp__flock__flock_send,mcp__flock__flock_room_history,mcp__flock__flock_report_status";
+
 /// Declarative template metadata for a CLI harness.
 ///
 /// Zero-Interference Invariant: templates NEVER pass model, provider, API key,
@@ -84,9 +90,12 @@ impl CliHarnessTemplate {
         match self.kind {
             HarnessKind::ClaudeCode => {
                 // Verified via `claude --help`:
-                // -p/--print (boolean), --output-format stream-json --verbose --include-partial-messages,
-                // -n/--name <name>, --resume <id>
+                // -p/--print (boolean), --allowedTools <tools...> (before --output-format so it
+                // never consumes positional <prompt>), --output-format stream-json --verbose
+                // --include-partial-messages, -n/--name <name>, --resume <id>
                 args.push("-p".to_string());
+                args.push("--allowedTools".to_string());
+                args.push(CLAUDE_FLOCK_MCP_ALLOWED_TOOLS.to_string());
                 args.push("--output-format".to_string());
                 args.push("stream-json".to_string());
                 args.push("--verbose".to_string());
@@ -1830,6 +1839,8 @@ mod tests {
             new_args,
             vec![
                 "-p",
+                "--allowedTools",
+                CLAUDE_FLOCK_MCP_ALLOWED_TOOLS,
                 "--output-format",
                 "stream-json",
                 "--verbose",
@@ -1851,6 +1862,8 @@ mod tests {
             resume_args,
             vec![
                 "-p",
+                "--allowedTools",
+                CLAUDE_FLOCK_MCP_ALLOWED_TOOLS,
                 "--output-format",
                 "stream-json",
                 "--verbose",

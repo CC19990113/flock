@@ -1162,6 +1162,7 @@ async fn dispatch_cli_runner(
     let stream_peer_id = peer.id.clone();
     let stream_room_id = first_msg.room_id.clone();
     let stream_msg_id = first_msg.id.clone();
+    let dispatch_started_at = now_unix_ms();
 
     let run_result = state
         .cli_runner
@@ -1242,7 +1243,9 @@ async fn dispatch_cli_runner(
         .unwrap_or_else(|| format!("{}-{}", peer.id, Uuid::new_v4()));
 
     let reply_trimmed = output.reply_text.trim();
-    if !reply_trimmed.is_empty() {
+    let already_posted_to_room =
+        should_skip_cli_stdout_reply(&state.store, &first_msg.room_id, &peer.id, dispatch_started_at);
+    if !reply_trimmed.is_empty() && !already_posted_to_room {
         // Post CLI assistant reply directly to the room (no outbound deliveries created -> echo/loop safe).
         let reply_msg = ChatMessage {
             id: format!("msg-{}", Uuid::new_v4()),
@@ -1446,4 +1449,85 @@ pub fn format_batched_prompt(messages: &[ChatMessage]) -> String {
         }
     }
     out
+}
+
+pub(crate) fn should_skip_cli_stdout_reply(
+    store: &flock_store::FlockStore,
+    room_id: &str,
+    peer_id: &str,
+    dispatch_started_at: i64,
+) -> bool {
+    store
+        .list_room_messages(room_id, 50)
+        .map(|msgs| {
+            msgs.iter()
+                .any(|m| m.from_peer == peer_id && m.created_at >= dispatch_started_at)
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flock_store::FlockStore;
+
+    #[test]
+    fn should_skip_cli_stdout_reply_only_when_peer_posted_during_turn() {
+        let store = FlockStore::open_in_memory().unwrap();
+        store.ensure_room(Some("room-1"), Some("Test Room")).unwrap();
+        let started_at = 1_000_000i64;
+
+        store
+            .insert_message(&ChatMessage {
+                id: "msg-old".to_string(),
+                room_id: "room-1".to_string(),
+                from_peer: "claude".to_string(),
+                from_session: None,
+                content: "earlier greeting".to_string(),
+                reply_to: None,
+                hop_count: 1,
+                attachments: Vec::new(),
+                created_at: started_at - 10,
+            })
+            .unwrap();
+        store
+            .insert_message(&ChatMessage {
+                id: "msg-other".to_string(),
+                room_id: "room-1".to_string(),
+                from_peer: "dsh".to_string(),
+                from_session: None,
+                content: "prompt".to_string(),
+                reply_to: None,
+                hop_count: 1,
+                attachments: Vec::new(),
+                created_at: started_at + 10,
+            })
+            .unwrap();
+        assert!(!should_skip_cli_stdout_reply(
+            &store,
+            "room-1",
+            "claude",
+            started_at
+        ));
+
+        store
+            .insert_message(&ChatMessage {
+                id: "msg-sent".to_string(),
+                room_id: "room-1".to_string(),
+                from_peer: "claude".to_string(),
+                from_session: Some("sess-1".to_string()),
+                content: "sent via flock_send".to_string(),
+                reply_to: None,
+                hop_count: 2,
+                attachments: Vec::new(),
+                created_at: started_at,
+            })
+            .unwrap();
+        assert!(should_skip_cli_stdout_reply(
+            &store,
+            "room-1",
+            "claude",
+            started_at
+        ));
+    }
 }
