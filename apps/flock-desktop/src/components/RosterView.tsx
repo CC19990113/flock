@@ -63,7 +63,11 @@ export const RosterView: React.FC<RosterViewProps> = ({
 
   useEffect(() => {
     if (isNew) return;
-    if (!selectedId && peers.length > 0) {
+    if (peers.length === 0) {
+      if (selectedId) setSelectedId("");
+      return;
+    }
+    if (!selectedId || !peers.some((p) => p.id === selectedId)) {
       setSelectedId(peers[0].id);
     }
   }, [peers, selectedId, isNew]);
@@ -87,6 +91,10 @@ export const RosterView: React.FC<RosterViewProps> = ({
           ? [...profile.permissions.allowed_callers]
           : []
       );
+      setFeedback(null);
+    } else {
+      setDraft(null);
+      setAllowedCallers([]);
       setFeedback(null);
     }
   }, [selectedId, peers, isNew]);

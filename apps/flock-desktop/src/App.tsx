@@ -30,6 +30,7 @@ import {
 } from "./api";
 import { usePreferences } from "./PreferencesContext";
 import { fmt } from "./i18n";
+import { getHarnessMeta } from "./harnesses";
 import { ActivityView } from "./components/ActivityView";
 import { HarnessesView } from "./components/HarnessesView";
 import { RoomsView } from "./components/RoomsView";
@@ -41,6 +42,8 @@ import type {
   ApprovalBlockedPayload,
   ChatMessage,
   DeliveryRecord,
+  HarnessDetection,
+  HarnessKind,
   HealthResponse,
   LiveStreamState,
   PeerProfile,
@@ -214,6 +217,7 @@ export const App: React.FC = () => {
   const [paused, setPaused] = useState(false);
 
   const [peers, setPeers] = useState<PeerStatusSummary[]>([]);
+  const [harnesses, setHarnesses] = useState<HarnessDetection[]>([]);
   const [sessions, setSessions] = useState<SessionRef[]>([]);
   const [rooms, setRooms] = useState<Room[]>([]);
   const [selectedRoomId, setSelectedRoomId] = useState<string>("");
@@ -267,16 +271,20 @@ export const App: React.FC = () => {
 
   const refreshAll = useCallback(async () => {
     try {
-      const [h, st, rms, delivs] = await Promise.all([
+      const [h, st, rms, delivs, det] = await Promise.all([
         api.healthz(),
         api.status(),
         api.listRooms(),
         api.listDeliveries(),
+        api.listHarnesses().catch(() => [] as HarnessDetection[]),
       ]);
       setHealth(h);
       setPaused(st.paused);
       setUptimeSecs(st.uptime_secs);
       setPeers(st.peers);
+      if (det.length > 0) {
+        setHarnesses(det);
+      }
       setRooms(rms);
       setDeliveries(delivs);
       setOnline(true);
@@ -671,9 +679,31 @@ export const App: React.FC = () => {
     };
   }, [online, sgSyncing]);
 
+  const visiblePeers = useMemo(() => {
+    if (harnesses.length === 0) return peers;
+    const byKind = new Map<HarnessKind, HarnessDetection>();
+    for (const h of harnesses) {
+      byKind.set(getHarnessMeta(h.id).kind, h);
+    }
+    return peers.filter((p) => {
+      if (p.endpoint.kind !== "local" || p.harness_kind === "remote") {
+        return true;
+      }
+      const det = byKind.get(p.harness_kind);
+      if (!det) return true;
+      return (
+        det.installed ||
+        det.applied ||
+        p.online ||
+        p.active_sessions > 0 ||
+        p.queued_deliveries > 0
+      );
+    });
+  }, [peers, harnesses]);
+
   const peersOnlineCount = useMemo(
-    () => peers.filter((p) => p.online).length,
-    [peers]
+    () => visiblePeers.filter((p) => p.online).length,
+    [visiblePeers]
   );
 
   const pendingDeliveriesCount = useMemo(
@@ -718,7 +748,7 @@ export const App: React.FC = () => {
       window.removeEventListener("resize", updateIndicator);
       ro?.disconnect();
     };
-  }, [activeTab, t, activeRoomsCount, pendingDeliveriesCount, peers.length]);
+  }, [activeTab, t, activeRoomsCount, pendingDeliveriesCount, visiblePeers.length]);
 
   const handleTogglePause = async () => {
     setTogglingPause(true);
@@ -885,7 +915,7 @@ export const App: React.FC = () => {
                 <Users size={15} />
                 {t.app.tabs.roster.nav}
               </span>
-              <span className="nav-badge">{peers.length}</span>
+              <span className="nav-badge">{visiblePeers.length}</span>
             </button>
 
             <button
@@ -1011,7 +1041,7 @@ export const App: React.FC = () => {
               <span className={`dot ${peersOnlineCount > 0 ? "green" : "gray"}`} />
               {fmt(t.app.onlineCount, {
                 online: peersOnlineCount,
-                total: peers.length,
+                total: visiblePeers.length,
               })}
             </span>
             <span className="metric-pill">
@@ -1106,7 +1136,7 @@ export const App: React.FC = () => {
 
             {activeTab === "roster" && (
               <RosterView
-                peers={peers}
+                peers={visiblePeers}
                 onSavePeer={handleSavePeer}
                 onDeletePeer={handleDeletePeer}
                 peerAvatars={peerAvatars}
