@@ -794,6 +794,25 @@ fn resolve_flock_binary() -> Option<PathBuf> {
     Some(PathBuf::from(FLOCK_BIN_NAME))
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+fn normalize_windows_path_entry(dir: &std::path::Path) -> Option<String> {
+    let raw = dir.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let stripped = trimmed.trim_end_matches(['\\', '/']);
+    if stripped.is_empty() {
+        return None;
+    }
+    let bytes = stripped.as_bytes();
+    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        Some(format!(r"{stripped}\"))
+    } else {
+        Some(stripped.to_string())
+    }
+}
+
 #[cfg(windows)]
 fn ensure_flock_dir_on_user_path(bin_path: &std::path::Path) {
     use std::os::windows::process::CommandExt;
@@ -804,23 +823,22 @@ fn ensure_flock_dir_on_user_path(bin_path: &std::path::Path) {
     let Some(bin_dir) = bin_path.parent() else {
         return;
     };
-    let dir_str = bin_dir.to_string_lossy().trim_end_matches(['\\', '/']).to_string();
-    if dir_str.is_empty() {
+    let Some(dir_str) = normalize_windows_path_entry(bin_dir) else {
         return;
-    }
+    };
 
     if let Some(current_path) = std::env::var_os("PATH") {
         let already_in_proc = std::env::split_paths(&current_path).any(|p| {
-            p.to_string_lossy()
-                .trim_end_matches(['\\', '/'])
-                .eq_ignore_ascii_case(&dir_str)
+            normalize_windows_path_entry(&p)
+                .map(|norm| norm.eq_ignore_ascii_case(&dir_str))
+                .unwrap_or(false)
         });
         if already_in_proc {
             return;
         }
     }
 
-    let script = r#"$d=$env:FLOCK_PATH_DIR; if(-not $d){exit 0}; $cur=[Environment]::GetEnvironmentVariable('Path','User'); $parts=@(); if($cur){$parts=$cur -split ';' | Where-Object { $_.Trim() -ne '' }}; $exists=$false; foreach($p in $parts){ if($p.Trim().TrimEnd('\','/') -ieq $d){ $exists=$true; break } }; if(-not $exists){ $next=($parts + $d) -join ';'; [Environment]::SetEnvironmentVariable('Path',$next,'User') }"#;
+    let script = r#"$d=$env:FLOCK_PATH_DIR; if(-not $d){exit 0}; $cur=[Environment]::GetEnvironmentVariable('Path','User'); $parts=@(); if($cur){$parts=$cur -split ';' | Where-Object { $_.Trim() -ne '' }}; $exists=$false; foreach($p in $parts){ $np=$p.Trim().TrimEnd('\','/'); if($np -match '^[A-Za-z]:$'){$np=$np+'\'}; if($np -ieq $d){ $exists=$true; break } }; if(-not $exists){ $next=($parts + $d) -join ';'; [Environment]::SetEnvironmentVariable('Path',$next,'User') }"#;
     let _ = Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script])
         .env("FLOCK_PATH_DIR", &dir_str)
@@ -1360,6 +1378,42 @@ mod tests {
         assert_eq!(
             expand_tilde_with_home("~/.config/flock/avatar.png", Some(PathBuf::from("/home/u"))),
             PathBuf::from("/home/u").join(".config/flock/avatar.png")
+        );
+    }
+
+    #[test]
+    fn normalize_windows_path_entry_preserves_drive_root_backslash() {
+        assert_eq!(
+            normalize_windows_path_entry(std::path::Path::new(r"E:\")),
+            Some(r"E:\".to_string())
+        );
+        assert_eq!(
+            normalize_windows_path_entry(std::path::Path::new(r"E:\\\")),
+            Some(r"E:\".to_string())
+        );
+        assert_eq!(
+            normalize_windows_path_entry(std::path::Path::new("e:/")),
+            Some(r"e:\".to_string())
+        );
+        assert_eq!(
+            normalize_windows_path_entry(std::path::Path::new(
+                r"C:\Users\cc\AppData\Local\Flock\"
+            )),
+            Some(r"C:\Users\cc\AppData\Local\Flock".to_string())
+        );
+        assert_eq!(
+            normalize_windows_path_entry(std::path::Path::new(
+                r"C:\Users\cc\AppData\Local\Flock"
+            )),
+            Some(r"C:\Users\cc\AppData\Local\Flock".to_string())
+        );
+        assert_eq!(
+            normalize_windows_path_entry(std::path::Path::new("")),
+            None
+        );
+        assert_eq!(
+            normalize_windows_path_entry(std::path::Path::new("   ")),
+            None
         );
     }
 }
