@@ -539,6 +539,32 @@ impl CliRunner {
         let exit_code = status.code().unwrap_or(-1);
 
         if !status.success() {
+            if req.harness_kind == HarnessKind::Codex
+                && is_codex_active_writer_conflict(&stderr_text, &raw_stdout)
+            {
+                if let CliInvocationMode::Existing {
+                    ref session_id,
+                    ref cwd,
+                } = req.mode
+                {
+                    tracing::info!(
+                        peer = %req.peer_id,
+                        session_id = %session_id,
+                        "cli_runner: codex exec resume hit active writer lock; falling back to `codex queue --resume`"
+                    );
+                    return self
+                        .run_codex_queue_fallback(
+                            &binary,
+                            &search_dirs,
+                            &req.peer_id,
+                            session_id,
+                            cwd.as_deref(),
+                            &req.prompt,
+                        )
+                        .await;
+                }
+            }
+
             let detail = first_non_empty_excerpt(&stderr_text)
                 .or_else(|| first_non_empty_excerpt(&raw_stdout))
                 .unwrap_or_else(|| "no error output".to_string());
@@ -577,6 +603,113 @@ impl CliRunner {
             exit_code,
         })
     }
+
+    /// Falls back to `codex queue --thread <id> --message <prompt> --resume` when
+    /// `codex exec resume` fails due to an active writer lock held by Codex Desktop.
+    async fn run_codex_queue_fallback(
+        &self,
+        binary: &Path,
+        search_dirs: &[PathBuf],
+        peer_id: &str,
+        session_id: &str,
+        cwd: Option<&str>,
+        prompt: &str,
+    ) -> Result<CliRunOutput> {
+        let raw_args = build_codex_queue_args(session_id, prompt);
+        let (program, spawn_args) = if is_windows_batch_file(binary) {
+            if let Some((prog, mut prefix_args)) =
+                unwrap_windows_cmd_shim(binary, search_dirs, cfg!(windows))
+            {
+                prefix_args.extend(raw_args);
+                (prog, prefix_args)
+            } else {
+                let sanitized = raw_args
+                    .into_iter()
+                    .map(|a| a.replace("\r\n", " ").replace(['\r', '\n'], " "))
+                    .collect();
+                (binary.to_path_buf(), sanitized)
+            }
+        } else {
+            (binary.to_path_buf(), raw_args)
+        };
+
+        let mut cmd = Command::new(&program);
+        cmd.args(&spawn_args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        {
+            cmd.creation_flags(0x0800_0000);
+        }
+
+        if let Some(dir) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
+            let cwd_path = Path::new(dir);
+            if cwd_path.is_dir() {
+                cmd.current_dir(cwd_path);
+            }
+        }
+
+        tracing::info!(
+            peer = %peer_id,
+            session_id = %session_id,
+            program = %program.display(),
+            cwd = ?cwd,
+            "cli_runner: spawning `codex queue --resume` fallback"
+        );
+
+        let output = tokio::time::timeout(Duration::from_secs(30), cmd.output())
+            .await
+            .map_err(|_| {
+                FlockError::Internal("codex queue fallback timed out after 30s".to_string())
+            })?
+            .map_err(|e| {
+                FlockError::Internal(format!(
+                    "failed to spawn codex queue fallback ({}): {e}",
+                    program.display()
+                ))
+            })?;
+
+        if !output.status.success() {
+            let stderr_text = String::from_utf8_lossy(&output.stderr);
+            let stdout_text = String::from_utf8_lossy(&output.stdout);
+            let detail = first_non_empty_excerpt(&stderr_text)
+                .or_else(|| first_non_empty_excerpt(&stdout_text))
+                .unwrap_or_else(|| "no error output".to_string());
+            let code = output.status.code().unwrap_or(-1);
+            return Err(FlockError::Internal(format!(
+                "codex queue fallback exited with code {code}: {detail}"
+            )));
+        }
+
+        // The live Codex Desktop session consumes the queued message asynchronously and
+        // responds through `flock_send`, so return empty `reply_text` here.
+        Ok(CliRunOutput {
+            reply_text: String::new(),
+            session_id: Some(session_id.to_string()),
+            exit_code: 0,
+        })
+    }
+}
+
+fn is_codex_active_writer_conflict(stderr: &str, stdout: &str) -> bool {
+    let matches_text = |text: &str| {
+        let lower = text.to_ascii_lowercase();
+        lower.contains("already has an active writer") || lower.contains("thread-store conflict")
+    };
+    matches_text(stderr) || matches_text(stdout)
+}
+
+fn build_codex_queue_args(session_id: &str, prompt: &str) -> Vec<String> {
+    vec![
+        "queue".to_string(),
+        "--thread".to_string(),
+        session_id.to_string(),
+        "--message".to_string(),
+        prompt.to_string(),
+        "--resume".to_string(),
+    ]
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2399,5 +2532,81 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"Done checking.","sess
             .iter()
             .find_map(|alias| find_binary_in_dirs(alias, &[res_dir.clone()], true));
         assert_eq!(found, Some(exe));
+    }
+
+    #[test]
+    fn test_is_codex_active_writer_conflict_detection() {
+        assert!(is_codex_active_writer_conflict(
+            "ERROR: thread-store conflict: thread 01a2 already has an active writer (code -32600)",
+            ""
+        ));
+        assert!(is_codex_active_writer_conflict(
+            "",
+            "Thread 01a2 already has an active writer"
+        ));
+        assert!(!is_codex_active_writer_conflict(
+            "Not inside a trusted directory",
+            ""
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_codex_exec_resume_falls_back_to_codex_queue_on_active_writer_conflict() {
+        let tmp = tempfile::tempdir().unwrap();
+        let queue_log = tmp.path().join("queue_args.txt");
+
+        #[cfg(windows)]
+        let script_path = {
+            let p = tmp.path().join("mock-codex.cmd");
+            let content = format!(
+                "@echo off\r\nif \"%~1\"==\"queue\" (\r\n  echo %* > \"{}\"\r\n  echo Queued message mock for thread %~3.\r\n  exit /b 0\r\n)\r\necho thread-store conflict: thread ses-live already has an active writer 1>&2\r\nexit /b 1\r\n",
+                queue_log.display()
+            );
+            std::fs::write(&p, content).unwrap();
+            p
+        };
+
+        #[cfg(not(windows))]
+        let script_path = {
+            use std::os::unix::fs::PermissionsExt;
+            let p = tmp.path().join("mock-codex.sh");
+            let content = format!(
+                "#!/bin/sh\nif [ \"$1\" = \"queue\" ]; then\n  printf '%s\\n' \"$*\" > \"{}\"\n  echo \"Queued message mock for thread $3.\"\n  exit 0\nfi\necho \"thread-store conflict: thread ses-live already has an active writer\" >&2\nexit 1\n",
+                queue_log.display()
+            );
+            std::fs::write(&p, content).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+
+        let mut overrides = HashMap::new();
+        overrides.insert(HarnessKind::Codex, script_path);
+        let runner = CliRunner::with_overrides(overrides, false, Duration::from_secs(10));
+
+        let out = runner
+            .run(CliRunRequest {
+                peer_id: "codex".to_string(),
+                harness_kind: HarnessKind::Codex,
+                mode: CliInvocationMode::Existing {
+                    session_id: "ses-live".to_string(),
+                    cwd: None,
+                },
+                prompt: "Flock hello".to_string(),
+                timeout: Some(Duration::from_secs(10)),
+            })
+            .await
+            .expect("active writer lock should fall back to codex queue");
+
+        assert_eq!(out.reply_text, "");
+        assert_eq!(out.session_id.as_deref(), Some("ses-live"));
+        assert_eq!(out.exit_code, 0);
+
+        let logged = std::fs::read_to_string(&queue_log).expect("queue fallback should run");
+        assert!(logged.contains("queue"), "logged: {logged}");
+        assert!(logged.contains("--thread"), "logged: {logged}");
+        assert!(logged.contains("ses-live"), "logged: {logged}");
+        assert!(logged.contains("--message"), "logged: {logged}");
+        assert!(logged.contains("Flock hello"), "logged: {logged}");
+        assert!(logged.contains("--resume"), "logged: {logged}");
     }
 }

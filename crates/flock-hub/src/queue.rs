@@ -405,6 +405,16 @@ async fn resolve_initial_session(
                 return Ok(Some(sid));
             }
 
+            // 3b. For Codex, prefer interactive / Codex Desktop sessions over headless `codex_exec` threads
+            if peer.harness_kind == HarnessKind::Codex {
+                if let Some(sid) = state
+                    .find_preferred_cli_auto_session(&peer.id, peer.harness_kind)
+                    .await
+                {
+                    return Ok(Some(sid));
+                }
+            }
+
             let sessions = state.store.list_sessions(Some(&peer.id))?;
 
             // 4. For Antigravity, strongly prefer sessions actively listening via `wait-inbox`

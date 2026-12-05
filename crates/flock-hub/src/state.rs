@@ -14,7 +14,7 @@ use flock_sessiongraph::{
 };
 use flock_store::FlockStore;
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -744,6 +744,57 @@ impl HubState {
             .map(str::to_string)
     }
 
+    /// Selects a preferred existing CLI session for `SessionStrategy::Auto` when no room-local
+    /// session affinity exists yet. For Codex, prefers interactive / Desktop sessions over
+    /// headless `codex_exec` runs so replies route back into visible Codex App threads.
+    pub async fn find_preferred_cli_auto_session(
+        &self,
+        peer_id: &str,
+        harness_kind: HarnessKind,
+    ) -> Option<String> {
+        if harness_kind != HarnessKind::Codex || !self.cli_runner.is_available(harness_kind) {
+            return None;
+        }
+
+        let sg = Arc::clone(&self.sessiongraph);
+        let sg_rows = tokio::task::spawn_blocking(move || {
+            sg.query(SessionGraphQuery {
+                operation: Some("timeline".to_string()),
+                source: Some("codex".to_string()),
+                limit: Some(50),
+                ..Default::default()
+            })
+        })
+        .await
+        .ok()?
+        .ok()?;
+
+        let arr = sg_rows.get("sessions").and_then(Value::as_array)?;
+        let mut candidates: Vec<(String, Option<String>, i64)> = Vec::with_capacity(arr.len());
+        for item in arr {
+            let Some(sid) = item
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let origin = item
+                .get("origin")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let raw_last_at = item.get("lastAt").and_then(Value::as_i64).unwrap_or(0);
+            let updated_at = normalize_timestamp_secs(raw_last_at);
+            candidates.push((sid.to_string(), origin, updated_at));
+        }
+
+        let busy_ids = self.cli_runner.busy_sessions_for_peer(peer_id);
+        pick_preferred_codex_session(&candidates, &busy_ids)
+    }
+
     async fn merge_cli_sessions(
         &self,
         peer_id: &str,
@@ -913,4 +964,95 @@ fn apply_session_filter(sessions: Vec<SessionRef>, filter: &SessionFilter) -> Ve
         .skip(offset)
         .take(limit)
         .collect()
+}
+
+fn is_interactive_codex_origin(origin: Option<&str>) -> bool {
+    !origin.is_some_and(|o| o.trim().eq_ignore_ascii_case("codex_exec"))
+}
+
+fn pick_preferred_codex_session(
+    candidates: &[(String, Option<String>, i64)],
+    busy_ids: &HashSet<String>,
+) -> Option<String> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let mut sorted = candidates.to_vec();
+    sorted.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+
+    sorted
+        .iter()
+        .find(|(sid, origin, _)| is_interactive_codex_origin(origin.as_deref()) && !busy_ids.contains(sid))
+        .or_else(|| {
+            sorted
+                .iter()
+                .find(|(_, origin, _)| is_interactive_codex_origin(origin.as_deref()))
+        })
+        .or_else(|| sorted.iter().find(|(sid, _, _)| !busy_ids.contains(sid)))
+        .or_else(|| sorted.first())
+        .map(|(sid, _, _)| sid.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_pick_preferred_codex_session_prefers_interactive_over_exec() {
+        let empty_busy = HashSet::new();
+        assert_eq!(pick_preferred_codex_session(&[], &empty_busy), None);
+
+        // Even if a headless codex_exec session is newer, an interactive Desktop session wins.
+        let candidates = vec![
+            (
+                "ses-exec-newer".to_string(),
+                Some("codex_exec".to_string()),
+                200,
+            ),
+            (
+                "ses-desktop".to_string(),
+                Some("Codex Desktop".to_string()),
+                150,
+            ),
+        ];
+        assert_eq!(
+            pick_preferred_codex_session(&candidates, &empty_busy).as_deref(),
+            Some("ses-desktop")
+        );
+
+        // Busy interactive session is skipped in favor of another idle interactive session.
+        let candidates2 = vec![
+            (
+                "ses-desktop-busy".to_string(),
+                Some("Codex Desktop".to_string()),
+                300,
+            ),
+            (
+                "ses-desktop-idle".to_string(),
+                Some("Codex Desktop".to_string()),
+                250,
+            ),
+            (
+                "ses-exec-newest".to_string(),
+                Some("codex_exec".to_string()),
+                400,
+            ),
+        ];
+        let mut busy = HashSet::new();
+        busy.insert("ses-desktop-busy".to_string());
+        assert_eq!(
+            pick_preferred_codex_session(&candidates2, &busy).as_deref(),
+            Some("ses-desktop-idle")
+        );
+
+        // Falls back to headless exec session if no interactive sessions exist.
+        let exec_only = vec![
+            ("ses-exec-1".to_string(), Some("codex_exec".to_string()), 100),
+            ("ses-exec-2".to_string(), Some("codex_exec".to_string()), 200),
+        ];
+        assert_eq!(
+            pick_preferred_codex_session(&exec_only, &empty_busy).as_deref(),
+            Some("ses-exec-2")
+        );
+    }
 }
