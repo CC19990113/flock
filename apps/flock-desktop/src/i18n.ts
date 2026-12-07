@@ -161,6 +161,7 @@ export interface Messages {
     runningBadge: string;
     noDetails: string;
     dryRunDiff: string;
+    viewConfig: string;
     apply: string;
     rollback: string;
     doctorReportTitle: string;
@@ -172,6 +173,7 @@ export interface Messages {
     pass: string;
     fail: string;
     previewTitleApply: string;
+    previewTitleApplied: string;
     previewTitleRollback: string;
     closeDiffAria: string;
     changesPending: string;
@@ -548,6 +550,7 @@ const EN_MESSAGES: Messages = {
     runningBadge: "Running",
     noDetails: "No additional details",
     dryRunDiff: "Dry-Run Diff",
+    viewConfig: "View Config",
     apply: "Apply",
     rollback: "Rollback",
     doctorReportTitle: "Harness Doctor Report",
@@ -559,6 +562,7 @@ const EN_MESSAGES: Messages = {
     pass: "PASS",
     fail: "FAIL",
     previewTitleApply: "Dry-Run Apply Preview —",
+    previewTitleApplied: "Applied Config —",
     previewTitleRollback: "Dry-Run Rollback Preview —",
     closeDiffAria: "Close diff preview",
     changesPending: "Changes Pending",
@@ -1021,6 +1025,7 @@ const ZH_MESSAGES: Messages = {
     runningBadge: "运行中",
     noDetails: "暂无详细信息",
     dryRunDiff: "预览 Diff",
+    viewConfig: "查看配置",
     apply: "应用接入",
     rollback: "回滚",
     doctorReportTitle: "Harness 诊断报告",
@@ -1032,6 +1037,7 @@ const ZH_MESSAGES: Messages = {
     pass: "通过",
     fail: "异常",
     previewTitleApply: "Dry-Run 应用预览 —",
+    previewTitleApplied: "已写入配置 —",
     previewTitleRollback: "Dry-Run 回滚预览 —",
     closeDiffAria: "关闭 Diff 预览",
     changesPending: "有待应用变更",

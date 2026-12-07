@@ -3,9 +3,10 @@ use crate::guard::{
     CLAUDE_FLOCK_MCP_PERMISSION_ENTRIES, build_patched_cordis_bytes,
     build_patched_json_allowlist_bytes, build_patched_json_bytes, build_patched_toml_bytes,
     build_unpatched_cordis_bytes, build_unpatched_json_allowlist_bytes, build_unpatched_json_bytes,
-    build_unpatched_toml_bytes, format_diff_preview, has_flock_block, json_array_contains_any,
-    json_has_key_path, toml_has_table_path, verify_json_allowlist_zero_interference,
-    verify_json_zero_interference, verify_toml_zero_interference, verify_zero_interference,
+    build_unpatched_toml_bytes, canonical_flock_block, format_diff_preview, has_flock_block,
+    json_array_contains_any, json_get_key_path, json_has_key_path, toml_has_table_path,
+    verify_json_allowlist_zero_interference, verify_json_zero_interference,
+    verify_toml_zero_interference, verify_zero_interference,
 };
 use crate::paths::InstallerPaths;
 use crate::registry::{HARNESS_REGISTRY, HarnessDescriptor, HarnessIntegrationKind};
@@ -307,11 +308,21 @@ fn apply_config_harness(
     let companion_changed = companion.as_ref().is_some_and(|c| c.changed);
 
     if !config_changed && !companion_changed {
+        let diff_preview = if dry_run {
+            format_applied_config_preview(
+                desc,
+                &config_path,
+                &original_bytes,
+                companion.as_ref(),
+            )
+        } else {
+            String::new()
+        };
         return Ok(ApplyResult {
             target: desc.target,
             dry_run,
             changed: false,
-            diff_preview: String::new(),
+            diff_preview,
             backup_path: None,
             needs_restart: false,
             message: format!("{} Flock MCP config is already up to date.", desc.name),
@@ -874,11 +885,16 @@ fn apply_antigravity(
     };
 
     if src_files == dest_files {
+        let diff_preview = if dry_run {
+            format_applied_dir_preview(&dest, &dest_files)
+        } else {
+            String::new()
+        };
         return Ok(ApplyResult {
             target: HarnessTarget::Antigravity,
             dry_run,
             changed: false,
-            diff_preview: String::new(),
+            diff_preview,
             backup_path: None,
             needs_restart: false,
             message: "Antigravity Flock plugin is already up to date.".to_string(),
@@ -1062,11 +1078,22 @@ fn apply_dsh_desktop(
     let symlink_changed = !symlink_matches;
 
     if !symlink_changed && !cordis_changed {
+        let diff_preview = if dry_run {
+            format!(
+                "# Applied symlink:\n{} -> {}\n\n# Applied block in {}:\n{}",
+                link_path.display(),
+                src.display(),
+                cordis_path.display(),
+                canonical_flock_block().trim_end()
+            )
+        } else {
+            String::new()
+        };
         return Ok(ApplyResult {
             target: HarnessTarget::DshDesktop,
             dry_run,
             changed: false,
-            diff_preview: String::new(),
+            diff_preview,
             backup_path: None,
             needs_restart: false,
             message: "DSH Desktop Flock integration is already up to date.".to_string(),
@@ -1355,6 +1382,114 @@ fn copy_dir_files(files: &BTreeMap<PathBuf, Vec<u8>>, dest: &Path) -> Result<()>
     Ok(())
 }
 
+fn build_nested_json(key_path: &[&str], leaf: serde_json::Value) -> serde_json::Value {
+    let mut current = leaf;
+    for &seg in key_path.iter().rev() {
+        let mut map = serde_json::Map::new();
+        map.insert(seg.to_string(), current);
+        current = serde_json::Value::Object(map);
+    }
+    current
+}
+
+fn format_applied_config_preview(
+    desc: &HarnessDescriptor,
+    config_path: &Path,
+    original_bytes: &[u8],
+    companion: Option<&ClaudeCompanionApplyPlan>,
+) -> String {
+    let mut sections = Vec::new();
+    match desc.integration {
+        HarnessIntegrationKind::JsonMcpConfig { key_path, .. } => {
+            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(original_bytes)
+                && let Some(entry) = json_get_key_path(&val, key_path)
+            {
+                let wrapped = build_nested_json(key_path, entry.clone());
+                if let Ok(pretty) = serde_json::to_string_pretty(&wrapped) {
+                    sections.push(format!(
+                        "# Applied config in {} ({}):\n{pretty}",
+                        config_path.display(),
+                        key_path.join(".")
+                    ));
+                }
+            }
+        }
+        HarnessIntegrationKind::TomlMcpConfig { table_path, .. } => {
+            if let Ok(raw_str) = std::str::from_utf8(original_bytes)
+                && let Ok(doc) = raw_str.parse::<toml_edit::DocumentMut>()
+            {
+                let mut cur: Option<&toml_edit::Item> = Some(doc.as_item());
+                for &seg in table_path {
+                    cur = cur.and_then(|item| item.as_table_like()?.get(seg));
+                }
+                if let Some(table_item) = cur {
+                    let mut out_doc = toml_edit::DocumentMut::new();
+                    let mut target_table = out_doc.as_table_mut();
+                    for &seg in &table_path[..table_path.len().saturating_sub(1)] {
+                        target_table.insert(seg, toml_edit::Item::Table(toml_edit::Table::new()));
+                        target_table = target_table[seg].as_table_mut().expect("inserted table");
+                    }
+                    if let Some(&leaf_key) = table_path.last() {
+                        target_table.insert(leaf_key, table_item.clone());
+                    }
+                    sections.push(format!(
+                        "# Applied config in {} ([{}]):\n{}",
+                        config_path.display(),
+                        table_path.join("."),
+                        out_doc.to_string().trim_end()
+                    ));
+                }
+            }
+        }
+        _ => {}
+    }
+
+    if let Some(comp) = companion
+        && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&comp.original_bytes)
+        && let Some(arr) = json_get_key_path(&val, &["permissions", "allow"])
+            .and_then(serde_json::Value::as_array)
+    {
+        let matched: Vec<serde_json::Value> = arr
+            .iter()
+            .filter(|item| {
+                item.as_str()
+                    .is_some_and(|s| CLAUDE_FLOCK_MCP_PERMISSION_ENTRIES.contains(&s))
+            })
+            .cloned()
+            .collect();
+        if !matched.is_empty() {
+            let wrapped = build_nested_json(
+                &["permissions", "allow"],
+                serde_json::Value::Array(matched),
+            );
+            if let Ok(pretty) = serde_json::to_string_pretty(&wrapped) {
+                sections.push(format!(
+                    "# Applied permissions in {} (permissions.allow):\n{pretty}",
+                    comp.settings_path.display()
+                ));
+            }
+        }
+    }
+
+    sections.join("\n\n")
+}
+
+fn format_applied_dir_preview(dest_root: &Path, files: &BTreeMap<PathBuf, Vec<u8>>) -> String {
+    let mut lines = vec![format!(
+        "# Installed Antigravity Flock plugin in {} ({} files):",
+        dest_root.display(),
+        files.len()
+    )];
+    for (rel, bytes) in files {
+        lines.push(format!("  {} ({} bytes)", dest_root.join(rel).display(), bytes.len()));
+    }
+    if let Some(mcp_bytes) = files.get(Path::new("mcp_config.json")) {
+        let mcp_text = String::from_utf8_lossy(mcp_bytes);
+        lines.push(format!("\n# mcp_config.json:\n{}", mcp_text.trim_end()));
+    }
+    lines.join("\n")
+}
+
 fn build_dir_diff_preview(
     dest_root: &Path,
     before: &BTreeMap<PathBuf, Vec<u8>>,
@@ -1378,6 +1513,11 @@ fn build_dir_diff_preview(
             let path_display = dest_root.join(rel).display().to_string();
             lines.push(format!("- {path_display} ({} bytes)", bytes.len()));
         }
+    }
+    let mcp_rel = Path::new("mcp_config.json");
+    if let Some(mcp_bytes) = after.get(mcp_rel).or_else(|| before.get(mcp_rel)) {
+        let mcp_text = String::from_utf8_lossy(mcp_bytes);
+        lines.push(format!("\n# mcp_config.json:\n{}", mcp_text.trim_end()));
     }
     lines.join("\n")
 }

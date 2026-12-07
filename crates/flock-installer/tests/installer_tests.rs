@@ -1518,3 +1518,76 @@ fn claude_apply_rejects_malformed_permissions_container_without_mutating_disk() 
     assert_eq!(fs::read(&settings_path).unwrap(), bad_settings);
     assert_eq!(fs::read_to_string(home.join(".claude.json")).unwrap(), "{}\n");
 }
+
+#[test]
+fn applied_dry_run_preview_shows_written_flock_config_for_all_harnesses() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let flock_home = tmp.path().join("flock");
+    let dsh_home = tmp.path().join("dsh");
+    let gemini_home = tmp.path().join("gemini");
+    let repo = tmp.path().join("repo");
+    setup_sandbox_repo(&repo, true);
+
+    fs::create_dir_all(dsh_home.join("profiles").join("desktop").join("node_modules")).unwrap();
+    fs::create_dir_all(&gemini_home).unwrap();
+    fs::create_dir_all(home.join(".claude")).unwrap();
+    fs::create_dir_all(home.join(".codex")).unwrap();
+    fs::create_dir_all(home.join(".config").join("opencode")).unwrap();
+    fs::create_dir_all(home.join(".gemini")).unwrap();
+
+    fs::write(home.join(".claude.json"), "{\"userKey\":1}\n").unwrap();
+    fs::write(home.join(".codex").join("config.toml"), "model = \"gpt-5\"\n").unwrap();
+    fs::write(
+        home.join(".config").join("opencode").join("opencode.json"),
+        "{\"theme\":\"dark\"}\n",
+    )
+    .unwrap();
+    fs::write(home.join(".gemini").join("settings.json"), "{\"vim\":true}\n").unwrap();
+
+    let paths = InstallerPaths::for_sandbox(home, flock_home, dsh_home, gemini_home, repo);
+
+    for target in [
+        HarnessTarget::Antigravity,
+        HarnessTarget::DshDesktop,
+        HarnessTarget::ClaudeCode,
+        HarnessTarget::Codex,
+        HarnessTarget::OpenCode,
+        HarnessTarget::GeminiCli,
+    ] {
+        let applied = apply_with_paths(&paths, target, false).unwrap();
+        assert!(applied.changed);
+
+        let dry = apply_with_paths(&paths, target, true).unwrap();
+        assert!(!dry.changed, "re-running dry-run for {target:?} should report !changed");
+        assert!(
+            !dry.diff_preview.is_empty(),
+            "applied dry-run for {target:?} must show written Flock config"
+        );
+    }
+
+    let agy_dry = apply_with_paths(&paths, HarnessTarget::Antigravity, true).unwrap();
+    assert!(agy_dry.diff_preview.contains("mcp_config.json"));
+    assert!(agy_dry.diff_preview.contains("peer=antigravity"));
+
+    let dsh_dry = apply_with_paths(&paths, HarnessTarget::DshDesktop, true).unwrap();
+    assert!(dsh_dry.diff_preview.contains(FLOCK_BLOCK_START));
+    assert!(dsh_dry.diff_preview.contains("dsh-plugin-flock"));
+
+    let claude_dry = apply_with_paths(&paths, HarnessTarget::ClaudeCode, true).unwrap();
+    assert!(claude_dry.diff_preview.contains("mcpServers"));
+    assert!(claude_dry.diff_preview.contains("mcp__flock__flock_roster"));
+    assert!(!claude_dry.diff_preview.contains("userKey"));
+
+    let codex_dry = apply_with_paths(&paths, HarnessTarget::Codex, true).unwrap();
+    assert!(codex_dry.diff_preview.contains("[mcp_servers.flock]"));
+    assert!(!codex_dry.diff_preview.contains("gpt-5"));
+
+    let oc_dry = apply_with_paths(&paths, HarnessTarget::OpenCode, true).unwrap();
+    assert!(oc_dry.diff_preview.contains("\"mcp\""));
+    assert!(!oc_dry.diff_preview.contains("theme"));
+
+    let gem_dry = apply_with_paths(&paths, HarnessTarget::GeminiCli, true).unwrap();
+    assert!(gem_dry.diff_preview.contains("httpUrl"));
+    assert!(!gem_dry.diff_preview.contains("vim"));
+}

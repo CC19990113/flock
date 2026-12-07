@@ -352,7 +352,7 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
                     disabled={!online || busyAction !== null}
                   >
                     <Eye size={12} />
-                    {t.harnesses.dryRunDiff}
+                    {h.applied ? t.harnesses.viewConfig : t.harnesses.dryRunDiff}
                   </button>
                   <button
                     type="button"
@@ -427,7 +427,9 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
             <div className="modal-header">
               <span>
                 {preview.mode === "apply"
-                  ? t.harnesses.previewTitleApply
+                  ? preview.result.changed
+                    ? t.harnesses.previewTitleApply
+                    : t.harnesses.previewTitleApplied
                   : t.harnesses.previewTitleRollback}{" "}
                 <span>{getHarnessLabel(t, preview.result.target)}</span>{" "}
                 <span className="mono" style={{ color: "var(--text-muted)", fontWeight: 500 }}>
@@ -465,20 +467,22 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
                 className="btn"
                 onClick={() => setPreview(null)}
               >
-                {t.harnesses.cancel}
+                {preview.result.changed ? t.harnesses.cancel : t.harnesses.close}
               </button>
-              <button
-                type="button"
-                className={`btn ${preview.mode === "rollback" ? "btn-danger" : "btn-primary"}`}
-                onClick={() =>
-                  void handleExecute(preview.result.target, preview.mode)
-                }
-                disabled={busyAction !== null}
-              >
-                {preview.mode === "apply"
-                  ? t.harnesses.confirmApply
-                  : t.harnesses.confirmRollback}
-              </button>
+              {preview.result.changed && (
+                <button
+                  type="button"
+                  className={`btn ${preview.mode === "rollback" ? "btn-danger" : "btn-primary"}`}
+                  onClick={() =>
+                    void handleExecute(preview.result.target, preview.mode)
+                  }
+                  disabled={busyAction !== null}
+                >
+                  {preview.mode === "apply"
+                    ? t.harnesses.confirmApply
+                    : t.harnesses.confirmRollback}
+                </button>
+              )}
             </div>
           </div>
         </div>
