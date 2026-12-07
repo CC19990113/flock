@@ -473,9 +473,15 @@ async fn main() -> Result<()> {
             let v = serde_json::to_value(&detections)?;
             print_output(&v, cli.json, |_| {
                 for d in &detections {
+                    let running_label = match (d.running_gui, d.running_cli) {
+                        (true, true) => "app+cli",
+                        (true, false) => "app",
+                        (false, true) => "cli",
+                        (false, false) => "false",
+                    };
                     println!(
-                        "{:<14} installed={:<5} applied={:<5} running={:<5} phase2={:<5} | {}",
-                        d.id, d.installed, d.applied, d.running, d.phase2, d.details
+                        "{:<14} installed={:<5} applied={:<5} running={:<7} phase2={:<5} | {}",
+                        d.id, d.installed, d.applied, running_label, d.phase2, d.details
                     );
                 }
             });

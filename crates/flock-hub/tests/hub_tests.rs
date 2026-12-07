@@ -3655,3 +3655,190 @@ async fn test_multi_round_4_agent_hop_count_progression() {
     let over = send_msg("dsh", vec!["codex"], "Hop 21 should fail", None).await;
     assert_eq!(over.status().as_u16(), 429);
 }
+
+#[tokio::test]
+async fn test_dispatch_preference_app_first_fallback_app_only_and_cli_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = FlockStore::open(dir.path()).unwrap();
+
+    #[cfg(windows)]
+    let agy_script = {
+        let p = dir.path().join("mock-agy.cmd");
+        let content = "@echo off\r\necho {\"type\":\"result\",\"result\":\"AGY_CLI_OK\",\"conversation_id\":\"agy-cli-conv-1\"}\r\n";
+        std::fs::write(&p, content).unwrap();
+        p
+    };
+    #[cfg(not(windows))]
+    let agy_script = {
+        use std::os::unix::fs::PermissionsExt;
+        let p = dir.path().join("mock-agy.sh");
+        let content = "#!/bin/sh\necho '{\"type\":\"result\",\"result\":\"AGY_CLI_OK\",\"conversation_id\":\"agy-cli-conv-1\"}'\n";
+        std::fs::write(&p, content).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    };
+
+    let mut overrides = std::collections::HashMap::new();
+    overrides.insert(flock_core::HarnessKind::Antigravity, agy_script);
+    let cli_runner = Arc::new(flock_hub::CliRunner::with_overrides(
+        overrides,
+        false,
+        Duration::from_secs(10),
+    ));
+    let sg_cfg = flock_sessiongraph::SessionGraphConfig::with_index_path(
+        dir.path().join("sessiongraph.db"),
+    );
+    let state = HubState::with_sessiongraph_and_cli_runner(
+        store,
+        Arc::new(flock_sessiongraph::SessionGraphEngine::new(sg_cfg)),
+        cli_runner,
+    );
+    let addr = start_hub_with_state(Arc::clone(&state)).await;
+    let http = reqwest::Client::new();
+
+    // 1. Default AppFirst: Antigravity App is NOT registered, so is_peer_online is true via `agy` CLI
+    //    and sending falls back to `agy` CLI runner cleanly.
+    let agy_peer = state.store.get_peer("antigravity").unwrap().unwrap();
+    assert_eq!(
+        agy_peer.permissions.dispatch_preference,
+        flock_core::DispatchPreference::AppFirst
+    );
+    assert!(state.is_peer_online(&agy_peer).await);
+
+    let resp = http
+        .post(format!("http://{addr}/api/v1/messages"))
+        .json(&SendMessageRequest {
+            from_peer: Some("dsh".to_string()),
+            from_session: None,
+            room_id: Some("room-pref-1".to_string()),
+            targets: vec![TargetRoute {
+                peer_id: "antigravity".to_string(),
+                session_strategy: SessionStrategy::New {
+                    title: None,
+                    cwd: None,
+                },
+            }],
+            content: "Fallback to agy CLI".to_string(),
+            reply_to: None,
+            room_title: None,
+            attachments: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let body: SendMessageResponse = resp.json().await.unwrap();
+    let del_id = body.deliveries[0].id.clone();
+
+    let mut delivered = false;
+    for _ in 0..80 {
+        if let Some(d) = state.store.get_delivery(&del_id).unwrap() {
+            if d.status == DeliveryStatus::Delivered {
+                assert_eq!(d.target_session.as_deref(), Some("agy-cli-conv-1"));
+                delivered = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(delivered, "AppFirst should fall back to agy CLI when App is closed");
+
+    // 2. AppOnly: with App closed, peer is offline and delivery stays waiting (not dispatched to CLI).
+    let mut app_only_peer = agy_peer.clone();
+    app_only_peer.permissions.dispatch_preference = flock_core::DispatchPreference::AppOnly;
+    app_only_peer.permissions.debounce_ms = 50;
+    state.store.upsert_peer(&app_only_peer).unwrap();
+    assert!(!state.is_peer_online(&app_only_peer).await);
+
+    let resp2 = http
+        .post(format!("http://{addr}/api/v1/messages"))
+        .json(&SendMessageRequest {
+            from_peer: Some("dsh".to_string()),
+            from_session: None,
+            room_id: Some("room-pref-2".to_string()),
+            targets: vec![TargetRoute {
+                peer_id: "antigravity".to_string(),
+                session_strategy: SessionStrategy::New {
+                    title: None,
+                    cwd: None,
+                },
+            }],
+            content: "AppOnly should wait".to_string(),
+            reply_to: None,
+            room_title: None,
+            attachments: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp2.status().as_u16(), 200);
+    let body2: SendMessageResponse = resp2.json().await.unwrap();
+    let del_id2 = body2.deliveries[0].id.clone();
+
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let d2 = state.store.get_delivery(&del_id2).unwrap().unwrap();
+    assert_ne!(
+        d2.status,
+        DeliveryStatus::Delivered,
+        "AppOnly must not fall back to CLI when App is closed"
+    );
+
+    // 3. CliOnly: even with an agy_inbox waiter active, peer remains online via CLI and routes to CLI.
+    let waiter_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        let _ = waiter_state
+            .agy_inbox
+            .wait_for_messages("agy-app-waiter-1", 5_000)
+            .await;
+    });
+    for _ in 0..20 {
+        if state.agy_inbox.has_waiter("agy-app-waiter-1").await {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(state.agy_inbox.has_waiter("agy-app-waiter-1").await);
+    let mut cli_only_peer = agy_peer;
+    cli_only_peer.permissions.dispatch_preference = flock_core::DispatchPreference::CliOnly;
+    cli_only_peer.permissions.debounce_ms = 50;
+    state.store.upsert_peer(&cli_only_peer).unwrap();
+    assert!(state.is_peer_online(&cli_only_peer).await);
+
+    let resp3 = http
+        .post(format!("http://{addr}/api/v1/messages"))
+        .json(&SendMessageRequest {
+            from_peer: Some("dsh".to_string()),
+            from_session: None,
+            room_id: Some("room-pref-3".to_string()),
+            targets: vec![TargetRoute {
+                peer_id: "antigravity".to_string(),
+                session_strategy: SessionStrategy::New {
+                    title: None,
+                    cwd: None,
+                },
+            }],
+            content: "CliOnly route".to_string(),
+            reply_to: None,
+            room_title: None,
+            attachments: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp3.status().as_u16(), 200);
+    let body3: SendMessageResponse = resp3.json().await.unwrap();
+    let del_id3 = body3.deliveries[0].id.clone();
+
+    let mut delivered3 = false;
+    for _ in 0..80 {
+        if let Some(d) = state.store.get_delivery(&del_id3).unwrap() {
+            if d.status == DeliveryStatus::Delivered {
+                assert_eq!(d.target_session.as_deref(), Some("agy-cli-conv-1"));
+                delivered3 = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(delivered3, "CliOnly should dispatch via CLI even when App waiter is present");
+}

@@ -324,6 +324,8 @@ pub struct SessionGraphProgressPayload {
     pub run_id: String,
     pub phase: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase_progress: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_workspace: Option<String>,

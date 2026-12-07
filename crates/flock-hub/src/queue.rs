@@ -4,8 +4,8 @@ use crate::cli_runner::{
 };
 use crate::state::HubState;
 use flock_core::{
-    now_unix_ms, now_unix_secs, ChatMessage, DeliveryRecord, DeliveryStatus, FlockError,
-    HarnessKind, PeerEndpoint, PeerProfile, Result, RunState, SendMessageRequest,
+    now_unix_ms, now_unix_secs, ChatMessage, DeliveryRecord, DeliveryStatus, DispatchPreference,
+    FlockError, HarnessKind, PeerEndpoint, PeerProfile, Result, RunState, SendMessageRequest,
     SendMessageResponse, SessionFilter, SessionRef, SessionStrategy, StreamDeltaPayload,
     TargetRoute, WsUiEvent, DEFAULT_MAX_AUTONOMOUS_HOPS,
 };
@@ -735,14 +735,15 @@ pub async fn run_queue_tick(state: &Arc<HubState>) -> Result<Option<Instant>> {
         };
 
         if now_ms >= deadline_ms && !debouncing_batch.is_empty() {
-            // For CLI harnesses without a live WS adapter, synchronously acquire the in-memory
-            // busy slot BEFORE spawning (including per-room `__new__:{room_id}` slots) so
-            // concurrent deliveries cannot race through `is_target_idle`.
-            let ws_connected = state.adapters.read().await.contains_key(&peer.id);
-            let cli_busy_guard = if matches!(peer.endpoint, PeerEndpoint::Local)
-                && !ws_connected
-                && is_cli_harness(peer.harness_kind)
-            {
+            // When routing via CLI, synchronously acquire the in-memory busy slot BEFORE spawning
+            // (including per-room `__new__:{room_id}` slots) so concurrent deliveries cannot race
+            // through `is_target_idle`.
+            let channel = if matches!(peer.endpoint, PeerEndpoint::Local) {
+                resolve_local_channel(state, &peer, &session_key).await
+            } else {
+                LocalDispatchChannel::App
+            };
+            let cli_busy_guard = if channel == LocalDispatchChannel::Cli {
                 match state.cli_runner.try_acquire_session(&peer.id, &session_key) {
                     Some(guard) => Some(guard),
                     None => {
@@ -836,6 +837,54 @@ async fn refresh_antigravity_states(state: &Arc<HubState>, pending: &[DeliveryRe
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalDispatchChannel {
+    App,
+    Cli,
+    Unavailable,
+}
+
+async fn resolve_local_channel(
+    state: &Arc<HubState>,
+    peer: &PeerProfile,
+    session_key: &str,
+) -> LocalDispatchChannel {
+    let app_live = if peer.harness_kind == HarnessKind::Antigravity {
+        !state.agy_registry.is_empty().await
+            || !state.agy_inbox.waiter_session_ids().await.is_empty()
+            || (!is_new_session_key(session_key) && state.agy_inbox.has_waiter(session_key).await)
+    } else {
+        state.adapters.read().await.contains_key(&peer.id)
+    };
+    let cli_avail = state.cli_runner.is_available(peer.harness_kind);
+
+    match peer.permissions.dispatch_preference {
+        DispatchPreference::AppFirst => {
+            if app_live {
+                LocalDispatchChannel::App
+            } else if cli_avail {
+                LocalDispatchChannel::Cli
+            } else {
+                LocalDispatchChannel::Unavailable
+            }
+        }
+        DispatchPreference::AppOnly => {
+            if app_live {
+                LocalDispatchChannel::App
+            } else {
+                LocalDispatchChannel::Unavailable
+            }
+        }
+        DispatchPreference::CliOnly => {
+            if cli_avail {
+                LocalDispatchChannel::Cli
+            } else {
+                LocalDispatchChannel::Unavailable
+            }
+        }
+    }
+}
+
 async fn is_target_idle(
     state: &Arc<HubState>,
     peer: &PeerProfile,
@@ -845,57 +894,27 @@ async fn is_target_idle(
         return Ok(true);
     }
 
-    let ws_connected = state.adapters.read().await.contains_key(&peer.id);
+    let channel = resolve_local_channel(state, peer, session_key).await;
+    if channel == LocalDispatchChannel::Unavailable {
+        return Ok(false);
+    }
 
     if is_new_session_key(session_key) {
         if !peer.permissions.allow_new_session {
             return Ok(false);
         }
-        return match peer.harness_kind {
-            HarnessKind::Antigravity => {
-                Ok(!state.agy_registry.is_empty().await
-                    || !state.agy_inbox.waiter_session_ids().await.is_empty())
+        return match channel {
+            LocalDispatchChannel::Cli => {
+                Ok(!state.cli_runner.is_session_busy(&peer.id, session_key))
             }
-            HarnessKind::DshDesktop => Ok(ws_connected),
-            HarnessKind::ClaudeCode
-            | HarnessKind::Codex
-            | HarnessKind::OpenCode
-            | HarnessKind::GeminiCli => {
-                if ws_connected {
-                    return Ok(true);
-                }
-                Ok(state.cli_runner.is_available(peer.harness_kind)
-                    && !state.cli_runner.is_session_busy(&peer.id, session_key))
-            }
-            _ => Ok(ws_connected),
+            LocalDispatchChannel::App => Ok(true),
+            LocalDispatchChannel::Unavailable => Ok(false),
         };
     }
 
     let session = state.store.get_session(&peer.id, session_key)?;
-    match peer.harness_kind {
-        HarnessKind::DshDesktop => {
-            if !ws_connected {
-                return Ok(false);
-            }
-            Ok(session.is_some_and(|s| s.run_state == RunState::Idle))
-        }
-        HarnessKind::Antigravity => {
-            if let Some(s) = session {
-                return Ok(s.run_state == RunState::Idle);
-            }
-            // If wait-inbox is actively listening for this session ID, treat as Idle
-            Ok(state.agy_inbox.has_waiter(session_key).await)
-        }
-        HarnessKind::ClaudeCode
-        | HarnessKind::Codex
-        | HarnessKind::OpenCode
-        | HarnessKind::GeminiCli => {
-            if ws_connected {
-                return Ok(session.is_some_and(|s| s.run_state == RunState::Idle));
-            }
-            if !state.cli_runner.is_available(peer.harness_kind) {
-                return Ok(false);
-            }
+    match channel {
+        LocalDispatchChannel::Cli => {
             if state.cli_runner.is_session_busy(&peer.id, session_key) {
                 return Ok(false);
             }
@@ -907,13 +926,16 @@ async fn is_target_idle(
             }
             Ok(true)
         }
-        _ => {
-            if ws_connected {
-                Ok(session.is_some_and(|s| s.run_state == RunState::Idle))
-            } else {
-                Ok(false)
+        LocalDispatchChannel::App => match peer.harness_kind {
+            HarnessKind::Antigravity => {
+                if let Some(s) = session {
+                    return Ok(s.run_state == RunState::Idle);
+                }
+                Ok(state.agy_inbox.has_waiter(session_key).await)
             }
-        }
+            _ => Ok(session.is_some_and(|s| s.run_state == RunState::Idle)),
+        },
+        LocalDispatchChannel::Unavailable => Ok(false),
     }
 }
 
@@ -968,23 +990,32 @@ async fn dispatch_batch(
                 Err(e) => Err(FlockError::Internal(format!("remote peer failed: {e}"))),
             }
         }
-        PeerEndpoint::Local => match peer.harness_kind {
-            HarnessKind::Antigravity => {
-                drop(cli_busy_guard);
-                dispatch_antigravity(
+        PeerEndpoint::Local => match resolve_local_channel(&state, &peer, &session_key).await {
+            LocalDispatchChannel::Cli => {
+                dispatch_cli_runner(
                     &state,
                     &peer,
                     &session_key,
-                    first_delivery,
-                    &messages,
+                    &batch,
+                    first_msg,
                     &prompt_text,
+                    cli_busy_guard,
                 )
                 .await
             }
-            kind if is_cli_harness(kind) => {
-                // Live WS adapter takes precedence over headless CLI runner when connected
-                if state.adapters.read().await.contains_key(&peer.id) {
-                    drop(cli_busy_guard);
+            LocalDispatchChannel::App => {
+                drop(cli_busy_guard);
+                if peer.harness_kind == HarnessKind::Antigravity {
+                    dispatch_antigravity(
+                        &state,
+                        &peer,
+                        &session_key,
+                        first_delivery,
+                        &messages,
+                        &prompt_text,
+                    )
+                    .await
+                } else {
                     dispatch_ws_adapter(
                         &state,
                         &peer.id,
@@ -994,30 +1025,14 @@ async fn dispatch_batch(
                         &prompt_text,
                     )
                     .await
-                } else {
-                    dispatch_cli_runner(
-                        &state,
-                        &peer,
-                        &session_key,
-                        &batch,
-                        first_msg,
-                        &prompt_text,
-                        cli_busy_guard,
-                    )
-                    .await
                 }
             }
-            _ => {
+            LocalDispatchChannel::Unavailable => {
                 drop(cli_busy_guard);
-                dispatch_ws_adapter(
-                    &state,
-                    &peer.id,
-                    &session_key,
-                    first_delivery,
-                    first_msg,
-                    &prompt_text,
-                )
-                .await
+                Err(FlockError::Internal(format!(
+                    "peer '{}' has no active App or Terminal channel for dispatch preference {:?}",
+                    peer.id, peer.permissions.dispatch_preference
+                )))
             }
         },
     };

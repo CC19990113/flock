@@ -4,10 +4,11 @@ use crate::antigravity::{
 };
 use crate::cli_runner::{is_cli_harness, sessiongraph_source_for_harness, CliRunner};
 use flock_core::{
-    now_unix_secs, sessiongraph_config_path, sessiongraph_db_path, ApplyResult, DoctorReport,
-    FlockError, HarnessDetection, HarnessKind, HarnessTarget, PeerProfile, PeerStatusSummary,
-    Result, RunState, SessionFilter, SessionGraphProgressPayload, SessionGraphSourceProgress,
-    SessionGraphSyncRequest, SessionGraphUserConfig, SessionRef, WsAdapterMessage, WsUiEvent,
+    now_unix_secs, sessiongraph_config_path, sessiongraph_db_path, ApplyResult,
+    DispatchPreference, DoctorReport, FlockError, HarnessDetection, HarnessKind, HarnessTarget,
+    PeerProfile, PeerStatusSummary, Result, RunState, SessionFilter, SessionGraphProgressPayload,
+    SessionGraphSourceProgress, SessionGraphSyncRequest, SessionGraphUserConfig, SessionRef,
+    WsAdapterMessage, WsUiEvent,
 };
 use flock_sessiongraph::{
     IndexProgress, IndexRequest, SessionGraphConfig, SessionGraphEngine, SessionGraphQuery,
@@ -332,6 +333,7 @@ impl HubState {
         let initial_payload = SessionGraphProgressPayload {
             run_id: run_id.clone(),
             phase: "discovering".to_string(),
+            phase_progress: None,
             current_source: None,
             current_workspace: None,
             current_session_id: None,
@@ -364,7 +366,7 @@ impl HubState {
         tokio::task::spawn_blocking(move || {
             let _guard = SyncingGuard(Arc::clone(&state.sg_syncing));
             let progress_buf = std::sync::Mutex::new((
-                VecDeque::<String>::with_capacity(16),
+                VecDeque::<String>::with_capacity(32),
                 Option::<SessionGraphProgressPayload>::None,
             ));
 
@@ -380,7 +382,7 @@ impl HubState {
                         let (recent_items, last_payload) = &mut *buf;
                         if let Some(item) = prog.recent_item {
                             if recent_items.back() != Some(&item) {
-                                if recent_items.len() >= 16 {
+                                if recent_items.len() >= 32 {
                                     recent_items.pop_front();
                                 }
                                 recent_items.push_back(item);
@@ -390,6 +392,7 @@ impl HubState {
                         let payload = SessionGraphProgressPayload {
                             run_id: run_id_clone.clone(),
                             phase: prog.phase,
+                            phase_progress: prog.phase_progress,
                             current_source: prog.current_source,
                             current_workspace: prog.current_workspace,
                             current_session_id: prog.current_session_id,
@@ -431,6 +434,7 @@ impl HubState {
                     let mut done_payload = last_payload.unwrap_or_else(|| SessionGraphProgressPayload {
                         run_id: run_id_clone.clone(),
                         phase: "done".to_string(),
+                        phase_progress: Some(100),
                         current_source: None,
                         current_workspace: None,
                         current_session_id: None,
@@ -444,6 +448,7 @@ impl HubState {
                         error: None,
                     });
                     done_payload.phase = "done".to_string();
+                    done_payload.phase_progress = Some(100);
                     done_payload.current_source = None;
                     done_payload.current_workspace = None;
                     done_payload.current_session_id = None;
@@ -459,6 +464,7 @@ impl HubState {
                     let mut err_payload = last_payload.unwrap_or_else(|| SessionGraphProgressPayload {
                         run_id: run_id_clone.clone(),
                         phase: "error".to_string(),
+                        phase_progress: None,
                         current_source: None,
                         current_workspace: None,
                         current_session_id: None,
@@ -490,29 +496,22 @@ impl HubState {
     }
 
     pub async fn is_peer_online(&self, peer: &PeerProfile) -> bool {
-        if self.adapters.read().await.contains_key(&peer.id) {
+        if peer.harness_kind == HarnessKind::Remote {
             return true;
         }
-        match peer.harness_kind {
-            HarnessKind::Antigravity => {
-                if !self.agy_registry.is_empty().await {
-                    return true;
-                }
-                if !self.agy_inbox.waiter_session_ids().await.is_empty() {
-                    return true;
-                }
-                self.store
-                    .list_sessions(Some(&peer.id))
-                    .unwrap_or_default()
-                    .iter()
-                    .any(|s| s.run_state != RunState::Offline)
-            }
-            HarnessKind::ClaudeCode
-            | HarnessKind::Codex
-            | HarnessKind::OpenCode
-            | HarnessKind::GeminiCli => self.cli_runner.is_available(peer.harness_kind),
-            HarnessKind::Remote => true,
-            _ => false,
+        let app_live = if self.adapters.read().await.contains_key(&peer.id) {
+            true
+        } else if peer.harness_kind == HarnessKind::Antigravity {
+            !self.agy_registry.is_empty().await
+                || !self.agy_inbox.waiter_session_ids().await.is_empty()
+        } else {
+            false
+        };
+        let cli_avail = self.cli_runner.is_available(peer.harness_kind);
+        match peer.permissions.dispatch_preference {
+            DispatchPreference::AppFirst => app_live || cli_avail,
+            DispatchPreference::AppOnly => app_live,
+            DispatchPreference::CliOnly => cli_avail,
         }
     }
 

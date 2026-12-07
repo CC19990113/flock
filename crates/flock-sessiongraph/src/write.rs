@@ -153,6 +153,17 @@ pub fn read_index_state(index_path: &Path) -> Option<ExistingIndex> {
 
 /// Execute `write_index` and shrink SQLite heap memory afterward.
 pub fn write_index(plan: &WritePlan<'_>) -> Result<WriteSummary, String> {
+    write_index_with_progress(plan, |_, _, _, _| {})
+}
+
+/// Execute `write_index` with per-session write progress callbacks and shrink SQLite heap memory afterward.
+pub fn write_index_with_progress<F>(
+    plan: &WritePlan<'_>,
+    mut on_progress: F,
+) -> Result<WriteSummary, String>
+where
+    F: FnMut(usize, usize, usize, &IndexedSession),
+{
     if let Some(parent) = plan.index_path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)
@@ -171,7 +182,8 @@ pub fn write_index(plan: &WritePlan<'_>) -> Result<WriteSummary, String> {
     let preserve = plan.force && plan.preserve_existing && plan.index_path.exists();
 
     let connection = open_writer(&target)?;
-    let written = create_schema(&connection).and_then(|()| write_all(&connection, plan, preserve));
+    let written = create_schema(&connection)
+        .and_then(|()| write_all(&connection, plan, preserve, &mut on_progress));
     if let Err(error) = written {
         let _ = connection.execute_batch("PRAGMA shrink_memory;");
         drop(connection);
@@ -234,7 +246,15 @@ pub fn shrink_memory(connection: &Connection) -> Result<(), String> {
         .map_err(|error| format!("shrink_memory: {error}"))
 }
 
-fn write_all(connection: &Connection, plan: &WritePlan<'_>, preserve: bool) -> Result<(), String> {
+fn write_all<F>(
+    connection: &Connection,
+    plan: &WritePlan<'_>,
+    preserve: bool,
+    on_progress: &mut F,
+) -> Result<(), String>
+where
+    F: FnMut(usize, usize, usize, &IndexedSession),
+{
     if preserve {
         let existing = plan.index_path.to_string_lossy().into_owned();
         connection
@@ -242,7 +262,7 @@ fn write_all(connection: &Connection, plan: &WritePlan<'_>, preserve: bool) -> R
             .map_err(|error| format!("attach previous index: {error}"))?;
     }
 
-    let outcome = apply_plan(connection, plan, preserve);
+    let outcome = apply_plan(connection, plan, preserve, on_progress);
     if outcome.is_err() {
         let _ = connection.execute_batch("ROLLBACK;");
     }
@@ -252,7 +272,15 @@ fn write_all(connection: &Connection, plan: &WritePlan<'_>, preserve: bool) -> R
     outcome
 }
 
-fn apply_plan(connection: &Connection, plan: &WritePlan<'_>, preserve: bool) -> Result<(), String> {
+fn apply_plan<F>(
+    connection: &Connection,
+    plan: &WritePlan<'_>,
+    preserve: bool,
+    on_progress: &mut F,
+) -> Result<(), String>
+where
+    F: FnMut(usize, usize, usize, &IndexedSession),
+{
     connection
         .execute_batch("BEGIN IMMEDIATE;")
         .map_err(|error| format!("begin: {error}"))?;
@@ -309,7 +337,9 @@ fn apply_plan(connection: &Connection, plan: &WritePlan<'_>, preserve: bool) -> 
         .prepare("INSERT INTO entry_fts (rowid, tokens) VALUES (?1, ?2)")
         .map_err(database_error)?;
 
-    for item in plan.sessions {
+    let total_sessions = plan.sessions.len();
+    let mut entries_written = 0usize;
+    for (idx, item) in plan.sessions.iter().enumerate() {
         let source_path = &item.source_path;
         remove_fts_for_source
             .execute(params![item.session.id, source_path])
@@ -359,6 +389,8 @@ fn apply_plan(connection: &Connection, plan: &WritePlan<'_>, preserve: bool) -> 
                 ])
                 .map_err(database_error)?;
         }
+        entries_written += item.session.entries.len();
+        on_progress(idx + 1, total_sessions, entries_written, item);
     }
 
     let mut upsert_meta = connection

@@ -247,6 +247,8 @@ pub struct SourceProgress {
 #[serde(rename_all = "camelCase")]
 pub struct IndexProgress {
     pub phase: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase_progress: Option<u8>,
     pub current_source: Option<String>,
     pub current_workspace: Option<String>,
     pub current_session_id: Option<String>,
@@ -457,6 +459,7 @@ impl SessionGraphEngine {
             per_source_meta[idx].status = "scanning".to_owned();
             on_progress(IndexProgress {
                 phase: "discovering".to_owned(),
+                phase_progress: None,
                 current_source: Some(sid.to_owned()),
                 current_workspace: None,
                 current_session_id: None,
@@ -469,7 +472,8 @@ impl SessionGraphEngine {
             });
 
             let items = scanner.scan(&self.config);
-            per_source_meta[idx].discovered = items.len();
+            let scanned_len = items.len();
+            per_source_meta[idx].discovered = scanned_len;
             per_source_meta[idx].status = if items.is_empty() {
                 "done".to_owned()
             } else {
@@ -479,6 +483,7 @@ impl SessionGraphEngine {
 
             on_progress(IndexProgress {
                 phase: "discovering".to_owned(),
+                phase_progress: None,
                 current_source: Some(sid.to_owned()),
                 current_workspace: None,
                 current_session_id: None,
@@ -487,7 +492,7 @@ impl SessionGraphEngine {
                 entries_indexed: 0,
                 elapsed_ms: started.elapsed().as_millis() as u64,
                 per_source: per_source_meta.clone(),
-                recent_item: None,
+                recent_item: Some(format!("[scan] {} · {} sessions", sid, scanned_len)),
             });
         }
 
@@ -618,6 +623,7 @@ impl SessionGraphEngine {
                             .collect();
                         on_progress(IndexProgress {
                             phase: "parsing".to_owned(),
+                            phase_progress: None,
                             current_source: Some(item.source.to_owned()),
                             current_workspace: Some(ws_full.to_owned()),
                             current_session_id: Some(sid.to_owned()),
@@ -729,6 +735,7 @@ impl SessionGraphEngine {
 
         on_progress(IndexProgress {
             phase: "writing".to_owned(),
+            phase_progress: Some(0),
             current_source: None,
             current_workspace: None,
             current_session_id: None,
@@ -737,7 +744,11 @@ impl SessionGraphEngine {
             entries_indexed: final_entries_parsed,
             elapsed_ms: started.elapsed().as_millis() as u64,
             per_source: final_per_source.clone(),
-            recent_item: None,
+            recent_item: Some(format!(
+                "[sqlite] committing {} sessions ({} entries)...",
+                candidates.len(),
+                final_entries_parsed
+            )),
         });
 
         let preserve_existing = if opts.force && opts.sources.is_some() {
@@ -747,7 +758,8 @@ impl SessionGraphEngine {
         };
 
         let indexed_at = now_millis();
-        let summary = write::write_index(&write::WritePlan {
+        let mut last_write_emit = Instant::now();
+        let write_plan = write::WritePlan {
             index_path: &self.config.index_path,
             force,
             preserve_existing,
@@ -756,11 +768,40 @@ impl SessionGraphEngine {
             discovered: discovered_count,
             failed: failed.len(),
             indexed_at,
+        };
+        let summary = write::write_index_with_progress(&write_plan, |written, total, entries_written, item| {
+            let should_emit = written == 1
+                || written == total
+                || written % 64 == 0
+                || last_write_emit.elapsed() >= Duration::from_millis(90);
+            if !should_emit {
+                return;
+            }
+            last_write_emit = Instant::now();
+            let pct = ((written * 100) / total.max(1)).min(100) as u8;
+            let ws_short = workspace_short_label(&item.session.cwd);
+            on_progress(IndexProgress {
+                phase: "writing".to_owned(),
+                phase_progress: Some(pct),
+                current_source: Some(item.source.to_owned()),
+                current_workspace: Some(item.session.cwd.clone()),
+                current_session_id: Some(item.session.id.clone()),
+                total_sessions: total_pending,
+                processed_sessions: total_pending,
+                entries_indexed: final_entries_parsed,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                per_source: final_per_source.clone(),
+                recent_item: Some(format!(
+                    "[sqlite] {} · {} ({}/{}, {} entries)",
+                    item.source, ws_short, written, total, entries_written
+                )),
+            });
         })
         .map_err(SessionGraphError::Io)?;
 
         on_progress(IndexProgress {
             phase: "done".to_owned(),
+            phase_progress: Some(100),
             current_source: None,
             current_workspace: None,
             current_session_id: None,
@@ -1661,6 +1702,13 @@ mod tests {
         assert!(recorded
             .iter()
             .any(|e| e.recent_item.as_deref() == Some("[dsh] flock · sess-abc123")));
+        assert!(recorded
+            .iter()
+            .any(|e| e.phase == "writing"
+                && e.phase_progress.is_some()
+                && e.recent_item
+                    .as_deref()
+                    .is_some_and(|line| line.starts_with("[sqlite] "))));
 
         // Force rebuild with only ["dsh"] must cleanly prune unchecked "claude" rows.
         let pruned = engine

@@ -71,6 +71,15 @@ pub enum PeerEndpoint {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DispatchPreference {
+    #[default]
+    AppFirst,
+    AppOnly,
+    CliOnly,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerPermissions {
     #[serde(default = "default_true")]
@@ -91,6 +100,8 @@ pub struct PeerPermissions {
     pub max_retries: u32,
     #[serde(default = "default_retry_backoff_ms")]
     pub retry_backoff_ms: u64,
+    #[serde(default)]
+    pub dispatch_preference: DispatchPreference,
 }
 
 impl Default for PeerPermissions {
@@ -105,6 +116,7 @@ impl Default for PeerPermissions {
             debounce_ms: DEFAULT_DEBOUNCE_MS,
             max_retries: DEFAULT_MAX_RETRIES,
             retry_backoff_ms: DEFAULT_RETRY_BACKOFF_MS,
+            dispatch_preference: DispatchPreference::AppFirst,
         }
     }
 }
@@ -542,6 +554,14 @@ pub struct HarnessDetection {
     pub installed: bool,
     pub applied: bool,
     pub running: bool,
+    #[serde(default)]
+    pub running_gui: bool,
+    #[serde(default)]
+    pub running_cli: bool,
+    #[serde(default)]
+    pub supports_gui: bool,
+    #[serde(default)]
+    pub supports_cli: bool,
     pub details: String,
     pub phase2: bool,
 }
@@ -647,6 +667,7 @@ mod tests {
         let progress = crate::wire::SessionGraphProgressPayload {
             run_id: "run-1".to_string(),
             phase: "parsing".to_string(),
+            phase_progress: None,
             current_source: Some("dsh".to_string()),
             current_workspace: Some("flock".to_string()),
             current_session_id: Some("s-1".to_string()),
