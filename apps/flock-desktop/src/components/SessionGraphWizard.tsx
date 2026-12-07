@@ -55,11 +55,12 @@ const SOURCE_SHORT: Record<string, string> = {
 
 const ORBIT_COORDS: Array<{ x: number; y: number }> = [
   { x: 86, y: 54 },
-  { x: 434, y: 54 },
-  { x: 80, y: 196 },
-  { x: 440, y: 196 },
   { x: 260, y: 26 },
-  { x: 260, y: 216 },
+  { x: 434, y: 54 },
+  { x: 64, y: 124 },
+  { x: 456, y: 124 },
+  { x: 112, y: 204 },
+  { x: 408, y: 204 },
 ];
 
 function computeProgressPct(progress: SessionGraphProgressPayload | null): number {
@@ -446,8 +447,8 @@ export const SessionGraphWizard: React.FC<SessionGraphWizardProps> = ({
 
                   <circle cx="260" cy="124" r="82" fill="url(#sgCoreGlow)" />
 
-                  {activePerSource.slice(0, 6).map((sp, idx) => {
-                    const pos = ORBIT_COORDS[idx] ?? ORBIT_COORDS[0];
+                  {activePerSource.slice(0, ORBIT_COORDS.length).map((sp, idx) => {
+                    const pos = ORBIT_COORDS[idx % ORBIT_COORDS.length];
                     const cx = 260;
                     const cy = 124;
                     const midX = (pos.x + cx) / 2;
@@ -529,8 +530,8 @@ export const SessionGraphWizard: React.FC<SessionGraphWizardProps> = ({
                   </g>
 
                   {/* Radial Source Nodes */}
-                  {activePerSource.slice(0, 6).map((sp, idx) => {
-                    const pos = ORBIT_COORDS[idx] ?? ORBIT_COORDS[0];
+                  {activePerSource.slice(0, ORBIT_COORDS.length).map((sp, idx) => {
+                    const pos = ORBIT_COORDS[idx % ORBIT_COORDS.length];
                     const isSourceActive =
                       sp.status === "parsing" || sp.status === "scanning";
                     const isSourceDone = sp.status === "done" || isDone;

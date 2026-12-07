@@ -128,7 +128,7 @@ pub struct SessionGraphParams {
     /// Workspace path filter.
     #[serde(default)]
     pub workspace: Option<String>,
-    /// Source filter ("dsh", "codex", "antigravity", "claude", "flock_rooms").
+    /// Source filter ("dsh", "codex", "antigravity", "claude", "opencode", "gemini", "flock_rooms").
     #[serde(default)]
     pub source: Option<String>,
     /// Lower bound timestamp in Unix ms.

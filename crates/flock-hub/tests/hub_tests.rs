@@ -1729,7 +1729,7 @@ async fn test_sessiongraph_first_run_gate_discover_and_streaming_sync() {
     assert!(setup_before.enabled_sources.is_empty());
     assert!(!setup_before.syncing);
 
-    // 3. GET /api/v1/sessiongraph/discover -> all 5 sources, claude available with 1 session
+    // 3. GET /api/v1/sessiongraph/discover -> all 7 sources, claude available with 1 session
     let discover_val: Value = http
         .get(format!("http://{addr}/api/v1/sessiongraph/discover"))
         .send()
@@ -1740,7 +1740,7 @@ async fn test_sessiongraph_first_run_gate_discover_and_streaming_sync() {
         .unwrap();
     let sources: Vec<SessionGraphSourceDiscovery> =
         serde_json::from_value(discover_val["sources"].clone()).unwrap();
-    assert_eq!(sources.len(), 5);
+    assert_eq!(sources.len(), 7);
     let claude_info = sources.iter().find(|s| s.source == "claude").unwrap();
     assert!(claude_info.available);
     assert_eq!(claude_info.session_count, 1);

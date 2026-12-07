@@ -307,6 +307,8 @@ export type SessionGraphSource =
   | "codex"
   | "antigravity"
   | "claude"
+  | "opencode"
+  | "gemini"
   | "flock_rooms";
 
 export type SessionGraphOperation =

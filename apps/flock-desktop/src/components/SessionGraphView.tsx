@@ -46,6 +46,8 @@ const SOURCES: SessionGraphSource[] = [
   "codex",
   "antigravity",
   "claude",
+  "opencode",
+  "gemini",
   "flock_rooms",
 ];
 

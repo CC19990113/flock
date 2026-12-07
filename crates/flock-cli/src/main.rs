@@ -186,7 +186,7 @@ struct SessiongraphArgs {
     /// Workspace path filter
     #[arg(long)]
     workspace: Option<String>,
-    /// Source filter (dsh, codex, antigravity, claude, flock_rooms)
+    /// Source filter (dsh, codex, antigravity, claude, opencode, gemini, flock_rooms)
     #[arg(long)]
     source: Option<String>,
     /// Maximum results to return
