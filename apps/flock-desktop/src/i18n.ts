@@ -183,6 +183,8 @@ export interface Messages {
     confirmRollback: string;
     emptyTitle: string;
     emptyDesc: string;
+    showUndetectedCount: string;
+    hideUndetected: string;
   };
   activity: {
     sessionsHeading: string;
@@ -569,6 +571,8 @@ const EN_MESSAGES: Messages = {
     emptyTitle: "No installed harnesses detected",
     emptyDesc:
       "Install a supported GUI, TUI, or CLI harness (Antigravity, DSH Desktop, Claude Code, Codex, OpenCode, or Gemini CLI) and click Refresh.",
+    showUndetectedCount: "Show undetected ({count})",
+    hideUndetected: "Hide undetected",
   },
   activity: {
     sessionsHeading: "Live Peer Sessions ({count})",
@@ -1040,6 +1044,8 @@ const ZH_MESSAGES: Messages = {
     emptyTitle: "未检测到本机已安装的接入端",
     emptyDesc:
       "安装任意支持的 GUI、TUI 或 CLI（Antigravity、DSH Desktop、Claude Code、Codex、OpenCode、Gemini CLI）后点击刷新即可显示。",
+    showUndetectedCount: "显示未检测到 ({count})",
+    hideUndetected: "隐藏未检测到",
   },
   activity: {
     sessionsHeading: "活跃节点会话 ({count})",

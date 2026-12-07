@@ -269,22 +269,27 @@ export const App: React.FC = () => {
     };
   }, []);
 
+  const refreshHarnesses = useCallback(async () => {
+    try {
+      const det = await api.listHarnesses();
+      setHarnesses(det);
+    } catch {
+      // Keep previously known harness detection state
+    }
+  }, []);
+
   const refreshAll = useCallback(async () => {
     try {
-      const [h, st, rms, delivs, det] = await Promise.all([
+      const [h, st, rms, delivs] = await Promise.all([
         api.healthz(),
         api.status(),
         api.listRooms(),
         api.listDeliveries(),
-        api.listHarnesses().catch(() => [] as HarnessDetection[]),
       ]);
       setHealth(h);
       setPaused(st.paused);
       setUptimeSecs(st.uptime_secs);
       setPeers(st.peers);
-      if (det.length > 0) {
-        setHarnesses(det);
-      }
       setRooms(rms);
       setDeliveries(delivs);
       setOnline(true);
@@ -619,6 +624,12 @@ export const App: React.FC = () => {
       ws?.close();
     };
   }, [refreshAll]);
+
+  // Refresh harness detection once when daemon comes online (instead of every 10s poll)
+  useEffect(() => {
+    if (!online) return;
+    void refreshHarnesses();
+  }, [online, refreshHarnesses]);
 
   // First-run SessionGraph onboarding check when daemon comes online
   useEffect(() => {
@@ -1148,7 +1159,11 @@ export const App: React.FC = () => {
             )}
 
             {activeTab === "harnesses" && (
-              <HarnessesView online={online} peerAvatars={peerAvatars} />
+              <HarnessesView
+                online={online}
+                peerAvatars={peerAvatars}
+                onHarnessesUpdated={setHarnesses}
+              />
             )}
 
             {activeTab === "activity" && (

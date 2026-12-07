@@ -17,6 +17,7 @@ import {
   toHarnessTarget,
 } from "../harnesses";
 import { usePreferences } from "../PreferencesContext";
+import { fmt } from "../i18n";
 import { PeerAvatar } from "./PeerAvatar";
 import type {
   ApplyResult,
@@ -28,11 +29,13 @@ import type {
 interface HarnessesViewProps {
   online: boolean;
   peerAvatars?: Record<string, string>;
+  onHarnessesUpdated?: (list: HarnessDetection[]) => void;
 }
 
 export const HarnessesView: React.FC<HarnessesViewProps> = ({
   online,
   peerAvatars,
+  onHarnessesUpdated,
 }) => {
   const { t } = usePreferences();
   const resolveAvatarUrl = (hId: string, defaultPeerId: string) =>
@@ -48,7 +51,10 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
   } | null>(null);
   const [restartPrompt, setRestartPrompt] = useState<string | null>(null);
   const [lastActionMsg, setLastActionMsg] = useState<string | null>(null);
-  const visibleHarnesses = harnesses.filter((h) => h.installed || h.applied);
+  const [showUndetected, setShowUndetected] = useState(false);
+  const detectedHarnesses = harnesses.filter((h) => h.installed || h.applied);
+  const hiddenCount = harnesses.length - detectedHarnesses.length;
+  const visibleHarnesses = showUndetected ? harnesses : detectedHarnesses;
 
   const loadHarnesses = async () => {
     setLoading(true);
@@ -56,6 +62,7 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
     try {
       const list = await api.listHarnesses();
       setHarnesses(list);
+      onHarnessesUpdated?.(list);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -157,6 +164,18 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
             <RefreshCw size={13} />
             {t.harnesses.refresh}
           </button>
+          {hiddenCount > 0 && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => setShowUndetected((prev) => !prev)}
+            >
+              <Eye size={13} />
+              {showUndetected
+                ? t.harnesses.hideUndetected
+                : fmt(t.harnesses.showUndetectedCount, { count: hiddenCount })}
+            </button>
+          )}
           <button
             type="button"
             className="btn btn-sm"
@@ -170,7 +189,7 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
             type="button"
             className="btn btn-sm"
             onClick={() => void handleDryRun("all", "apply")}
-            disabled={!online || busyAction !== null || visibleHarnesses.length === 0}
+            disabled={!online || busyAction !== null || detectedHarnesses.length === 0}
           >
             <Eye size={13} />
             {t.harnesses.previewDiffAll}
@@ -179,7 +198,7 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
             type="button"
             className="btn btn-primary btn-sm"
             onClick={() => void handleExecute("all", "apply")}
-            disabled={!online || busyAction !== null || visibleHarnesses.length === 0}
+            disabled={!online || busyAction !== null || detectedHarnesses.length === 0}
           >
             <Play size={13} />
             {t.harnesses.applyAll}
@@ -188,7 +207,7 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
             type="button"
             className="btn btn-danger btn-sm"
             onClick={() => void handleDryRun("all", "rollback")}
-            disabled={!online || busyAction !== null || visibleHarnesses.length === 0}
+            disabled={!online || busyAction !== null || detectedHarnesses.length === 0}
           >
             <RotateCcw size={13} />
             {t.harnesses.rollbackAll}
