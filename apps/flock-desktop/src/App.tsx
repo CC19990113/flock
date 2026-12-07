@@ -1510,7 +1510,8 @@ export const App: React.FC = () => {
         }}
       />
       <Toaster
-        position="bottom-right"
+        position="top-center"
+        offset={56}
         theme={resolvedTheme}
         richColors
         closeButton
