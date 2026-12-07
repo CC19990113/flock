@@ -3,6 +3,8 @@ use crate::antigravity::{
     AntigravityTailManager,
 };
 use crate::cli_runner::{is_cli_harness, sessiongraph_source_for_harness, CliRunner};
+use crate::mcp_hub::McpHubRuntime;
+use flock_assets::AssetPaths;
 use flock_core::{
     now_unix_secs, sessiongraph_config_path, sessiongraph_db_path, ApplyResult,
     DispatchPreference, DoctorReport, FlockError, HarnessDetection, HarnessKind, HarnessTarget,
@@ -78,6 +80,8 @@ pub struct HubState {
     pub sessiongraph_config_path: PathBuf,
     pub sg_sync_state: Arc<RwLock<Option<SessionGraphProgressPayload>>>,
     pub sg_syncing: Arc<AtomicBool>,
+    pub asset_paths: AssetPaths,
+    pub mcp_hub: Arc<McpHubRuntime>,
 }
 
 fn isolated_test_sessiongraph() -> Arc<SessionGraphEngine> {
@@ -87,6 +91,18 @@ fn isolated_test_sessiongraph() -> Arc<SessionGraphEngine> {
 
 fn isolated_test_sg_config_path() -> PathBuf {
     std::env::temp_dir().join(format!("flock-sg-cfg-test-{}.json", Uuid::new_v4()))
+}
+
+fn isolated_test_asset_paths() -> AssetPaths {
+    let root = std::env::temp_dir().join(format!("flock-assets-test-{}", Uuid::new_v4()));
+    let home = root.join("home");
+    AssetPaths::for_sandbox(
+        home.clone(),
+        home.join(".config").join("flock"),
+        home.join(".dsh"),
+        home.join(".gemini"),
+        root.join("repo"),
+    )
 }
 
 struct SyncingGuard(Arc<AtomicBool>);
@@ -180,12 +196,14 @@ impl HubState {
     pub fn for_daemon(store: FlockStore, auth_token: Option<String>) -> Arc<Self> {
         let mut cfg = SessionGraphConfig::with_index_path(sessiongraph_db_path());
         cfg.num_threads = 2;
-        Self::with_options(
+        Self::with_all_options_and_assets(
             store,
             auth_token,
             Arc::new(SessionGraphEngine::new(cfg)),
             sessiongraph_config_path(),
             Arc::new(LiveHarnessManager),
+            Arc::new(CliRunner::new()),
+            AssetPaths::from_env(),
         )
     }
 
@@ -214,11 +232,33 @@ impl HubState {
         harness_manager: Arc<dyn HarnessManager>,
         cli_runner: Arc<CliRunner>,
     ) -> Arc<Self> {
+        Self::with_all_options_and_assets(
+            store,
+            auth_token,
+            sessiongraph,
+            sessiongraph_config_path,
+            harness_manager,
+            cli_runner,
+            isolated_test_asset_paths(),
+        )
+    }
+
+    pub fn with_all_options_and_assets(
+        store: FlockStore,
+        auth_token: Option<String>,
+        sessiongraph: Arc<SessionGraphEngine>,
+        sessiongraph_config_path: PathBuf,
+        harness_manager: Arc<dyn HarnessManager>,
+        cli_runner: Arc<CliRunner>,
+        asset_paths: AssetPaths,
+    ) -> Arc<Self> {
         let (ui_tx, _) = broadcast::channel(512);
+        let http_client = reqwest::Client::new();
+        let mcp_hub = McpHubRuntime::new(asset_paths.clone(), http_client.clone());
         Arc::new(Self {
             store,
             started_at: Instant::now(),
-            http_client: reqwest::Client::new(),
+            http_client,
             ui_tx,
             adapters: RwLock::new(HashMap::new()),
             agy_registry: AntigravityRegistry::default(),
@@ -232,6 +272,8 @@ impl HubState {
             sessiongraph_config_path,
             sg_sync_state: Arc::new(RwLock::new(None)),
             sg_syncing: Arc::new(AtomicBool::new(false)),
+            asset_paths,
+            mcp_hub,
         })
     }
 

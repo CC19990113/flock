@@ -77,7 +77,9 @@ fn json_result(val: Value) -> Result<CallToolResult, ErrorData> {
 
 fn map_flock_err(err: flock_core::FlockError) -> ErrorData {
     match err {
-        flock_core::FlockError::InvalidRequest(msg) => ErrorData::invalid_params(msg, None),
+        flock_core::FlockError::InvalidRequest(msg)
+        | flock_core::FlockError::PermissionDenied(msg)
+        | flock_core::FlockError::NotFound(msg) => ErrorData::invalid_params(msg, None),
         other => ErrorData::internal_error(other.to_string(), None),
     }
 }
@@ -241,6 +243,35 @@ pub struct ReportStatusParams {
     /// Optional short status summary.
     #[serde(default)]
     pub summary: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct McpListParams {
+    /// Optional managed MCP server ID to filter or inspect.
+    #[serde(default)]
+    pub server: Option<String>,
+    /// Optional keyword filter matched against server id, tool name, and description.
+    #[serde(default)]
+    pub query: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct McpSchemaParams {
+    /// Managed MCP server ID (from flock_mcp_list).
+    pub server: String,
+    /// Tool name on that MCP server.
+    pub tool: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct McpCallParams {
+    /// Managed MCP server ID (from flock_mcp_list).
+    pub server: String,
+    /// Tool name to invoke on that MCP server.
+    pub tool: String,
+    /// Optional JSON object arguments matching the tool's inputSchema.
+    #[serde(default)]
+    pub arguments: Option<serde_json::Map<String, Value>>,
 }
 
 #[tool_router]
@@ -490,10 +521,66 @@ impl FlockMcpServer {
             .map_err(map_sg_err)?;
         json_result(res)
     }
+
+    #[tool(description = "List MCP servers and cached tool names/descriptions exposed to the calling harness through Flock's unified MCP gateway.")]
+    pub async fn flock_mcp_list(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<McpListParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let peer_id = caller_peer_from_ctx(&ctx);
+        let res = self
+            .state
+            .mcp_hub
+            .list_tools_for_peer(
+                peer_id.as_deref(),
+                params.server.as_deref(),
+                params.query.as_deref(),
+            )
+            .await
+            .map_err(map_flock_err)?;
+        json_result(res)
+    }
+
+    #[tool(description = "Fetch the full inputSchema and description for a specific tool on a Flock-managed MCP server.")]
+    pub async fn flock_mcp_schema(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<McpSchemaParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let peer_id = caller_peer_from_ctx(&ctx);
+        let res = self
+            .state
+            .mcp_hub
+            .get_tool_schema_for_peer(peer_id.as_deref(), &params.server, &params.tool)
+            .await
+            .map_err(map_flock_err)?;
+        json_result(res)
+    }
+
+    #[tool(description = "Invoke a tool on a Flock-managed MCP server by server ID, tool name, and JSON arguments.")]
+    pub async fn flock_mcp_call(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<McpCallParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let peer_id = caller_peer_from_ctx(&ctx);
+        let args = params
+            .arguments
+            .map(Value::Object)
+            .unwrap_or_else(|| json!({}));
+        let res = self
+            .state
+            .mcp_hub
+            .call_tool_for_peer(peer_id.as_deref(), &params.server, &params.tool, args)
+            .await
+            .map_err(map_flock_err)?;
+        json_result(res)
+    }
 }
 
 #[tool_handler(
     name = "flock",
-    instructions = "Flock multi-harness communication hub. Use flock_roster, flock_list_sessions, flock_send, flock_room_history, flock_report_status, and flock_sessiongraph to collaborate across harnesses and search indexed session history."
+    instructions = "Flock multi-harness communication hub & unified MCP gateway. Use flock_roster, flock_list_sessions, flock_send, flock_room_history, flock_report_status, and flock_sessiongraph for multi-agent collaboration, and flock_mcp_list / flock_mcp_schema / flock_mcp_call to discover and call managed MCP tools."
 )]
 impl rmcp::ServerHandler for FlockMcpServer {}

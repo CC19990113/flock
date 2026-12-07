@@ -3842,3 +3842,310 @@ async fn test_dispatch_preference_app_first_fallback_app_only_and_cli_only() {
     }
     assert!(delivered3, "CliOnly should dispatch via CLI even when App waiter is present");
 }
+
+#[tokio::test]
+async fn test_mcp_gateway_proxy_three_flat_tools_and_peer_gating() {
+    // Mock downstream Streamable HTTP MCP server
+    let mock_router = Router::new().route(
+        "/downstream-mcp",
+        post(|Json(req): Json<Value>| async move {
+            let id = req.get("id").cloned().unwrap_or(Value::Null);
+            let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+            match method {
+                "initialize" => Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": { "tools": {} },
+                        "serverInfo": { "name": "mock-downstream", "version": "1.0.0" }
+                    }
+                })),
+                "notifications/initialized" => Json(json!({ "ok": true })),
+                "tools/list" => Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "tools": [{
+                            "name": "echo_sum",
+                            "description": "Add two numbers and echo tag",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "a": { "type": "integer" },
+                                    "b": { "type": "integer" }
+                                },
+                                "required": ["a", "b"]
+                            }
+                        }]
+                    }
+                })),
+                "tools/call" => {
+                    let args = &req["params"]["arguments"];
+                    let a = args["a"].as_i64().unwrap_or(0);
+                    let b = args["b"].as_i64().unwrap_or(0);
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": format!("sum={}", a + b) }],
+                            "isError": false
+                        }
+                    }))
+                }
+                _ => Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32601, "message": "method not found" }
+                })),
+            }
+        }),
+    );
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_port = mock_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        axum::serve(mock_listener, mock_router).await.unwrap();
+    });
+
+    let (addr, _state, _dir) = start_test_hub().await;
+    let http = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    // Register downstream MCP enabled ONLY for antigravity
+    let add_resp = http
+        .post(format!("{base}/api/v1/mcp/servers"))
+        .json(&json!({
+            "id": "math-mcp",
+            "description": "Mock HTTP math server",
+            "transport": {
+                "type": "http",
+                "url": format!("http://127.0.0.1:{mock_port}/downstream-mcp"),
+                "headers": {}
+            },
+            "enabled_peers": ["antigravity"],
+            "keep_alive": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(add_resp.status().as_u16(), 200);
+
+    // Refresh tools cache
+    let refresh_resp = http
+        .post(format!("{base}/api/v1/mcp/servers/math-mcp/refresh"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refresh_resp.status().as_u16(), 200);
+    let refresh_json: Value = refresh_resp.json().await.unwrap();
+    assert_eq!(refresh_json["tools"][0]["name"], "echo_sum");
+
+    // Verify /mcp?peer=antigravity exposes flock_mcp_list/schema/call and forwards call
+    let agy_mcp = format!("{base}/mcp?peer=antigravity");
+    let init_resp = http
+        .post(&agy_mcp)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "agy-test", "version": "0.1.0" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    let sid = init_resp
+        .headers()
+        .get("mcp-session-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    let _ = http
+        .post(&agy_mcp)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Mcp-Session-Id", &sid)
+        .json(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
+        .send()
+        .await
+        .unwrap();
+
+    // tools/list includes all 3 flat gateway tools
+    let list_tools_resp = http
+        .post(&agy_mcp)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Mcp-Session-Id", &sid)
+        .json(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }))
+        .send()
+        .await
+        .unwrap();
+    let tools_body = parse_mcp_json_or_sse(list_tools_resp).await;
+    let names: Vec<&str> = tools_body["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    for expected in ["flock_mcp_list", "flock_mcp_schema", "flock_mcp_call"] {
+        assert!(names.contains(&expected), "missing {expected}");
+    }
+
+    // flock_mcp_list
+    let mcp_list = http
+        .post(&agy_mcp)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Mcp-Session-Id", &sid)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "flock_mcp_list", "arguments": {} }
+        }))
+        .send()
+        .await
+        .unwrap();
+    let mcp_list_json: Value = serde_json::from_str(
+        parse_mcp_json_or_sse(mcp_list).await["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(mcp_list_json["tools"][0]["tool"], "echo_sum");
+
+    // flock_mcp_schema
+    let mcp_schema = http
+        .post(&agy_mcp)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Mcp-Session-Id", &sid)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "flock_mcp_schema",
+                "arguments": { "server": "math-mcp", "tool": "echo_sum" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    let schema_json: Value = serde_json::from_str(
+        parse_mcp_json_or_sse(mcp_schema).await["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(schema_json["inputSchema"]["required"][0], "a");
+
+    // flock_mcp_call
+    let mcp_call = http
+        .post(&agy_mcp)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Mcp-Session-Id", &sid)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "flock_mcp_call",
+                "arguments": {
+                    "server": "math-mcp",
+                    "tool": "echo_sum",
+                    "arguments": { "a": 19, "b": 23 }
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    let call_json: Value = serde_json::from_str(
+        parse_mcp_json_or_sse(mcp_call).await["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(call_json["content"][0]["text"], "sum=42");
+
+    // Unauthorized peer (claude) is denied via REST with X-Flock-Peer: claude
+    let denied = http
+        .post(format!("{base}/api/v1/mcp/tools/call"))
+        .header("X-Flock-Peer", "claude")
+        .json(&json!({
+            "server": "math-mcp",
+            "tool": "echo_sum",
+            "arguments": { "a": 1, "b": 2 }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status().as_u16(), 403);
+}
+
+#[tokio::test]
+async fn test_skills_rest_crud_and_peer_toggles() {
+    let (addr, _state, _dir) = start_test_hub().await;
+    let http = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    let created = http
+        .post(format!("{base}/api/v1/skills"))
+        .json(&json!({
+            "id": "demo-skill",
+            "content": "---\nname: Demo Skill\ndescription: Skill REST test\n---\n# Body\n",
+            "enabled_peers": ["claude", "gemini"]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status().as_u16(), 200);
+    let created_json: Value = created.json().await.unwrap();
+    assert_eq!(created_json["name"], "Demo Skill");
+
+    let overview: Value = http
+        .get(format!("{base}/api/v1/skills/overview"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(overview["managed"][0]["id"], "demo-skill");
+
+    let content: Value = http
+        .get(format!("{base}/api/v1/skills/demo-skill/content"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(content["content"].as_str().unwrap().contains("Skill REST test"));
+
+    let toggled = http
+        .put(format!("{base}/api/v1/skills/demo-skill/peers"))
+        .json(&json!({ "enabled_peers": ["dsh"] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(toggled.status().as_u16(), 200);
+    let toggled_json: Value = toggled.json().await.unwrap();
+    assert_eq!(toggled_json["enabled_peers"], json!(["dsh"]));
+
+    let deleted = http
+        .delete(format!("{base}/api/v1/skills/demo-skill"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deleted.status().as_u16(), 200);
+}

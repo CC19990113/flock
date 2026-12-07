@@ -618,6 +618,7 @@ dependencies = [
  "async-trait",
  "axum",
  "chrono",
+ "flock-assets",
  "flock-core",
  "flock-installer",
  "flock-sessiongraph",

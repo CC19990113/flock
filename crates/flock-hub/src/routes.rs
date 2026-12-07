@@ -4,7 +4,16 @@ use crate::queue::validate_and_enqueue;
 use crate::state::HubState;
 use axum::{
     extract::{Path, Query, State},
+    http::HeaderMap,
     Json,
+};
+use flock_assets::{
+    adopt_mcp, adopt_skill, create_or_update_skill, delete_managed_mcp, delete_skill,
+    import_skill_from_path, load_mcp_cache, load_mcp_library, load_skill_library,
+    read_skill_content, rollback_mcp, rollback_skill, scan_unmanaged_mcps, scan_unmanaged_skills,
+    set_mcp_peers, set_skill_peers, upsert_managed_mcp, AdoptMcpRequest, AdoptSkillRequest,
+    AssetMutationResult, ManagedMcpServer, ManagedSkill, McpServerView, McpTransport,
+    RollbackMcpRequest, RollbackSkillRequest,
 };
 use flock_core::{
     now_unix_secs, ApplyResult, DeliveryRecord, DeliveryStatus, DoctorReport, FlockError,
@@ -654,4 +663,416 @@ pub async fn wait_antigravity_inbox(
         .wait_for_messages(&query.session, query.timeout_secs.clamp(1, 3600))
         .await;
     Ok(Json(resp))
+}
+
+// ============================================================================
+// Unified MCP Gateway & Skill Library Routes
+// ============================================================================
+
+fn peer_from_headers(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("x-flock-peer")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+pub async fn mcp_overview(State(state): State<Arc<HubState>>) -> ApiResult<Value> {
+    let paths = state.asset_paths.clone();
+    let runtime = state.mcp_hub.server_runtime_statuses().await;
+
+    let (views, discovered) = tokio::task::spawn_blocking(move || {
+        let lib = load_mcp_library(&paths)?;
+        let cache = load_mcp_cache(&paths)?;
+        let stash_path = paths.assets_stash_path();
+        let stash: flock_assets::AssetsStashFile = if stash_path.is_file() {
+            serde_json::from_slice(&std::fs::read(&stash_path)?).unwrap_or_default()
+        } else {
+            Default::default()
+        };
+
+        let mut views = Vec::with_capacity(lib.servers.len());
+        for (id, srv) in lib.servers {
+            let cached = cache.servers.get(&id);
+            let rt = runtime.get(&id);
+            let stashed_harnesses: Vec<String> = stash
+                .mcp
+                .iter()
+                .filter(|e| e.server_id == id)
+                .map(|e| e.harness.clone())
+                .collect();
+            let runtime_status = rt
+                .map(|r| r.status.clone())
+                .unwrap_or_else(|| {
+                    if cached.is_some() {
+                        "cached".to_string()
+                    } else {
+                        "idle".to_string()
+                    }
+                });
+            views.push(McpServerView {
+                server: srv.masked(),
+                tool_count: cached.map(|c| c.tools.len()).unwrap_or(0),
+                tools_updated_at: cached.map(|c| c.updated_at),
+                runtime_status,
+                last_used_at: rt.and_then(|r| r.last_used_at),
+                last_error: rt
+                    .and_then(|r| r.last_error.clone())
+                    .or_else(|| cached.and_then(|c| c.last_error.clone())),
+                stashed_harnesses,
+            });
+        }
+        let discovered = scan_unmanaged_mcps(&paths)?;
+        Ok::<_, FlockError>((views, discovered))
+    })
+    .await
+    .map_err(|e| FlockError::Internal(format!("mcp overview task failed: {e}")))??;
+
+    Ok(Json(json!({
+        "managed": views,
+        "discovered": discovered,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpsertMcpRequest {
+    pub id: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub transport: McpTransport,
+    #[serde(default)]
+    pub enabled_peers: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    pub keep_alive: bool,
+    #[serde(default = "default_idle_secs")]
+    pub idle_timeout_secs: u64,
+    #[serde(default = "default_call_secs")]
+    pub call_timeout_secs: u64,
+}
+
+fn default_idle_secs() -> u64 {
+    600
+}
+
+fn default_call_secs() -> u64 {
+    60
+}
+
+pub async fn mcp_upsert_server(
+    State(state): State<Arc<HubState>>,
+    Json(req): Json<UpsertMcpRequest>,
+) -> ApiResult<ManagedMcpServer> {
+    let paths = state.asset_paths.clone();
+    let id_for_disconnect = req.id.clone();
+    let saved = tokio::task::spawn_blocking(move || {
+        upsert_managed_mcp(
+            &paths,
+            ManagedMcpServer {
+                id: req.id,
+                scope: Default::default(),
+                description: req.description,
+                transport: req.transport,
+                enabled_peers: req.enabled_peers,
+                keep_alive: req.keep_alive,
+                idle_timeout_secs: req.idle_timeout_secs,
+                call_timeout_secs: req.call_timeout_secs,
+                created_at: 0,
+                updated_at: 0,
+            },
+        )
+    })
+    .await
+    .map_err(|e| FlockError::Internal(format!("upsert mcp task failed: {e}")))??;
+    // Disconnect cached pool entry so updated transport/env/keep_alive takes effect cleanly
+    let _ = state.mcp_hub.disconnect_server(&id_for_disconnect).await;
+    Ok(Json(saved.masked()))
+}
+
+pub async fn mcp_delete_server(
+    Path(id): Path<String>,
+    State(state): State<Arc<HubState>>,
+) -> ApiResult<Value> {
+    let _ = state.mcp_hub.disconnect_server(&id).await;
+    let paths = state.asset_paths.clone();
+    let id_clone = id.clone();
+    let deleted = tokio::task::spawn_blocking(move || delete_managed_mcp(&paths, &id_clone))
+        .await
+        .map_err(|e| FlockError::Internal(format!("delete mcp task failed: {e}")))??;
+    if !deleted {
+        return Err(FlockError::NotFound(format!("managed MCP server `{id}` not found")).into());
+    }
+    Ok(Json(json!({ "deleted": true, "id": id })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SetPeersBody {
+    pub enabled_peers: std::collections::BTreeSet<String>,
+}
+
+pub async fn mcp_set_peers(
+    Path(id): Path<String>,
+    State(state): State<Arc<HubState>>,
+    Json(body): Json<SetPeersBody>,
+) -> ApiResult<ManagedMcpServer> {
+    let paths = state.asset_paths.clone();
+    let saved =
+        tokio::task::spawn_blocking(move || set_mcp_peers(&paths, &id, body.enabled_peers))
+            .await
+            .map_err(|e| FlockError::Internal(format!("set mcp peers task failed: {e}")))??;
+    Ok(Json(saved.masked()))
+}
+
+pub async fn mcp_refresh_server(
+    Path(id): Path<String>,
+    State(state): State<Arc<HubState>>,
+) -> ApiResult<Value> {
+    let tools = state.mcp_hub.refresh_server_tools(&id).await?;
+    Ok(Json(json!({
+        "server": id,
+        "tools": tools,
+    })))
+}
+
+pub async fn mcp_disconnect_server(
+    Path(id): Path<String>,
+    State(state): State<Arc<HubState>>,
+) -> ApiResult<Value> {
+    let disconnected = state.mcp_hub.disconnect_server(&id).await?;
+    Ok(Json(json!({
+        "server": id,
+        "disconnected": disconnected,
+    })))
+}
+
+pub async fn mcp_adopt(
+    State(state): State<Arc<HubState>>,
+    Json(req): Json<AdoptMcpRequest>,
+) -> ApiResult<AssetMutationResult> {
+    let paths = state.asset_paths.clone();
+    let res = tokio::task::spawn_blocking(move || adopt_mcp(&paths, req))
+        .await
+        .map_err(|e| FlockError::Internal(format!("adopt mcp task failed: {e}")))??;
+    Ok(Json(res))
+}
+
+pub async fn mcp_rollback(
+    State(state): State<Arc<HubState>>,
+    Json(req): Json<RollbackMcpRequest>,
+) -> ApiResult<AssetMutationResult> {
+    let paths = state.asset_paths.clone();
+    let res = tokio::task::spawn_blocking(move || rollback_mcp(&paths, req))
+        .await
+        .map_err(|e| FlockError::Internal(format!("rollback mcp task failed: {e}")))??;
+    Ok(Json(res))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct McpToolsListBody {
+    #[serde(default)]
+    pub server: Option<String>,
+    #[serde(default)]
+    pub query: Option<String>,
+}
+
+pub async fn mcp_tools_list(
+    headers: HeaderMap,
+    State(state): State<Arc<HubState>>,
+    Json(body): Json<McpToolsListBody>,
+) -> ApiResult<Value> {
+    let peer = peer_from_headers(&headers);
+    let val = state
+        .mcp_hub
+        .list_tools_for_peer(peer.as_deref(), body.server.as_deref(), body.query.as_deref())
+        .await?;
+    Ok(Json(val))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct McpToolsSchemaBody {
+    pub server: String,
+    pub tool: String,
+}
+
+pub async fn mcp_tools_schema(
+    headers: HeaderMap,
+    State(state): State<Arc<HubState>>,
+    Json(body): Json<McpToolsSchemaBody>,
+) -> ApiResult<Value> {
+    let peer = peer_from_headers(&headers);
+    let val = state
+        .mcp_hub
+        .get_tool_schema_for_peer(peer.as_deref(), &body.server, &body.tool)
+        .await?;
+    Ok(Json(val))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct McpToolsCallBody {
+    pub server: String,
+    pub tool: String,
+    #[serde(default)]
+    pub arguments: Value,
+}
+
+pub async fn mcp_tools_call(
+    headers: HeaderMap,
+    State(state): State<Arc<HubState>>,
+    Json(body): Json<McpToolsCallBody>,
+) -> ApiResult<Value> {
+    let peer = peer_from_headers(&headers);
+    let val = state
+        .mcp_hub
+        .call_tool_for_peer(peer.as_deref(), &body.server, &body.tool, body.arguments)
+        .await?;
+    Ok(Json(val))
+}
+
+pub async fn skills_overview(State(state): State<Arc<HubState>>) -> ApiResult<Value> {
+    let paths = state.asset_paths.clone();
+    let (managed, discovered) = tokio::task::spawn_blocking(move || {
+        let lib = load_skill_library(&paths)?;
+        let stash_path = paths.assets_stash_path();
+        let stash: flock_assets::AssetsStashFile = if stash_path.is_file() {
+            serde_json::from_slice(&std::fs::read(&stash_path)?).unwrap_or_default()
+        } else {
+            Default::default()
+        };
+        let mut managed: Vec<ManagedSkill> = lib
+            .skills
+            .into_values()
+            .map(|mut sk| {
+                sk.stashed_harnesses = stash
+                    .skills
+                    .iter()
+                    .filter(|e| e.skill_id == sk.id)
+                    .map(|e| e.harness.clone())
+                    .collect();
+                sk
+            })
+            .collect();
+        managed.sort_by(|a, b| a.id.cmp(&b.id));
+        let discovered = scan_unmanaged_skills(&paths)?;
+        Ok::<_, FlockError>((managed, discovered))
+    })
+    .await
+    .map_err(|e| FlockError::Internal(format!("skills overview task failed: {e}")))??;
+
+    Ok(Json(json!({
+        "managed": managed,
+        "discovered": discovered,
+    })))
+}
+
+pub async fn skill_read_content(
+    Path(id): Path<String>,
+    State(state): State<Arc<HubState>>,
+) -> ApiResult<Value> {
+    let paths = state.asset_paths.clone();
+    let id_clone = id.clone();
+    let content = tokio::task::spawn_blocking(move || read_skill_content(&paths, &id_clone))
+        .await
+        .map_err(|e| FlockError::Internal(format!("read skill content task failed: {e}")))??;
+    Ok(Json(json!({
+        "id": id,
+        "content": content,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpsertSkillBody {
+    pub id: String,
+    pub content: String,
+    #[serde(default)]
+    pub enabled_peers: std::collections::BTreeSet<String>,
+}
+
+pub async fn skill_upsert(
+    State(state): State<Arc<HubState>>,
+    Json(body): Json<UpsertSkillBody>,
+) -> ApiResult<ManagedSkill> {
+    let paths = state.asset_paths.clone();
+    let saved = tokio::task::spawn_blocking(move || {
+        create_or_update_skill(&paths, &body.id, &body.content, body.enabled_peers)
+    })
+    .await
+    .map_err(|e| FlockError::Internal(format!("upsert skill task failed: {e}")))??;
+    Ok(Json(saved))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ImportSkillBody {
+    pub source_path: String,
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub enabled_peers: std::collections::BTreeSet<String>,
+}
+
+pub async fn skill_import(
+    State(state): State<Arc<HubState>>,
+    Json(body): Json<ImportSkillBody>,
+) -> ApiResult<ManagedSkill> {
+    let paths = state.asset_paths.clone();
+    let saved = tokio::task::spawn_blocking(move || {
+        import_skill_from_path(
+            &paths,
+            std::path::Path::new(&body.source_path),
+            body.id.as_deref(),
+            body.enabled_peers,
+        )
+    })
+    .await
+    .map_err(|e| FlockError::Internal(format!("import skill task failed: {e}")))??;
+    Ok(Json(saved))
+}
+
+pub async fn skill_delete(
+    Path(id): Path<String>,
+    State(state): State<Arc<HubState>>,
+) -> ApiResult<Value> {
+    let paths = state.asset_paths.clone();
+    let id_clone = id.clone();
+    let deleted = tokio::task::spawn_blocking(move || delete_skill(&paths, &id_clone))
+        .await
+        .map_err(|e| FlockError::Internal(format!("delete skill task failed: {e}")))??;
+    if !deleted {
+        return Err(FlockError::NotFound(format!("managed skill `{id}` not found")).into());
+    }
+    Ok(Json(json!({ "deleted": true, "id": id })))
+}
+
+pub async fn skill_set_peers(
+    Path(id): Path<String>,
+    State(state): State<Arc<HubState>>,
+    Json(body): Json<SetPeersBody>,
+) -> ApiResult<ManagedSkill> {
+    let paths = state.asset_paths.clone();
+    let saved =
+        tokio::task::spawn_blocking(move || set_skill_peers(&paths, &id, body.enabled_peers))
+            .await
+            .map_err(|e| FlockError::Internal(format!("set skill peers task failed: {e}")))??;
+    Ok(Json(saved))
+}
+
+pub async fn skill_adopt(
+    State(state): State<Arc<HubState>>,
+    Json(req): Json<AdoptSkillRequest>,
+) -> ApiResult<AssetMutationResult> {
+    let paths = state.asset_paths.clone();
+    let res = tokio::task::spawn_blocking(move || adopt_skill(&paths, req))
+        .await
+        .map_err(|e| FlockError::Internal(format!("adopt skill task failed: {e}")))??;
+    Ok(Json(res))
+}
+
+pub async fn skill_rollback(
+    State(state): State<Arc<HubState>>,
+    Json(req): Json<RollbackSkillRequest>,
+) -> ApiResult<AssetMutationResult> {
+    let paths = state.asset_paths.clone();
+    let res = tokio::task::spawn_blocking(move || rollback_skill(&paths, req))
+        .await
+        .map_err(|e| FlockError::Internal(format!("rollback skill task failed: {e}")))??;
+    Ok(Json(res))
 }

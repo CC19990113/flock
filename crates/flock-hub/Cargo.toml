@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 flock-core = { path = "../flock-core" }
+flock-assets = { path = "../flock-assets" }
 flock-installer = { path = "../flock-installer" }
 flock-sessiongraph = { path = "../flock-sessiongraph" }
 flock-store = { path = "../flock-store" }

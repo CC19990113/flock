@@ -1728,6 +1728,22 @@ fn find_binary_in_search_paths(binary_name: &str) -> Option<PathBuf> {
     find_binary_in_dirs(binary_name, &candidates, cfg!(windows))
 }
 
+pub(crate) fn resolve_stdio_command(command: &str, args: &[String]) -> (PathBuf, Vec<String>) {
+    let resolved = find_binary_in_search_paths(command).unwrap_or_else(|| PathBuf::from(command));
+    #[cfg(windows)]
+    {
+        if is_windows_batch_file(&resolved) {
+            let candidates = collect_cli_search_dirs();
+            if let Some((prog, new_args)) =
+                unwrap_windows_cmd_shim(&resolved, args, &candidates, true)
+            {
+                return (prog, new_args);
+            }
+        }
+    }
+    (resolved, args.to_vec())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ResolvedCliSpawn {
     program: PathBuf,
