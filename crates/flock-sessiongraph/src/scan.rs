@@ -12,6 +12,8 @@ use crate::antigravity::AntigravityScanner;
 use crate::claude::ClaudeScanner;
 use crate::codex::{codex_fallback_id, parse_codex_log};
 use crate::flock_rooms::FlockRoomsScanner;
+use crate::gemini::GeminiScanner;
+use crate::opencode::OpenCodeScanner;
 use crate::parse::{parse_session_log, ParseLimits, ParsedSession};
 use crate::SessionGraphConfig;
 
@@ -34,6 +36,11 @@ pub enum DiscoveredPayload {
         db_path: PathBuf,
         room_id: String,
     },
+    /// OpenCode session stored in `opencode.db`.
+    OpenCodeSession {
+        db_path: PathBuf,
+        session_id: String,
+    },
     /// Pre-parsed session produced directly by a custom scanner.
     Preparsed(ParsedSession),
 }
@@ -41,7 +48,7 @@ pub enum DiscoveredPayload {
 /// One discovered session candidate from any [`SessionSourceScanner`].
 #[derive(Debug, Clone)]
 pub struct DiscoveredSession {
-    /// Source identifier (`"dsh"`, `"codex"`, `"antigravity"`, `"claude"`, `"flock_rooms"`).
+    /// Source identifier (`"dsh"`, `"codex"`, `"antigravity"`, `"claude"`, `"opencode"`, `"gemini"`, `"flock_rooms"`).
     pub source: &'static str,
     /// Stable source key used for incremental change detection and removal.
     pub source_path: String,
@@ -63,7 +70,7 @@ pub struct DiscoveredSession {
 
 /// Extensible trait for discovering and parsing sessions from a harness or message store.
 pub trait SessionSourceScanner: Send + Sync {
-    /// Short identifier stored in `session.source` (e.g. `"dsh"`, `"codex"`, `"antigravity"`, `"claude"`, `"flock_rooms"`).
+    /// Short identifier stored in `session.source` (e.g. `"dsh"`, `"codex"`, `"antigravity"`, `"claude"`, `"opencode"`, `"gemini"`, `"flock_rooms"`).
     fn source_id(&self) -> &'static str;
 
     /// Human-friendly display name for setup/discovery UI.
@@ -87,13 +94,15 @@ pub trait SessionSourceScanner: Send + Sync {
     ) -> Result<ParsedSession, String>;
 }
 
-/// Return the default built-in scanners: `dsh`, `codex`, `antigravity`, `claude`, `flock_rooms`.
+/// Return the default built-in scanners: `dsh`, `codex`, `antigravity`, `claude`, `opencode`, `gemini`, `flock_rooms`.
 pub fn default_scanners() -> Vec<Box<dyn SessionSourceScanner>> {
     vec![
         Box::new(DshScanner),
         Box::new(CodexScanner),
         Box::new(AntigravityScanner),
         Box::new(ClaudeScanner),
+        Box::new(OpenCodeScanner),
+        Box::new(GeminiScanner),
         Box::new(FlockRoomsScanner),
     ]
 }

@@ -1,5 +1,5 @@
 //! On-demand extraction of per-turn model work records (thinking, tool calls, tool results)
-//! directly from source harness session logs (`dsh`, `antigravity`, `claude`, `codex`).
+//! directly from source harness session logs (`dsh`, `antigravity`, `claude`, `codex`, `opencode`, `gemini`).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,6 +10,11 @@ use serde_json::Value;
 
 use crate::codex::codex_fallback_id;
 use crate::decode::decompress_session_log;
+use crate::gemini::{extract_gemini_content_text, is_gemini_session_filename, load_gemini_conversation};
+use crate::opencode::{
+    load_opencode_session_messages_and_parts, normalize_opencode_ms, opencode_session_exists,
+    OPENCODE_SOURCE_PREFIX,
+};
 use crate::parse::{
     argument_text, clip_text, number_field, parse_iso_millis, parse_record, string_field,
 };
@@ -131,37 +136,18 @@ pub fn read_work_record_with_config(
         };
     }
 
-    let Some((source, path)) = locate_source_log(config, req.source.as_deref(), session_id) else {
-        return WorkRecordResult {
-            available: false,
-            source: req.source.clone(),
-            session_id: Some(session_id.to_owned()),
-            turn: None,
-            steps: Vec::new(),
-            note: Some("Source session log not found on disk".to_owned()),
-        };
-    };
-
-    let text = match read_log_text(&path) {
-        Ok(text) => text,
-        Err(reason) => {
+    let (source, turns) = match load_turns_for_session(config, req.source.as_deref(), session_id) {
+        Ok(res) => res,
+        Err((src, reason)) => {
             return WorkRecordResult {
                 available: false,
-                source: Some(source),
+                source: src.or_else(|| req.source.clone()),
                 session_id: Some(session_id.to_owned()),
                 turn: None,
                 steps: Vec::new(),
                 note: Some(reason),
             };
         }
-    };
-
-    let turns = match source.as_str() {
-        "dsh" => parse_dsh_turns(&text),
-        "antigravity" => parse_antigravity_turns(&text),
-        "claude" => parse_claude_turns(&text),
-        "codex" => parse_codex_turns(&text),
-        _ => Vec::new(),
     };
 
     if turns.is_empty() {
@@ -213,6 +199,73 @@ pub fn read_work_record_with_config(
     }
 }
 
+fn load_turns_for_session(
+    config: &SessionGraphConfig,
+    source_hint: Option<&str>,
+    session_id: &str,
+) -> Result<(String, Vec<ParsedTurn>), (Option<String>, String)> {
+    let hint = source_hint.map(str::trim).filter(|s| !s.is_empty());
+
+    // OpenCode is stored in SQLite (`opencode.db`), not per-session flat log files.
+    let should_try_opencode_first = hint == Some("opencode") || indexed_source_is_opencode(config, session_id);
+    if should_try_opencode_first {
+        if let Some(db_path) = config.opencode_db_path.as_deref() {
+            if opencode_session_exists(db_path, session_id) {
+                let turns = parse_opencode_turns(db_path, session_id)
+                    .map_err(|reason| (Some("opencode".to_owned()), reason))?;
+                return Ok(("opencode".to_owned(), turns));
+            }
+        }
+        if hint == Some("opencode") {
+            return Err((
+                Some("opencode".to_owned()),
+                "Source session log not found on disk".to_owned(),
+            ));
+        }
+    }
+
+    if let Some((source, path)) = locate_source_log(config, hint, session_id) {
+        let text = read_log_text(&path).map_err(|reason| (Some(source.clone()), reason))?;
+        let turns = match source.as_str() {
+            "dsh" => parse_dsh_turns(&text),
+            "antigravity" => parse_antigravity_turns(&text),
+            "claude" => parse_claude_turns(&text),
+            "codex" => parse_codex_turns(&text),
+            "gemini" => parse_gemini_turns(&text),
+            _ => Vec::new(),
+        };
+        return Ok((source, turns));
+    }
+
+    if hint.is_none() {
+        if let Some(db_path) = config.opencode_db_path.as_deref() {
+            if opencode_session_exists(db_path, session_id) {
+                let turns = parse_opencode_turns(db_path, session_id)
+                    .map_err(|reason| (Some("opencode".to_owned()), reason))?;
+                return Ok(("opencode".to_owned(), turns));
+            }
+        }
+    }
+
+    Err((None, "Source session log not found on disk".to_owned()))
+}
+
+fn indexed_source_is_opencode(config: &SessionGraphConfig, session_id: &str) -> bool {
+    let Ok(conn) = open_index(&config.index_path) else {
+        return false;
+    };
+    let row: Option<(String, String)> = conn
+        .query_row(
+            "SELECT source, source_path FROM session WHERE id = ?1 LIMIT 1",
+            params![session_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    row.is_some_and(|(src, sp)| src == "opencode" && sp.starts_with(OPENCODE_SOURCE_PREFIX))
+}
+
 fn locate_source_log(
     config: &SessionGraphConfig,
     source_hint: Option<&str>,
@@ -223,7 +276,7 @@ fn locate_source_log(
         let row: Option<(String, String)> = conn
             .query_row(
                 "SELECT source, source_path FROM session
-                 WHERE id = ?1 AND source != 'flock_rooms'
+                 WHERE id = ?1 AND source != 'flock_rooms' AND source != 'opencode'
                  LIMIT 1",
                 params![session_id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
@@ -244,7 +297,7 @@ fn locate_source_log(
     // 2. Direct filesystem fallback for freshly created / unindexed sessions.
     let order: Vec<&str> = match source_hint.map(str::trim).filter(|s| !s.is_empty()) {
         Some(hint) => vec![hint],
-        None => vec!["dsh", "antigravity", "claude", "codex"],
+        None => vec!["dsh", "antigravity", "claude", "codex", "gemini"],
     };
 
     for src in order {
@@ -298,7 +351,71 @@ fn locate_source_log(
                     }
                 }
             }
+            "gemini" => {
+                if let Some(root) = config.gemini_root.as_deref() {
+                    if let Some(p) = find_gemini_session_file(root, session_id) {
+                        return Some(("gemini".to_owned(), p));
+                    }
+                }
+            }
             _ => {}
+        }
+    }
+
+    None
+}
+
+fn find_gemini_session_file(gemini_root: &Path, session_id: &str) -> Option<PathBuf> {
+    let projects = fs::read_dir(gemini_root).ok()?;
+    let short_suffix = session_id.get(..8);
+    let mut fallback_candidates = Vec::new();
+
+    for project in projects.flatten() {
+        if !project.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        let chats_dir = project.path().join("chats");
+        let Ok(files) = fs::read_dir(&chats_dir) else {
+            continue;
+        };
+        for file in files.flatten() {
+            if !file.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                continue;
+            }
+            let name = file.file_name().to_string_lossy().into_owned();
+            if !is_gemini_session_filename(&name) {
+                continue;
+            }
+            let path = file.path();
+            let stem_match = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s == session_id);
+            if stem_match {
+                return Some(path);
+            }
+            let name_hint = name.contains(session_id)
+                || short_suffix.is_some_and(|short| {
+                    name.ends_with(&format!("-{short}.json"))
+                        || name.ends_with(&format!("-{short}.jsonl"))
+                });
+            if name_hint {
+                if let Ok(text) = fs::read_to_string(&path) {
+                    if load_gemini_conversation(&text).session_id.as_deref() == Some(session_id) {
+                        return Some(path);
+                    }
+                }
+            } else {
+                fallback_candidates.push(path);
+            }
+        }
+    }
+
+    for path in fallback_candidates {
+        if let Ok(text) = fs::read_to_string(&path) {
+            if load_gemini_conversation(&text).session_id.as_deref() == Some(session_id) {
+                return Some(path);
+            }
         }
     }
 
@@ -954,6 +1071,252 @@ fn parse_codex_turns(text: &str) -> Vec<ParsedTurn> {
     turns
 }
 
+fn parse_opencode_turns(db_path: &Path, session_id: &str) -> Result<Vec<ParsedTurn>, String> {
+    let (messages, parts_by_msg) = load_opencode_session_messages_and_parts(db_path, session_id)?;
+    let mut turns: Vec<ParsedTurn> = Vec::new();
+    let mut seq = 0i64;
+
+    for msg in &messages {
+        let msg_time = normalize_opencode_ms(msg.time_created);
+        let msg_val = parse_record(&msg.data);
+        let role = msg_val
+            .as_ref()
+            .and_then(|v| string_field(v, "role"))
+            .unwrap_or("assistant");
+        let Some(parts) = parts_by_msg.get(&msg.id) else {
+            continue;
+        };
+
+        if role == "user" {
+            let has_text = parts.iter().any(|p| {
+                parse_record(&p.data).is_some_and(|v| {
+                    string_field(&v, "type") == Some("text")
+                        && string_field(&v, "text").is_some_and(|t| !t.trim().is_empty())
+                })
+            });
+            if has_text {
+                let turn_idx = (turns.len() + 1) as i64;
+                turns.push(ParsedTurn::new(turn_idx, msg_time));
+            }
+            seq += parts.len() as i64;
+            continue;
+        }
+
+        let turn = ensure_turn(&mut turns, msg_time);
+        turn.touch_time(msg_time);
+        for part in parts {
+            seq += 1;
+            let part_time = normalize_opencode_ms(part.time_created).max(msg_time);
+            turn.touch_time(part_time);
+            let Some(part_val) = parse_record(&part.data) else {
+                continue;
+            };
+            match string_field(&part_val, "type").unwrap_or("") {
+                "reasoning" => {
+                    if let Some(thinking) = string_field(&part_val, "text") {
+                        if !thinking.trim().is_empty() {
+                            turn.steps.push(WorkRecordStep {
+                                seq,
+                                time: part_time,
+                                kind: WorkStepKind::Thinking,
+                                text: Some(thinking.to_owned()),
+                                call_id: None,
+                                tool_name: None,
+                                tool_input: None,
+                                tool_output: None,
+                                is_error: None,
+                            });
+                        }
+                    }
+                }
+                "tool" => {
+                    let name = string_field(&part_val, "tool").unwrap_or("tool").to_owned();
+                    let call_id = string_field(&part_val, "callID").map(str::to_owned);
+                    let state_obj = part_val.get("state");
+                    let input_val = state_obj.and_then(|s| s.get("input"));
+                    let input = argument_text(input_val);
+                    if name.contains("flock_send") {
+                        if let Some(content) = extract_flock_send_content(input_val) {
+                            turn.flock_send_contents.push(content);
+                        }
+                    }
+                    turn.steps.push(WorkRecordStep {
+                        seq,
+                        time: part_time,
+                        kind: WorkStepKind::ToolCall,
+                        text: None,
+                        call_id: call_id.clone(),
+                        tool_name: Some(name),
+                        tool_input: (!input.trim().is_empty()).then_some(input),
+                        tool_output: None,
+                        is_error: None,
+                    });
+
+                    let status = state_obj.and_then(|s| string_field(s, "status"));
+                    let output = state_obj
+                        .and_then(|s| s.get("output").or_else(|| s.get("error")))
+                        .map(extract_text_from_value)
+                        .unwrap_or_default();
+                    if !output.trim().is_empty() {
+                        turn.steps.push(WorkRecordStep {
+                            seq,
+                            time: part_time,
+                            kind: WorkStepKind::ToolResult,
+                            text: None,
+                            call_id,
+                            tool_name: None,
+                            tool_input: None,
+                            tool_output: Some(output),
+                            is_error: status.map(|s| s == "error"),
+                        });
+                    }
+                }
+                "text" => {
+                    if let Some(t) = string_field(&part_val, "text") {
+                        if !t.trim().is_empty() {
+                            turn.assistant_texts.push(t.to_owned());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    Ok(turns)
+}
+
+fn parse_gemini_turns(text: &str) -> Vec<ParsedTurn> {
+    let conv = load_gemini_conversation(text);
+    let mut turns: Vec<ParsedTurn> = Vec::new();
+    let mut last_time = conv.start_time.or(conv.last_updated).unwrap_or(0);
+
+    for (idx, msg) in conv.messages.iter().enumerate() {
+        let seq = (idx + 1) as i64;
+        let time = string_field(msg, "timestamp")
+            .and_then(parse_iso_millis)
+            .unwrap_or(last_time);
+        if time > last_time {
+            last_time = time;
+        }
+        let mtype = string_field(msg, "type").unwrap_or("");
+        match mtype {
+            "user" => {
+                let user_txt = msg
+                    .get("content")
+                    .map(extract_gemini_content_text)
+                    .unwrap_or_default();
+                if !user_txt.trim().is_empty() {
+                    let turn_idx = (turns.len() + 1) as i64;
+                    turns.push(ParsedTurn::new(turn_idx, time));
+                }
+            }
+            "gemini" | "assistant" | "model" => {
+                let turn = ensure_turn(&mut turns, time);
+                turn.touch_time(time);
+
+                if let Some(thoughts) = msg.get("thoughts").and_then(Value::as_array) {
+                    for thought in thoughts {
+                        let thought_text = match thought {
+                            Value::String(s) => s.trim().to_owned(),
+                            Value::Object(map) => {
+                                let subj = map
+                                    .get("subject")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .unwrap_or("");
+                                let desc = map
+                                    .get("description")
+                                    .or_else(|| map.get("text"))
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .unwrap_or("");
+                                match (subj.is_empty(), desc.is_empty()) {
+                                    (false, false) => format!("{subj}: {desc}"),
+                                    (false, true) => subj.to_owned(),
+                                    (true, false) => desc.to_owned(),
+                                    (true, true) => String::new(),
+                                }
+                            }
+                            _ => String::new(),
+                        };
+                        if !thought_text.is_empty() {
+                            turn.steps.push(WorkRecordStep {
+                                seq,
+                                time,
+                                kind: WorkStepKind::Thinking,
+                                text: Some(thought_text),
+                                call_id: None,
+                                tool_name: None,
+                                tool_input: None,
+                                tool_output: None,
+                                is_error: None,
+                            });
+                        }
+                    }
+                }
+
+                if let Some(tool_calls) = msg.get("toolCalls").and_then(Value::as_array) {
+                    for tc in tool_calls {
+                        let name = string_field(tc, "name")
+                            .or_else(|| string_field(tc, "displayName"))
+                            .unwrap_or("tool")
+                            .to_owned();
+                        let call_id = string_field(tc, "id").map(str::to_owned);
+                        let args_val = tc.get("args");
+                        let input = argument_text(args_val);
+                        if name.contains("flock_send") {
+                            if let Some(content) = extract_flock_send_content(args_val) {
+                                turn.flock_send_contents.push(content);
+                            }
+                        }
+                        turn.steps.push(WorkRecordStep {
+                            seq,
+                            time,
+                            kind: WorkStepKind::ToolCall,
+                            text: None,
+                            call_id: call_id.clone(),
+                            tool_name: Some(name),
+                            tool_input: (!input.trim().is_empty()).then_some(input),
+                            tool_output: None,
+                            is_error: None,
+                        });
+
+                        let status = string_field(tc, "status");
+                        let result_text = tc
+                            .get("resultDisplay")
+                            .or_else(|| tc.get("result"))
+                            .map(extract_text_from_value)
+                            .unwrap_or_default();
+                        if !result_text.trim().is_empty() {
+                            turn.steps.push(WorkRecordStep {
+                                seq,
+                                time,
+                                kind: WorkStepKind::ToolResult,
+                                text: None,
+                                call_id,
+                                tool_name: None,
+                                tool_input: None,
+                                tool_output: Some(result_text),
+                                is_error: status.map(|s| s.eq_ignore_ascii_case("error")),
+                            });
+                        }
+                    }
+                }
+
+                if let Some(body) = msg.get("content").map(extract_gemini_content_text) {
+                    if !body.trim().is_empty() {
+                        turn.assistant_texts.push(body);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    turns
+}
+
 fn extract_codex_reasoning(payload: &Value) -> String {
     let mut parts = Vec::new();
     if let Some(summary) = payload.get("summary").and_then(Value::as_array) {
@@ -1281,5 +1644,120 @@ mod tests {
             cx_res.steps[2].tool_output.as_deref(),
             Some("Finished dev profile")
         );
+    }
+
+    #[test]
+    fn extracts_opencode_and_gemini_work_records() {
+        let tmp = TempDir::new().unwrap();
+
+        // OpenCode SQLite fixture
+        let oc_db = tmp.path().join("opencode.db");
+        {
+            let conn = rusqlite::Connection::open(&oc_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE session (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, parent_id TEXT, slug TEXT NOT NULL, directory TEXT NOT NULL, title TEXT NOT NULL, version TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL);
+                 CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL);
+                 CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT NOT NULL, session_id TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO session VALUES ('ses_oc_wr', 'p1', NULL, 's1', '/tmp/proj', 'OC WR', '1.0', 1000, 2000)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message VALUES ('m1', 'ses_oc_wr', 1100, 1100, ?1)",
+                params![r#"{"role":"user"}"#],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO part VALUES ('p1', 'm1', 'ses_oc_wr', 1100, 1100, ?1)",
+                params![r#"{"type":"text","text":"Run check"}"#],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message VALUES ('m2', 'ses_oc_wr', 1200, 1500, ?1)",
+                params![r#"{"role":"assistant"}"#],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO part VALUES ('p2', 'm2', 'ses_oc_wr', 1210, 1210, ?1)",
+                params![r#"{"type":"reasoning","text":"Checking Cargo status"}"#],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO part VALUES ('p3', 'm2', 'ses_oc_wr', 1300, 1300, ?1)",
+                params![r#"{"type":"tool","tool":"bash","callID":"c1","state":{"status":"completed","input":{"command":"cargo check"},"output":"ok"}}"#],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO part VALUES ('p4', 'm2', 'ses_oc_wr', 1400, 1400, ?1)",
+                params![r#"{"type":"text","text":"All green."}"#],
+            )
+            .unwrap();
+        }
+
+        // Gemini CLI fixture
+        let gm_root = tmp.path().join("gemini_tmp");
+        fs::create_dir_all(gm_root.join("proj/chats")).unwrap();
+        fs::write(
+            gm_root.join("proj/chats/session-2026-12-05T10-00-gemwr123.json"),
+            serde_json::json!({
+                "sessionId": "gemwr123-full",
+                "startTime": "2026-12-05T10:00:00Z",
+                "lastUpdated": "2026-12-05T10:01:00Z",
+                "messages": [
+                    {"id":"u1","type":"user","timestamp":"2026-12-05T10:00:01Z","content":"Inspect files"},
+                    {
+                        "id":"g1",
+                        "type":"gemini",
+                        "timestamp":"2026-12-05T10:00:05Z",
+                        "thoughts":[{"subject":"Plan","description":"Read Cargo.toml"}],
+                        "toolCalls":[{"id":"tc1","name":"read_file","args":{"path":"Cargo.toml"},"status":"success","resultDisplay":"[workspace]"}],
+                        "content":"Inspected Cargo.toml."
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut cfg = SessionGraphConfig::isolated(tmp.path().join("sg.db"));
+        cfg.opencode_db_path = Some(oc_db);
+        cfg.gemini_root = Some(gm_root);
+
+        let oc_res = read_work_record_with_config(
+            &cfg,
+            &WorkRecordRequest {
+                source: Some("opencode".to_owned()),
+                session_id: "ses_oc_wr".to_owned(),
+                target_time_ms: None,
+                message_content: Some("All green.".to_owned()),
+                max_steps: None,
+            },
+        );
+        assert!(oc_res.available);
+        assert_eq!(oc_res.steps.len(), 3);
+        assert_eq!(oc_res.steps[0].kind, WorkStepKind::Thinking);
+        assert_eq!(oc_res.steps[0].text.as_deref(), Some("Checking Cargo status"));
+        assert_eq!(oc_res.steps[1].tool_name.as_deref(), Some("bash"));
+        assert_eq!(oc_res.steps[2].tool_output.as_deref(), Some("ok"));
+
+        let gm_res = read_work_record_with_config(
+            &cfg,
+            &WorkRecordRequest {
+                source: Some("gemini".to_owned()),
+                session_id: "gemwr123-full".to_owned(),
+                target_time_ms: None,
+                message_content: Some("Inspected Cargo.toml.".to_owned()),
+                max_steps: None,
+            },
+        );
+        assert!(gm_res.available);
+        assert_eq!(gm_res.steps.len(), 3);
+        assert_eq!(gm_res.steps[0].kind, WorkStepKind::Thinking);
+        assert_eq!(gm_res.steps[0].text.as_deref(), Some("Plan: Read Cargo.toml"));
+        assert_eq!(gm_res.steps[1].tool_name.as_deref(), Some("read_file"));
+        assert_eq!(gm_res.steps[2].tool_output.as_deref(), Some("[workspace]"));
     }
 }

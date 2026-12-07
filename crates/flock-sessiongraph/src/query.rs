@@ -11,6 +11,8 @@ use serde_json::{json, Map, Value};
 
 use crate::decode::decompress_session_log;
 use crate::flock_rooms::{read_flock_room_raw_events, FLOCK_ROOM_SOURCE_PREFIX};
+use crate::gemini::parse_gemini_raw_events;
+use crate::opencode::{read_opencode_raw_events, OPENCODE_SOURCE_PREFIX};
 use crate::parse::{number_field, parse_iso_millis, parse_record, string_field};
 use crate::tokenize;
 use crate::write;
@@ -51,6 +53,7 @@ fn io_error(msg: impl Into<String>) -> SessionGraphError {
 pub(crate) fn run_query(
     index_path: &Path,
     flock_db_path: Option<&Path>,
+    opencode_db_path: Option<&Path>,
     request: &SessionGraphQuery,
 ) -> QResult<Value> {
     let op = request
@@ -71,11 +74,11 @@ pub(crate) fn run_query(
         }
         "event" => {
             let connection = open_index(index_path)?;
-            event(&connection, flock_db_path, request)
+            event(&connection, flock_db_path, opencode_db_path, request)
         }
         "trace" => {
             let connection = open_index(index_path)?;
-            trace(&connection, flock_db_path, request)
+            trace(&connection, flock_db_path, opencode_db_path, request)
         }
         "timeline" => {
             let connection = open_index(index_path)?;
@@ -553,6 +556,7 @@ fn entry_json(
 fn event(
     connection: &Connection,
     flock_db_path: Option<&Path>,
+    opencode_db_path: Option<&Path>,
     request: &SessionGraphQuery,
 ) -> QResult<Value> {
     let id = resolve_session_id(
@@ -564,7 +568,7 @@ fn event(
     let seq = request
         .seq
         .ok_or_else(|| invalid("seq is required for the event operation"))?;
-    let log = read_raw_log(connection, flock_db_path, &id)?;
+    let log = read_raw_log(connection, flock_db_path, opencode_db_path, &id)?;
     let Some(index) = log.events.iter().position(|candidate| candidate.seq == seq) else {
         return Err(not_found(format!(
             "session \"{id}\" has no event at seq {seq}"
@@ -602,6 +606,7 @@ fn event(
 fn trace(
     connection: &Connection,
     flock_db_path: Option<&Path>,
+    opencode_db_path: Option<&Path>,
     request: &SessionGraphQuery,
 ) -> QResult<Value> {
     let id = resolve_session_id(
@@ -610,7 +615,7 @@ fn trace(
         SessionReference::Read,
     )?;
     match request.seq {
-        Some(seq) => trace_event(connection, flock_db_path, &id, seq),
+        Some(seq) => trace_event(connection, flock_db_path, opencode_db_path, &id, seq),
         None => trace_session_chain(connection, &id, request.depth),
     }
 }
@@ -618,11 +623,12 @@ fn trace(
 fn trace_event(
     connection: &Connection,
     flock_db_path: Option<&Path>,
+    opencode_db_path: Option<&Path>,
     id: &str,
     seq: i64,
 ) -> QResult<Value> {
     let summary = read_session_row(connection, id)?;
-    let log = read_raw_log(connection, flock_db_path, id)?;
+    let log = read_raw_log(connection, flock_db_path, opencode_db_path, id)?;
     let Some(event) = log.events.iter().find(|candidate| candidate.seq == seq) else {
         return Err(not_found(format!(
             "session \"{id}\" has no event at seq {seq}"
@@ -1377,6 +1383,7 @@ struct SurfaceFold {
 fn read_raw_log(
     connection: &Connection,
     flock_db_path: Option<&Path>,
+    opencode_db_path: Option<&Path>,
     id: &str,
 ) -> QResult<RawLog> {
     let row: Option<(String, String)> = connection
@@ -1415,6 +1422,26 @@ fn read_raw_log(
             .collect();
         return Ok(RawLog { events });
     }
+    if let Some(oc_sid) = source_path.strip_prefix(OPENCODE_SOURCE_PREFIX) {
+        let db_path = opencode_db_path.ok_or_else(|| {
+            io_error(format!(
+                "opencode_db_path is not configured for opencode session \"{oc_sid}\""
+            ))
+        })?;
+        let raw_events = read_opencode_raw_events(db_path, oc_sid).map_err(io_error)?;
+        let events = raw_events
+            .into_iter()
+            .map(|(seq, time, event_type, record)| RawEvent {
+                seq,
+                time,
+                event_type,
+                record,
+                source_seqs: Vec::new(),
+                surface_op: None,
+            })
+            .collect();
+        return Ok(RawLog { events });
+    }
 
     let buffer = fs::read(&source_path).map_err(|error| {
         io_error(format!(
@@ -1436,6 +1463,20 @@ fn read_raw_log(
 }
 
 fn parse_raw_events(text: &str, source_kind: &str) -> RawLog {
+    if source_kind == "gemini" {
+        let events = parse_gemini_raw_events(text)
+            .into_iter()
+            .map(|(seq, time, event_type, record)| RawEvent {
+                seq,
+                time,
+                event_type,
+                record,
+                source_seqs: Vec::new(),
+                surface_op: None,
+            })
+            .collect();
+        return RawLog { events };
+    }
     let lines: Vec<&str> = text.split('\n').collect();
     let first = lines.iter().position(|line| !line.trim().is_empty());
     let mut start = 0usize;
