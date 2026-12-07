@@ -514,10 +514,15 @@ pub fn adopt_skill(paths: &AssetPaths, req: AdoptSkillRequest) -> Result<AssetMu
                 original_target: orig_target,
             }
         } else {
+            let backup_subdir = if target.source_note.is_some() {
+                format!("{}-migrated", target.harness)
+            } else {
+                target.harness.clone()
+            };
             let backup_dir = paths
                 .skill_backups_dir()
                 .join(&skill_id)
-                .join(&target.harness);
+                .join(&backup_subdir);
             if backup_dir.exists() {
                 fs::remove_dir_all(&backup_dir)?;
             }
@@ -901,6 +906,15 @@ pub fn rollback_skill(
     for &idx in &matching_indices {
         let entry = &stash.skills[idx];
         let target_path = PathBuf::from(&entry.target_path);
+        if let Some(canon_dir) = paths.canonical_skill_dir(&entry.harness) {
+            let canon = canon_dir.join(&entry.skill_id);
+            if canon != target_path
+                && is_link_entry(&canon)
+                && points_into_dir(&canon, &flock_skills_root)
+            {
+                remove_link_only(&canon)?;
+            }
+        }
         if is_link_entry(&target_path) && points_into_dir(&target_path, &flock_skills_root) {
             remove_link_only(&target_path)?;
         } else if is_link_entry(&target_path) {

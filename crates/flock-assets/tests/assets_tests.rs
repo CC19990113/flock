@@ -437,3 +437,86 @@ fn skill_scan_external_symlink_adopt_toggle_zip_import_and_rollback() {
     assert_eq!(custom.name, "Custom Test");
     assert!(load_skill_library(&sb.paths).unwrap().skills.contains_key("custom-test"));
 }
+
+#[test]
+fn antigravity_migrated_settings_skill_adopt_toggle_and_rollback() {
+    let sb = Sandbox::new();
+    let migrated_skill = sb
+        .paths
+        .installer
+        .gemini_home
+        .join("config")
+        .join("plugins")
+        .join("migrated-settings")
+        .join("skills")
+        .join("huashu-design");
+    fs::create_dir_all(&migrated_skill).unwrap();
+    fs::write(
+        migrated_skill.join("SKILL.md"),
+        "---\nname: huashu-design\ndescription: Migrated skill\n---\n# Huashu\n",
+    )
+    .unwrap();
+
+    // 1. Scan marks migrated-settings skill as takeover_supported = true
+    let groups = scan_unmanaged_skills(&sb.paths).unwrap();
+    let group = groups.iter().find(|g| g.id == "huashu-design").unwrap();
+    assert_eq!(group.instances.len(), 1);
+    assert!(group.instances[0].takeover_supported);
+
+    // 2. Adopt removes migrated-settings copy into backup & links ~/.gemini/config/skills/huashu-design
+    let res = adopt_skill(
+        &sb.paths,
+        AdoptSkillRequest {
+            skill_id: "huashu-design".into(),
+            source_harness: "antigravity".into(),
+            enabled_peers: ["antigravity".to_string()].into_iter().collect(),
+            take_over_harnesses: vec!["antigravity".to_string()],
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    assert!(!res.dry_run);
+    assert!(!migrated_skill.exists());
+    let canon_link = sb
+        .paths
+        .canonical_skill_dir("antigravity")
+        .unwrap()
+        .join("huashu-design");
+    assert!(
+        fs::read_link(&canon_link)
+            .unwrap()
+            .ends_with("skills/huashu-design")
+    );
+
+    // 3. Disabling antigravity removes canonical symlink cleanly with no residual in migrated-settings
+    let toggled = set_skill_peers(&sb.paths, "huashu-design", BTreeSet::new()).unwrap();
+    assert!(toggled.enabled_peers.is_empty());
+    assert!(!canon_link.exists());
+    assert!(!migrated_skill.exists());
+
+    // 4. Re-enable antigravity then rollback removes canonical symlink & restores migrated-settings verbatim
+    set_skill_peers(
+        &sb.paths,
+        "huashu-design",
+        ["antigravity".to_string()].into_iter().collect(),
+    )
+    .unwrap();
+    assert!(canon_link.exists());
+
+    let rb = rollback_skill(
+        &sb.paths,
+        RollbackSkillRequest {
+            skill_id: Some("huashu-design".into()),
+            harness: Some("antigravity".into()),
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(rb.actions.len(), 1);
+    assert!(!canon_link.exists());
+    assert!(
+        fs::read_to_string(migrated_skill.join("SKILL.md"))
+            .unwrap()
+            .contains("Migrated skill")
+    );
+}

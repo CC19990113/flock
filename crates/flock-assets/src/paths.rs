@@ -254,7 +254,7 @@ impl AssetPaths {
             },
         ];
 
-        // Also scan Antigravity migrated-settings skills as read-only discovery source
+        // Scan Antigravity migrated-settings skills (supports takeover & exact rollback)
         let migrated_skills = self
             .installer
             .gemini_home
@@ -266,8 +266,8 @@ impl AssetPaths {
             targets.push(SkillScanTarget {
                 harness: "antigravity".to_string(),
                 skills_dir: migrated_skills,
-                takeover_supported: false,
-                source_note: Some("migrated-settings plugin (read-only)".to_string()),
+                takeover_supported: true,
+                source_note: Some("migrated-settings plugin".to_string()),
             });
         }
 
