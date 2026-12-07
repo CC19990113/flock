@@ -1,5 +1,6 @@
 /**
- * Native DSH tools registered into `ctx.tools` for Flock multi-agent communication.
+ * Native DSH tools registered into `ctx.tools` for Flock multi-agent communication
+ * and unified MCP gateway access.
  *
  * Registers:
  * - `flock_roster`
@@ -7,6 +8,9 @@
  * - `flock_send` (extracts `from_session` from `exec.agent` so replies route back)
  * - `flock_room_history`
  * - `flock_sessiongraph`
+ * - `flock_mcp_list`
+ * - `flock_mcp_schema`
+ * - `flock_mcp_call`
  *
  * @module dsh-plugin-flock/tools
  */

@@ -1382,7 +1382,7 @@ fn claude_settings_allowlist_apply_detect_doctor_and_rollback_preserve_user_sett
         .push(serde_json::json!("Bash(cargo test)"));
     fs::write(&settings_path, serde_json::to_vec_pretty(&edited_val).unwrap()).unwrap();
 
-    // Rollback preserves user edits (before & after apply) while stripping all 6 mcp__flock__* entries
+    // Rollback preserves user edits (before & after apply) while stripping all 9 mcp__flock__* entries
     let rb = rollback_with_paths(&paths, HarnessTarget::ClaudeCode, false).unwrap();
     assert!(rb.changed);
     let after_rb: serde_json::Value =

@@ -15,6 +15,9 @@ pub const CLAUDE_FLOCK_MCP_PERMISSION_ENTRIES: &[&str] = &[
     "mcp__flock__flock_send",
     "mcp__flock__flock_room_history",
     "mcp__flock__flock_report_status",
+    "mcp__flock__flock_mcp_list",
+    "mcp__flock__flock_mcp_schema",
+    "mcp__flock__flock_mcp_call",
 ];
 
 /// Returns the canonical 3-line fenced YAML block inserted into `cordis.patch.yml`.
@@ -737,7 +740,7 @@ mod tests {
         let allow = val["permissions"]["allow"].as_array().unwrap();
         assert_eq!(allow[0], "Bash(git status)");
         assert_eq!(allow[1], "mcp__flock__flock_send");
-        assert_eq!(allow.len(), 7);
+        assert_eq!(allow.len(), 10);
         assert_eq!(val["permissions"]["deny"][0], "Bash(rm -rf *)");
         assert_eq!(val["theme"], "dark");
         assert_eq!(val["model"], "sonnet[1m]");

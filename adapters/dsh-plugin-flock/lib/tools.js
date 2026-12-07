@@ -1,5 +1,6 @@
 /**
- * Native DSH tools registered into `ctx.tools` for Flock multi-agent communication.
+ * Native DSH tools registered into `ctx.tools` for Flock multi-agent communication
+ * and unified MCP gateway access.
  *
  * Registers:
  * - `flock_roster`
@@ -7,6 +8,9 @@
  * - `flock_send` (extracts `from_session` from `exec.agent` so replies route back)
  * - `flock_room_history`
  * - `flock_sessiongraph`
+ * - `flock_mcp_list`
+ * - `flock_mcp_schema`
+ * - `flock_mcp_call`
  *
  * @module dsh-plugin-flock/tools
  */
@@ -26,6 +30,18 @@ async function requestJson(fetchImpl, url, init, authTokenOverride) {
     if (!text)
         return null;
     return JSON.parse(text);
+}
+function readRequiredString(value, field) {
+    const trimmed = typeof value === 'string' ? value.trim() : '';
+    if (!trimmed)
+        throw new Error(`${field} must be a non-empty string`);
+    return trimmed;
+}
+function readOptionalTrimmedString(value) {
+    if (typeof value !== 'string')
+        return undefined;
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed : undefined;
 }
 function normalizeTargets(raw) {
     if (!Array.isArray(raw) || raw.length === 0) {
@@ -462,7 +478,135 @@ export function createFlockToolDefinitions(options = {}) {
             }, authTokenOverride);
         },
     };
-    return [rosterTool, listSessionsTool, sendTool, roomHistoryTool, sessionGraphTool];
+    const postMcpGateway = (path, payload, signal) => requestJson(fetchImpl, `${httpUrl}${path}`, {
+        method: 'POST',
+        headers: {
+            'content-type': 'application/json',
+            'X-Flock-Peer': peerId,
+        },
+        body: JSON.stringify(payload),
+        signal,
+    }, authTokenOverride);
+    const mcpListTool = {
+        name: 'flock_mcp_list',
+        description: "List Flock-managed MCP servers and cached tool names/descriptions exposed to this DSH peer through Flock's unified MCP gateway.",
+        parameters: {
+            type: 'object',
+            properties: {
+                server: {
+                    type: 'string',
+                    description: 'Optional managed MCP server ID to filter or inspect.',
+                },
+                query: {
+                    type: 'string',
+                    description: 'Optional keyword filter matched against server ID, tool name, and description.',
+                },
+            },
+            additionalProperties: false,
+        },
+        output: {
+            schema: {
+                type: 'object',
+                additionalProperties: true,
+            },
+            render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+        },
+        execute: async (args, exec) => {
+            const server = readOptionalTrimmedString(args.server);
+            const query = readOptionalTrimmedString(args.query);
+            const payload = {
+                ...(server !== undefined ? { server } : {}),
+                ...(query !== undefined ? { query } : {}),
+            };
+            return await postMcpGateway('/api/v1/mcp/tools/list', payload, exec.signal);
+        },
+    };
+    const mcpSchemaTool = {
+        name: 'flock_mcp_schema',
+        description: 'Fetch the full inputSchema and description for a specific tool on a Flock-managed MCP server.',
+        parameters: {
+            type: 'object',
+            properties: {
+                server: {
+                    type: 'string',
+                    description: 'Managed MCP server ID (from flock_mcp_list).',
+                },
+                tool: {
+                    type: 'string',
+                    description: 'Tool name on that MCP server.',
+                },
+            },
+            required: ['server', 'tool'],
+            additionalProperties: false,
+        },
+        output: {
+            schema: {
+                type: 'object',
+                additionalProperties: true,
+            },
+            render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+        },
+        execute: async (args, exec) => {
+            const server = readRequiredString(args.server, 'server');
+            const tool = readRequiredString(args.tool, 'tool');
+            return await postMcpGateway('/api/v1/mcp/tools/schema', { server, tool }, exec.signal);
+        },
+    };
+    const mcpCallTool = {
+        name: 'flock_mcp_call',
+        description: 'Invoke a tool on a Flock-managed MCP server by server ID, tool name, and JSON object arguments.',
+        parameters: {
+            type: 'object',
+            properties: {
+                server: {
+                    type: 'string',
+                    description: 'Managed MCP server ID (from flock_mcp_list).',
+                },
+                tool: {
+                    type: 'string',
+                    description: 'Tool name to invoke on that MCP server.',
+                },
+                arguments: {
+                    type: 'object',
+                    description: 'Optional JSON object arguments matching the tool inputSchema.',
+                    additionalProperties: true,
+                },
+            },
+            required: ['server', 'tool'],
+            additionalProperties: false,
+        },
+        output: {
+            schema: {
+                type: 'object',
+                additionalProperties: true,
+            },
+            render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+        },
+        execute: async (args, exec) => {
+            const server = readRequiredString(args.server, 'server');
+            const tool = readRequiredString(args.tool, 'tool');
+            let toolArgs = {};
+            if (args.arguments !== undefined) {
+                if (typeof args.arguments !== 'object' ||
+                    args.arguments === null ||
+                    Array.isArray(args.arguments)) {
+                    throw new Error('arguments must be a JSON object');
+                }
+                toolArgs = args.arguments;
+            }
+            return await postMcpGateway('/api/v1/mcp/tools/call', { server, tool, arguments: toolArgs }, exec.signal);
+        },
+    };
+    return [
+        rosterTool,
+        listSessionsTool,
+        sendTool,
+        roomHistoryTool,
+        sessionGraphTool,
+        mcpListTool,
+        mcpSchemaTool,
+        mcpCallTool,
+    ];
 }
 export function registerFlockTools(tools, options = {}) {
     if (tools === undefined) {

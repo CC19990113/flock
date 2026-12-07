@@ -231,14 +231,26 @@ async function readBody(req: IncomingMessage): Promise<string> {
 async function startMockFlockServer(expectedToken?: string) {
   const receivedWs: Array<Record<string, unknown>> = []
   const sockets = new Set<WebSocket>()
-  const httpRequests: Array<{ method: string; url: string; body: unknown; auth?: string }> = []
+  const httpRequests: Array<{
+    method: string
+    url: string
+    body: unknown
+    auth?: string
+    headers: IncomingMessage['headers']
+  }> = []
   const wsAuthHeaders: Array<string | undefined> = []
 
   const httpServer = createServer(async (req: IncomingMessage, res: ServerResponse) => {
     const rawBody = await readBody(req)
     const parsedBody = rawBody ? JSON.parse(rawBody) : null
     const auth = req.headers.authorization
-    httpRequests.push({ method: req.method ?? 'GET', url: req.url ?? '/', body: parsedBody, auth })
+    httpRequests.push({
+      method: req.method ?? 'GET',
+      url: req.url ?? '/',
+      body: parsedBody,
+      auth,
+      headers: req.headers,
+    })
 
     if (expectedToken && auth !== `Bearer ${expectedToken}`) {
       res.statusCode = 401
@@ -315,6 +327,52 @@ async function startMockFlockServer(expectedToken?: string) {
         JSON.stringify({
           room: { id: 'room-9', title: 'Test Room', created_at: 1, updated_at: 2 },
           messages: [{ id: 'm1', room_id: 'room-9', from_peer: 'dsh', content: 'hi', created_at: 2 }],
+        }),
+      )
+      return
+    }
+
+    if (req.method === 'POST' && req.url === '/api/v1/mcp/tools/list') {
+      res.end(
+        JSON.stringify({
+          peer: req.headers['x-flock-peer'] ?? null,
+          servers: [
+            {
+              id: 'context7',
+              tools: [{ name: 'query-docs', description: 'Query library docs' }],
+            },
+          ],
+        }),
+      )
+      return
+    }
+
+    if (req.method === 'POST' && req.url === '/api/v1/mcp/tools/schema') {
+      const body = (parsedBody as Record<string, unknown> | null) ?? {}
+      res.end(
+        JSON.stringify({
+          server: body.server,
+          tool: body.tool,
+          description: 'Query library docs',
+          inputSchema: {
+            type: 'object',
+            properties: { query: { type: 'string' } },
+            required: ['query'],
+          },
+        }),
+      )
+      return
+    }
+
+    if (req.method === 'POST' && req.url === '/api/v1/mcp/tools/call') {
+      const body = (parsedBody as Record<string, unknown> | null) ?? {}
+      res.end(
+        JSON.stringify({
+          server: body.server,
+          tool: body.tool,
+          isError: false,
+          content: [{ type: 'text', text: 'ok' }],
+          echoedArguments: body.arguments ?? null,
         }),
       )
       return
@@ -740,6 +798,9 @@ test('connects with exponential backoff when flockd starts later, handles RPCs, 
     // 9) Native DSH tools via ctx.tools.register
     assert.deepEqual([...host.registeredTools.keys()].sort(), [
       'flock_list_sessions',
+      'flock_mcp_call',
+      'flock_mcp_list',
+      'flock_mcp_schema',
       'flock_room_history',
       'flock_roster',
       'flock_send',
@@ -1251,5 +1312,108 @@ test('filters non-Flock sessions and AgentTeam subagents while binding active tu
   } finally {
     host.disposeAll()
     await server.close()
+  }
+})
+
+test('registers flock_mcp_list, flock_mcp_schema, and flock_mcp_call forwarding X-Flock-Peer, Bearer token, and zero-interference schemas', async () => {
+  const token = 'mcp-gateway-bearer-token-123'
+  const prevAuthEnv = process.env.FLOCK_AUTH_TOKEN
+  process.env.FLOCK_AUTH_TOKEN = token
+
+  const server = await startMockFlockServer(token)
+  const host = createMockHost()
+
+  apply(host.ctx, {
+    wsUrl: server.wsUrl,
+    httpUrl: server.httpUrl,
+    peerId: 'dsh',
+    initialBackoffMs: 50,
+  })
+
+  try {
+    const mcpList = host.registeredTools.get('flock_mcp_list')!.def
+    const mcpSchema = host.registeredTools.get('flock_mcp_schema')!.def
+    const mcpCall = host.registeredTools.get('flock_mcp_call')!.def
+
+    // Zero-Interference Invariant on tool schemas & descriptions
+    for (const tool of [mcpList, mcpSchema, mcpCall]) {
+      const schemaText = JSON.stringify({
+        description: tool.description,
+        parameters: tool.parameters,
+      })
+      assert.doesNotMatch(schemaText, /api[_-]?key|provider|model|preset/i)
+    }
+
+    const listRes = (await mcpList.execute(
+      { server: ' context7 ', query: ' docs ' },
+      {},
+    )) as Record<string, unknown>
+    assert.equal(listRes.peer, 'dsh')
+    assert.equal((listRes.servers as unknown[]).length, 1)
+
+    const listReq = server.httpRequests.find((r) => r.url === '/api/v1/mcp/tools/list')
+    assert.ok(listReq)
+    assert.equal(listReq.auth, `Bearer ${token}`)
+    assert.equal(listReq.headers['x-flock-peer'], 'dsh')
+    assert.deepEqual(listReq.body, { server: 'context7', query: 'docs' })
+
+    const emptyListRes = (await mcpList.execute({}, {})) as Record<string, unknown>
+    assert.equal(emptyListRes.peer, 'dsh')
+    const emptyListReq = server.httpRequests.filter((r) => r.url === '/api/v1/mcp/tools/list')[1]
+    assert.deepEqual(emptyListReq.body, {})
+
+    const schemaRes = (await mcpSchema.execute(
+      { server: 'context7', tool: 'query-docs' },
+      {},
+    )) as Record<string, unknown>
+    assert.equal(schemaRes.server, 'context7')
+    assert.equal(schemaRes.tool, 'query-docs')
+
+    const schemaReq = server.httpRequests.find((r) => r.url === '/api/v1/mcp/tools/schema')
+    assert.ok(schemaReq)
+    assert.equal(schemaReq.auth, `Bearer ${token}`)
+    assert.equal(schemaReq.headers['x-flock-peer'], 'dsh')
+    assert.deepEqual(schemaReq.body, { server: 'context7', tool: 'query-docs' })
+
+    const callRes = (await mcpCall.execute(
+      { server: 'context7', tool: 'query-docs', arguments: { query: 'axum' } },
+      {},
+    )) as Record<string, unknown>
+    assert.equal(callRes.isError, false)
+    assert.deepEqual(callRes.echoedArguments, { query: 'axum' })
+
+    const callDefaultRes = (await mcpCall.execute(
+      { server: 'context7', tool: 'ping' },
+      {},
+    )) as Record<string, unknown>
+    assert.deepEqual(callDefaultRes.echoedArguments, {})
+
+    const callReqs = server.httpRequests.filter((r) => r.url === '/api/v1/mcp/tools/call')
+    assert.equal(callReqs.length, 2)
+    assert.equal(callReqs[0].auth, `Bearer ${token}`)
+    assert.equal(callReqs[0].headers['x-flock-peer'], 'dsh')
+    assert.deepEqual(callReqs[0].body, {
+      server: 'context7',
+      tool: 'query-docs',
+      arguments: { query: 'axum' },
+    })
+    assert.deepEqual(callReqs[1].body, {
+      server: 'context7',
+      tool: 'ping',
+      arguments: {},
+    })
+
+    // Input validation guards
+    await assert.rejects(() => mcpSchema.execute({ server: '', tool: 'x' }, {}), /server/)
+    await assert.rejects(() => mcpCall.execute({ server: 's', tool: '' }, {}), /tool/)
+    await assert.rejects(
+      () => mcpCall.execute({ server: 's', tool: 't', arguments: ['bad'] }, {}),
+      /arguments must be a JSON object/,
+    )
+  } finally {
+    host.disposeAll()
+    await server.close()
+    if (prevAuthEnv === undefined) delete process.env.FLOCK_AUTH_TOKEN
+    else process.env.FLOCK_AUTH_TOKEN = prevAuthEnv
   }
 })

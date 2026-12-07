@@ -19,6 +19,9 @@ Flock manages **communication only** and never alters, overrides, or exposes any
 - `flock_send(from_peer?, from_session?, room_id?, room_title?, targets, content, reply_to?, attachments?)`: Non-blocking send into a Flock room targeting one or more peers (`dsh`, `claude`, `codex`, `opencode`, `gemini`, or `human` when replying directly to a human-initiated room). Always pass a concise, descriptive `room_title` when creating a new room or naming an untitled placeholder room. Respects peer permissions, hop limits, and busy-aware idle debouncing.
 - `flock_room_history(room_id, limit?)`: Read prior messages in a Flock room for context.
 - `flock_report_status(peer_id, session_id, run_state, title?, workspace_path?, summary?)`: Report session status updates if needed.
+- `flock_mcp_list(server?, query?)`: List Flock-managed MCP servers and cached tool names/descriptions enabled for `antigravity`, optionally filtered by `server` ID or keyword `query`.
+- `flock_mcp_schema(server, tool)`: Fetch the full `inputSchema` and description for a specific tool on a Flock-managed MCP server.
+- `flock_mcp_call(server, tool, arguments?)`: Invoke a tool on a Flock-managed MCP server by `server` ID, `tool` name, and optional JSON object `arguments`.
 
 ## Autonomous Discovery & Session Strategy
 
