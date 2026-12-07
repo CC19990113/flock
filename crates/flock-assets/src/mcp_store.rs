@@ -1,0 +1,813 @@
+use crate::paths::{AssetPaths, McpConfigFormat, McpScanTarget};
+use crate::types::{
+    AdoptMcpRequest, AssetActionPreview, AssetMutationResult, AssetScope, AssetsStashFile,
+    DiscoveredMcpGroup, DiscoveredMcpInstance, ManagedMcpServer, McpCacheFile, McpLibraryFile,
+    McpStashEntry, McpTransport, RollbackMcpRequest, StashedMcpPayload, is_locked_asset_id,
+    normalize_peer_set, validate_asset_id,
+};
+use chrono::Utc;
+use flock_core::{FlockError, Result};
+use flock_installer::guard::{
+    build_patched_json_bytes, build_unpatched_json_bytes, build_unpatched_toml_bytes,
+    format_diff_preview, verify_toml_zero_interference,
+};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::Value as JsonValue;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use toml_edit::{DocumentMut, Item as TomlItem, Table as TomlTable};
+
+pub(crate) fn write_atomic_bytes(path: &Path, bytes: &[u8], secret_0600: bool) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    fs::write(&tmp, bytes)?;
+    #[cfg(unix)]
+    if secret_0600 {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = secret_0600;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+pub(crate) fn load_json_or_default<T: DeserializeOwned + Default>(path: &Path) -> Result<T> {
+    if !path.is_file() {
+        return Ok(T::default());
+    }
+    let raw = fs::read(path)?;
+    if raw.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(T::default());
+    }
+    serde_json::from_slice(&raw)
+        .map_err(|e| FlockError::Storage(format!("failed to parse {}: {e}", path.display())))
+}
+
+pub(crate) fn save_json_atomic<T: Serialize>(
+    path: &Path,
+    value: &T,
+    secret_0600: bool,
+) -> Result<()> {
+    let mut bytes = serde_json::to_vec_pretty(value)?;
+    bytes.push(b'\n');
+    write_atomic_bytes(path, &bytes, secret_0600)
+}
+
+pub fn load_mcp_library(paths: &AssetPaths) -> Result<McpLibraryFile> {
+    load_json_or_default(&paths.mcp_library_path())
+}
+
+pub fn save_mcp_library(paths: &AssetPaths, lib: &McpLibraryFile) -> Result<()> {
+    save_json_atomic(&paths.mcp_library_path(), lib, true)
+}
+
+pub fn load_mcp_cache(paths: &AssetPaths) -> Result<McpCacheFile> {
+    load_json_or_default(&paths.mcp_cache_path())
+}
+
+pub fn save_mcp_cache(paths: &AssetPaths, cache: &McpCacheFile) -> Result<()> {
+    save_json_atomic(&paths.mcp_cache_path(), cache, false)
+}
+
+pub(crate) fn load_assets_stash(paths: &AssetPaths) -> Result<AssetsStashFile> {
+    load_json_or_default(&paths.assets_stash_path())
+}
+
+pub(crate) fn save_assets_stash(paths: &AssetPaths, stash: &AssetsStashFile) -> Result<()> {
+    save_json_atomic(&paths.assets_stash_path(), stash, true)
+}
+
+fn json_string_map(val: Option<&JsonValue>) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    let Some(obj) = val.and_then(JsonValue::as_object) else {
+        return map;
+    };
+    for (k, v) in obj {
+        if let Some(s) = v.as_str() {
+            map.insert(k.clone(), s.to_string());
+        } else if !v.is_null() {
+            map.insert(k.clone(), v.to_string());
+        }
+    }
+    map
+}
+
+fn parse_json_mcp_entry(val: &JsonValue, format: McpConfigFormat) -> Option<McpTransport> {
+    let obj = val.as_object()?;
+    match format {
+        McpConfigFormat::JsonOpenCodeMcp => {
+            let kind = obj.get("type").and_then(JsonValue::as_str).unwrap_or("");
+            if kind == "remote" || obj.contains_key("url") {
+                let url = obj.get("url").and_then(JsonValue::as_str)?.to_string();
+                let headers = json_string_map(obj.get("headers"));
+                return Some(McpTransport::Http { url, headers });
+            }
+            let cmd_arr = obj.get("command").and_then(JsonValue::as_array)?;
+            let mut parts = cmd_arr
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string));
+            let command = parts.next()?;
+            let args: Vec<String> = parts.collect();
+            let env = json_string_map(obj.get("environment").or_else(|| obj.get("env")));
+            let cwd = obj
+                .get("cwd")
+                .and_then(JsonValue::as_str)
+                .map(str::to_string);
+            Some(McpTransport::Stdio {
+                command,
+                args,
+                env,
+                cwd,
+            })
+        }
+        McpConfigFormat::JsonMcpServers => {
+            if let Some(url) = obj
+                .get("url")
+                .or_else(|| obj.get("serverUrl"))
+                .or_else(|| obj.get("httpUrl"))
+                .and_then(JsonValue::as_str)
+            {
+                let headers = json_string_map(obj.get("headers"));
+                let kind = obj
+                    .get("type")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if kind == "sse" {
+                    return Some(McpTransport::Sse {
+                        url: url.to_string(),
+                        headers,
+                    });
+                }
+                return Some(McpTransport::Http {
+                    url: url.to_string(),
+                    headers,
+                });
+            }
+            let command = obj.get("command").and_then(JsonValue::as_str)?.to_string();
+            let args = obj
+                .get("args")
+                .and_then(JsonValue::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let env = json_string_map(obj.get("env"));
+            let cwd = obj
+                .get("cwd")
+                .and_then(JsonValue::as_str)
+                .map(str::to_string);
+            Some(McpTransport::Stdio {
+                command,
+                args,
+                env,
+                cwd,
+            })
+        }
+        McpConfigFormat::TomlMcpServers => None,
+    }
+}
+
+fn toml_string_map(item: Option<&TomlItem>) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    let Some(tbl) = item.and_then(TomlItem::as_table_like) else {
+        return map;
+    };
+    for (k, v) in tbl.iter() {
+        if let Some(s) = v.as_str() {
+            map.insert(k.to_string(), s.to_string());
+        } else if let Some(val) = v.as_value() {
+            map.insert(k.to_string(), val.to_string());
+        }
+    }
+    map
+}
+
+fn parse_toml_mcp_entry(tbl: &TomlTable) -> Option<McpTransport> {
+    if let Some(url) = tbl.get("url").and_then(|i| i.as_str()) {
+        let mut headers = toml_string_map(tbl.get("http_headers").or_else(|| tbl.get("headers")));
+        if let Some(env_var) = tbl.get("bearer_token_env_var").and_then(|i| i.as_str()) {
+            if let Ok(token) = std::env::var(env_var) {
+                if !token.is_empty() && !headers.contains_key("Authorization") {
+                    headers.insert("Authorization".to_string(), format!("Bearer {token}"));
+                }
+            }
+        }
+        return Some(McpTransport::Http {
+            url: url.to_string(),
+            headers,
+        });
+    }
+    let command = tbl.get("command").and_then(|i| i.as_str())?.to_string();
+    let args = tbl
+        .get("args")
+        .and_then(|i| i.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let env = toml_string_map(tbl.get("env"));
+    let cwd = tbl
+        .get("cwd")
+        .and_then(|i| i.as_str())
+        .map(str::to_string);
+    Some(McpTransport::Stdio {
+        command,
+        args,
+        env,
+        cwd,
+    })
+}
+
+fn scan_target_entries(target: &McpScanTarget) -> Vec<(String, McpTransport)> {
+    let mut out = Vec::new();
+    if !target.config_path.is_file() {
+        return out;
+    }
+    let Ok(bytes) = fs::read(&target.config_path) else {
+        return out;
+    };
+    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        return out;
+    }
+
+    match target.format {
+        McpConfigFormat::JsonMcpServers | McpConfigFormat::JsonOpenCodeMcp => {
+            let Ok(val) = serde_json::from_slice::<JsonValue>(&bytes) else {
+                return out;
+            };
+            let Some(servers) = val
+                .as_object()
+                .and_then(|o| o.get(&target.root_key))
+                .and_then(JsonValue::as_object)
+            else {
+                return out;
+            };
+            for (id, entry) in servers {
+                if let Some(transport) = parse_json_mcp_entry(entry, target.format) {
+                    out.push((id.clone(), transport));
+                }
+            }
+        }
+        McpConfigFormat::TomlMcpServers => {
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                return out;
+            };
+            let Ok(doc) = text.parse::<DocumentMut>() else {
+                return out;
+            };
+            let Some(servers) = doc.get(&target.root_key).and_then(TomlItem::as_table) else {
+                return out;
+            };
+            for (id, item) in servers.iter() {
+                if let Some(tbl) = item.as_table() {
+                    if let Some(transport) = parse_toml_mcp_entry(tbl) {
+                        out.push((id.to_string(), transport));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn scan_unmanaged_mcps(paths: &AssetPaths) -> Result<Vec<DiscoveredMcpGroup>> {
+    let mut grouped: BTreeMap<String, Vec<DiscoveredMcpInstance>> = BTreeMap::new();
+
+    for target in paths.mcp_scan_targets() {
+        for (id, transport) in scan_target_entries(&target) {
+            let lock_reason = is_locked_asset_id(&id).map(str::to_string);
+            let locked = lock_reason.is_some();
+            let masked = transport.masked();
+            let raw_summary = match &target.source_note {
+                Some(note) => format!("{} — {note}", masked.summary()),
+                None => masked.summary(),
+            };
+            grouped
+                .entry(id)
+                .or_default()
+                .push(DiscoveredMcpInstance {
+                    harness: target.harness.clone(),
+                    config_path: target.config_path.display().to_string(),
+                    transport: masked,
+                    takeover_supported: target.takeover_supported && !locked,
+                    locked,
+                    lock_reason,
+                    raw_summary,
+                });
+        }
+    }
+
+    let mut groups = Vec::with_capacity(grouped.len());
+    for (id, instances) in grouped {
+        let lock_reason = is_locked_asset_id(&id).map(str::to_string);
+        let locked = lock_reason.is_some();
+        let mut unique_transports: BTreeSet<String> = BTreeSet::new();
+        for inst in &instances {
+            if let Ok(s) = serde_json::to_string(&inst.transport) {
+                unique_transports.insert(s);
+            }
+        }
+        let has_conflict = unique_transports.len() > 1;
+        let diff_summary = if has_conflict {
+            instances
+                .iter()
+                .map(|inst| {
+                    format!(
+                        "{} ({}): [{}] {}",
+                        inst.harness,
+                        inst.config_path,
+                        inst.transport.kind_label(),
+                        inst.transport.summary()
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        groups.push(DiscoveredMcpGroup {
+            id,
+            instances,
+            has_conflict,
+            diff_summary,
+            locked,
+            lock_reason,
+        });
+    }
+
+    Ok(groups)
+}
+
+pub fn upsert_managed_mcp(
+    paths: &AssetPaths,
+    mut server: ManagedMcpServer,
+) -> Result<ManagedMcpServer> {
+    let id = validate_asset_id(&server.id)?;
+    if let Some(reason) = is_locked_asset_id(&id) {
+        return Err(FlockError::InvalidRequest(reason.to_string()));
+    }
+    server.id = id.clone();
+    server.enabled_peers = normalize_peer_set(&server.enabled_peers)?;
+
+    let mut lib = load_mcp_library(paths)?;
+    let now = Utc::now().timestamp();
+    let existing = lib.servers.get(&id);
+    server.transport = server
+        .transport
+        .merge_masked_secrets(existing.map(|s| &s.transport));
+    server.created_at = existing.map(|s| s.created_at).unwrap_or(now);
+    server.updated_at = now;
+
+    lib.servers.insert(id, server.clone());
+    save_mcp_library(paths, &lib)?;
+    Ok(server)
+}
+
+pub fn delete_managed_mcp(paths: &AssetPaths, id: &str) -> Result<bool> {
+    let id = validate_asset_id(id)?;
+    if let Some(reason) = is_locked_asset_id(&id) {
+        return Err(FlockError::InvalidRequest(reason.to_string()));
+    }
+    let mut lib = load_mcp_library(paths)?;
+    let removed = lib.servers.remove(&id).is_some();
+    if removed {
+        save_mcp_library(paths, &lib)?;
+    }
+    let mut cache = load_mcp_cache(paths)?;
+    if cache.servers.remove(&id).is_some() {
+        let _ = save_mcp_cache(paths, &cache);
+    }
+    Ok(removed)
+}
+
+pub fn set_mcp_peers(
+    paths: &AssetPaths,
+    id: &str,
+    peers: BTreeSet<String>,
+) -> Result<ManagedMcpServer> {
+    let id = validate_asset_id(id)?;
+    let peers = normalize_peer_set(&peers)?;
+    let mut lib = load_mcp_library(paths)?;
+    let server = lib
+        .servers
+        .get_mut(&id)
+        .ok_or_else(|| FlockError::NotFound(format!("managed MCP server `{id}` not found")))?;
+    server.enabled_peers = peers;
+    server.updated_at = Utc::now().timestamp();
+    let updated = server.clone();
+    save_mcp_library(paths, &lib)?;
+    Ok(updated)
+}
+
+fn serialize_toml_table_fragment(server_id: &str, tbl: &TomlTable) -> String {
+    let mut doc = DocumentMut::new();
+    let mut outer = TomlTable::new();
+    outer.set_implicit(true);
+    outer.insert(server_id, TomlItem::Table(tbl.clone()));
+    doc.insert("mcp_servers", TomlItem::Table(outer));
+    doc.to_string()
+}
+
+fn deserialize_toml_table_fragment(server_id: &str, fragment: &str) -> Result<TomlTable> {
+    let doc = fragment
+        .parse::<DocumentMut>()
+        .map_err(|e| FlockError::Storage(format!("corrupt stashed TOML fragment: {e}")))?;
+    let tbl = doc
+        .get("mcp_servers")
+        .and_then(TomlItem::as_table)
+        .and_then(|t| t.get(server_id))
+        .and_then(TomlItem::as_table)
+        .ok_or_else(|| {
+            FlockError::Storage(format!(
+                "stashed TOML fragment missing `[mcp_servers.{server_id}]`"
+            ))
+        })?;
+    Ok(tbl.clone())
+}
+
+fn restore_toml_table_bytes(
+    current_bytes: &[u8],
+    table_path: &[&str],
+    restored_tbl: TomlTable,
+) -> Result<Vec<u8>> {
+    let text = std::str::from_utf8(current_bytes)
+        .map_err(|e| FlockError::InvalidRequest(format!("non-UTF-8 TOML config: {e}")))?;
+    let mut doc = text
+        .parse::<DocumentMut>()
+        .map_err(|e| FlockError::InvalidRequest(format!("invalid TOML config: {e}")))?;
+
+    let mut cur = doc.as_table_mut();
+    for &seg in &table_path[..table_path.len() - 1] {
+        if !cur.contains_key(seg) {
+            let mut parent = TomlTable::new();
+            parent.set_implicit(true);
+            cur.insert(seg, TomlItem::Table(parent));
+        }
+        match cur.get_mut(seg) {
+            Some(TomlItem::Table(t)) => cur = t,
+            _ => {
+                return Err(FlockError::InvalidRequest(format!(
+                    "TOML key `{seg}` is not a table; refusing to overwrite"
+                )));
+            }
+        }
+    }
+    let leaf = table_path[table_path.len() - 1];
+    cur.insert(leaf, TomlItem::Table(restored_tbl));
+
+    let mut out = doc.to_string();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    let proposed = out.into_bytes();
+    verify_toml_zero_interference(current_bytes, &proposed, table_path)?;
+    Ok(proposed)
+}
+
+fn read_raw_mcp_for_target(
+    target: &McpScanTarget,
+    server_id: &str,
+) -> Result<Option<(McpTransport, StashedMcpPayload, Vec<u8>, Vec<u8>)>> {
+    if !target.config_path.is_file() {
+        return Ok(None);
+    }
+    let orig_bytes = fs::read(&target.config_path)?;
+    if orig_bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(None);
+    }
+
+    match target.format {
+        McpConfigFormat::JsonMcpServers | McpConfigFormat::JsonOpenCodeMcp => {
+            let Ok(val) = serde_json::from_slice::<JsonValue>(&orig_bytes) else {
+                return Ok(None);
+            };
+            let Some(entry) = val
+                .as_object()
+                .and_then(|o| o.get(&target.root_key))
+                .and_then(JsonValue::as_object)
+                .and_then(|m| m.get(server_id))
+            else {
+                return Ok(None);
+            };
+            let Some(transport) = parse_json_mcp_entry(entry, target.format) else {
+                return Ok(None);
+            };
+            let key_path = vec![target.root_key.clone(), server_id.to_string()];
+            let key_refs = [target.root_key.as_str(), server_id];
+            let (unpatched, _) = build_unpatched_json_bytes(&orig_bytes, &key_refs, false)?;
+            Ok(Some((
+                transport,
+                StashedMcpPayload::Json {
+                    key_path,
+                    value: entry.clone(),
+                },
+                orig_bytes,
+                unpatched,
+            )))
+        }
+        McpConfigFormat::TomlMcpServers => {
+            let Ok(text) = std::str::from_utf8(&orig_bytes) else {
+                return Ok(None);
+            };
+            let Ok(doc) = text.parse::<DocumentMut>() else {
+                return Ok(None);
+            };
+            let Some(tbl) = doc
+                .get(&target.root_key)
+                .and_then(TomlItem::as_table)
+                .and_then(|t| t.get(server_id))
+                .and_then(TomlItem::as_table)
+            else {
+                return Ok(None);
+            };
+            let Some(transport) = parse_toml_mcp_entry(tbl) else {
+                return Ok(None);
+            };
+            let table_path = vec![target.root_key.clone(), server_id.to_string()];
+            let table_refs = [target.root_key.as_str(), server_id];
+            let (unpatched, _) = build_unpatched_toml_bytes(&orig_bytes, &table_refs, false)?;
+            let fragment = serialize_toml_table_fragment(server_id, tbl);
+            Ok(Some((
+                transport,
+                StashedMcpPayload::Toml {
+                    table_path,
+                    fragment,
+                },
+                orig_bytes,
+                unpatched,
+            )))
+        }
+    }
+}
+
+pub fn adopt_mcp(paths: &AssetPaths, req: AdoptMcpRequest) -> Result<AssetMutationResult> {
+    let server_id = validate_asset_id(&req.server_id)?;
+    if let Some(reason) = is_locked_asset_id(&server_id) {
+        return Err(FlockError::InvalidRequest(reason.to_string()));
+    }
+
+    let targets = paths.mcp_scan_targets();
+    let mut found: Vec<(&McpScanTarget, McpTransport, StashedMcpPayload, Vec<u8>, Vec<u8>)> =
+        Vec::new();
+    for target in &targets {
+        if let Some((transport, payload, orig_bytes, unpatched_bytes)) =
+            read_raw_mcp_for_target(target, &server_id)?
+        {
+            found.push((target, transport, payload, orig_bytes, unpatched_bytes));
+        }
+    }
+
+    let chosen = found
+        .iter()
+        .find(|(t, ..)| t.harness == req.source_harness)
+        .ok_or_else(|| {
+            FlockError::NotFound(format!(
+                "MCP `{server_id}` was not found in source harness `{}`",
+                req.source_harness
+            ))
+        })?;
+    let canonical_transport = chosen.1.clone();
+
+    let take_over_set: BTreeSet<String> = if req.take_over_harnesses.is_empty() {
+        found
+            .iter()
+            .filter(|(t, ..)| t.takeover_supported)
+            .map(|(t, ..)| t.harness.clone())
+            .collect()
+    } else {
+        req.take_over_harnesses.iter().cloned().collect()
+    };
+
+    let enabled_peers = if req.enabled_peers.is_empty() {
+        found.iter().map(|(t, ..)| t.harness.clone()).collect()
+    } else {
+        normalize_peer_set(&req.enabled_peers)?
+    };
+
+    let mut actions = vec![AssetActionPreview {
+        action: "import_mcp".to_string(),
+        harness: req.source_harness.clone(),
+        path: paths.mcp_library_path().display().to_string(),
+        summary: format!(
+            "Import `{server_id}` ([{}] {}) into Flock MCP library (enabled: {})",
+            canonical_transport.kind_label(),
+            canonical_transport.masked().summary(),
+            enabled_peers
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        diff_preview: String::new(),
+    }];
+
+    struct PendingWrite<'a> {
+        target: &'a McpScanTarget,
+        payload: StashedMcpPayload,
+        unpatched_bytes: Vec<u8>,
+    }
+    let mut pending_writes: Vec<PendingWrite<'_>> = Vec::new();
+
+    for (target, _, payload, orig_bytes, unpatched_bytes) in &found {
+        if !target.takeover_supported || !take_over_set.contains(&target.harness) {
+            continue;
+        }
+        let label = target.config_path.display().to_string();
+        let diff = format_diff_preview(&label, orig_bytes, unpatched_bytes);
+        actions.push(AssetActionPreview {
+            action: "takeover_remove_direct".to_string(),
+            harness: target.harness.clone(),
+            path: label,
+            summary: format!(
+                "Stash original `{server_id}` entry and remove direct entry from {} config",
+                target.harness
+            ),
+            diff_preview: diff,
+        });
+        pending_writes.push(PendingWrite {
+            target,
+            payload: payload.clone(),
+            unpatched_bytes: unpatched_bytes.clone(),
+        });
+    }
+
+    if req.dry_run {
+        return Ok(AssetMutationResult {
+            dry_run: true,
+            actions,
+            message: format!("Dry-run preview for adopting MCP `{server_id}`"),
+        });
+    }
+
+    let now = Utc::now().timestamp();
+    let mut lib = load_mcp_library(paths)?;
+    let created_at = lib
+        .servers
+        .get(&server_id)
+        .map(|s| s.created_at)
+        .unwrap_or(now);
+    lib.servers.insert(
+        server_id.clone(),
+        ManagedMcpServer {
+            id: server_id.clone(),
+            scope: AssetScope::Global,
+            description: None,
+            transport: canonical_transport,
+            enabled_peers,
+            keep_alive: false,
+            idle_timeout_secs: 600,
+            call_timeout_secs: 60,
+            created_at,
+            updated_at: now,
+        },
+    );
+    save_mcp_library(paths, &lib)?;
+
+    let mut stash = load_assets_stash(paths)?;
+    for pw in pending_writes {
+        let cfg_str = pw.target.config_path.display().to_string();
+        stash.mcp.retain(|e| {
+            !(e.server_id == server_id && e.harness == pw.target.harness && e.config_path == cfg_str)
+        });
+        stash.mcp.push(McpStashEntry {
+            server_id: server_id.clone(),
+            harness: pw.target.harness.clone(),
+            config_path: cfg_str,
+            payload: pw.payload,
+            stashed_at: now,
+        });
+        save_assets_stash(paths, &stash)?;
+        write_atomic_bytes(&pw.target.config_path, &pw.unpatched_bytes, false)?;
+    }
+
+    Ok(AssetMutationResult {
+        dry_run: false,
+        actions,
+        message: format!("Adopted MCP `{server_id}` into Flock gateway"),
+    })
+}
+
+pub fn rollback_mcp(paths: &AssetPaths, req: RollbackMcpRequest) -> Result<AssetMutationResult> {
+    if let Some(ref sid) = req.server_id {
+        validate_asset_id(sid)?;
+    }
+    let mut stash = load_assets_stash(paths)?;
+    let mut matching_indices = Vec::new();
+    for (idx, entry) in stash.mcp.iter().enumerate() {
+        let match_server = req
+            .server_id
+            .as_ref()
+            .is_none_or(|sid| sid == &entry.server_id);
+        let match_harness = req.harness.as_ref().is_none_or(|h| h == &entry.harness);
+        if match_server && match_harness {
+            matching_indices.push(idx);
+        }
+    }
+
+    if matching_indices.is_empty() {
+        return Ok(AssetMutationResult {
+            dry_run: req.dry_run,
+            actions: Vec::new(),
+            message: "No stashed MCP takeover entries matched rollback filter".to_string(),
+        });
+    }
+
+    let mut actions = Vec::new();
+    let mut planned_writes: Vec<(usize, PathBuf, Vec<u8>)> = Vec::new();
+
+    for &idx in &matching_indices {
+        let entry = &stash.mcp[idx];
+        let cfg_path = PathBuf::from(&entry.config_path);
+        let current_bytes = if cfg_path.is_file() {
+            fs::read(&cfg_path)?
+        } else {
+            Vec::new()
+        };
+
+        let restored_bytes = match &entry.payload {
+            StashedMcpPayload::Json { key_path, value } => {
+                let key_refs: Vec<&str> = key_path.iter().map(String::as_str).collect();
+                build_patched_json_bytes(&current_bytes, &key_refs, value.clone())?
+            }
+            StashedMcpPayload::Toml {
+                table_path,
+                fragment,
+            } => {
+                let tbl = deserialize_toml_table_fragment(&entry.server_id, fragment)?;
+                let table_refs: Vec<&str> = table_path.iter().map(String::as_str).collect();
+                restore_toml_table_bytes(&current_bytes, &table_refs, tbl)?
+            }
+        };
+
+        let diff = format_diff_preview(&entry.config_path, &current_bytes, &restored_bytes);
+        actions.push(AssetActionPreview {
+            action: "rollback_restore_direct".to_string(),
+            harness: entry.harness.clone(),
+            path: entry.config_path.clone(),
+            summary: format!(
+                "Restore original `{}` entry back into {} config",
+                entry.server_id, entry.harness
+            ),
+            diff_preview: diff,
+        });
+        planned_writes.push((idx, cfg_path, restored_bytes));
+    }
+
+    if req.dry_run {
+        let count = actions.len();
+        return Ok(AssetMutationResult {
+            dry_run: true,
+            actions,
+            message: format!("Dry-run preview for rolling back {count} MCP entry(s)"),
+        });
+    }
+
+    // Apply file restorations and track rolled-back pairs
+    let mut rolled_back_pairs: Vec<(String, String)> = Vec::new();
+    for (idx, cfg_path, restored_bytes) in planned_writes {
+        write_atomic_bytes(&cfg_path, &restored_bytes, false)?;
+        let entry = &stash.mcp[idx];
+        rolled_back_pairs.push((entry.server_id.clone(), entry.harness.clone()));
+    }
+
+    // Remove rolled back entries from stash
+    let match_set: BTreeSet<usize> = matching_indices.into_iter().collect();
+    let mut idx = 0usize;
+    stash.mcp.retain(|_| {
+        let keep = !match_set.contains(&idx);
+        idx += 1;
+        keep
+    });
+    save_assets_stash(paths, &stash)?;
+
+    // Disable rolled-back harnesses in mcp-library.json so Flock doesn't double-expose them
+    let mut lib = load_mcp_library(paths)?;
+    let mut lib_changed = false;
+    for (server_id, harness) in rolled_back_pairs {
+        if let Some(srv) = lib.servers.get_mut(&server_id) {
+            if srv.enabled_peers.remove(&harness) {
+                srv.updated_at = Utc::now().timestamp();
+                lib_changed = true;
+            }
+        }
+    }
+    if lib_changed {
+        save_mcp_library(paths, &lib)?;
+    }
+
+    Ok(AssetMutationResult {
+        dry_run: false,
+        actions,
+        message: "Rolled back MCP takeover entries cleanly".to_string(),
+    })
+}

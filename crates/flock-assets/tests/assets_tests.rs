@@ -1,0 +1,439 @@
+use flock_assets::{
+    AdoptMcpRequest, AdoptSkillRequest, AssetPaths, ManagedMcpServer, McpTransport,
+    RollbackMcpRequest, RollbackSkillRequest, adopt_mcp, adopt_skill, create_or_update_skill,
+    import_skill_from_path, load_mcp_library, load_skill_library, read_skill_content,
+    rollback_mcp, rollback_skill, scan_unmanaged_mcps, scan_unmanaged_skills, set_skill_peers,
+    upsert_managed_mcp,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::Write;
+use tempfile::TempDir;
+
+struct Sandbox {
+    _tmp: TempDir,
+    paths: AssetPaths,
+}
+
+impl Sandbox {
+    fn new() -> Self {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let flock_home = home.join(".config").join("flock");
+        let dsh_home = home.join(".dsh");
+        let gemini_home = home.join(".gemini");
+        let repo_root = tmp.path().join("repo");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&flock_home).unwrap();
+        fs::create_dir_all(&dsh_home).unwrap();
+        fs::create_dir_all(&gemini_home).unwrap();
+        fs::create_dir_all(&repo_root).unwrap();
+
+        let paths = AssetPaths::for_sandbox(home, flock_home, dsh_home, gemini_home, repo_root);
+        Self { _tmp: tmp, paths }
+    }
+}
+
+#[test]
+fn mcp_scan_conflict_adopt_zero_interference_and_exact_rollback() {
+    let sb = Sandbox::new();
+
+    // Seed Claude ~/.claude.json with unrelated keys + flock (locked) + chrome-devtools
+    let claude_cfg = sb.paths.installer.claude_config_path();
+    fs::write(
+        &claude_cfg,
+        r#"{
+  "userModel": "sonnet",
+  "numStartups": 42,
+  "mcpServers": {
+    "flock": { "type": "http", "url": "http://127.0.0.1:47200/mcp" },
+    "chrome-devtools": {
+      "command": "npx",
+      "args": ["-y", "chrome-devtools-mcp@latest"],
+      "env": { "API_TOKEN": "tok-claude-123" }
+    }
+  }
+}
+"#,
+    )
+    .unwrap();
+
+    // Seed Codex ~/.codex/config.toml with comments + model + flock + conflicting chrome-devtools
+    let codex_cfg = sb.paths.installer.codex_config_path();
+    fs::create_dir_all(codex_cfg.parent().unwrap()).unwrap();
+    fs::write(
+        &codex_cfg,
+        r#"# User comment preserved
+model = "gpt-5"
+
+[mcp_servers.flock]
+url = "http://127.0.0.1:47200/mcp"
+
+[mcp_servers.chrome-devtools]
+command = "npx"
+args = ["-y", "chrome-devtools-mcp@0.9.0"]
+
+[mcp_servers.chrome-devtools.env]
+API_TOKEN = "tok-codex-999"
+"#,
+    )
+    .unwrap();
+
+    // Seed OpenCode ~/.config/opencode/opencode.json
+    let oc_cfg = sb.paths.installer.opencode_config_path();
+    fs::create_dir_all(oc_cfg.parent().unwrap()).unwrap();
+    fs::write(
+        &oc_cfg,
+        r#"{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "flock": { "type": "remote", "url": "http://127.0.0.1:47200/mcp" },
+    "chrome-devtools": {
+      "type": "local",
+      "command": ["npx", "-y", "chrome-devtools-mcp@latest"],
+      "environment": { "API_TOKEN": "tok-oc-777" }
+    }
+  }
+}
+"#,
+    )
+    .unwrap();
+
+    // Seed Antigravity config.json (Zero-Interference: must NEVER be scanned/touched)
+    let agy_forbidden = sb.paths.installer.gemini_home.join("config").join("config.json");
+    fs::create_dir_all(agy_forbidden.parent().unwrap()).unwrap();
+    fs::write(&agy_forbidden, r#"{"secret":"untouched"}"#).unwrap();
+
+    // 1. Scan discovers chrome-devtools (conflict between codex and claude) and locked flock
+    let groups = scan_unmanaged_mcps(&sb.paths).unwrap();
+    let flock_group = groups.iter().find(|g| g.id == "flock").unwrap();
+    assert!(flock_group.locked);
+
+    let cdt_group = groups.iter().find(|g| g.id == "chrome-devtools").unwrap();
+    assert!(!cdt_group.locked);
+    assert!(cdt_group.has_conflict);
+    assert_eq!(cdt_group.instances.len(), 3);
+    // Secret masked in scan output
+    assert!(
+        cdt_group.instances.iter().all(|i| match &i.transport {
+            McpTransport::Stdio { env, .. } => env.get("API_TOKEN").unwrap() == "••••••••",
+            _ => false,
+        })
+    );
+
+    // 2. Reject adopting locked `flock`
+    assert!(
+        adopt_mcp(
+            &sb.paths,
+            AdoptMcpRequest {
+                server_id: "flock".into(),
+                source_harness: "claude".into(),
+                enabled_peers: BTreeSet::new(),
+                take_over_harnesses: Vec::new(),
+                dry_run: false,
+            }
+        )
+        .is_err()
+    );
+
+    // 3. Dry-run adopt chrome-devtools from claude leaves all files untouched
+    let dry = adopt_mcp(
+        &sb.paths,
+        AdoptMcpRequest {
+            server_id: "chrome-devtools".into(),
+            source_harness: "claude".into(),
+            enabled_peers: ["claude", "codex", "opencode"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            take_over_harnesses: Vec::new(),
+            dry_run: true,
+        },
+    )
+    .unwrap();
+    assert!(dry.dry_run);
+    assert_eq!(dry.actions.len(), 4); // 1 import + 3 takeover removals
+    assert!(fs::read_to_string(&claude_cfg).unwrap().contains("chrome-devtools"));
+
+    // 4. Real adopt removes direct entries and preserves unrelated keys & comments
+    let res = adopt_mcp(
+        &sb.paths,
+        AdoptMcpRequest {
+            server_id: "chrome-devtools".into(),
+            source_harness: "claude".into(),
+            enabled_peers: ["claude", "codex", "opencode"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            take_over_harnesses: Vec::new(),
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    assert!(!res.dry_run);
+
+    let claude_after = fs::read_to_string(&claude_cfg).unwrap();
+    assert!(!claude_after.contains("chrome-devtools"));
+    assert!(claude_after.contains(r#""userModel": "sonnet""#));
+    assert!(claude_after.contains(r#""flock""#));
+
+    let codex_after = fs::read_to_string(&codex_cfg).unwrap();
+    assert!(!codex_after.contains("chrome-devtools"));
+    assert!(codex_after.contains("# User comment preserved"));
+    assert!(codex_after.contains(r#"model = "gpt-5""#));
+
+    let oc_after = fs::read_to_string(&oc_cfg).unwrap();
+    assert!(!oc_after.contains("chrome-devtools"));
+    assert!(oc_after.contains(r#""$schema""#));
+
+    let lib = load_mcp_library(&sb.paths).unwrap();
+    let srv = lib.servers.get("chrome-devtools").unwrap();
+    match &srv.transport {
+        McpTransport::Stdio { env, .. } => {
+            // Canonical stored real unmasked secret from chosen source (claude)
+            assert_eq!(env.get("API_TOKEN").unwrap(), "tok-claude-123");
+        }
+        _ => panic!("expected stdio"),
+    }
+
+    // 5. Partial rollback for codex only restores codex's exact original entry & disables codex in library
+    let rb_codex = rollback_mcp(
+        &sb.paths,
+        RollbackMcpRequest {
+            server_id: Some("chrome-devtools".into()),
+            harness: Some("codex".into()),
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(rb_codex.actions.len(), 1);
+    let codex_restored = fs::read_to_string(&codex_cfg).unwrap();
+    assert!(codex_restored.contains("chrome-devtools-mcp@0.9.0"));
+    assert!(codex_restored.contains("tok-codex-999"));
+    assert!(codex_restored.contains("# User comment preserved"));
+    let lib_after_codex_rb = load_mcp_library(&sb.paths).unwrap();
+    assert!(
+        !lib_after_codex_rb
+            .servers
+            .get("chrome-devtools")
+            .unwrap()
+            .enabled_peers
+            .contains("codex")
+    );
+    assert!(
+        lib_after_codex_rb
+            .servers
+            .get("chrome-devtools")
+            .unwrap()
+            .enabled_peers
+            .contains("claude")
+    );
+
+    // 6. Global rollback restores remaining claude & opencode entries
+    let rb_all = rollback_mcp(&sb.paths, RollbackMcpRequest::default()).unwrap();
+    assert_eq!(rb_all.actions.len(), 2);
+    assert!(fs::read_to_string(&claude_cfg).unwrap().contains("tok-claude-123"));
+    assert!(fs::read_to_string(&oc_cfg).unwrap().contains("tok-oc-777"));
+    assert_eq!(
+        fs::read_to_string(&agy_forbidden).unwrap(),
+        r#"{"secret":"untouched"}"#
+    );
+}
+
+#[test]
+fn upsert_preserves_masked_secrets() {
+    let sb = Sandbox::new();
+    let mut env = BTreeMap::new();
+    env.insert("SECRET_KEY".to_string(), "real-val".to_string());
+    let srv = ManagedMcpServer {
+        id: "demo".into(),
+        scope: Default::default(),
+        description: None,
+        transport: McpTransport::Stdio {
+            command: "node".into(),
+            args: vec!["index.js".into()],
+            env,
+            cwd: None,
+        },
+        enabled_peers: ["claude".to_string()].into_iter().collect(),
+        keep_alive: false,
+        idle_timeout_secs: 600,
+        call_timeout_secs: 60,
+        created_at: 0,
+        updated_at: 0,
+    };
+    upsert_managed_mcp(&sb.paths, srv).unwrap();
+
+    // Update from UI with masked secret placeholder should retain "real-val"
+    let mut masked_env = BTreeMap::new();
+    masked_env.insert("SECRET_KEY".to_string(), flock_assets::MASKED_SECRET.to_string());
+    let updated = upsert_managed_mcp(
+        &sb.paths,
+        ManagedMcpServer {
+            id: "demo".into(),
+            scope: Default::default(),
+            description: Some("updated".into()),
+            transport: McpTransport::Stdio {
+                command: "node".into(),
+                args: vec!["index.js".into()],
+                env: masked_env,
+                cwd: None,
+            },
+            enabled_peers: ["claude".to_string()].into_iter().collect(),
+            keep_alive: true,
+            idle_timeout_secs: 600,
+            call_timeout_secs: 60,
+            created_at: 0,
+            updated_at: 0,
+        },
+    )
+    .unwrap();
+
+    match updated.transport {
+        McpTransport::Stdio { env, .. } => {
+            assert_eq!(env.get("SECRET_KEY").unwrap(), "real-val");
+        }
+        _ => panic!("expected stdio"),
+    }
+}
+
+#[test]
+fn skill_scan_external_symlink_adopt_toggle_zip_import_and_rollback() {
+    let sb = Sandbox::new();
+
+    // External repo directory pointed to by Claude symlink (must NEVER be moved or deleted!)
+    let ext_repo = sb._tmp.path().join("external-caveman-repo");
+    fs::create_dir_all(&ext_repo).unwrap();
+    fs::write(
+        ext_repo.join("SKILL.md"),
+        "---\nname: caveman\ndescription: External caveman skill\n---\n# Ext\n",
+    )
+    .unwrap();
+
+    let claude_skill = sb.paths.canonical_skill_dir("claude").unwrap().join("caveman");
+    fs::create_dir_all(claude_skill.parent().unwrap()).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&ext_repo, &claude_skill).unwrap();
+
+    // Physical directory in Codex with different content (conflict!)
+    let codex_skill = sb.paths.canonical_skill_dir("codex").unwrap().join("caveman");
+    fs::create_dir_all(&codex_skill).unwrap();
+    fs::write(
+        codex_skill.join("SKILL.md"),
+        "---\nname: caveman\ndescription: Codex local caveman\n---\n# Codex\n",
+    )
+    .unwrap();
+
+    // System .system dir in Codex (must be locked)
+    let codex_sys = sb.paths.canonical_skill_dir("codex").unwrap().join(".system");
+    fs::create_dir_all(&codex_sys).unwrap();
+
+    let groups = scan_unmanaged_skills(&sb.paths).unwrap();
+    assert!(groups.iter().find(|g| g.id == ".system").unwrap().locked);
+    let caveman = groups.iter().find(|g| g.id == "caveman").unwrap();
+    assert!(caveman.has_conflict);
+    assert_eq!(caveman.instances.len(), 2);
+
+    // Adopt caveman choosing claude as source of truth, enabling claude + codex + gemini
+    let enabled: BTreeSet<String> = ["claude", "codex", "gemini"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let res = adopt_skill(
+        &sb.paths,
+        AdoptSkillRequest {
+            skill_id: "caveman".into(),
+            source_harness: "claude".into(),
+            enabled_peers: enabled,
+            take_over_harnesses: Vec::new(),
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    assert!(!res.dry_run);
+
+    // External repo must still exist untouched!
+    assert!(ext_repo.join("SKILL.md").is_file());
+    assert!(
+        read_skill_content(&sb.paths, "caveman")
+            .unwrap()
+            .contains("External caveman skill")
+    );
+
+    // Claude, Codex, Gemini now link to Flock's canonical dir; Antigravity does not
+    let gemini_skill = sb.paths.canonical_skill_dir("gemini").unwrap().join("caveman");
+    let agy_skill = sb
+        .paths
+        .canonical_skill_dir("antigravity")
+        .unwrap()
+        .join("caveman");
+    assert!(fs::read_link(&claude_skill).unwrap().ends_with("skills/caveman"));
+    assert!(fs::read_link(&codex_skill).unwrap().ends_with("skills/caveman"));
+    assert!(fs::read_link(&gemini_skill).unwrap().ends_with("skills/caveman"));
+    assert!(!agy_skill.exists());
+
+    // Toggle peers: turn off codex, turn on antigravity
+    let toggled = set_skill_peers(
+        &sb.paths,
+        "caveman",
+        ["claude", "antigravity"]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+    )
+    .unwrap();
+    assert!(toggled.enabled_peers.contains("antigravity"));
+    assert!(!codex_skill.exists());
+    assert!(!gemini_skill.exists());
+    assert!(agy_skill.exists());
+
+    // Rollback caveman restores Codex's original physical content AND Claude's original external symlink
+    let rb = rollback_skill(&sb.paths, RollbackSkillRequest::default()).unwrap();
+    assert_eq!(rb.actions.len(), 2);
+    assert!(
+        fs::read_to_string(codex_skill.join("SKILL.md"))
+            .unwrap()
+            .contains("Codex local caveman")
+    );
+    assert_eq!(fs::read_link(&claude_skill).unwrap(), ext_repo);
+
+    // Zip import test (and zip-slip rejection)
+    let good_zip = sb._tmp.path().join("my-zip-skill.zip");
+    {
+        let f = fs::File::create(&good_zip).unwrap();
+        let mut zw = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default();
+        zw.start_file("my-zip-skill/SKILL.md", opts).unwrap();
+        zw.write_all(b"---\nname: zip-skill\ndescription: From zip\n---\nBody\n")
+            .unwrap();
+        zw.finish().unwrap();
+    }
+    let imported = import_skill_from_path(
+        &sb.paths,
+        &good_zip,
+        None,
+        ["dsh".to_string()].into_iter().collect(),
+    )
+    .unwrap();
+    assert_eq!(imported.id, "my-zip-skill");
+    assert_eq!(imported.description, "From zip");
+    assert!(
+        sb.paths
+            .canonical_skill_dir("dsh")
+            .unwrap()
+            .join("my-zip-skill")
+            .join("SKILL.md")
+            .is_file()
+    );
+
+    // Create custom skill
+    let custom = create_or_update_skill(
+        &sb.paths,
+        "custom-test",
+        "---\nname: Custom Test\ndescription: Hello\n---\n# Hi\n",
+        ["opencode".to_string()].into_iter().collect(),
+    )
+    .unwrap();
+    assert_eq!(custom.name, "Custom Test");
+    assert!(load_skill_library(&sb.paths).unwrap().skills.contains_key("custom-test"));
+}

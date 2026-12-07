@@ -1,0 +1,962 @@
+use crate::mcp_store::{
+    load_assets_stash, load_json_or_default, save_assets_stash, save_json_atomic,
+};
+use crate::paths::AssetPaths;
+use crate::types::{
+    AdoptSkillRequest, AssetActionPreview, AssetMutationResult, AssetScope,
+    DiscoveredSkillGroup, DiscoveredSkillInstance, ManagedSkill, OriginalSkillState,
+    RollbackSkillRequest, SkillLibraryFile, SkillStashEntry, is_locked_asset_id,
+    normalize_peer_set, validate_asset_id,
+};
+use chrono::Utc;
+use flock_core::{FlockError, Result};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+
+pub fn load_skill_library(paths: &AssetPaths) -> Result<SkillLibraryFile> {
+    load_json_or_default(&paths.skill_library_path())
+}
+
+pub fn save_skill_library(paths: &AssetPaths, lib: &SkillLibraryFile) -> Result<()> {
+    save_json_atomic(&paths.skill_library_path(), lib, false)
+}
+
+pub fn parse_skill_frontmatter(markdown: &str, fallback_name: &str) -> (String, String) {
+    let trimmed = markdown.trim_start_matches('\u{feff}');
+    let mut name = fallback_name.to_string();
+    let mut description = String::new();
+
+    if let Some(rest) = trimmed.strip_prefix("---\n").or_else(|| trimmed.strip_prefix("---\r\n")) {
+        let mut lines = rest.lines().peekable();
+        while let Some(line) = lines.next() {
+            let line_trim = line.trim();
+            if line_trim == "---" {
+                break;
+            }
+            if let Some(val) = line.strip_prefix("name:") {
+                let cleaned = val.trim().trim_matches('"').trim_matches('\'').trim();
+                if !cleaned.is_empty() {
+                    name = cleaned.to_string();
+                }
+            } else if let Some(val) = line.strip_prefix("description:") {
+                let raw = val.trim();
+                if raw == ">-" || raw == ">" || raw == "|-" || raw == "|" {
+                    let mut collected = Vec::new();
+                    while let Some(&next_line) = lines.peek() {
+                        if next_line.starts_with(' ') || next_line.starts_with('\t') {
+                            collected.push(next_line.trim());
+                            lines.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    description = collected.join(" ");
+                } else {
+                    description = raw.trim_matches('"').trim_matches('\'').trim().to_string();
+                }
+            }
+        }
+    }
+    (name, description)
+}
+
+fn dir_stats_and_hash(root: &Path) -> (usize, String, String) {
+    let mut files: Vec<PathBuf> = Vec::new();
+    fn walk(dir: &Path, acc: &mut Vec<PathBuf>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        let mut sorted: Vec<_> = entries.flatten().collect();
+        sorted.sort_by_key(|e| e.file_name());
+        for entry in sorted {
+            let p = entry.path();
+            if entry.file_name().to_string_lossy() == ".DS_Store" {
+                continue;
+            }
+            if p.is_dir() {
+                walk(&p, acc);
+            } else if p.is_file() {
+                acc.push(p);
+            }
+        }
+    }
+    walk(root, &mut files);
+
+    // Simple FNV-1a 64-bit hash over relative paths + contents for deterministic conflict detection
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    };
+
+    let mut description = String::new();
+    for file in &files {
+        if let Ok(rel) = file.strip_prefix(root) {
+            mix(rel.to_string_lossy().as_bytes());
+        }
+        if let Ok(bytes) = fs::read(file) {
+            mix(&bytes);
+            if file.file_name().and_then(|s| s.to_str()) == Some("SKILL.md") {
+                let text = String::from_utf8_lossy(&bytes);
+                let (_, desc) = parse_skill_frontmatter(&text, "");
+                description = desc;
+            }
+        }
+    }
+
+    (files.len(), format!("{hash:016x}"), description)
+}
+
+pub(crate) fn is_link_entry(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn read_link_target(path: &Path) -> Option<PathBuf> {
+    fs::read_link(path).ok()
+}
+
+fn points_into_dir(link_path: &Path, base_dir: &Path) -> bool {
+    if !is_link_entry(link_path) {
+        return false;
+    }
+    let Some(target) = read_link_target(link_path) else {
+        return false;
+    };
+    let resolved_target = if target.is_absolute() {
+        target
+    } else if let Some(parent) = link_path.parent() {
+        parent.join(target)
+    } else {
+        target
+    };
+    let norm_target = fs::canonicalize(&resolved_target).unwrap_or(resolved_target);
+    let norm_base = fs::canonicalize(base_dir).unwrap_or_else(|_| base_dir.to_path_buf());
+    norm_target.starts_with(&norm_base)
+}
+
+fn remove_link_only(link_path: &Path) -> Result<()> {
+    if !is_link_entry(link_path) {
+        return Err(FlockError::InvalidRequest(format!(
+            "refusing to unlink non-symlink path `{}`",
+            link_path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        fs::remove_file(link_path)?;
+    }
+    #[cfg(windows)]
+    {
+        if fs::remove_dir(link_path).is_err() {
+            fs::remove_file(link_path)?;
+        }
+    }
+    Ok(())
+}
+
+fn create_dir_link(target: &Path, link: &Path) -> Result<()> {
+    if let Some(parent) = link.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link)?;
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let output = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &link.to_string_lossy(),
+                &target.to_string_lossy(),
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            return Err(FlockError::Io(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                format!("mklink /J failed: {} {}", stdout.trim(), stderr.trim()),
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name.to_string_lossy() == ".DS_Store" {
+            continue;
+        }
+        let src_path = entry.path();
+        let dst_path = dst.join(&name);
+        if src_path.is_dir() {
+            copy_dir_recursive(&src_path, &dst_path)?;
+        } else if src_path.is_file() {
+            fs::copy(&src_path, &dst_path)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn scan_unmanaged_skills(paths: &AssetPaths) -> Result<Vec<DiscoveredSkillGroup>> {
+    let flock_skills_root = paths.skills_dir();
+    let mut grouped: BTreeMap<String, Vec<DiscoveredSkillInstance>> = BTreeMap::new();
+
+    for target in paths.skill_scan_targets() {
+        if !target.skills_dir.is_dir() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&target.skills_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let id = entry.file_name().to_string_lossy().to_string();
+            if id == ".DS_Store" {
+                continue;
+            }
+            let path = entry.path();
+            let is_symlink = is_link_entry(&path);
+            let symlink_target = if is_symlink {
+                read_link_target(&path).map(|p| p.display().to_string())
+            } else {
+                None
+            };
+
+            // Skip entries that are already Flock-managed symlinks pointing into ~/.config/flock/skills
+            if is_symlink && points_into_dir(&path, &flock_skills_root) {
+                continue;
+            }
+
+            // Skip plain non-skill files (like stray .zip archives in ~/.claude/skills)
+            if !path.is_dir() && !is_symlink {
+                continue;
+            }
+
+            let lock_reason = is_locked_asset_id(&id).map(str::to_string);
+            let locked = lock_reason.is_some();
+            let (file_count, content_hash, description) = if path.is_dir() {
+                dir_stats_and_hash(&path)
+            } else {
+                (0, "dangling".to_string(), "Dangling symlink".to_string())
+            };
+
+            grouped
+                .entry(id)
+                .or_default()
+                .push(DiscoveredSkillInstance {
+                    harness: target.harness.clone(),
+                    path: path.display().to_string(),
+                    is_symlink,
+                    symlink_target,
+                    takeover_supported: target.takeover_supported && !locked,
+                    description,
+                    file_count,
+                    content_hash,
+                    locked,
+                    lock_reason,
+                });
+        }
+    }
+
+    let mut groups = Vec::with_capacity(grouped.len());
+    for (id, instances) in grouped {
+        let lock_reason = is_locked_asset_id(&id).map(str::to_string);
+        let locked = lock_reason.is_some();
+        let unique_hashes: BTreeSet<&str> =
+            instances.iter().map(|i| i.content_hash.as_str()).collect();
+        let has_conflict = unique_hashes.len() > 1;
+        let diff_summary = if has_conflict {
+            instances
+                .iter()
+                .map(|i| {
+                    format!(
+                        "{} ({} files, hash {}): {}",
+                        i.harness,
+                        i.file_count,
+                        &i.content_hash[..8.min(i.content_hash.len())],
+                        i.path
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        groups.push(DiscoveredSkillGroup {
+            id,
+            instances,
+            has_conflict,
+            diff_summary,
+            locked,
+            lock_reason,
+        });
+    }
+
+    Ok(groups)
+}
+
+fn reconcile_skill_links(
+    paths: &AssetPaths,
+    skill_id: &str,
+    enabled_peers: &BTreeSet<String>,
+) -> Result<()> {
+    let canonical_dir = paths.skills_dir().join(skill_id);
+    if !canonical_dir.is_dir() {
+        return Err(FlockError::NotFound(format!(
+            "managed skill `{skill_id}` directory missing at {}",
+            canonical_dir.display()
+        )));
+    }
+    let flock_skills_root = paths.skills_dir();
+
+    for harness in crate::types::ALL_ASSET_PEERS {
+        let Some(skills_root) = paths.canonical_skill_dir(harness) else {
+            continue;
+        };
+        let link_path = skills_root.join(skill_id);
+        let should_enable = enabled_peers.contains(harness);
+
+        if should_enable {
+            if is_link_entry(&link_path) {
+                if points_into_dir(&link_path, &flock_skills_root) {
+                    continue;
+                }
+                return Err(FlockError::InvalidRequest(format!(
+                    "{harness} skill `{skill_id}` at {} is an unmanaged external symlink; adopt it first instead of overwriting",
+                    link_path.display()
+                )));
+            } else if link_path.exists() {
+                return Err(FlockError::InvalidRequest(format!(
+                    "{harness} skill `{skill_id}` already exists as an unmanaged directory at {}; adopt it first",
+                    link_path.display()
+                )));
+            }
+            create_dir_link(&canonical_dir, &link_path)?;
+        } else if is_link_entry(&link_path) && points_into_dir(&link_path, &flock_skills_root) {
+            remove_link_only(&link_path)?;
+        }
+    }
+
+    Ok(())
+}
+
+pub fn adopt_skill(paths: &AssetPaths, req: AdoptSkillRequest) -> Result<AssetMutationResult> {
+    let skill_id = validate_asset_id(&req.skill_id)?;
+    if let Some(reason) = is_locked_asset_id(&skill_id) {
+        return Err(FlockError::InvalidRequest(reason.to_string()));
+    }
+
+    let targets = paths.skill_scan_targets();
+    let mut found: Vec<(&crate::paths::SkillScanTarget, PathBuf, bool, Option<PathBuf>)> =
+        Vec::new();
+    for target in &targets {
+        let candidate = target.skills_dir.join(&skill_id);
+        let is_link = is_link_entry(&candidate);
+        if is_link || candidate.is_dir() {
+            let link_target = if is_link {
+                read_link_target(&candidate)
+            } else {
+                None
+            };
+            found.push((target, candidate, is_link, link_target));
+        }
+    }
+
+    let source_entry = found
+        .iter()
+        .find(|(t, ..)| t.harness == req.source_harness)
+        .ok_or_else(|| {
+            FlockError::NotFound(format!(
+                "skill `{skill_id}` was not found in source harness `{}`",
+                req.source_harness
+            ))
+        })?;
+    let source_dir = source_entry.1.clone();
+    let canonical_dest = paths.skills_dir().join(&skill_id);
+
+    let take_over_set: BTreeSet<String> = if req.take_over_harnesses.is_empty() {
+        found
+            .iter()
+            .filter(|(t, ..)| t.takeover_supported)
+            .map(|(t, ..)| t.harness.clone())
+            .collect()
+    } else {
+        req.take_over_harnesses.iter().cloned().collect()
+    };
+
+    let enabled_peers = if req.enabled_peers.is_empty() {
+        found
+            .iter()
+            .filter(|(t, ..)| t.takeover_supported)
+            .map(|(t, ..)| t.harness.clone())
+            .collect()
+    } else {
+        normalize_peer_set(&req.enabled_peers)?
+    };
+
+    let (file_count, _, desc) = dir_stats_and_hash(&source_dir);
+    let skill_md_path = source_dir.join("SKILL.md");
+    let (name, parsed_desc) = if skill_md_path.is_file() {
+        let raw = fs::read_to_string(&skill_md_path).unwrap_or_default();
+        parse_skill_frontmatter(&raw, &skill_id)
+    } else {
+        (skill_id.clone(), desc)
+    };
+
+    let mut actions = vec![AssetActionPreview {
+        action: "import_skill".to_string(),
+        harness: req.source_harness.clone(),
+        path: canonical_dest.display().to_string(),
+        summary: format!(
+            "Copy `{skill_id}` ({file_count} files) from {} into Flock canonical skill store",
+            req.source_harness
+        ),
+        diff_preview: String::new(),
+    }];
+
+    for (target, candidate, is_link, link_target) in &found {
+        if !target.takeover_supported || !take_over_set.contains(&target.harness) {
+            continue;
+        }
+        if points_into_dir(candidate, &paths.skills_dir()) {
+            continue;
+        }
+        let summary = if *is_link {
+            format!(
+                "Record original symlink target ({}) and replace link with Flock symlink (external target untouched)",
+                link_target
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "unknown".to_string())
+            )
+        } else {
+            format!(
+                "Back up {} physical directory to skill-backups and replace with Flock symlink",
+                target.harness
+            )
+        };
+        actions.push(AssetActionPreview {
+            action: "takeover_symlink_skill".to_string(),
+            harness: target.harness.clone(),
+            path: candidate.display().to_string(),
+            summary,
+            diff_preview: String::new(),
+        });
+    }
+
+    if req.dry_run {
+        return Ok(AssetMutationResult {
+            dry_run: true,
+            actions,
+            message: format!("Dry-run preview for adopting skill `{skill_id}`"),
+        });
+    }
+
+    // 1. Copy canonical directory first (before touching any harness directory)
+    if canonical_dest.exists() {
+        fs::remove_dir_all(&canonical_dest)?;
+    }
+    copy_dir_recursive(&source_dir, &canonical_dest)?;
+
+    let now = Utc::now().timestamp();
+    let mut stash = load_assets_stash(paths)?;
+
+    // 2. Stash and unlink/move each taken-over harness entry
+    for (target, candidate, is_link, link_target) in &found {
+        if !target.takeover_supported || !take_over_set.contains(&target.harness) {
+            continue;
+        }
+        if points_into_dir(candidate, &paths.skills_dir()) {
+            continue;
+        }
+        let target_str = candidate.display().to_string();
+        let original_state = if *is_link {
+            let orig_target = link_target
+                .as_ref()
+                .ok_or_else(|| {
+                    FlockError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "failed to read external symlink target",
+                    ))
+                })?
+                .display()
+                .to_string();
+            remove_link_only(candidate)?;
+            OriginalSkillState::ExternalSymlink {
+                original_target: orig_target,
+            }
+        } else {
+            let backup_dir = paths
+                .skill_backups_dir()
+                .join(&skill_id)
+                .join(&target.harness);
+            if backup_dir.exists() {
+                fs::remove_dir_all(&backup_dir)?;
+            }
+            copy_dir_recursive(candidate, &backup_dir)?;
+            fs::remove_dir_all(candidate)?;
+            OriginalSkillState::PhysicalDir {
+                backup_path: backup_dir.display().to_string(),
+            }
+        };
+
+        stash.skills.retain(|e| {
+            !(e.skill_id == skill_id && e.harness == target.harness && e.target_path == target_str)
+        });
+        stash.skills.push(SkillStashEntry {
+            skill_id: skill_id.clone(),
+            harness: target.harness.clone(),
+            target_path: target_str,
+            original_state,
+            stashed_at: now,
+        });
+        save_assets_stash(paths, &stash)?;
+    }
+
+    // 3. Reconcile symlinks for enabled_peers
+    reconcile_skill_links(paths, &skill_id, &enabled_peers)?;
+
+    // 4. Persist skill-library.json
+    let stashed_harnesses: Vec<String> = stash
+        .skills
+        .iter()
+        .filter(|e| e.skill_id == skill_id)
+        .map(|e| e.harness.clone())
+        .collect();
+    let mut lib = load_skill_library(paths)?;
+    lib.skills.insert(
+        skill_id.clone(),
+        ManagedSkill {
+            id: skill_id.clone(),
+            scope: AssetScope::Global,
+            name,
+            description: parsed_desc,
+            enabled_peers,
+            file_count,
+            source_origin: Some(req.source_harness),
+            stashed_harnesses,
+            updated_at: now,
+        },
+    );
+    save_skill_library(paths, &lib)?;
+
+    Ok(AssetMutationResult {
+        dry_run: false,
+        actions,
+        message: format!("Adopted skill `{skill_id}` into Flock skill library"),
+    })
+}
+
+pub fn set_skill_peers(
+    paths: &AssetPaths,
+    id: &str,
+    peers: BTreeSet<String>,
+) -> Result<ManagedSkill> {
+    let id = validate_asset_id(id)?;
+    let peers = normalize_peer_set(&peers)?;
+    let mut lib = load_skill_library(paths)?;
+    if !lib.skills.contains_key(&id) {
+        return Err(FlockError::NotFound(format!(
+            "managed skill `{id}` not found"
+        )));
+    }
+    reconcile_skill_links(paths, &id, &peers)?;
+
+    let skill = lib.skills.get_mut(&id).unwrap();
+    skill.enabled_peers = peers;
+    skill.updated_at = Utc::now().timestamp();
+    let updated = skill.clone();
+    save_skill_library(paths, &lib)?;
+    Ok(updated)
+}
+
+pub fn create_or_update_skill(
+    paths: &AssetPaths,
+    id: &str,
+    skill_md_content: &str,
+    enabled_peers: BTreeSet<String>,
+) -> Result<ManagedSkill> {
+    let id = validate_asset_id(id)?;
+    if let Some(reason) = is_locked_asset_id(&id) {
+        return Err(FlockError::InvalidRequest(reason.to_string()));
+    }
+    let peers = normalize_peer_set(&enabled_peers)?;
+    let canonical_dir = paths.skills_dir().join(&id);
+    fs::create_dir_all(&canonical_dir)?;
+    fs::write(canonical_dir.join("SKILL.md"), skill_md_content.as_bytes())?;
+
+    reconcile_skill_links(paths, &id, &peers)?;
+
+    let (file_count, _, _) = dir_stats_and_hash(&canonical_dir);
+    let (name, description) = parse_skill_frontmatter(skill_md_content, &id);
+    let now = Utc::now().timestamp();
+    let stash = load_assets_stash(paths)?;
+    let stashed_harnesses: Vec<String> = stash
+        .skills
+        .iter()
+        .filter(|e| e.skill_id == id)
+        .map(|e| e.harness.clone())
+        .collect();
+
+    let mut lib = load_skill_library(paths)?;
+    let source_origin = lib
+        .skills
+        .get(&id)
+        .and_then(|s| s.source_origin.clone())
+        .or_else(|| Some("custom".to_string()));
+    let skill = ManagedSkill {
+        id: id.clone(),
+        scope: AssetScope::Global,
+        name,
+        description,
+        enabled_peers: peers,
+        file_count,
+        source_origin,
+        stashed_harnesses,
+        updated_at: now,
+    };
+    lib.skills.insert(id, skill.clone());
+    save_skill_library(paths, &lib)?;
+    Ok(skill)
+}
+
+pub fn read_skill_content(paths: &AssetPaths, id: &str) -> Result<String> {
+    let id = validate_asset_id(id)?;
+    let md_path = paths.skills_dir().join(&id).join("SKILL.md");
+    if !md_path.is_file() {
+        return Err(FlockError::NotFound(format!(
+            "SKILL.md not found for `{id}` at {}",
+            md_path.display()
+        )));
+    }
+    Ok(fs::read_to_string(md_path)?)
+}
+
+fn extract_zip_safely(zip_path: &Path, staging_dir: &Path) -> Result<PathBuf> {
+    let file = fs::File::open(zip_path)?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|e| FlockError::InvalidRequest(format!("invalid zip archive: {e}")))?;
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| FlockError::InvalidRequest(format!("failed to read zip entry: {e}")))?;
+        let rel = entry
+            .enclosed_name()
+            .ok_or_else(|| {
+                FlockError::InvalidRequest("zip entry contains unsafe path traversal".to_string())
+            })?
+            .to_path_buf();
+        if rel
+            .components()
+            .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir | Component::ParentDir))
+        {
+            return Err(FlockError::InvalidRequest(
+                "zip entry contains invalid path component".to_string(),
+            ));
+        }
+        let first_seg = rel.components().next().map(|c| c.as_os_str().to_string_lossy());
+        if matches!(first_seg.as_deref(), Some("__MACOSX")) {
+            continue;
+        }
+        let out_path = staging_dir.join(&rel);
+        if entry.is_dir() {
+            fs::create_dir_all(&out_path)?;
+        } else {
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut buf = Vec::new();
+            entry.read_to_end(&mut buf)?;
+            fs::write(&out_path, &buf)?;
+        }
+    }
+
+    if staging_dir.join("SKILL.md").is_file() {
+        return Ok(staging_dir.to_path_buf());
+    }
+    let subdirs: Vec<PathBuf> = fs::read_dir(staging_dir)?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    if subdirs.len() == 1 && subdirs[0].join("SKILL.md").is_file() {
+        return Ok(subdirs[0].clone());
+    }
+    Err(FlockError::InvalidRequest(
+        "zip archive must contain SKILL.md at root or inside a single top-level directory"
+            .to_string(),
+    ))
+}
+
+pub fn import_skill_from_path(
+    paths: &AssetPaths,
+    source_path: &Path,
+    id_override: Option<&str>,
+    enabled_peers: BTreeSet<String>,
+) -> Result<ManagedSkill> {
+    if !source_path.exists() {
+        return Err(FlockError::NotFound(format!(
+            "skill source path not found: {}",
+            source_path.display()
+        )));
+    }
+    let peers = normalize_peer_set(&enabled_peers)?;
+    let temp_unpack = paths
+        .flock_home()
+        .join(format!(".import-tmp-{}", std::process::id()));
+    let _cleanup = TempDirCleanup(temp_unpack.clone());
+
+    let (source_dir, default_id) = if source_path.is_file()
+        && source_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+    {
+        fs::create_dir_all(&temp_unpack)?;
+        let unpacked = extract_zip_safely(source_path, &temp_unpack)?;
+        let stem = source_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("imported-skill")
+            .to_string();
+        (unpacked, stem)
+    } else if source_path.is_dir() {
+        if !source_path.join("SKILL.md").is_file() {
+            return Err(FlockError::InvalidRequest(format!(
+                "directory `{}` does not contain SKILL.md",
+                source_path.display()
+            )));
+        }
+        let stem = source_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("imported-skill")
+            .to_string();
+        (source_path.to_path_buf(), stem)
+    } else {
+        return Err(FlockError::InvalidRequest(
+            "import path must be a skill directory containing SKILL.md or a .zip archive"
+                .to_string(),
+        ));
+    };
+
+    let skill_id = validate_asset_id(id_override.unwrap_or(&default_id))?;
+    if let Some(reason) = is_locked_asset_id(&skill_id) {
+        return Err(FlockError::InvalidRequest(reason.to_string()));
+    }
+
+    let canonical_dest = paths.skills_dir().join(&skill_id);
+    if canonical_dest.exists() {
+        fs::remove_dir_all(&canonical_dest)?;
+    }
+    copy_dir_recursive(&source_dir, &canonical_dest)?;
+    reconcile_skill_links(paths, &skill_id, &peers)?;
+
+    let (file_count, _, _) = dir_stats_and_hash(&canonical_dest);
+    let raw_md = fs::read_to_string(canonical_dest.join("SKILL.md")).unwrap_or_default();
+    let (name, description) = parse_skill_frontmatter(&raw_md, &skill_id);
+    let now = Utc::now().timestamp();
+
+    let mut lib = load_skill_library(paths)?;
+    let skill = ManagedSkill {
+        id: skill_id.clone(),
+        scope: AssetScope::Global,
+        name,
+        description,
+        enabled_peers: peers,
+        file_count,
+        source_origin: Some(format!("import:{}", source_path.display())),
+        stashed_harnesses: Vec::new(),
+        updated_at: now,
+    };
+    lib.skills.insert(skill_id, skill.clone());
+    save_skill_library(paths, &lib)?;
+    Ok(skill)
+}
+
+struct TempDirCleanup(PathBuf);
+impl Drop for TempDirCleanup {
+    fn drop(&mut self) {
+        if self.0.exists() {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+pub fn delete_skill(paths: &AssetPaths, id: &str) -> Result<bool> {
+    let id = validate_asset_id(id)?;
+    if let Some(reason) = is_locked_asset_id(&id) {
+        return Err(FlockError::InvalidRequest(reason.to_string()));
+    }
+    let flock_skills_root = paths.skills_dir();
+    for harness in crate::types::ALL_ASSET_PEERS {
+        if let Some(dir) = paths.canonical_skill_dir(harness) {
+            let link_path = dir.join(&id);
+            if is_link_entry(&link_path) && points_into_dir(&link_path, &flock_skills_root) {
+                let _ = remove_link_only(&link_path);
+            }
+        }
+    }
+    let canonical_dir = flock_skills_root.join(&id);
+    if canonical_dir.exists() {
+        fs::remove_dir_all(&canonical_dir)?;
+    }
+    let mut lib = load_skill_library(paths)?;
+    let removed = lib.skills.remove(&id).is_some();
+    if removed {
+        save_skill_library(paths, &lib)?;
+    }
+    Ok(removed)
+}
+
+pub fn rollback_skill(
+    paths: &AssetPaths,
+    req: RollbackSkillRequest,
+) -> Result<AssetMutationResult> {
+    if let Some(ref sid) = req.skill_id {
+        validate_asset_id(sid)?;
+    }
+    let mut stash = load_assets_stash(paths)?;
+    let mut matching_indices = Vec::new();
+    for (idx, entry) in stash.skills.iter().enumerate() {
+        let match_skill = req
+            .skill_id
+            .as_ref()
+            .is_none_or(|sid| sid == &entry.skill_id);
+        let match_harness = req.harness.as_ref().is_none_or(|h| h == &entry.harness);
+        if match_skill && match_harness {
+            matching_indices.push(idx);
+        }
+    }
+
+    if matching_indices.is_empty() {
+        return Ok(AssetMutationResult {
+            dry_run: req.dry_run,
+            actions: Vec::new(),
+            message: "No stashed Skill takeover entries matched rollback filter".to_string(),
+        });
+    }
+
+    let mut actions = Vec::new();
+    for &idx in &matching_indices {
+        let entry = &stash.skills[idx];
+        let detail = match &entry.original_state {
+            OriginalSkillState::PhysicalDir { backup_path } => format!(
+                "Remove Flock symlink and restore original directory from {backup_path}"
+            ),
+            OriginalSkillState::ExternalSymlink { original_target } => format!(
+                "Remove Flock symlink and restore original external symlink -> {original_target}"
+            ),
+            OriginalSkillState::DidNotExist => "Remove Flock symlink".to_string(),
+        };
+        actions.push(AssetActionPreview {
+            action: "rollback_restore_skill".to_string(),
+            harness: entry.harness.clone(),
+            path: entry.target_path.clone(),
+            summary: detail,
+            diff_preview: String::new(),
+        });
+    }
+
+    if req.dry_run {
+        let count = actions.len();
+        return Ok(AssetMutationResult {
+            dry_run: true,
+            actions,
+            message: format!("Dry-run preview for rolling back {count} skill entry(s)"),
+        });
+    }
+
+    let flock_skills_root = paths.skills_dir();
+    let mut rolled_back_pairs: Vec<(String, String)> = Vec::new();
+
+    for &idx in &matching_indices {
+        let entry = &stash.skills[idx];
+        let target_path = PathBuf::from(&entry.target_path);
+        if is_link_entry(&target_path) && points_into_dir(&target_path, &flock_skills_root) {
+            remove_link_only(&target_path)?;
+        } else if is_link_entry(&target_path) {
+            remove_link_only(&target_path)?;
+        } else if target_path.exists() {
+            fs::remove_dir_all(&target_path)?;
+        }
+
+        match &entry.original_state {
+            OriginalSkillState::PhysicalDir { backup_path } => {
+                let backup = PathBuf::from(backup_path);
+                if backup.is_dir() {
+                    copy_dir_recursive(&backup, &target_path)?;
+                    let _ = fs::remove_dir_all(&backup);
+                }
+            }
+            OriginalSkillState::ExternalSymlink { original_target } => {
+                create_dir_link(Path::new(original_target), &target_path)?;
+            }
+            OriginalSkillState::DidNotExist => {}
+        }
+        rolled_back_pairs.push((entry.skill_id.clone(), entry.harness.clone()));
+    }
+
+    let match_set: BTreeSet<usize> = matching_indices.into_iter().collect();
+    let mut idx = 0usize;
+    stash.skills.retain(|_| {
+        let keep = !match_set.contains(&idx);
+        idx += 1;
+        keep
+    });
+    save_assets_stash(paths, &stash)?;
+
+    let mut lib = load_skill_library(paths)?;
+    let mut changed = false;
+    for (skill_id, harness) in rolled_back_pairs {
+        if let Some(sk) = lib.skills.get_mut(&skill_id) {
+            if sk.enabled_peers.remove(&harness) {
+                sk.updated_at = Utc::now().timestamp();
+                changed = true;
+            }
+            sk.stashed_harnesses = stash
+                .skills
+                .iter()
+                .filter(|e| e.skill_id == skill_id)
+                .map(|e| e.harness.clone())
+                .collect();
+        }
+    }
+    if changed {
+        save_skill_library(paths, &lib)?;
+    }
+
+    Ok(AssetMutationResult {
+        dry_run: false,
+        actions,
+        message: "Rolled back skill entries cleanly".to_string(),
+    })
+}

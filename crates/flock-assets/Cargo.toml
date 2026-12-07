@@ -1,0 +1,17 @@
+[package]
+name = "flock-assets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono = { workspace = true }
+flock-core = { path = "../flock-core" }
+flock-installer = { path = "../flock-installer" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml_edit = { workspace = true }
+zip = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

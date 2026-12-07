@@ -7,6 +7,7 @@ members = [
     "crates/flock-hub",
     "crates/flock-cli",
     "crates/flock-sessiongraph",
+    "crates/flock-assets",
 ]
 
 [workspace.package]
@@ -38,4 +39,5 @@ tower-http = { version = "0.6", features = ["cors", "trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
 zstd = "0.13"
