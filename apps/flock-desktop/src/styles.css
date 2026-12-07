@@ -137,6 +137,7 @@ body,
   padding: 0;
   height: 100%;
   width: 100%;
+  overflow: hidden;
   font-family: var(--font-sans);
   background: var(--bg-canvas);
   color: var(--text-primary);
@@ -155,9 +156,13 @@ select {
 }
 
 .app-shell {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
   display: grid;
   grid-template-columns: 228px minmax(0, 1fr);
-  height: 100vh;
+  grid-template-rows: minmax(0, 1fr);
   overflow: hidden;
   transition: background-color 180ms ease, color 180ms ease;
 }
@@ -363,6 +368,8 @@ select {
   padding: 8px 18px;
   background: var(--bg-surface);
   border-bottom: 1px solid var(--border-subtle);
+  user-select: none;
+  -webkit-user-select: none;
   transition: background-color 180ms ease, border-color 180ms ease;
 }
 
@@ -1019,8 +1026,23 @@ select {
 
 .card-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(310px, 100%), 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(360px, 100%), 1fr));
   gap: 14px;
+}
+
+@media (min-width: 1360px) {
+  .card-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+.harness-details {
+  font-size: var(--text-base);
+  color: var(--text-secondary);
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .card-grid .card:hover {
@@ -1178,7 +1200,7 @@ tr:last-child td {
 
 .modal-panel {
   width: min(760px, 100%);
-  max-height: 82vh;
+  max-height: calc(100% - 48px);
   background: var(--bg-surface);
   border: 1px solid var(--border-strong);
   border-radius: 12px;
@@ -1750,7 +1772,7 @@ tr:last-child td {
 /* SessionGraph Wizard & Live Constellation */
 .sg-wizard-panel {
   width: min(740px, 100%);
-  max-height: 88vh;
+  max-height: calc(100% - 32px);
 }
 
 .sg-wizard-icon {

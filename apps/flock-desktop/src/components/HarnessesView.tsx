@@ -281,7 +281,7 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
                 </div>
               </div>
 
-              <div style={{ fontSize: "var(--text-base)", color: "var(--text-secondary)", flex: 1 }}>
+              <div className="harness-details">
                 {h.details || t.harnesses.noDetails}
               </div>
 
