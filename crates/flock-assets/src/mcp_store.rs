@@ -383,7 +383,7 @@ pub fn scan_unmanaged_mcps(paths: &AssetPaths) -> Result<Vec<DiscoveredMcpGroup>
                 unique_transports.insert(s);
             }
         }
-        let has_conflict = unique_transports.len() > 1;
+        let has_conflict = !locked && unique_transports.len() > 1;
         let diff_summary = if has_conflict {
             instances
                 .iter()

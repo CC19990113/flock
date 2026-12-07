@@ -353,7 +353,58 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
     }
   }, [online, loadOverview]);
 
+  const builtinGatewayGroup = useMemo(
+    () =>
+      discovered.find((g) => g.id.toLowerCase() === "flock" && g.locked) ?? null,
+    [discovered]
+  );
+
+  const unmanagedDiscovered = useMemo(
+    () =>
+      discovered.filter((g) => !(g.id.toLowerCase() === "flock" && g.locked)),
+    [discovered]
+  );
+
+  const builtinGatewayPeers = useMemo(() => {
+    if (!builtinGatewayGroup) return [] as string[];
+    const seen = new Set<string>();
+    const list: string[] = [];
+    for (const inst of builtinGatewayGroup.instances) {
+      if (!seen.has(inst.harness)) {
+        seen.add(inst.harness);
+        list.push(inst.harness);
+      }
+    }
+    return list;
+  }, [builtinGatewayGroup]);
+
+  const builtinGatewayEndpoint = useMemo(() => {
+    if (!builtinGatewayGroup) return "http://127.0.0.1:47200/mcp";
+    for (const inst of builtinGatewayGroup.instances) {
+      const tr = inst.transport;
+      if (tr.type === "http" || tr.type === "sse") {
+        return tr.url.split("?")[0] || tr.url;
+      }
+    }
+    return "http://127.0.0.1:47200/mcp";
+  }, [builtinGatewayGroup]);
+
   const queryNorm = query.trim().toLowerCase();
+
+  const showBuiltinGateway = useMemo(() => {
+    if (!builtinGatewayGroup) return false;
+    if (!queryNorm) return true;
+    const hay = [
+      builtinGatewayGroup.id,
+      t.mcp.builtinGatewayBadge,
+      t.mcp.builtinGatewayDesc,
+      builtinGatewayEndpoint,
+      ...builtinGatewayPeers.flatMap((h) => [h, formatSourceHarnessLabel(t, h)]),
+    ]
+      .join(" ")
+      .toLowerCase();
+    return hay.includes(queryNorm);
+  }, [builtinGatewayGroup, queryNorm, t, builtinGatewayEndpoint, builtinGatewayPeers]);
 
   const filteredManaged = useMemo(() => {
     if (!queryNorm) return managed;
@@ -371,8 +422,8 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
   }, [managed, queryNorm]);
 
   const filteredDiscovered = useMemo(() => {
-    if (!queryNorm) return discovered;
-    return discovered.filter((g) => {
+    if (!queryNorm) return unmanagedDiscovered;
+    return unmanagedDiscovered.filter((g) => {
       const hay = [
         g.id,
         ...g.instances.map((i) => `${i.harness} ${i.raw_summary} ${i.config_path}`),
@@ -381,7 +432,10 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
         .toLowerCase();
       return hay.includes(queryNorm);
     });
-  }, [discovered, queryNorm]);
+  }, [unmanagedDiscovered, queryNorm]);
+
+  const managedTotalCount = managed.length + (builtinGatewayGroup ? 1 : 0);
+  const filteredManagedCount = filteredManaged.length + (showBuiltinGateway ? 1 : 0);
 
   const showManagedSection =
     uiStyle !== "graphite" || filterMode === "all" || filterMode === "managed";
@@ -393,8 +447,8 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
       managed.filter((m) => {
         const s = m.runtime_status.toLowerCase();
         return s === "running" || s === "connected" || s === "cached";
-      }).length,
-    [managed]
+      }).length + (builtinGatewayGroup && online ? 1 : 0),
+    [managed, builtinGatewayGroup, online]
   );
 
   const totalToolsCount = useMemo(
@@ -882,6 +936,54 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
     </div>
   );
 
+  const renderBuiltinBadges = () => (
+    <div className="harness-badges">
+      <span className="pill accent">http</span>
+      <span className="pill green">{t.mcp.builtinGatewayBadge}</span>
+      <UiTooltip content={builtinGatewayGroup?.lock_reason ?? undefined} side="top">
+        <span className="pill slate">
+          <Lock size={11} />
+          {t.mcp.lockedBadge}
+        </span>
+      </UiTooltip>
+    </div>
+  );
+
+  const renderBuiltinPeers = (compact = false) => (
+    <div className={`asset-peer-matrix ${compact ? "compact" : ""}`}>
+      {builtinGatewayPeers.map((harnessId) => {
+        const meta = getHarnessMeta(harnessId);
+        const avatarUrl =
+          peerAvatars?.[harnessId] ?? peerAvatars?.[meta.target];
+        return (
+          <span
+            key={harnessId}
+            className="asset-peer-pill active"
+            style={{ cursor: "default" }}
+          >
+            <PeerAvatar
+              peerId={harnessId}
+              harnessKind={meta.kind}
+              avatarUrl={avatarUrl}
+              size={15}
+            />
+            <span className="asset-peer-pill-label">
+              {formatSourceHarnessLabel(t, harnessId)}
+            </span>
+            <Check size={11} className="asset-peer-pill-check" />
+          </span>
+        );
+      })}
+    </div>
+  );
+
+  const renderBuiltinFooter = () => (
+    <span className="pill slate">
+      <Lock size={11} />
+      {t.mcp.builtinGatewayManagedBy}
+    </span>
+  );
+
   const renderKeyValueEditor = (
     label: string,
     rows: KeyValueRow[],
@@ -946,7 +1048,7 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
       {uiStyle === "ledger" && (
         <div className="ledger-kpi-strip">
           <div className="ledger-kpi-cell">
-            <div className="ledger-kpi-num">{String(managed.length).padStart(2, "0")}</div>
+            <div className="ledger-kpi-num">{String(managedTotalCount).padStart(2, "0")}</div>
             <div className="ledger-kpi-label">{t.mcp.kpiManaged}</div>
           </div>
           <div className="ledger-kpi-cell">
@@ -958,7 +1060,7 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
             <div className="ledger-kpi-label">{t.mcp.kpiTools}</div>
           </div>
           <div className="ledger-kpi-cell">
-            <div className="ledger-kpi-num">{String(discovered.length).padStart(2, "0")}</div>
+            <div className="ledger-kpi-num">{String(unmanagedDiscovered.length).padStart(2, "0")}</div>
             <div className="ledger-kpi-label">{t.mcp.kpiDiscovered}</div>
           </div>
         </div>
@@ -983,21 +1085,21 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
                 className={`harness-seg-btn ${filterMode === "all" ? "active" : ""}`}
                 onClick={() => setFilterMode("all")}
               >
-                {fmt(t.mcp.filterAll, { count: managed.length + discovered.length })}
+                {fmt(t.mcp.filterAll, { count: managedTotalCount + unmanagedDiscovered.length })}
               </button>
               <button
                 type="button"
                 className={`harness-seg-btn ${filterMode === "managed" ? "active" : ""}`}
                 onClick={() => setFilterMode("managed")}
               >
-                {fmt(t.mcp.filterManaged, { count: managed.length })}
+                {fmt(t.mcp.filterManaged, { count: managedTotalCount })}
               </button>
               <button
                 type="button"
                 className={`harness-seg-btn ${filterMode === "unmanaged" ? "active" : ""}`}
                 onClick={() => setFilterMode("unmanaged")}
               >
-                {fmt(t.mcp.filterUnmanaged, { count: discovered.length })}
+                {fmt(t.mcp.filterUnmanaged, { count: unmanagedDiscovered.length })}
               </button>
             </div>
           )}
@@ -1060,10 +1162,10 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
         <section className="asset-section">
           <div className="asset-section-title">
             <Server size={15} />
-            <span>{fmt(t.mcp.managedHeading, { count: filteredManaged.length })}</span>
+            <span>{fmt(t.mcp.managedHeading, { count: filteredManagedCount })}</span>
           </div>
 
-          {!loading && filteredManaged.length === 0 ? (
+          {!loading && filteredManagedCount === 0 ? (
             <div className="card empty-state" style={{ padding: "28px 20px" }}>
               <div style={{ fontWeight: 650, fontSize: "var(--text-md)", color: "var(--text-primary)" }}>
                 {t.mcp.managedEmptyTitle}
@@ -1078,6 +1180,26 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
                 <span>{t.mcp.colPeersMatrix}</span>
                 <span style={{ textAlign: "right" }}>{t.mcp.colActions}</span>
               </div>
+              {showBuiltinGateway && builtinGatewayGroup && (
+                <div key="__builtin-flock__" className="asset-ledger-row">
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontWeight: 650, fontSize: "var(--text-md)" }}>
+                      {builtinGatewayGroup.id}
+                    </div>
+                    <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)", marginTop: 2 }}>
+                      {t.mcp.builtinGatewayDesc}
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6, minWidth: 0 }}>
+                    {renderBuiltinBadges()}
+                    <div className="mono asset-endpoint-text">{builtinGatewayEndpoint}</div>
+                  </div>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6, minWidth: 0 }}>
+                    {renderBuiltinPeers(true)}
+                  </div>
+                  <div className="asset-ledger-actions">{renderBuiltinFooter()}</div>
+                </div>
+              )}
               {filteredManaged.map((item) => {
                 const srv = item.server;
                 return (
@@ -1126,6 +1248,36 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
             </div>
           ) : uiStyle === "instrument" ? (
             <div className="harness-matrix-instrument">
+              {showBuiltinGateway && builtinGatewayGroup && (
+                <article key="__builtin-flock__" className="inst-card">
+                  <div className="inst-head">
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontWeight: 650, fontSize: "var(--text-md)" }}>
+                        {builtinGatewayGroup.id}
+                      </div>
+                      <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)", marginTop: 2 }}>
+                        {t.mcp.builtinGatewayDesc}
+                      </div>
+                    </div>
+                    {renderBuiltinBadges()}
+                  </div>
+
+                  <div className="kv-table">
+                    <div className="kv-row">
+                      <span className="kv-key">{t.mcp.kvCommandUrl}</span>
+                      <span className="kv-val">{builtinGatewayEndpoint}</span>
+                    </div>
+                    <div className="asset-matrix-block">
+                      <div className="asset-matrix-header">
+                        <span className="kv-key">{t.mcp.builtinGatewayPeersLabel}</span>
+                      </div>
+                      {renderBuiltinPeers(true)}
+                    </div>
+                  </div>
+
+                  <div className="inst-foot">{renderBuiltinFooter()}</div>
+                </article>
+              )}
               {filteredManaged.map((item) => {
                 const srv = item.server;
                 return (
@@ -1187,6 +1339,34 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
             </div>
           ) : (
             <div className="harness-matrix-graphite">
+              {showBuiltinGateway && builtinGatewayGroup && (
+                <article key="__builtin-flock__" className="card graphite-card">
+                  <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 10 }}>
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontWeight: 650, fontSize: "var(--text-md)" }}>
+                        {builtinGatewayGroup.id}
+                      </div>
+                      <div style={{ fontSize: "var(--text-sm)", color: "var(--text-muted)", marginTop: 2 }}>
+                        {t.mcp.builtinGatewayDesc}
+                      </div>
+                    </div>
+                    {renderBuiltinBadges()}
+                  </div>
+
+                  <div className="path-well">
+                    <div className="mono asset-endpoint-text">{builtinGatewayEndpoint}</div>
+                  </div>
+
+                  <div className="asset-matrix-block">
+                    <div className="asset-matrix-header">
+                      <span className="field-label">{t.mcp.builtinGatewayPeersLabel}</span>
+                    </div>
+                    {renderBuiltinPeers(false)}
+                  </div>
+
+                  <div className="graphite-foot">{renderBuiltinFooter()}</div>
+                </article>
+              )}
               {filteredManaged.map((item) => {
                 const srv = item.server;
                 return (

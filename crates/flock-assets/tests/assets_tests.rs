@@ -46,7 +46,7 @@ fn mcp_scan_conflict_adopt_zero_interference_and_exact_rollback() {
   "userModel": "sonnet",
   "numStartups": 42,
   "mcpServers": {
-    "flock": { "type": "http", "url": "http://127.0.0.1:47200/mcp" },
+    "flock": { "type": "http", "url": "http://127.0.0.1:47200/mcp?peer=claude&token=secret-flock-tok" },
     "chrome-devtools": {
       "command": "npx",
       "args": ["-y", "chrome-devtools-mcp@latest"],
@@ -67,7 +67,7 @@ fn mcp_scan_conflict_adopt_zero_interference_and_exact_rollback() {
 model = "gpt-5"
 
 [mcp_servers.flock]
-url = "http://127.0.0.1:47200/mcp"
+url = "http://127.0.0.1:47200/mcp?peer=codex&token=secret-flock-tok"
 
 [mcp_servers.chrome-devtools]
 command = "npx"
@@ -87,7 +87,7 @@ API_TOKEN = "tok-codex-999"
         r#"{
   "$schema": "https://opencode.ai/config.json",
   "mcp": {
-    "flock": { "type": "remote", "url": "http://127.0.0.1:47200/mcp" },
+    "flock": { "type": "remote", "url": "http://127.0.0.1:47200/mcp?peer=opencode&token=secret-flock-tok" },
     "chrome-devtools": {
       "type": "local",
       "command": ["npx", "-y", "chrome-devtools-mcp@latest"],
@@ -104,10 +104,18 @@ API_TOKEN = "tok-codex-999"
     fs::create_dir_all(agy_forbidden.parent().unwrap()).unwrap();
     fs::write(&agy_forbidden, r#"{"secret":"untouched"}"#).unwrap();
 
-    // 1. Scan discovers chrome-devtools (conflict between codex and claude) and locked flock
+    // 1. Scan discovers chrome-devtools (conflict between codex and claude) and locked flock without false conflict
     let groups = scan_unmanaged_mcps(&sb.paths).unwrap();
     let flock_group = groups.iter().find(|g| g.id == "flock").unwrap();
     assert!(flock_group.locked);
+    assert!(!flock_group.has_conflict);
+    assert!(flock_group.diff_summary.is_empty());
+    assert!(flock_group.instances.iter().all(|i| {
+        let sum = i.transport.summary();
+        !sum.contains("secret-flock-tok")
+            && !i.raw_summary.contains("secret-flock-tok")
+            && sum.contains("token=••••••••")
+    }));
 
     let cdt_group = groups.iter().find(|g| g.id == "chrome-devtools").unwrap();
     assert!(!cdt_group.locked);

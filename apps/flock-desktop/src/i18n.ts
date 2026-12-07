@@ -406,6 +406,10 @@ export interface Messages {
     conflictBadge: string;
     lockedBadge: string;
     readOnlyBadge: string;
+    builtinGatewayBadge: string;
+    builtinGatewayDesc: string;
+    builtinGatewayManagedBy: string;
+    builtinGatewayPeersLabel: string;
     adoptBtn: string;
     runtimeStatuses: Record<string, string>;
     lastUsedLabel: string;
@@ -1169,6 +1173,11 @@ const EN_MESSAGES: Messages = {
     conflictBadge: "Conflict",
     lockedBadge: "Locked",
     readOnlyBadge: "Read-only source",
+    builtinGatewayBadge: "Built-in Gateway",
+    builtinGatewayDesc:
+      "Flock's built-in MCP gateway. Managed via Harnesses; exposes collaboration and downstream proxy tools.",
+    builtinGatewayManagedBy: "Managed in Harnesses",
+    builtinGatewayPeersLabel: "Configured Harnesses",
     adoptBtn: "Adopt & Take Over",
     runtimeStatuses: {
       running: "Running",
@@ -1942,6 +1951,11 @@ const ZH_MESSAGES: Messages = {
     conflictBadge: "存在冲突",
     lockedBadge: "已锁定",
     readOnlyBadge: "只读来源",
+    builtinGatewayBadge: "系统内置网关",
+    builtinGatewayDesc:
+      "Flock 内置 MCP 网关，由「接入管理」统一维护，向各端提供协作与下游 MCP 代理工具。",
+    builtinGatewayManagedBy: "由「接入管理」维护",
+    builtinGatewayPeersLabel: "已配置终端",
     adoptBtn: "接管纳管",
     runtimeStatuses: {
       running: "运行中",

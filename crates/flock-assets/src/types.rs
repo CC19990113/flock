@@ -80,11 +80,11 @@ impl McpTransport {
                 cwd: cwd.clone(),
             },
             McpTransport::Http { url, headers } => McpTransport::Http {
-                url: url.clone(),
+                url: mask_url_secrets(url),
                 headers: mask_map(headers),
             },
             McpTransport::Sse { url, headers } => McpTransport::Sse {
-                url: url.clone(),
+                url: mask_url_secrets(url),
                 headers: mask_map(headers),
             },
         }
@@ -111,21 +111,29 @@ impl McpTransport {
             (
                 McpTransport::Http { url, headers },
                 Some(McpTransport::Http {
+                    url: existing_url,
                     headers: existing_headers,
-                    ..
                 }),
             ) => McpTransport::Http {
-                url: url.clone(),
+                url: if url == &mask_url_secrets(existing_url) {
+                    existing_url.clone()
+                } else {
+                    url.clone()
+                },
                 headers: merge_masked_map(headers, Some(existing_headers)),
             },
             (
                 McpTransport::Sse { url, headers },
                 Some(McpTransport::Sse {
+                    url: existing_url,
                     headers: existing_headers,
-                    ..
                 }),
             ) => McpTransport::Sse {
-                url: url.clone(),
+                url: if url == &mask_url_secrets(existing_url) {
+                    existing_url.clone()
+                } else {
+                    url.clone()
+                },
                 headers: merge_masked_map(headers, Some(existing_headers)),
             },
             _ => self.clone(),
@@ -453,6 +461,36 @@ pub fn is_secret_key(key: &str) -> bool {
     .any(|kw| upper.contains(kw))
 }
 
+pub fn mask_url_secrets(url: &str) -> String {
+    let Some((base, query_and_frag)) = url.split_once('?') else {
+        return url.to_string();
+    };
+    let (query, fragment) = match query_and_frag.split_once('#') {
+        Some((q, f)) => (q, Some(f)),
+        None => (query_and_frag, None),
+    };
+    let masked_query: Vec<String> = query
+        .split('&')
+        .map(|pair| {
+            if let Some((k, v)) = pair.split_once('=') {
+                if is_secret_key(k) && !v.is_empty() {
+                    format!("{k}={MASKED_SECRET}")
+                } else {
+                    pair.to_string()
+                }
+            } else {
+                pair.to_string()
+            }
+        })
+        .collect();
+    let mut out = format!("{base}?{}", masked_query.join("&"));
+    if let Some(frag) = fragment {
+        out.push('#');
+        out.push_str(frag);
+    }
+    out
+}
+
 pub fn mask_map(map: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     map.iter()
         .map(|(k, v)| {
@@ -556,6 +594,25 @@ mod tests {
         let merged = merge_masked_map(&incoming, Some(&orig));
         assert_eq!(merged.get("API_TOKEN").unwrap(), "sk-real-123");
         assert_eq!(merged.get("PORT").unwrap(), "9090");
+
+        let real_url = "http://127.0.0.1:47200/mcp?peer=claude&token=secret-tok&api_key=k99#frag";
+        let masked_url = mask_url_secrets(real_url);
+        assert_eq!(
+            masked_url,
+            format!("http://127.0.0.1:47200/mcp?peer=claude&token={MASKED_SECRET}&api_key={MASKED_SECRET}#frag")
+        );
+        let existing_http = McpTransport::Http {
+            url: real_url.to_string(),
+            headers: BTreeMap::new(),
+        };
+        let submitted_http = McpTransport::Http {
+            url: masked_url,
+            headers: BTreeMap::new(),
+        };
+        assert_eq!(
+            submitted_http.merge_masked_secrets(Some(&existing_http)),
+            existing_http
+        );
     }
 
     #[test]
