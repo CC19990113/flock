@@ -478,3 +478,236 @@ export interface SessionGraphSyncRequest {
   force?: boolean;
   save_setup?: boolean;
 }
+
+export const ASSET_PEERS = [
+  "antigravity",
+  "dsh",
+  "claude",
+  "codex",
+  "opencode",
+  "gemini",
+] as const;
+
+export type AssetPeerId = (typeof ASSET_PEERS)[number];
+
+export type McpTransport =
+  | {
+      type: "stdio";
+      command: string;
+      args: string[];
+      env: Record<string, string>;
+      cwd?: string | null;
+    }
+  | {
+      type: "http" | "sse";
+      url: string;
+      headers: Record<string, string>;
+    };
+
+export interface ManagedMcpServer {
+  id: string;
+  scope: "global";
+  description?: string | null;
+  transport: McpTransport;
+  enabled_peers: string[];
+  keep_alive: boolean;
+  idle_timeout_secs: number;
+  call_timeout_secs: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface McpServerView {
+  server: ManagedMcpServer;
+  tool_count: number;
+  tools_updated_at?: number | null;
+  runtime_status: string;
+  last_used_at?: number | null;
+  last_error?: string | null;
+  stashed_harnesses: string[];
+}
+
+export interface DiscoveredMcpInstance {
+  harness: string;
+  config_path: string;
+  transport: McpTransport;
+  takeover_supported: boolean;
+  locked: boolean;
+  lock_reason?: string | null;
+  raw_summary: string;
+}
+
+export interface DiscoveredMcpGroup {
+  id: string;
+  instances: DiscoveredMcpInstance[];
+  has_conflict: boolean;
+  diff_summary: string[];
+  locked: boolean;
+  lock_reason?: string | null;
+}
+
+export interface McpOverviewResponse {
+  managed: McpServerView[];
+  discovered: DiscoveredMcpGroup[];
+}
+
+export interface UpsertMcpServerRequest {
+  id: string;
+  description?: string | null;
+  transport: McpTransport;
+  enabled_peers: string[];
+  keep_alive: boolean;
+  idle_timeout_secs?: number;
+  call_timeout_secs?: number;
+}
+
+export interface CachedMcpTool {
+  name: string;
+  description?: string | null;
+  input_schema: unknown;
+}
+
+export interface McpRefreshResponse {
+  server: string;
+  tools: CachedMcpTool[];
+}
+
+export interface McpDisconnectResponse {
+  server: string;
+  disconnected: boolean;
+}
+
+export interface AssetActionPreview {
+  action: string;
+  harness: string;
+  path: string;
+  summary: string;
+  diff_preview: string;
+}
+
+export interface AssetMutationResult {
+  dry_run: boolean;
+  actions: AssetActionPreview[];
+  message: string;
+}
+
+export interface AdoptMcpRequest {
+  server_id: string;
+  source_harness: string;
+  enabled_peers: string[];
+  take_over_harnesses: string[];
+  dry_run: boolean;
+}
+
+export interface RollbackMcpRequest {
+  server_id?: string | null;
+  harness?: string | null;
+  dry_run: boolean;
+}
+
+export interface McpToolsListRequest {
+  server?: string;
+  query?: string;
+}
+
+export interface McpListedServer {
+  server: string;
+  transport: string;
+  status: string;
+  tool_count: number;
+  cached: boolean;
+}
+
+export interface McpListedTool {
+  server: string;
+  tool: string;
+  description?: string | null;
+}
+
+export interface McpToolsListResponse {
+  caller_peer?: string | null;
+  servers: McpListedServer[];
+  tools: McpListedTool[];
+}
+
+export interface McpToolsSchemaRequest {
+  server: string;
+  tool: string;
+}
+
+export interface McpToolsSchemaResponse {
+  server: string;
+  tool: string;
+  description?: string | null;
+  inputSchema: unknown;
+}
+
+export interface ManagedSkill {
+  id: string;
+  scope: "global";
+  name: string;
+  description: string;
+  enabled_peers: string[];
+  file_count: number;
+  source_origin?: string | null;
+  stashed_harnesses: string[];
+  updated_at: number;
+}
+
+export interface DiscoveredSkillInstance {
+  harness: string;
+  path: string;
+  is_symlink: boolean;
+  symlink_target?: string | null;
+  takeover_supported: boolean;
+  description: string;
+  file_count: number;
+  content_hash: string;
+  locked: boolean;
+  lock_reason?: string | null;
+}
+
+export interface DiscoveredSkillGroup {
+  id: string;
+  instances: DiscoveredSkillInstance[];
+  has_conflict: boolean;
+  diff_summary: string[];
+  locked: boolean;
+  lock_reason?: string | null;
+}
+
+export interface SkillsOverviewResponse {
+  managed: ManagedSkill[];
+  discovered: DiscoveredSkillGroup[];
+}
+
+export interface SkillContentResponse {
+  id: string;
+  content: string;
+}
+
+export interface UpsertSkillRequest {
+  id: string;
+  content: string;
+  enabled_peers: string[];
+}
+
+export interface ImportSkillRequest {
+  source_path: string;
+  id?: string | null;
+  enabled_peers: string[];
+}
+
+export interface AdoptSkillRequest {
+  skill_id: string;
+  source_harness: string;
+  enabled_peers: string[];
+  take_over_harnesses: string[];
+  dry_run: boolean;
+}
+
+export interface RollbackSkillRequest {
+  skill_id?: string | null;
+  harness?: string | null;
+  dry_run: boolean;
+}

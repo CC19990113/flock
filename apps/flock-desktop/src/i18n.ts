@@ -17,6 +17,8 @@ export interface Messages {
       sessiongraph: { nav: string; title: string; subtitle: string };
       roster: { nav: string; title: string; subtitle: string };
       harnesses: { nav: string; title: string; subtitle: string };
+      mcp: { nav: string; title: string; subtitle: string };
+      skills: { nav: string; title: string; subtitle: string };
       activity: { nav: string; title: string; subtitle: string };
       settings: { nav: string; title: string; subtitle: string };
     };
@@ -369,6 +371,196 @@ export interface Messages {
     sessiongraphDesc: string;
     setupSourcesBtn: string;
   };
+  mcp: {
+    headerTitle: string;
+    headerDesc: string;
+    refreshScan: string;
+    addMcp: string;
+    globalRollback: string;
+    searchPlaceholder: string;
+    filterAll: string;
+    filterManaged: string;
+    filterUnmanaged: string;
+    kpiManaged: string;
+    kpiActive: string;
+    kpiTools: string;
+    kpiDiscovered: string;
+    managedHeading: string;
+    managedEmptyTitle: string;
+    managedEmptyDesc: string;
+    discoveredHeading: string;
+    discoveredEmptyTitle: string;
+    discoveredEmptyDesc: string;
+    toolCount: string;
+    toolCountSingular: string;
+    toolsInspectorTooltip: string;
+    peerAccessLabel: string;
+    keepAliveLabel: string;
+    keepAliveTooltip: string;
+    refreshTools: string;
+    disconnect: string;
+    edit: string;
+    rollback: string;
+    deleteBtn: string;
+    stashedBadge: string;
+    conflictBadge: string;
+    lockedBadge: string;
+    readOnlyBadge: string;
+    adoptBtn: string;
+    runtimeStatuses: Record<string, string>;
+    lastUsedLabel: string;
+    toolsUpdatedLabel: string;
+    kvTransport: string;
+    kvCommandUrl: string;
+    kvPeers: string;
+    kvStatus: string;
+    colServer: string;
+    colTransportStatus: string;
+    colPeersMatrix: string;
+    colActions: string;
+    formModalAddTitle: string;
+    formModalEditTitle: string;
+    tabForm: string;
+    tabRawJson: string;
+    serverIdLabel: string;
+    serverIdPlaceholder: string;
+    descriptionLabel: string;
+    descriptionPlaceholder: string;
+    transportTypeLabel: string;
+    commandLabel: string;
+    commandPlaceholder: string;
+    argsLabel: string;
+    argsPlaceholder: string;
+    cwdLabel: string;
+    cwdPlaceholder: string;
+    urlLabel: string;
+    urlPlaceholder: string;
+    envVarsLabel: string;
+    headersLabel: string;
+    addPairBtn: string;
+    keyPlaceholder: string;
+    valuePlaceholder: string;
+    idleTimeoutLabel: string;
+    callTimeoutLabel: string;
+    rawJsonLabel: string;
+    rawJsonHint: string;
+    rawJsonInvalid: string;
+    saveServerBtn: string;
+    savingBtn: string;
+    savedToast: string;
+    deletedToast: string;
+    refreshedToolsToast: string;
+    disconnectedToast: string;
+    deleteTitle: string;
+    deleteConfirm: string;
+    inspectorTitle: string;
+    inspectorSearchPlaceholder: string;
+    inspectorEmptyTools: string;
+    inspectorSelectTool: string;
+    inspectorInputSchema: string;
+    inspectorLoading: string;
+    adoptTitle: string;
+    adoptSourceLabel: string;
+    adoptConflictTitle: string;
+    adoptPeersLabel: string;
+    adoptTakeOverLabel: string;
+    adoptTakeOverHint: string;
+    adoptPreviewBtn: string;
+    adoptConfirmBtn: string;
+    rollbackPreviewTitle: string;
+    rollbackGlobalTitle: string;
+    rollbackSingleTitle: string;
+    rollbackNoActions: string;
+    rollbackConfirmBtn: string;
+    mutationPreviewActions: string;
+    cancel: string;
+    close: string;
+    back: string;
+    validationIdRequired: string;
+    validationCommandRequired: string;
+    validationUrlRequired: string;
+  };
+  skills: {
+    headerTitle: string;
+    headerDesc: string;
+    refreshScan: string;
+    newSkill: string;
+    importSkill: string;
+    globalRollback: string;
+    searchPlaceholder: string;
+    filterAll: string;
+    filterManaged: string;
+    filterUnmanaged: string;
+    kpiManaged: string;
+    kpiDistributed: string;
+    kpiDiscovered: string;
+    kpiConflicts: string;
+    managedHeading: string;
+    managedEmptyTitle: string;
+    managedEmptyDesc: string;
+    discoveredHeading: string;
+    discoveredEmptyTitle: string;
+    discoveredEmptyDesc: string;
+    fileCount: string;
+    fileCountSingular: string;
+    sourceOriginLabel: string;
+    peerAccessLabel: string;
+    opencodeClaudeAdvisory: string;
+    editSkillMd: string;
+    rollback: string;
+    deleteBtn: string;
+    stashedBadge: string;
+    conflictBadge: string;
+    lockedBadge: string;
+    readOnlyBadge: string;
+    symlinkBadge: string;
+    hashLabel: string;
+    adoptBtn: string;
+    colSkill: string;
+    colMeta: string;
+    colPeersMatrix: string;
+    colActions: string;
+    editorNewTitle: string;
+    editorEditTitle: string;
+    skillIdLabel: string;
+    skillIdPlaceholder: string;
+    skillMdLabel: string;
+    skillMdPlaceholder: string;
+    loadingContent: string;
+    saveSkillBtn: string;
+    savingBtn: string;
+    savedToast: string;
+    importedToast: string;
+    deletedToast: string;
+    importModalTitle: string;
+    importPathLabel: string;
+    importPathPlaceholder: string;
+    importPathHint: string;
+    importOverrideIdLabel: string;
+    importOverrideIdPlaceholder: string;
+    importConfirmBtn: string;
+    deleteTitle: string;
+    deleteConfirm: string;
+    adoptTitle: string;
+    adoptSourceLabel: string;
+    adoptConflictTitle: string;
+    adoptPeersLabel: string;
+    adoptTakeOverLabel: string;
+    adoptTakeOverHint: string;
+    adoptPreviewBtn: string;
+    adoptConfirmBtn: string;
+    rollbackGlobalTitle: string;
+    rollbackSingleTitle: string;
+    rollbackNoActions: string;
+    rollbackConfirmBtn: string;
+    mutationPreviewActions: string;
+    cancel: string;
+    close: string;
+    back: string;
+    validationIdRequired: string;
+    validationContentRequired: string;
+    validationPathRequired: string;
+  };
 }
 
 const EN_MESSAGES: Messages = {
@@ -396,6 +588,16 @@ const EN_MESSAGES: Messages = {
         nav: "Harnesses",
         title: "Harnesses",
         subtitle: "Zero-interference plugin detection, config preview & uninstall",
+      },
+      mcp: {
+        nav: "MCP",
+        title: "MCP Hub",
+        subtitle: "Unified stdio / HTTP / SSE gateway, 6-harness access & non-destructive takeover",
+      },
+      skills: {
+        nav: "Skills",
+        title: "Skills Library",
+        subtitle: "Centralized SKILL.md library, 6-harness distribution & conflict takeover",
       },
       activity: {
         nav: "Activity & Sessions",
@@ -905,6 +1107,215 @@ const EN_MESSAGES: Messages = {
       "Configure which local AI harness histories are indexed into Flock's isolated search database.",
     setupSourcesBtn: "Setup & Sync Sources",
   },
+  mcp: {
+    headerTitle: "Unified MCP Gateway & Discovery",
+    headerDesc:
+      "Manage global stdio / HTTP / SSE MCP servers, gate per-harness access, and adopt unmanaged configs with one-click rollback.",
+    refreshScan: "Refresh / Scan",
+    addMcp: "Add MCP",
+    globalRollback: "Global Rollback",
+    searchPlaceholder: "Filter managed or discovered MCP servers...",
+    filterAll: "All ({count})",
+    filterManaged: "Managed ({count})",
+    filterUnmanaged: "Discovered ({count})",
+    kpiManaged: "Managed Servers",
+    kpiActive: "Running / Cached",
+    kpiTools: "Cached Tools",
+    kpiDiscovered: "Unmanaged Groups",
+    managedHeading: "Managed MCP Gateway ({count})",
+    managedEmptyTitle: "No managed MCP servers yet",
+    managedEmptyDesc:
+      "Click Add MCP to register a server in Flock's gateway, or adopt a discovered server below.",
+    discoveredHeading: "Discovered Unmanaged MCPs ({count})",
+    discoveredEmptyTitle: "No unmanaged MCP servers discovered",
+    discoveredEmptyDesc:
+      "Local harness MCP configurations are clean or already managed by Flock.",
+    toolCount: "{count} tools",
+    toolCountSingular: "{count} tool",
+    toolsInspectorTooltip: "Click to inspect cached tools & JSON schemas",
+    peerAccessLabel: "Harness Access Matrix",
+    keepAliveLabel: "Keep Alive",
+    keepAliveTooltip: "Keep process/session warm instead of reaping on idle timeout",
+    refreshTools: "Refresh Tools",
+    disconnect: "Disconnect",
+    edit: "Edit",
+    rollback: "Rollback",
+    deleteBtn: "Delete",
+    stashedBadge: "{count} stashed",
+    conflictBadge: "Conflict",
+    lockedBadge: "Locked",
+    readOnlyBadge: "Read-only source",
+    adoptBtn: "Adopt & Take Over",
+    runtimeStatuses: {
+      running: "Running",
+      connected: "Connected",
+      cached: "Cached",
+      idle: "Idle",
+      stopped: "Stopped",
+      error: "Error",
+      unindexed: "Unindexed",
+    },
+    lastUsedLabel: "Last used: {time}",
+    toolsUpdatedLabel: "Tools cached: {time}",
+    kvTransport: "Transport",
+    kvCommandUrl: "Endpoint",
+    kvPeers: "Harnesses",
+    kvStatus: "Runtime",
+    colServer: "MCP Server",
+    colTransportStatus: "Endpoint & Runtime",
+    colPeersMatrix: "6-Harness Access",
+    colActions: "Controls",
+    formModalAddTitle: "Add Managed MCP Server",
+    formModalEditTitle: "Edit MCP Server — {id}",
+    tabForm: "Form",
+    tabRawJson: "Raw JSON",
+    serverIdLabel: "Server ID",
+    serverIdPlaceholder: "e.g. chrome-devtools, filesystem, github",
+    descriptionLabel: "Description (optional)",
+    descriptionPlaceholder: "What tools or capabilities this MCP server provides",
+    transportTypeLabel: "Transport",
+    commandLabel: "Command",
+    commandPlaceholder: "e.g. npx, uvx, node",
+    argsLabel: "Arguments (one per line)",
+    argsPlaceholder: "-y\n@modelcontextprotocol/server-filesystem\n/path/to/dir",
+    cwdLabel: "Working Directory (optional)",
+    cwdPlaceholder: "/path/to/workspace",
+    urlLabel: "Endpoint URL",
+    urlPlaceholder: "https://example.com/mcp",
+    envVarsLabel: "Environment Variables",
+    headersLabel: "HTTP Headers",
+    addPairBtn: "Add",
+    keyPlaceholder: "KEY",
+    valuePlaceholder: "VALUE",
+    idleTimeoutLabel: "Idle Timeout (s)",
+    callTimeoutLabel: "Call Timeout (s)",
+    rawJsonLabel: "Server Config JSON",
+    rawJsonHint:
+      "Supports full server payload or standard { \"command\", \"args\", \"env\" } / { \"url\", \"headers\" } / { \"mcpServers\": { ... } } format.",
+    rawJsonInvalid: "Invalid JSON configuration: {error}",
+    saveServerBtn: "Save Server",
+    savingBtn: "Saving...",
+    savedToast: "Saved MCP server \"{id}\"",
+    deletedToast: "Deleted MCP server \"{id}\"",
+    refreshedToolsToast: "Refreshed {count} tools for \"{id}\"",
+    disconnectedToast: "Disconnected \"{id}\"",
+    deleteTitle: "Delete MCP Server",
+    deleteConfirm:
+      "Remove \"{id}\" from Flock's managed MCP gateway? Existing stashed backups are preserved until rolled back.",
+    inspectorTitle: "Tool & Schema Inspector — {id}",
+    inspectorSearchPlaceholder: "Filter tools by name or description...",
+    inspectorEmptyTools: "No cached tools found. Click Refresh Tools to query the server.",
+    inspectorSelectTool: "Select a tool on the left to inspect its input schema.",
+    inspectorInputSchema: "Input Schema (JSON Schema)",
+    inspectorLoading: "Loading schema...",
+    adoptTitle: "Adopt & Take Over MCP — {id}",
+    adoptSourceLabel: "Choose Source of Truth",
+    adoptConflictTitle: "Cross-Harness Configuration Diff",
+    adoptPeersLabel: "Enable in Flock Gateway For",
+    adoptTakeOverLabel: "Replace Original Config With Flock Stash",
+    adoptTakeOverHint:
+      "Checked harnesses will have their original MCP entry stashed and replaced by Flock's unified gateway.",
+    adoptPreviewBtn: "Preview Dry-Run Diff",
+    adoptConfirmBtn: "Confirm Adopt & Take Over",
+    rollbackPreviewTitle: "Dry-Run Rollback Preview",
+    rollbackGlobalTitle: "Global MCP Rollback Preview",
+    rollbackSingleTitle: "Rollback MCP — {id}",
+    rollbackNoActions: "No stashed MCP configurations to roll back.",
+    rollbackConfirmBtn: "Confirm Rollback",
+    mutationPreviewActions: "Planned File Actions ({count})",
+    cancel: "Cancel",
+    close: "Close",
+    back: "Back",
+    validationIdRequired: "Server ID is required",
+    validationCommandRequired: "Command is required for stdio transport",
+    validationUrlRequired: "URL is required for HTTP/SSE transport",
+  },
+  skills: {
+    headerTitle: "Centralized Skills Library & Discovery",
+    headerDesc:
+      "Author or import SKILL.md packages once, toggle distribution across 6 harnesses, and adopt unmanaged skills without conflicts.",
+    refreshScan: "Refresh / Scan",
+    newSkill: "New Skill",
+    importSkill: "Import Folder / .zip",
+    globalRollback: "Global Rollback",
+    searchPlaceholder: "Search managed or discovered skills...",
+    filterAll: "All ({count})",
+    filterManaged: "Managed ({count})",
+    filterUnmanaged: "Discovered ({count})",
+    kpiManaged: "Managed Skills",
+    kpiDistributed: "Active Links",
+    kpiDiscovered: "Unmanaged Groups",
+    kpiConflicts: "Conflicts",
+    managedHeading: "Managed Skills Library ({count})",
+    managedEmptyTitle: "No managed skills yet",
+    managedEmptyDesc:
+      "Create a new SKILL.md, import a local folder or .zip archive, or adopt a discovered skill below.",
+    discoveredHeading: "Discovered Unmanaged Skills ({count})",
+    discoveredEmptyTitle: "No unmanaged skills discovered",
+    discoveredEmptyDesc:
+      "All scanned harness skill directories are clean or already managed by Flock.",
+    fileCount: "{count} files",
+    fileCountSingular: "{count} file",
+    sourceOriginLabel: "Origin: {origin}",
+    peerAccessLabel: "Harness Distribution",
+    opencodeClaudeAdvisory: "OpenCode also reads ~/.claude/skills",
+    editSkillMd: "View / Edit SKILL.md",
+    rollback: "Rollback",
+    deleteBtn: "Delete",
+    stashedBadge: "{count} stashed",
+    conflictBadge: "Hash Conflict",
+    lockedBadge: "Locked",
+    readOnlyBadge: "Read-only source",
+    symlinkBadge: "-> {target}",
+    hashLabel: "hash: {hash}",
+    adoptBtn: "Adopt & Take Over",
+    colSkill: "Skill",
+    colMeta: "Files & Origin",
+    colPeersMatrix: "6-Harness Distribution",
+    colActions: "Actions",
+    editorNewTitle: "New Skill",
+    editorEditTitle: "Edit SKILL.md — {id}",
+    skillIdLabel: "Skill ID",
+    skillIdPlaceholder: "e.g. code-review, release-checklist",
+    skillMdLabel: "SKILL.md Content",
+    skillMdPlaceholder: "---\nname: my-skill\ndescription: When to use this skill\n---\n\n# Instructions\n",
+    loadingContent: "Loading SKILL.md...",
+    saveSkillBtn: "Save Skill",
+    savingBtn: "Saving...",
+    savedToast: "Saved skill \"{id}\"",
+    importedToast: "Imported skill \"{id}\"",
+    deletedToast: "Deleted skill \"{id}\"",
+    importModalTitle: "Import Local Folder or .zip Archive",
+    importPathLabel: "Local Folder or .zip Path",
+    importPathPlaceholder: "/Users/you/skills/my-skill or ~/Downloads/my-skill.zip",
+    importPathHint: "Folder must contain SKILL.md (or a single top-level folder inside the .zip).",
+    importOverrideIdLabel: "Skill ID Override (optional)",
+    importOverrideIdPlaceholder: "Leave blank to infer from folder or .zip name",
+    importConfirmBtn: "Import Skill",
+    deleteTitle: "Delete Skill",
+    deleteConfirm:
+      "Delete managed skill \"{id}\" from Flock's library? Distributed symlinks for this skill will be cleaned up.",
+    adoptTitle: "Adopt & Take Over Skill — {id}",
+    adoptSourceLabel: "Choose Source of Truth",
+    adoptConflictTitle: "Content Hash Conflict Diff",
+    adoptPeersLabel: "Distribute Managed Skill To",
+    adoptTakeOverLabel: "Replace Original Directories With Flock Links",
+    adoptTakeOverHint:
+      "Checked harnesses will have their original skill directory/symlink stashed and replaced by Flock's central copy.",
+    adoptPreviewBtn: "Preview Dry-Run Diff",
+    adoptConfirmBtn: "Confirm Adopt & Take Over",
+    rollbackGlobalTitle: "Global Skills Rollback Preview",
+    rollbackSingleTitle: "Rollback Skill — {id}",
+    rollbackNoActions: "No stashed skill entries to roll back.",
+    rollbackConfirmBtn: "Confirm Rollback",
+    mutationPreviewActions: "Planned File Actions ({count})",
+    cancel: "Cancel",
+    close: "Close",
+    back: "Back",
+    validationIdRequired: "Skill ID is required",
+    validationContentRequired: "SKILL.md content cannot be empty",
+    validationPathRequired: "Source folder or .zip path is required",
+  },
 };
 
 const ZH_MESSAGES: Messages = {
@@ -932,6 +1343,16 @@ const ZH_MESSAGES: Messages = {
         nav: "接入管理",
         title: "Harness 接入",
         subtitle: "零侵入插件检测、配置预览与一键卸载",
+      },
+      mcp: {
+        nav: "MCP",
+        title: "MCP 统一网关",
+        subtitle: "全局 stdio / HTTP / SSE 网关、6 端授权矩阵与无损接管回滚",
+      },
+      skills: {
+        nav: "Skills",
+        title: "Skills 技能库",
+        subtitle: "集中式 SKILL.md 管理、6 端独立分发与冲突接管回滚",
       },
       activity: {
         nav: "状态与队列",
@@ -1433,6 +1854,215 @@ const ZH_MESSAGES: Messages = {
     sessiongraphDesc:
       "配置需要索引到 Flock 独立检索库的本机 AI 协作历史来源（只读扫描，零侵入）。",
     setupSourcesBtn: "配置同步源",
+  },
+  mcp: {
+    headerTitle: "MCP 统一网关与本机发现",
+    headerDesc:
+      "统一纳管全局 stdio / HTTP / SSE MCP 服务、按端精细授权，并支持无损接管与一键回滚。",
+    refreshScan: "刷新 / 扫描",
+    addMcp: "添加 MCP",
+    globalRollback: "全局一键回滚",
+    searchPlaceholder: "搜索已纳管或扫描发现的 MCP 服务...",
+    filterAll: "全部 ({count})",
+    filterManaged: "已纳管 ({count})",
+    filterUnmanaged: "待接管 ({count})",
+    kpiManaged: "已纳管服务",
+    kpiActive: "运行中 / 已缓存",
+    kpiTools: "已缓存工具数",
+    kpiDiscovered: "待接管分组",
+    managedHeading: "已纳管 MCP 网关 ({count})",
+    managedEmptyTitle: "暂无已纳管的 MCP 服务",
+    managedEmptyDesc:
+      "点击「添加 MCP」注册新服务，或从下方已发现列表中接管现有配置。",
+    discoveredHeading: "发现的未纳管 MCP ({count})",
+    discoveredEmptyTitle: "未发现未纳管的 MCP 配置",
+    discoveredEmptyDesc:
+      "本机各端 MCP 配置均已干净或已由 Flock 统一纳管。",
+    toolCount: "{count} 个工具",
+    toolCountSingular: "{count} 个工具",
+    toolsInspectorTooltip: "点击查看已缓存的工具列表与 JSON Schema",
+    peerAccessLabel: "6 端授权矩阵",
+    keepAliveLabel: "长驻保活",
+    keepAliveTooltip: "保持后台进程/连接常驻，不在空闲超时后自动回收",
+    refreshTools: "刷新工具",
+    disconnect: "断开连接",
+    edit: "编辑",
+    rollback: "一键回滚",
+    deleteBtn: "删除",
+    stashedBadge: "已暂存 {count} 端",
+    conflictBadge: "存在冲突",
+    lockedBadge: "已锁定",
+    readOnlyBadge: "只读来源",
+    adoptBtn: "接管纳管",
+    runtimeStatuses: {
+      running: "运行中",
+      connected: "已连接",
+      cached: "已缓存",
+      idle: "空闲",
+      stopped: "已停止",
+      error: "异常",
+      unindexed: "未索引",
+    },
+    lastUsedLabel: "最近调用：{time}",
+    toolsUpdatedLabel: "工具缓存：{time}",
+    kvTransport: "传输协议",
+    kvCommandUrl: "接入端点",
+    kvPeers: "授权终端",
+    kvStatus: "运行状态",
+    colServer: "MCP 服务",
+    colTransportStatus: "端点与运行状态",
+    colPeersMatrix: "6 端授权开关",
+    colActions: "操作",
+    formModalAddTitle: "添加托管 MCP 服务",
+    formModalEditTitle: "编辑 MCP 服务 — {id}",
+    tabForm: "表单配置",
+    tabRawJson: "原始 JSON",
+    serverIdLabel: "服务 ID",
+    serverIdPlaceholder: "例如 chrome-devtools、filesystem、github",
+    descriptionLabel: "描述信息（可选）",
+    descriptionPlaceholder: "简要说明该 MCP 服务提供的工具能力",
+    transportTypeLabel: "传输方式",
+    commandLabel: "启动命令 (command)",
+    commandPlaceholder: "例如 npx、uvx、node",
+    argsLabel: "启动参数（每行一个）",
+    argsPlaceholder: "-y\n@modelcontextprotocol/server-filesystem\n/path/to/dir",
+    cwdLabel: "工作目录（可选）",
+    cwdPlaceholder: "/path/to/workspace",
+    urlLabel: "服务 URL",
+    urlPlaceholder: "https://example.com/mcp",
+    envVarsLabel: "环境变量 (env)",
+    headersLabel: "请求头 (headers)",
+    addPairBtn: "添加一项",
+    keyPlaceholder: "键名",
+    valuePlaceholder: "键值",
+    idleTimeoutLabel: "空闲超时 (秒)",
+    callTimeoutLabel: "调用超时 (秒)",
+    rawJsonLabel: "服务配置 JSON",
+    rawJsonHint:
+      "支持完整请求体或标准 { \"command\", \"args\", \"env\" } / { \"url\", \"headers\" } / { \"mcpServers\": { ... } } 格式。",
+    rawJsonInvalid: "JSON 配置解析失败：{error}",
+    saveServerBtn: "保存服务",
+    savingBtn: "保存中...",
+    savedToast: "已保存 MCP 服务「{id}」",
+    deletedToast: "已删除 MCP 服务「{id}」",
+    refreshedToolsToast: "已刷新「{id}」的 {count} 个工具",
+    disconnectedToast: "已断开「{id}」的连接",
+    deleteTitle: "删除 MCP 服务",
+    deleteConfirm:
+      "确定从 Flock 托管网关中移除「{id}」吗？尚未回滚的原始端备份仍会保留。",
+    inspectorTitle: "工具与 Schema 检查器 — {id}",
+    inspectorSearchPlaceholder: "按工具名或描述筛选...",
+    inspectorEmptyTools: "暂无已缓存的工具，请点击「刷新工具」拉取最新列表。",
+    inspectorSelectTool: "在左侧选择一个工具即可查看其输入参数 Schema。",
+    inspectorInputSchema: "输入参数 Schema (JSON Schema)",
+    inspectorLoading: "正在加载 Schema...",
+    adoptTitle: "接管并纳管 MCP — {id}",
+    adoptSourceLabel: "选择基准配置来源 (Source of Truth)",
+    adoptConflictTitle: "跨端配置差异对比",
+    adoptPeersLabel: "在 Flock 网关中授权给",
+    adoptTakeOverLabel: "暂存并接管以下终端的原始配置",
+    adoptTakeOverHint:
+      "勾选的终端将先暂存原始 MCP 配置以便回滚，随后由 Flock 统一网关接管。",
+    adoptPreviewBtn: "Dry-Run 预览变更",
+    adoptConfirmBtn: "确认接管",
+    rollbackPreviewTitle: "Dry-Run 回滚预览",
+    rollbackGlobalTitle: "全局 MCP 回滚预览",
+    rollbackSingleTitle: "回滚 MCP — {id}",
+    rollbackNoActions: "当前没有可回滚的 MCP 暂存备份。",
+    rollbackConfirmBtn: "确认回滚",
+    mutationPreviewActions: "预计执行的文件操作 ({count})",
+    cancel: "取消",
+    close: "关闭",
+    back: "返回",
+    validationIdRequired: "请填写服务 ID",
+    validationCommandRequired: "stdio 模式必须填写启动命令",
+    validationUrlRequired: "HTTP/SSE 模式必须填写服务 URL",
+  },
+  skills: {
+    headerTitle: "集中式 Skills 技能库与发现",
+    headerDesc:
+      "统一编写或导入 SKILL.md 技能包，按 6 个终端独立分发开关，并支持冲突对比、无损接管与一键回滚。",
+    refreshScan: "刷新 / 扫描",
+    newSkill: "新建 Skill",
+    importSkill: "导入本地目录 / .zip",
+    globalRollback: "全局一键回滚",
+    searchPlaceholder: "搜索已纳管或扫描发现的 Skills...",
+    filterAll: "全部 ({count})",
+    filterManaged: "已纳管 ({count})",
+    filterUnmanaged: "待接管 ({count})",
+    kpiManaged: "已纳管技能",
+    kpiDistributed: "已分发终端链接",
+    kpiDiscovered: "待接管分组",
+    kpiConflicts: "内容冲突",
+    managedHeading: "已纳管 Skills 技能库 ({count})",
+    managedEmptyTitle: "暂无已纳管的 Skill",
+    managedEmptyDesc:
+      "点击「新建 Skill」编写 SKILL.md、导入本地目录 / .zip，或从下方接管已发现的 Skill。",
+    discoveredHeading: "发现的未纳管 Skills ({count})",
+    discoveredEmptyTitle: "未发现未纳管的 Skill",
+    discoveredEmptyDesc:
+      "各终端的技能目录均已干净或已由 Flock 统一纳管。",
+    fileCount: "{count} 个文件",
+    fileCountSingular: "{count} 个文件",
+    sourceOriginLabel: "来源：{origin}",
+    peerAccessLabel: "6 端独立分发开关",
+    opencodeClaudeAdvisory: "OpenCode 也会读取 ~/.claude/skills",
+    editSkillMd: "查看 / 编辑 SKILL.md",
+    rollback: "一键回滚",
+    deleteBtn: "删除",
+    stashedBadge: "已暂存 {count} 端",
+    conflictBadge: "哈希冲突",
+    lockedBadge: "已锁定",
+    readOnlyBadge: "只读来源",
+    symlinkBadge: "-> {target}",
+    hashLabel: "哈希: {hash}",
+    adoptBtn: "接管纳管",
+    colSkill: "Skill 技能",
+    colMeta: "文件与来源",
+    colPeersMatrix: "6 端分发矩阵",
+    colActions: "操作",
+    editorNewTitle: "新建 Skill",
+    editorEditTitle: "查看 / 编辑 SKILL.md — {id}",
+    skillIdLabel: "Skill ID",
+    skillIdPlaceholder: "例如 code-review、release-checklist",
+    skillMdLabel: "SKILL.md 内容",
+    skillMdPlaceholder: "---\nname: my-skill\ndescription: 何时触发该技能\n---\n\n# 执行指令\n",
+    loadingContent: "正在加载 SKILL.md...",
+    saveSkillBtn: "保存 Skill",
+    savingBtn: "保存中...",
+    savedToast: "已保存 Skill「{id}」",
+    importedToast: "已导入 Skill「{id}」",
+    deletedToast: "已删除 Skill「{id}」",
+    importModalTitle: "导入本地目录或 .zip 压缩包",
+    importPathLabel: "本地文件夹或 .zip 路径",
+    importPathPlaceholder: "/Users/you/skills/my-skill 或 ~/Downloads/my-skill.zip",
+    importPathHint: "目录内需包含 SKILL.md（或 .zip 内包含单层技能目录）。",
+    importOverrideIdLabel: "自定义 Skill ID（可选）",
+    importOverrideIdPlaceholder: "留空则自动使用目录名或压缩包名称",
+    importConfirmBtn: "导入 Skill",
+    deleteTitle: "删除 Skill",
+    deleteConfirm:
+      "确定从 Flock 技能库中删除「{id}」吗？该技能分发到各端的托管链接将被一并清理。",
+    adoptTitle: "接管并纳管 Skill — {id}",
+    adoptSourceLabel: "选择基准版本 (Source of Truth)",
+    adoptConflictTitle: "跨端内容哈希冲突详情",
+    adoptPeersLabel: "接管后分发给以下终端",
+    adoptTakeOverLabel: "暂存并接管以下终端的原始目录",
+    adoptTakeOverHint:
+      "勾选的终端将先备份原始目录或软链接，随后替换为 Flock 集中托管链接。",
+    adoptPreviewBtn: "Dry-Run 预览变更",
+    adoptConfirmBtn: "确认接管",
+    rollbackGlobalTitle: "全局 Skills 回滚预览",
+    rollbackSingleTitle: "回滚 Skill — {id}",
+    rollbackNoActions: "当前没有可回滚的 Skill 暂存备份。",
+    rollbackConfirmBtn: "确认回滚",
+    mutationPreviewActions: "预计执行的文件操作 ({count})",
+    cancel: "取消",
+    close: "关闭",
+    back: "返回",
+    validationIdRequired: "请填写 Skill ID",
+    validationContentRequired: "SKILL.md 内容不能为空",
+    validationPathRequired: "请填写本地文件夹或 .zip 路径",
   },
 };
 

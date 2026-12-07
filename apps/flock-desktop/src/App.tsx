@@ -16,8 +16,10 @@ import {
   PlayCircle,
   Plug,
   RefreshCw,
+  Server,
   Settings,
   ShieldAlert,
+  Sparkles,
   Users,
   WifiOff,
 } from "lucide-react";
@@ -35,11 +37,13 @@ import { fmt } from "./i18n";
 import { getHarnessMeta } from "./harnesses";
 import { ActivityView } from "./components/ActivityView";
 import { HarnessesView } from "./components/HarnessesView";
+import { McpHubView } from "./components/McpHubView";
 import { RoomsView } from "./components/RoomsView";
 import { RosterView } from "./components/RosterView";
 import { SessionGraphView } from "./components/SessionGraphView";
 import { SessionGraphWizard } from "./components/SessionGraphWizard";
 import { SettingsView } from "./components/SettingsView";
+import { SkillsView } from "./components/SkillsView";
 import { UiTooltip, UiTooltipProvider } from "./components/ui/Tooltip";
 import type {
   ApprovalBlockedPayload,
@@ -190,6 +194,8 @@ type NavTab =
   | "sessiongraph"
   | "roster"
   | "harnesses"
+  | "mcp"
+  | "skills"
   | "activity"
   | "settings";
 
@@ -198,6 +204,8 @@ const TAB_ORDER: NavTab[] = [
   "sessiongraph",
   "roster",
   "harnesses",
+  "mcp",
+  "skills",
   "activity",
   "settings",
 ];
@@ -1040,6 +1048,16 @@ export const App: React.FC = () => {
       icon: <Plug size={14} />,
     },
     {
+      id: "mcp",
+      label: t.app.tabs.mcp.nav,
+      icon: <Server size={14} />,
+    },
+    {
+      id: "skills",
+      label: t.app.tabs.skills.nav,
+      icon: <Sparkles size={14} />,
+    },
+    {
       id: "activity",
       label: t.app.tabs.activity.nav,
       icon: <Activity size={14} />,
@@ -1275,6 +1293,34 @@ export const App: React.FC = () => {
 
             <button
               ref={(el) => {
+                navItemRefs.current.mcp = el;
+              }}
+              type="button"
+              className={`nav-item ${activeTab === "mcp" ? "active" : ""}`}
+              onClick={() => switchTab("mcp")}
+            >
+              <span className="nav-item-left">
+                <Server size={15} />
+                {t.app.tabs.mcp.nav}
+              </span>
+            </button>
+
+            <button
+              ref={(el) => {
+                navItemRefs.current.skills = el;
+              }}
+              type="button"
+              className={`nav-item ${activeTab === "skills" ? "active" : ""}`}
+              onClick={() => switchTab("skills")}
+            >
+              <span className="nav-item-left">
+                <Sparkles size={15} />
+                {t.app.tabs.skills.nav}
+              </span>
+            </button>
+
+            <button
+              ref={(el) => {
                 navItemRefs.current.activity = el;
               }}
               type="button"
@@ -1423,6 +1469,14 @@ export const App: React.FC = () => {
                 onHarnessesUpdated={setHarnesses}
                 onSavePeer={handleSavePeer}
               />
+            )}
+
+            {activeTab === "mcp" && (
+              <McpHubView online={online} peerAvatars={peerAvatars} />
+            )}
+
+            {activeTab === "skills" && (
+              <SkillsView online={online} peerAvatars={peerAvatars} />
             )}
 
             {activeTab === "activity" && (

@@ -1,15 +1,30 @@
 import type {
+  AdoptMcpRequest,
+  AdoptSkillRequest,
   ApplyResult,
+  AssetMutationResult,
   ChatMessage,
   DeliveryRecord,
   DoctorReport,
   HarnessDetection,
   HarnessTarget,
   HealthResponse,
+  ImportSkillRequest,
+  ManagedMcpServer,
+  ManagedSkill,
+  McpDisconnectResponse,
+  McpOverviewResponse,
+  McpRefreshResponse,
+  McpToolsListRequest,
+  McpToolsListResponse,
+  McpToolsSchemaRequest,
+  McpToolsSchemaResponse,
   MessageSearchHit,
   MessageWorkRecordResponse,
   PeerProfile,
   PeerStatusSummary,
+  RollbackMcpRequest,
+  RollbackSkillRequest,
   Room,
   SendMessageRequest,
   SendMessageResponse,
@@ -21,8 +36,12 @@ import type {
   SessionGraphStatusResponse,
   SessionGraphSyncRequest,
   SessionRef,
+  SkillContentResponse,
+  SkillsOverviewResponse,
   StatusResponse,
   UpdateRoomRequest,
+  UpsertMcpServerRequest,
+  UpsertSkillRequest,
 } from "./types";
 
 let baseHttpUrl = "http://127.0.0.1:47200";
@@ -283,6 +302,95 @@ export const api = {
       body: JSON.stringify({ target, dry_run }),
     }),
   doctorHarnesses: () => request<DoctorReport>("/api/v1/harnesses/doctor"),
+
+  getMcpOverview: () => request<McpOverviewResponse>("/api/v1/mcp/overview"),
+  upsertMcpServer: (body: UpsertMcpServerRequest) =>
+    request<ManagedMcpServer>("/api/v1/mcp/servers", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  deleteMcpServer: (id: string) =>
+    request<{ deleted: boolean; id: string }>(
+      `/api/v1/mcp/servers/${encodeURIComponent(id)}`,
+      { method: "DELETE" }
+    ),
+  setMcpServerPeers: (id: string, enabled_peers: string[]) =>
+    request<ManagedMcpServer>(
+      `/api/v1/mcp/servers/${encodeURIComponent(id)}/peers`,
+      {
+        method: "PUT",
+        body: JSON.stringify({ enabled_peers }),
+      }
+    ),
+  refreshMcpServer: (id: string) =>
+    request<McpRefreshResponse>(
+      `/api/v1/mcp/servers/${encodeURIComponent(id)}/refresh`,
+      { method: "POST" }
+    ),
+  disconnectMcpServer: (id: string) =>
+    request<McpDisconnectResponse>(
+      `/api/v1/mcp/servers/${encodeURIComponent(id)}/disconnect`,
+      { method: "POST" }
+    ),
+  adoptMcp: (body: AdoptMcpRequest) =>
+    request<AssetMutationResult>("/api/v1/mcp/adopt", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  rollbackMcp: (body: RollbackMcpRequest) =>
+    request<AssetMutationResult>("/api/v1/mcp/rollback", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  listMcpTools: (body: McpToolsListRequest) =>
+    request<McpToolsListResponse>("/api/v1/mcp/tools/list", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  getMcpToolSchema: (body: McpToolsSchemaRequest) =>
+    request<McpToolsSchemaResponse>("/api/v1/mcp/tools/schema", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  getSkillsOverview: () => request<SkillsOverviewResponse>("/api/v1/skills/overview"),
+  getSkillContent: (id: string) =>
+    request<SkillContentResponse>(
+      `/api/v1/skills/${encodeURIComponent(id)}/content`
+    ),
+  upsertSkill: (body: UpsertSkillRequest) =>
+    request<ManagedSkill>("/api/v1/skills", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  importSkill: (body: ImportSkillRequest) =>
+    request<ManagedSkill>("/api/v1/skills/import", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  deleteSkill: (id: string) =>
+    request<{ deleted: boolean; id: string }>(
+      `/api/v1/skills/${encodeURIComponent(id)}`,
+      { method: "DELETE" }
+    ),
+  setSkillPeers: (id: string, enabled_peers: string[]) =>
+    request<ManagedSkill>(
+      `/api/v1/skills/${encodeURIComponent(id)}/peers`,
+      {
+        method: "PUT",
+        body: JSON.stringify({ enabled_peers }),
+      }
+    ),
+  adoptSkill: (body: AdoptSkillRequest) =>
+    request<AssetMutationResult>("/api/v1/skills/adopt", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  rollbackSkill: (body: RollbackSkillRequest) =>
+    request<AssetMutationResult>("/api/v1/skills/rollback", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
 };
 
 export function formatTimestamp(ts: number, locale?: string): string {
