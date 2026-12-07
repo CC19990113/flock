@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { Plus, Save, Shield, Trash2, Users } from "lucide-react";
+import { toast } from "sonner";
 import { usePreferences } from "../PreferencesContext";
 import {
   getHarnessLabel,
@@ -50,9 +51,6 @@ export const RosterView: React.FC<RosterViewProps> = ({
   const [newCap, setNewCap] = useState("");
   const [allowedCallers, setAllowedCallers] = useState<string[]>([]);
   const [saving, setSaving] = useState(false);
-  const [feedback, setFeedback] = useState<{ kind: "ok" | "err"; text: string } | null>(
-    null
-  );
 
   const resolveAvatarUrl = (peerId: string, kind: HarnessKind) => {
     if (!peerAvatars) return undefined;
@@ -91,11 +89,9 @@ export const RosterView: React.FC<RosterViewProps> = ({
           ? [...profile.permissions.allowed_callers]
           : []
       );
-      setFeedback(null);
     } else {
       setDraft(null);
       setAllowedCallers([]);
-      setFeedback(null);
     }
   }, [selectedId, peers, isNew]);
 
@@ -104,7 +100,6 @@ export const RosterView: React.FC<RosterViewProps> = ({
     setSelectedId("");
     setDraft(structuredClone(DEFAULT_NEW_PEER));
     setAllowedCallers([]);
-    setFeedback(null);
   };
 
   const selectExistingPeer = (id: string) => {
@@ -133,7 +128,6 @@ export const RosterView: React.FC<RosterViewProps> = ({
     e.preventDefault();
     if (!draft || !draft.id.trim()) return;
     setSaving(true);
-    setFeedback(null);
     try {
       const callers = Array.from(
         new Set(allowedCallers.map((s) => s.trim()).filter(Boolean))
@@ -154,15 +148,9 @@ export const RosterView: React.FC<RosterViewProps> = ({
       await onSavePeer(payload);
       setIsNew(false);
       setSelectedId(payload.id);
-      setFeedback({
-        kind: "ok",
-        text: fmt(t.roster.savedFeedback, { id: payload.id }),
-      });
+      toast.success(fmt(t.roster.savedFeedback, { id: payload.id }));
     } catch (err) {
-      setFeedback({
-        kind: "err",
-        text: err instanceof Error ? err.message : String(err),
-      });
+      toast.error(err instanceof Error ? err.message : String(err));
     } finally {
       setSaving(false);
     }
@@ -171,16 +159,12 @@ export const RosterView: React.FC<RosterViewProps> = ({
   const handleDelete = async () => {
     if (!draft || isNew) return;
     setSaving(true);
-    setFeedback(null);
     try {
       await onDeletePeer(draft.id);
       setDraft(null);
       setSelectedId("");
     } catch (err) {
-      setFeedback({
-        kind: "err",
-        text: err instanceof Error ? err.message : String(err),
-      });
+      toast.error(err instanceof Error ? err.message : String(err));
     } finally {
       setSaving(false);
     }
@@ -330,15 +314,6 @@ export const RosterView: React.FC<RosterViewProps> = ({
                   </button>
                 </div>
               </div>
-
-              {feedback && (
-                <div
-                  className={`pill ${feedback.kind === "ok" ? "green" : "red"}`}
-                  style={{ marginBottom: 12, padding: "6px 10px" }}
-                >
-                  {feedback.text}
-                </div>
-              )}
 
               <div className="form-grid">
                 <label className="field">

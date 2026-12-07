@@ -9,6 +9,7 @@ import {
   Stethoscope,
   X,
 } from "lucide-react";
+import { toast } from "sonner";
 import { api } from "../api";
 import {
   getHarnessLabel,
@@ -44,13 +45,10 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
   const [doctor, setDoctor] = useState<DoctorReport | null>(null);
   const [loading, setLoading] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
   const [preview, setPreview] = useState<{
     mode: "apply" | "rollback";
     result: ApplyResult;
   } | null>(null);
-  const [restartPrompt, setRestartPrompt] = useState<string | null>(null);
-  const [lastActionMsg, setLastActionMsg] = useState<{ id: number; text: string } | null>(null);
   const [showUndetected, setShowUndetected] = useState(false);
   const detectedHarnesses = harnesses.filter((h) => h.installed || h.applied);
   const hasUnappliedDetected = detectedHarnesses.some((h) => !h.applied);
@@ -58,21 +56,14 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
   const hiddenCount = harnesses.length - detectedHarnesses.length;
   const visibleHarnesses = showUndetected ? harnesses : detectedHarnesses;
 
-  useEffect(() => {
-    if (!lastActionMsg) return;
-    const timer = window.setTimeout(() => setLastActionMsg(null), 4000);
-    return () => window.clearTimeout(timer);
-  }, [lastActionMsg]);
-
   const loadHarnesses = async () => {
     setLoading(true);
-    setError(null);
     try {
       const list = await api.listHarnesses();
       setHarnesses(list);
       onHarnessesUpdated?.(list);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      toast.error(err instanceof Error ? err.message : String(err));
     } finally {
       setLoading(false);
     }
@@ -89,7 +80,6 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
     mode: "apply" | "rollback"
   ) => {
     setBusyAction(`${mode}:dry:${target}`);
-    setError(null);
     try {
       const result =
         mode === "apply"
@@ -97,7 +87,7 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
           : await api.rollbackHarness(target, true);
       setPreview({ mode, result });
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      toast.error(err instanceof Error ? err.message : String(err));
     } finally {
       setBusyAction(null);
     }
@@ -108,20 +98,22 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
     mode: "apply" | "rollback"
   ) => {
     setBusyAction(`${mode}:exec:${target}`);
-    setError(null);
     try {
       const result =
         mode === "apply"
           ? await api.applyHarness(target, false)
           : await api.rollbackHarness(target, false);
       setPreview(null);
-      setLastActionMsg({ id: Date.now(), text: result.message });
+      toast.success(result.message);
       if (result.needs_restart) {
-        setRestartPrompt(getHarnessRestartNotice(t, target));
+        toast.warning(t.harnesses.restartRequired, {
+          description: getHarnessRestartNotice(t, target),
+          duration: 7000,
+        });
       }
       await loadHarnesses();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      toast.error(err instanceof Error ? err.message : String(err));
     } finally {
       setBusyAction(null);
     }
@@ -129,12 +121,11 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
 
   const handleDoctor = async () => {
     setBusyAction("doctor");
-    setError(null);
     try {
       const report = await api.doctorHarnesses();
       setDoctor(report);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      toast.error(err instanceof Error ? err.message : String(err));
     } finally {
       setBusyAction(null);
     }
@@ -222,63 +213,6 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
           </button>
         </div>
       </div>
-
-      {restartPrompt && (
-        <div
-          className="card"
-          style={{
-            borderColor: "var(--amber)",
-            background: "var(--amber-soft)",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 12,
-          }}
-        >
-          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            <AlertCircle size={17} />
-            <div>
-              <div style={{ fontWeight: 650 }}>{t.harnesses.restartRequired}</div>
-              <div style={{ fontSize: "var(--text-base)" }}>{restartPrompt}</div>
-            </div>
-          </div>
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => setRestartPrompt(null)}
-          >
-            {t.harnesses.dismiss}
-          </button>
-        </div>
-      )}
-
-      {lastActionMsg && (
-        <div
-          className="card"
-          style={{
-            borderColor: "var(--green)",
-            background: "var(--green-soft)",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-          }}
-        >
-          <span>{lastActionMsg.text}</span>
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => setLastActionMsg(null)}
-          >
-            {t.harnesses.dismiss}
-          </button>
-        </div>
-      )}
-
-      {error && (
-        <div className="card" style={{ borderColor: "var(--red)", color: "var(--red)" }}>
-          {error}
-        </div>
-      )}
 
       {/* Detected Harnesses Grid */}
       {!loading && visibleHarnesses.length === 0 ? (

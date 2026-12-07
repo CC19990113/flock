@@ -20,6 +20,7 @@ import {
   Users,
   WifiOff,
 } from "lucide-react";
+import { Toaster } from "sonner";
 import {
   api,
   formatUptime,
@@ -200,7 +201,7 @@ const TAB_ORDER: NavTab[] = [
 ];
 
 export const App: React.FC = () => {
-  const { t } = usePreferences();
+  const { t, resolvedTheme } = usePreferences();
   const [activeTab, setActiveTab] = useState<NavTab>("rooms");
   const [tabDirection, setTabDirection] = useState<"down" | "up">("down");
   const navRailRef = useRef<HTMLDivElement | null>(null);
@@ -1193,6 +1194,19 @@ export const App: React.FC = () => {
         onOpenSearch={handleOpenSearchFromWizard}
         onSyncStarted={() => {
           setSgSyncing(true);
+        }}
+      />
+      <Toaster
+        position="bottom-right"
+        theme={resolvedTheme}
+        richColors
+        closeButton
+        duration={3500}
+        toastOptions={{
+          style: {
+            fontFamily: "var(--font-sans)",
+            fontSize: "var(--text-base)",
+          },
         }}
       />
     </div>
