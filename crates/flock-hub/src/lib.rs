@@ -141,6 +141,14 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         .route("/api/v1/skills/adopt", post(routes::skill_adopt))
         .route("/api/v1/skills/rollback", post(routes::skill_rollback))
         .route(
+            "/api/v1/assets/sources",
+            get(routes::assets_list_sources).post(routes::assets_add_source),
+        )
+        .route(
+            "/api/v1/assets/sources/{kind}/{id}",
+            axum::routing::delete(routes::assets_remove_source),
+        )
+        .route(
             "/api/v1/adapters/antigravity/register-env",
             post(routes::register_antigravity_env),
         )

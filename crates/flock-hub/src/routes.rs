@@ -8,11 +8,12 @@ use axum::{
     Json,
 };
 use flock_assets::{
-    adopt_mcp, adopt_skill, create_or_update_skill, delete_managed_mcp, delete_skill,
-    import_skill_from_path, load_mcp_cache, load_mcp_library, load_skill_library,
-    read_skill_content, rollback_mcp, rollback_skill, scan_unmanaged_mcps, scan_unmanaged_skills,
-    set_mcp_peers, set_skill_peers, upsert_managed_mcp, AdoptMcpRequest, AdoptSkillRequest,
-    AssetMutationResult, ManagedMcpServer, ManagedSkill, McpServerView, McpTransport,
+    add_custom_source, adopt_mcp, adopt_skill, create_or_update_skill, delete_managed_mcp,
+    delete_skill, import_skill_from_path, list_external_sources, load_mcp_cache, load_mcp_library,
+    load_skill_library, read_skill_content, remove_custom_source, rollback_mcp, rollback_skill,
+    scan_unmanaged_mcps, scan_unmanaged_skills, set_mcp_peers, set_skill_peers,
+    upsert_managed_mcp, AdoptMcpRequest, AdoptSkillRequest, AssetMutationResult,
+    CustomAssetSource, ManagedMcpServer, ManagedSkill, McpServerView, McpTransport,
     RollbackMcpRequest, RollbackSkillRequest,
 };
 use flock_core::{
@@ -1075,4 +1076,49 @@ pub async fn skill_rollback(
         .await
         .map_err(|e| FlockError::Internal(format!("rollback skill task failed: {e}")))??;
     Ok(Json(res))
+}
+
+pub async fn assets_list_sources(State(state): State<Arc<HubState>>) -> ApiResult<Value> {
+    let paths = state.asset_paths.clone();
+    let sources = tokio::task::spawn_blocking(move || list_external_sources(&paths))
+        .await
+        .map_err(|e| FlockError::Internal(format!("list asset sources task failed: {e}")))??;
+    Ok(Json(json!({ "sources": sources })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AddAssetSourceBody {
+    pub kind: String,
+    pub label: String,
+    pub path: String,
+}
+
+pub async fn assets_add_source(
+    State(state): State<Arc<HubState>>,
+    Json(body): Json<AddAssetSourceBody>,
+) -> ApiResult<CustomAssetSource> {
+    let paths = state.asset_paths.clone();
+    let saved = tokio::task::spawn_blocking(move || {
+        add_custom_source(&paths, &body.kind, &body.label, &body.path)
+    })
+    .await
+    .map_err(|e| FlockError::Internal(format!("add asset source task failed: {e}")))??;
+    Ok(Json(saved))
+}
+
+pub async fn assets_remove_source(
+    Path((kind, id)): Path<(String, String)>,
+    State(state): State<Arc<HubState>>,
+) -> ApiResult<Value> {
+    let paths = state.asset_paths.clone();
+    let id_clone = id.clone();
+    let kind_clone = kind.clone();
+    let deleted =
+        tokio::task::spawn_blocking(move || remove_custom_source(&paths, &kind_clone, &id_clone))
+            .await
+            .map_err(|e| FlockError::Internal(format!("remove asset source task failed: {e}")))??;
+    if !deleted {
+        return Err(FlockError::NotFound(format!("custom {kind} source `{id}` not found")).into());
+    }
+    Ok(Json(json!({ "deleted": true, "kind": kind, "id": id })))
 }

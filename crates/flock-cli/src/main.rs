@@ -311,6 +311,16 @@ enum McpAction {
         #[arg(long)]
         args: Option<String>,
     },
+    /// List auto-detected external & custom MCP scan sources
+    Sources,
+    /// Add a custom read-only MCP config file to scan
+    AddSource {
+        path: String,
+        #[arg(long)]
+        label: String,
+    },
+    /// Remove a custom MCP scan source by ID
+    RemoveSource { id: String },
 }
 
 #[derive(Subcommand)]
@@ -358,6 +368,16 @@ enum SkillAction {
         #[arg(long)]
         peers: Option<String>,
     },
+    /// List auto-detected external & custom Skill scan sources
+    Sources,
+    /// Add a custom read-only Skill directory to scan
+    AddSource {
+        path: String,
+        #[arg(long)]
+        label: String,
+    },
+    /// Remove a custom Skill scan source by ID
+    RemoveSource { id: String },
 }
 
 struct RotatingState {
@@ -1443,7 +1463,95 @@ async fn run_mcp(
             });
             Ok(())
         }
+        McpAction::Sources => run_list_sources("mcp", client, base_url, as_json).await,
+        McpAction::AddSource { path, label } => {
+            run_add_source("mcp", &label, &path, client, base_url, as_json).await
+        }
+        McpAction::RemoveSource { id } => {
+            run_remove_source("mcp", &id, client, base_url, as_json).await
+        }
     }
+}
+
+async fn run_list_sources(
+    kind: &str,
+    client: &reqwest::Client,
+    base_url: &str,
+    as_json: bool,
+) -> Result<()> {
+    let v = get_json(client, &format!("{base_url}/api/v1/assets/sources")).await?;
+    let filtered: Vec<Value> = v["sources"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter(|s| s["kind"].as_str() == Some(kind))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let out = json!({ "sources": filtered });
+    print_output(&out, as_json, |res| {
+        let items = res["sources"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        if items.is_empty() {
+            println!("No external {kind} sources configured or detected.");
+            return;
+        }
+        for s in items {
+            let custom = if s["custom"].as_bool().unwrap_or(false) {
+                " [custom]"
+            } else {
+                " [auto]"
+            };
+            println!(
+                "{:<22} {:<20}{} {}",
+                s["id"].as_str().unwrap_or(""),
+                s["label"].as_str().unwrap_or(""),
+                custom,
+                s["path"].as_str().unwrap_or("")
+            );
+        }
+    });
+    Ok(())
+}
+
+async fn run_add_source(
+    kind: &str,
+    label: &str,
+    path: &str,
+    client: &reqwest::Client,
+    base_url: &str,
+    as_json: bool,
+) -> Result<()> {
+    let payload = json!({ "kind": kind, "label": label, "path": path });
+    let v = post_json(client, &format!("{base_url}/api/v1/assets/sources"), &payload).await?;
+    print_output(&v, as_json, |s| {
+        println!(
+            "Added custom {kind} source `{}` ({}) -> {}",
+            s["id"].as_str().unwrap_or(""),
+            s["label"].as_str().unwrap_or(""),
+            s["path"].as_str().unwrap_or("")
+        );
+    });
+    Ok(())
+}
+
+async fn run_remove_source(
+    kind: &str,
+    id: &str,
+    client: &reqwest::Client,
+    base_url: &str,
+    as_json: bool,
+) -> Result<()> {
+    let url = format!(
+        "{base_url}/api/v1/assets/sources/{}/{}",
+        urlencoding_simple(kind),
+        urlencoding_simple(id)
+    );
+    let v = send_json::<Value>(client, reqwest::Method::DELETE, &url, None).await?;
+    print_output(&v, as_json, |_| {
+        println!("Removed custom {kind} source `{id}`.");
+    });
+    Ok(())
 }
 
 async fn run_skill(
@@ -1594,6 +1702,13 @@ async fn run_skill(
                 );
             });
             Ok(())
+        }
+        SkillAction::Sources => run_list_sources("skill", client, base_url, as_json).await,
+        SkillAction::AddSource { path, label } => {
+            run_add_source("skill", &label, &path, client, base_url, as_json).await
+        }
+        SkillAction::RemoveSource { id } => {
+            run_remove_source("skill", &id, client, base_url, as_json).await
         }
     }
 }
@@ -1916,6 +2031,36 @@ mod tests {
             "--disable",
         ])
         .is_err());
+
+        assert!(matches!(
+            Cli::try_parse_from(["flock", "mcp", "sources"]).unwrap().command,
+            Commands::Mcp {
+                action: McpAction::Sources
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "flock",
+                "mcp",
+                "add-source",
+                "/tmp/mcp.json",
+                "--label",
+                "MyTool"
+            ])
+            .unwrap()
+            .command,
+            Commands::Mcp {
+                action: McpAction::AddSource { .. }
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["flock", "skill", "remove-source", "mytool"])
+                .unwrap()
+                .command,
+            Commands::Skill {
+                action: SkillAction::RemoveSource { .. }
+            }
+        ));
 
         let refresh = Cli::try_parse_from(["flock", "mcp", "refresh", "github"]).unwrap();
         match refresh.command {

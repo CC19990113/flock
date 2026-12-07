@@ -4148,4 +4148,48 @@ async fn test_skills_rest_crud_and_peer_toggles() {
         .await
         .unwrap();
     assert_eq!(deleted.status().as_u16(), 200);
+
+    // Custom external source REST CRUD
+    let ext_file = _dir.path().join("ext-mcp.json");
+    std::fs::write(
+        &ext_file,
+        r#"{"mcpServers":{"ext-demo":{"url":"http://127.0.0.1:4111/mcp"}}}"#,
+    )
+    .unwrap();
+    let added = http
+        .post(format!("{base}/api/v1/assets/sources"))
+        .json(&json!({
+            "kind": "mcp",
+            "label": "Ext Demo",
+            "path": ext_file.display().to_string(),
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(added.status().as_u16(), 200);
+    let added_json: Value = added.json().await.unwrap();
+    let src_id = added_json["id"].as_str().unwrap();
+
+    let sources_list: Value = http
+        .get(format!("{base}/api/v1/assets/sources"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        sources_list["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == src_id && s["custom"] == true)
+    );
+
+    let removed_src = http
+        .delete(format!("{base}/api/v1/assets/sources/mcp/{src_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(removed_src.status().as_u16(), 200);
 }
