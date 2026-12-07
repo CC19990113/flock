@@ -130,6 +130,16 @@ enum Commands {
         #[arg(long, default_value_t = 300)]
         timeout: u64,
     },
+    /// Manage Flock unified MCP gateway servers and tools
+    Mcp {
+        #[command(subcommand)]
+        action: McpAction,
+    },
+    /// Manage Flock canonical skills and harness symlinks
+    Skill {
+        #[command(subcommand)]
+        action: SkillAction,
+    },
 }
 
 #[derive(Subcommand)]
@@ -252,6 +262,101 @@ enum AgyAction {
         csrf_token: String,
         #[arg(long, env = "ANTIGRAVITY_PROJECT_ID")]
         project_id: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum McpAction {
+    /// List managed MCP servers
+    List,
+    /// Scan harness configs for unmanaged MCP servers
+    Scan,
+    /// Adopt an unmanaged MCP server from a harness into Flock's library
+    Adopt {
+        id: String,
+        #[arg(long)]
+        from: String,
+        /// Comma-separated list of enabled peers
+        #[arg(long)]
+        peers: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Roll back adopted MCP server(s) to original harness configs
+    Rollback {
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        harness: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Enable or disable a peer's access to a managed MCP server
+    Toggle {
+        id: String,
+        #[arg(long)]
+        peer: String,
+        #[arg(long, conflicts_with = "disable")]
+        enable: bool,
+        #[arg(long, conflicts_with = "enable")]
+        disable: bool,
+    },
+    /// Refresh cached tool definitions for a managed MCP server
+    Refresh { id: String },
+    /// Call a tool on a managed MCP server through the Flock gateway
+    Call {
+        server: String,
+        tool: String,
+        /// JSON arguments string (defaults to {})
+        #[arg(long)]
+        args: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum SkillAction {
+    /// List managed Flock skills
+    List,
+    /// Scan harness skill directories for unmanaged skills
+    Scan,
+    /// Adopt an unmanaged skill from a harness into Flock's canonical skill store
+    Adopt {
+        id: String,
+        #[arg(long)]
+        from: String,
+        /// Comma-separated list of enabled peers
+        #[arg(long)]
+        peers: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Roll back adopted skill(s) to original harness directories/symlinks
+    Rollback {
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        harness: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Enable or disable a peer's symlink access to a managed skill
+    Toggle {
+        id: String,
+        #[arg(long)]
+        peer: String,
+        #[arg(long, conflicts_with = "disable")]
+        enable: bool,
+        #[arg(long, conflicts_with = "enable")]
+        disable: bool,
+    },
+    /// Import a local skill folder or SKILL.md file into Flock's canonical skill store
+    Import {
+        path: String,
+        #[arg(long)]
+        id: Option<String>,
+        /// Comma-separated list of enabled peers
+        #[arg(long)]
+        peers: Option<String>,
     },
 }
 
@@ -788,6 +893,8 @@ async fn main() -> Result<()> {
             });
             Ok(())
         }
+        Commands::Mcp { action } => run_mcp(action, &client, &base_url, cli.json).await,
+        Commands::Skill { action } => run_skill(action, &client, &base_url, cli.json).await,
     }
 }
 
@@ -814,6 +921,7 @@ async fn run_daemon(addr_override: Option<String>) -> Result<()> {
     let store = FlockStore::open(&home).context("failed to open flock SQLite store")?;
     let state = flock_hub::HubState::for_daemon(store, Some(token));
     state.spawn_background_index();
+    state.mcp_hub.spawn_idle_reaper();
 
     let addr = addr_override.unwrap_or_else(flock_addr);
     let listener = TcpListener::bind(&addr)
@@ -1077,12 +1185,434 @@ fn build_launchd_plist(
     )
 }
 
-async fn get_json(client: &reqwest::Client, url: &str) -> Result<Value> {
-    let resp = client
-        .get(url)
+fn parse_peers_csv(peers: Option<&str>) -> Vec<String> {
+    let mut set = std::collections::BTreeSet::new();
+    if let Some(raw) = peers {
+        for part in raw.split(',') {
+            let trimmed = part.trim().to_ascii_lowercase();
+            if !trimmed.is_empty() {
+                set.insert(trimmed);
+            }
+        }
+    }
+    set.into_iter().collect()
+}
+
+fn compute_toggled_peers(
+    current: &[String],
+    peer: &str,
+    enable: bool,
+    disable: bool,
+) -> Result<Vec<String>> {
+    anyhow::ensure!(
+        enable ^ disable,
+        "specify exactly one of --enable or --disable"
+    );
+    let normalized = peer.trim().to_ascii_lowercase();
+    anyhow::ensure!(!normalized.is_empty(), "--peer cannot be empty");
+    let mut set: std::collections::BTreeSet<String> = current
+        .iter()
+        .map(|p| p.trim().to_ascii_lowercase())
+        .filter(|p| !p.is_empty())
+        .collect();
+    if enable {
+        set.insert(normalized);
+    } else {
+        set.remove(&normalized);
+    }
+    Ok(set.into_iter().collect())
+}
+
+fn format_peers_list(val: &Value) -> String {
+    let peers: Vec<&str> = val
+        .as_array()
+        .map(|arr| arr.iter().filter_map(|p| p.as_str()).collect())
+        .unwrap_or_default();
+    if peers.is_empty() {
+        "none".to_string()
+    } else {
+        peers.join(",")
+    }
+}
+
+fn print_asset_mutation_result(val: &Value, as_json: bool) {
+    print_output(val, as_json, |v| {
+        let dry_run = v["dry_run"].as_bool().unwrap_or(false);
+        let msg = v["message"].as_str().unwrap_or("");
+        println!("{msg} (dry_run={dry_run})");
+        if let Some(actions) = v["actions"].as_array() {
+            for a in actions {
+                println!(
+                    "  [{}] ({}) {}: {}",
+                    a["action"].as_str().unwrap_or(""),
+                    a["harness"].as_str().unwrap_or(""),
+                    a["path"].as_str().unwrap_or(""),
+                    a["summary"].as_str().unwrap_or("")
+                );
+                if let Some(diff) = a["diff_preview"].as_str().filter(|s| !s.is_empty()) {
+                    println!("{diff}");
+                }
+            }
+        }
+    });
+}
+
+async fn run_mcp(
+    action: McpAction,
+    client: &reqwest::Client,
+    base_url: &str,
+    as_json: bool,
+) -> Result<()> {
+    match action {
+        McpAction::List => {
+            let v = get_json(client, &format!("{base_url}/api/v1/mcp/overview")).await?;
+            print_output(&v["managed"], as_json, |managed| {
+                let Some(arr) = managed.as_array().filter(|a| !a.is_empty()) else {
+                    println!("No managed MCP servers.");
+                    return;
+                };
+                for view in arr {
+                    let srv = &view["server"];
+                    let kind = srv["transport"]["type"].as_str().unwrap_or("");
+                    let target = srv["transport"]["command"]
+                        .as_str()
+                        .or_else(|| srv["transport"]["url"].as_str())
+                        .unwrap_or("");
+                    println!(
+                        "{:<20} [{:<5}] status={:<9} tools={:<3} peers={} | {}",
+                        srv["id"].as_str().unwrap_or(""),
+                        kind,
+                        view["runtime_status"].as_str().unwrap_or(""),
+                        view["tool_count"].as_u64().unwrap_or(0),
+                        format_peers_list(&srv["enabled_peers"]),
+                        target
+                    );
+                }
+            });
+            Ok(())
+        }
+        McpAction::Scan => {
+            let v = get_json(client, &format!("{base_url}/api/v1/mcp/overview")).await?;
+            print_output(&v["discovered"], as_json, |discovered| {
+                let Some(arr) = discovered.as_array().filter(|a| !a.is_empty()) else {
+                    println!("No unmanaged MCP servers discovered.");
+                    return;
+                };
+                for grp in arr {
+                    let locked = if grp["locked"].as_bool().unwrap_or(false) {
+                        " [locked]"
+                    } else {
+                        ""
+                    };
+                    let conflict = if grp["has_conflict"].as_bool().unwrap_or(false) {
+                        " [conflict]"
+                    } else {
+                        ""
+                    };
+                    let harnesses: Vec<&str> = grp["instances"]
+                        .as_array()
+                        .map(|insts| {
+                            insts
+                                .iter()
+                                .filter_map(|i| i["harness"].as_str())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    println!(
+                        "{:<20} harnesses=[{}]{}{}",
+                        grp["id"].as_str().unwrap_or(""),
+                        harnesses.join(", "),
+                        conflict,
+                        locked
+                    );
+                }
+            });
+            Ok(())
+        }
+        McpAction::Adopt {
+            id,
+            from,
+            peers,
+            dry_run,
+        } => {
+            let payload = json!({
+                "server_id": id,
+                "source_harness": from,
+                "enabled_peers": parse_peers_csv(peers.as_deref()),
+                "dry_run": dry_run,
+            });
+            let v = post_json(client, &format!("{base_url}/api/v1/mcp/adopt"), &payload).await?;
+            print_asset_mutation_result(&v, as_json);
+            Ok(())
+        }
+        McpAction::Rollback {
+            id,
+            harness,
+            dry_run,
+        } => {
+            let payload = json!({
+                "server_id": id,
+                "harness": harness,
+                "dry_run": dry_run,
+            });
+            let v = post_json(client, &format!("{base_url}/api/v1/mcp/rollback"), &payload).await?;
+            print_asset_mutation_result(&v, as_json);
+            Ok(())
+        }
+        McpAction::Toggle {
+            id,
+            peer,
+            enable,
+            disable,
+        } => {
+            let overview = get_json(client, &format!("{base_url}/api/v1/mcp/overview")).await?;
+            let current: Vec<String> = overview["managed"]
+                .as_array()
+                .and_then(|arr| {
+                    arr.iter()
+                        .find(|view| view["server"]["id"].as_str() == Some(id.as_str()))
+                })
+                .ok_or_else(|| anyhow::anyhow!("managed MCP server `{id}` not found"))?
+                ["server"]["enabled_peers"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|p| p.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let updated = compute_toggled_peers(&current, &peer, enable, disable)?;
+            let url = format!(
+                "{base_url}/api/v1/mcp/servers/{}/peers",
+                urlencoding_simple(&id)
+            );
+            let v = put_json(client, &url, &json!({ "enabled_peers": updated })).await?;
+            print_output(&v, as_json, |srv| {
+                println!(
+                    "MCP `{}` enabled_peers: {}",
+                    srv["id"].as_str().unwrap_or(&id),
+                    format_peers_list(&srv["enabled_peers"])
+                );
+            });
+            Ok(())
+        }
+        McpAction::Refresh { id } => {
+            let url = format!(
+                "{base_url}/api/v1/mcp/servers/{}/refresh",
+                urlencoding_simple(&id)
+            );
+            let v = post_json(client, &url, &json!({})).await?;
+            print_output(&v, as_json, |res| {
+                let tools = res["tools"].as_array().map_or(0, |a| a.len());
+                println!(
+                    "Refreshed MCP `{}` ({tools} tools):",
+                    res["server"].as_str().unwrap_or(&id)
+                );
+                if let Some(arr) = res["tools"].as_array() {
+                    for t in arr {
+                        let desc = t["description"].as_str().unwrap_or("");
+                        println!("  - {}: {desc}", t["name"].as_str().unwrap_or(""));
+                    }
+                }
+            });
+            Ok(())
+        }
+        McpAction::Call { server, tool, args } => {
+            let arguments: Value = match args {
+                Some(raw) => serde_json::from_str(&raw).context("invalid JSON for --args")?,
+                None => json!({}),
+            };
+            let payload = json!({
+                "server": server,
+                "tool": tool,
+                "arguments": arguments,
+            });
+            let v = post_json(client, &format!("{base_url}/api/v1/mcp/tools/call"), &payload).await?;
+            print_output(&v, as_json, |res| {
+                if let Some(content) = res["content"].as_array() {
+                    for item in content {
+                        if let Some(text) = item["text"].as_str() {
+                            println!("{text}");
+                        } else {
+                            println!("{}", serde_json::to_string_pretty(item).unwrap_or_default());
+                        }
+                    }
+                } else {
+                    println!("{}", serde_json::to_string_pretty(res).unwrap_or_default());
+                }
+            });
+            Ok(())
+        }
+    }
+}
+
+async fn run_skill(
+    action: SkillAction,
+    client: &reqwest::Client,
+    base_url: &str,
+    as_json: bool,
+) -> Result<()> {
+    match action {
+        SkillAction::List => {
+            let v = get_json(client, &format!("{base_url}/api/v1/skills/overview")).await?;
+            print_output(&v["managed"], as_json, |managed| {
+                let Some(arr) = managed.as_array().filter(|a| !a.is_empty()) else {
+                    println!("No managed skills.");
+                    return;
+                };
+                for sk in arr {
+                    println!(
+                        "{:<24} files={:<3} peers={} | {}",
+                        sk["id"].as_str().unwrap_or(""),
+                        sk["file_count"].as_u64().unwrap_or(0),
+                        format_peers_list(&sk["enabled_peers"]),
+                        sk["description"].as_str().unwrap_or("")
+                    );
+                }
+            });
+            Ok(())
+        }
+        SkillAction::Scan => {
+            let v = get_json(client, &format!("{base_url}/api/v1/skills/overview")).await?;
+            print_output(&v["discovered"], as_json, |discovered| {
+                let Some(arr) = discovered.as_array().filter(|a| !a.is_empty()) else {
+                    println!("No unmanaged skills discovered.");
+                    return;
+                };
+                for grp in arr {
+                    let locked = if grp["locked"].as_bool().unwrap_or(false) {
+                        " [locked]"
+                    } else {
+                        ""
+                    };
+                    let conflict = if grp["has_conflict"].as_bool().unwrap_or(false) {
+                        " [conflict]"
+                    } else {
+                        ""
+                    };
+                    let harnesses: Vec<&str> = grp["instances"]
+                        .as_array()
+                        .map(|insts| {
+                            insts
+                                .iter()
+                                .filter_map(|i| i["harness"].as_str())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    println!(
+                        "{:<24} harnesses=[{}]{}{}",
+                        grp["id"].as_str().unwrap_or(""),
+                        harnesses.join(", "),
+                        conflict,
+                        locked
+                    );
+                }
+            });
+            Ok(())
+        }
+        SkillAction::Adopt {
+            id,
+            from,
+            peers,
+            dry_run,
+        } => {
+            let payload = json!({
+                "skill_id": id,
+                "source_harness": from,
+                "enabled_peers": parse_peers_csv(peers.as_deref()),
+                "dry_run": dry_run,
+            });
+            let v = post_json(client, &format!("{base_url}/api/v1/skills/adopt"), &payload).await?;
+            print_asset_mutation_result(&v, as_json);
+            Ok(())
+        }
+        SkillAction::Rollback {
+            id,
+            harness,
+            dry_run,
+        } => {
+            let payload = json!({
+                "skill_id": id,
+                "harness": harness,
+                "dry_run": dry_run,
+            });
+            let v =
+                post_json(client, &format!("{base_url}/api/v1/skills/rollback"), &payload).await?;
+            print_asset_mutation_result(&v, as_json);
+            Ok(())
+        }
+        SkillAction::Toggle {
+            id,
+            peer,
+            enable,
+            disable,
+        } => {
+            let overview = get_json(client, &format!("{base_url}/api/v1/skills/overview")).await?;
+            let current: Vec<String> = overview["managed"]
+                .as_array()
+                .and_then(|arr| {
+                    arr.iter()
+                        .find(|sk| sk["id"].as_str() == Some(id.as_str()))
+                })
+                .ok_or_else(|| anyhow::anyhow!("managed skill `{id}` not found"))?
+                ["enabled_peers"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|p| p.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let updated = compute_toggled_peers(&current, &peer, enable, disable)?;
+            let url = format!(
+                "{base_url}/api/v1/skills/{}/peers",
+                urlencoding_simple(&id)
+            );
+            let v = put_json(client, &url, &json!({ "enabled_peers": updated })).await?;
+            print_output(&v, as_json, |sk| {
+                println!(
+                    "Skill `{}` enabled_peers: {}",
+                    sk["id"].as_str().unwrap_or(&id),
+                    format_peers_list(&sk["enabled_peers"])
+                );
+            });
+            Ok(())
+        }
+        SkillAction::Import { path, id, peers } => {
+            let payload = json!({
+                "source_path": path,
+                "id": id,
+                "enabled_peers": parse_peers_csv(peers.as_deref()),
+            });
+            let v = post_json(client, &format!("{base_url}/api/v1/skills/import"), &payload).await?;
+            print_output(&v, as_json, |sk| {
+                println!(
+                    "Imported skill `{}` (files={}, peers={})",
+                    sk["id"].as_str().unwrap_or(""),
+                    sk["file_count"].as_u64().unwrap_or(0),
+                    format_peers_list(&sk["enabled_peers"])
+                );
+            });
+            Ok(())
+        }
+    }
+}
+
+async fn send_json<T: serde::Serialize + ?Sized>(
+    client: &reqwest::Client,
+    method: reqwest::Method,
+    url: &str,
+    payload: Option<&T>,
+) -> Result<Value> {
+    let label = format!("{method} {url}");
+    let mut req = client.request(method, url);
+    if let Some(body) = payload {
+        req = req.json(body);
+    }
+    let resp = req
         .send()
         .await
-        .with_context(|| format!("request failed: GET {url}"))?;
+        .with_context(|| format!("request failed: {label}"))?;
     let status = resp.status();
     let body: Value = resp.json().await.unwrap_or(Value::Null);
     if !status.is_success() {
@@ -1092,24 +1622,24 @@ async fn get_json(client: &reqwest::Client, url: &str) -> Result<Value> {
     Ok(body)
 }
 
+async fn get_json(client: &reqwest::Client, url: &str) -> Result<Value> {
+    send_json::<Value>(client, reqwest::Method::GET, url, None).await
+}
+
 async fn post_json<T: serde::Serialize>(
     client: &reqwest::Client,
     url: &str,
     payload: &T,
 ) -> Result<Value> {
-    let resp = client
-        .post(url)
-        .json(payload)
-        .send()
-        .await
-        .with_context(|| format!("request failed: POST {url}"))?;
-    let status = resp.status();
-    let body: Value = resp.json().await.unwrap_or(Value::Null);
-    if !status.is_success() {
-        let err_msg = body["error"].as_str().unwrap_or("request failed");
-        anyhow::bail!("HTTP {status}: {err_msg}");
-    }
-    Ok(body)
+    send_json(client, reqwest::Method::POST, url, Some(payload)).await
+}
+
+async fn put_json<T: serde::Serialize>(
+    client: &reqwest::Client,
+    url: &str,
+    payload: &T,
+) -> Result<Value> {
+    send_json(client, reqwest::Method::PUT, url, Some(payload)).await
 }
 
 fn print_output<F: FnOnce(&Value)>(val: &Value, as_json: bool, text_printer: F) {
@@ -1275,5 +1805,296 @@ mod tests {
             }
             _ => panic!("expected Commands::Send"),
         }
+    }
+
+    #[test]
+    fn cli_mcp_subcommands_parse_all_variants() {
+        let list = Cli::try_parse_from(["flock", "--json", "mcp", "list"]).unwrap();
+        assert!(list.json);
+        assert!(matches!(
+            list.command,
+            Commands::Mcp {
+                action: McpAction::List
+            }
+        ));
+
+        let scan = Cli::try_parse_from(["flock", "mcp", "scan"]).unwrap();
+        assert!(matches!(
+            scan.command,
+            Commands::Mcp {
+                action: McpAction::Scan
+            }
+        ));
+
+        let adopt = Cli::try_parse_from([
+            "flock",
+            "mcp",
+            "adopt",
+            "github",
+            "--from",
+            "claude",
+            "--peers",
+            "claude,codex",
+            "--dry-run",
+        ])
+        .unwrap();
+        match adopt.command {
+            Commands::Mcp {
+                action:
+                    McpAction::Adopt {
+                        id,
+                        from,
+                        peers,
+                        dry_run,
+                    },
+            } => {
+                assert_eq!(id, "github");
+                assert_eq!(from, "claude");
+                assert_eq!(peers.as_deref(), Some("claude,codex"));
+                assert!(dry_run);
+            }
+            _ => panic!("expected Commands::Mcp Adopt"),
+        }
+
+        let rollback = Cli::try_parse_from([
+            "flock",
+            "mcp",
+            "rollback",
+            "--id",
+            "github",
+            "--harness",
+            "codex",
+            "--dry-run",
+        ])
+        .unwrap();
+        match rollback.command {
+            Commands::Mcp {
+                action:
+                    McpAction::Rollback {
+                        id,
+                        harness,
+                        dry_run,
+                    },
+            } => {
+                assert_eq!(id.as_deref(), Some("github"));
+                assert_eq!(harness.as_deref(), Some("codex"));
+                assert!(dry_run);
+            }
+            _ => panic!("expected Commands::Mcp Rollback"),
+        }
+
+        let toggle = Cli::try_parse_from([
+            "flock", "mcp", "toggle", "github", "--peer", "gemini", "--enable",
+        ])
+        .unwrap();
+        match toggle.command {
+            Commands::Mcp {
+                action:
+                    McpAction::Toggle {
+                        id,
+                        peer,
+                        enable,
+                        disable,
+                    },
+            } => {
+                assert_eq!(id, "github");
+                assert_eq!(peer, "gemini");
+                assert!(enable);
+                assert!(!disable);
+            }
+            _ => panic!("expected Commands::Mcp Toggle"),
+        }
+
+        assert!(Cli::try_parse_from([
+            "flock",
+            "mcp",
+            "toggle",
+            "github",
+            "--peer",
+            "gemini",
+            "--enable",
+            "--disable",
+        ])
+        .is_err());
+
+        let refresh = Cli::try_parse_from(["flock", "mcp", "refresh", "github"]).unwrap();
+        match refresh.command {
+            Commands::Mcp {
+                action: McpAction::Refresh { id },
+            } => assert_eq!(id, "github"),
+            _ => panic!("expected Commands::Mcp Refresh"),
+        }
+
+        let call = Cli::try_parse_from([
+            "flock",
+            "mcp",
+            "call",
+            "github",
+            "search_issues",
+            "--args",
+            r#"{"q":"bug"}"#,
+        ])
+        .unwrap();
+        match call.command {
+            Commands::Mcp {
+                action: McpAction::Call { server, tool, args },
+            } => {
+                assert_eq!(server, "github");
+                assert_eq!(tool, "search_issues");
+                assert_eq!(args.as_deref(), Some(r#"{"q":"bug"}"#));
+            }
+            _ => panic!("expected Commands::Mcp Call"),
+        }
+    }
+
+    #[test]
+    fn cli_skill_subcommands_parse_all_variants() {
+        let list = Cli::try_parse_from(["flock", "skill", "list"]).unwrap();
+        assert!(matches!(
+            list.command,
+            Commands::Skill {
+                action: SkillAction::List
+            }
+        ));
+
+        let scan = Cli::try_parse_from(["flock", "--json", "skill", "scan"]).unwrap();
+        assert!(scan.json);
+        assert!(matches!(
+            scan.command,
+            Commands::Skill {
+                action: SkillAction::Scan
+            }
+        ));
+
+        let adopt = Cli::try_parse_from([
+            "flock",
+            "skill",
+            "adopt",
+            "my-skill",
+            "--from",
+            "dsh",
+            "--peers",
+            "dsh,claude",
+            "--dry-run",
+        ])
+        .unwrap();
+        match adopt.command {
+            Commands::Skill {
+                action:
+                    SkillAction::Adopt {
+                        id,
+                        from,
+                        peers,
+                        dry_run,
+                    },
+            } => {
+                assert_eq!(id, "my-skill");
+                assert_eq!(from, "dsh");
+                assert_eq!(peers.as_deref(), Some("dsh,claude"));
+                assert!(dry_run);
+            }
+            _ => panic!("expected Commands::Skill Adopt"),
+        }
+
+        let rollback = Cli::try_parse_from([
+            "flock",
+            "skill",
+            "rollback",
+            "--id",
+            "my-skill",
+            "--harness",
+            "dsh",
+        ])
+        .unwrap();
+        match rollback.command {
+            Commands::Skill {
+                action:
+                    SkillAction::Rollback {
+                        id,
+                        harness,
+                        dry_run,
+                    },
+            } => {
+                assert_eq!(id.as_deref(), Some("my-skill"));
+                assert_eq!(harness.as_deref(), Some("dsh"));
+                assert!(!dry_run);
+            }
+            _ => panic!("expected Commands::Skill Rollback"),
+        }
+
+        let toggle = Cli::try_parse_from([
+            "flock",
+            "skill",
+            "toggle",
+            "my-skill",
+            "--peer",
+            "codex",
+            "--disable",
+        ])
+        .unwrap();
+        match toggle.command {
+            Commands::Skill {
+                action:
+                    SkillAction::Toggle {
+                        id,
+                        peer,
+                        enable,
+                        disable,
+                    },
+            } => {
+                assert_eq!(id, "my-skill");
+                assert_eq!(peer, "codex");
+                assert!(!enable);
+                assert!(disable);
+            }
+            _ => panic!("expected Commands::Skill Toggle"),
+        }
+
+        let import = Cli::try_parse_from([
+            "flock",
+            "skill",
+            "import",
+            "/tmp/my-skill",
+            "--id",
+            "custom-skill",
+            "--peers",
+            "claude,antigravity",
+        ])
+        .unwrap();
+        match import.command {
+            Commands::Skill {
+                action: SkillAction::Import { path, id, peers },
+            } => {
+                assert_eq!(path, "/tmp/my-skill");
+                assert_eq!(id.as_deref(), Some("custom-skill"));
+                assert_eq!(peers.as_deref(), Some("claude,antigravity"));
+            }
+            _ => panic!("expected Commands::Skill Import"),
+        }
+    }
+
+    #[test]
+    fn cli_peer_csv_and_toggle_helpers_work() {
+        assert_eq!(
+            parse_peers_csv(Some(" Claude , codex, , claude ")),
+            vec!["claude".to_string(), "codex".to_string()]
+        );
+        assert!(parse_peers_csv(None).is_empty());
+
+        let current = vec!["claude".to_string(), "codex".to_string()];
+        assert_eq!(
+            compute_toggled_peers(&current, "Gemini", true, false).unwrap(),
+            vec![
+                "claude".to_string(),
+                "codex".to_string(),
+                "gemini".to_string()
+            ]
+        );
+        assert_eq!(
+            compute_toggled_peers(&current, "codex", false, true).unwrap(),
+            vec!["claude".to_string()]
+        );
+        assert!(compute_toggled_peers(&current, "codex", false, false).is_err());
+        assert!(compute_toggled_peers(&current, "codex", true, true).is_err());
     }
 }
