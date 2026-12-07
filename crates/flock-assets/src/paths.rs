@@ -1,11 +1,17 @@
+use crate::mcp_store::{load_json_or_default, save_json_atomic};
+use crate::types::{AssetSourcesFile, CustomAssetSource, ExternalSourceInfo, validate_asset_id};
+use flock_core::{FlockError, Result};
 use flock_installer::InstallerPaths;
-use std::path::PathBuf;
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McpConfigFormat {
     JsonMcpServers,
     JsonOpenCodeMcp,
     TomlMcpServers,
+    AutoJson,
 }
 
 #[derive(Debug, Clone)]
@@ -84,9 +90,107 @@ impl AssetPaths {
         self.installer.flock_home.join("skill-backups")
     }
 
-    /// Returns all MCP config files to scan across the 6 harnesses.
+    pub fn asset_sources_path(&self) -> PathBuf {
+        self.installer.flock_home.join("asset-sources.json")
+    }
+
+    fn builtin_external_mcp_probes(&self) -> Vec<(&'static str, &'static str, PathBuf)> {
+        let home = &self.installer.home_dir;
+        let mut probes = vec![
+            (
+                "external:cursor",
+                "Cursor",
+                home.join(".cursor").join("mcp.json"),
+            ),
+            (
+                "external:windsurf",
+                "Windsurf",
+                home.join(".codeium").join("windsurf").join("mcp_config.json"),
+            ),
+            (
+                "external:magpie",
+                "Magpie",
+                home.join(".config").join("magpie").join("library.json"),
+            ),
+        ];
+
+        #[cfg(target_os = "macos")]
+        {
+            probes.push((
+                "external:claude-desktop",
+                "Claude Desktop",
+                home.join("Library")
+                    .join("Application Support")
+                    .join("Claude")
+                    .join("claude_desktop_config.json"),
+            ));
+            probes.push((
+                "external:vscode",
+                "VS Code",
+                home.join("Library")
+                    .join("Application Support")
+                    .join("Code")
+                    .join("User")
+                    .join("mcp.json"),
+            ));
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+                let appdata_dir = PathBuf::from(appdata);
+                probes.push((
+                    "external:claude-desktop",
+                    "Claude Desktop",
+                    appdata_dir
+                        .join("Claude")
+                        .join("claude_desktop_config.json"),
+                ));
+                probes.push((
+                    "external:vscode",
+                    "VS Code",
+                    appdata_dir.join("Code").join("User").join("mcp.json"),
+                ));
+            }
+        }
+
+        probes
+    }
+
+    fn builtin_external_skill_probes(&self) -> Vec<(&'static str, &'static str, PathBuf)> {
+        let home = &self.installer.home_dir;
+        vec![
+            (
+                "external:agents",
+                "~/.agents/skills",
+                home.join(".agents").join("skills"),
+            ),
+            (
+                "external:xdg-agents",
+                "~/.config/agents/skills",
+                home.join(".config").join("agents").join("skills"),
+            ),
+            (
+                "external:cursor",
+                "Cursor",
+                home.join(".cursor").join("skills"),
+            ),
+            (
+                "external:windsurf",
+                "Windsurf",
+                home.join(".windsurf").join("skills"),
+            ),
+            (
+                "external:claude-disabled",
+                "Claude (Disabled)",
+                self.installer.claude_dir().join("skills_disabled"),
+            ),
+        ]
+    }
+
+    /// Returns all MCP config files to scan across the 6 harnesses and external tools.
     /// Zero-Interference Redline: NEVER reads or writes `~/.gemini/config/config.json`
-    /// and NEVER mutates user-written `cordis.patch.yml`.
+    /// and NEVER mutates user-written `cordis.patch.yml` or any external tool's files.
     pub fn mcp_scan_targets(&self) -> Vec<McpScanTarget> {
         let mut targets = vec![
             McpScanTarget {
@@ -151,7 +255,7 @@ impl AssetPaths {
 
         // Scan additional Antigravity plugin mcp_config.json files read-only (excluding flock & migrated-settings)
         let plugins_dir = self.installer.gemini_home.join("config").join("plugins");
-        if let Ok(entries) = std::fs::read_dir(&plugins_dir) {
+        if let Ok(entries) = fs::read_dir(&plugins_dir) {
             let mut extra_paths: Vec<(String, PathBuf)> = entries
                 .flatten()
                 .filter_map(|entry| {
@@ -197,6 +301,64 @@ impl AssetPaths {
             }
         }
 
+        let mut seen_paths: BTreeSet<PathBuf> = targets
+            .iter()
+            .map(|t| fs::canonicalize(&t.config_path).unwrap_or_else(|_| t.config_path.clone()))
+            .collect();
+
+        // External read-only MCP config probes
+        for (harness_id, label, path) in self.builtin_external_mcp_probes() {
+            if !path.is_file() {
+                continue;
+            }
+            let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if !seen_paths.insert(canon) {
+                continue;
+            }
+            targets.push(McpScanTarget {
+                harness: harness_id.to_string(),
+                config_path: path,
+                format: McpConfigFormat::AutoJson,
+                root_key: String::new(),
+                takeover_supported: false,
+                source_note: Some(format!("{label} (read-only)")),
+            });
+        }
+
+        // User-added custom MCP scan sources (read-only)
+        if let Ok(sources) = load_asset_sources(self) {
+            for src in sources.mcp_sources {
+                let path = PathBuf::from(&src.path);
+                if !path.is_file() {
+                    continue;
+                }
+                let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                if !seen_paths.insert(canon) {
+                    continue;
+                }
+                let is_toml = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("toml"));
+                targets.push(McpScanTarget {
+                    harness: format!("custom:{}", src.id),
+                    config_path: path,
+                    format: if is_toml {
+                        McpConfigFormat::TomlMcpServers
+                    } else {
+                        McpConfigFormat::AutoJson
+                    },
+                    root_key: if is_toml {
+                        "mcp_servers".to_string()
+                    } else {
+                        String::new()
+                    },
+                    takeover_supported: false,
+                    source_note: Some(format!("{} (custom, read-only)", src.label)),
+                });
+            }
+        }
+
         targets
     }
 
@@ -213,7 +375,7 @@ impl AssetPaths {
         }
     }
 
-    /// Returns all skill directories to scan across the 6 harnesses.
+    /// Returns all skill directories to scan across the 6 harnesses and external managers.
     pub fn skill_scan_targets(&self) -> Vec<SkillScanTarget> {
         let mut targets = vec![
             SkillScanTarget {
@@ -271,6 +433,301 @@ impl AssetPaths {
             });
         }
 
+        let mut seen_dirs: BTreeSet<PathBuf> = targets
+            .iter()
+            .map(|t| fs::canonicalize(&t.skills_dir).unwrap_or_else(|_| t.skills_dir.clone()))
+            .collect();
+        let flock_skills_canon =
+            fs::canonicalize(self.skills_dir()).unwrap_or_else(|_| self.skills_dir());
+        seen_dirs.insert(flock_skills_canon.clone());
+
+        // Built-in external skill locations (strictly read-only)
+        for (harness_id, label, dir) in self.builtin_external_skill_probes() {
+            if !dir.is_dir() {
+                continue;
+            }
+            let canon = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+            if !seen_dirs.insert(canon) {
+                continue;
+            }
+            targets.push(SkillScanTarget {
+                harness: harness_id.to_string(),
+                skills_dir: dir,
+                takeover_supported: false,
+                source_note: Some(format!("{label} (read-only)")),
+            });
+        }
+
+        // Vendor-agnostic external library inference: follow existing symlinks in the 6 native
+        // skill directories and include their parent directory (if outside Flock and native dirs)
+        // so sibling unlinked skills managed by any external tool are also discovered.
+        let native_dirs: Vec<PathBuf> = targets
+            .iter()
+            .filter(|t| t.takeover_supported)
+            .map(|t| t.skills_dir.clone())
+            .collect();
+        let mut inferred_parents: Vec<PathBuf> = Vec::new();
+        for dir in &native_dirs {
+            let Ok(entries) = fs::read_dir(dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if !meta.file_type().is_symlink() {
+                    continue;
+                }
+                let Ok(target) = fs::read_link(&p) else {
+                    continue;
+                };
+                let resolved = if target.is_absolute() {
+                    target
+                } else {
+                    dir.join(target)
+                };
+                let Ok(canon_target) = fs::canonicalize(&resolved) else {
+                    continue;
+                };
+                if !canon_target.is_dir() {
+                    continue;
+                }
+                let Some(parent) = canon_target.parent() else {
+                    continue;
+                };
+                // Only treat parent as a shared skill library if parent itself isn't a skill folder
+                // (i.e. doesn't contain SKILL.md directly, like a standalone repo symlink)
+                if parent.join("SKILL.md").is_file() {
+                    continue;
+                }
+                let canon_parent = parent.to_path_buf();
+                if canon_parent.starts_with(&flock_skills_canon) {
+                    continue;
+                }
+                if seen_dirs.insert(canon_parent.clone()) {
+                    inferred_parents.push(canon_parent);
+                }
+            }
+        }
+        inferred_parents.sort();
+        for parent in inferred_parents {
+            let display = parent.display().to_string();
+            targets.push(SkillScanTarget {
+                harness: "external:linked-lib".to_string(),
+                skills_dir: parent,
+                takeover_supported: false,
+                source_note: Some(display),
+            });
+        }
+
+        // User-added custom skill scan directories (read-only)
+        if let Ok(sources) = load_asset_sources(self) {
+            for src in sources.skill_sources {
+                let dir = PathBuf::from(&src.path);
+                if !dir.is_dir() {
+                    continue;
+                }
+                let canon = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+                if !seen_dirs.insert(canon) {
+                    continue;
+                }
+                targets.push(SkillScanTarget {
+                    harness: format!("custom:{}", src.id),
+                    skills_dir: dir,
+                    takeover_supported: false,
+                    source_note: Some(format!("{} (custom, read-only)", src.label)),
+                });
+            }
+        }
+
         targets
     }
+}
+
+pub fn load_asset_sources(paths: &AssetPaths) -> Result<AssetSourcesFile> {
+    load_json_or_default(&paths.asset_sources_path())
+}
+
+pub fn save_asset_sources(paths: &AssetPaths, file: &AssetSourcesFile) -> Result<()> {
+    save_json_atomic(&paths.asset_sources_path(), file, false)
+}
+
+fn expand_tilde_path(raw: &str, home: &Path) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        return home.to_path_buf();
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        return home.join(rest);
+    }
+    PathBuf::from(trimmed)
+}
+
+fn slugify_source_id(label: &str) -> String {
+    let mut slug = String::new();
+    let mut last_dash = false;
+    for ch in label.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash && !slug.is_empty() {
+            slug.push('-');
+            last_dash = true;
+        }
+    }
+    let trimmed = slug.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        format!("source-{}", std::process::id())
+    } else {
+        trimmed
+    }
+}
+
+pub fn add_custom_source(
+    paths: &AssetPaths,
+    kind: &str,
+    label: &str,
+    raw_path: &str,
+) -> Result<CustomAssetSource> {
+    let kind_norm = kind.trim().to_ascii_lowercase();
+    if kind_norm != "mcp" && kind_norm != "skill" {
+        return Err(FlockError::InvalidRequest(
+            "source kind must be `mcp` or `skill`".to_string(),
+        ));
+    }
+    let label_trimmed = label.trim();
+    if label_trimmed.is_empty() {
+        return Err(FlockError::InvalidRequest(
+            "source label must not be empty".to_string(),
+        ));
+    }
+    let resolved = expand_tilde_path(raw_path, &paths.installer.home_dir);
+    if kind_norm == "mcp" && !resolved.is_file() {
+        return Err(FlockError::NotFound(format!(
+            "MCP config file not found: {}",
+            resolved.display()
+        )));
+    }
+    if kind_norm == "skill" && !resolved.is_dir() {
+        return Err(FlockError::NotFound(format!(
+            "Skill directory not found: {}",
+            resolved.display()
+        )));
+    }
+
+    let mut file = load_asset_sources(paths)?;
+    let list = if kind_norm == "mcp" {
+        &mut file.mcp_sources
+    } else {
+        &mut file.skill_sources
+    };
+    let mut id = slugify_source_id(label_trimmed);
+    id = validate_asset_id(&id)?;
+    let mut suffix = 2usize;
+    let base_id = id.clone();
+    while list.iter().any(|s| s.id == id && s.path != resolved.display().to_string()) {
+        id = format!("{base_id}-{suffix}");
+        suffix += 1;
+    }
+
+    let entry = CustomAssetSource {
+        id: id.clone(),
+        label: label_trimmed.to_string(),
+        path: resolved.display().to_string(),
+    };
+    list.retain(|s| s.id != id);
+    list.push(entry.clone());
+    save_asset_sources(paths, &file)?;
+    Ok(entry)
+}
+
+pub fn remove_custom_source(paths: &AssetPaths, kind: &str, id: &str) -> Result<bool> {
+    let kind_norm = kind.trim().to_ascii_lowercase();
+    let id_norm = validate_asset_id(id)?;
+    let mut file = load_asset_sources(paths)?;
+    let list = if kind_norm == "mcp" {
+        &mut file.mcp_sources
+    } else if kind_norm == "skill" {
+        &mut file.skill_sources
+    } else {
+        return Err(FlockError::InvalidRequest(
+            "source kind must be `mcp` or `skill`".to_string(),
+        ));
+    };
+    let before = list.len();
+    list.retain(|s| s.id != id_norm);
+    let removed = list.len() != before;
+    if removed {
+        save_asset_sources(paths, &file)?;
+    }
+    Ok(removed)
+}
+
+pub fn list_external_sources(paths: &AssetPaths) -> Result<Vec<ExternalSourceInfo>> {
+    let mut out = Vec::new();
+    for (id, label, path) in paths.builtin_external_mcp_probes() {
+        if path.is_file() {
+            out.push(ExternalSourceInfo {
+                id: id.to_string(),
+                label: label.to_string(),
+                kind: "mcp".to_string(),
+                path: path.display().to_string(),
+                custom: false,
+                exists: true,
+            });
+        }
+    }
+    for (id, label, path) in paths.builtin_external_skill_probes() {
+        if path.is_dir() {
+            out.push(ExternalSourceInfo {
+                id: id.to_string(),
+                label: label.to_string(),
+                kind: "skill".to_string(),
+                path: path.display().to_string(),
+                custom: false,
+                exists: true,
+            });
+        }
+    }
+    // Include auto-inferred linked libraries
+    for target in paths.skill_scan_targets() {
+        if target.harness == "external:linked-lib" {
+            out.push(ExternalSourceInfo {
+                id: "external:linked-lib".to_string(),
+                label: "Linked Skill Library".to_string(),
+                kind: "skill".to_string(),
+                path: target.skills_dir.display().to_string(),
+                custom: false,
+                exists: target.skills_dir.is_dir(),
+            });
+        }
+    }
+
+    let custom = load_asset_sources(paths)?;
+    for src in custom.mcp_sources {
+        out.push(ExternalSourceInfo {
+            id: src.id,
+            label: src.label,
+            kind: "mcp".to_string(),
+            exists: Path::new(&src.path).is_file(),
+            path: src.path,
+            custom: true,
+        });
+    }
+    for src in custom.skill_sources {
+        out.push(ExternalSourceInfo {
+            id: src.id,
+            label: src.label,
+            kind: "skill".to_string(),
+            exists: Path::new(&src.path).is_dir(),
+            path: src.path,
+            custom: true,
+        });
+    }
+
+    Ok(out)
 }

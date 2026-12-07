@@ -411,6 +411,33 @@ pub struct AssetMutationResult {
     pub message: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomAssetSource {
+    pub id: String,
+    pub label: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AssetSourcesFile {
+    #[serde(default = "default_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub mcp_sources: Vec<CustomAssetSource>,
+    #[serde(default)]
+    pub skill_sources: Vec<CustomAssetSource>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExternalSourceInfo {
+    pub id: String,
+    pub label: String,
+    pub kind: String,
+    pub path: String,
+    pub custom: bool,
+    pub exists: bool,
+}
+
 pub fn is_secret_key(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
     [

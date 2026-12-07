@@ -228,12 +228,18 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
 
 pub fn scan_unmanaged_skills(paths: &AssetPaths) -> Result<Vec<DiscoveredSkillGroup>> {
     let flock_skills_root = paths.skills_dir();
+    let managed_ids: BTreeSet<String> = load_skill_library(paths)
+        .map(|l| l.skills.into_keys().collect())
+        .unwrap_or_default();
     let mut grouped: BTreeMap<String, Vec<DiscoveredSkillInstance>> = BTreeMap::new();
+    let mut linked_canon_by_id: BTreeMap<String, BTreeSet<PathBuf>> = BTreeMap::new();
 
     for target in paths.skill_scan_targets() {
         if !target.skills_dir.is_dir() {
             continue;
         }
+        let is_external_readonly = !target.takeover_supported
+            && (target.harness.starts_with("external:") || target.harness.starts_with("custom:"));
         let Ok(entries) = fs::read_dir(&target.skills_dir) else {
             continue;
         };
@@ -258,6 +264,30 @@ pub fn scan_unmanaged_skills(paths: &AssetPaths) -> Result<Vec<DiscoveredSkillGr
             // Skip plain non-skill files (like stray .zip archives in ~/.claude/skills)
             if !path.is_dir() && !is_symlink {
                 continue;
+            }
+
+            if is_external_readonly && managed_ids.contains(&id) {
+                continue;
+            }
+
+            let canon_entry = fs::canonicalize(&path).ok();
+            if !is_external_readonly && is_symlink {
+                if let Some(ref c) = canon_entry {
+                    linked_canon_by_id
+                        .entry(id.clone())
+                        .or_default()
+                        .insert(c.clone());
+                }
+            }
+            if target.harness == "external:linked-lib" {
+                if let Some(ref c) = canon_entry {
+                    if linked_canon_by_id
+                        .get(&id)
+                        .is_some_and(|set| set.contains(c))
+                    {
+                        continue;
+                    }
+                }
             }
 
             let lock_reason = is_locked_asset_id(&id).map(str::to_string);
@@ -415,7 +445,10 @@ pub fn adopt_skill(paths: &AssetPaths, req: AdoptSkillRequest) -> Result<AssetMu
     let enabled_peers = if req.enabled_peers.is_empty() {
         found
             .iter()
-            .filter(|(t, ..)| t.takeover_supported)
+            .filter(|(t, ..)| {
+                t.takeover_supported
+                    && crate::types::ALL_ASSET_PEERS.contains(&t.harness.as_str())
+            })
             .map(|(t, ..)| t.harness.clone())
             .collect()
     } else {

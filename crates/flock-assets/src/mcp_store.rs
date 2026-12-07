@@ -172,7 +172,59 @@ fn parse_json_mcp_entry(val: &JsonValue, format: McpConfigFormat) -> Option<McpT
             })
         }
         McpConfigFormat::TomlMcpServers => None,
+        McpConfigFormat::AutoJson => {
+            if obj.contains_key("command") && obj.get("command").is_some_and(JsonValue::is_array)
+            {
+                parse_json_mcp_entry(val, McpConfigFormat::JsonOpenCodeMcp)
+            } else {
+                parse_json_mcp_entry(val, McpConfigFormat::JsonMcpServers)
+            }
+        }
     }
+}
+
+fn parse_auto_json_entries(val: &JsonValue) -> Vec<(String, McpTransport)> {
+    let mut out = Vec::new();
+    let Some(root) = val.as_object() else {
+        return out;
+    };
+
+    for key in ["mcpServers", "servers", "mcp"] {
+        let Some(container) = root.get(key) else {
+            continue;
+        };
+        if let Some(obj) = container.as_object() {
+            for (id, entry) in obj {
+                if let Some(t) = parse_json_mcp_entry(entry, McpConfigFormat::AutoJson) {
+                    out.push((id.clone(), t));
+                }
+            }
+        } else if let Some(arr) = container.as_array() {
+            for entry in arr {
+                let Some(obj) = entry.as_object() else {
+                    continue;
+                };
+                let Some(id) = obj
+                    .get("id")
+                    .or_else(|| obj.get("name"))
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let inner = obj
+                    .get("config")
+                    .or_else(|| obj.get("transport"))
+                    .filter(|v| v.is_object())
+                    .unwrap_or(entry);
+                if let Some(t) = parse_json_mcp_entry(inner, McpConfigFormat::AutoJson) {
+                    out.push((id.to_string(), t));
+                }
+            }
+        }
+    }
+    out
 }
 
 fn toml_string_map(item: Option<&TomlItem>) -> BTreeMap<String, String> {
@@ -258,6 +310,12 @@ fn scan_target_entries(target: &McpScanTarget) -> Vec<(String, McpTransport)> {
                 }
             }
         }
+        McpConfigFormat::AutoJson => {
+            let Ok(val) = serde_json::from_slice::<JsonValue>(&bytes) else {
+                return out;
+            };
+            out.extend(parse_auto_json_entries(&val));
+        }
         McpConfigFormat::TomlMcpServers => {
             let Ok(text) = std::str::from_utf8(&bytes) else {
                 return out;
@@ -281,10 +339,18 @@ fn scan_target_entries(target: &McpScanTarget) -> Vec<(String, McpTransport)> {
 }
 
 pub fn scan_unmanaged_mcps(paths: &AssetPaths) -> Result<Vec<DiscoveredMcpGroup>> {
+    let managed_ids: BTreeSet<String> = load_mcp_library(paths)
+        .map(|l| l.servers.into_keys().collect())
+        .unwrap_or_default();
     let mut grouped: BTreeMap<String, Vec<DiscoveredMcpInstance>> = BTreeMap::new();
 
     for target in paths.mcp_scan_targets() {
+        let is_external_readonly = !target.takeover_supported
+            && (target.harness.starts_with("external:") || target.harness.starts_with("custom:"));
         for (id, transport) in scan_target_entries(&target) {
+            if is_external_readonly && managed_ids.contains(&id) {
+                continue;
+            }
             let lock_reason = is_locked_asset_id(&id).map(str::to_string);
             let locked = lock_reason.is_some();
             let masked = transport.masked();
@@ -481,6 +547,23 @@ fn read_raw_mcp_for_target(
     if !target.config_path.is_file() {
         return Ok(None);
     }
+    if !target.takeover_supported {
+        let matched = scan_target_entries(target)
+            .into_iter()
+            .find(|(id, _)| id == server_id)
+            .map(|(_, t)| t);
+        return Ok(matched.map(|t| {
+            (
+                t,
+                StashedMcpPayload::Json {
+                    key_path: Vec::new(),
+                    value: JsonValue::Null,
+                },
+                Vec::new(),
+                Vec::new(),
+            )
+        }));
+    }
     let orig_bytes = fs::read(&target.config_path)?;
     if orig_bytes.iter().all(|b| b.is_ascii_whitespace()) {
         return Ok(None);
@@ -515,6 +598,7 @@ fn read_raw_mcp_for_target(
                 unpatched,
             )))
         }
+        McpConfigFormat::AutoJson => Ok(None),
         McpConfigFormat::TomlMcpServers => {
             let Ok(text) = std::str::from_utf8(&orig_bytes) else {
                 return Ok(None);
@@ -589,7 +673,11 @@ pub fn adopt_mcp(paths: &AssetPaths, req: AdoptMcpRequest) -> Result<AssetMutati
     };
 
     let enabled_peers = if req.enabled_peers.is_empty() {
-        found.iter().map(|(t, ..)| t.harness.clone()).collect()
+        found
+            .iter()
+            .filter(|(t, ..)| crate::types::ALL_ASSET_PEERS.contains(&t.harness.as_str()))
+            .map(|(t, ..)| t.harness.clone())
+            .collect()
     } else {
         normalize_peer_set(&req.enabled_peers)?
     };

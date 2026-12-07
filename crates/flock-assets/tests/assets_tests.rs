@@ -1,9 +1,9 @@
 use flock_assets::{
     AdoptMcpRequest, AdoptSkillRequest, AssetPaths, ManagedMcpServer, McpTransport,
-    RollbackMcpRequest, RollbackSkillRequest, adopt_mcp, adopt_skill, create_or_update_skill,
-    import_skill_from_path, load_mcp_library, load_skill_library, read_skill_content,
-    rollback_mcp, rollback_skill, scan_unmanaged_mcps, scan_unmanaged_skills, set_skill_peers,
-    upsert_managed_mcp,
+    RollbackMcpRequest, RollbackSkillRequest, add_custom_source, adopt_mcp, adopt_skill,
+    create_or_update_skill, import_skill_from_path, list_external_sources, load_mcp_library,
+    load_skill_library, read_skill_content, remove_custom_source, rollback_mcp, rollback_skill,
+    scan_unmanaged_mcps, scan_unmanaged_skills, set_skill_peers, upsert_managed_mcp,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -519,4 +519,127 @@ fn antigravity_migrated_settings_skill_adopt_toggle_and_rollback() {
             .unwrap()
             .contains("Migrated skill")
     );
+}
+
+#[test]
+fn universal_external_discovery_and_custom_sources_read_only() {
+    let sb = Sandbox::new();
+    let home = &sb.paths.installer.home_dir;
+
+    // 1. Cursor mcp.json + generic array-based library (e.g. ~/.config/magpie/library.json)
+    let cursor_mcp = home.join(".cursor").join("mcp.json");
+    fs::create_dir_all(cursor_mcp.parent().unwrap()).unwrap();
+    fs::write(
+        &cursor_mcp,
+        r#"{"mcpServers":{"cursor-only":{"command":"npx","args":["-y","foo"]}}}"#,
+    )
+    .unwrap();
+
+    let magpie_lib = home.join(".config").join("magpie").join("library.json");
+    fs::create_dir_all(magpie_lib.parent().unwrap()).unwrap();
+    let magpie_raw = r#"{
+  "mcp": [
+    { "name": "ext-stdio", "transport": "stdio", "command": "uvx", "args": ["demo"], "env": { "SECRET_TOKEN": "s1" } },
+    { "name": "ext-http", "url": "http://127.0.0.1:9999/mcp" }
+  ]
+}"#;
+    fs::write(&magpie_lib, magpie_raw).unwrap();
+
+    let mcps = scan_unmanaged_mcps(&sb.paths).unwrap();
+    let c_only = mcps.iter().find(|g| g.id == "cursor-only").unwrap();
+    assert_eq!(c_only.instances[0].harness, "external:cursor");
+    assert!(!c_only.instances[0].takeover_supported);
+
+    let ext_stdio = mcps.iter().find(|g| g.id == "ext-stdio").unwrap();
+    assert_eq!(ext_stdio.instances[0].harness, "external:magpie");
+    assert!(mcps.iter().any(|g| g.id == "ext-http"));
+
+    // Adopt ext-stdio from external:magpie -> leaves external file untouched & hides from discovered
+    let res = adopt_mcp(
+        &sb.paths,
+        AdoptMcpRequest {
+            server_id: "ext-stdio".into(),
+            source_harness: "external:magpie".into(),
+            enabled_peers: ["claude".to_string()].into_iter().collect(),
+            take_over_harnesses: Vec::new(),
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    assert!(!res.dry_run);
+    assert_eq!(fs::read_to_string(&magpie_lib).unwrap(), magpie_raw);
+    assert!(load_mcp_library(&sb.paths).unwrap().servers.contains_key("ext-stdio"));
+    let mcps_after = scan_unmanaged_mcps(&sb.paths).unwrap();
+    assert!(!mcps_after.iter().any(|g| g.id == "ext-stdio"));
+
+    // 2. Vendor-agnostic external symlink library inference discovers unlinked sibling skill
+    let ext_lib = sb._tmp.path().join("third-party-skills");
+    fs::create_dir_all(ext_lib.join("linked-one")).unwrap();
+    fs::write(
+        ext_lib.join("linked-one").join("SKILL.md"),
+        "---\nname: linked-one\ndescription: Linked\n---\n",
+    )
+    .unwrap();
+    fs::create_dir_all(ext_lib.join("unlinked-sibling")).unwrap();
+    fs::write(
+        ext_lib.join("unlinked-sibling").join("SKILL.md"),
+        "---\nname: unlinked-sibling\ndescription: Sibling\n---\n",
+    )
+    .unwrap();
+
+    let dsh_linked = sb.paths.canonical_skill_dir("dsh").unwrap().join("linked-one");
+    fs::create_dir_all(dsh_linked.parent().unwrap()).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(ext_lib.join("linked-one"), &dsh_linked).unwrap();
+
+    let skills = scan_unmanaged_skills(&sb.paths).unwrap();
+    let linked_group = skills.iter().find(|g| g.id == "linked-one").unwrap();
+    // Avoids noisy duplicate row for already-linked skill
+    assert_eq!(linked_group.instances.len(), 1);
+    assert_eq!(linked_group.instances[0].harness, "dsh");
+
+    let sibling_group = skills.iter().find(|g| g.id == "unlinked-sibling").unwrap();
+    assert_eq!(sibling_group.instances[0].harness, "external:linked-lib");
+    assert!(!sibling_group.instances[0].takeover_supported);
+
+    adopt_skill(
+        &sb.paths,
+        AdoptSkillRequest {
+            skill_id: "unlinked-sibling".into(),
+            source_harness: "external:linked-lib".into(),
+            enabled_peers: ["claude".to_string()].into_iter().collect(),
+            take_over_harnesses: Vec::new(),
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    assert!(
+        !scan_unmanaged_skills(&sb.paths)
+            .unwrap()
+            .iter()
+            .any(|g| g.id == "unlinked-sibling")
+    );
+
+    // 3. Custom scan source add/list/remove
+    let custom_mcp_file = sb._tmp.path().join("custom-tool-mcp.json");
+    fs::write(
+        &custom_mcp_file,
+        r#"{"servers":{"custom-srv":{"url":"http://127.0.0.1:5555/mcp"}}}"#,
+    )
+    .unwrap();
+    let added = add_custom_source(
+        &sb.paths,
+        "mcp",
+        "My Custom Tool",
+        &custom_mcp_file.display().to_string(),
+    )
+    .unwrap();
+    let listed = list_external_sources(&sb.paths).unwrap();
+    assert!(listed.iter().any(|s| s.custom && s.id == added.id));
+    let mcps_with_custom = scan_unmanaged_mcps(&sb.paths).unwrap();
+    assert!(mcps_with_custom.iter().any(|g| g.id == "custom-srv"));
+
+    assert!(remove_custom_source(&sb.paths, "mcp", &added.id).unwrap());
+    let mcps_without_custom = scan_unmanaged_mcps(&sb.paths).unwrap();
+    assert!(!mcps_without_custom.iter().any(|g| g.id == "custom-srv"));
 }
