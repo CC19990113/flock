@@ -11,6 +11,8 @@ import {
 import { fmt } from "../i18n";
 import { MultiSelectDropdown, SelectDropdown, type DropdownOption } from "./Dropdown";
 import { PeerAvatar } from "./PeerAvatar";
+import { ConfirmDialog } from "./ui/AlertDialog";
+import { UiSwitch } from "./ui/Switch";
 import type { HarnessKind, PeerProfile, PeerStatusSummary } from "../types";
 
 interface RosterViewProps {
@@ -51,6 +53,7 @@ export const RosterView: React.FC<RosterViewProps> = ({
   const [newCap, setNewCap] = useState("");
   const [allowedCallers, setAllowedCallers] = useState<string[]>([]);
   const [saving, setSaving] = useState(false);
+  const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
 
   const resolveAvatarUrl = (peerId: string, kind: HarnessKind) => {
     if (!peerAvatars) return undefined;
@@ -161,6 +164,7 @@ export const RosterView: React.FC<RosterViewProps> = ({
     setSaving(true);
     try {
       await onDeletePeer(draft.id);
+      setDeleteConfirmOpen(false);
       setDraft(null);
       setSelectedId("");
     } catch (err) {
@@ -297,7 +301,7 @@ export const RosterView: React.FC<RosterViewProps> = ({
                     <button
                       type="button"
                       className="btn btn-danger btn-sm"
-                      onClick={handleDelete}
+                      onClick={() => setDeleteConfirmOpen(true)}
                       disabled={saving}
                     >
                       <Trash2 size={13} />
@@ -435,15 +439,14 @@ export const RosterView: React.FC<RosterViewProps> = ({
                       {t.roster.canBeCalledDesc}
                     </div>
                   </div>
-                  <input
-                    type="checkbox"
+                  <UiSwitch
                     checked={draft.permissions.can_be_called}
-                    onChange={(e) =>
+                    onCheckedChange={(checked) =>
                       setDraft({
                         ...draft,
                         permissions: {
                           ...draft.permissions,
-                          can_be_called: e.target.checked,
+                          can_be_called: checked,
                         },
                       })
                     }
@@ -457,15 +460,14 @@ export const RosterView: React.FC<RosterViewProps> = ({
                       {t.roster.canInitiateDesc}
                     </div>
                   </div>
-                  <input
-                    type="checkbox"
+                  <UiSwitch
                     checked={draft.permissions.can_initiate}
-                    onChange={(e) =>
+                    onCheckedChange={(checked) =>
                       setDraft({
                         ...draft,
                         permissions: {
                           ...draft.permissions,
-                          can_initiate: e.target.checked,
+                          can_initiate: checked,
                         },
                       })
                     }
@@ -479,15 +481,14 @@ export const RosterView: React.FC<RosterViewProps> = ({
                       {t.roster.allowNewSessionDesc}
                     </div>
                   </div>
-                  <input
-                    type="checkbox"
+                  <UiSwitch
                     checked={draft.permissions.allow_new_session}
-                    onChange={(e) =>
+                    onCheckedChange={(checked) =>
                       setDraft({
                         ...draft,
                         permissions: {
                           ...draft.permissions,
-                          allow_new_session: e.target.checked,
+                          allow_new_session: checked,
                         },
                       })
                     }
@@ -501,15 +502,14 @@ export const RosterView: React.FC<RosterViewProps> = ({
                       {t.roster.allowReuseSessionDesc}
                     </div>
                   </div>
-                  <input
-                    type="checkbox"
+                  <UiSwitch
                     checked={draft.permissions.allow_reuse_session}
-                    onChange={(e) =>
+                    onCheckedChange={(checked) =>
                       setDraft({
                         ...draft,
                         permissions: {
                           ...draft.permissions,
-                          allow_reuse_session: e.target.checked,
+                          allow_reuse_session: checked,
                         },
                       })
                     }
@@ -575,6 +575,22 @@ export const RosterView: React.FC<RosterViewProps> = ({
           </form>
         )}
       </section>
+
+      <ConfirmDialog
+        open={deleteConfirmOpen && draft !== null && !isNew}
+        onOpenChange={setDeleteConfirmOpen}
+        title={t.roster.deletePeerTitle}
+        description={
+          draft
+            ? fmt(t.roster.deletePeerConfirm, { id: draft.id })
+            : ""
+        }
+        confirmLabel={t.roster.deleteBtn}
+        cancelLabel={t.roster.cancel}
+        destructive
+        busy={saving}
+        onConfirm={handleDelete}
+      />
     </div>
   );
 };

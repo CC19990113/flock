@@ -9,11 +9,11 @@ import {
   ShieldCheck,
   Sparkles,
   Terminal,
-  X,
 } from "lucide-react";
 import { api, formatBytes } from "../api";
 import { usePreferences } from "../PreferencesContext";
 import { fmt } from "../i18n";
+import { ModalDialog } from "./ui/Dialog";
 import type {
   SessionGraphProgressPayload,
   SessionGraphSetupResponse,
@@ -219,36 +219,118 @@ export const SessionGraphWizard: React.FC<SessionGraphWizardProps> = ({
   const ringOffset = ringCircumference * (1 - pct / 100);
 
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label={t.wizard.title}>
-      <div className="modal-panel sg-wizard-panel">
-        {/* Header */}
-        <div className="modal-header">
-          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            <div className="sg-wizard-icon">
-              <Sparkles size={16} />
+    <ModalDialog
+      open={isOpen}
+      onOpenChange={(open) => {
+        if (!open && !syncing) onClose();
+      }}
+      disableClose={syncing}
+      ariaLabel={t.wizard.title}
+      closeLabel={t.wizard.skipBtn}
+      panelClassName="sg-wizard-panel"
+      bodyStyle={{ gap: 16 }}
+      footerStyle={{ justifyContent: "space-between", flexWrap: "wrap" }}
+      title={
+        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+          <div className="sg-wizard-icon">
+            <Sparkles size={16} />
+          </div>
+          <div>
+            <div style={{ fontWeight: 700, fontSize: "var(--text-md)" }}>
+              {t.wizard.title}
             </div>
-            <div>
-              <div style={{ fontWeight: 700, fontSize: "var(--text-md)" }}>
-                {t.wizard.title}
-              </div>
-              <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)", fontWeight: 400 }}>
-                {t.wizard.subtitle}
-              </div>
+            <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)", fontWeight: 400 }}>
+              {t.wizard.subtitle}
             </div>
           </div>
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={onClose}
-            aria-label={t.wizard.skipBtn}
-          >
-            <X size={14} />
-          </button>
         </div>
+      }
+      footer={
+        <>
+          {stage === "select" && (
+            <>
+              <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                {fmt(t.wizard.summarySelected, {
+                  sources: selectedSummary.count,
+                  sessions: selectedSummary.sessions,
+                  size: formatBytes(selectedSummary.bytes),
+                })}
+              </span>
+              <div style={{ display: "flex", gap: 8 }}>
+                <button type="button" className="btn" onClick={onClose}>
+                  {t.wizard.skipBtn}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary sg-glow-btn"
+                  disabled={selectedSources.length === 0 || starting}
+                  onClick={() => void handleStartSync()}
+                >
+                  <Play size={13} />
+                  {t.wizard.startSyncBtn}
+                </button>
+              </div>
+            </>
+          )}
 
-        {/* Body */}
-        <div className="modal-body" style={{ gap: 16 }}>
           {stage === "discovering" && (
+            <>
+              <span />
+              <button type="button" className="btn" onClick={onClose}>
+                {t.wizard.skipBtn}
+              </button>
+            </>
+          )}
+
+          {stage === "syncing" && (
+            <>
+              <span />
+              <div style={{ display: "flex", gap: 8 }}>
+                {hasSyncError && (
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => void runDiscovery()}
+                  >
+                    {t.wizard.retrySyncBtn}
+                  </button>
+                )}
+                <button type="button" className="btn btn-primary" onClick={onClose}>
+                  {t.wizard.runInBgBtn}
+                </button>
+              </div>
+            </>
+          )}
+
+          {stage === "done" && (
+            <>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => void runDiscovery()}
+              >
+                <RefreshCw size={12} />
+                {t.wizard.resyncBtn}
+              </button>
+              <div style={{ display: "flex", gap: 8 }}>
+                <button type="button" className="btn" onClick={onClose}>
+                  {t.wizard.enterConsoleBtn}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary sg-glow-btn"
+                  onClick={onOpenSearch}
+                >
+                  <Search size={13} />
+                  {t.wizard.openSearchBtn}
+                </button>
+              </div>
+            </>
+          )}
+        </>
+      }
+    >
+      {stage === "discovering" && (
             <div className="sg-radar-stage">
               <div className="sg-radar-rings" aria-hidden="true">
                 <span className="sg-radar-ring r1" />
@@ -691,92 +773,6 @@ export const SessionGraphWizard: React.FC<SessionGraphWizardProps> = ({
               )}
             </>
           )}
-        </div>
-
-        {/* Footer */}
-        <div className="modal-footer" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>
-          {stage === "select" && (
-            <>
-              <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                {fmt(t.wizard.summarySelected, {
-                  sources: selectedSummary.count,
-                  sessions: selectedSummary.sessions,
-                  size: formatBytes(selectedSummary.bytes),
-                })}
-              </span>
-              <div style={{ display: "flex", gap: 8 }}>
-                <button type="button" className="btn" onClick={onClose}>
-                  {t.wizard.skipBtn}
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-primary sg-glow-btn"
-                  disabled={selectedSources.length === 0 || starting}
-                  onClick={() => void handleStartSync()}
-                >
-                  <Play size={13} />
-                  {t.wizard.startSyncBtn}
-                </button>
-              </div>
-            </>
-          )}
-
-          {stage === "discovering" && (
-            <>
-              <span />
-              <button type="button" className="btn" onClick={onClose}>
-                {t.wizard.skipBtn}
-              </button>
-            </>
-          )}
-
-          {stage === "syncing" && (
-            <>
-              <span />
-              <div style={{ display: "flex", gap: 8 }}>
-                {hasSyncError && (
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() => void runDiscovery()}
-                  >
-                    {t.wizard.retrySyncBtn}
-                  </button>
-                )}
-                <button type="button" className="btn btn-primary" onClick={onClose}>
-                  {t.wizard.runInBgBtn}
-                </button>
-              </div>
-            </>
-          )}
-
-          {stage === "done" && (
-            <>
-              <button
-                type="button"
-                className="btn btn-sm"
-                onClick={() => void runDiscovery()}
-              >
-                <RefreshCw size={12} />
-                {t.wizard.resyncBtn}
-              </button>
-              <div style={{ display: "flex", gap: 8 }}>
-                <button type="button" className="btn" onClick={onClose}>
-                  {t.wizard.enterConsoleBtn}
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-primary sg-glow-btn"
-                  onClick={onOpenSearch}
-                >
-                  <Search size={13} />
-                  {t.wizard.openSearchBtn}
-                </button>
-              </div>
-            </>
-          )}
-        </div>
-      </div>
-    </div>
+    </ModalDialog>
   );
 };

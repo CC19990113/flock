@@ -65,7 +65,9 @@ export interface Messages {
     archiveRoom: string;
     unarchiveRoom: string;
     deleteRoom: string;
+    deleteRoomTitle: string;
     deleteRoomConfirm: string;
+    cancel: string;
     searchPlaceholder: string;
     searchBtn: string;
     clearSearch: string;
@@ -107,6 +109,9 @@ export interface Messages {
     emptyDesc: string;
     newPeerTitle: string;
     deleteBtn: string;
+    deletePeerTitle: string;
+    deletePeerConfirm: string;
+    cancel: string;
     saveBtn: string;
     savingBtn: string;
     savedFeedback: string;
@@ -420,7 +425,9 @@ const EN_MESSAGES: Messages = {
     archiveRoom: "Archive",
     unarchiveRoom: "Unarchive",
     deleteRoom: "Delete",
+    deleteRoomTitle: "Delete Room",
     deleteRoomConfirm: "Delete room \"{title}\" and all its messages?",
+    cancel: "Cancel",
     searchPlaceholder: "Search room messages...",
     searchBtn: "Search",
     clearSearch: "Clear",
@@ -463,6 +470,9 @@ const EN_MESSAGES: Messages = {
       "Flock manages peer identity, capabilities, and delivery permissions only.",
     newPeerTitle: "New Peer Profile",
     deleteBtn: "Delete",
+    deletePeerTitle: "Delete Peer",
+    deletePeerConfirm: "Delete peer \"{id}\" from the roster?",
+    cancel: "Cancel",
     saveBtn: "Save Profile",
     savingBtn: "Saving...",
     savedFeedback: "Saved profile for @{id}.",
@@ -896,7 +906,9 @@ const ZH_MESSAGES: Messages = {
     archiveRoom: "归档",
     unarchiveRoom: "取消归档",
     deleteRoom: "删除",
+    deleteRoomTitle: "删除房间",
     deleteRoomConfirm: "确定删除房间「{title}」及其全部消息吗？",
+    cancel: "取消",
     searchPlaceholder: "搜索房间消息...",
     searchBtn: "搜索",
     clearSearch: "清除",
@@ -938,6 +950,9 @@ const ZH_MESSAGES: Messages = {
     emptyDesc: "Flock 仅管理节点身份、能力标签与通信投递权限。",
     newPeerTitle: "新建节点配置",
     deleteBtn: "删除",
+    deletePeerTitle: "删除节点",
+    deletePeerConfirm: "确定从节点名录中删除「{id}」吗？",
+    cancel: "取消",
     saveBtn: "保存配置",
     savingBtn: "保存中...",
     savedFeedback: "已保存 @{id} 的通信配置。",

@@ -11,6 +11,7 @@ import {
 import { api } from "../api";
 import { fmt } from "../i18n";
 import { usePreferences } from "../PreferencesContext";
+import { Collapsible } from "./ui/Collapsible";
 import type { MessageWorkRecordResponse, WorkRecordStep } from "../types";
 
 interface WorkRecordPanelProps {
@@ -94,8 +95,7 @@ export const WorkRecordPanel: React.FC<WorkRecordPanelProps> = ({
     return mergeToolResults(raw);
   }, [propSteps, fetched]);
 
-  const handleToggle = async () => {
-    const next = !expanded;
+  const handleOpenChange = async (next: boolean) => {
     setExpanded(next);
     if (
       next &&
@@ -133,23 +133,24 @@ export const WorkRecordPanel: React.FC<WorkRecordPanelProps> = ({
       : null;
 
   return (
-    <div className={`work-record ${streaming ? "is-live" : ""}`}>
-      <button
-        type="button"
-        className="work-record-toggle"
-        onClick={() => void handleToggle()}
-        aria-expanded={expanded}
-      >
-        {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-        <Brain size={13} className="work-record-icon" />
-        <span>{label}</span>
-        {countBadge && <span className="pill slate">{countBadge}</span>}
-        {streaming && (
-          <span className="work-record-live-dot" aria-hidden="true" />
-        )}
-      </button>
+    <Collapsible.Root
+      open={expanded}
+      onOpenChange={(next) => void handleOpenChange(next)}
+      className={`work-record ${streaming ? "is-live" : ""}`}
+    >
+      <Collapsible.Trigger asChild>
+        <button type="button" className="work-record-toggle">
+          {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+          <Brain size={13} className="work-record-icon" />
+          <span>{label}</span>
+          {countBadge && <span className="pill slate">{countBadge}</span>}
+          {streaming && (
+            <span className="work-record-live-dot" aria-hidden="true" />
+          )}
+        </button>
+      </Collapsible.Trigger>
 
-      {expanded && (
+      <Collapsible.Content className="ui-collapsible-content">
         <div className="work-record-body">
           {loading && (
             <div className="work-record-empty">
@@ -289,7 +290,7 @@ export const WorkRecordPanel: React.FC<WorkRecordPanelProps> = ({
             return null;
           })}
         </div>
-      )}
-    </div>
+      </Collapsible.Content>
+    </Collapsible.Root>
   );
 };

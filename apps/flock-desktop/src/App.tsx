@@ -39,6 +39,7 @@ import { RosterView } from "./components/RosterView";
 import { SessionGraphView } from "./components/SessionGraphView";
 import { SessionGraphWizard } from "./components/SessionGraphWizard";
 import { SettingsView } from "./components/SettingsView";
+import { UiTooltip, UiTooltipProvider } from "./components/ui/Tooltip";
 import type {
   ApprovalBlockedPayload,
   ChatMessage,
@@ -852,7 +853,8 @@ export const App: React.FC = () => {
   const meta = t.app.tabs[activeTab];
 
   return (
-    <div className={`app-shell ${isMacTauri ? "tauri-overlay" : ""}`}>
+    <UiTooltipProvider>
+      <div className={`app-shell ${isMacTauri ? "tauri-overlay" : ""}`}>
       {/* Sidebar */}
       <aside className="sidebar">
         {isMacTauri && <div className="sidebar-drag-strip" data-tauri-drag-region />}
@@ -1043,15 +1045,16 @@ export const App: React.FC = () => {
 
           <div className="topbar-right">
             {sgSyncing && (
-              <button
-                type="button"
-                className="sync-pill"
-                onClick={handleOpenWizard}
-                title={t.app.syncingPillTooltip}
-              >
-                <span className="sync-pill-dot" />
-                <span>{fmt(t.app.syncingPill, { pct: syncPercent })}</span>
-              </button>
+              <UiTooltip content={t.app.syncingPillTooltip} side="bottom">
+                <button
+                  type="button"
+                  className="sync-pill"
+                  onClick={handleOpenWizard}
+                >
+                  <span className="sync-pill-dot" />
+                  <span>{fmt(t.app.syncingPill, { pct: syncPercent })}</span>
+                </button>
+              </UiTooltip>
             )}
             <span className="metric-pill">
               <span className={`dot ${peersOnlineCount > 0 ? "green" : "gray"}`} />
@@ -1063,16 +1066,17 @@ export const App: React.FC = () => {
             <span className="metric-pill">
               {fmt(t.app.queuedCount, { count: pendingDeliveriesCount })}
             </span>
-            <button
-              type="button"
-              className={`btn btn-sm btn-kill ${paused ? "paused" : ""}`}
-              disabled={!online || togglingPause}
-              onClick={() => void handleTogglePause()}
-              title={t.app.killSwitchTooltip}
-            >
-              {paused ? <PlayCircle size={14} /> : <PauseCircle size={14} />}
-              {paused ? t.app.resumeDeliveries : t.app.pauseDeliveries}
-            </button>
+            <UiTooltip content={t.app.killSwitchTooltip} side="bottom">
+              <button
+                type="button"
+                className={`btn btn-sm btn-kill ${paused ? "paused" : ""}`}
+                disabled={!online || togglingPause}
+                onClick={() => void handleTogglePause()}
+              >
+                {paused ? <PlayCircle size={14} /> : <PauseCircle size={14} />}
+                {paused ? t.app.resumeDeliveries : t.app.pauseDeliveries}
+              </button>
+            </UiTooltip>
           </div>
         </header>
 
@@ -1209,6 +1213,7 @@ export const App: React.FC = () => {
           },
         }}
       />
-    </div>
+      </div>
+    </UiTooltipProvider>
   );
 };

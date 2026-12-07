@@ -1189,6 +1189,21 @@ tr:last-child td {
   animation: flockModalPop 200ms var(--ease-out-expo);
 }
 
+.modal-panel:focus {
+  outline: none;
+}
+
+.ui-alert-panel {
+  width: min(440px, 100%);
+}
+
+.modal-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 .modal-header {
   display: flex;
   align-items: center;
@@ -2050,6 +2065,7 @@ tr:last-child td {
 }
 
 .ui-dropdown-trigger.open,
+.ui-dropdown-trigger[data-state="open"],
 .ui-dropdown-trigger:focus-visible {
   border-color: var(--accent);
   box-shadow: 0 0 0 2px var(--accent-soft);
@@ -2091,7 +2107,8 @@ tr:last-child td {
   transition: transform 0.16s ease, color 0.16s ease;
 }
 
-.ui-dropdown-trigger.open .ui-dropdown-chevron {
+.ui-dropdown-trigger.open .ui-dropdown-chevron,
+.ui-dropdown-trigger[data-state="open"] .ui-dropdown-chevron {
   transform: rotate(180deg);
   color: var(--accent);
 }
@@ -2162,7 +2179,6 @@ tr:last-child td {
 }
 
 .ui-dropdown-menu {
-  position: fixed;
   z-index: 2000;
   padding: 4px;
   border-radius: 9px;
@@ -2175,12 +2191,26 @@ tr:last-child td {
   gap: 2px;
 }
 
-.ui-dropdown-menu[data-placement="down"] {
+.ui-select-content {
+  max-height: min(320px, var(--radix-select-content-available-height, 320px));
+}
+
+.ui-popover-content {
+  max-height: min(320px, var(--radix-popover-content-available-height, 320px));
+}
+
+.ui-select-viewport {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ui-dropdown-menu[data-side="bottom"] {
   transform-origin: top center;
   animation: flockDropdownDown 150ms var(--ease-out-expo);
 }
 
-.ui-dropdown-menu[data-placement="up"] {
+.ui-dropdown-menu[data-side="top"] {
   transform-origin: bottom center;
   animation: flockDropdownUp 150ms var(--ease-out-expo);
 }
@@ -2200,14 +2230,18 @@ tr:last-child td {
   font-size: var(--text-sm);
   text-align: left;
   cursor: pointer;
+  outline: none;
+  user-select: none;
   transition: background 0.12s ease, color 0.12s ease;
 }
 
-.ui-dropdown-option:hover {
+.ui-dropdown-option:hover,
+.ui-dropdown-option[data-highlighted] {
   background: var(--bg-hover);
 }
 
-.ui-dropdown-option.selected {
+.ui-dropdown-option.selected,
+.ui-dropdown-option[data-state="checked"] {
   background: var(--bg-selected);
   color: var(--accent);
   font-weight: 600;
@@ -2641,6 +2675,95 @@ tr:last-child td {
   .toggle-grid {
     grid-template-columns: 1fr;
   }
+}
+
+/* Radix Switch */
+.ui-switch {
+  width: 36px;
+  height: 20px;
+  padding: 2px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-canvas);
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: background-color 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
+}
+
+.ui-switch:hover:not(:disabled) {
+  border-color: var(--text-muted);
+}
+
+.ui-switch[data-state="checked"] {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.ui-switch:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.ui-switch:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.ui-switch-thumb {
+  display: block;
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  background: var(--text-muted);
+  transform: translateX(0);
+  transition: transform 160ms var(--ease-out-expo), background-color 150ms ease;
+}
+
+.ui-switch[data-state="checked"] .ui-switch-thumb {
+  transform: translateX(16px);
+  background: #ffffff;
+}
+
+.ui-switch.sm {
+  width: 30px;
+  height: 17px;
+  padding: 2px;
+}
+
+.ui-switch.sm .ui-switch-thumb {
+  width: 11px;
+  height: 11px;
+}
+
+.ui-switch.sm[data-state="checked"] .ui-switch-thumb {
+  transform: translateX(13px);
+}
+
+/* Radix Tooltip */
+.ui-tooltip {
+  z-index: 3000;
+  padding: 5px 9px;
+  border-radius: 6px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  color: var(--text-primary);
+  font-size: var(--text-xs);
+  line-height: 1.4;
+  box-shadow: var(--shadow-md);
+  max-width: 280px;
+  animation: flockFadeIn 120ms ease-out;
+  user-select: none;
+}
+
+.ui-tooltip-arrow {
+  fill: var(--bg-surface);
+}
+
+/* Radix Collapsible */
+.ui-collapsible-content[data-state="open"] {
+  animation: flockDetailEnter 150ms var(--ease-out-expo);
 }
 
 @media (prefers-reduced-motion: reduce) {

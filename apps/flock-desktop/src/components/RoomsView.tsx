@@ -20,6 +20,9 @@ import {
 import { SelectDropdown } from "./Dropdown";
 import { PeerAvatar } from "./PeerAvatar";
 import { WorkRecordPanel } from "./WorkRecordPanel";
+import { ConfirmDialog } from "./ui/AlertDialog";
+import { UiSwitch } from "./ui/Switch";
+import { UiTooltip } from "./ui/Tooltip";
 import { usePreferences } from "../PreferencesContext";
 import { fmt } from "../i18n";
 import type {
@@ -125,6 +128,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
   const [editingRoomTitle, setEditingRoomTitle] = useState(false);
   const [draftRoomTitle, setDraftRoomTitle] = useState("");
   const [roomActionBusy, setRoomActionBusy] = useState(false);
+  const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
 
   const [searchQuery, setSearchQuery] = useState("");
   const [searchScope, setSearchScope] = useState<"all" | "current">("all");
@@ -302,13 +306,10 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
 
   const handleDeleteCurrentRoom = async () => {
     if (!currentRoom || roomActionBusy) return;
-    const ok = window.confirm(
-      fmt(t.rooms.deleteRoomConfirm, { title: currentRoom.title || currentRoom.id })
-    );
-    if (!ok) return;
     setRoomActionBusy(true);
     try {
       await onDeleteRoom(currentRoom.id);
+      setDeleteConfirmOpen(false);
     } finally {
       setRoomActionBusy(false);
     }
@@ -357,12 +358,11 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
             color: "var(--text-muted)",
           }}
         >
-          <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
-            <input
-              type="checkbox"
+          <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer" }}>
+            <UiSwitch
+              size="sm"
               checked={showArchived}
-              onChange={(e) => {
-                const checked = e.target.checked;
+              onCheckedChange={(checked) => {
                 setShowArchived(checked);
                 if (!checked && currentRoom?.archived) {
                   const nextActive = rooms.find((r) => !r.archived);
@@ -468,18 +468,20 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
                   <span className="pill slate">{t.rooms.archivedBadge}</span>
                 )}
                 {currentRoom && (
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    style={{ padding: "2px 6px" }}
-                    title={t.rooms.renameTitle}
-                    onClick={() => {
-                      setDraftRoomTitle(currentRoom.title || currentRoom.id);
-                      setEditingRoomTitle(true);
-                    }}
-                  >
-                    <Pencil size={12} />
-                  </button>
+                  <UiTooltip content={t.rooms.renameTitle}>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      style={{ padding: "2px 6px" }}
+                      aria-label={t.rooms.renameTitle}
+                      onClick={() => {
+                        setDraftRoomTitle(currentRoom.title || currentRoom.id);
+                        setEditingRoomTitle(true);
+                      }}
+                    >
+                      <Pencil size={12} />
+                    </button>
+                  </UiTooltip>
                 )}
               </div>
             )}
@@ -518,7 +520,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
                   type="button"
                   className="btn btn-danger btn-sm"
                   disabled={roomActionBusy}
-                  onClick={() => void handleDeleteCurrentRoom()}
+                  onClick={() => setDeleteConfirmOpen(true)}
                 >
                   <Trash2 size={12} />
                   {t.rooms.deleteRoom}
@@ -885,6 +887,24 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
           </div>
         )}
       </section>
+
+      <ConfirmDialog
+        open={deleteConfirmOpen && currentRoom !== null}
+        onOpenChange={setDeleteConfirmOpen}
+        title={t.rooms.deleteRoomTitle}
+        description={
+          currentRoom
+            ? fmt(t.rooms.deleteRoomConfirm, {
+                title: currentRoom.title || currentRoom.id,
+              })
+            : ""
+        }
+        confirmLabel={t.rooms.deleteRoom}
+        cancelLabel={t.rooms.cancel}
+        destructive
+        busy={roomActionBusy}
+        onConfirm={handleDeleteCurrentRoom}
+      />
     </div>
   );
 };

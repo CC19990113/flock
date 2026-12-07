@@ -4,6 +4,7 @@ import { api, formatTimestamp } from "../api";
 import { getHarnessMeta, getHarnessShortLabel, resolvePeerHarnessKind } from "../harnesses";
 import { usePreferences } from "../PreferencesContext";
 import { fmt } from "../i18n";
+import { UiSwitch } from "./ui/Switch";
 import type {
   DeliveryRecord,
   DeliveryStatus,
@@ -295,11 +296,11 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
               })}
             </span>
           </div>
-          <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: "var(--text-sm)", cursor: "pointer" }}>
-            <input
-              type="checkbox"
+          <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: "var(--text-sm)", cursor: "pointer" }}>
+            <UiSwitch
+              size="sm"
               checked={onlyPending}
-              onChange={(e) => setOnlyPending(e.target.checked)}
+              onCheckedChange={setOnlyPending}
             />
             {t.activity.pendingOnly}
           </label>

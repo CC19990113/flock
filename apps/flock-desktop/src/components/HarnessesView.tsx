@@ -7,7 +7,6 @@ import {
   RefreshCw,
   RotateCcw,
   Stethoscope,
-  X,
 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "../api";
@@ -20,6 +19,7 @@ import {
 import { usePreferences } from "../PreferencesContext";
 import { fmt } from "../i18n";
 import { PeerAvatar } from "./PeerAvatar";
+import { ModalDialog } from "./ui/Dialog";
 import type {
   ApplyResult,
   DoctorReport,
@@ -366,47 +366,30 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
       )}
 
       {/* Dry-Run Diff Preview Modal */}
-      {preview && (
-        <div className="modal-backdrop" role="dialog" aria-modal="true">
-          <div className="modal-panel">
-            <div className="modal-header">
-              <span>
-                {preview.mode === "apply"
-                  ? preview.result.changed
-                    ? t.harnesses.previewTitleApply
-                    : t.harnesses.previewTitleApplied
-                  : t.harnesses.previewTitleRollback}{" "}
-                <span>{getHarnessLabel(t, preview.result.target)}</span>{" "}
-                <span className="mono" style={{ color: "var(--text-muted)", fontWeight: 500 }}>
-                  ({preview.result.target})
-                </span>
+      <ModalDialog
+        open={preview !== null}
+        onOpenChange={(open) => {
+          if (!open) setPreview(null);
+        }}
+        closeLabel={t.harnesses.closeDiffAria}
+        title={
+          preview ? (
+            <span>
+              {preview.mode === "apply"
+                ? preview.result.changed
+                  ? t.harnesses.previewTitleApply
+                  : t.harnesses.previewTitleApplied
+                : t.harnesses.previewTitleRollback}{" "}
+              <span>{getHarnessLabel(t, preview.result.target)}</span>{" "}
+              <span className="mono" style={{ color: "var(--text-muted)", fontWeight: 500 }}>
+                ({preview.result.target})
               </span>
-              <button
-                type="button"
-                className="btn btn-sm"
-                onClick={() => setPreview(null)}
-                aria-label={t.harnesses.closeDiffAria}
-              >
-                <X size={14} />
-              </button>
-            </div>
-            <div className="modal-body">
-              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                <span className={`pill ${preview.result.changed ? "blue" : "slate"}`}>
-                  {preview.result.changed
-                    ? t.harnesses.changesPending
-                    : t.harnesses.upToDate}
-                </span>
-                {preview.result.needs_restart && (
-                  <span className="pill amber">{t.harnesses.requiresRestart}</span>
-                )}
-              </div>
-              <div style={{ fontSize: "var(--text-base)" }}>{preview.result.message}</div>
-              <pre className="diff-box">
-                {preview.result.diff_preview || t.harnesses.noByteChanges}
-              </pre>
-            </div>
-            <div className="modal-footer">
+            </span>
+          ) : null
+        }
+        footer={
+          preview ? (
+            <>
               <button
                 type="button"
                 className="btn"
@@ -428,10 +411,29 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
                     : t.harnesses.confirmRollback}
                 </button>
               )}
+            </>
+          ) : null
+        }
+      >
+        {preview && (
+          <>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <span className={`pill ${preview.result.changed ? "blue" : "slate"}`}>
+                {preview.result.changed
+                  ? t.harnesses.changesPending
+                  : t.harnesses.upToDate}
+              </span>
+              {preview.result.needs_restart && (
+                <span className="pill amber">{t.harnesses.requiresRestart}</span>
+              )}
             </div>
-          </div>
-        </div>
-      )}
+            <div style={{ fontSize: "var(--text-base)" }}>{preview.result.message}</div>
+            <pre className="diff-box">
+              {preview.result.diff_preview || t.harnesses.noByteChanges}
+            </pre>
+          </>
+        )}
+      </ModalDialog>
     </div>
   );
 };
