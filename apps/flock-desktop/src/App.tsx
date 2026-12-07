@@ -10,6 +10,8 @@ import {
   Activity,
   History,
   MessageSquare,
+  PanelLeftClose,
+  PanelLeftOpen,
   PauseCircle,
   PlayCircle,
   Plug,
@@ -200,12 +202,22 @@ const TAB_ORDER: NavTab[] = [
   "settings",
 ];
 
+const SIDEBAR_COLLAPSED_KEY = "flock.desktop.sidebarCollapsed.v1";
+
 export const App: React.FC = () => {
   const { t, resolvedTheme } = usePreferences();
   const [activeTab, setActiveTab] = useState<NavTab>("rooms");
   const [tabDirection, setTabDirection] = useState<"down" | "up">("down");
   const navRailRef = useRef<HTMLDivElement | null>(null);
   const navItemRefs = useRef<Partial<Record<NavTab, HTMLButtonElement | null>>>({});
+  const sidebarSettingsRef = useRef<HTMLButtonElement | null>(null);
+  const topNavItemRefs = useRef<Partial<Record<NavTab, HTMLButtonElement | null>>>({});
+  const pendingFlipRef = useRef<{
+    direction: "to-top" | "to-sidebar";
+    rects: Partial<Record<NavTab, DOMRect>>;
+  } | null>(null);
+  const navAnimTimerRef = useRef<number | null>(null);
+  const [navAnimPhase, setNavAnimPhase] = useState<"to-top" | "to-sidebar" | null>(null);
   const [navIndicator, setNavIndicator] = useState<{
     top: number;
     height: number;
@@ -237,9 +249,165 @@ export const App: React.FC = () => {
   const [wizardOpen, setWizardOpen] = useState(false);
   const [wizardDismissed, setWizardDismissed] = useState(false);
   const [peerAvatars, setPeerAvatars] = useState<Record<string, string>>({});
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    if (typeof window === "undefined") return false;
+    try {
+      return window.localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === "1";
+    } catch {
+      return false;
+    }
+  });
   const setupCheckedRef = useRef(false);
   const selectedRoomRef = useRef(selectedRoomId);
   selectedRoomRef.current = selectedRoomId;
+  const sidebarCollapsedRef = useRef(sidebarCollapsed);
+  sidebarCollapsedRef.current = sidebarCollapsed;
+
+  const getSidebarNavBtn = useCallback((tab: NavTab): HTMLButtonElement | null => {
+    return tab === "settings" ? sidebarSettingsRef.current : (navItemRefs.current[tab] ?? null);
+  }, []);
+
+  const toggleSidebar = useCallback(() => {
+    const currentlyCollapsed = sidebarCollapsedRef.current;
+    const fromRects: Partial<Record<NavTab, DOMRect>> = {};
+    for (const tab of TAB_ORDER) {
+      const btn = currentlyCollapsed
+        ? (topNavItemRefs.current[tab] ?? null)
+        : getSidebarNavBtn(tab);
+      if (btn) {
+        fromRects[tab] = btn.getBoundingClientRect();
+      }
+    }
+    const direction = currentlyCollapsed ? "to-sidebar" : "to-top";
+    pendingFlipRef.current = { direction, rects: fromRects };
+    setNavAnimPhase(direction);
+
+    const next = !currentlyCollapsed;
+    try {
+      window.localStorage.setItem(SIDEBAR_COLLAPSED_KEY, next ? "1" : "0");
+    } catch {
+      // Ignore storage errors
+    }
+    setSidebarCollapsed(next);
+  }, [getSidebarNavBtn]);
+
+  useLayoutEffect(() => {
+    const flip = pendingFlipRef.current;
+    pendingFlipRef.current = null;
+    if (!flip) return;
+
+    if (navAnimTimerRef.current !== null) {
+      window.clearTimeout(navAnimTimerRef.current);
+      navAnimTimerRef.current = null;
+    }
+
+    if (
+      typeof window !== "undefined" &&
+      window.matchMedia?.("(prefers-reduced-motion: reduce)").matches
+    ) {
+      setNavAnimPhase(null);
+      return;
+    }
+
+    if (flip.direction === "to-top") {
+      TAB_ORDER.forEach((tab, idx) => {
+        const el = topNavItemRefs.current[tab];
+        const from = flip.rects[tab];
+        if (!el || !from) return;
+        const to = el.getBoundingClientRect();
+        const dx = from.left - to.left;
+        const dy = Math.min(Math.max(from.top - to.top, 24), 260);
+        el.getAnimations?.().forEach((a) => a.cancel());
+        el.animate(
+          [
+            {
+              transform: `translate3d(${dx}px, ${dy}px, 0) scale(0.95)`,
+              opacity: 0.15,
+            },
+            {
+              transform: "translate3d(0, 0, 0) scale(1)",
+              opacity: 1,
+            },
+          ],
+          {
+            duration: 360,
+            delay: idx * 22,
+            easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+            fill: "backwards",
+          }
+        );
+      });
+      navAnimTimerRef.current = window.setTimeout(() => {
+        navAnimTimerRef.current = null;
+        setNavAnimPhase(null);
+      }, 520);
+    } else {
+      TAB_ORDER.forEach((tab, idx) => {
+        const el = getSidebarNavBtn(tab);
+        const from = flip.rects[tab];
+        if (!el || !from) return;
+        const to = el.getBoundingClientRect();
+        const dx = from.left - to.left;
+        const dy = Math.max(Math.min(from.top - to.top, -24), -260);
+        el.getAnimations?.().forEach((a) => a.cancel());
+        el.animate(
+          [
+            {
+              transform: `translate3d(${dx}px, ${dy}px, 0) scale(0.95)`,
+              opacity: 0.2,
+            },
+            {
+              transform: "translate3d(0, 0, 0) scale(1)",
+              opacity: 1,
+            },
+          ],
+          {
+            duration: 340,
+            delay: idx * 20,
+            easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+            fill: "backwards",
+          }
+        );
+      });
+      navAnimTimerRef.current = window.setTimeout(() => {
+        navAnimTimerRef.current = null;
+        setNavAnimPhase(null);
+      }, 450);
+    }
+  }, [sidebarCollapsed, getSidebarNavBtn]);
+
+  useEffect(() => {
+    return () => {
+      if (navAnimTimerRef.current !== null) {
+        window.clearTimeout(navAnimTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (
+        (ev.metaKey || ev.ctrlKey) &&
+        !ev.altKey &&
+        !ev.shiftKey &&
+        ev.key.toLowerCase() === "b"
+      ) {
+        const target = ev.target as HTMLElement | null;
+        if (
+          target instanceof HTMLInputElement ||
+          target instanceof HTMLTextAreaElement ||
+          target instanceof HTMLSelectElement ||
+          target?.isContentEditable
+        ) {
+          return;
+        }
+        ev.preventDefault();
+        toggleSidebar();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [toggleSidebar]);
 
   const switchTab = useCallback((next: NavTab) => {
     setActiveTab((prev) => {
@@ -763,7 +931,7 @@ export const App: React.FC = () => {
       window.removeEventListener("resize", updateIndicator);
       ro?.disconnect();
     };
-  }, [activeTab, t, activeRoomsCount, pendingDeliveriesCount, visiblePeers.length]);
+  }, [activeTab, t, activeRoomsCount, pendingDeliveriesCount, visiblePeers.length, sidebarCollapsed, navAnimPhase]);
 
   const handleTogglePause = async () => {
     setTogglingPause(true);
@@ -843,29 +1011,196 @@ export const App: React.FC = () => {
     typeof navigator !== "undefined" &&
     /Mac/i.test(navigator.platform || navigator.userAgent);
   const meta = t.app.tabs[activeTab];
+  const topNavItems: Array<{
+    id: NavTab;
+    label: string;
+    icon: React.ReactNode;
+    badge?: number | null;
+  }> = [
+    {
+      id: "rooms",
+      label: t.app.tabs.rooms.nav,
+      icon: <MessageSquare size={14} />,
+      badge: activeRoomsCount > 0 ? activeRoomsCount : null,
+    },
+    {
+      id: "sessiongraph",
+      label: t.app.tabs.sessiongraph.nav,
+      icon: <History size={14} />,
+    },
+    {
+      id: "roster",
+      label: t.app.tabs.roster.nav,
+      icon: <Users size={14} />,
+      badge: visiblePeers.length,
+    },
+    {
+      id: "harnesses",
+      label: t.app.tabs.harnesses.nav,
+      icon: <Plug size={14} />,
+    },
+    {
+      id: "activity",
+      label: t.app.tabs.activity.nav,
+      icon: <Activity size={14} />,
+      badge: pendingDeliveriesCount > 0 ? pendingDeliveriesCount : null,
+    },
+    {
+      id: "settings",
+      label: t.app.tabs.settings.nav,
+      icon: <Settings size={14} />,
+    },
+  ];
 
   return (
     <UiTooltipProvider>
-      <div className={`app-shell ${isMacTauri ? "tauri-overlay" : ""}`}>
-      {/* Sidebar */}
-      <aside className="sidebar">
-        {isMacTauri && <div className="sidebar-drag-strip" data-tauri-drag-region />}
-        <div className="brand">
-          <div className="brand-mark" aria-hidden="true">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.3" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M3 10l5-4 5 4" />
-              <path d="M3 16l4-3 4 3" />
-              <path d="M11 19l4-3 5 3" />
-            </svg>
-          </div>
-          <div>
-            <div className="brand-title">Flock</div>
-            <div className="brand-sub">
-              {health?.version ? `v${health.version}` : t.app.brandFallbackSub}
+      <div
+        className={`app-shell ${isMacTauri ? "tauri-overlay" : ""} ${
+          sidebarCollapsed ? "sidebar-collapsed" : ""
+        } ${navAnimPhase ? `nav-anim-${navAnimPhase}` : ""}`}
+      >
+      <header
+        className="topbar"
+        data-tauri-drag-region={tauriEnv ? "" : undefined}
+      >
+        <div
+          className="topbar-brand-slot"
+          data-tauri-drag-region={tauriEnv ? "" : undefined}
+        >
+          <UiTooltip
+            content={`${sidebarCollapsed ? t.app.expandSidebar : t.app.collapseSidebar} (${isMacTauri ? "⌘B" : "Ctrl+B"})`}
+            side="bottom"
+          >
+            <button
+              type="button"
+              className="sidebar-toggle-btn"
+              aria-label={sidebarCollapsed ? t.app.expandSidebar : t.app.collapseSidebar}
+              aria-expanded={!sidebarCollapsed}
+              onClick={toggleSidebar}
+            >
+              {sidebarCollapsed ? <PanelLeftOpen size={15} /> : <PanelLeftClose size={15} />}
+            </button>
+          </UiTooltip>
+          <div
+            className="brand"
+            data-tauri-drag-region={tauriEnv ? "" : undefined}
+          >
+            <div
+              className="brand-mark"
+              aria-hidden="true"
+              data-tauri-drag-region={tauriEnv ? "" : undefined}
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.3" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M3 10l5-4 5 4" />
+                <path d="M3 16l4-3 4 3" />
+                <path d="M11 19l4-3 5 3" />
+              </svg>
             </div>
+            {!sidebarCollapsed && (
+              <div
+                className="brand-text"
+                data-tauri-drag-region={tauriEnv ? "" : undefined}
+              >
+                <div
+                  className="brand-title"
+                  data-tauri-drag-region={tauriEnv ? "" : undefined}
+                >
+                  Flock
+                </div>
+                <div
+                  className="brand-sub"
+                  data-tauri-drag-region={tauriEnv ? "" : undefined}
+                >
+                  {health?.version ? `v${health.version}` : t.app.brandFallbackSub}
+                </div>
+              </div>
+            )}
           </div>
         </div>
 
+        {!sidebarCollapsed && <span className="topbar-divider" aria-hidden="true" />}
+
+        {sidebarCollapsed ? (
+          <nav className="topbar-nav" aria-label={t.app.navConsole}>
+            {topNavItems.map((item) => (
+              <UiTooltip key={item.id} content={item.label} side="bottom">
+                <button
+                  ref={(el) => {
+                    topNavItemRefs.current[item.id] = el;
+                  }}
+                  type="button"
+                  className={`topbar-nav-item ${activeTab === item.id ? "active" : ""}`}
+                  onClick={() => switchTab(item.id)}
+                >
+                  <span className="topbar-nav-icon">{item.icon}</span>
+                  <span className="topbar-nav-label">{item.label}</span>
+                  {item.badge != null && (
+                    <span className="nav-badge">{item.badge}</span>
+                  )}
+                </button>
+              </UiTooltip>
+            ))}
+          </nav>
+        ) : (
+          <div
+            key={activeTab}
+            className="topbar-left topbar-stage"
+            data-tauri-drag-region={tauriEnv ? "" : undefined}
+          >
+            <span className="topbar-title" data-tauri-drag-region={tauriEnv ? "" : undefined}>
+              {meta.title}
+            </span>
+            <span
+              className="topbar-sub"
+              title={meta.subtitle}
+              data-tauri-drag-region={tauriEnv ? "" : undefined}
+            >
+              {meta.subtitle}
+            </span>
+          </div>
+        )}
+
+        <div className="topbar-right">
+          {sgSyncing && (
+            <UiTooltip content={t.app.syncingPillTooltip} side="bottom">
+              <button
+                type="button"
+                className="sync-pill"
+                onClick={handleOpenWizard}
+              >
+                <span className="sync-pill-dot" />
+                <span>{fmt(t.app.syncingPill, { pct: syncPercent })}</span>
+              </button>
+            </UiTooltip>
+          )}
+          <span className="metric-pill">
+            <span className={`dot ${peersOnlineCount > 0 ? "green" : "gray"}`} />
+            {fmt(t.app.onlineCount, {
+              online: peersOnlineCount,
+              total: visiblePeers.length,
+            })}
+          </span>
+          <span className="metric-pill">
+            {fmt(t.app.queuedCount, { count: pendingDeliveriesCount })}
+          </span>
+          <UiTooltip content={t.app.killSwitchTooltip} side="bottom">
+            <button
+              type="button"
+              className={`btn btn-sm btn-kill ${paused ? "paused" : ""}`}
+              disabled={!online || togglingPause}
+              onClick={() => void handleTogglePause()}
+            >
+              {paused ? <PlayCircle size={14} /> : <PauseCircle size={14} />}
+              {paused ? t.app.resumeDeliveries : t.app.pauseDeliveries}
+            </button>
+          </UiTooltip>
+        </div>
+      </header>
+
+      <div className="app-body">
+      {/* Sidebar */}
+      <aside className="sidebar" aria-hidden={sidebarCollapsed} inert={sidebarCollapsed}>
+        <div className="sidebar-inner">
         <div className="nav-rail" ref={navRailRef}>
           <div
             className="nav-active-pill"
@@ -958,6 +1293,7 @@ export const App: React.FC = () => {
         </div>
 
         <div className="sidebar-footer">
+          <div className="sidebar-footer-divider" aria-hidden="true" />
           <div className="daemon-meta">
             <div className="daemon-status-row">
               <span className={`dot ${online ? (paused ? "amber" : "green") : "red"}`} />
@@ -980,6 +1316,7 @@ export const App: React.FC = () => {
           </div>
 
           <button
+            ref={sidebarSettingsRef}
             type="button"
             className={`nav-item sidebar-settings-btn ${activeTab === "settings" ? "active" : ""}`}
             onClick={() => switchTab("settings")}
@@ -990,68 +1327,11 @@ export const App: React.FC = () => {
             </span>
           </button>
         </div>
+        </div>
       </aside>
 
       {/* Main Content Area */}
       <div className="main-area">
-        <header
-          className="topbar"
-          data-tauri-drag-region={tauriEnv ? "" : undefined}
-        >
-          <div
-            key={activeTab}
-            className="topbar-left topbar-stage"
-            data-tauri-drag-region={tauriEnv ? "" : undefined}
-          >
-            <span className="topbar-title" data-tauri-drag-region={tauriEnv ? "" : undefined}>
-              {meta.title}
-            </span>
-            <span
-              className="topbar-sub"
-              title={meta.subtitle}
-              data-tauri-drag-region={tauriEnv ? "" : undefined}
-            >
-              {meta.subtitle}
-            </span>
-          </div>
-
-          <div className="topbar-right">
-            {sgSyncing && (
-              <UiTooltip content={t.app.syncingPillTooltip} side="bottom">
-                <button
-                  type="button"
-                  className="sync-pill"
-                  onClick={handleOpenWizard}
-                >
-                  <span className="sync-pill-dot" />
-                  <span>{fmt(t.app.syncingPill, { pct: syncPercent })}</span>
-                </button>
-              </UiTooltip>
-            )}
-            <span className="metric-pill">
-              <span className={`dot ${peersOnlineCount > 0 ? "green" : "gray"}`} />
-              {fmt(t.app.onlineCount, {
-                online: peersOnlineCount,
-                total: visiblePeers.length,
-              })}
-            </span>
-            <span className="metric-pill">
-              {fmt(t.app.queuedCount, { count: pendingDeliveriesCount })}
-            </span>
-            <UiTooltip content={t.app.killSwitchTooltip} side="bottom">
-              <button
-                type="button"
-                className={`btn btn-sm btn-kill ${paused ? "paused" : ""}`}
-                disabled={!online || togglingPause}
-                onClick={() => void handleTogglePause()}
-              >
-                {paused ? <PlayCircle size={14} /> : <PauseCircle size={14} />}
-                {paused ? t.app.resumeDeliveries : t.app.pauseDeliveries}
-              </button>
-            </UiTooltip>
-          </div>
-        </header>
-
         {!online && (
           <div className="banner offline" role="status">
             <div className="banner-left">
@@ -1159,6 +1439,7 @@ export const App: React.FC = () => {
             )}
           </div>
         </main>
+      </div>
       </div>
 
       <SessionGraphWizard

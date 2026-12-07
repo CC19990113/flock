@@ -17,6 +17,10 @@
         "title": "Flock",
         "titleBarStyle": "Overlay",
         "hiddenTitle": true,
+        "trafficLightPosition": {
+          "x": 14,
+          "y": 22
+        },
         "width": 1180,
         "height": 780,
         "minWidth": 900,

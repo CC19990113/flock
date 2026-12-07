@@ -41,6 +41,8 @@ export interface Messages {
     resumeNow: string;
     syncingPill: string;
     syncingPillTooltip: string;
+    collapseSidebar: string;
+    expandSidebar: string;
   };
   rooms: {
     roomsHeading: string;
@@ -410,6 +412,8 @@ const EN_MESSAGES: Messages = {
     resumeNow: "Resume Now",
     syncingPill: "Syncing {pct}%",
     syncingPillTooltip: "SessionGraph sync in progress — click to view live progress",
+    collapseSidebar: "Collapse Sidebar",
+    expandSidebar: "Expand Sidebar",
   },
   rooms: {
     roomsHeading: "Rooms ({count})",
@@ -924,6 +928,8 @@ const ZH_MESSAGES: Messages = {
     resumeNow: "立即恢复",
     syncingPill: "同步中 {pct}%",
     syncingPillTooltip: "SessionGraph 正在后台同步 — 点击打开实时进度",
+    collapseSidebar: "折叠侧边栏",
+    expandSidebar: "展开侧边栏",
   },
   rooms: {
     roomsHeading: "房间 ({count})",
