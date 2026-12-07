@@ -1210,6 +1210,65 @@ select {
   white-space: nowrap;
 }
 
+.room-list-item {
+  position: relative;
+}
+
+.room-row-actions {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-sm);
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(-1px);
+  transition: opacity 130ms ease, transform 130ms ease;
+}
+
+.room-list-item:hover .room-row-actions,
+.room-list-item:focus-within .room-row-actions {
+  opacity: 1;
+  pointer-events: auto;
+  transform: translateY(0);
+}
+
+.room-row-action-btn {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.room-row-action-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.room-row-action-btn.danger:hover:not(:disabled) {
+  background: var(--red-soft);
+  color: var(--red);
+}
+
+.room-row-action-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 /* Rooms chat pane */
 .chat-pane {
   position: relative;
@@ -1231,6 +1290,78 @@ select {
   padding: 12px 18px;
   background: var(--bg-surface);
   border-bottom: 1px solid var(--border-subtle);
+}
+
+.chat-meta-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 3px;
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+  min-width: 0;
+}
+
+.room-id-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 1px 6px;
+  margin-left: -6px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: 1.45;
+  cursor: pointer;
+  min-width: 0;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.room-id-copy-btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-subtle);
+  color: var(--text-primary);
+}
+
+.room-id-copy-btn.copied {
+  background: var(--green-soft);
+  border-color: rgba(5, 150, 105, 0.35);
+  color: var(--green);
+}
+
+.room-id-copy-label {
+  opacity: 0.78;
+  flex-shrink: 0;
+}
+
+.room-id-copy-value {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.room-id-copy-icon {
+  flex-shrink: 0;
+  opacity: 0.7;
+}
+
+.room-id-copy-btn:hover .room-id-copy-icon,
+.room-id-copy-btn.copied .room-id-copy-icon {
+  opacity: 1;
+}
+
+.chat-meta-sep {
+  opacity: 0.6;
+}
+
+.chat-meta-count {
+  white-space: nowrap;
 }
 
 .chat-timeline {
@@ -3176,6 +3307,25 @@ tr:last-child td {
     grid-template-columns: 196px minmax(0, 1fr);
   }
 
+  .sidebar-inner {
+    width: 196px;
+  }
+
+  .topbar-brand-slot {
+    width: 196px;
+    gap: 6px;
+  }
+
+  .app-shell.tauri-overlay .topbar-brand-slot {
+    padding: 0 8px 0 76px;
+  }
+
+  .app-shell.sidebar-collapsed .topbar-brand-slot {
+    width: auto;
+    gap: 6px;
+    padding-right: 4px;
+  }
+
   .split-view {
     grid-template-columns: 224px minmax(0, 1fr);
   }
@@ -3245,25 +3395,6 @@ tr:last-child td {
   .metric-pill {
     padding: 3px 8px;
     font-size: var(--text-xs);
-  }
-
-  .sidebar-inner {
-    width: 196px;
-  }
-
-  .topbar-brand-slot {
-    width: 196px;
-    gap: 6px;
-  }
-
-  .app-shell.tauri-overlay .topbar-brand-slot {
-    padding: 0 8px 0 76px;
-  }
-
-  .app-shell.sidebar-collapsed .topbar-brand-slot {
-    width: auto;
-    gap: 6px;
-    padding-right: 4px;
   }
 
   .split-view {

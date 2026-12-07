@@ -49,6 +49,10 @@ export interface Messages {
     roomFallbackTitle: string;
     roomMeta: string;
     roomMetaSingular: string;
+    messageCount: string;
+    messageCountSingular: string;
+    copyRoomIdTooltip: string;
+    copiedRoomIdToast: string;
     killSwitchPill: string;
     approvalBlocked: string;
     emptyTitle: string;
@@ -420,6 +424,10 @@ const EN_MESSAGES: Messages = {
     roomFallbackTitle: "Room: {id}",
     roomMeta: "room_id: {id} · {count} messages",
     roomMetaSingular: "room_id: {id} · {count} message",
+    messageCount: "{count} messages",
+    messageCountSingular: "{count} message",
+    copyRoomIdTooltip: "Click to copy room ID",
+    copiedRoomIdToast: "Copied room ID to clipboard",
     killSwitchPill: "Kill Switch Active — Deliveries Queued",
     approvalBlocked: "Approval Blocked:",
     emptyTitle: "Waiting for agents to collaborate",
@@ -936,6 +944,10 @@ const ZH_MESSAGES: Messages = {
     roomFallbackTitle: "房间：{id}",
     roomMeta: "room_id: {id} · 共 {count} 条消息",
     roomMetaSingular: "room_id: {id} · 共 {count} 条消息",
+    messageCount: "共 {count} 条消息",
+    messageCountSingular: "共 {count} 条消息",
+    copyRoomIdTooltip: "点击复制房间 ID",
+    copiedRoomIdToast: "已复制房间 ID 到剪贴板",
     killSwitchPill: "熔断开启中 — 消息已暂存队列",
     approvalBlocked: "等待人工审批：",
     emptyTitle: "等待 Agent 发起协作",

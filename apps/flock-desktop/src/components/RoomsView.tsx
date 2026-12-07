@@ -4,6 +4,7 @@ import {
   Archive,
   ArchiveRestore,
   Check,
+  Copy,
   ExternalLink,
   Pencil,
   Search,
@@ -128,7 +129,8 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
   const [editingRoomTitle, setEditingRoomTitle] = useState(false);
   const [draftRoomTitle, setDraftRoomTitle] = useState("");
   const [roomActionBusy, setRoomActionBusy] = useState(false);
-  const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
+  const [deleteTargetRoom, setDeleteTargetRoom] = useState<Room | null>(null);
+  const [copiedRoomId, setCopiedRoomId] = useState<string | null>(null);
 
   const [searchQuery, setSearchQuery] = useState("");
   const [searchScope, setSearchScope] = useState<"all" | "current">("all");
@@ -139,11 +141,15 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
 
   const timelineEndRef = useRef<HTMLDivElement | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const copiedRoomTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     return () => {
       if (toastTimerRef.current !== null) {
         window.clearTimeout(toastTimerRef.current);
+      }
+      if (copiedRoomTimerRef.current !== null) {
+        window.clearTimeout(copiedRoomTimerRef.current);
       }
     };
   }, []);
@@ -233,6 +239,21 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
     }
   };
 
+  const handleCopyRoomId = async (roomId: string) => {
+    const ok = await copyToClipboard(roomId);
+    if (ok) {
+      setCopiedRoomId(roomId);
+      if (copiedRoomTimerRef.current !== null) {
+        window.clearTimeout(copiedRoomTimerRef.current);
+      }
+      copiedRoomTimerRef.current = window.setTimeout(() => {
+        setCopiedRoomId(null);
+        copiedRoomTimerRef.current = null;
+      }, 1800);
+      showToast(t.rooms.copiedRoomIdToast);
+    }
+  };
+
   const handleOpenInApp = async (peerId: string, sessionId?: string | null) => {
     const kind = resolvePeerHarnessKind(peerId, peers);
     const workspacePath =
@@ -287,15 +308,15 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
     }
   };
 
-  const handleToggleArchive = async () => {
-    if (!currentRoom || roomActionBusy) return;
-    const nextArchived = !currentRoom.archived;
+  const handleToggleArchive = async (targetRoom: Room | null = currentRoom) => {
+    if (!targetRoom || roomActionBusy) return;
+    const nextArchived = !targetRoom.archived;
     setRoomActionBusy(true);
     try {
-      await onUpdateRoom(currentRoom.id, { archived: nextArchived });
-      if (nextArchived && !showArchived) {
+      await onUpdateRoom(targetRoom.id, { archived: nextArchived });
+      if (nextArchived && !showArchived && targetRoom.id === selectedRoomId) {
         const nextActive = rooms.find(
-          (r) => !r.archived && r.id !== currentRoom.id
+          (r) => !r.archived && r.id !== targetRoom.id
         );
         onSelectRoom(nextActive?.id ?? "");
       }
@@ -304,12 +325,12 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
     }
   };
 
-  const handleDeleteCurrentRoom = async () => {
-    if (!currentRoom || roomActionBusy) return;
+  const handleConfirmDeleteRoom = async () => {
+    if (!deleteTargetRoom || roomActionBusy) return;
     setRoomActionBusy(true);
     try {
-      await onDeleteRoom(currentRoom.id);
-      setDeleteConfirmOpen(false);
+      await onDeleteRoom(deleteTargetRoom.id);
+      setDeleteTargetRoom(null);
     } finally {
       setRoomActionBusy(false);
     }
@@ -388,11 +409,21 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
             </div>
           ) : (
             sortedRooms.map((room) => (
-              <button
+              <div
                 key={room.id}
-                type="button"
-                className={`list-row ${selectedRoomId === room.id ? "active" : ""}`}
+                role="button"
+                tabIndex={0}
+                className={`list-row room-list-item ${selectedRoomId === room.id ? "active" : ""}`}
                 onClick={() => onSelectRoom(room.id)}
+                onKeyDown={(e) => {
+                  if (
+                    e.target === e.currentTarget &&
+                    (e.key === "Enter" || e.key === " ")
+                  ) {
+                    e.preventDefault();
+                    onSelectRoom(room.id);
+                  }
+                }}
               >
                 <div className="list-row-top">
                   <span className="list-row-title">{room.title || room.id}</span>
@@ -404,7 +435,40 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
                   <span className="mono" title={room.id}>{room.id}</span>
                   <span>{formatTimestamp(room.updated_at, resolvedLocale)}</span>
                 </div>
-              </button>
+                <div className="room-row-actions">
+                  <UiTooltip
+                    content={room.archived ? t.rooms.unarchiveRoom : t.rooms.archiveRoom}
+                    side="top"
+                  >
+                    <button
+                      type="button"
+                      className="room-row-action-btn"
+                      aria-label={room.archived ? t.rooms.unarchiveRoom : t.rooms.archiveRoom}
+                      disabled={roomActionBusy}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void handleToggleArchive(room);
+                      }}
+                    >
+                      {room.archived ? <ArchiveRestore size={12} /> : <Archive size={12} />}
+                    </button>
+                  </UiTooltip>
+                  <UiTooltip content={t.rooms.deleteRoom} side="top">
+                    <button
+                      type="button"
+                      className="room-row-action-btn danger"
+                      aria-label={t.rooms.deleteRoom}
+                      disabled={roomActionBusy}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setDeleteTargetRoom(room);
+                      }}
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                  </UiTooltip>
+                </div>
+              </div>
             ))
           )}
         </div>
@@ -486,13 +550,31 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
               </div>
             )}
             {selectedRoomId && (
-              <div className="mono" style={{ color: "var(--text-muted)", overflowWrap: "anywhere" }}>
-                {fmt(
-                  roomMessages.length === 1
-                    ? t.rooms.roomMetaSingular
-                    : t.rooms.roomMeta,
-                  { id: selectedRoomId, count: roomMessages.length }
-                )}
+              <div className="chat-meta-row">
+                <UiTooltip content={t.rooms.copyRoomIdTooltip} side="bottom">
+                  <button
+                    type="button"
+                    className={`room-id-copy-btn ${copiedRoomId === selectedRoomId ? "copied" : ""}`}
+                    onClick={() => void handleCopyRoomId(selectedRoomId)}
+                  >
+                    <span className="room-id-copy-label">room_id:</span>
+                    <span className="room-id-copy-value">{selectedRoomId}</span>
+                    {copiedRoomId === selectedRoomId ? (
+                      <Check size={11} className="room-id-copy-icon" />
+                    ) : (
+                      <Copy size={11} className="room-id-copy-icon" />
+                    )}
+                  </button>
+                </UiTooltip>
+                <span className="chat-meta-sep" aria-hidden="true">·</span>
+                <span className="mono chat-meta-count">
+                  {fmt(
+                    roomMessages.length === 1
+                      ? t.rooms.messageCountSingular
+                      : t.rooms.messageCount,
+                    { count: roomMessages.length }
+                  )}
+                </span>
               </div>
             )}
           </div>
@@ -507,7 +589,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
                   type="button"
                   className="btn btn-sm"
                   disabled={roomActionBusy}
-                  onClick={() => void handleToggleArchive()}
+                  onClick={() => void handleToggleArchive(currentRoom)}
                 >
                   {currentRoom.archived ? (
                     <ArchiveRestore size={12} />
@@ -520,7 +602,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
                   type="button"
                   className="btn btn-danger btn-sm"
                   disabled={roomActionBusy}
-                  onClick={() => setDeleteConfirmOpen(true)}
+                  onClick={() => setDeleteTargetRoom(currentRoom)}
                 >
                   <Trash2 size={12} />
                   {t.rooms.deleteRoom}
@@ -889,13 +971,15 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
       </section>
 
       <ConfirmDialog
-        open={deleteConfirmOpen && currentRoom !== null}
-        onOpenChange={setDeleteConfirmOpen}
+        open={deleteTargetRoom !== null}
+        onOpenChange={(open) => {
+          if (!open) setDeleteTargetRoom(null);
+        }}
         title={t.rooms.deleteRoomTitle}
         description={
-          currentRoom
+          deleteTargetRoom
             ? fmt(t.rooms.deleteRoomConfirm, {
-                title: currentRoom.title || currentRoom.id,
+                title: deleteTargetRoom.title || deleteTargetRoom.id,
               })
             : ""
         }
@@ -903,7 +987,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
         cancelLabel={t.rooms.cancel}
         destructive
         busy={roomActionBusy}
-        onConfirm={handleDeleteCurrentRoom}
+        onConfirm={handleConfirmDeleteRoom}
       />
     </div>
   );
