@@ -50,11 +50,19 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
     result: ApplyResult;
   } | null>(null);
   const [restartPrompt, setRestartPrompt] = useState<string | null>(null);
-  const [lastActionMsg, setLastActionMsg] = useState<string | null>(null);
+  const [lastActionMsg, setLastActionMsg] = useState<{ id: number; text: string } | null>(null);
   const [showUndetected, setShowUndetected] = useState(false);
   const detectedHarnesses = harnesses.filter((h) => h.installed || h.applied);
+  const hasUnappliedDetected = detectedHarnesses.some((h) => !h.applied);
+  const hasAppliedDetected = detectedHarnesses.some((h) => h.applied);
   const hiddenCount = harnesses.length - detectedHarnesses.length;
   const visibleHarnesses = showUndetected ? harnesses : detectedHarnesses;
+
+  useEffect(() => {
+    if (!lastActionMsg) return;
+    const timer = window.setTimeout(() => setLastActionMsg(null), 4000);
+    return () => window.clearTimeout(timer);
+  }, [lastActionMsg]);
 
   const loadHarnesses = async () => {
     setLoading(true);
@@ -107,7 +115,7 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
           ? await api.applyHarness(target, false)
           : await api.rollbackHarness(target, false);
       setPreview(null);
-      setLastActionMsg(result.message);
+      setLastActionMsg({ id: Date.now(), text: result.message });
       if (result.needs_restart) {
         setRestartPrompt(getHarnessRestartNotice(t, target));
       }
@@ -198,7 +206,7 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
             type="button"
             className="btn btn-primary btn-sm"
             onClick={() => void handleExecute("all", "apply")}
-            disabled={!online || busyAction !== null || detectedHarnesses.length === 0}
+            disabled={!online || busyAction !== null || !hasUnappliedDetected}
           >
             <Play size={13} />
             {t.harnesses.applyAll}
@@ -207,7 +215,7 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
             type="button"
             className="btn btn-danger btn-sm"
             onClick={() => void handleDryRun("all", "rollback")}
-            disabled={!online || busyAction !== null || detectedHarnesses.length === 0}
+            disabled={!online || busyAction !== null || !hasAppliedDetected}
           >
             <RotateCcw size={13} />
             {t.harnesses.rollbackAll}
@@ -255,7 +263,7 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
             justifyContent: "space-between",
           }}
         >
-          <span>{lastActionMsg}</span>
+          <span>{lastActionMsg.text}</span>
           <button
             type="button"
             className="btn btn-sm"
@@ -354,22 +362,25 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
                     <Eye size={12} />
                     {h.applied ? t.harnesses.viewConfig : t.harnesses.dryRunDiff}
                   </button>
-                  <button
-                    type="button"
-                    className="btn btn-primary btn-sm"
-                    onClick={() => void handleExecute(target, "apply")}
-                    disabled={!online || busyAction !== null || !h.installed}
-                  >
-                    {t.harnesses.apply}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() => void handleDryRun(target, "rollback")}
-                    disabled={!online || busyAction !== null || !h.applied}
-                  >
-                    {t.harnesses.rollback}
-                  </button>
+                  {h.applied ? (
+                    <button
+                      type="button"
+                      className="btn btn-danger btn-sm"
+                      onClick={() => void handleDryRun(target, "rollback")}
+                      disabled={!online || busyAction !== null}
+                    >
+                      {t.harnesses.rollback}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      onClick={() => void handleExecute(target, "apply")}
+                      disabled={!online || busyAction !== null || !h.installed}
+                    >
+                      {t.harnesses.apply}
+                    </button>
+                  )}
                 </div>
               )}
             </article>

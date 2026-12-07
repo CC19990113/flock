@@ -351,7 +351,7 @@ const EN_MESSAGES: Messages = {
       harnesses: {
         nav: "Harnesses",
         title: "Harnesses",
-        subtitle: "Zero-interference plugin detection, dry-run diff & rollback",
+        subtitle: "Zero-interference plugin detection, config preview & uninstall",
       },
       activity: {
         nav: "Activity & Sessions",
@@ -501,7 +501,7 @@ const EN_MESSAGES: Messages = {
     doctor: "Doctor",
     previewDiffAll: "Preview Diff (All)",
     applyAll: "Apply All",
-    rollbackAll: "Rollback All",
+    rollbackAll: "Uninstall All",
     restartRequired: "Restart Required",
     restartAntigravity:
       "Antigravity plugin files updated. Reload the Antigravity window if the Flock MCP server does not appear automatically.",
@@ -552,7 +552,7 @@ const EN_MESSAGES: Messages = {
     dryRunDiff: "Dry-Run Diff",
     viewConfig: "View Config",
     apply: "Apply",
-    rollback: "Rollback",
+    rollback: "Uninstall",
     doctorReportTitle: "Harness Doctor Report",
     close: "Close",
     colStatus: "Status",
@@ -563,7 +563,7 @@ const EN_MESSAGES: Messages = {
     fail: "FAIL",
     previewTitleApply: "Dry-Run Apply Preview —",
     previewTitleApplied: "Applied Config —",
-    previewTitleRollback: "Dry-Run Rollback Preview —",
+    previewTitleRollback: "Uninstall Preview —",
     closeDiffAria: "Close diff preview",
     changesPending: "Changes Pending",
     upToDate: "Already Up To Date",
@@ -571,7 +571,7 @@ const EN_MESSAGES: Messages = {
     noByteChanges: "(No file byte changes)",
     cancel: "Cancel",
     confirmApply: "Confirm & Apply",
-    confirmRollback: "Confirm Rollback",
+    confirmRollback: "Confirm Uninstall",
     emptyTitle: "No installed harnesses detected",
     emptyDesc:
       "Install a supported GUI, TUI, or CLI harness (Antigravity, DSH Desktop, Claude Code, Codex, OpenCode, or Gemini CLI) and click Refresh.",
@@ -829,7 +829,7 @@ const ZH_MESSAGES: Messages = {
       harnesses: {
         nav: "接入管理",
         title: "Harness 接入",
-        subtitle: "零侵入插件检测、Dry-Run Diff 预览与一键回滚",
+        subtitle: "零侵入插件检测、配置预览与一键卸载",
       },
       activity: {
         nav: "状态与队列",
@@ -976,7 +976,7 @@ const ZH_MESSAGES: Messages = {
     doctor: "诊断",
     previewDiffAll: "预览全部 Diff",
     applyAll: "全部应用",
-    rollbackAll: "全部回滚",
+    rollbackAll: "全部卸载",
     restartRequired: "需要重启生效",
     restartAntigravity:
       "Antigravity 插件已更新。如果未自动出现 Flock MCP 服务，请重载 Antigravity 窗口。",
@@ -1027,7 +1027,7 @@ const ZH_MESSAGES: Messages = {
     dryRunDiff: "预览 Diff",
     viewConfig: "查看配置",
     apply: "应用接入",
-    rollback: "回滚",
+    rollback: "卸载",
     doctorReportTitle: "Harness 诊断报告",
     close: "关闭",
     colStatus: "状态",
@@ -1038,7 +1038,7 @@ const ZH_MESSAGES: Messages = {
     fail: "异常",
     previewTitleApply: "Dry-Run 应用预览 —",
     previewTitleApplied: "已写入配置 —",
-    previewTitleRollback: "Dry-Run 回滚预览 —",
+    previewTitleRollback: "卸载预览 —",
     closeDiffAria: "关闭 Diff 预览",
     changesPending: "有待应用变更",
     upToDate: "已是最新状态",
@@ -1046,7 +1046,7 @@ const ZH_MESSAGES: Messages = {
     noByteChanges: "（无文件字节变更）",
     cancel: "取消",
     confirmApply: "确认并应用",
-    confirmRollback: "确认回滚",
+    confirmRollback: "确认卸载",
     emptyTitle: "未检测到本机已安装的接入端",
     emptyDesc:
       "安装任意支持的 GUI、TUI 或 CLI（Antigravity、DSH Desktop、Claude Code、Codex、OpenCode、Gemini CLI）后点击刷新即可显示。",
