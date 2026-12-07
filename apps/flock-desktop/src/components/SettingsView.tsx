@@ -18,13 +18,74 @@ import {
   type LocaleMode,
   type MonoFamilyId,
   type ThemeMode,
+  type UiStyleId,
 } from "../preferences";
 
+const STYLE_OPTIONS: UiStyleId[] = ["instrument", "graphite", "ledger"];
 const THEME_OPTIONS: ThemeMode[] = ["system", "light", "dark"];
 const FONT_OPTIONS: FontFamilyId[] = ["system", "humanist", "serif", "mono"];
 const MONO_OPTIONS: MonoFamilyId[] = ["sf_mono", "jetbrains", "fira", "menlo"];
 const SIZE_OPTIONS: FontSizeId[] = ["sm", "md", "lg", "xl"];
 const LOCALE_OPTIONS: LocaleMode[] = ["system", "zh-CN", "en"];
+
+const StylePreviewThumbnail: React.FC<{
+  styleId: UiStyleId;
+  resolvedTheme: "light" | "dark";
+}> = ({ styleId, resolvedTheme }) => {
+  const tone = resolvedTheme === "dark" ? "is-dark" : "is-light";
+  return (
+    <div
+      className={`sp-preview sp-${styleId} ${tone}`}
+      aria-hidden="true"
+    >
+      <div className="sp-side">
+        <div className="sp-line sp-w70" />
+        <div className="sp-pill-nav" />
+        <div className="sp-line sp-w55" />
+      </div>
+      <div className="sp-main">
+        <div className="sp-top">
+          <div className="sp-line sp-w40" />
+          <div className="sp-cta" />
+        </div>
+        {styleId === "instrument" && (
+          <div className="sp-body-3col">
+            <div className="sp-box"><span className="sp-led" /></div>
+            <div className="sp-box"><span className="sp-led" /></div>
+            <div className="sp-box" />
+            <div className="sp-box" />
+            <div className="sp-box" />
+            <div className="sp-box" />
+          </div>
+        )}
+        {styleId === "graphite" && (
+          <div className="sp-body-2col">
+            <div className="sp-seg">
+              <span className="sp-seg-on" />
+              <span />
+            </div>
+            <div className="sp-2grid">
+              <div className="sp-gcard" />
+              <div className="sp-gcard" />
+            </div>
+          </div>
+        )}
+        {styleId === "ledger" && (
+          <div className="sp-body-ledger">
+            <div className="sp-kpi-row">
+              <span className="sp-kpi-dot" />
+              <span className="sp-kpi-dot" />
+              <span className="sp-kpi-dot" />
+            </div>
+            <div className="sp-lrow" />
+            <div className="sp-lrow" />
+            <div className="sp-lrow" />
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
 
 const ThemePreviewThumbnail: React.FC<{ mode: ThemeMode }> = ({ mode }) => {
   if (mode === "system") {
@@ -154,36 +215,77 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             )}
           </div>
 
-          <div className="theme-grid">
-            {THEME_OPTIONS.map((mode) => {
-              const active = preferences.theme === mode;
-              return (
-                <button
-                  key={mode}
-                  type="button"
-                  className={`theme-card ${active ? "active" : ""}`}
-                  onClick={() => updatePreferences({ theme: mode })}
-                  aria-pressed={active}
-                >
-                  <ThemePreviewThumbnail mode={mode} />
-                  <div className="theme-card-meta">
-                    <div>
-                      <div className="theme-card-title">
-                        {t.settings.themeNames[mode]}
+          <div className="settings-subsection">
+            <div>
+              <div className="field-label">{t.settings.uiStyleLabel}</div>
+              <div className="settings-section-desc">{t.settings.uiStyleDesc}</div>
+            </div>
+            <div className="theme-grid">
+              {STYLE_OPTIONS.map((styleId) => {
+                const active = preferences.uiStyle === styleId;
+                const copy = t.settings.uiStyles[styleId];
+                return (
+                  <button
+                    key={styleId}
+                    type="button"
+                    className={`theme-card ${active ? "active" : ""}`}
+                    onClick={() => updatePreferences({ uiStyle: styleId })}
+                    aria-pressed={active}
+                  >
+                    <StylePreviewThumbnail
+                      styleId={styleId}
+                      resolvedTheme={resolvedTheme}
+                    />
+                    <div className="theme-card-meta">
+                      <div>
+                        <div className="theme-card-title">{copy.name}</div>
+                        <div className="theme-card-desc">{copy.desc}</div>
                       </div>
-                      <div className="theme-card-desc">
-                        {t.settings.themeDescs[mode]}
-                      </div>
+                      {active && (
+                        <span className="pill accent">
+                          <Check size={11} />
+                        </span>
+                      )}
                     </div>
-                    {active && (
-                      <span className="pill accent">
-                        <Check size={11} />
-                      </span>
-                    )}
-                  </div>
-                </button>
-              );
-            })}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="settings-subsection">
+            <div className="field-label">{t.settings.colorModeLabel}</div>
+            <div className="theme-grid">
+              {THEME_OPTIONS.map((mode) => {
+                const active = preferences.theme === mode;
+                return (
+                  <button
+                    key={mode}
+                    type="button"
+                    className={`theme-card ${active ? "active" : ""}`}
+                    onClick={() => updatePreferences({ theme: mode })}
+                    aria-pressed={active}
+                  >
+                    <ThemePreviewThumbnail mode={mode} />
+                    <div className="theme-card-meta">
+                      <div>
+                        <div className="theme-card-title">
+                          {t.settings.themeNames[mode]}
+                        </div>
+                        <div className="theme-card-desc">
+                          {t.settings.themeDescs[mode]}
+                        </div>
+                      </div>
+                      {active && (
+                        <span className="pill accent">
+                          <Check size={11} />
+                        </span>
+                      )}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
           </div>
         </section>
 

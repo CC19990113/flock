@@ -33,12 +33,68 @@ interface HarnessesViewProps {
   onHarnessesUpdated?: (list: HarnessDetection[]) => void;
 }
 
+function parseHarnessDetails(
+  details: string,
+  labels: { path: string; binary: string; status: string }
+): Array<{ key: string; value: string }> {
+  const trimmed = details.trim();
+  if (!trimmed) return [];
+  const parts = trimmed.split(",").map((p) => p.trim()).filter(Boolean);
+  const pathEntries: string[] = [];
+  let binEntry = "";
+  const flagEntries: string[] = [];
+
+  for (const part of parts) {
+    const eqIdx = part.indexOf("=");
+    if (eqIdx === -1) {
+      flagEntries.push(part);
+      continue;
+    }
+    const k = part.slice(0, eqIdx).trim();
+    const v = part.slice(eqIdx + 1).trim();
+    if (k === "bin" || k === "binary") {
+      binEntry = v;
+    } else if (
+      k === "config" ||
+      k === "plugin_dir" ||
+      k === "profile_dir" ||
+      k === "gemini_home" ||
+      k.endsWith("_dir") ||
+      k.endsWith("_path")
+    ) {
+      pathEntries.push(
+        k === "config" || k === "plugin_dir" || k === "profile_dir"
+          ? v
+          : `${k}=${v}`
+      );
+    } else {
+      flagEntries.push(part);
+    }
+  }
+
+  const rows: Array<{ key: string; value: string }> = [];
+  if (pathEntries.length > 0) {
+    rows.push({ key: labels.path, value: pathEntries.join(" · ") });
+  }
+  if (binEntry) {
+    rows.push({ key: labels.binary, value: binEntry });
+  }
+  if (flagEntries.length > 0) {
+    rows.push({ key: labels.status, value: flagEntries.join(" · ") });
+  }
+  if (rows.length === 0) {
+    rows.push({ key: labels.status, value: trimmed });
+  }
+  return rows;
+}
+
 export const HarnessesView: React.FC<HarnessesViewProps> = ({
   online,
   peerAvatars,
   onHarnessesUpdated,
 }) => {
-  const { t } = usePreferences();
+  const { preferences, t } = usePreferences();
+  const uiStyle = preferences.uiStyle;
   const resolveAvatarUrl = (hId: string, defaultPeerId: string) =>
     peerAvatars?.[hId] ?? peerAvatars?.[defaultPeerId];
   const [harnesses, setHarnesses] = useState<HarnessDetection[]>([]);
@@ -50,11 +106,20 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
     result: ApplyResult;
   } | null>(null);
   const [showUndetected, setShowUndetected] = useState(false);
+  const [filterMode, setFilterMode] = useState<"all" | "running" | "applied">("all");
   const detectedHarnesses = harnesses.filter((h) => h.installed || h.applied);
   const hasUnappliedDetected = detectedHarnesses.some((h) => !h.applied);
   const hasAppliedDetected = detectedHarnesses.some((h) => h.applied);
   const hiddenCount = harnesses.length - detectedHarnesses.length;
-  const visibleHarnesses = showUndetected ? harnesses : detectedHarnesses;
+  const baseVisible = showUndetected ? harnesses : detectedHarnesses;
+  const runningCount = baseVisible.filter((h) => h.running).length;
+  const appliedCount = baseVisible.filter((h) => h.applied).length;
+  const visibleHarnesses =
+    uiStyle === "graphite" && filterMode === "running"
+      ? baseVisible.filter((h) => h.running)
+      : uiStyle === "graphite" && filterMode === "applied"
+        ? baseVisible.filter((h) => h.applied)
+        : baseVisible;
 
   const loadHarnesses = async () => {
     setLoading(true);
@@ -131,11 +196,86 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
     }
   };
 
+  const renderStatusBadges = (h: HarnessDetection) => (
+    <div className="harness-badges">
+      {h.phase2 && <span className="pill accent">{t.harnesses.phase2Badge}</span>}
+      {h.installed ? (
+        <span className="pill green">{t.harnesses.installedBadge}</span>
+      ) : (
+        <span className="pill slate">{t.harnesses.notDetectedBadge}</span>
+      )}
+      {!h.phase2 && (
+        <span className={`pill ${h.applied ? "blue" : "amber"}`}>
+          {h.applied ? t.harnesses.appliedBadge : t.harnesses.notAppliedBadge}
+        </span>
+      )}
+      {h.running && <span className="pill green">{t.harnesses.runningBadge}</span>}
+    </div>
+  );
+
+  const renderHarnessActions = (h: HarnessDetection, target: HarnessTarget) => {
+    if (h.phase2) return null;
+    return (
+      <div className="harness-action-row">
+        <button
+          type="button"
+          className="btn btn-sm"
+          onClick={() => void handleDryRun(target, "apply")}
+          disabled={!online || busyAction !== null}
+        >
+          <Eye size={12} />
+          {h.applied ? t.harnesses.viewConfig : t.harnesses.dryRunDiff}
+        </button>
+        {h.applied ? (
+          <button
+            type="button"
+            className="btn btn-danger btn-sm"
+            onClick={() => void handleDryRun(target, "rollback")}
+            disabled={!online || busyAction !== null}
+          >
+            {t.harnesses.rollback}
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            onClick={() => void handleExecute(target, "apply")}
+            disabled={!online || busyAction !== null || !h.installed}
+          >
+            {t.harnesses.apply}
+          </button>
+        )}
+      </div>
+    );
+  };
+
   return (
     <div className="page-scroll">
+      {/* Ledger KPI Strip */}
+      {uiStyle === "ledger" && (
+        <div className="ledger-kpi-strip">
+          <div className="ledger-kpi-cell">
+            <div className="ledger-kpi-num">{String(detectedHarnesses.length).padStart(2, "0")}</div>
+            <div className="ledger-kpi-label">{t.harnesses.kpiDetected}</div>
+          </div>
+          <div className="ledger-kpi-cell">
+            <div className="ledger-kpi-num">{String(appliedCount).padStart(2, "0")}</div>
+            <div className="ledger-kpi-label">{t.harnesses.kpiApplied}</div>
+          </div>
+          <div className="ledger-kpi-cell">
+            <div className="ledger-kpi-num is-live">{String(runningCount).padStart(2, "0")}</div>
+            <div className="ledger-kpi-label">{t.harnesses.kpiRunning}</div>
+          </div>
+          <div className="ledger-kpi-cell">
+            <div className="ledger-kpi-num">{String(hiddenCount).padStart(2, "0")}</div>
+            <div className="ledger-kpi-label">{t.harnesses.kpiUndetected}</div>
+          </div>
+        </div>
+      )}
+
       {/* Global Harness Actions */}
       <div
-        className="card"
+        className="card harness-header-bar"
         style={{
           display: "flex",
           alignItems: "center",
@@ -153,7 +293,34 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
           </div>
         </div>
 
-        <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+        <div className="harness-toolbar-actions">
+          {uiStyle === "graphite" && (
+            <div className="harness-segmented" role="group">
+              <button
+                type="button"
+                className={`harness-seg-btn ${filterMode === "all" ? "active" : ""}`}
+                onClick={() => setFilterMode("all")}
+              >
+                {fmt(t.harnesses.filterAll, { count: baseVisible.length })}
+              </button>
+              <button
+                type="button"
+                className={`harness-seg-btn ${filterMode === "running" ? "active" : ""}`}
+                onClick={() => setFilterMode("running")}
+              >
+                {fmt(t.harnesses.filterRunning, { count: runningCount })}
+              </button>
+              <button
+                type="button"
+                className={`harness-seg-btn ${filterMode === "applied" ? "active" : ""}`}
+                onClick={() => setFilterMode("applied")}
+              >
+                {fmt(t.harnesses.filterApplied, { count: appliedCount })}
+              </button>
+            </div>
+          )}
+
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
           <button
             type="button"
             className="btn btn-sm"
@@ -211,10 +378,11 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
             <RotateCcw size={13} />
             {t.harnesses.rollbackAll}
           </button>
+          </div>
         </div>
       </div>
 
-      {/* Detected Harnesses Grid */}
+      {/* Detected Harnesses List / Grid (style-aware) */}
       {!loading && visibleHarnesses.length === 0 ? (
         <div
           className="card"
@@ -233,93 +401,138 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
             {t.harnesses.emptyDesc}
           </div>
         </div>
-      ) : (
-        <div className="card-grid">
+      ) : uiStyle === "ledger" ? (
+        <div className="ledger-table">
+          <div className="ledger-head">
+            <span>{t.harnesses.colHarness}</span>
+            <span>{t.harnesses.colLedgerStatus}</span>
+            <span>{t.harnesses.colLedgerPath}</span>
+            <span style={{ textAlign: "right" }}>{t.harnesses.colActions}</span>
+          </div>
           {visibleHarnesses.map((h) => {
-          const target = toHarnessTarget(h.id);
-          const meta = getHarnessMeta(h.id);
-          const displayLabel = getHarnessLabel(t, h.id) || h.name;
-          return (
-            <article key={h.id} className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-              <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 8 }}>
-                <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+            const target = toHarnessTarget(h.id);
+            const meta = getHarnessMeta(h.id);
+            const displayLabel = getHarnessLabel(t, h.id) || h.name;
+            return (
+              <div key={h.id} className="ledger-row">
+                <div className="ledger-cell-app">
                   <PeerAvatar
                     peerId={displayLabel}
                     harnessKind={meta.kind}
                     avatarUrl={resolveAvatarUrl(h.id, meta.defaultPeerId)}
-                    size={34}
+                    size={32}
                   />
                   <div style={{ minWidth: 0 }}>
                     <div style={{ fontWeight: 650, fontSize: "var(--text-md)", lineHeight: 1.25 }}>
                       {displayLabel}
                     </div>
-                    <div
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        gap: 6,
-                        marginTop: 4,
-                      }}
-                    >
-                      <span className={`pill ${meta.tone} mono`}>{h.id}</span>
+                    <div className="mono" style={{ color: "var(--text-muted)" }}>
+                      {h.id}
                     </div>
                   </div>
                 </div>
-                <div style={{ display: "flex", gap: 5, flexWrap: "wrap", justifyContent: "flex-end" }}>
-                  {h.phase2 && <span className="pill accent">{t.harnesses.phase2Badge}</span>}
-                  {h.installed ? (
-                    <span className="pill green">{t.harnesses.installedBadge}</span>
-                  ) : (
-                    <span className="pill slate">{t.harnesses.notDetectedBadge}</span>
-                  )}
-                  {!h.phase2 && (
-                    <span className={`pill ${h.applied ? "blue" : "amber"}`}>
-                      {h.applied ? t.harnesses.appliedBadge : t.harnesses.notAppliedBadge}
-                    </span>
-                  )}
-                  {h.running && <span className="pill green">{t.harnesses.runningBadge}</span>}
+                <div>{renderStatusBadges(h)}</div>
+                <div className="harness-details mono">
+                  {h.details || t.harnesses.noDetails}
+                </div>
+                <div className="ledger-cell-actions">
+                  {renderHarnessActions(h, target)}
                 </div>
               </div>
-
-              <div className="harness-details">
-                {h.details || t.harnesses.noDetails}
-              </div>
-
-              {!h.phase2 && (
-                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", paddingTop: 4, borderTop: "1px solid var(--border-subtle)" }}>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() => void handleDryRun(target, "apply")}
-                    disabled={!online || busyAction !== null}
-                  >
-                    <Eye size={12} />
-                    {h.applied ? t.harnesses.viewConfig : t.harnesses.dryRunDiff}
-                  </button>
-                  {h.applied ? (
-                    <button
-                      type="button"
-                      className="btn btn-danger btn-sm"
-                      onClick={() => void handleDryRun(target, "rollback")}
-                      disabled={!online || busyAction !== null}
-                    >
-                      {t.harnesses.rollback}
-                    </button>
+            );
+          })}
+        </div>
+      ) : uiStyle === "instrument" ? (
+        <div className="harness-matrix-instrument">
+          {visibleHarnesses.map((h) => {
+            const target = toHarnessTarget(h.id);
+            const meta = getHarnessMeta(h.id);
+            const displayLabel = getHarnessLabel(t, h.id) || h.name;
+            const kvRows = parseHarnessDetails(h.details || "", {
+              path: t.harnesses.kvPath,
+              binary: t.harnesses.kvBinary,
+              status: t.harnesses.kvStatus,
+            });
+            return (
+              <article key={h.id} className="inst-card">
+                <div className="inst-head">
+                  <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+                    <PeerAvatar
+                      peerId={displayLabel}
+                      harnessKind={meta.kind}
+                      avatarUrl={resolveAvatarUrl(h.id, meta.defaultPeerId)}
+                      size={32}
+                    />
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontWeight: 650, fontSize: "var(--text-md)", lineHeight: 1.25 }}>
+                        {displayLabel}
+                      </div>
+                      <div className="mono" style={{ color: "var(--text-muted)", marginTop: 2 }}>
+                        {h.id}
+                      </div>
+                    </div>
+                  </div>
+                  {renderStatusBadges(h)}
+                </div>
+                <div className="kv-table">
+                  {kvRows.length > 0 ? (
+                    kvRows.map((row, idx) => (
+                      <div key={idx} className="kv-row">
+                        <span className="kv-key">{row.key}</span>
+                        <span className="kv-val">{row.value}</span>
+                      </div>
+                    ))
                   ) : (
-                    <button
-                      type="button"
-                      className="btn btn-primary btn-sm"
-                      onClick={() => void handleExecute(target, "apply")}
-                      disabled={!online || busyAction !== null || !h.installed}
-                    >
-                      {t.harnesses.apply}
-                    </button>
+                    <div className="harness-details">{t.harnesses.noDetails}</div>
                   )}
                 </div>
-              )}
-            </article>
-          );
-        })}
+                <div className="inst-foot">
+                  {renderHarnessActions(h, target)}
+                </div>
+              </article>
+            );
+          })}
+        </div>
+      ) : (
+        <div className="harness-matrix-graphite">
+          {visibleHarnesses.map((h) => {
+            const target = toHarnessTarget(h.id);
+            const meta = getHarnessMeta(h.id);
+            const displayLabel = getHarnessLabel(t, h.id) || h.name;
+            return (
+              <article key={h.id} className="card graphite-card">
+                <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 10 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0 }}>
+                    <PeerAvatar
+                      peerId={displayLabel}
+                      harnessKind={meta.kind}
+                      avatarUrl={resolveAvatarUrl(h.id, meta.defaultPeerId)}
+                      size={36}
+                    />
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontWeight: 650, fontSize: "var(--text-md)", lineHeight: 1.25 }}>
+                        {displayLabel}
+                      </div>
+                      <div className="mono" style={{ color: "var(--text-muted)", marginTop: 2 }}>
+                        {h.id}
+                      </div>
+                    </div>
+                  </div>
+                  {renderStatusBadges(h)}
+                </div>
+
+                <div className="path-well">
+                  <div className="harness-details mono">
+                    {h.details || t.harnesses.noDetails}
+                  </div>
+                </div>
+
+                <div className="graphite-foot">
+                  {renderHarnessActions(h, target)}
+                </div>
+              </article>
+            );
+          })}
         </div>
       )}
 

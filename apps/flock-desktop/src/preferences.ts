@@ -2,6 +2,7 @@ import { isTauriEnv } from "./api";
 
 export type ThemeMode = "system" | "light" | "dark";
 export type ResolvedTheme = "light" | "dark";
+export type UiStyleId = "instrument" | "graphite" | "ledger";
 
 export type FontFamilyId = "system" | "humanist" | "serif" | "mono";
 export type MonoFamilyId = "sf_mono" | "jetbrains" | "fira" | "menlo";
@@ -11,6 +12,7 @@ export type LocaleMode = "system" | "zh-CN" | "en";
 export type ResolvedLocale = "zh-CN" | "en";
 
 export interface AppPreferences {
+  uiStyle: UiStyleId;
   theme: ThemeMode;
   fontFamily: FontFamilyId;
   monoFamily: MonoFamilyId;
@@ -21,6 +23,7 @@ export interface AppPreferences {
 export const PREFERENCES_STORAGE_KEY = "flock.desktop.preferences.v1";
 
 export const DEFAULT_PREFERENCES: AppPreferences = {
+  uiStyle: "graphite",
   theme: "system",
   fontFamily: "system",
   monoFamily: "sf_mono",
@@ -69,6 +72,13 @@ export function loadPreferences(): AppPreferences {
     if (!raw) return { ...DEFAULT_PREFERENCES };
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     return {
+      uiStyle: isOneOf(parsed.uiStyle, [
+        "instrument",
+        "graphite",
+        "ledger",
+      ] as const)
+        ? parsed.uiStyle
+        : DEFAULT_PREFERENCES.uiStyle,
       theme: isOneOf(parsed.theme, ["system", "light", "dark"] as const)
         ? parsed.theme
         : DEFAULT_PREFERENCES.theme,
@@ -143,6 +153,7 @@ export function applyPreferencesToDocument(
 
   if (typeof document !== "undefined") {
     const root = document.documentElement;
+    root.dataset.uiStyle = prefs.uiStyle;
     root.dataset.theme = resolvedTheme;
     root.style.colorScheme = resolvedTheme;
     root.style.setProperty("--font-sans", FONT_FAMILY_STACKS[prefs.fontFamily]);

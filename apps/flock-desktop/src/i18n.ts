@@ -4,6 +4,7 @@ import type {
   FontSizeId,
   MonoFamilyId,
   ResolvedLocale,
+  UiStyleId,
 } from "./preferences";
 
 export interface Messages {
@@ -192,6 +193,20 @@ export interface Messages {
     emptyDesc: string;
     showUndetectedCount: string;
     hideUndetected: string;
+    filterAll: string;
+    filterRunning: string;
+    filterApplied: string;
+    kpiDetected: string;
+    kpiApplied: string;
+    kpiRunning: string;
+    kpiUndetected: string;
+    colHarness: string;
+    colLedgerStatus: string;
+    colLedgerPath: string;
+    colActions: string;
+    kvPath: string;
+    kvBinary: string;
+    kvStatus: string;
   };
   activity: {
     sessionsHeading: string;
@@ -301,6 +316,10 @@ export interface Messages {
       light: string;
       dark: string;
     };
+    uiStyleLabel: string;
+    uiStyleDesc: string;
+    colorModeLabel: string;
+    uiStyles: Record<UiStyleId, { name: string; desc: string }>;
     typographyTitle: string;
     typographyDesc: string;
     interfaceFontLabel: string;
@@ -587,6 +606,20 @@ const EN_MESSAGES: Messages = {
       "Install a supported GUI, TUI, or CLI harness (Antigravity, DSH Desktop, Claude Code, Codex, OpenCode, or Gemini CLI) and click Refresh.",
     showUndetectedCount: "Show undetected ({count})",
     hideUndetected: "Hide undetected",
+    filterAll: "All ({count})",
+    filterRunning: "Running ({count})",
+    filterApplied: "Connected ({count})",
+    kpiDetected: "Detected Harnesses",
+    kpiApplied: "Connected",
+    kpiRunning: "Running Now",
+    kpiUndetected: "Not Detected",
+    colHarness: "Harness",
+    colLedgerStatus: "Status",
+    colLedgerPath: "Config Path & Checks",
+    colActions: "Actions",
+    kvPath: "Config",
+    kvBinary: "Binary",
+    kvStatus: "Status",
   },
   activity: {
     sessionsHeading: "Live Peer Sessions ({count})",
@@ -731,6 +764,24 @@ const EN_MESSAGES: Messages = {
       system: "Match macOS appearance automatically",
       light: "Crisp daylight surfaces & subtle borders",
       dark: "Low-glare charcoal canvas for night work",
+    },
+    uiStyleLabel: "Interface Style",
+    uiStyleDesc:
+      "Choose layout character and surface craft — each style adapts to both Light and Dark modes.",
+    colorModeLabel: "Color Mode",
+    uiStyles: {
+      instrument: {
+        name: "Obsidian Instrument",
+        desc: "Crisp 1px borders, emerald signal accents & 3-col telemetry cards",
+      },
+      graphite: {
+        name: "macOS Graphite",
+        desc: "Pure neutral vibrancy, inverted primary CTA & 2-col cards",
+      },
+      ledger: {
+        name: "Architectural Ledger",
+        desc: "Warm stone/charcoal contrast, KPI strip & horizontal audit rows",
+      },
     },
     typographyTitle: "Typography & Scale",
     typographyDesc:
@@ -1067,6 +1118,20 @@ const ZH_MESSAGES: Messages = {
       "安装任意支持的 GUI、TUI 或 CLI（Antigravity、DSH Desktop、Claude Code、Codex、OpenCode、Gemini CLI）后点击刷新即可显示。",
     showUndetectedCount: "显示未检测到 ({count})",
     hideUndetected: "隐藏未检测到",
+    filterAll: "全部 ({count})",
+    filterRunning: "运行中 ({count})",
+    filterApplied: "已接入 ({count})",
+    kpiDetected: "已发现终端",
+    kpiApplied: "已完成接入",
+    kpiRunning: "当前运行中",
+    kpiUndetected: "未检测到",
+    colHarness: "终端应用",
+    colLedgerStatus: "运行状态",
+    colLedgerPath: "接入配置路径与检查",
+    colActions: "操作",
+    kvPath: "配置路径",
+    kvBinary: "二进制",
+    kvStatus: "状态检查",
   },
   activity: {
     sessionsHeading: "活跃节点会话 ({count})",
@@ -1210,6 +1275,24 @@ const ZH_MESSAGES: Messages = {
       system: "自动匹配 macOS 系统外观",
       light: "明亮通透的日间桌面风格",
       dark: "低眩光深炭灰夜间工作界面",
+    },
+    uiStyleLabel: "界面风格",
+    uiStyleDesc:
+      "选择排版骨架与视觉材质，三种风格均独立适配浅色与深色模式。",
+    colorModeLabel: "明暗模式",
+    uiStyles: {
+      instrument: {
+        name: "精密仪器台",
+        desc: "1px 精密框线、翡翠信号灯与三列参数表卡片",
+      },
+      graphite: {
+        name: "原生石墨",
+        desc: "零色偏中性石墨、反色主按钮与分段双栏卡片",
+      },
+      ledger: {
+        name: "建筑台账",
+        desc: "暖石/暖炭高反差、顶部数字标尺与全宽横向台账",
+      },
     },
     typographyTitle: "字体与字号缩放",
     typographyDesc: "独立配置界面主字体、会话 ID / Diff 等宽字体以及全局基础字号。",
