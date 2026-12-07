@@ -13,7 +13,12 @@ import { MultiSelectDropdown, SelectDropdown, type DropdownOption } from "./Drop
 import { PeerAvatar } from "./PeerAvatar";
 import { ConfirmDialog } from "./ui/AlertDialog";
 import { UiSwitch } from "./ui/Switch";
-import type { HarnessKind, PeerProfile, PeerStatusSummary } from "../types";
+import type {
+  DispatchPreference,
+  HarnessKind,
+  PeerProfile,
+  PeerStatusSummary,
+} from "../types";
 
 interface RosterViewProps {
   peers: PeerStatusSummary[];
@@ -37,6 +42,7 @@ const DEFAULT_NEW_PEER: PeerProfile = {
     allowed_callers: null,
     max_autonomous_hops: 8,
     debounce_ms: 2000,
+    dispatch_preference: "app_first",
   },
 };
 
@@ -557,6 +563,30 @@ export const RosterView: React.FC<RosterViewProps> = ({
                     }
                   />
                 </label>
+
+                {draft.harness_kind === "antigravity" && (
+                  <div className="field full">
+                    <span className="field-label">{t.harnesses.dispatchModeLabel}</span>
+                    <SelectDropdown
+                      value={draft.permissions.dispatch_preference ?? "app_first"}
+                      options={[
+                        { value: "app_first", label: t.harnesses.dispatchModes.app_first },
+                        { value: "app_only", label: t.harnesses.dispatchModes.app_only },
+                        { value: "cli_only", label: t.harnesses.dispatchModes.cli_only },
+                      ]}
+                      onChange={(val) =>
+                        setDraft({
+                          ...draft,
+                          permissions: {
+                            ...draft.permissions,
+                            dispatch_preference: val as DispatchPreference,
+                          },
+                        })
+                      }
+                      ariaLabel={t.harnesses.dispatchModeLabel}
+                    />
+                  </div>
+                )}
 
                 <div className="field full">
                   <span className="field-label">{t.roster.allowedCallersLabel}</span>

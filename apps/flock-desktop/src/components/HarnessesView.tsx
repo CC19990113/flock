@@ -1,12 +1,14 @@
 import React, { useEffect, useState } from "react";
 import {
   AlertCircle,
+  AppWindow,
   CheckCircle2,
   Eye,
   Play,
   RefreshCw,
   RotateCcw,
   Stethoscope,
+  Terminal,
 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "../api";
@@ -18,19 +20,26 @@ import {
 } from "../harnesses";
 import { usePreferences } from "../PreferencesContext";
 import { fmt } from "../i18n";
+import { SelectDropdown } from "./Dropdown";
 import { PeerAvatar } from "./PeerAvatar";
 import { ModalDialog } from "./ui/Dialog";
+import { UiTooltip } from "./ui/Tooltip";
 import type {
   ApplyResult,
+  DispatchPreference,
   DoctorReport,
   HarnessDetection,
   HarnessTarget,
+  PeerProfile,
+  PeerStatusSummary,
 } from "../types";
 
 interface HarnessesViewProps {
   online: boolean;
+  peers?: PeerStatusSummary[];
   peerAvatars?: Record<string, string>;
   onHarnessesUpdated?: (list: HarnessDetection[]) => void;
+  onSavePeer?: (peer: PeerProfile) => Promise<void>;
 }
 
 function parseHarnessDetails(
@@ -90,8 +99,10 @@ function parseHarnessDetails(
 
 export const HarnessesView: React.FC<HarnessesViewProps> = ({
   online,
+  peers,
   peerAvatars,
   onHarnessesUpdated,
+  onSavePeer,
 }) => {
   const { preferences, t } = usePreferences();
   const uiStyle = preferences.uiStyle;
@@ -112,11 +123,13 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
   const hasAppliedDetected = detectedHarnesses.some((h) => h.applied);
   const hiddenCount = harnesses.length - detectedHarnesses.length;
   const baseVisible = showUndetected ? harnesses : detectedHarnesses;
-  const runningCount = baseVisible.filter((h) => h.running).length;
+  const isHarnessRunning = (h: HarnessDetection) =>
+    Boolean(h.running || h.running_gui || h.running_cli);
+  const runningCount = baseVisible.filter(isHarnessRunning).length;
   const appliedCount = baseVisible.filter((h) => h.applied).length;
   const visibleHarnesses =
     uiStyle === "graphite" && filterMode === "running"
-      ? baseVisible.filter((h) => h.running)
+      ? baseVisible.filter(isHarnessRunning)
       : uiStyle === "graphite" && filterMode === "applied"
         ? baseVisible.filter((h) => h.applied)
         : baseVisible;
@@ -196,27 +209,141 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
     }
   };
 
-  const renderStatusBadges = (h: HarnessDetection) => (
-    <div className="harness-badges">
-      {h.phase2 && <span className="pill accent">{t.harnesses.phase2Badge}</span>}
-      {h.installed ? (
-        <span className="pill green">{t.harnesses.installedBadge}</span>
-      ) : (
-        <span className="pill slate">{t.harnesses.notDetectedBadge}</span>
-      )}
-      {!h.phase2 && (
-        <span className={`pill ${h.applied ? "blue" : "amber"}`}>
-          {h.applied ? t.harnesses.appliedBadge : t.harnesses.notAppliedBadge}
-        </span>
-      )}
-      {h.running && <span className="pill green">{t.harnesses.runningBadge}</span>}
-    </div>
-  );
+  const resolvePeerForHarness = (h: HarnessDetection): PeerStatusSummary | undefined => {
+    if (!peers || peers.length === 0) return undefined;
+    const meta = getHarnessMeta(h.id);
+    return peers.find(
+      (p) => p.id === meta.defaultPeerId || p.harness_kind === meta.kind
+    );
+  };
 
-  const renderHarnessActions = (h: HarnessDetection, target: HarnessTarget) => {
+  const handleDispatchModeChange = async (
+    h: HarnessDetection,
+    peer: PeerStatusSummary,
+    nextPref: DispatchPreference
+  ) => {
+    if (!onSavePeer || busyAction !== null) return;
+    setBusyAction(`mode:${h.id}`);
+    try {
+      const cleanProfile: PeerProfile = {
+        id: peer.id,
+        display_name: peer.display_name,
+        harness_kind: peer.harness_kind,
+        capabilities: peer.capabilities,
+        description: peer.description,
+        endpoint: peer.endpoint,
+        permissions: {
+          ...peer.permissions,
+          dispatch_preference: nextPref,
+        },
+      };
+      await onSavePeer(cleanProfile);
+      const displayName = getHarnessLabel(t, h.id) || h.name;
+      toast.success(
+        fmt(t.harnesses.dispatchModeSaved, {
+          name: displayName,
+          mode: t.harnesses.dispatchModes[nextPref],
+        })
+      );
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const renderStatusBadges = (h: HarnessDetection, pref: DispatchPreference) => {
+    const supportsDualMode = Boolean(h.supports_gui && h.supports_cli);
+    return (
+      <div className="harness-badges">
+        {h.phase2 && <span className="pill accent">{t.harnesses.phase2Badge}</span>}
+        {!h.installed && (
+          <span className="pill slate">{t.harnesses.notDetectedBadge}</span>
+        )}
+        {!h.phase2 && (
+          <span className={`pill ${h.applied ? "blue" : "amber"}`}>
+            {h.applied ? t.harnesses.appliedBadge : t.harnesses.notAppliedBadge}
+          </span>
+        )}
+        {supportsDualMode && pref === "cli_only" ? (
+          h.running_cli && (
+            <span className="pill teal">
+              <Terminal size={11} />
+              {t.harnesses.runningCliBadge}
+            </span>
+          )
+        ) : supportsDualMode && pref === "app_only" ? (
+          h.running_gui ? (
+            <span className="pill green">
+              <AppWindow size={11} />
+              {t.harnesses.runningGuiBadge}
+            </span>
+          ) : (
+            h.installed && (
+              <span className="pill slate">
+                <AppWindow size={11} />
+                {t.harnesses.waitingAppBadge}
+              </span>
+            )
+          )
+        ) : supportsDualMode && h.running_gui && h.running_cli ? (
+          <>
+            <span className="pill green">
+              <AppWindow size={11} />
+              {t.harnesses.runningGuiBadge}
+            </span>
+            <UiTooltip content={t.harnesses.cliStandbyTooltip} side="top">
+              <span className="pill slate">
+                <Terminal size={11} />
+                {t.harnesses.cliStandbyBadge}
+              </span>
+            </UiTooltip>
+          </>
+        ) : h.running_gui ? (
+          <span className="pill green">
+            <AppWindow size={11} />
+            {t.harnesses.runningGuiBadge}
+          </span>
+        ) : h.running_cli ? (
+          <span className="pill teal">
+            <Terminal size={11} />
+            {t.harnesses.runningCliBadge}
+          </span>
+        ) : (
+          h.running && <span className="pill green">{t.harnesses.runningBadge}</span>
+        )}
+      </div>
+    );
+  };
+
+  const renderHarnessActions = (
+    h: HarnessDetection,
+    target: HarnessTarget,
+    peer?: PeerStatusSummary
+  ) => {
     if (h.phase2) return null;
+    const supportsDualMode = Boolean(h.supports_gui && h.supports_cli);
+    const pref: DispatchPreference =
+      peer?.permissions.dispatch_preference ?? "app_first";
     return (
       <div className="harness-action-row">
+        {supportsDualMode && peer && onSavePeer && (
+          <SelectDropdown
+            size="sm"
+            value={pref}
+            ariaLabel={t.harnesses.dispatchModeLabel}
+            minWidth={132}
+            disabled={!online || busyAction !== null}
+            options={[
+              { value: "app_first", label: t.harnesses.dispatchModes.app_first },
+              { value: "app_only", label: t.harnesses.dispatchModes.app_only },
+              { value: "cli_only", label: t.harnesses.dispatchModes.cli_only },
+            ]}
+            onChange={(val) =>
+              void handleDispatchModeChange(h, peer, val as DispatchPreference)
+            }
+          />
+        )}
         <button
           type="button"
           className="btn btn-sm"
@@ -413,6 +540,9 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
             const target = toHarnessTarget(h.id);
             const meta = getHarnessMeta(h.id);
             const displayLabel = getHarnessLabel(t, h.id) || h.name;
+            const peer = resolvePeerForHarness(h);
+            const pref: DispatchPreference =
+              peer?.permissions.dispatch_preference ?? "app_first";
             return (
               <div key={h.id} className="ledger-row">
                 <div className="ledger-cell-app">
@@ -431,12 +561,12 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
                     </div>
                   </div>
                 </div>
-                <div>{renderStatusBadges(h)}</div>
+                <div>{renderStatusBadges(h, pref)}</div>
                 <div className="harness-details mono">
                   {h.details || t.harnesses.noDetails}
                 </div>
                 <div className="ledger-cell-actions">
-                  {renderHarnessActions(h, target)}
+                  {renderHarnessActions(h, target, peer)}
                 </div>
               </div>
             );
@@ -448,6 +578,9 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
             const target = toHarnessTarget(h.id);
             const meta = getHarnessMeta(h.id);
             const displayLabel = getHarnessLabel(t, h.id) || h.name;
+            const peer = resolvePeerForHarness(h);
+            const pref: DispatchPreference =
+              peer?.permissions.dispatch_preference ?? "app_first";
             const kvRows = parseHarnessDetails(h.details || "", {
               path: t.harnesses.kvPath,
               binary: t.harnesses.kvBinary,
@@ -472,7 +605,7 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
                       </div>
                     </div>
                   </div>
-                  {renderStatusBadges(h)}
+                  {renderStatusBadges(h, pref)}
                 </div>
                 <div className="kv-table">
                   {kvRows.length > 0 ? (
@@ -487,7 +620,7 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
                   )}
                 </div>
                 <div className="inst-foot">
-                  {renderHarnessActions(h, target)}
+                  {renderHarnessActions(h, target, peer)}
                 </div>
               </article>
             );
@@ -499,6 +632,9 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
             const target = toHarnessTarget(h.id);
             const meta = getHarnessMeta(h.id);
             const displayLabel = getHarnessLabel(t, h.id) || h.name;
+            const peer = resolvePeerForHarness(h);
+            const pref: DispatchPreference =
+              peer?.permissions.dispatch_preference ?? "app_first";
             return (
               <article key={h.id} className="card graphite-card">
                 <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 10 }}>
@@ -518,7 +654,7 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
                       </div>
                     </div>
                   </div>
-                  {renderStatusBadges(h)}
+                  {renderStatusBadges(h, pref)}
                 </div>
 
                 <div className="path-well">
@@ -528,7 +664,7 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
                 </div>
 
                 <div className="graphite-foot">
-                  {renderHarnessActions(h, target)}
+                  {renderHarnessActions(h, target, peer)}
                 </div>
               </article>
             );

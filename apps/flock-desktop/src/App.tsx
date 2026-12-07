@@ -1418,8 +1418,10 @@ export const App: React.FC = () => {
             {activeTab === "harnesses" && (
               <HarnessesView
                 online={online}
+                peers={peers}
                 peerAvatars={peerAvatars}
                 onHarnessesUpdated={setHarnesses}
+                onSavePeer={handleSavePeer}
               />
             )}
 

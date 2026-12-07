@@ -171,6 +171,18 @@ export interface Messages {
     appliedBadge: string;
     notAppliedBadge: string;
     runningBadge: string;
+    runningGuiBadge: string;
+    runningCliBadge: string;
+    cliStandbyBadge: string;
+    cliStandbyTooltip: string;
+    waitingAppBadge: string;
+    dispatchModeLabel: string;
+    dispatchModes: {
+      app_first: string;
+      app_only: string;
+      cli_only: string;
+    };
+    dispatchModeSaved: string;
     noDetails: string;
     dryRunDiff: string;
     viewConfig: string;
@@ -298,6 +310,8 @@ export interface Messages {
     metricElapsed: string;
     unitSessPerSec: string;
     liveFeedTitle: string;
+    liveFeedLive: string;
+    liveFeedWritingHint: string;
     liveFeedEmpty: string;
     runInBgBtn: string;
     doneTitle: string;
@@ -589,6 +603,19 @@ const EN_MESSAGES: Messages = {
     appliedBadge: "Applied",
     notAppliedBadge: "Not Applied",
     runningBadge: "Running",
+    runningGuiBadge: "App Running",
+    runningCliBadge: "Terminal Running",
+    cliStandbyBadge: "CLI Ready",
+    cliStandbyTooltip:
+      "App is preferred; falls back to Terminal automatically when App is closed",
+    waitingAppBadge: "Waiting for App",
+    dispatchModeLabel: "Dispatch Mode",
+    dispatchModes: {
+      app_first: "App First (Auto)",
+      app_only: "App Only",
+      cli_only: "Terminal Only",
+    },
+    dispatchModeSaved: "Updated {name} dispatch mode: {mode}",
     noDetails: "No additional details",
     dryRunDiff: "Dry-Run Diff",
     viewConfig: "View Config",
@@ -746,6 +773,8 @@ const EN_MESSAGES: Messages = {
     metricElapsed: "Elapsed",
     unitSessPerSec: "{rate} sess/s",
     liveFeedTitle: "Live Indexing Stream",
+    liveFeedLive: "LIVE",
+    liveFeedWritingHint: "Committing SQLite & FTS5 index...",
     liveFeedEmpty: "Waiting for parser telemetry...",
     runInBgBtn: "Run in Background",
     doneTitle: "SessionGraph Ready",
@@ -1107,6 +1136,18 @@ const ZH_MESSAGES: Messages = {
     appliedBadge: "已接入",
     notAppliedBadge: "未接入",
     runningBadge: "运行中",
+    runningGuiBadge: "App 运行中",
+    runningCliBadge: "终端运行中",
+    cliStandbyBadge: "终端待命",
+    cliStandbyTooltip: "当前优先使用 App；App 关闭时自动切换终端拉起",
+    waitingAppBadge: "等待 App 打开",
+    dispatchModeLabel: "调用方式",
+    dispatchModes: {
+      app_first: "App 优先（自动）",
+      app_only: "仅 App",
+      cli_only: "仅终端",
+    },
+    dispatchModeSaved: "已更新 {name} 调用方式：{mode}",
     noDetails: "暂无详细信息",
     dryRunDiff: "预览 Diff",
     viewConfig: "查看配置",
@@ -1264,6 +1305,8 @@ const ZH_MESSAGES: Messages = {
     metricElapsed: "已耗时",
     unitSessPerSec: "{rate} 会话/秒",
     liveFeedTitle: "实时索引流",
+    liveFeedLive: "实时",
+    liveFeedWritingHint: "正在写入独立 SQLite 与全文索引...",
     liveFeedEmpty: "等待解析工作线程回报...",
     runInBgBtn: "后台继续",
     doneTitle: "SessionGraph 同步完成",

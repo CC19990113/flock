@@ -11,6 +11,8 @@ export type PeerEndpoint =
   | { kind: "local" }
   | { kind: "remote"; url: string; auth_ref?: string };
 
+export type DispatchPreference = "app_first" | "app_only" | "cli_only";
+
 export interface PeerPermissions {
   can_be_called: boolean;
   can_initiate: boolean;
@@ -21,6 +23,7 @@ export interface PeerPermissions {
   debounce_ms: number;
   max_retries?: number;
   retry_backoff_ms?: number;
+  dispatch_preference?: DispatchPreference;
 }
 
 export interface PeerProfile {
@@ -179,6 +182,10 @@ export interface HarnessDetection {
   installed: boolean;
   applied: boolean;
   running: boolean;
+  running_gui?: boolean;
+  running_cli?: boolean;
+  supports_gui?: boolean;
+  supports_cli?: boolean;
   details: string;
   phase2: boolean;
 }
@@ -444,6 +451,7 @@ export interface SessionGraphSourceProgress {
 export interface SessionGraphProgressPayload {
   run_id: string;
   phase: string;
+  phase_progress?: number;
   current_source?: string | null;
   current_workspace?: string | null;
   current_session_id?: string | null;

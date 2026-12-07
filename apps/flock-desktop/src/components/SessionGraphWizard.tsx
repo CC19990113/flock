@@ -14,6 +14,7 @@ import { api, formatBytes } from "../api";
 import { usePreferences } from "../PreferencesContext";
 import { fmt } from "../i18n";
 import { ModalDialog } from "./ui/Dialog";
+import { SessionGraphRingParticles } from "./SessionGraphRingParticles";
 import type {
   SessionGraphProgressPayload,
   SessionGraphSetupResponse,
@@ -63,15 +64,59 @@ const ORBIT_COORDS: Array<{ x: number; y: number }> = [
   { x: 408, y: 204 },
 ];
 
+interface FeedEntry {
+  seq: number;
+  text: string;
+}
+
+function extractNewItems(seenTail: string[], incoming: string[]): string[] {
+  if (incoming.length === 0) return [];
+  const maxOverlap = Math.min(seenTail.length, incoming.length);
+  let overlap = 0;
+  for (let len = maxOverlap; len >= 1; len--) {
+    let matches = true;
+    const offset = seenTail.length - len;
+    for (let i = 0; i < len; i++) {
+      if (seenTail[offset + i] !== incoming[i]) {
+        matches = false;
+        break;
+      }
+    }
+    if (matches) {
+      overlap = len;
+      break;
+    }
+  }
+  return incoming.slice(overlap);
+}
+
+function getFeedTagColor(tag: string): string {
+  if (tag === "sqlite") return "var(--green)";
+  if (tag === "scan") return "var(--blue)";
+  return SOURCE_COLOR[tag] ?? "var(--accent)";
+}
+
+function splitFeedLine(line: string): { tag: string | null; rest: string } {
+  const match = line.match(/^\[([^\]]+)\]\s*(.*)$/);
+  if (!match) return { tag: null, rest: line };
+  return { tag: match[1], rest: match[2] };
+}
+
 function computeProgressPct(progress: SessionGraphProgressPayload | null): number {
   if (!progress) return 0;
   if (progress.phase === "done") return 100;
-  if (progress.phase === "writing") return 96;
+  if (progress.phase === "writing") {
+    if (typeof progress.phase_progress === "number") {
+      const clamped = Math.max(0, Math.min(100, progress.phase_progress));
+      return 92 + Math.round((clamped / 100) * 7);
+    }
+    return 95;
+  }
   if (progress.total_sessions <= 0) {
     return progress.phase === "discovering" ? 12 : 20;
   }
   const ratio = progress.processed_sessions / progress.total_sessions;
-  return Math.max(8, Math.min(94, Math.round(ratio * 86) + 8));
+  return Math.max(8, Math.min(91, Math.round(ratio * 83) + 8));
 }
 
 export const SessionGraphWizard: React.FC<SessionGraphWizardProps> = ({
@@ -91,7 +136,16 @@ export const SessionGraphWizard: React.FC<SessionGraphWizardProps> = ({
   const [discoverError, setDiscoverError] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
   const [startError, setStartError] = useState<string | null>(null);
-  const feedEndRef = useRef<HTMLDivElement | null>(null);
+  const [feedEntries, setFeedEntries] = useState<FeedEntry[]>([]);
+  const feedBodyRef = useRef<HTMLDivElement | null>(null);
+  const pinnedToBottomRef = useRef(true);
+  const programmaticScrollRef = useRef(false);
+  const seenTailRef = useRef<string[]>([]);
+  const pendingQueueRef = useRef<string[]>([]);
+  const scrollRafRef = useRef<number>(0);
+  const lastRunIdRef = useRef<string | null>(null);
+  const seqRef = useRef(0);
+  const isDoneProgress = stage === "done" || progress?.phase === "done";
 
   const runDiscovery = async () => {
     setStage("discovering");
@@ -141,8 +195,144 @@ export const SessionGraphWizard: React.FC<SessionGraphWizardProps> = ({
   }, [isOpen, progress?.phase, stage]);
 
   useEffect(() => {
-    feedEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [progress?.recent_items?.length]);
+    if (!progress) return;
+    const runChanged =
+      Boolean(progress.run_id) && lastRunIdRef.current !== progress.run_id;
+    if (runChanged) {
+      lastRunIdRef.current = progress.run_id;
+      seenTailRef.current = [];
+      pendingQueueRef.current = [];
+      pinnedToBottomRef.current = true;
+      setFeedEntries([]);
+    }
+    const incoming = progress.recent_items ?? [];
+    const added = extractNewItems(
+      runChanged ? [] : seenTailRef.current,
+      incoming
+    );
+    seenTailRef.current = incoming.slice(-32);
+    if (added.length === 0) return;
+
+    const reducedMotion =
+      window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ?? false;
+    if (reducedMotion) {
+      setFeedEntries((prev) =>
+        [
+          ...(runChanged ? [] : prev),
+          ...added.map((text) => ({ seq: ++seqRef.current, text })),
+        ].slice(-60)
+      );
+      return;
+    }
+
+    pendingQueueRef.current.push(...added);
+    if (pendingQueueRef.current.length > 48) {
+      pendingQueueRef.current = pendingQueueRef.current.slice(-48);
+    }
+  }, [progress?.run_id, progress?.recent_items]);
+
+  useEffect(() => {
+    if (!isOpen || (stage !== "syncing" && stage !== "done")) return;
+    let timerId = 0;
+    let cancelled = false;
+
+    const scheduleNext = () => {
+      if (cancelled) return;
+      if (pendingQueueRef.current.length > 0) {
+        const nextLine = pendingQueueRef.current.shift()!;
+        setFeedEntries((prev) =>
+          [...prev, { seq: ++seqRef.current, text: nextLine }].slice(-60)
+        );
+      }
+      const rem = pendingQueueRef.current.length;
+      if (isDoneProgress && rem === 0) {
+        return;
+      }
+      const delay = isDoneProgress
+        ? 18
+        : rem > 16
+          ? 24
+          : rem > 6
+            ? 42
+            : rem > 2
+              ? 62
+              : rem > 0
+                ? 85
+                : 50;
+      timerId = window.setTimeout(scheduleNext, delay);
+    };
+
+    timerId = window.setTimeout(scheduleNext, 16);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timerId);
+    };
+  }, [isOpen, stage, isDoneProgress]);
+
+  useEffect(() => {
+    if (!isOpen || !pinnedToBottomRef.current) return;
+    const el = feedBodyRef.current;
+    if (!el) return;
+
+    if (scrollRafRef.current) {
+      window.cancelAnimationFrame(scrollRafRef.current);
+      scrollRafRef.current = 0;
+    }
+
+    const reducedMotion =
+      window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ?? false;
+    if (reducedMotion) {
+      programmaticScrollRef.current = true;
+      el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
+      const clearRaf = window.requestAnimationFrame(() => {
+        programmaticScrollRef.current = false;
+      });
+      return () => {
+        window.cancelAnimationFrame(clearRaf);
+        programmaticScrollRef.current = false;
+      };
+    }
+
+    let lastTs = performance.now();
+    let clearRaf = 0;
+    const step = (now: number) => {
+      const dt = Math.min(0.05, Math.max(0.004, (now - lastTs) / 1000));
+      lastTs = now;
+      const target = Math.max(0, el.scrollHeight - el.clientHeight);
+      const diff = target - el.scrollTop;
+      programmaticScrollRef.current = true;
+      if (Math.abs(diff) <= 0.6) {
+        el.scrollTop = target;
+        scrollRafRef.current = 0;
+        clearRaf = window.requestAnimationFrame(() => {
+          programmaticScrollRef.current = false;
+        });
+        return;
+      }
+      el.scrollTop += diff * (1 - Math.exp(-16 * dt));
+      scrollRafRef.current = window.requestAnimationFrame(step);
+    };
+
+    scrollRafRef.current = window.requestAnimationFrame(step);
+    return () => {
+      if (scrollRafRef.current) {
+        window.cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = 0;
+      }
+      if (clearRaf) {
+        window.cancelAnimationFrame(clearRaf);
+      }
+      programmaticScrollRef.current = false;
+    };
+  }, [isOpen, feedEntries, progress?.phase]);
+
+  const handleFeedScroll = () => {
+    if (programmaticScrollRef.current) return;
+    const el = feedBodyRef.current;
+    if (!el) return;
+    pinnedToBottomRef.current =
+      el.scrollHeight - el.scrollTop - el.clientHeight <= 24;
+  };
 
   const selectedSummary = useMemo(() => {
     const set = new Set(selectedSources);
@@ -173,6 +363,11 @@ export const SessionGraphWizard: React.FC<SessionGraphWizardProps> = ({
         force: Boolean(initialSetup?.initialized),
         save_setup: true,
       });
+      seenTailRef.current = [];
+      pendingQueueRef.current = [];
+      setFeedEntries([]);
+      lastRunIdRef.current = res.run_id;
+      pinnedToBottomRef.current = true;
       setStage("syncing");
       onSyncStarted(res.run_id);
     } catch (err) {
@@ -504,164 +699,189 @@ export const SessionGraphWizard: React.FC<SessionGraphWizardProps> = ({
                 </div>
               )}
 
-              {/* Animated Orbital Constellation SVG Graph */}
+              {/* Animated Orbital Constellation SVG Graph + Ring Particles */}
               <div className="sg-orbit-wrap">
-                <svg
-                  viewBox="0 0 520 240"
-                  className="sg-orbit-svg"
-                  role="img"
-                  aria-label={t.wizard.syncingTitle}
-                >
-                  <defs>
-                    <radialGradient id="sgCoreGlow" cx="50%" cy="50%" r="50%">
-                      <stop
-                        offset="0%"
-                        stopColor={isDone ? "var(--green)" : "var(--accent)"}
-                        stopOpacity="0.34"
-                      />
-                      <stop
-                        offset="100%"
-                        stopColor={isDone ? "var(--green)" : "var(--accent)"}
-                        stopOpacity="0"
-                      />
-                    </radialGradient>
-                  </defs>
-
-                  <circle cx="260" cy="124" r="82" fill="url(#sgCoreGlow)" />
-
-                  {activePerSource.slice(0, ORBIT_COORDS.length).map((sp, idx) => {
-                    const pos = ORBIT_COORDS[idx % ORBIT_COORDS.length];
-                    const cx = 260;
-                    const cy = 124;
-                    const midX = (pos.x + cx) / 2;
-                    const midY = (pos.y + cy) / 2 - (pos.y < cy ? 16 : -16);
-                    const pathD = `M ${pos.x} ${pos.y} Q ${midX} ${midY} ${cx} ${cy}`;
-                    const pathId = `sg-conduit-${sp.source}`;
-                    const isSourceActive =
-                      sp.status === "parsing" || sp.status === "scanning";
-                    const isSourceDone = sp.status === "done" || isDone;
-                    const color = isSourceDone
-                      ? "var(--green)"
-                      : isSourceActive
-                        ? SOURCE_COLOR[sp.source] ?? "var(--accent)"
-                        : "var(--border-strong)";
-
-                    return (
-                      <g key={sp.source}>
-                        <path
-                          id={pathId}
-                          d={pathD}
-                          fill="none"
-                          stroke={color}
-                          strokeWidth={isSourceActive || isSourceDone ? 2.2 : 1.3}
-                          strokeOpacity={isSourceActive || isSourceDone ? 0.85 : 0.45}
-                          strokeDasharray={isSourceActive ? "6 6" : isSourceDone ? undefined : "3 5"}
-                          className={isSourceActive ? "sg-conduit-active" : undefined}
+                <div className="sg-orbit-stage">
+                  <svg
+                    viewBox="0 0 520 240"
+                    className="sg-orbit-svg"
+                    role="img"
+                    aria-label={t.wizard.syncingTitle}
+                  >
+                    <defs>
+                      <radialGradient id="sgCoreGlow" cx="50%" cy="50%" r="50%">
+                        <stop
+                          offset="0%"
+                          stopColor={isDone ? "var(--green)" : "var(--accent)"}
+                          stopOpacity="0.34"
                         />
-                        {isSourceActive && (
-                          <circle r="3.6" fill={color}>
-                            <animateMotion
-                              dur="1.3s"
-                              repeatCount="indefinite"
-                              path={pathD}
-                            />
-                          </circle>
-                        )}
-                      </g>
-                    );
-                  })}
-
-                  {/* Central Flock Core Hub */}
-                  <g transform="translate(260, 124)">
-                    <circle
-                      r={ringRadius}
-                      fill="var(--bg-surface)"
-                      stroke="var(--border-subtle)"
-                      strokeWidth="6"
-                    />
-                    <circle
-                      r={ringRadius}
-                      fill="none"
-                      stroke={isDone ? "var(--green)" : "var(--accent)"}
-                      strokeWidth="6"
-                      strokeLinecap="round"
-                      strokeDasharray={ringCircumference}
-                      strokeDashoffset={ringOffset}
-                      transform="rotate(-90)"
-                      style={{ transition: "stroke-dashoffset 220ms ease, stroke 240ms ease" }}
-                    />
-                    <text
-                      textAnchor="middle"
-                      dy="-2"
-                      fill="var(--text-primary)"
-                      fontSize="15"
-                      fontWeight="700"
-                      className="mono"
-                    >
-                      {pct}%
-                    </text>
-                    <text
-                      textAnchor="middle"
-                      dy="14"
-                      fill="var(--text-muted)"
-                      fontSize="9.5"
-                      fontWeight="600"
-                    >
-                      SessionGraph
-                    </text>
-                  </g>
-
-                  {/* Radial Source Nodes */}
-                  {activePerSource.slice(0, ORBIT_COORDS.length).map((sp, idx) => {
-                    const pos = ORBIT_COORDS[idx % ORBIT_COORDS.length];
-                    const isSourceActive =
-                      sp.status === "parsing" || sp.status === "scanning";
-                    const isSourceDone = sp.status === "done" || isDone;
-                    const nodeColor = isSourceDone
-                      ? "var(--green)"
-                      : SOURCE_COLOR[sp.source] ?? "var(--accent)";
-                    const label = SOURCE_SHORT[sp.source] ?? sp.source;
-                    const countText = `${sp.processed}/${sp.discovered}`;
-                    const estTextWidth = Math.max(label.length * 6.8, countText.length * 6.4);
-                    const pillW = Math.max(110, Math.min(152, Math.ceil(estTextWidth + 42)));
-                    const halfW = pillW / 2;
-                    const dotX = -halfW + 15;
-                    const textX = -halfW + 26;
-                    return (
-                      <g key={sp.source} transform={`translate(${pos.x}, ${pos.y})`}>
-                        <rect
-                          x={-halfW}
-                          y="-19"
-                          width={pillW}
-                          height="38"
-                          rx="19"
-                          fill="var(--bg-surface)"
-                          stroke={isSourceActive || isSourceDone ? nodeColor : "var(--border-strong)"}
-                          strokeWidth={isSourceActive ? 2 : 1.2}
+                        <stop
+                          offset="100%"
+                          stopColor={isDone ? "var(--green)" : "var(--accent)"}
+                          stopOpacity="0"
                         />
-                        <circle cx={dotX} cy="0" r="4.5" fill={nodeColor} />
-                        <text
-                          x={textX}
-                          y="-2"
-                          fill="var(--text-primary)"
-                          fontSize="10.5"
-                          fontWeight="650"
-                        >
-                          {label}
-                        </text>
-                        <text
-                          x={textX}
-                          y="11"
-                          fill="var(--text-muted)"
-                          fontSize="9"
-                          className="mono"
-                        >
-                          {countText}
-                        </text>
-                      </g>
-                    );
-                  })}
-                </svg>
+                      </radialGradient>
+                      <filter id="sgRingGlow" x="-40%" y="-40%" width="180%" height="180%">
+                        <feGaussianBlur stdDeviation="2.6" result="blur" />
+                        <feMerge>
+                          <feMergeNode in="blur" />
+                          <feMergeNode in="SourceGraphic" />
+                        </feMerge>
+                      </filter>
+                    </defs>
+
+                    <circle cx="260" cy="124" r="82" fill="url(#sgCoreGlow)" />
+
+                    {activePerSource.slice(0, ORBIT_COORDS.length).map((sp, idx) => {
+                      const pos = ORBIT_COORDS[idx % ORBIT_COORDS.length];
+                      const cx = 260;
+                      const cy = 124;
+                      const midX = (pos.x + cx) / 2;
+                      const midY = (pos.y + cy) / 2 - (pos.y < cy ? 16 : -16);
+                      const pathD = `M ${pos.x} ${pos.y} Q ${midX} ${midY} ${cx} ${cy}`;
+                      const pathId = `sg-conduit-${sp.source}`;
+                      const isSourceActive =
+                        sp.status === "parsing" || sp.status === "scanning";
+                      const isSourceDone = sp.status === "done" || isDone;
+                      const color = isSourceDone
+                        ? "var(--green)"
+                        : isSourceActive
+                          ? SOURCE_COLOR[sp.source] ?? "var(--accent)"
+                          : "var(--border-strong)";
+
+                      return (
+                        <g key={sp.source}>
+                          <path
+                            id={pathId}
+                            d={pathD}
+                            fill="none"
+                            stroke={color}
+                            strokeWidth={isSourceActive || isSourceDone ? 2.2 : 1.3}
+                            strokeOpacity={isSourceActive || isSourceDone ? 0.85 : 0.45}
+                            strokeDasharray={isSourceActive ? "6 6" : isSourceDone ? undefined : "3 5"}
+                            className={isSourceActive ? "sg-conduit-active" : undefined}
+                          />
+                          {isSourceActive && (
+                            <circle r="3.6" fill={color}>
+                              <animateMotion
+                                dur="1.3s"
+                                repeatCount="indefinite"
+                                path={pathD}
+                              />
+                            </circle>
+                          )}
+                        </g>
+                      );
+                    })}
+
+                    {/* Central Flock Core Hub */}
+                    <g transform="translate(260, 124)">
+                      <circle
+                        r={ringRadius + 9}
+                        fill="none"
+                        stroke={isDone ? "var(--green)" : "var(--accent)"}
+                        strokeOpacity="0.28"
+                        strokeWidth="1.2"
+                        strokeDasharray="3 6"
+                        className="sg-ring-orbit-halo"
+                      />
+                      <circle
+                        r={ringRadius}
+                        fill="var(--bg-surface)"
+                        stroke="var(--border-subtle)"
+                        strokeWidth="6"
+                      />
+                      <circle
+                        r={ringRadius}
+                        fill="none"
+                        stroke={isDone ? "var(--green)" : "var(--accent)"}
+                        strokeWidth="6"
+                        strokeLinecap="round"
+                        strokeDasharray={ringCircumference}
+                        strokeDashoffset={ringOffset}
+                        transform="rotate(-90)"
+                        filter="url(#sgRingGlow)"
+                        style={{ transition: "stroke-dashoffset 220ms ease, stroke 240ms ease" }}
+                      />
+                      <text
+                        textAnchor="middle"
+                        dy="-2"
+                        fill="var(--text-primary)"
+                        fontSize="15"
+                        fontWeight="700"
+                        className="mono"
+                      >
+                        {pct}%
+                      </text>
+                      <text
+                        textAnchor="middle"
+                        dy="14"
+                        fill="var(--text-muted)"
+                        fontSize="9.5"
+                        fontWeight="600"
+                      >
+                        SessionGraph
+                      </text>
+                    </g>
+
+                    {/* Radial Source Nodes */}
+                    {activePerSource.slice(0, ORBIT_COORDS.length).map((sp, idx) => {
+                      const pos = ORBIT_COORDS[idx % ORBIT_COORDS.length];
+                      const isSourceActive =
+                        sp.status === "parsing" || sp.status === "scanning";
+                      const isSourceDone = sp.status === "done" || isDone;
+                      const nodeColor = isSourceDone
+                        ? "var(--green)"
+                        : SOURCE_COLOR[sp.source] ?? "var(--accent)";
+                      const label = SOURCE_SHORT[sp.source] ?? sp.source;
+                      const countText = `${sp.processed}/${sp.discovered}`;
+                      const estTextWidth = Math.max(label.length * 6.8, countText.length * 6.4);
+                      const pillW = Math.max(110, Math.min(152, Math.ceil(estTextWidth + 42)));
+                      const halfW = pillW / 2;
+                      const dotX = -halfW + 15;
+                      const textX = -halfW + 26;
+                      return (
+                        <g key={sp.source} transform={`translate(${pos.x}, ${pos.y})`}>
+                          <rect
+                            x={-halfW}
+                            y="-19"
+                            width={pillW}
+                            height="38"
+                            rx="19"
+                            fill="var(--bg-surface)"
+                            stroke={isSourceActive || isSourceDone ? nodeColor : "var(--border-strong)"}
+                            strokeWidth={isSourceActive ? 2 : 1.2}
+                          />
+                          <circle cx={dotX} cy="0" r="4.5" fill={nodeColor} />
+                          <text
+                            x={textX}
+                            y="-2"
+                            fill="var(--text-primary)"
+                            fontSize="10.5"
+                            fontWeight="650"
+                          >
+                            {label}
+                          </text>
+                          <text
+                            x={textX}
+                            y="11"
+                            fill="var(--text-muted)"
+                            fontSize="9"
+                            className="mono"
+                          >
+                            {countText}
+                          </text>
+                        </g>
+                      );
+                    })}
+                  </svg>
+                  <SessionGraphRingParticles
+                    pct={pct}
+                    isDone={isDone}
+                    isError={hasSyncError}
+                    active={isOpen && (stage === "syncing" || stage === "done")}
+                  />
+                </div>
               </div>
 
               {/* Telemetry Strip */}
@@ -741,20 +961,65 @@ export const SessionGraphWizard: React.FC<SessionGraphWizardProps> = ({
                 <div className="sg-live-feed-head">
                   <Terminal size={12} />
                   <span>{t.wizard.liveFeedTitle}</span>
+                  {!isDone && !hasSyncError && (
+                    <span className="sg-live-pill">
+                      <span className="sg-live-dot" />
+                      {t.wizard.liveFeedLive}
+                    </span>
+                  )}
+                  {feedEntries.length > 0 && (
+                    <span className="sg-live-count mono">{feedEntries.length}</span>
+                  )}
                 </div>
-                <div className="sg-live-feed-body mono">
-                  {progress?.recent_items && progress.recent_items.length > 0 ? (
-                    progress.recent_items.map((line, i) => (
-                      <div key={`${i}-${line}`} className="sg-feed-line">
-                        {line}
-                      </div>
-                    ))
+                <div
+                  ref={feedBodyRef}
+                  className="sg-live-feed-body mono"
+                  onScroll={handleFeedScroll}
+                  onWheel={(e) => {
+                    if (e.deltaY < 0) {
+                      pinnedToBottomRef.current = false;
+                      if (scrollRafRef.current) {
+                        window.cancelAnimationFrame(scrollRafRef.current);
+                        scrollRafRef.current = 0;
+                      }
+                      programmaticScrollRef.current = false;
+                    }
+                  }}
+                >
+                  {feedEntries.length > 0 ? (
+                    feedEntries.map((entry) => {
+                      const { tag, rest } = splitFeedLine(entry.text);
+                      return (
+                        <div key={entry.seq} className="sg-feed-line">
+                          {tag ? (
+                            <>
+                              <span
+                                className="sg-feed-tag"
+                                style={{ color: getFeedTagColor(tag) }}
+                              >
+                                [{tag}]
+                              </span>
+                              <span className="sg-feed-text">{rest}</span>
+                            </>
+                          ) : (
+                            <span className="sg-feed-text">{entry.text}</span>
+                          )}
+                        </div>
+                      );
+                    })
                   ) : (
-                    <div style={{ color: "var(--text-muted)" }}>
+                    <div className="sg-feed-empty">
                       {t.wizard.liveFeedEmpty}
                     </div>
                   )}
-                  <div ref={feedEndRef} />
+                  {!isDone && !hasSyncError && (
+                    <div className="sg-feed-active-line">
+                      <span className="sg-feed-cursor" aria-hidden="true" />
+                      <span className="sg-feed-text">
+                        {phaseKey === "writing" ? t.wizard.liveFeedWritingHint : phaseLabel}
+                      </span>
+                    </div>
+                  )}
                 </div>
               </div>
 
