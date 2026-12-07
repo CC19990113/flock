@@ -643,3 +643,53 @@ fn universal_external_discovery_and_custom_sources_read_only() {
     let mcps_without_custom = scan_unmanaged_mcps(&sb.paths).unwrap();
     assert!(!mcps_without_custom.iter().any(|g| g.id == "custom-srv"));
 }
+
+#[test]
+fn linked_repo_workspace_not_inferred_as_skill_library_and_skips_heavy_dirs() {
+    let sb = Sandbox::new();
+    let workspace = sb._tmp.path().join("www");
+    let amazing_draw = workspace.join("AmazingDraw");
+    fs::create_dir_all(amazing_draw.join(".git")).unwrap();
+    fs::create_dir_all(amazing_draw.join("node_modules").join("pkg")).unwrap();
+    fs::write(
+        amazing_draw.join("SKILL.md"),
+        "---\nname: amazing-draw\ndescription: Draw\n---\n",
+    )
+    .unwrap();
+    fs::write(amazing_draw.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(
+        amazing_draw.join("node_modules").join("pkg").join("index.js"),
+        "module.exports = {};\n",
+    )
+    .unwrap();
+
+    fs::create_dir_all(workspace.join("other-repo-a")).unwrap();
+    fs::write(workspace.join("other-repo-a").join("README.md"), "# A\n").unwrap();
+    fs::create_dir_all(workspace.join("other-repo-b")).unwrap();
+    fs::write(
+        workspace.join("other-repo-b").join("Cargo.toml"),
+        "[package]\nname = \"b\"\n",
+    )
+    .unwrap();
+
+    let dsh_link = sb
+        .paths
+        .canonical_skill_dir("dsh")
+        .unwrap()
+        .join("amazing-draw");
+    fs::create_dir_all(dsh_link.parent().unwrap()).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&amazing_draw, &dsh_link).unwrap();
+
+    let sources = list_external_sources(&sb.paths).unwrap();
+    let workspace_str = workspace.display().to_string();
+    assert!(!sources.iter().any(|s| s.path == workspace_str));
+
+    let skills = scan_unmanaged_skills(&sb.paths).unwrap();
+    let found = skills.iter().find(|g| g.id == "amazing-draw").unwrap();
+    assert_eq!(found.instances.len(), 1);
+    assert_eq!(found.instances[0].harness, "dsh");
+    assert_eq!(found.instances[0].file_count, 1);
+    assert!(!skills.iter().any(|g| g.id == "other-repo-a"));
+    assert!(!skills.iter().any(|g| g.id == "other-repo-b"));
+}

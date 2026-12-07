@@ -496,9 +496,9 @@ impl AssetPaths {
                 let Some(parent) = canon_target.parent() else {
                     continue;
                 };
-                // Only treat parent as a shared skill library if parent itself isn't a skill folder
-                // (i.e. doesn't contain SKILL.md directly, like a standalone repo symlink)
-                if parent.join("SKILL.md").is_file() {
+                // Only treat parent as a shared skill library if it actually looks like a
+                // skill library (not home/workspace root or a standalone repo symlink).
+                if !looks_like_skill_library_dir(parent, &self.installer.home_dir) {
                     continue;
                 }
                 let canon_parent = parent.to_path_buf();
@@ -551,6 +551,40 @@ pub fn load_asset_sources(paths: &AssetPaths) -> Result<AssetSourcesFile> {
 
 pub fn save_asset_sources(paths: &AssetPaths, file: &AssetSourcesFile) -> Result<()> {
     save_json_atomic(&paths.asset_sources_path(), file, false)
+}
+
+fn looks_like_skill_library_dir(parent: &Path, home_dir: &Path) -> bool {
+    let canon_home = fs::canonicalize(home_dir).unwrap_or_else(|_| home_dir.to_path_buf());
+    if parent == canon_home
+        || parent == home_dir
+        || parent.parent().is_none()
+        || parent.join("SKILL.md").is_file()
+    {
+        return false;
+    }
+
+    let Ok(entries) = fs::read_dir(parent) else {
+        return false;
+    };
+    let mut total_dirs = 0usize;
+    let mut skill_dirs = 0usize;
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let sub = entry.path();
+        if !sub.is_dir() {
+            continue;
+        }
+        total_dirs += 1;
+        if sub.join("SKILL.md").is_file() {
+            skill_dirs += 1;
+        }
+        if total_dirs >= 200 {
+            break;
+        }
+    }
+    skill_dirs >= 2 && skill_dirs * 2 >= total_dirs
 }
 
 fn expand_tilde_path(raw: &str, home: &Path) -> PathBuf {

@@ -62,19 +62,45 @@ pub fn parse_skill_frontmatter(markdown: &str, fallback_name: &str) -> (String, 
     (name, description)
 }
 
+fn should_skip_skill_walk_entry(name: &str) -> bool {
+    matches!(
+        name,
+        ".DS_Store"
+            | ".git"
+            | "node_modules"
+            | "target"
+            | ".venv"
+            | "venv"
+            | "__pycache__"
+            | ".next"
+            | "dist"
+            | "build"
+            | ".codegraph"
+            | ".turbo"
+            | ".cache"
+    )
+}
+
 fn dir_stats_and_hash(root: &Path) -> (usize, String, String) {
+    const MAX_SKILL_HASH_FILES: usize = 500;
     let mut files: Vec<PathBuf> = Vec::new();
     fn walk(dir: &Path, acc: &mut Vec<PathBuf>) {
+        if acc.len() >= MAX_SKILL_HASH_FILES {
+            return;
+        }
         let Ok(entries) = fs::read_dir(dir) else {
             return;
         };
         let mut sorted: Vec<_> = entries.flatten().collect();
         sorted.sort_by_key(|e| e.file_name());
         for entry in sorted {
-            let p = entry.path();
-            if entry.file_name().to_string_lossy() == ".DS_Store" {
+            if acc.len() >= MAX_SKILL_HASH_FILES {
+                break;
+            }
+            if should_skip_skill_walk_entry(&entry.file_name().to_string_lossy()) {
                 continue;
             }
+            let p = entry.path();
             if p.is_dir() {
                 walk(&p, acc);
             } else if p.is_file() {
@@ -212,7 +238,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let name = entry.file_name();
-        if name.to_string_lossy() == ".DS_Store" {
+        if should_skip_skill_walk_entry(&name.to_string_lossy()) {
             continue;
         }
         let src_path = entry.path();
@@ -263,6 +289,10 @@ pub fn scan_unmanaged_skills(paths: &AssetPaths) -> Result<Vec<DiscoveredSkillGr
 
             // Skip plain non-skill files (like stray .zip archives in ~/.claude/skills)
             if !path.is_dir() && !is_symlink {
+                continue;
+            }
+
+            if is_external_readonly && path.is_dir() && !path.join("SKILL.md").is_file() {
                 continue;
             }
 
