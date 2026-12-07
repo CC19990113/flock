@@ -317,7 +317,7 @@ select {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 10px 8px 2px;
+  padding: 10px 0 2px;
   border-top: 1px solid var(--border-subtle);
 }
 
@@ -325,8 +325,26 @@ select {
   display: flex;
   flex-direction: column;
   gap: 3px;
+  padding: 0 8px;
   font-size: var(--text-xs);
   color: var(--text-muted);
+}
+
+.sidebar-settings-btn.active,
+.sidebar-settings-btn.active:hover {
+  background: var(--bg-selected);
+  color: var(--accent);
+}
+
+.sidebar-settings-btn.active::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 7px;
+  bottom: 7px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--accent);
 }
 
 .daemon-status-row {

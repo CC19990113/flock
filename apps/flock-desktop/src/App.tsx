@@ -10,7 +10,6 @@ import {
   Activity,
   History,
   MessageSquare,
-  Minimize2,
   PauseCircle,
   PlayCircle,
   Plug,
@@ -740,7 +739,10 @@ export const App: React.FC = () => {
     const updateIndicator = () => {
       const rail = navRailRef.current;
       const btn = navItemRefs.current[activeTab];
-      if (!rail || !btn) return;
+      if (!rail || !btn) {
+        setNavIndicator((prev) => (prev.ready ? { ...prev, ready: false } : prev));
+        return;
+      }
       const railRect = rail.getBoundingClientRect();
       const btnRect = btn.getBoundingClientRect();
       setNavIndicator({
@@ -802,16 +804,6 @@ export const App: React.FC = () => {
   const handleDeleteRoom = async (id: string) => {
     await api.deleteRoom(id);
     await refreshAll();
-  };
-
-  const handleHideToTray = async () => {
-    if (!isTauriEnv()) return;
-    try {
-      const { invoke } = await import("@tauri-apps/api/core");
-      await invoke("hide_to_tray");
-    } catch {
-      // Ignore outside Tauri
-    }
   };
 
   const handleOpenWizard = () => {
@@ -963,25 +955,6 @@ export const App: React.FC = () => {
               )}
             </button>
           </nav>
-
-          <div className="nav-section-label" style={{ marginTop: 12 }}>
-            {t.app.navPreferences}
-          </div>
-          <nav className="nav-list">
-            <button
-              ref={(el) => {
-                navItemRefs.current.settings = el;
-              }}
-              type="button"
-              className={`nav-item ${activeTab === "settings" ? "active" : ""}`}
-              onClick={() => switchTab("settings")}
-            >
-              <span className="nav-item-left">
-                <Settings size={15} />
-                {t.app.tabs.settings.nav}
-              </span>
-            </button>
-          </nav>
         </div>
 
         <div className="sidebar-footer">
@@ -1006,17 +979,16 @@ export const App: React.FC = () => {
             )}
           </div>
 
-          {isTauriEnv() && (
-            <button
-              type="button"
-              className="btn btn-sm"
-              style={{ width: "100%" }}
-              onClick={() => void handleHideToTray()}
-            >
-              <Minimize2 size={12} />
-              {t.app.hideToMenuBar}
-            </button>
-          )}
+          <button
+            type="button"
+            className={`nav-item sidebar-settings-btn ${activeTab === "settings" ? "active" : ""}`}
+            onClick={() => switchTab("settings")}
+          >
+            <span className="nav-item-left">
+              <Settings size={15} />
+              {t.app.tabs.settings.nav}
+            </span>
+          </button>
         </div>
       </aside>
 
