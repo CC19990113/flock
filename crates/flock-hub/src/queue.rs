@@ -373,45 +373,6 @@ fn is_new_session_key(session_key: &str) -> bool {
     session_key == "__new__" || session_key.starts_with("__new__:")
 }
 
-fn normalize_workspace_for_compare(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    #[cfg(windows)]
-    {
-        let mut s = trimmed.replace('/', "\\");
-        if let Some(rest) = s.strip_prefix(r"\\?\") {
-            s = rest.to_string();
-        }
-        while s.len() > 3 && s.ends_with('\\') {
-            s.pop();
-        }
-        if s.len() == 2 && s.as_bytes()[1] == b':' {
-            s.push('\\');
-        }
-        Some(s.to_lowercase())
-    }
-    #[cfg(not(windows))]
-    {
-        let mut s = trimmed.to_string();
-        while s.len() > 1 && s.ends_with('/') {
-            s.pop();
-        }
-        Some(s)
-    }
-}
-
-fn workspaces_match(a: &str, b: &str) -> bool {
-    match (
-        normalize_workspace_for_compare(a),
-        normalize_workspace_for_compare(b),
-    ) {
-        (Some(na), Some(nb)) => na == nb,
-        _ => false,
-    }
-}
-
 async fn resolve_caller_workspace(
     state: &Arc<HubState>,
     from_peer: &str,
@@ -498,10 +459,15 @@ async fn resolve_initial_session(
                 return Ok(Some(sid));
             }
 
-            // 3b. For Codex, prefer interactive / Codex Desktop sessions over headless `codex_exec` threads
+            // 3b. For Codex, prefer interactive / Codex Desktop sessions matching caller's workspace
             if peer.harness_kind == HarnessKind::Codex {
+                let caller_wp = resolve_caller_workspace(state, from_peer, from_session).await;
                 if let Some(sid) = state
-                    .find_preferred_cli_auto_session(&peer.id, peer.harness_kind)
+                    .find_preferred_cli_auto_session(
+                        &peer.id,
+                        peer.harness_kind,
+                        caller_wp.as_deref(),
+                    )
                     .await
                 {
                     return Ok(Some(sid));
@@ -528,7 +494,7 @@ async fn resolve_initial_session(
                         s.run_state == RunState::Idle
                             && s.workspace_path
                                 .as_deref()
-                                .is_some_and(|wp| workspaces_match(wp, &caller_wp))
+                                .is_some_and(|wp| crate::state::workspaces_match(wp, &caller_wp))
                     }) {
                         return Ok(Some(matched.session_id.clone()));
                     }

@@ -745,12 +745,14 @@ impl HubState {
     }
 
     /// Selects a preferred existing CLI session for `SessionStrategy::Auto` when no room-local
-    /// session affinity exists yet. For Codex, prefers interactive / Desktop sessions over
-    /// headless `codex_exec` runs so replies route back into visible Codex App threads.
+    /// session affinity exists yet. For Codex, prefers threads matching `caller_workspace` first,
+    /// then interactive / Desktop sessions over headless `codex_exec` runs so replies route back
+    /// into visible Codex App threads without jumping across repositories.
     pub async fn find_preferred_cli_auto_session(
         &self,
         peer_id: &str,
         harness_kind: HarnessKind,
+        caller_workspace: Option<&str>,
     ) -> Option<String> {
         if harness_kind != HarnessKind::Codex || !self.cli_runner.is_available(harness_kind) {
             return None;
@@ -770,7 +772,7 @@ impl HubState {
         .ok()?;
 
         let arr = sg_rows.get("sessions").and_then(Value::as_array)?;
-        let mut candidates: Vec<(String, Option<String>, i64)> = Vec::with_capacity(arr.len());
+        let mut candidates: Vec<CodexSessionCandidate> = Vec::with_capacity(arr.len());
         for item in arr {
             let Some(sid) = item
                 .get("sessionId")
@@ -786,13 +788,24 @@ impl HubState {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
+            let workspace = item
+                .get("workspace")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             let raw_last_at = item.get("lastAt").and_then(Value::as_i64).unwrap_or(0);
             let updated_at = normalize_timestamp_secs(raw_last_at);
-            candidates.push((sid.to_string(), origin, updated_at));
+            candidates.push(CodexSessionCandidate {
+                session_id: sid.to_string(),
+                origin,
+                workspace,
+                updated_at,
+            });
         }
 
         let busy_ids = self.cli_runner.busy_sessions_for_peer(peer_id);
-        pick_preferred_codex_session(&candidates, &busy_ids)
+        pick_preferred_codex_session(&candidates, &busy_ids, caller_workspace)
     }
 
     async fn merge_cli_sessions(
@@ -966,93 +979,206 @@ fn apply_session_filter(sessions: Vec<SessionRef>, filter: &SessionFilter) -> Ve
         .collect()
 }
 
+pub(crate) fn normalize_workspace_for_compare(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        let mut s = trimmed.replace('/', "\\");
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            s = rest.to_string();
+        }
+        while s.len() > 3 && s.ends_with('\\') {
+            s.pop();
+        }
+        if s.len() == 2 && s.as_bytes()[1] == b':' {
+            s.push('\\');
+        }
+        Some(s.to_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        let mut s = trimmed.to_string();
+        while s.len() > 1 && s.ends_with('/') {
+            s.pop();
+        }
+        Some(s)
+    }
+}
+
+pub(crate) fn workspaces_match(a: &str, b: &str) -> bool {
+    match (
+        normalize_workspace_for_compare(a),
+        normalize_workspace_for_compare(b),
+    ) {
+        (Some(na), Some(nb)) => na == nb,
+        _ => false,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CodexSessionCandidate {
+    session_id: String,
+    origin: Option<String>,
+    workspace: Option<String>,
+    updated_at: i64,
+}
+
 fn is_interactive_codex_origin(origin: Option<&str>) -> bool {
     !origin.is_some_and(|o| o.trim().eq_ignore_ascii_case("codex_exec"))
 }
 
 fn pick_preferred_codex_session(
-    candidates: &[(String, Option<String>, i64)],
+    candidates: &[CodexSessionCandidate],
     busy_ids: &HashSet<String>,
+    caller_workspace: Option<&str>,
 ) -> Option<String> {
     if candidates.is_empty() {
         return None;
     }
     let mut sorted = candidates.to_vec();
-    sorted.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    sorted.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| a.session_id.cmp(&b.session_id))
+    });
+
+    if let Some(cw) = caller_workspace.map(str::trim).filter(|s| !s.is_empty()) {
+        let same_ws = |c: &&CodexSessionCandidate| {
+            c.workspace
+                .as_deref()
+                .is_some_and(|wp| workspaces_match(wp, cw))
+        };
+        if let Some(matched) = sorted
+            .iter()
+            .find(|c| {
+                same_ws(c)
+                    && is_interactive_codex_origin(c.origin.as_deref())
+                    && !busy_ids.contains(&c.session_id)
+            })
+            .or_else(|| {
+                sorted
+                    .iter()
+                    .find(|c| same_ws(c) && is_interactive_codex_origin(c.origin.as_deref()))
+            })
+            .or_else(|| {
+                sorted
+                    .iter()
+                    .find(|c| same_ws(c) && !busy_ids.contains(&c.session_id))
+            })
+            .or_else(|| sorted.iter().find(|c| same_ws(c)))
+        {
+            return Some(matched.session_id.clone());
+        }
+    }
 
     sorted
         .iter()
-        .find(|(sid, origin, _)| is_interactive_codex_origin(origin.as_deref()) && !busy_ids.contains(sid))
+        .find(|c| is_interactive_codex_origin(c.origin.as_deref()) && !busy_ids.contains(&c.session_id))
         .or_else(|| {
             sorted
                 .iter()
-                .find(|(_, origin, _)| is_interactive_codex_origin(origin.as_deref()))
+                .find(|c| is_interactive_codex_origin(c.origin.as_deref()))
         })
-        .or_else(|| sorted.iter().find(|(sid, _, _)| !busy_ids.contains(sid)))
+        .or_else(|| sorted.iter().find(|c| !busy_ids.contains(&c.session_id)))
         .or_else(|| sorted.first())
-        .map(|(sid, _, _)| sid.clone())
+        .map(|c| c.session_id.clone())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn mk_codex_candidate(
+        session_id: &str,
+        origin: Option<&str>,
+        workspace: Option<&str>,
+        updated_at: i64,
+    ) -> CodexSessionCandidate {
+        CodexSessionCandidate {
+            session_id: session_id.to_string(),
+            origin: origin.map(str::to_string),
+            workspace: workspace.map(str::to_string),
+            updated_at,
+        }
+    }
+
     #[test]
     fn test_pick_preferred_codex_session_prefers_interactive_over_exec() {
         let empty_busy = HashSet::new();
-        assert_eq!(pick_preferred_codex_session(&[], &empty_busy), None);
+        assert_eq!(pick_preferred_codex_session(&[], &empty_busy, None), None);
 
         // Even if a headless codex_exec session is newer, an interactive Desktop session wins.
         let candidates = vec![
-            (
-                "ses-exec-newer".to_string(),
-                Some("codex_exec".to_string()),
-                200,
-            ),
-            (
-                "ses-desktop".to_string(),
-                Some("Codex Desktop".to_string()),
-                150,
-            ),
+            mk_codex_candidate("ses-exec-newer", Some("codex_exec"), None, 200),
+            mk_codex_candidate("ses-desktop", Some("Codex Desktop"), None, 150),
         ];
         assert_eq!(
-            pick_preferred_codex_session(&candidates, &empty_busy).as_deref(),
+            pick_preferred_codex_session(&candidates, &empty_busy, None).as_deref(),
             Some("ses-desktop")
         );
 
         // Busy interactive session is skipped in favor of another idle interactive session.
         let candidates2 = vec![
-            (
-                "ses-desktop-busy".to_string(),
-                Some("Codex Desktop".to_string()),
-                300,
-            ),
-            (
-                "ses-desktop-idle".to_string(),
-                Some("Codex Desktop".to_string()),
-                250,
-            ),
-            (
-                "ses-exec-newest".to_string(),
-                Some("codex_exec".to_string()),
-                400,
-            ),
+            mk_codex_candidate("ses-desktop-busy", Some("Codex Desktop"), None, 300),
+            mk_codex_candidate("ses-desktop-idle", Some("Codex Desktop"), None, 250),
+            mk_codex_candidate("ses-exec-newest", Some("codex_exec"), None, 400),
         ];
         let mut busy = HashSet::new();
         busy.insert("ses-desktop-busy".to_string());
         assert_eq!(
-            pick_preferred_codex_session(&candidates2, &busy).as_deref(),
+            pick_preferred_codex_session(&candidates2, &busy, None).as_deref(),
             Some("ses-desktop-idle")
         );
 
         // Falls back to headless exec session if no interactive sessions exist.
         let exec_only = vec![
-            ("ses-exec-1".to_string(), Some("codex_exec".to_string()), 100),
-            ("ses-exec-2".to_string(), Some("codex_exec".to_string()), 200),
+            mk_codex_candidate("ses-exec-1", Some("codex_exec"), None, 100),
+            mk_codex_candidate("ses-exec-2", Some("codex_exec"), None, 200),
         ];
         assert_eq!(
-            pick_preferred_codex_session(&exec_only, &empty_busy).as_deref(),
+            pick_preferred_codex_session(&exec_only, &empty_busy, None).as_deref(),
             Some("ses-exec-2")
+        );
+    }
+
+    #[test]
+    fn test_pick_preferred_codex_session_prefers_caller_workspace() {
+        let mut busy = HashSet::new();
+        busy.insert("ses-repo-a-busy".to_string());
+
+        // 1. Same-workspace interactive session beats newer interactive session in another repo.
+        let candidates = vec![
+            mk_codex_candidate(
+                "ses-repo-b-newer",
+                Some("Codex Desktop"),
+                Some("/tmp/repo-b"),
+                500,
+            ),
+            mk_codex_candidate(
+                "ses-repo-a-idle",
+                Some("Codex Desktop"),
+                Some("/tmp/repo-a"),
+                200,
+            ),
+            mk_codex_candidate(
+                "ses-repo-a-busy",
+                Some("Codex Desktop"),
+                Some("/tmp/repo-a"),
+                300,
+            ),
+        ];
+        assert_eq!(
+            pick_preferred_codex_session(&candidates, &busy, Some("/tmp/repo-a/")).as_deref(),
+            Some("ses-repo-a-idle")
+        );
+
+        // 2. When caller workspace has no match, fall back to global interactive session.
+        assert_eq!(
+            pick_preferred_codex_session(&candidates, &busy, Some("/tmp/repo-c")).as_deref(),
+            Some("ses-repo-b-newer")
         );
     }
 }
