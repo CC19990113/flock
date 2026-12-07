@@ -4,6 +4,7 @@ import {
   Check,
   Code2,
   Eye,
+  FolderSearch,
   Lock,
   Pencil,
   PlugZap,
@@ -34,7 +35,10 @@ import {
 } from "../types";
 import {
   AssetMutationPreviewBody,
+  ExternalSourcesModal,
+  formatSourceHarnessLabel,
   inferPeersFromHarnesses,
+  isExternalSourceHarness,
   PeerToggleMatrix,
   toAssetPeerId,
   togglePeerInList,
@@ -328,6 +332,7 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
 
   // Delete Confirm Modal
   const [deleteTargetId, setDeleteTargetId] = useState<string | null>(null);
+  const [sourcesOpen, setSourcesOpen] = useState(false);
 
   const loadOverview = useCallback(async () => {
     setLoading(true);
@@ -1020,6 +1025,16 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
 
           <button
             type="button"
+            className="btn btn-sm"
+            disabled={!online}
+            onClick={() => setSourcesOpen(true)}
+          >
+            <FolderSearch size={13} />
+            {t.mcp.externalSourcesBtn}
+          </button>
+
+          <button
+            type="button"
             className="btn btn-primary btn-sm"
             disabled={!online || busyKey !== null}
             onClick={openAddModal}
@@ -1333,14 +1348,18 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
                           >
                             <div className="asset-instance-top">
                               <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0 }}>
-                                <PeerAvatar
-                                  peerId={inst.harness}
-                                  harnessKind={meta.kind}
-                                  avatarUrl={peerAvatars?.[meta.defaultPeerId]}
-                                  size={18}
-                                />
+                                {isExternalSourceHarness(inst.harness) ? (
+                                  <FolderSearch size={16} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
+                                ) : (
+                                  <PeerAvatar
+                                    peerId={inst.harness}
+                                    harnessKind={meta.kind}
+                                    avatarUrl={peerAvatars?.[meta.defaultPeerId]}
+                                    size={18}
+                                  />
+                                )}
                                 <span style={{ fontWeight: 600, fontSize: "var(--text-sm)" }}>
-                                  {getHarnessShortLabel(t, inst.harness) || inst.harness}
+                                  {formatSourceHarnessLabel(t, inst.harness)}
                                 </span>
                                 <span className={`pill ${transportPillTone(inst.transport.type)}`}>
                                   {inst.transport.type}
@@ -1925,14 +1944,18 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
                         />
                         <div style={{ flex: 1, minWidth: 0 }}>
                           <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                            <PeerAvatar
-                              peerId={inst.harness}
-                              harnessKind={meta.kind}
-                              avatarUrl={peerAvatars?.[meta.defaultPeerId]}
-                              size={16}
-                            />
+                            {isExternalSourceHarness(inst.harness) ? (
+                              <FolderSearch size={15} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
+                            ) : (
+                              <PeerAvatar
+                                peerId={inst.harness}
+                                harnessKind={meta.kind}
+                                avatarUrl={peerAvatars?.[meta.defaultPeerId]}
+                                size={16}
+                              />
+                            )}
                             <span style={{ fontWeight: 600 }}>
-                              {getHarnessShortLabel(t, inst.harness) || inst.harness}
+                              {formatSourceHarnessLabel(t, inst.harness)}
                             </span>
                             <span className={`pill ${transportPillTone(inst.transport.type)}`}>
                               {inst.transport.type}
@@ -2081,6 +2104,14 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
         destructive
         busy={deleteTargetId !== null && busyKey === `delete:${deleteTargetId}`}
         onConfirm={handleDeleteServer}
+      />
+
+      <ExternalSourcesModal
+        open={sourcesOpen}
+        onOpenChange={setSourcesOpen}
+        kind="mcp"
+        t={t}
+        onChanged={loadOverview}
       />
     </div>
   );

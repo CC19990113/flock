@@ -1,10 +1,40 @@
-import React from "react";
-import { Check, Info } from "lucide-react";
+import React, { useEffect, useState } from "react";
+import { Check, FolderSearch, Info, Plus, Trash2 } from "lucide-react";
+import { toast } from "sonner";
+import { api } from "../api";
 import { getHarnessMeta, getHarnessShortLabel } from "../harnesses";
-import type { Messages } from "../i18n";
-import { ASSET_PEERS, type AssetMutationResult } from "../types";
+import { fmt, type Messages } from "../i18n";
+import {
+  ASSET_PEERS,
+  type AssetMutationResult,
+  type ExternalSourceInfo,
+} from "../types";
 import { PeerAvatar } from "./PeerAvatar";
+import { ModalDialog } from "./ui/Dialog";
 import { UiTooltip } from "./ui/Tooltip";
+
+export function isExternalSourceHarness(raw?: string | null): boolean {
+  const s = (raw ?? "").trim();
+  return s.startsWith("external:") || s.startsWith("custom:");
+}
+
+export function formatSourceHarnessLabel(
+  t: Messages,
+  raw?: string | null
+): string {
+  const s = (raw ?? "").trim();
+  if (s === "external:cursor") return "Cursor";
+  if (s === "external:windsurf") return "Windsurf";
+  if (s === "external:claude-desktop") return "Claude Desktop";
+  if (s === "external:vscode") return "VS Code";
+  if (s === "external:magpie") return "Magpie";
+  if (s === "external:agents") return "~/.agents/skills";
+  if (s === "external:xdg-agents") return "~/.config/agents/skills";
+  if (s === "external:claude-disabled") return "Claude (Disabled)";
+  if (s === "external:linked-lib") return t.externalSources.linkedLibLabel;
+  if (s.startsWith("custom:")) return s.slice("custom:".length);
+  return getHarnessShortLabel(t, s) || s;
+}
 
 export function toAssetPeerId(raw?: string | null): string | null {
   const meta = getHarnessMeta(raw);
@@ -139,7 +169,7 @@ export const AssetMutationPreviewBody: React.FC<AssetMutationPreviewBodyProps> =
                 <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                   <span className="pill accent">{act.action}</span>
                   <span className="pill slate">
-                    {getHarnessShortLabel(t, act.harness) || act.harness}
+                    {formatSourceHarnessLabel(t, act.harness)}
                   </span>
                 </div>
                 <span className="mono" style={{ color: "var(--text-muted)" }}>
@@ -161,5 +191,206 @@ export const AssetMutationPreviewBody: React.FC<AssetMutationPreviewBodyProps> =
         </div>
       )}
     </>
+  );
+};
+
+interface ExternalSourcesModalProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  kind: "mcp" | "skill";
+  t: Messages;
+  onChanged: () => void | Promise<void>;
+}
+
+export const ExternalSourcesModal: React.FC<ExternalSourcesModalProps> = ({
+  open,
+  onOpenChange,
+  kind,
+  t,
+  onChanged,
+}) => {
+  const [sources, setSources] = useState<ExternalSourceInfo[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [label, setLabel] = useState("");
+  const [path, setPath] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const loadSources = async () => {
+    setLoading(true);
+    try {
+      const all = await api.listAssetSources();
+      setSources(all.filter((s) => s.kind === kind));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (open) {
+      setError(null);
+      void loadSources();
+    }
+  }, [open, kind]);
+
+  const handleAdd = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!label.trim() || !path.trim()) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const created = await api.addAssetSource({
+        kind,
+        label: label.trim(),
+        path: path.trim(),
+      });
+      toast.success(fmt(t.externalSources.addedToast, { label: created.label }));
+      setLabel("");
+      setPath("");
+      await loadSources();
+      await onChanged();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRemove = async (id: string) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await api.removeAssetSource(kind, id);
+      toast.success(fmt(t.externalSources.removedToast, { id }));
+      await loadSources();
+      await onChanged();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const autoSources = sources.filter((s) => !s.custom);
+  const customSources = sources.filter((s) => s.custom);
+
+  return (
+    <ModalDialog
+      open={open}
+      onOpenChange={onOpenChange}
+      title={kind === "mcp" ? t.externalSources.modalTitleMcp : t.externalSources.modalTitleSkill}
+      panelClassName="modal-panel asset-modal-lg"
+    >
+      <div style={{ fontSize: "var(--text-sm)", color: "var(--text-muted)" }}>
+        {t.externalSources.modalDesc}
+      </div>
+      {error && <div className="form-error">{error}</div>}
+
+        <div className="field">
+          <span className="field-label">{t.externalSources.autoHeading}</span>
+          {autoSources.length === 0 && !loading ? (
+            <div className="path-well" style={{ color: "var(--text-muted)", fontSize: "var(--text-sm)" }}>
+              {t.externalSources.emptyAuto}
+            </div>
+          ) : (
+            <div className="asset-instance-list">
+              {autoSources.map((s) => (
+                <div key={`${s.id}-${s.path}`} className="asset-instance-item">
+                  <div className="asset-instance-top">
+                    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                      <FolderSearch size={14} />
+                      <span style={{ fontWeight: 600, fontSize: "var(--text-sm)" }}>{s.label}</span>
+                      <span className="pill slate">{t.externalSources.autoBadge}</span>
+                    </div>
+                  </div>
+                  <div className="mono" style={{ color: "var(--text-muted)", marginTop: 3, overflowWrap: "anywhere" }}>
+                    {s.path}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div className="field">
+          <span className="field-label">{t.externalSources.customHeading}</span>
+          {customSources.length === 0 ? (
+            <div className="path-well" style={{ color: "var(--text-muted)", fontSize: "var(--text-sm)" }}>
+              {t.externalSources.emptyCustom}
+            </div>
+          ) : (
+            <div className="asset-instance-list">
+              {customSources.map((s) => (
+                <div key={s.id} className="asset-instance-item">
+                  <div className="asset-instance-top">
+                    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                      <FolderSearch size={14} />
+                      <span style={{ fontWeight: 600, fontSize: "var(--text-sm)" }}>{s.label}</span>
+                      <span className="pill blue">{t.externalSources.customBadge}</span>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-danger btn-xs"
+                      disabled={busy}
+                      onClick={() => void handleRemove(s.id)}
+                    >
+                      <Trash2 size={11} />
+                      {t.externalSources.removeBtn}
+                    </button>
+                  </div>
+                  <div className="mono" style={{ color: "var(--text-muted)", marginTop: 3, overflowWrap: "anywhere" }}>
+                    {s.path}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <form onSubmit={(e) => void handleAdd(e)} className="field" style={{ marginTop: 4 }}>
+          <div className="asset-form-grid">
+            <label className="field">
+              <span className="field-label">{t.externalSources.labelField}</span>
+              <input
+                type="text"
+                className="input"
+                placeholder={t.externalSources.labelPlaceholder}
+                value={label}
+                onChange={(e) => setLabel(e.target.value)}
+                required
+              />
+            </label>
+            <label className="field">
+              <span className="field-label">
+                {kind === "mcp" ? t.externalSources.pathFieldMcp : t.externalSources.pathFieldSkill}
+              </span>
+              <input
+                type="text"
+                className="input mono"
+                placeholder={
+                  kind === "mcp"
+                    ? t.externalSources.pathPlaceholderMcp
+                    : t.externalSources.pathPlaceholderSkill
+                }
+                value={path}
+                onChange={(e) => setPath(e.target.value)}
+                required
+              />
+            </label>
+          </div>
+          <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 6 }}>
+            <button
+              type="submit"
+              className="btn btn-primary btn-sm"
+              disabled={busy || !label.trim() || !path.trim()}
+            >
+              <Plus size={13} />
+              {t.externalSources.addBtn}
+            </button>
+          </div>
+        </form>
+    </ModalDialog>
   );
 };

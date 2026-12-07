@@ -711,3 +711,18 @@ export interface RollbackSkillRequest {
   harness?: string | null;
   dry_run: boolean;
 }
+
+export interface ExternalSourceInfo {
+  id: string;
+  label: string;
+  kind: "mcp" | "skill" | string;
+  path: string;
+  custom: boolean;
+  exists: boolean;
+}
+
+export interface AddAssetSourceRequest {
+  kind: "mcp" | "skill";
+  label: string;
+  path: string;
+}

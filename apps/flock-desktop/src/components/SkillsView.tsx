@@ -5,6 +5,7 @@ import {
   Eye,
   FileCode2,
   FolderInput,
+  FolderSearch,
   Link2,
   Lock,
   Plus,
@@ -27,7 +28,10 @@ import {
 } from "../types";
 import {
   AssetMutationPreviewBody,
+  ExternalSourcesModal,
+  formatSourceHarnessLabel,
   inferPeersFromHarnesses,
+  isExternalSourceHarness,
   PeerToggleMatrix,
   toAssetPeerId,
   togglePeerInList,
@@ -102,6 +106,7 @@ export const SkillsView: React.FC<SkillsViewProps> = ({
 
   // Delete Confirm Modal
   const [deleteTargetId, setDeleteTargetId] = useState<string | null>(null);
+  const [sourcesOpen, setSourcesOpen] = useState(false);
 
   const loadOverview = useCallback(async () => {
     setLoading(true);
@@ -531,6 +536,16 @@ export const SkillsView: React.FC<SkillsViewProps> = ({
 
           <button
             type="button"
+            className="btn btn-sm"
+            disabled={!online}
+            onClick={() => setSourcesOpen(true)}
+          >
+            <FolderSearch size={13} />
+            {t.skills.externalSourcesBtn}
+          </button>
+
+          <button
+            type="button"
             className="btn btn-primary btn-sm"
             disabled={!online || busyKey !== null}
             onClick={openNewSkillModal}
@@ -819,14 +834,18 @@ export const SkillsView: React.FC<SkillsViewProps> = ({
                           >
                             <div className="asset-instance-top">
                               <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0, flexWrap: "wrap" }}>
-                                <PeerAvatar
-                                  peerId={inst.harness}
-                                  harnessKind={meta.kind}
-                                  avatarUrl={peerAvatars?.[meta.defaultPeerId]}
-                                  size={18}
-                                />
+                                {isExternalSourceHarness(inst.harness) ? (
+                                  <FolderSearch size={16} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
+                                ) : (
+                                  <PeerAvatar
+                                    peerId={inst.harness}
+                                    harnessKind={meta.kind}
+                                    avatarUrl={peerAvatars?.[meta.defaultPeerId]}
+                                    size={18}
+                                  />
+                                )}
                                 <span style={{ fontWeight: 600, fontSize: "var(--text-sm)" }}>
-                                  {getHarnessShortLabel(t, inst.harness) || inst.harness}
+                                  {formatSourceHarnessLabel(t, inst.harness)}
                                 </span>
                                 <span className="pill blue">{fileLabel}</span>
                                 <span className="pill slate mono">
@@ -1183,14 +1202,18 @@ export const SkillsView: React.FC<SkillsViewProps> = ({
                         />
                         <div style={{ flex: 1, minWidth: 0 }}>
                           <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                            <PeerAvatar
-                              peerId={inst.harness}
-                              harnessKind={meta.kind}
-                              avatarUrl={peerAvatars?.[meta.defaultPeerId]}
-                              size={16}
-                            />
+                            {isExternalSourceHarness(inst.harness) ? (
+                              <FolderSearch size={15} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
+                            ) : (
+                              <PeerAvatar
+                                peerId={inst.harness}
+                                harnessKind={meta.kind}
+                                avatarUrl={peerAvatars?.[meta.defaultPeerId]}
+                                size={16}
+                              />
+                            )}
                             <span style={{ fontWeight: 600 }}>
-                              {getHarnessShortLabel(t, inst.harness) || inst.harness}
+                              {formatSourceHarnessLabel(t, inst.harness)}
                             </span>
                             <span className="pill blue">{fileLabel}</span>
                             <span className="pill slate mono">
@@ -1352,6 +1375,14 @@ export const SkillsView: React.FC<SkillsViewProps> = ({
         destructive
         busy={deleteTargetId !== null && busyKey === `delete:${deleteTargetId}`}
         onConfirm={handleDeleteSkill}
+      />
+
+      <ExternalSourcesModal
+        open={sourcesOpen}
+        onOpenChange={setSourcesOpen}
+        kind="skill"
+        t={t}
+        onChanged={loadOverview}
       />
     </div>
   );

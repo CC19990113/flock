@@ -1,4 +1,5 @@
 import type {
+  AddAssetSourceRequest,
   AdoptMcpRequest,
   AdoptSkillRequest,
   ApplyResult,
@@ -6,6 +7,7 @@ import type {
   ChatMessage,
   DeliveryRecord,
   DoctorReport,
+  ExternalSourceInfo,
   HarnessDetection,
   HarnessTarget,
   HealthResponse,
@@ -391,6 +393,22 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+
+  listAssetSources: async (): Promise<ExternalSourceInfo[]> =>
+    unwrapList<ExternalSourceInfo>(
+      await request<unknown>("/api/v1/assets/sources"),
+      "sources"
+    ),
+  addAssetSource: (body: AddAssetSourceRequest) =>
+    request<ExternalSourceInfo>("/api/v1/assets/sources", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  removeAssetSource: (kind: string, id: string) =>
+    request<{ deleted: boolean }>(
+      `/api/v1/assets/sources/${encodeURIComponent(kind)}/${encodeURIComponent(id)}`,
+      { method: "DELETE" }
+    ),
 };
 
 export function formatTimestamp(ts: number, locale?: string): string {

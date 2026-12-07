@@ -479,6 +479,7 @@ export interface Messages {
     validationIdRequired: string;
     validationCommandRequired: string;
     validationUrlRequired: string;
+    externalSourcesBtn: string;
   };
   skills: {
     headerTitle: string;
@@ -560,6 +561,29 @@ export interface Messages {
     validationIdRequired: string;
     validationContentRequired: string;
     validationPathRequired: string;
+    externalSourcesBtn: string;
+  };
+  externalSources: {
+    modalTitleMcp: string;
+    modalTitleSkill: string;
+    modalDesc: string;
+    autoHeading: string;
+    customHeading: string;
+    emptyAuto: string;
+    emptyCustom: string;
+    labelField: string;
+    labelPlaceholder: string;
+    pathFieldMcp: string;
+    pathFieldSkill: string;
+    pathPlaceholderMcp: string;
+    pathPlaceholderSkill: string;
+    addBtn: string;
+    removeBtn: string;
+    addedToast: string;
+    removedToast: string;
+    autoBadge: string;
+    customBadge: string;
+    linkedLibLabel: string;
   };
 }
 
@@ -1229,6 +1253,7 @@ const EN_MESSAGES: Messages = {
     validationIdRequired: "Server ID is required",
     validationCommandRequired: "Command is required for stdio transport",
     validationUrlRequired: "URL is required for HTTP/SSE transport",
+    externalSourcesBtn: "External Sources",
   },
   skills: {
     headerTitle: "Centralized Skills Library & Discovery",
@@ -1315,6 +1340,30 @@ const EN_MESSAGES: Messages = {
     validationIdRequired: "Skill ID is required",
     validationContentRequired: "SKILL.md content cannot be empty",
     validationPathRequired: "Source folder or .zip path is required",
+    externalSourcesBtn: "External Sources",
+  },
+  externalSources: {
+    modalTitleMcp: "External MCP Scan Sources (Read-Only)",
+    modalTitleSkill: "External Skill Scan Sources (Read-Only)",
+    modalDesc:
+      "Auto-detected third-party managers plus your custom read-only paths. Flock never modifies external files.",
+    autoHeading: "Auto-Detected Sources",
+    customHeading: "Custom Scan Sources",
+    emptyAuto: "No extra external sources detected on disk.",
+    emptyCustom: "No custom scan sources added yet.",
+    labelField: "Source Name",
+    labelPlaceholder: "e.g. Cursor / Dotfiles / Team Hub",
+    pathFieldMcp: "MCP Config Path (.json or .toml)",
+    pathFieldSkill: "Skills Directory Path",
+    pathPlaceholderMcp: "~/.cursor/mcp.json or /path/to/config.json",
+    pathPlaceholderSkill: "~/.agents/skills or /path/to/skills",
+    addBtn: "Add Scan Source",
+    removeBtn: "Remove",
+    addedToast: "Added custom source `{label}`",
+    removedToast: "Removed custom source `{id}`",
+    autoBadge: "Auto",
+    customBadge: "Custom",
+    linkedLibLabel: "External Library",
   },
 };
 
@@ -1977,6 +2026,7 @@ const ZH_MESSAGES: Messages = {
     validationIdRequired: "请填写服务 ID",
     validationCommandRequired: "stdio 模式必须填写启动命令",
     validationUrlRequired: "HTTP/SSE 模式必须填写服务 URL",
+    externalSourcesBtn: "外部扫描源",
   },
   skills: {
     headerTitle: "集中式 Skills 技能库与发现",
@@ -2063,6 +2113,30 @@ const ZH_MESSAGES: Messages = {
     validationIdRequired: "请填写 Skill ID",
     validationContentRequired: "SKILL.md 内容不能为空",
     validationPathRequired: "请填写本地文件夹或 .zip 路径",
+    externalSourcesBtn: "外部扫描源",
+  },
+  externalSources: {
+    modalTitleMcp: "外部 MCP 扫描源（只读发现）",
+    modalTitleSkill: "外部 Skill 扫描源（只读发现）",
+    modalDesc:
+      "展示自动探测到的第三方工具来源及你手动添加的只读目录/配置。Flock 绝不修改这些外部文件。",
+    autoHeading: "自动探测到的外部来源",
+    customHeading: "自定义扫描源",
+    emptyAuto: "当前未探测到额外的外部来源。",
+    emptyCustom: "暂未添加自定义扫描源。",
+    labelField: "来源名称",
+    labelPlaceholder: "例如 Cursor / Dotfiles / 私有技能库",
+    pathFieldMcp: "MCP 配置文件路径（.json / .toml）",
+    pathFieldSkill: "Skills 目录路径",
+    pathPlaceholderMcp: "~/.cursor/mcp.json 或 /path/to/config.json",
+    pathPlaceholderSkill: "~/.agents/skills 或 /path/to/skills",
+    addBtn: "添加扫描源",
+    removeBtn: "移除",
+    addedToast: "已添加自定义扫描源「{label}」",
+    removedToast: "已移除自定义扫描源「{id}」",
+    autoBadge: "自动",
+    customBadge: "自定义",
+    linkedLibLabel: "外链技能库",
   },
 };
 
