@@ -270,19 +270,28 @@ fn resolve_custom_avatar(flock_home: &std::path::Path, key: &str) -> Option<Stri
 
 #[cfg(target_os = "macos")]
 fn resolve_macos_app_icon(flock_home: &std::path::Path, key: &str) -> Option<String> {
-    let apps: &[&str] = match key {
-        "antigravity" => &["/Applications/Antigravity.app"],
-        "dsh" => &["/Applications/DeepSeek Harness.app"],
-        "claude" => &["/Applications/Claude.app"],
-        "gemini" => &["/Applications/Gemini.app"],
-        "codex" => &["/Applications/Codex.app", "/Applications/ChatGPT.app"],
-        "opencode" => &["/Applications/OpenCode.app"],
+    let app_names: &[&str] = match key {
+        "antigravity" => &["Antigravity.app"],
+        "dsh" => &["DeepSeek Harness.app"],
+        "claude" => &["Claude.app"],
+        "gemini" => &["Gemini.app"],
+        "codex" => &["Codex.app", "ChatGPT.app"],
+        "opencode" => &["OpenCode.app"],
         _ => &[],
     };
 
+    let mut candidate_apps: Vec<PathBuf> = Vec::with_capacity(app_names.len() * 2);
+    let user_apps = user_home_dir_fallback().map(|h| h.join("Applications"));
+    for name in app_names {
+        candidate_apps.push(PathBuf::from("/Applications").join(name));
+        if let Some(ref ua) = user_apps {
+            candidate_apps.push(ua.join(name));
+        }
+    }
+
     let mut icns_path: Option<PathBuf> = None;
-    for app in apps {
-        let res_dir = PathBuf::from(app).join("Contents").join("Resources");
+    for app in &candidate_apps {
+        let res_dir = app.join("Contents").join("Resources");
         if !res_dir.is_dir() {
             continue;
         }
@@ -505,7 +514,13 @@ function Resolve-Source([string]$key) {
       if (Test-Path -LiteralPath $p -PathType Leaf) { return @{ Path = $p; Index = 0 } }
       $pkgReg = 'Registry::HKEY_CURRENT_USER\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages'
       if (Test-Path -LiteralPath $pkgReg) {
-        $pkgs = Get-ChildItem -LiteralPath $pkgReg -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -like 'OpenAI.Codex_*' } | Sort-Object PSChildName -Descending
+        $pkgs = Get-ChildItem -LiteralPath $pkgReg -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -like 'OpenAI.Codex_*' } | Sort-Object -Descending -Property @{ Expression = {
+          if ($_.PSChildName -match '^OpenAI\.Codex_(\d+(?:\.\d+)+)_') {
+            try { [version]$Matches[1] } catch { [version]'0.0' }
+          } else {
+            [version]'0.0'
+          }
+        } }, @{ Expression = { $_.PSChildName } }
         foreach ($pkg in $pkgs) {
           $root = (Get-ItemProperty -LiteralPath $pkg.PSPath -Name 'PackageRootFolder' -ErrorAction SilentlyContinue).PackageRootFolder
           if ($root) {

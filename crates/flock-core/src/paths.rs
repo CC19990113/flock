@@ -122,23 +122,41 @@ fn non_empty_env_path(key: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+#[cfg(any(windows, test))]
+fn msix_package_version_key(package_full_name: &str, prefix: &str) -> Vec<u64> {
+    let rest = package_full_name.get(prefix.len()..).unwrap_or("");
+    let version_part = rest.split('_').next().unwrap_or("");
+    let nums: Vec<u64> = version_part
+        .split('.')
+        .filter_map(|seg| seg.parse::<u64>().ok())
+        .collect();
+    if nums.is_empty() { vec![0] } else { nums }
+}
+
+#[cfg(any(windows, test))]
 fn collect_msix_package_sub_dirs(
     packages: &[(String, PathBuf)],
     prefix: &str,
     rel_segments: &[&str],
 ) -> Vec<PathBuf> {
-    let mut matching: Vec<(&str, &PathBuf)> = packages
+    let mut matching: Vec<(&str, &PathBuf, Vec<u64>)> = packages
         .iter()
         .filter(|(name, _)| {
             name.get(..prefix.len())
                 .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
         })
-        .map(|(name, root)| (name.as_str(), root))
+        .map(|(name, root)| {
+            (
+                name.as_str(),
+                root,
+                msix_package_version_key(name, prefix),
+            )
+        })
         .collect();
-    matching.sort_by(|a, b| b.0.cmp(a.0));
+    matching.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.0.cmp(a.0)));
     matching
         .into_iter()
-        .filter_map(|(_, root)| {
+        .filter_map(|(_, root, _)| {
             let mut candidate = root.clone();
             for seg in rel_segments {
                 candidate.push(seg);
@@ -348,6 +366,12 @@ fn extra_cli_bin_dirs_with_env(
         dirs.push(PathBuf::from("/usr/local/bin"));
         dirs.push(PathBuf::from("/opt/homebrew/bin"));
         dirs.push(PathBuf::from("/Applications/Codex.app/Contents/Resources"));
+        dirs.push(
+            home.join("Applications")
+                .join("Codex.app")
+                .join("Contents")
+                .join("Resources"),
+        );
     }
     dirs
 }
@@ -694,12 +718,14 @@ mod tests {
     #[test]
     fn test_collect_msix_package_sub_dirs_filters_and_sorts_newest_first() {
         let tmp = std::env::temp_dir().join(format!("flock-msix-dirs-{}", Uuid::new_v4()));
-        let codex_v1 = tmp.join("OpenAI.Codex_26.1100.0_x64__abc");
-        let codex_v2 = tmp.join("OpenAI.Codex_26.1201.5006.0_x64__abc");
+        let codex_v1 = tmp.join("OpenAI.Codex_26.900.0_x64__abc");
+        let codex_v2 = tmp.join("OpenAI.Codex_26.1100.0_x64__abc");
+        let codex_v3 = tmp.join("OpenAI.Codex_26.1201.5006.0_x64__abc");
         let runtime_pkg = tmp.join("OpenAI.CodexPrimaryRuntime.v26_x64__xyz");
 
         std::fs::create_dir_all(codex_v1.join("app").join("resources")).unwrap();
         std::fs::create_dir_all(codex_v2.join("app").join("resources")).unwrap();
+        std::fs::create_dir_all(codex_v3.join("app").join("resources")).unwrap();
         std::fs::create_dir_all(runtime_pkg.join("app").join("resources")).unwrap();
 
         let packages = vec![
@@ -708,12 +734,16 @@ mod tests {
                 runtime_pkg,
             ),
             (
-                "OpenAI.Codex_26.1100.0_x64__abc".to_string(),
+                "OpenAI.Codex_26.900.0_x64__abc".to_string(),
                 codex_v1.clone(),
             ),
             (
-                "OpenAI.Codex_26.1201.5006.0_x64__abc".to_string(),
+                "OpenAI.Codex_26.1100.0_x64__abc".to_string(),
                 codex_v2.clone(),
+            ),
+            (
+                "OpenAI.Codex_26.1201.5006.0_x64__abc".to_string(),
+                codex_v3.clone(),
             ),
         ];
 
@@ -721,6 +751,7 @@ mod tests {
         assert_eq!(
             dirs,
             vec![
+                codex_v3.join("app").join("resources"),
                 codex_v2.join("app").join("resources"),
                 codex_v1.join("app").join("resources"),
             ]
