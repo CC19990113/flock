@@ -4477,6 +4477,23 @@ tr:last-child td {
   flex-wrap: wrap;
 }
 
+.asset-symlink-pill {
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.asset-symlink-pill svg {
+  flex-shrink: 0;
+}
+
+.asset-symlink-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
 @media (max-width: 1080px) {
   .asset-ledger-head {
     display: none;

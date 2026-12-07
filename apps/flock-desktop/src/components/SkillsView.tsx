@@ -595,11 +595,6 @@ export const SkillsView: React.FC<SkillsViewProps> = ({
                         {sk.id}
                       </div>
                     )}
-                    {sk.description && (
-                      <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", marginTop: 3 }}>
-                        {sk.description}
-                      </div>
-                    )}
                   </div>
 
                   <div style={{ display: "flex", flexDirection: "column", gap: 6, minWidth: 0 }}>
@@ -653,11 +648,6 @@ export const SkillsView: React.FC<SkillsViewProps> = ({
                   </div>
 
                   <div className="kv-table">
-                    {sk.description && (
-                      <div style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)", lineHeight: 1.45 }}>
-                        {sk.description}
-                      </div>
-                    )}
                     {sk.source_origin && (
                       <div className="mono" style={{ color: "var(--text-muted)", overflowWrap: "anywhere" }}>
                         {fmt(t.skills.sourceOriginLabel, { origin: sk.source_origin })}
@@ -701,25 +691,17 @@ export const SkillsView: React.FC<SkillsViewProps> = ({
                     {renderManagedBadges(sk)}
                   </div>
 
-                  {(sk.description || sk.source_origin) && (
+                  {sk.source_origin && (
                     <div className="path-well">
-                      {sk.description && (
-                        <div style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
-                          {sk.description}
-                        </div>
-                      )}
-                      {sk.source_origin && (
-                        <div
-                          className="mono"
-                          style={{
-                            color: "var(--text-muted)",
-                            marginTop: sk.description ? 6 : 0,
-                            overflowWrap: "anywhere",
-                          }}
-                        >
-                          {fmt(t.skills.sourceOriginLabel, { origin: sk.source_origin })}
-                        </div>
-                      )}
+                      <div
+                        className="mono"
+                        style={{
+                          color: "var(--text-muted)",
+                          overflowWrap: "anywhere",
+                        }}
+                      >
+                        {fmt(t.skills.sourceOriginLabel, { origin: sk.source_origin })}
+                      </div>
                     </div>
                   )}
 
@@ -853,14 +835,16 @@ export const SkillsView: React.FC<SkillsViewProps> = ({
                                   })}
                                 </span>
                               </div>
-                              <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                              <div style={{ display: "flex", gap: 4, flexWrap: "wrap", maxWidth: "100%", minWidth: 0 }}>
                                 {inst.is_symlink && inst.symlink_target && (
                                   <UiTooltip content={inst.symlink_target} side="top">
-                                    <span className="pill teal mono">
+                                    <span className="pill teal mono asset-symlink-pill">
                                       <Link2 size={10} />
-                                      {fmt(t.skills.symlinkBadge, {
-                                        target: inst.symlink_target,
-                                      })}
+                                      <span className="asset-symlink-text">
+                                        {fmt(t.skills.symlinkBadge, {
+                                          target: inst.symlink_target,
+                                        })}
+                                      </span>
                                     </span>
                                   </UiTooltip>
                                 )}
@@ -877,11 +861,6 @@ export const SkillsView: React.FC<SkillsViewProps> = ({
                                 )}
                               </div>
                             </div>
-                            {inst.description && (
-                              <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", marginTop: 4 }}>
-                                {inst.description}
-                              </div>
-                            )}
                             <div
                               className="mono"
                               style={{ color: "var(--text-muted)", marginTop: 3, overflowWrap: "anywhere" }}
@@ -1220,23 +1199,20 @@ export const SkillsView: React.FC<SkillsViewProps> = ({
                               })}
                             </span>
                             {inst.is_symlink && inst.symlink_target && (
-                              <span className="pill teal mono">
+                              <span className="pill teal mono asset-symlink-pill">
                                 <Link2 size={10} />
-                                {fmt(t.skills.symlinkBadge, {
-                                  target: inst.symlink_target,
-                                })}
+                                <span className="asset-symlink-text">
+                                  {fmt(t.skills.symlinkBadge, {
+                                    target: inst.symlink_target,
+                                  })}
+                                </span>
                               </span>
                             )}
                             {!inst.takeover_supported && (
                               <span className="pill slate">{t.skills.readOnlyBadge}</span>
                             )}
                           </div>
-                          {inst.description && (
-                            <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", marginTop: 4 }}>
-                              {inst.description}
-                            </div>
-                          )}
-                          <div className="mono" style={{ color: "var(--text-muted)", marginTop: 2 }}>
+                          <div className="mono" style={{ color: "var(--text-muted)", marginTop: 2, overflowWrap: "anywhere" }}>
                             {inst.path}
                           </div>
                         </div>
