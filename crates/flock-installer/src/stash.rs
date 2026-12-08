@@ -1,11 +1,10 @@
 use crate::paths::InstallerPaths;
 use chrono::Utc;
-use flock_core::paths::now_unix_secs;
+use flock_core::fs_util::atomic_write_bytes as core_atomic_write_bytes;
 use flock_core::{FlockError, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -63,6 +62,9 @@ pub struct StashState {
     pub dsh_desktop: Option<DshDesktopStash>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub config_harnesses: BTreeMap<String, ConfigFileStash>,
+    /// Generic per-adapter opaque stash payloads (used by pluggable `HarnessInstallerAdapter`s).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub adapters: BTreeMap<String, serde_json::Value>,
 }
 
 impl Default for StashState {
@@ -72,6 +74,7 @@ impl Default for StashState {
             antigravity: None,
             dsh_desktop: None,
             config_harnesses: BTreeMap::new(),
+            adapters: BTreeMap::new(),
         }
     }
 }
@@ -117,33 +120,5 @@ pub fn atomic_write_bytes(
     bytes: &[u8],
     preserve_mode_from: Option<&Path>,
 ) -> Result<()> {
-    let parent = dest.parent().ok_or_else(|| {
-        FlockError::InvalidRequest(format!("destination has no parent: {}", dest.display()))
-    })?;
-    fs::create_dir_all(parent)?;
-
-    let existing_perms = preserve_mode_from
-        .and_then(|p| fs::metadata(p).ok())
-        .or_else(|| fs::metadata(dest).ok())
-        .map(|m| m.permissions());
-
-    let file_name = dest
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("tmp");
-    let pid = std::process::id();
-    let tmp_path = parent.join(format!(".{file_name}.flock-tmp-{pid}-{}", now_unix_secs()));
-
-    {
-        let mut file = fs::File::create(&tmp_path)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-    }
-
-    if let Some(perms) = existing_perms {
-        let _ = fs::set_permissions(&tmp_path, perms);
-    }
-
-    fs::rename(&tmp_path, dest)?;
-    Ok(())
+    core_atomic_write_bytes(dest, bytes, preserve_mode_from, false)
 }

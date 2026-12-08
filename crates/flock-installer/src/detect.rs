@@ -27,27 +27,42 @@ pub fn detect_with_paths(paths: &InstallerPaths) -> Result<Vec<HarnessDetection>
 
     let mut results = Vec::with_capacity(HARNESS_REGISTRY.len());
     for desc in HARNESS_REGISTRY {
-        let det = match desc.integration {
-            HarnessIntegrationKind::AntigravityPlugin => {
-                detect_antigravity(paths, desc, &processes)
-            }
-            HarnessIntegrationKind::DshDesktopCordis => {
-                detect_dsh_desktop(paths, desc, &processes)
-            }
-            HarnessIntegrationKind::JsonMcpConfig { key_path, .. } => {
-                detect_config_harness(paths, desc, &processes, |bytes| {
-                    json_has_key_path(bytes, key_path)
-                })
-            }
-            HarnessIntegrationKind::TomlMcpConfig { table_path, .. } => {
-                detect_config_harness(paths, desc, &processes, |bytes| {
-                    toml_has_table_path(bytes, table_path)
-                })
-            }
-        };
-        results.push(det);
+        results.push(detect_descriptor_with_processes(paths, desc, &processes));
     }
     Ok(results)
+}
+
+pub(crate) fn detect_descriptor_with_paths(
+    paths: &InstallerPaths,
+    desc: &HarnessDescriptor,
+) -> HarnessDetection {
+    let processes = if paths.probe_processes {
+        snapshot_processes()
+    } else {
+        Vec::new()
+    };
+    detect_descriptor_with_processes(paths, desc, &processes)
+}
+
+fn detect_descriptor_with_processes(
+    paths: &InstallerPaths,
+    desc: &HarnessDescriptor,
+    processes: &[ProcessEntry],
+) -> HarnessDetection {
+    match desc.integration {
+        HarnessIntegrationKind::AntigravityPlugin => detect_antigravity(paths, desc, processes),
+        HarnessIntegrationKind::DshDesktopCordis => detect_dsh_desktop(paths, desc, processes),
+        HarnessIntegrationKind::JsonMcpConfig { key_path, .. } => {
+            detect_config_harness(paths, desc, processes, |bytes| {
+                json_has_key_path(bytes, key_path)
+            })
+        }
+        HarnessIntegrationKind::TomlMcpConfig { table_path, .. } => {
+            detect_config_harness(paths, desc, processes, |bytes| {
+                toml_has_table_path(bytes, table_path)
+            })
+        }
+    }
 }
 
 fn find_harness_cli_binary(desc: &HarnessDescriptor, paths: &InstallerPaths) -> Option<PathBuf> {
@@ -192,8 +207,7 @@ where
         HarnessTarget::Codex => paths.codex_dir().exists(),
         HarnessTarget::OpenCode => paths.opencode_dir().exists(),
         HarnessTarget::GeminiCli => {
-            paths.gemini_cli_dir().exists()
-                || paths.gemini_home.join("oauth_creds.json").is_file()
+            paths.gemini_home.join("oauth_creds.json").is_file()
                 || paths.gemini_home.join("tmp").is_dir()
         }
         _ => false,
@@ -286,18 +300,7 @@ fn format_config_details(
 
 /// Returns `true` if `meta` is a symbolic link or a Windows NTFS reparse point / junction.
 pub(crate) fn is_link_or_junction(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return true;
-        }
-    }
-    false
+    flock_core::fs_util::is_link_or_junction(meta)
 }
 
 fn find_binary_for_paths_mode(

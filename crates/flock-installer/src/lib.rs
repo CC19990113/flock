@@ -1,3 +1,4 @@
+pub mod adapter;
 pub mod apply;
 pub mod detect;
 pub mod doctor;
@@ -6,6 +7,7 @@ pub mod paths;
 pub mod registry;
 pub mod stash;
 
+pub use adapter::{BuiltinInstallerAdapter, HarnessInstallerAdapter, InstallerAdapterRegistry};
 pub use apply::{apply_with_paths, rollback_with_paths};
 pub use detect::detect_with_paths;
 pub use doctor::doctor_with_paths;

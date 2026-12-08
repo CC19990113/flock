@@ -214,8 +214,15 @@ impl InstallerPaths {
         json_path
     }
 
-    pub fn gemini_cli_dir(&self) -> PathBuf {
+    /// Antigravity CLI (`agy`) state directory (`~/.gemini/antigravity-cli`).
+    pub fn antigravity_cli_dir(&self) -> PathBuf {
         self.gemini_home.join("antigravity-cli")
+    }
+
+    /// Gemini CLI temporary session directory (`~/.gemini/tmp`).
+    /// Note: `~/.gemini/antigravity-cli` belongs to Antigravity CLI (`agy`), NOT Gemini CLI.
+    pub fn gemini_cli_dir(&self) -> PathBuf {
+        self.gemini_home.join("tmp")
     }
 
     /// Gemini CLI user settings file (`~/.gemini/settings.json`).

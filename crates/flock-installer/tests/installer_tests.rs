@@ -375,6 +375,7 @@ fn antigravity_adapter_conforms_strictly_to_plugin_spec() {
     let obj = plugin_json.as_object().unwrap();
 
     let allowed: BTreeSet<&str> = [
+        "$schema",
         "name",
         "description",
         "logo",
@@ -384,6 +385,10 @@ fn antigravity_adapter_conforms_strictly_to_plugin_spec() {
         "author",
         "homepage",
         "repository",
+        "license",
+        "keywords",
+        "skills",
+        "extensions",
         "disabled",
     ]
     .into_iter()
@@ -933,7 +938,8 @@ fn v1_stash_backwards_compatibility_and_all_six_harnesses_token_wiring() {
     fs::create_dir_all(home.join(".claude")).unwrap();
     fs::create_dir_all(home.join(".codex")).unwrap();
     fs::create_dir_all(home.join(".config").join("opencode")).unwrap();
-    fs::create_dir_all(gemini_home.join("antigravity-cli")).unwrap();
+    fs::create_dir_all(gemini_home.join("antigravity")).unwrap();
+    fs::create_dir_all(gemini_home.join("tmp")).unwrap();
     fs::create_dir_all(dsh_home.join("profiles").join("desktop")).unwrap();
     fs::write(
         dsh_home.join("profiles").join("desktop").join("cordis.patch.yml"),
@@ -1283,9 +1289,10 @@ fn gemini_cli_detects_tmp_or_oauth_without_antigravity_false_positive() {
     let home = tmp.path().join("home");
     let gemini_home = tmp.path().join("gemini");
     fs::create_dir_all(&home).unwrap();
-    // Only Antigravity config exists inside gemini_home -> must NOT mark Gemini CLI installed
+    // Only Antigravity config + antigravity-cli exist inside gemini_home -> must NOT mark Gemini CLI installed
     fs::create_dir_all(gemini_home.join("config")).unwrap();
     fs::create_dir_all(gemini_home.join("antigravity")).unwrap();
+    fs::create_dir_all(gemini_home.join("antigravity-cli")).unwrap();
 
     let paths = InstallerPaths::for_sandbox(
         home,

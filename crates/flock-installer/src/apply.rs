@@ -51,7 +51,7 @@ pub fn rollback_with_paths(
     rollback_descriptor(paths, desc, dry_run, None)
 }
 
-fn apply_descriptor(
+pub(crate) fn apply_descriptor(
     paths: &InstallerPaths,
     desc: &HarnessDescriptor,
     dry_run: bool,
@@ -67,7 +67,7 @@ fn apply_descriptor(
     }
 }
 
-fn rollback_descriptor(
+pub(crate) fn rollback_descriptor(
     paths: &InstallerPaths,
     desc: &HarnessDescriptor,
     dry_run: bool,
@@ -151,7 +151,7 @@ fn rollback_all(paths: &InstallerPaths, dry_run: bool) -> Result<ApplyResult> {
     ))
 }
 
-fn combine_results(
+pub(crate) fn combine_results(
     target: HarnessTarget,
     dry_run: bool,
     results: Vec<(&'static str, Option<ApplyResult>)>,
@@ -249,8 +249,13 @@ fn apply_config_harness(
     })?;
 
     // Hard Zero-Interference Redline: never touch Antigravity's ~/.gemini/config/config.json.
-    let forbidden_agy_config = paths.gemini_home.join("config").join("config.json");
-    if config_path == forbidden_agy_config {
+    if flock_core::paths::is_forbidden_config_path(&config_path)
+        || flock_core::paths::is_forbidden_config_path_with_roots(
+            &config_path,
+            &paths.home_dir,
+            &paths.gemini_home,
+        )
+    {
         return Err(FlockError::InvalidRequest(format!(
             "refusing to write forbidden Antigravity config path {}",
             config_path.display()
@@ -1542,54 +1547,14 @@ fn is_symlink_to(link_path: &Path, expected_target: &Path) -> bool {
 }
 
 fn create_symlink(src: &Path, dst: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(src, dst)?;
-        Ok(())
-    }
-    #[cfg(windows)]
-    {
-        if std::os::windows::fs::symlink_dir(src, dst).is_ok() {
-            return Ok(());
-        }
-        use std::os::windows::process::CommandExt;
-        let status = std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(dst)
-            .arg(src)
-            .creation_flags(0x0800_0000)
-            .status()?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(FlockError::Internal(format!(
-                "failed to create Windows directory junction {} -> {}",
-                dst.display(),
-                src.display()
-            )))
-        }
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = (src, dst);
-        Err(FlockError::Internal(
-            "symlinks are not supported on this platform".to_string(),
-        ))
-    }
+    flock_core::fs_util::create_dir_link(src, dst)
 }
 
 fn remove_symlink(path: &Path) -> std::io::Result<()> {
-    #[cfg(windows)]
-    {
-        fs::remove_dir(path).or_else(|_| fs::remove_file(path))
-    }
-    #[cfg(not(windows))]
-    {
-        fs::remove_file(path)
-    }
+    flock_core::fs_util::remove_dir_link(path)
 }
 
-fn cleanup_empty_dir(dir: &Path) {
+pub(crate) fn cleanup_empty_dir(dir: &Path) {
     if let Ok(mut entries) = fs::read_dir(dir)
         && entries.next().is_none()
     {
