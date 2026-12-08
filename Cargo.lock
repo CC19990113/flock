@@ -567,7 +567,7 @@ dependencies = [
 
 [[package]]
 name = "flock-adapter-antigravity"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -589,7 +589,7 @@ dependencies = [
 
 [[package]]
 name = "flock-adapter-dsh"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "flock-assets",
@@ -608,7 +608,7 @@ dependencies = [
 
 [[package]]
 name = "flock-assets"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "flock-core",
@@ -622,7 +622,7 @@ dependencies = [
 
 [[package]]
 name = "flock-cli"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -642,7 +642,7 @@ dependencies = [
 
 [[package]]
 name = "flock-core"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -656,7 +656,7 @@ dependencies = [
 
 [[package]]
 name = "flock-hub"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -686,7 +686,7 @@ dependencies = [
 
 [[package]]
 name = "flock-installer"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "flock-core",
@@ -699,7 +699,7 @@ dependencies = [
 
 [[package]]
 name = "flock-sessiongraph"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "rayon",
  "rusqlite",
@@ -713,7 +713,7 @@ dependencies = [
 
 [[package]]
 name = "flock-store"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "flock-core",
