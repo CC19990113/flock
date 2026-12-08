@@ -1,0 +1,1657 @@
+//! [`AntigravityRuntimeAdapter`] implementing [`flock_core::HarnessRuntimeAdapter`].
+//!
+//! Owns all Antigravity runtime state:
+//! - [`AntigravityRegistry`]: in-memory Language Server env endpoints (CSRF redacted, never
+//!   written to disk) + live hook-reported session states (`SessionStart`/`PreInvocation`/`Stop`).
+//! - [`AntigravityInbox`]: per-session `VecDeque<ChatMessage>` + `Notify` + waiter refcount +
+//!   `try_drain_nonblocking` (for `Stop` hook fast drain) + `wait_for_messages` (shared by HTTP
+//!   `GET /wait-inbox` and native MCP `flock_wait_inbox`).
+//! - [`AntigravityTailManager`]: live `transcript.jsonl` tailer using the unified
+//!   [`crate::transcript`] parser (supporting `("MODEL", "GENERIC")` tool results).
+//! - Connect-JSON `product.v1.ConversationService` client (`list_conversations`,
+//!   `get_conversation`, `create_conversation` resolving `projectId` from `cwd` via
+//!   `$GEMINI_HOME/config/projects/*.json`, NEVER sending `model`).
+//! - Reliable dual-mode `dispatch` respecting `DispatchPreference` (`AppFirst`/`AppOnly`/`CliOnly`)
+//!   and NEVER falsely reporting `delivered: true` for an unlistened `Existing` session.
+
+use crate::cli_stream::{AgyCliMode, DEFAULT_AGY_CLI_TIMEOUT, run_agy_cli};
+use crate::layout::{ANTIGRAVITY_PEER_ID, AntigravityLayout, validate_session_id};
+use crate::routes::{
+    AntigravityHookLsEnv, AntigravityHookPayload, AntigravityHookResponse,
+    RegisterAntigravityEnvRequest, WaitInboxResponse,
+};
+use crate::summaries_db::{read_all_summaries, resolve_project_id_for_cwd};
+use crate::transcript::{event_to_stream_deltas, parse_transcript_line};
+use async_trait::async_trait;
+use chrono::DateTime;
+use flock_core::{
+    AdapterCapabilities, AdapterDispatchOutcome, AdapterDispatchRequest, AdapterRoutingContext,
+    ChatMessage, DispatchPreference, FlockError, HarnessKind, HarnessRuntimeAdapter, PeerProfile,
+    Result, RunState, SessionFilter, SessionRef, SessionStrategy, WsUiEvent, now_unix_ms,
+    now_unix_secs,
+};
+use flock_store::FlockStore;
+use serde_json::{Value, json};
+use std::collections::{HashMap, VecDeque};
+use std::fmt;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::{Mutex, Notify, RwLock, broadcast, watch};
+
+const AGY_TAIL_POLL_INTERVAL: Duration = Duration::from_millis(350);
+const AGY_TAIL_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+const AGY_TAIL_MAX_DURATION: Duration = Duration::from_secs(600);
+
+/// Purely in-memory Language Server registration entry (never persisted or logged).
+#[derive(Clone)]
+pub struct AntigravityEnvEntry {
+    pub conversation_id: String,
+    pub ls_address: String,
+    pub csrf_token: String,
+    pub project_id: Option<String>,
+    pub registered_at: i64,
+}
+
+impl fmt::Debug for AntigravityEnvEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AntigravityEnvEntry")
+            .field("conversation_id", &self.conversation_id)
+            .field("ls_address", &self.ls_address)
+            .field("csrf_token", &"[REDACTED]")
+            .field("project_id", &self.project_id)
+            .field("registered_at", &self.registered_at)
+            .finish()
+    }
+}
+
+/// Live session state reported by Antigravity lifecycle hooks (`SessionStart`, `PreInvocation`, `Stop`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookSessionState {
+    pub session_id: String,
+    pub workspace_path: Option<String>,
+    pub transcript_path: Option<PathBuf>,
+    pub run_state: RunState,
+    pub title: Option<String>,
+    pub updated_at: i64,
+    pub last_event: String,
+}
+
+/// In-memory registry holding Antigravity Language Server credentials AND hook-reported
+/// live session states.
+#[derive(Default)]
+pub struct AntigravityRegistry {
+    ls_entries: RwLock<HashMap<String, AntigravityEnvEntry>>,
+    latest_ls_id: RwLock<Option<String>>,
+    live_sessions: RwLock<HashMap<String, HookSessionState>>,
+}
+
+impl AntigravityRegistry {
+    pub async fn register_ls(&self, req: RegisterAntigravityEnvRequest) {
+        let entry = AntigravityEnvEntry {
+            conversation_id: req.conversation_id.clone(),
+            ls_address: req.ls_address,
+            csrf_token: req.csrf_token,
+            project_id: req.project_id,
+            registered_at: now_unix_ms(),
+        };
+        let mut map = self.ls_entries.write().await;
+        map.insert(req.conversation_id.clone(), entry);
+        *self.latest_ls_id.write().await = Some(req.conversation_id);
+    }
+
+    pub async fn get_ls(&self, conversation_id: &str) -> Option<AntigravityEnvEntry> {
+        self.ls_entries.read().await.get(conversation_id).cloned()
+    }
+
+    pub async fn any_ls_entry(&self) -> Option<AntigravityEnvEntry> {
+        let latest = self.latest_ls_id.read().await.clone();
+        let map = self.ls_entries.read().await;
+        if let Some(id) = latest {
+            if let Some(entry) = map.get(&id) {
+                return Some(entry.clone());
+            }
+        }
+        map.values().next().cloned()
+    }
+
+    pub async fn has_ls_entry(&self) -> bool {
+        !self.ls_entries.read().await.is_empty()
+    }
+
+    pub async fn upsert_live_session(
+        &self,
+        session_id: &str,
+        workspace_path: Option<String>,
+        transcript_path: Option<PathBuf>,
+        run_state: RunState,
+        title: Option<String>,
+        event: &str,
+    ) -> HookSessionState {
+        let mut map = self.live_sessions.write().await;
+        let now = now_unix_secs();
+        let state = map
+            .entry(session_id.to_string())
+            .and_modify(|existing| {
+                if workspace_path.is_some() {
+                    existing.workspace_path = workspace_path.clone();
+                }
+                if transcript_path.is_some() {
+                    existing.transcript_path = transcript_path.clone();
+                }
+                if title.is_some() {
+                    existing.title = title.clone();
+                }
+                existing.run_state = run_state;
+                existing.updated_at = now;
+                existing.last_event = event.to_string();
+            })
+            .or_insert_with(|| HookSessionState {
+                session_id: session_id.to_string(),
+                workspace_path,
+                transcript_path,
+                run_state,
+                title,
+                updated_at: now,
+                last_event: event.to_string(),
+            })
+            .clone();
+        state
+    }
+
+    pub async fn get_live_session(&self, session_id: &str) -> Option<HookSessionState> {
+        self.live_sessions.read().await.get(session_id).cloned()
+    }
+
+    pub async fn all_live_sessions(&self) -> Vec<HookSessionState> {
+        self.live_sessions.read().await.values().cloned().collect()
+    }
+
+    pub async fn has_live_sessions(&self) -> bool {
+        !self.live_sessions.read().await.is_empty()
+    }
+
+    /// Returns `true` when `session_id` is currently inside an active hook-monitored turn
+    /// (`RunState::Busy`), meaning its `Stop` hook is guaranteed to fire when the turn completes.
+    pub async fn is_active_hook_turn(&self, session_id: &str) -> bool {
+        self.live_sessions
+            .read()
+            .await
+            .get(session_id)
+            .is_some_and(|s| s.run_state == RunState::Busy)
+    }
+}
+
+/// Per-session inbox backing HTTP `GET /wait-inbox`, native MCP `flock_wait_inbox`, and
+/// non-blocking `Stop` hook fast-drain.
+#[derive(Default)]
+pub struct AntigravityInbox {
+    queues: Mutex<HashMap<String, VecDeque<ChatMessage>>>,
+    notifiers: Mutex<HashMap<String, Arc<Notify>>>,
+    active_waiters: Mutex<HashMap<String, usize>>,
+}
+
+impl AntigravityInbox {
+    async fn notify_for(&self, session_id: &str) -> Arc<Notify> {
+        let mut map = self.notifiers.lock().await;
+        map.entry(session_id.to_string())
+            .or_insert_with(|| Arc::new(Notify::new()))
+            .clone()
+    }
+
+    pub async fn push_messages(&self, session_id: &str, messages: Vec<ChatMessage>) {
+        if messages.is_empty() {
+            return;
+        }
+        {
+            let mut queues = self.queues.lock().await;
+            let q = queues.entry(session_id.to_string()).or_default();
+            for m in messages {
+                q.push_back(m);
+            }
+        }
+        let notify = self.notify_for(session_id).await;
+        notify.notify_waiters();
+    }
+
+    pub async fn has_waiter(&self, session_id: &str) -> bool {
+        self.active_waiters
+            .lock()
+            .await
+            .get(session_id)
+            .copied()
+            .unwrap_or(0)
+            > 0
+    }
+
+    pub async fn waiter_session_ids(&self) -> Vec<String> {
+        self.active_waiters
+            .lock()
+            .await
+            .iter()
+            .filter_map(|(k, v)| (*v > 0).then(|| k.clone()))
+            .collect()
+    }
+
+    pub async fn pending_count(&self, session_id: &str) -> usize {
+        self.queues
+            .lock()
+            .await
+            .get(session_id)
+            .map(VecDeque::len)
+            .unwrap_or(0)
+    }
+
+    /// Immediately drains and returns all queued messages for `session_id` without waiting.
+    /// Used by the synchronous `Stop` lifecycle hook (<200ms budget).
+    pub async fn try_drain_nonblocking(&self, session_id: &str) -> Vec<ChatMessage> {
+        let mut queues = self.queues.lock().await;
+        queues
+            .get_mut(session_id)
+            .map(|q| q.drain(..).collect())
+            .unwrap_or_default()
+    }
+
+    /// Long-polls until at least one message arrives for `session_id` or `timeout_secs` elapses.
+    /// Shared by HTTP `GET /wait-inbox` and native MCP `flock_wait_inbox`.
+    pub async fn wait_for_messages(
+        &self,
+        session_id: &str,
+        timeout_secs: u64,
+    ) -> WaitInboxResponse {
+        let immediate = self.try_drain_nonblocking(session_id).await;
+        if !immediate.is_empty() {
+            return WaitInboxResponse {
+                session_id: session_id.to_string(),
+                messages: immediate,
+                timed_out: false,
+            };
+        }
+
+        let notify = self.notify_for(session_id).await;
+        {
+            let mut waiters = self.active_waiters.lock().await;
+            *waiters.entry(session_id.to_string()).or_insert(0) += 1;
+        }
+
+        let timed_out = tokio::time::timeout(
+            Duration::from_secs(timeout_secs.max(1)),
+            notify.notified(),
+        )
+        .await
+        .is_err();
+
+        {
+            let mut waiters = self.active_waiters.lock().await;
+            if let Some(count) = waiters.get_mut(session_id) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    waiters.remove(session_id);
+                }
+            }
+        }
+
+        let messages = self.try_drain_nonblocking(session_id).await;
+        let is_timed_out = timed_out && messages.is_empty();
+        WaitInboxResponse {
+            session_id: session_id.to_string(),
+            messages,
+            timed_out: is_timed_out,
+        }
+    }
+}
+
+/// Near-real-time tailer for Antigravity `transcript.jsonl`, emitting `Thinking`, `ToolCall`,
+/// `ToolResult` (including `("MODEL", "GENERIC")`), and `Text` deltas via the unified
+/// [`crate::transcript`] parser.
+#[derive(Default)]
+pub struct AntigravityTailManager {
+    active: Mutex<HashMap<String, watch::Sender<bool>>>,
+}
+
+impl AntigravityTailManager {
+    pub async fn start_tail_at_path(
+        &self,
+        ui_tx: broadcast::Sender<WsUiEvent>,
+        peer_id: String,
+        conversation_id: String,
+        room_id: String,
+        message_id: String,
+        path: PathBuf,
+        from_start: bool,
+    ) {
+        let (tx, mut rx) = watch::channel(false);
+        {
+            let mut map = self.active.lock().await;
+            if let Some(prev) = map.insert(conversation_id.clone(), tx) {
+                let _ = prev.send(true);
+            }
+        }
+
+        let mut offset: u64 = if from_start {
+            0
+        } else {
+            std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0)
+        };
+
+        tokio::spawn(async move {
+            let started_at = Instant::now();
+            let mut last_activity = Instant::now();
+            let mut line_counter: usize = 0;
+
+            loop {
+                if *rx.borrow() {
+                    break;
+                }
+                if started_at.elapsed() >= AGY_TAIL_MAX_DURATION
+                    || last_activity.elapsed() >= AGY_TAIL_IDLE_TIMEOUT
+                {
+                    break;
+                }
+
+                let appended = read_appended_complete_lines(&path, &mut offset);
+                if !appended.is_empty() {
+                    last_activity = Instant::now();
+                    for line in appended {
+                        if let Some(event) = parse_transcript_line(&line, line_counter, None) {
+                            let deltas = event_to_stream_deltas(
+                                &event,
+                                &peer_id,
+                                &conversation_id,
+                                Some(&room_id),
+                                Some(&message_id),
+                            );
+                            for delta in deltas {
+                                let _ = ui_tx.send(WsUiEvent::StreamDelta(delta));
+                            }
+                        }
+                        line_counter += 1;
+                    }
+                }
+
+                tokio::select! {
+                    changed = rx.changed() => {
+                        if changed.is_err() || *rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep(AGY_TAIL_POLL_INTERVAL) => {}
+                }
+            }
+        });
+    }
+
+    pub async fn stop_tail(&self, conversation_id: &str) {
+        let mut map = self.active.lock().await;
+        if let Some(tx) = map.remove(conversation_id) {
+            let _ = tx.send(true);
+        }
+    }
+
+    pub async fn is_tailing(&self, conversation_id: &str) -> bool {
+        self.active.lock().await.contains_key(conversation_id)
+    }
+}
+
+/// First-class Antigravity runtime adapter implementing [`HarnessRuntimeAdapter`].
+pub struct AntigravityRuntimeAdapter {
+    layout: AntigravityLayout,
+    http_client: reqwest::Client,
+    registry: AntigravityRegistry,
+    inbox: AntigravityInbox,
+    tailer: AntigravityTailManager,
+    store: Option<FlockStore>,
+    ui_tx: Option<broadcast::Sender<WsUiEvent>>,
+    queue_notify: Option<Arc<Notify>>,
+    agy_bin_override: Option<PathBuf>,
+    probe_system_agy: bool,
+    cli_timeout: Duration,
+}
+
+impl AntigravityRuntimeAdapter {
+    /// Creates an adapter wired to the environment's Antigravity layout.
+    pub fn new() -> Self {
+        Self::with_layout(AntigravityLayout::from_env())
+    }
+
+    /// Creates an adapter pinned to an explicit [`AntigravityLayout`].
+    pub fn with_layout(layout: AntigravityLayout) -> Self {
+        Self {
+            layout,
+            http_client: reqwest::Client::new(),
+            registry: AntigravityRegistry::default(),
+            inbox: AntigravityInbox::default(),
+            tailer: AntigravityTailManager::default(),
+            store: None,
+            ui_tx: None,
+            queue_notify: None,
+            agy_bin_override: None,
+            probe_system_agy: true,
+            cli_timeout: DEFAULT_AGY_CLI_TIMEOUT,
+        }
+    }
+
+    pub fn with_store(mut self, store: FlockStore) -> Self {
+        self.store = Some(store);
+        self
+    }
+
+    pub fn with_ui_tx(mut self, ui_tx: broadcast::Sender<WsUiEvent>) -> Self {
+        self.ui_tx = Some(ui_tx);
+        self
+    }
+
+    pub fn with_queue_notify(mut self, notify: Arc<Notify>) -> Self {
+        self.queue_notify = Some(notify);
+        self
+    }
+
+    pub fn with_http_client(mut self, client: reqwest::Client) -> Self {
+        self.http_client = client;
+        self
+    }
+
+    /// Pins a specific `agy` executable path (useful for deterministic CLI tests).
+    pub fn with_agy_binary(mut self, path: PathBuf) -> Self {
+        self.agy_bin_override = Some(path);
+        self.probe_system_agy = false;
+        self
+    }
+
+    /// Disables system `PATH` probing for `agy` (for hermetic App-only tests).
+    pub fn without_system_agy_probe(mut self) -> Self {
+        self.probe_system_agy = false;
+        self
+    }
+
+    pub fn with_cli_timeout(mut self, timeout: Duration) -> Self {
+        self.cli_timeout = timeout;
+        self
+    }
+
+    pub fn layout(&self) -> &AntigravityLayout {
+        &self.layout
+    }
+
+    pub fn registry(&self) -> &AntigravityRegistry {
+        &self.registry
+    }
+
+    pub fn inbox(&self) -> &AntigravityInbox {
+        &self.inbox
+    }
+
+    pub fn tailer(&self) -> &AntigravityTailManager {
+        &self.tailer
+    }
+
+    /// Resolves the `agy` CLI executable if available.
+    pub fn resolve_agy_binary(&self) -> Option<PathBuf> {
+        if let Some(ref explicit) = self.agy_bin_override {
+            return explicit.is_file().then(|| explicit.clone());
+        }
+        if !self.probe_system_agy {
+            return None;
+        }
+        let path_env = std::env::var("PATH").ok();
+        let extra = flock_core::paths::extra_cli_bin_dirs(&self.layout.home_dir);
+        self.layout.find_agy_binary(path_env.as_deref(), &extra, true)
+    }
+
+    /// Registers an Antigravity Language Server endpoint in memory (never written to disk).
+    pub async fn register_env(&self, req: RegisterAntigravityEnvRequest) -> Result<()> {
+        if req.conversation_id.trim().is_empty()
+            || req.ls_address.trim().is_empty()
+            || req.csrf_token.trim().is_empty()
+        {
+            return Err(FlockError::InvalidRequest(
+                "conversation_id, ls_address, and csrf_token are required".to_string(),
+            ));
+        }
+
+        let conv_id = req.conversation_id.clone();
+        self.registry.register_ls(req).await;
+
+        let summary_ws = read_all_summaries(&self.layout)
+            .remove(&conv_id)
+            .and_then(|s| s.primary_workspace);
+        let session = SessionRef {
+            peer_id: ANTIGRAVITY_PEER_ID.to_string(),
+            session_id: conv_id.clone(),
+            title: None,
+            workspace_path: summary_ws,
+            run_state: RunState::Idle,
+            updated_at: now_unix_secs(),
+            summary: None,
+        };
+        self.persist_and_broadcast_session(&session);
+        self.notify_queue();
+        Ok(())
+    }
+
+    /// Shared inbox waiter invoked by BOTH HTTP `GET /wait-inbox` and native MCP `flock_wait_inbox`.
+    pub async fn wait_inbox(
+        &self,
+        session_id: &str,
+        timeout_secs: u64,
+    ) -> Result<WaitInboxResponse> {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return Err(FlockError::InvalidRequest(
+                "session_id is required".to_string(),
+            ));
+        }
+
+        // Ensure session is recorded as Idle while waiting for messages.
+        let existing_store = self
+            .store
+            .as_ref()
+            .and_then(|s| s.get_session(ANTIGRAVITY_PEER_ID, sid).ok().flatten());
+        let existing_live = self.registry.get_live_session(sid).await;
+
+        let should_mark_idle = match (&existing_store, &existing_live) {
+            (_, Some(live)) => live.run_state != RunState::Idle,
+            (Some(st), None) => st.run_state != RunState::Idle,
+            (None, None) => true,
+        };
+
+        if should_mark_idle {
+            let sess = SessionRef {
+                peer_id: ANTIGRAVITY_PEER_ID.to_string(),
+                session_id: sid.to_string(),
+                title: existing_live
+                    .as_ref()
+                    .and_then(|s| s.title.clone())
+                    .or_else(|| existing_store.as_ref().and_then(|s| s.title.clone())),
+                workspace_path: existing_live
+                    .as_ref()
+                    .and_then(|s| s.workspace_path.clone())
+                    .or_else(|| {
+                        existing_store
+                            .as_ref()
+                            .and_then(|s| s.workspace_path.clone())
+                    }),
+                run_state: RunState::Idle,
+                updated_at: now_unix_secs(),
+                summary: existing_store.and_then(|s| s.summary),
+            };
+            self.persist_and_broadcast_session(&sess);
+            self.notify_queue();
+        }
+
+        Ok(self
+            .inbox
+            .wait_for_messages(sid, timeout_secs.clamp(1, 3600))
+            .await)
+    }
+
+    /// Processes Antigravity lifecycle hooks (`SessionStart`, `PreInvocation`, `Stop`) per
+    /// the exact `hooks.json` contract.
+    pub async fn handle_hook(
+        &self,
+        event: &str,
+        payload: &AntigravityHookPayload,
+        ls_env: Option<AntigravityHookLsEnv>,
+    ) -> Result<AntigravityHookResponse> {
+        let conv_id = payload
+            .conversation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let Some(conv_id) = conv_id else {
+            return Ok(AntigravityHookResponse::empty());
+        };
+
+        // Opportunistic in-memory LS registration if hook inherited ANTIGRAVITY_LS_ADDRESS/CSRF.
+        if let Some(env) = ls_env {
+            if !env.ls_address.trim().is_empty() && !env.csrf_token.trim().is_empty() {
+                self.registry
+                    .register_ls(RegisterAntigravityEnvRequest {
+                        conversation_id: conv_id.to_string(),
+                        ls_address: env.ls_address,
+                        csrf_token: env.csrf_token,
+                        project_id: env.project_id,
+                    })
+                    .await;
+            }
+        }
+
+        let workspace_path = payload
+            .cwd
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                payload
+                    .workspace_paths
+                    .iter()
+                    .map(String::as_str)
+                    .map(str::trim)
+                    .find(|s| !s.is_empty())
+                    .map(str::to_string)
+            });
+
+        let transcript_path = payload
+            .transcript_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+
+        let normalized_event = event.trim();
+        match normalized_event {
+            "SessionStart" | "session_start" => {
+                let state = self
+                    .registry
+                    .upsert_live_session(
+                        conv_id,
+                        workspace_path,
+                        transcript_path,
+                        RunState::Idle,
+                        None,
+                        "SessionStart",
+                    )
+                    .await;
+                self.persist_and_broadcast_session(&hook_state_to_session_ref(
+                    ANTIGRAVITY_PEER_ID,
+                    &state,
+                ));
+                self.notify_queue();
+                Ok(AntigravityHookResponse::empty())
+            }
+            "PreInvocation" | "pre_invocation" => {
+                let state = self
+                    .registry
+                    .upsert_live_session(
+                        conv_id,
+                        workspace_path,
+                        transcript_path,
+                        RunState::Busy,
+                        None,
+                        "PreInvocation",
+                    )
+                    .await;
+                self.persist_and_broadcast_session(&hook_state_to_session_ref(
+                    ANTIGRAVITY_PEER_ID,
+                    &state,
+                ));
+                Ok(AntigravityHookResponse::empty())
+            }
+            "Stop" | "stop" => {
+                let fully_idle = payload.fully_idle.unwrap_or(true);
+                let continuation_active = payload.continuation_active.unwrap_or(false);
+
+                // Fast non-blocking drain when not already in a continuation loop.
+                if !continuation_active {
+                    let drained = self.inbox.try_drain_nonblocking(conv_id).await;
+                    if !drained.is_empty() {
+                        let reason = format_hook_continue_reason(&drained);
+                        let state = self
+                            .registry
+                            .upsert_live_session(
+                                conv_id,
+                                workspace_path,
+                                transcript_path.clone(),
+                                RunState::Busy,
+                                None,
+                                "Stop:continue",
+                            )
+                            .await;
+                        self.persist_and_broadcast_session(&hook_state_to_session_ref(
+                            ANTIGRAVITY_PEER_ID,
+                            &state,
+                        ));
+                        self.maybe_start_tail(
+                            ANTIGRAVITY_PEER_ID,
+                            conv_id,
+                            &drained[0].room_id,
+                            &drained[0].id,
+                            transcript_path,
+                            false,
+                        )
+                        .await;
+                        return Ok(AntigravityHookResponse::continue_with_reason(reason));
+                    }
+                }
+
+                if fully_idle {
+                    let state = self
+                        .registry
+                        .upsert_live_session(
+                            conv_id,
+                            workspace_path,
+                            transcript_path,
+                            RunState::Idle,
+                            None,
+                            "Stop",
+                        )
+                        .await;
+                    self.persist_and_broadcast_session(&hook_state_to_session_ref(
+                        ANTIGRAVITY_PEER_ID,
+                        &state,
+                    ));
+                    self.tailer.stop_tail(conv_id).await;
+                    self.notify_queue();
+                }
+
+                Ok(AntigravityHookResponse::empty())
+            }
+            _ => Ok(AntigravityHookResponse::empty()),
+        }
+    }
+
+    async fn maybe_start_tail(
+        &self,
+        peer_id: &str,
+        conversation_id: &str,
+        room_id: &str,
+        message_id: &str,
+        explicit_transcript_path: Option<PathBuf>,
+        from_start: bool,
+    ) {
+        let Some(ref ui_tx) = self.ui_tx else {
+            return;
+        };
+        if !validate_session_id(conversation_id) {
+            return;
+        }
+        let path = explicit_transcript_path
+            .or_else(|| self.layout.locate_transcript(conversation_id))
+            .or_else(|| self.layout.default_transcript_path(conversation_id));
+        let Some(path) = path else {
+            return;
+        };
+        self.tailer
+            .start_tail_at_path(
+                ui_tx.clone(),
+                peer_id.to_string(),
+                conversation_id.to_string(),
+                room_id.to_string(),
+                message_id.to_string(),
+                path,
+                from_start,
+            )
+            .await;
+    }
+
+    fn persist_and_broadcast_session(&self, session: &SessionRef) {
+        let mut effective = session.clone();
+        if let Some(ref store) = self.store {
+            let _ = store.upsert_session(session);
+            if let Ok(Some(stored)) = store.get_session(&session.peer_id, &session.session_id) {
+                effective = stored;
+            }
+        }
+        if let Some(ref ui_tx) = self.ui_tx {
+            let _ = ui_tx.send(WsUiEvent::SessionUpdated(effective));
+        }
+    }
+
+    fn notify_queue(&self) {
+        if let Some(ref notify) = self.queue_notify {
+            notify.notify_one();
+        }
+    }
+
+    async fn dispatch_via_cli(
+        &self,
+        req: &AdapterDispatchRequest,
+        agy_bin: &Path,
+        prompt: &str,
+    ) -> Result<AdapterDispatchOutcome> {
+        let cwd = resolve_dispatch_cwd(req);
+        let mode = if req.is_new_session {
+            AgyCliMode::New { cwd }
+        } else {
+            AgyCliMode::Resume {
+                session_id: req.session_key.clone(),
+                cwd,
+            }
+        };
+
+        let first_msg = req.messages.first();
+        let outcome = run_agy_cli(
+            agy_bin,
+            &mode,
+            prompt,
+            &req.peer.id,
+            &req.session_key,
+            Some(req.room_id.clone()),
+            first_msg.map(|m| m.id.clone()),
+            self.ui_tx.as_ref(),
+            self.cli_timeout,
+        )
+        .await?;
+
+        let actual_session_id = outcome
+            .conversation_id
+            .unwrap_or_else(|| req.session_key.clone());
+
+        Ok(AdapterDispatchOutcome {
+            actual_session_id,
+            channel: "cli".to_string(),
+            delivered: true,
+            defer_reason: None,
+            direct_reply: outcome.reply_text,
+        })
+    }
+
+    async fn try_dispatch_app_new_conversation(
+        &self,
+        req: &AdapterDispatchRequest,
+        prompt: &str,
+    ) -> Result<Option<AdapterDispatchOutcome>> {
+        let Some(entry) = self.registry.any_ls_entry().await else {
+            return Ok(None);
+        };
+        let cwd = resolve_dispatch_cwd(req);
+        let resolved_project_id = cwd
+            .as_deref()
+            .and_then(|dir| resolve_project_id_for_cwd(&self.layout.projects_dir(), dir))
+            .or_else(|| entry.project_id.clone());
+
+        let room_title = format!("Flock: {}", req.room_id);
+        let title = match &req.strategy {
+            SessionStrategy::New { title, .. } => {
+                title.as_deref().filter(|s| !s.trim().is_empty()).or(Some(room_title.as_str()))
+            }
+            _ => Some(room_title.as_str()),
+        };
+
+        let conv_id = create_conversation(
+            &self.http_client,
+            &entry,
+            resolved_project_id.as_deref(),
+            title,
+            prompt,
+        )
+        .await?;
+
+        if let Some(first) = req.messages.first() {
+            self.maybe_start_tail(&req.peer.id, &conv_id, &req.room_id, &first.id, None, true)
+                .await;
+        }
+
+        Ok(Some(AdapterDispatchOutcome {
+            actual_session_id: conv_id,
+            channel: "app_ls".to_string(),
+            delivered: true,
+            defer_reason: None,
+            direct_reply: None,
+        }))
+    }
+}
+
+impl Default for AntigravityRuntimeAdapter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
+    fn kind(&self) -> HarnessKind {
+        HarnessKind::Antigravity
+    }
+
+    fn capabilities(&self) -> AdapterCapabilities {
+        AdapterCapabilities {
+            supports_gui: true,
+            supports_cli: true,
+            supports_live_stream: true,
+            supports_hooks: true,
+            supports_native_wait_inbox: true,
+        }
+    }
+
+    async fn is_online(&self, peer: &PeerProfile) -> bool {
+        let app_live = self.registry.has_ls_entry().await
+            || self.registry.has_live_sessions().await
+            || !self.inbox.waiter_session_ids().await.is_empty();
+        let cli_ready = self.resolve_agy_binary().is_some();
+
+        match peer.permissions.dispatch_preference {
+            DispatchPreference::AppOnly => app_live,
+            DispatchPreference::CliOnly => cli_ready,
+            DispatchPreference::AppFirst => app_live || cli_ready,
+        }
+    }
+
+    async fn list_sessions(
+        &self,
+        peer: &PeerProfile,
+        filter: &SessionFilter,
+    ) -> Result<Vec<SessionRef>> {
+        let mut by_id: HashMap<String, SessionRef> = HashMap::new();
+
+        // 4. Lowest priority: store fallback
+        if let Some(ref store) = self.store {
+            if let Ok(stored) = store.list_sessions(Some(&peer.id)) {
+                for mut s in stored {
+                    s.peer_id = peer.id.clone();
+                    by_id.insert(s.session_id.clone(), s);
+                }
+            }
+        }
+
+        // 3. Read-only `conversation_summaries.db` across all 3 `<app_data_dir>` roots
+        let summaries = read_all_summaries(&self.layout);
+        for summary in summaries.values() {
+            if summary.killed {
+                continue;
+            }
+            let summary_ref = SessionRef {
+                peer_id: peer.id.clone(),
+                session_id: summary.conversation_id.clone(),
+                title: summary.title.clone(),
+                workspace_path: summary.primary_workspace.clone(),
+                run_state: summary.run_state,
+                updated_at: summary.last_modified_secs(),
+                summary: summary.preview.clone(),
+            };
+            merge_session_entry(&mut by_id, summary_ref, false);
+        }
+
+        // 2. Live Connect-JSON `ListConversations` when LS is registered
+        if let Some(entry) = self.registry.any_ls_entry().await {
+            if let Ok(ls_sessions) =
+                list_conversations(&self.http_client, &entry, &peer.id).await
+            {
+                for mut s in ls_sessions {
+                    // Enrich LS response with workspace_path / title from summaries_db if missing.
+                    if let Some(sum) = summaries.get(&s.session_id) {
+                        if s.workspace_path.is_none() {
+                            s.workspace_path = sum.primary_workspace.clone();
+                        }
+                        if s.title.is_none() {
+                            s.title = sum.title.clone();
+                        }
+                    }
+                    merge_session_entry(&mut by_id, s, true);
+                }
+            }
+        }
+
+        // 1. Highest priority: live hook sessions and active wait-inbox waiters
+        for live in self.registry.all_live_sessions().await {
+            let mut s = hook_state_to_session_ref(&peer.id, &live);
+            if let Some(sum) = summaries.get(&s.session_id) {
+                if s.title.is_none() {
+                    s.title = sum.title.clone();
+                }
+                if s.workspace_path.is_none() {
+                    s.workspace_path = sum.primary_workspace.clone();
+                }
+                if s.summary.is_none() {
+                    s.summary = sum.preview.clone();
+                }
+            }
+            merge_session_entry(&mut by_id, s, true);
+        }
+
+        for waiter_id in self.inbox.waiter_session_ids().await {
+            let now = now_unix_secs();
+            let sum = summaries.get(&waiter_id);
+            let waiter_ref = SessionRef {
+                peer_id: peer.id.clone(),
+                session_id: waiter_id.clone(),
+                title: sum.and_then(|s| s.title.clone()),
+                workspace_path: sum.and_then(|s| s.primary_workspace.clone()),
+                run_state: RunState::Idle,
+                updated_at: now,
+                summary: sum.and_then(|s| s.preview.clone()),
+            };
+            merge_session_entry(&mut by_id, waiter_ref, true);
+        }
+
+        let mut sessions: Vec<SessionRef> = by_id.into_values().collect();
+        apply_session_filter(&mut sessions, filter);
+        Ok(sessions)
+    }
+
+    async fn resolve_auto_session(
+        &self,
+        _peer: &PeerProfile,
+        ctx: &AdapterRoutingContext,
+    ) -> Result<Option<String>> {
+        let waiters = self.inbox.waiter_session_ids().await;
+        let summaries = read_all_summaries(&self.layout);
+        let live_sessions = self.registry.all_live_sessions().await;
+
+        // 1. Prefer an active wait-inbox / flock_wait_inbox waiter (matching workspace first).
+        if !waiters.is_empty() {
+            if let Some(ref target_ws) = ctx.caller_workspace {
+                if let Some(matched) = waiters.iter().find(|sid| {
+                    let live_ws = live_sessions
+                        .iter()
+                        .find(|l| l.session_id == **sid)
+                        .and_then(|l| l.workspace_path.as_deref());
+                    let sum_ws = summaries
+                        .get(*sid)
+                        .and_then(|s| s.primary_workspace.as_deref());
+                    live_ws.or(sum_ws).is_some_and(|w| workspace_matches(w, target_ws))
+                }) {
+                    return Ok(Some(matched.clone()));
+                }
+            }
+            return Ok(waiters.into_iter().next());
+        }
+
+        // 2. Prefer a live hook-reported session (matching workspace first).
+        if !live_sessions.is_empty() {
+            if let Some(ref target_ws) = ctx.caller_workspace {
+                if let Some(matched) = live_sessions.iter().find(|l| {
+                    l.workspace_path
+                        .as_deref()
+                        .is_some_and(|w| workspace_matches(w, target_ws))
+                }) {
+                    return Ok(Some(matched.session_id.clone()));
+                }
+            }
+            if let Some(idle) = live_sessions
+                .iter()
+                .find(|l| l.run_state == RunState::Idle)
+            {
+                return Ok(Some(idle.session_id.clone()));
+            }
+        }
+
+        // 3. Fall back to registered LS conversation ID.
+        if let Some(entry) = self.registry.any_ls_entry().await {
+            return Ok(Some(entry.conversation_id));
+        }
+
+        Ok(None)
+    }
+
+    async fn refresh_session_states(
+        &self,
+        peer: &PeerProfile,
+        session_ids: &[String],
+    ) -> Result<Vec<SessionRef>> {
+        let summaries = read_all_summaries(&self.layout);
+        let ls_entry = self.registry.any_ls_entry().await;
+        let mut refreshed = Vec::new();
+
+        for sid in session_ids {
+            if let Some(live) = self.registry.get_live_session(sid).await {
+                let mut s = hook_state_to_session_ref(&peer.id, &live);
+                if let Some(sum) = summaries.get(sid) {
+                    if s.title.is_none() {
+                        s.title = sum.title.clone();
+                    }
+                    if s.workspace_path.is_none() {
+                        s.workspace_path = sum.primary_workspace.clone();
+                    }
+                }
+                refreshed.push(s);
+                continue;
+            }
+
+            if let Some(ref entry) = ls_entry {
+                if let Ok(mut conv) =
+                    get_conversation(&self.http_client, entry, sid, &peer.id).await
+                {
+                    if let Some(sum) = summaries.get(sid) {
+                        if conv.workspace_path.is_none() {
+                            conv.workspace_path = sum.primary_workspace.clone();
+                        }
+                        if conv.title.is_none() {
+                            conv.title = sum.title.clone();
+                        }
+                    }
+                    refreshed.push(conv);
+                    continue;
+                }
+            }
+
+            if let Some(sum) = summaries.get(sid) {
+                refreshed.push(SessionRef {
+                    peer_id: peer.id.clone(),
+                    session_id: sum.conversation_id.clone(),
+                    title: sum.title.clone(),
+                    workspace_path: sum.primary_workspace.clone(),
+                    run_state: sum.run_state,
+                    updated_at: sum.last_modified_secs(),
+                    summary: sum.preview.clone(),
+                });
+            }
+        }
+
+        Ok(refreshed)
+    }
+
+    async fn is_session_idle(&self, peer: &PeerProfile, session_key: &str) -> Result<bool> {
+        if self.inbox.has_waiter(session_key).await {
+            return Ok(true);
+        }
+        if let Some(live) = self.registry.get_live_session(session_key).await {
+            return Ok(live.run_state == RunState::Idle);
+        }
+        if let Some(ref store) = self.store {
+            if let Ok(Some(stored)) = store.get_session(&peer.id, session_key) {
+                return Ok(stored.run_state == RunState::Idle);
+            }
+        }
+        let summaries = read_all_summaries(&self.layout);
+        if let Some(sum) = summaries.get(session_key) {
+            return Ok(sum.run_state == RunState::Idle);
+        }
+        Ok(true)
+    }
+
+    async fn dispatch(&self, req: AdapterDispatchRequest) -> Result<AdapterDispatchOutcome> {
+        let prompt = format_dispatch_prompt(&req);
+        let pref = req.peer.permissions.dispatch_preference;
+
+        // 1. CliOnly: always execute via `agy` CLI.
+        if pref == DispatchPreference::CliOnly {
+            let Some(agy_bin) = self.resolve_agy_binary() else {
+                return Ok(AdapterDispatchOutcome {
+                    actual_session_id: req.session_key,
+                    channel: "cli".to_string(),
+                    delivered: false,
+                    defer_reason: Some(
+                        "Antigravity CLI (`agy`) binary not found while dispatch_preference=cli_only"
+                            .to_string(),
+                    ),
+                    direct_reply: None,
+                });
+            };
+            return self.dispatch_via_cli(&req, &agy_bin, &prompt).await;
+        }
+
+        // 2. App channel attempt (`AppFirst` or `AppOnly`).
+        if !req.is_new_session {
+            // 2a. Active `wait-inbox` / native MCP `flock_wait_inbox` waiter -> immediate wake.
+            if self.inbox.has_waiter(&req.session_key).await {
+                self.inbox
+                    .push_messages(&req.session_key, req.messages.clone())
+                    .await;
+                if let Some(first) = req.messages.first() {
+                    let transcript_override = self
+                        .registry
+                        .get_live_session(&req.session_key)
+                        .await
+                        .and_then(|s| s.transcript_path);
+                    self.maybe_start_tail(
+                        &req.peer.id,
+                        &req.session_key,
+                        &req.room_id,
+                        &first.id,
+                        transcript_override,
+                        false,
+                    )
+                    .await;
+                }
+                return Ok(AdapterDispatchOutcome {
+                    actual_session_id: req.session_key,
+                    channel: "app_inbox".to_string(),
+                    delivered: true,
+                    defer_reason: None,
+                    direct_reply: None,
+                });
+            }
+
+            // 2b. Active hook-monitored turn (`Busy`): queue for `Stop` hook fast-drain.
+            if self.registry.is_active_hook_turn(&req.session_key).await {
+                self.inbox
+                    .push_messages(&req.session_key, req.messages.clone())
+                    .await;
+                return Ok(AdapterDispatchOutcome {
+                    actual_session_id: req.session_key,
+                    channel: "app_hook".to_string(),
+                    delivered: true,
+                    defer_reason: None,
+                    direct_reply: None,
+                });
+            }
+
+            // 2c. For `Auto` or `New` strategies, open a visible App conversation via LS RPC.
+            if matches!(
+                req.strategy,
+                SessionStrategy::Auto | SessionStrategy::New { .. }
+            ) && req.peer.permissions.allow_new_session
+            {
+                if let Some(outcome) = self.try_dispatch_app_new_conversation(&req, &prompt).await? {
+                    return Ok(outcome);
+                }
+            }
+
+            // 2d. Unlistened `Existing` session (or Auto with no LS):
+            // NEVER falsely mark as Delivered on App! Fall back to `agy` CLI if `AppFirst` and
+            // `agy` is available, otherwise defer cleanly with an actionable `defer_reason`.
+            if pref == DispatchPreference::AppFirst {
+                if let Some(agy_bin) = self.resolve_agy_binary() {
+                    return self.dispatch_via_cli(&req, &agy_bin, &prompt).await;
+                }
+            }
+
+            return Ok(AdapterDispatchOutcome {
+                actual_session_id: req.session_key,
+                channel: "app".to_string(),
+                delivered: false,
+                defer_reason: Some(
+                    "No active wait-inbox listener or running hook turn for this Antigravity session"
+                        .to_string(),
+                ),
+                direct_reply: None,
+            });
+        }
+
+        // 3. New session dispatch (`req.is_new_session == true`):
+        if let Some(outcome) = self.try_dispatch_app_new_conversation(&req, &prompt).await? {
+            return Ok(outcome);
+        }
+
+        if pref == DispatchPreference::AppFirst {
+            if let Some(agy_bin) = self.resolve_agy_binary() {
+                return self.dispatch_via_cli(&req, &agy_bin, &prompt).await;
+            }
+        }
+
+        Ok(AdapterDispatchOutcome {
+            actual_session_id: req.session_key,
+            channel: "app".to_string(),
+            delivered: false,
+            defer_reason: Some(
+                "No Antigravity Language Server registered in memory and no `agy` CLI fallback available"
+                    .to_string(),
+            ),
+            direct_reply: None,
+        })
+    }
+
+    async fn on_outbound_message(&self, _peer_id: &str, message: &ChatMessage) {
+        if let Some(ref sid) = message.from_session {
+            self.tailer.stop_tail(sid).await;
+        }
+    }
+}
+
+// ============================================================================
+// Connect-JSON `product.v1.ConversationService` RPC helpers
+// ============================================================================
+
+fn ls_base_url(ls_address: &str) -> String {
+    let trimmed = ls_address.trim().trim_end_matches('/');
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    }
+}
+
+fn map_ls_run_state(raw: Option<&str>) -> RunState {
+    match raw.unwrap_or("") {
+        "RUN_STATE_RUNNING" | "RUN_STATE_CANCELLING" => RunState::Busy,
+        "RUN_STATE_IDLE" => RunState::Idle,
+        "RUN_STATE_WAITING_APPROVAL" => RunState::WaitingApproval,
+        _ => RunState::Idle,
+    }
+}
+
+fn parse_ls_conversation_to_session(conv: &Value, peer_id: &str) -> Option<SessionRef> {
+    let id = conv.get("id").and_then(Value::as_str)?.to_string();
+    let title = conv
+        .pointer("/annotations/title")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let summary = conv
+        .pointer("/state/summary")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let run_state = map_ls_run_state(conv.pointer("/state/runState").and_then(Value::as_str));
+    let updated_at = conv
+        .pointer("/state/updateTime")
+        .and_then(Value::as_str)
+        .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
+        .map(|dt| dt.timestamp())
+        .unwrap_or_else(now_unix_secs);
+
+    Some(SessionRef {
+        peer_id: peer_id.to_string(),
+        session_id: id,
+        title: title.or_else(|| summary.clone()),
+        workspace_path: None,
+        run_state,
+        updated_at,
+        summary,
+    })
+}
+
+/// Calls `product.v1.ConversationService/ListConversations`.
+pub async fn list_conversations(
+    client: &reqwest::Client,
+    entry: &AntigravityEnvEntry,
+    peer_id: &str,
+) -> Result<Vec<SessionRef>> {
+    let url = format!(
+        "{}/product.v1.ConversationService/ListConversations",
+        ls_base_url(&entry.ls_address)
+    );
+    let resp = client
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .header("Connect-Protocol-Version", "1")
+        .header("x-antigravity-csrf-token", &entry.csrf_token)
+        .json(&json!({
+            "pageSize": 50,
+            "includeArchived": false
+        }))
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .map_err(|e| FlockError::Internal(format!("Antigravity ListConversations failed: {e}")))?;
+
+    if !resp.status().is_success() {
+        return Err(FlockError::Internal(format!(
+            "Antigravity ListConversations returned HTTP {}",
+            resp.status()
+        )));
+    }
+
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|e| FlockError::Internal(format!("invalid ListConversations JSON: {e}")))?;
+
+    let sessions = body
+        .get("conversations")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|c| parse_ls_conversation_to_session(c, peer_id))
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(sessions)
+}
+
+/// Calls `product.v1.ConversationService/GetConversation`.
+pub async fn get_conversation(
+    client: &reqwest::Client,
+    entry: &AntigravityEnvEntry,
+    conversation_id: &str,
+    peer_id: &str,
+) -> Result<SessionRef> {
+    let url = format!(
+        "{}/product.v1.ConversationService/GetConversation",
+        ls_base_url(&entry.ls_address)
+    );
+    let resp = client
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .header("Connect-Protocol-Version", "1")
+        .header("x-antigravity-csrf-token", &entry.csrf_token)
+        .json(&json!({ "conversationId": conversation_id }))
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .map_err(|e| FlockError::Internal(format!("Antigravity GetConversation failed: {e}")))?;
+
+    if !resp.status().is_success() {
+        return Err(FlockError::Internal(format!(
+            "Antigravity GetConversation returned HTTP {}",
+            resp.status()
+        )));
+    }
+
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|e| FlockError::Internal(format!("invalid GetConversation JSON: {e}")))?;
+
+    let conv = body.get("conversation").unwrap_or(&body);
+    parse_ls_conversation_to_session(conv, peer_id)
+        .ok_or_else(|| FlockError::Internal("GetConversation response missing id".to_string()))
+}
+
+/// Calls `product.v1.ConversationService/CreateConversation`.
+/// Zero-Interference: NEVER sets `model`.
+pub async fn create_conversation(
+    client: &reqwest::Client,
+    entry: &AntigravityEnvEntry,
+    project_id: Option<&str>,
+    title: Option<&str>,
+    prompt_text: &str,
+) -> Result<String> {
+    let url = format!(
+        "{}/product.v1.ConversationService/CreateConversation",
+        ls_base_url(&entry.ls_address)
+    );
+    let mut payload = serde_json::Map::new();
+    if let Some(pid) = project_id
+        .or(entry.project_id.as_deref())
+        .filter(|s| !s.trim().is_empty())
+    {
+        payload.insert("projectId".to_string(), json!(pid));
+    }
+    if let Some(t) = title.filter(|s| !s.trim().is_empty()) {
+        payload.insert("title".to_string(), json!(t));
+    }
+    payload.insert("tags".to_string(), json!(["flock"]));
+    payload.insert("prompt".to_string(), json!([{ "text": prompt_text }]));
+
+    let resp = client
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .header("Connect-Protocol-Version", "1")
+        .header("x-antigravity-csrf-token", &entry.csrf_token)
+        .json(&Value::Object(payload))
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .map_err(|e| FlockError::Internal(format!("Antigravity CreateConversation failed: {e}")))?;
+
+    if !resp.status().is_success() {
+        return Err(FlockError::Internal(format!(
+            "Antigravity CreateConversation returned HTTP {}",
+            resp.status()
+        )));
+    }
+
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|e| FlockError::Internal(format!("invalid CreateConversation JSON: {e}")))?;
+
+    body.pointer("/conversation/id")
+        .or_else(|| body.get("id"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| FlockError::Internal("CreateConversation response missing id".to_string()))
+}
+
+// ============================================================================
+// Internal helpers
+// ============================================================================
+
+fn hook_state_to_session_ref(peer_id: &str, state: &HookSessionState) -> SessionRef {
+    SessionRef {
+        peer_id: peer_id.to_string(),
+        session_id: state.session_id.clone(),
+        title: state.title.clone(),
+        workspace_path: state.workspace_path.clone(),
+        run_state: state.run_state,
+        updated_at: state.updated_at,
+        summary: None,
+    }
+}
+
+fn merge_session_entry(
+    map: &mut HashMap<String, SessionRef>,
+    incoming: SessionRef,
+    override_state: bool,
+) {
+    match map.get_mut(&incoming.session_id) {
+        Some(existing) => {
+            if incoming.title.is_some() && (override_state || existing.title.is_none()) {
+                existing.title = incoming.title;
+            }
+            if incoming.workspace_path.is_some()
+                && (override_state || existing.workspace_path.is_none())
+            {
+                existing.workspace_path = incoming.workspace_path;
+            }
+            if incoming.summary.is_some() && (override_state || existing.summary.is_none()) {
+                existing.summary = incoming.summary;
+            }
+            if override_state || incoming.updated_at >= existing.updated_at {
+                existing.run_state = incoming.run_state;
+            }
+            if incoming.updated_at > existing.updated_at {
+                existing.updated_at = incoming.updated_at;
+            }
+        }
+        None => {
+            map.insert(incoming.session_id.clone(), incoming);
+        }
+    }
+}
+
+fn apply_session_filter(sessions: &mut Vec<SessionRef>, filter: &SessionFilter) {
+    if let Some(ref ws) = filter.workspace_path {
+        let needle = ws.trim();
+        if !needle.is_empty() {
+            sessions.retain(|s| {
+                s.workspace_path
+                    .as_deref()
+                    .is_some_and(|w| workspace_matches(w, needle))
+            });
+        }
+    }
+    if let Some(state) = filter.run_state {
+        sessions.retain(|s| s.run_state == state);
+    }
+    if let Some(ref q) = filter.query {
+        let needle = q.trim().to_ascii_lowercase();
+        if !needle.is_empty() {
+            sessions.retain(|s| {
+                s.session_id.to_ascii_lowercase().contains(&needle)
+                    || s.title
+                        .as_deref()
+                        .is_some_and(|t| t.to_ascii_lowercase().contains(&needle))
+                    || s.workspace_path
+                        .as_deref()
+                        .is_some_and(|w| w.to_ascii_lowercase().contains(&needle))
+                    || s.summary
+                        .as_deref()
+                        .is_some_and(|sum| sum.to_ascii_lowercase().contains(&needle))
+            });
+        }
+    }
+    sessions.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| a.session_id.cmp(&b.session_id))
+    });
+    let offset = filter.offset.unwrap_or(0);
+    if offset > 0 {
+        if offset >= sessions.len() {
+            sessions.clear();
+        } else {
+            sessions.drain(..offset);
+        }
+    }
+    if let Some(limit) = filter.limit {
+        sessions.truncate(limit);
+    }
+}
+
+fn workspace_matches(actual: &str, filter: &str) -> bool {
+    let a = actual.replace('\\', "/").to_ascii_lowercase();
+    let f = filter.replace('\\', "/").to_ascii_lowercase();
+    let a = a.trim_end_matches('/');
+    let f = f.trim_end_matches('/');
+    a == f || a.starts_with(&format!("{f}/")) || f.starts_with(&format!("{a}/"))
+}
+
+fn resolve_dispatch_cwd(req: &AdapterDispatchRequest) -> Option<String> {
+    if let SessionStrategy::New {
+        cwd: Some(explicit),
+        ..
+    } = &req.strategy
+    {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    req.caller_workspace
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn format_dispatch_prompt(req: &AdapterDispatchRequest) -> String {
+    let mut lines = vec![format!("[Flock room {}]", req.room_id)];
+    for msg in &req.messages {
+        lines.push(format!("From {}: {}", msg.from_peer, msg.content));
+    }
+    lines.join("\n")
+}
+
+fn format_hook_continue_reason(messages: &[ChatMessage]) -> String {
+    let mut out = vec![
+        "[Flock incoming message(s) drained via Stop hook — please read and reply via flock_send]"
+            .to_string(),
+    ];
+    for msg in messages {
+        out.push(format!(
+            "[room={} from={}] {}",
+            msg.room_id, msg.from_peer, msg.content
+        ));
+    }
+    out.join("\n")
+}
+
+fn read_appended_complete_lines(path: &Path, offset: &mut u64) -> Vec<String> {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return Vec::new();
+    };
+    let len = meta.len();
+    if len < *offset {
+        *offset = 0;
+    }
+    if len == *offset {
+        return Vec::new();
+    }
+
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    if file.seek(SeekFrom::Start(*offset)).is_err() {
+        return Vec::new();
+    }
+
+    let to_read = (len - *offset).min(1024 * 1024) as usize;
+    let mut buf = vec![0u8; to_read];
+    let Ok(n) = file.read(&mut buf) else {
+        return Vec::new();
+    };
+    if n == 0 {
+        return Vec::new();
+    }
+    buf.truncate(n);
+
+    // Advance offset ONLY through the last newline so partial writes wait for next poll.
+    let Some(last_nl) = buf.iter().rposition(|&b| b == b'\n') else {
+        return Vec::new();
+    };
+    let consumed = last_nl + 1;
+    *offset += consumed as u64;
+
+    String::from_utf8_lossy(&buf[..consumed])
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect()
+}

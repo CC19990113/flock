@@ -8,6 +8,7 @@ members = [
     "crates/flock-cli",
     "crates/flock-sessiongraph",
     "crates/flock-assets",
+    "crates/flock-adapter-antigravity",
 ]
 
 [workspace.package]

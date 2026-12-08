@@ -1,0 +1,745 @@
+use axum::routing::post;
+use axum::{Json, Router};
+use flock_adapter_antigravity::{
+    AgyCliMode, AgyStreamParser, AntigravityHookLsEnv, AntigravityHookPayload,
+    AntigravityHookRequest, AntigravityHookResponse, AntigravityLayout, AntigravityRuntimeAdapter,
+    RegisterAntigravityEnvRequest, WaitInboxResponse, build_agy_args, router,
+};
+use flock_core::{
+    AdapterDispatchRequest, AdapterRoutingContext, ChatMessage, DispatchPreference, HarnessKind,
+    HarnessRuntimeAdapter, PeerEndpoint, PeerPermissions, PeerProfile, RunState, SessionFilter,
+    SessionRef, SessionStrategy, StreamDeltaKind, WsUiEvent,
+};
+use flock_store::FlockStore;
+use rusqlite::Connection;
+use serde_json::{Value, json};
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tokio::sync::broadcast;
+
+fn make_peer(pref: DispatchPreference) -> PeerProfile {
+    let mut perms = PeerPermissions::default();
+    perms.dispatch_preference = pref;
+    PeerProfile {
+        id: "antigravity".to_string(),
+        display_name: "Antigravity".to_string(),
+        harness_kind: HarnessKind::Antigravity,
+        capabilities: vec!["coding".to_string()],
+        description: "Antigravity".to_string(),
+        endpoint: PeerEndpoint::Local,
+        permissions: perms,
+    }
+}
+
+fn make_msg(id: &str, room_id: &str, from_peer: &str, content: &str) -> ChatMessage {
+    ChatMessage {
+        id: id.to_string(),
+        room_id: room_id.to_string(),
+        from_peer: from_peer.to_string(),
+        from_session: None,
+        content: content.to_string(),
+        reply_to: None,
+        hop_count: 0,
+        attachments: Vec::new(),
+        created_at: 1_765_188_000_000,
+    }
+}
+
+fn create_mock_summaries_db(db_path: &Path) {
+    fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+    let conn = Connection::open(db_path).unwrap();
+    conn.execute_batch(
+        r#"
+        CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            title TEXT,
+            preview TEXT,
+            step_count INTEGER,
+            last_modified_time INTEGER,
+            workspace_uris TEXT,
+            status TEXT,
+            project_id TEXT,
+            parent_conversation_id TEXT,
+            not_fully_idle INTEGER,
+            killed INTEGER,
+            app_data_dir TEXT
+        );
+        INSERT INTO conversation_summaries VALUES (
+            'conv-db-1', 'Summary DB Session', 'db preview', 4, 1765188000000,
+            '["file:///Users/dev/flock"]', 'CASCADE_RUN_STATUS_IDLE', 'proj-1', NULL, 0, 0, 'antigravity'
+        );
+        INSERT INTO conversation_summaries VALUES (
+            'conv-ls-1', 'DB Enriched LS Title', 'ls preview', 2, 1765188000000,
+            '["file:///Users/dev/flock"]', 'CASCADE_RUN_STATUS_IDLE', 'proj-1', NULL, 0, 0, 'antigravity'
+        );
+        "#,
+    )
+    .unwrap();
+}
+
+// ============================================================================
+// 1. `cli_stream`: Command Builder & NDJSON Stream Parser Tests
+// ============================================================================
+
+#[test]
+fn agy_cli_args_are_strictly_zero_interference() {
+    let args_new = build_agy_args(
+        &AgyCliMode::New {
+            cwd: Some("/Users/dev/flock".to_string()),
+        },
+        "Review PR",
+    );
+    assert_eq!(
+        args_new,
+        vec![
+            "-p",
+            "--output-format",
+            "stream-json",
+            "--add-dir",
+            "/Users/dev/flock",
+            "Review PR"
+        ]
+    );
+
+    let args_resume = build_agy_args(
+        &AgyCliMode::Resume {
+            session_id: "conv-abc".to_string(),
+            cwd: None,
+        },
+        "-leading-dash-prompt",
+    );
+    assert_eq!(
+        args_resume,
+        vec![
+            "-p",
+            "--output-format",
+            "stream-json",
+            "--resume",
+            "conv-abc",
+            "--",
+            "-leading-dash-prompt"
+        ]
+    );
+
+    for forbidden in [
+        "--model",
+        "--settings",
+        "--mode",
+        "--profile",
+        "--dangerously-skip-permissions",
+    ] {
+        assert!(!args_new.iter().any(|a| a == forbidden));
+        assert!(!args_resume.iter().any(|a| a == forbidden));
+    }
+}
+
+#[test]
+fn agy_stream_parser_parses_real_ndjson_frames() {
+    let mut parser = AgyStreamParser::new(
+        "antigravity",
+        "pending",
+        Some("room-1".to_string()),
+        Some("msg-1".to_string()),
+    );
+
+    let frames = [
+        r#"{"type":"init","conversation_id":"conv-stream-42"}"#,
+        r#"{"type":"step_update","step_type":"user_input","text_delta":"ignored echo"}"#,
+        r#"{"type":"step_update","step_type":"agent_response","thinking_delta":"Analyzing repo...","text_delta":"Hello "}"#,
+        r#"{"type":"step_update","step_type":"tool","step_index":2,"tool_info":{"call_id":"tc-1","name":"read_file","args":{"Path":"Cargo.toml"}}}"#,
+        r#"{"type":"step_update","step_type":"tool","step_index":2,"tool_info":{"call_id":"tc-1","name":"read_file","output":"[workspace]"}}"#,
+        r#"{"type":"step_update","step_type":"checkpoint","summary":"Checkpoint reached"}"#,
+        r#"{"type":"step_update","subagent_info":{"name":"verifier","status":"running","task":"check tests"}}"#,
+        r#"{"type":"step_update","step_type":"agent_response","text_delta":"world!"}"#,
+        r#"{"type":"result","conversation_id":"conv-stream-42","status":"success","response":"Hello world!","usage":{"input_tokens":100,"output_tokens":20}}"#,
+    ];
+
+    let mut all_deltas = Vec::new();
+    for line in frames {
+        all_deltas.extend(parser.parse_line(line));
+    }
+    let summary = parser.finish();
+
+    assert_eq!(summary.conversation_id.as_deref(), Some("conv-stream-42"));
+    assert_eq!(summary.final_response.as_deref(), Some("Hello world!"));
+    assert!(!summary.is_error);
+    assert!(summary.usage.is_some());
+
+    // Ensure user_input echo was NOT emitted
+    assert!(!all_deltas.iter().any(|d| d.delta.contains("ignored echo")));
+    assert!(all_deltas.iter().all(|d| d.session_id == "conv-stream-42"));
+
+    assert!(all_deltas.iter().any(|d| d.kind == StreamDeltaKind::Thinking && d.delta == "Analyzing repo..."));
+    assert!(all_deltas.iter().any(|d| d.kind == StreamDeltaKind::ToolCall && d.tool_name.as_deref() == Some("read_file")));
+    assert!(all_deltas.iter().any(|d| d.kind == StreamDeltaKind::ToolResult && d.tool_output.as_deref() == Some("[workspace]")));
+    assert!(all_deltas.iter().any(|d| d.kind == StreamDeltaKind::Status && d.delta.contains("Subagent verifier")));
+}
+
+// ============================================================================
+// 2. Runtime Hook Lifecycle, Stop Fast-Drain & Wait-Inbox Tests
+// ============================================================================
+
+#[tokio::test]
+async fn hook_lifecycle_tracks_state_and_stop_hook_drains_queued_messages() {
+    let tmp = TempDir::new().unwrap();
+    let layout = AntigravityLayout::from_roots(tmp.path().join("home"), tmp.path().join("gemini"));
+    let store = FlockStore::open_in_memory().unwrap();
+    let adapter = AntigravityRuntimeAdapter::with_layout(layout)
+        .with_store(store)
+        .without_system_agy_probe();
+    let peer = make_peer(DispatchPreference::AppOnly);
+
+    // 1. SessionStart registers session as Idle + opportunistically captures LS env
+    let start_resp = adapter
+        .handle_hook(
+            "SessionStart",
+            &AntigravityHookPayload {
+                conversation_id: Some("conv-hook-1".to_string()),
+                cwd: Some("/Users/dev/flock".to_string()),
+                ..Default::default()
+            },
+            Some(AntigravityHookLsEnv {
+                ls_address: "127.0.0.1:19999".to_string(),
+                csrf_token: "secret-csrf".to_string(),
+                project_id: Some("proj-1".to_string()),
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(start_resp, AntigravityHookResponse::empty());
+    assert_eq!(serde_json::to_string(&start_resp).unwrap(), "{}");
+    assert!(adapter.is_session_idle(&peer, "conv-hook-1").await.unwrap());
+    assert!(adapter.registry().has_ls_entry().await);
+
+    // 2. PreInvocation transitions session to Busy
+    let pre_resp = adapter
+        .handle_hook(
+            "PreInvocation",
+            &AntigravityHookPayload {
+                conversation_id: Some("conv-hook-1".to_string()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(pre_resp, AntigravityHookResponse::empty());
+    assert!(!adapter.is_session_idle(&peer, "conv-hook-1").await.unwrap());
+
+    // 3. Dispatching while hook turn is Busy queues for `Stop` hook drain
+    let dispatch_res = adapter
+        .dispatch(AdapterDispatchRequest {
+            peer: peer.clone(),
+            room_id: "room-42".to_string(),
+            session_key: "conv-hook-1".to_string(),
+            strategy: SessionStrategy::Existing {
+                session_id: "conv-hook-1".to_string(),
+            },
+            messages: vec![make_msg("m1", "room-42", "claude", "Please check clippy")],
+            caller_workspace: Some("/Users/dev/flock".to_string()),
+            is_new_session: false,
+        })
+        .await
+        .unwrap();
+    assert!(dispatch_res.delivered);
+    assert_eq!(dispatch_res.channel, "app_hook");
+
+    // 4. Stop with continuationActive=true must NOT drain (prevents infinite continuation loop)
+    let stop_guarded = adapter
+        .handle_hook(
+            "Stop",
+            &AntigravityHookPayload {
+                conversation_id: Some("conv-hook-1".to_string()),
+                fully_idle: Some(false),
+                continuation_active: Some(true),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(stop_guarded, AntigravityHookResponse::empty());
+    assert_eq!(adapter.inbox().pending_count("conv-hook-1").await, 1);
+
+    // 5. Stop with continuationActive=false drains queued messages and returns decision="continue"
+    let stop_continue = adapter
+        .handle_hook(
+            "Stop",
+            &AntigravityHookPayload {
+                conversation_id: Some("conv-hook-1".to_string()),
+                fully_idle: Some(true),
+                continuation_active: Some(false),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(stop_continue.decision.as_deref(), Some("continue"));
+    let reason = stop_continue.reason.unwrap();
+    assert!(reason.contains("Please check clippy"));
+    assert!(reason.contains("room-42"));
+    assert_eq!(adapter.inbox().pending_count("conv-hook-1").await, 0);
+
+    // 6. Next Stop with empty inbox transitions cleanly to Idle and emits {}
+    let stop_idle = adapter
+        .handle_hook(
+            "Stop",
+            &AntigravityHookPayload {
+                conversation_id: Some("conv-hook-1".to_string()),
+                fully_idle: Some(true),
+                continuation_active: Some(false),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(stop_idle, AntigravityHookResponse::empty());
+    assert!(adapter.is_session_idle(&peer, "conv-hook-1").await.unwrap());
+}
+
+// ============================================================================
+// 3. Runtime `list_sessions` Merge + Connect-JSON LS RPC + Reliable Dispatch
+// ============================================================================
+
+#[tokio::test]
+async fn list_sessions_merges_all_sources_and_create_conversation_resolves_project_id() {
+    let captured_create: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    let captured_clone = Arc::clone(&captured_create);
+
+    let mock_ls = Router::new()
+        .route(
+            "/product.v1.ConversationService/ListConversations",
+            post(|| async {
+                Json(json!({
+                    "conversations": [
+                        {
+                            "id": "conv-ls-1",
+                            "annotations": { "title": "LS Live Title" },
+                            "state": { "runState": "RUN_STATE_RUNNING", "updateTime": "2026-12-08T10:30:00Z" }
+                        }
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/product.v1.ConversationService/CreateConversation",
+            post(move |Json(body): Json<Value>| {
+                let captured = Arc::clone(&captured_clone);
+                async move {
+                    *captured.lock().unwrap() = Some(body);
+                    Json(json!({ "conversation": { "id": "conv-created-99" } }))
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ls_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, mock_ls).await.unwrap();
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let gemini = home.join(".gemini");
+    let layout = AntigravityLayout::from_roots(&home, &gemini);
+    create_mock_summaries_db(&gemini.join("antigravity").join("conversation_summaries.db"));
+
+    // Write project file matching `/Users/dev/flock`
+    fs::create_dir_all(layout.projects_dir()).unwrap();
+    fs::write(
+        layout.projects_dir().join("proj-flock.json"),
+        json!({
+            "id": "proj-flock-id",
+            "projectResources": [{ "workspaceUri": "file:///Users/dev/flock" }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let store = FlockStore::open_in_memory().unwrap();
+    store
+        .upsert_session(&SessionRef {
+            peer_id: "antigravity".to_string(),
+            session_id: "conv-store-only".to_string(),
+            title: Some("Store Fallback".to_string()),
+            workspace_path: Some("/Users/dev/other".to_string()),
+            run_state: RunState::Offline,
+            updated_at: 1_700_000_000,
+            summary: None,
+        })
+        .unwrap();
+
+    let adapter = AntigravityRuntimeAdapter::with_layout(layout)
+        .with_store(store)
+        .without_system_agy_probe();
+    adapter
+        .register_env(RegisterAntigravityEnvRequest {
+            conversation_id: "conv-ls-1".to_string(),
+            ls_address: format!("127.0.0.1:{}", ls_addr.port()),
+            csrf_token: "test-csrf".to_string(),
+            project_id: None,
+        })
+        .await
+        .unwrap();
+
+    let peer = make_peer(DispatchPreference::AppOnly);
+    let sessions = adapter
+        .list_sessions(&peer, &SessionFilter::default())
+        .await
+        .unwrap();
+
+    // Contains merged sessions from LS, summaries_db, and store fallback
+    let ls_sess = sessions.iter().find(|s| s.session_id == "conv-ls-1").unwrap();
+    assert_eq!(ls_sess.run_state, RunState::Busy);
+    assert_eq!(ls_sess.workspace_path.as_deref(), Some("/Users/dev/flock")); // enriched from summaries_db!
+    assert!(sessions.iter().any(|s| s.session_id == "conv-db-1"));
+    assert!(sessions.iter().any(|s| s.session_id == "conv-store-only"));
+
+    // Workspace filter works cleanly
+    let filtered = adapter
+        .list_sessions(
+            &peer,
+            &SessionFilter {
+                workspace_path: Some("/Users/dev/flock".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(filtered.len(), 2);
+
+    // 1. Unlistened Existing session under AppOnly MUST NOT falsely return delivered=true!
+    let unlistened = adapter
+        .dispatch(AdapterDispatchRequest {
+            peer: peer.clone(),
+            room_id: "room-1".to_string(),
+            session_key: "conv-idle-unlistened".to_string(),
+            strategy: SessionStrategy::Existing {
+                session_id: "conv-idle-unlistened".to_string(),
+            },
+            messages: vec![make_msg("m2", "room-1", "human", "Hello?")],
+            caller_workspace: Some("/Users/dev/flock".to_string()),
+            is_new_session: false,
+        })
+        .await
+        .unwrap();
+    assert!(!unlistened.delivered, "unlistened Existing session must never falsely mark Delivered");
+    assert!(unlistened.defer_reason.is_some());
+
+    // 2. New session calls CreateConversation with resolved `projectId` and NEVER sends `model`
+    let created = adapter
+        .dispatch(AdapterDispatchRequest {
+            peer: peer.clone(),
+            room_id: "room-1".to_string(),
+            session_key: "__new__".to_string(),
+            strategy: SessionStrategy::New {
+                title: Some("New Task".to_string()),
+                cwd: Some("/Users/dev/flock/crates".to_string()),
+            },
+            messages: vec![make_msg("m3", "room-1", "human", "Start work")],
+            caller_workspace: None,
+            is_new_session: true,
+        })
+        .await
+        .unwrap();
+    assert!(created.delivered);
+    assert_eq!(created.channel, "app_ls");
+    assert_eq!(created.actual_session_id, "conv-created-99");
+
+    let sent_payload = captured_create.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        sent_payload.get("projectId").and_then(Value::as_str),
+        Some("proj-flock-id")
+    );
+    assert!(sent_payload.get("model").is_none(), "Zero-Interference: CreateConversation must never set model");
+}
+
+// ============================================================================
+// 4. `AppFirst` CLI Fallback, `CliOnly`, Tailer `("MODEL","GENERIC")`, and HTTP Router
+// ============================================================================
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dispatch_falls_back_to_agy_cli_when_app_first_and_unlistened() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let mock_agy = tmp.path().join("agy");
+    fs::write(
+        &mock_agy,
+        r#"#!/bin/sh
+echo '{"type":"init","conversation_id":"conv-cli-77"}'
+echo '{"type":"step_update","step_type":"agent_response","thinking_delta":"thinking...","text_delta":"CLI reply OK"}'
+echo '{"type":"result","conversation_id":"conv-cli-77","status":"success","response":"CLI reply OK"}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&mock_agy, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (ui_tx, mut ui_rx) = broadcast::channel(32);
+    let layout = AntigravityLayout::from_roots(tmp.path().join("home"), tmp.path().join("gemini"));
+    let adapter = AntigravityRuntimeAdapter::with_layout(layout)
+        .with_ui_tx(ui_tx)
+        .with_agy_binary(mock_agy);
+
+    let peer = make_peer(DispatchPreference::AppFirst);
+    assert!(adapter.is_online(&peer).await);
+
+    // Unlistened Existing session falls back to `agy` CLI under `AppFirst`
+    let res = adapter
+        .dispatch(AdapterDispatchRequest {
+            peer: peer.clone(),
+            room_id: "room-cli".to_string(),
+            session_key: "conv-existing-cli".to_string(),
+            strategy: SessionStrategy::Existing {
+                session_id: "conv-existing-cli".to_string(),
+            },
+            messages: vec![make_msg("m-cli", "room-cli", "human", "Ping CLI")],
+            caller_workspace: Some(tmp.path().display().to_string()),
+            is_new_session: false,
+        })
+        .await
+        .unwrap();
+    assert!(res.delivered);
+    assert_eq!(res.channel, "cli");
+    assert_eq!(res.actual_session_id, "conv-cli-77");
+    assert_eq!(res.direct_reply.as_deref(), Some("CLI reply OK"));
+
+    let mut saw_thinking = false;
+    let mut saw_text = false;
+    while let Ok(ev) = ui_rx.try_recv() {
+        if let WsUiEvent::StreamDelta(p) = ev {
+            if p.kind == StreamDeltaKind::Thinking {
+                saw_thinking = true;
+            }
+            if p.kind == StreamDeltaKind::Text && p.delta == "CLI reply OK" {
+                saw_text = true;
+            }
+        }
+    }
+    assert!(saw_thinking && saw_text);
+}
+
+#[tokio::test]
+async fn tailer_streams_model_generic_tool_results_and_stops_on_outbound_message() {
+    let tmp = TempDir::new().unwrap();
+    let transcript = tmp.path().join("transcript.jsonl");
+    fs::write(&transcript, "").unwrap();
+
+    let (ui_tx, mut ui_rx) = broadcast::channel(32);
+    let layout = AntigravityLayout::from_roots(tmp.path().join("home"), tmp.path().join("gemini"));
+    let adapter = AntigravityRuntimeAdapter::with_layout(layout)
+        .with_ui_tx(ui_tx.clone())
+        .without_system_agy_probe();
+
+    adapter
+        .tailer()
+        .start_tail_at_path(
+            ui_tx,
+            "antigravity".to_string(),
+            "conv-tail-gen".to_string(),
+            "room-9".to_string(),
+            "msg-9".to_string(),
+            transcript.clone(),
+            true,
+        )
+        .await;
+    assert!(adapter.tailer().is_tailing("conv-tail-gen").await);
+
+    {
+        let mut f = fs::OpenOptions::new().append(true).open(&transcript).unwrap();
+        writeln!(
+            f,
+            r#"{{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","thinking":"Check","tool_calls":[{{"id":"c1","name":"read_file","args":{{"Path":"a.rs"}}}}]}}"#
+        )
+        .unwrap();
+        writeln!(
+            f,
+            r#"{{"step_index":2,"source":"MODEL","type":"GENERIC","call_id":"c1","name":"read_file","content":"fn main() {{}}"}}"#
+        )
+        .unwrap();
+        f.flush().unwrap();
+    }
+
+    let mut received = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && received.len() < 3 {
+        if let Ok(Ok(WsUiEvent::StreamDelta(p))) =
+            tokio::time::timeout(Duration::from_millis(500), ui_rx.recv()).await
+        {
+            received.push(p);
+        }
+    }
+
+    assert_eq!(received.len(), 3);
+    assert_eq!(received[0].kind, StreamDeltaKind::Thinking);
+    assert_eq!(received[1].kind, StreamDeltaKind::ToolCall);
+    assert_eq!(received[2].kind, StreamDeltaKind::ToolResult);
+    assert_eq!(received[2].tool_output.as_deref(), Some("fn main() {}"));
+
+    let mut outbound = make_msg("m-out", "room-9", "antigravity", "Done");
+    outbound.from_session = Some("conv-tail-gen".to_string());
+    adapter.on_outbound_message("antigravity", &outbound).await;
+    assert!(!adapter.tailer().is_tailing("conv-tail-gen").await);
+}
+
+#[tokio::test]
+async fn http_routes_serve_register_env_wait_inbox_and_hook() {
+    let tmp = TempDir::new().unwrap();
+    let layout = AntigravityLayout::from_roots(tmp.path().join("home"), tmp.path().join("gemini"));
+    let adapter = Arc::new(
+        AntigravityRuntimeAdapter::with_layout(layout).without_system_agy_probe(),
+    );
+    let app = router(Arc::clone(&adapter));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{}", addr.port());
+
+    // 1. POST /register-env
+    let reg_resp = client
+        .post(format!("{base}/register-env"))
+        .json(&RegisterAntigravityEnvRequest {
+            conversation_id: "conv-http-1".to_string(),
+            ls_address: "127.0.0.1:50000".to_string(),
+            csrf_token: "tok-123".to_string(),
+            project_id: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(reg_resp.status().is_success());
+
+    // 2. POST /hook (SessionStart)
+    let hook_resp: AntigravityHookResponse = client
+        .post(format!("{base}/hook"))
+        .json(&AntigravityHookRequest {
+            event: "SessionStart".to_string(),
+            payload: AntigravityHookPayload {
+                conversation_id: Some("conv-http-1".to_string()),
+                cwd: Some("/Users/dev/flock".to_string()),
+                ..Default::default()
+            },
+            ls_env: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hook_resp, AntigravityHookResponse::empty());
+
+    // 3. GET /wait-inbox woken by `dispatch`
+    let client_wait = client.clone();
+    let wait_url = format!("{base}/wait-inbox?session=conv-http-1&timeout_secs=5");
+    let wait_task = tokio::spawn(async move {
+        client_wait
+            .get(&wait_url)
+            .send()
+            .await
+            .unwrap()
+            .json::<WaitInboxResponse>()
+            .await
+            .unwrap()
+    });
+
+    // Give waiter a moment to register
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !adapter.inbox().has_waiter("conv-http-1").await && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(adapter.inbox().has_waiter("conv-http-1").await);
+
+    let peer = make_peer(DispatchPreference::AppOnly);
+    let resolved = adapter
+        .resolve_auto_session(
+            &peer,
+            &AdapterRoutingContext {
+                room_id: "room-http".to_string(),
+                caller_workspace: Some("/Users/dev/flock".to_string()),
+                strategy: SessionStrategy::Auto,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(resolved.as_deref(), Some("conv-http-1"));
+
+    let disp = adapter
+        .dispatch(AdapterDispatchRequest {
+            peer,
+            room_id: "room-http".to_string(),
+            session_key: "conv-http-1".to_string(),
+            strategy: SessionStrategy::Existing {
+                session_id: "conv-http-1".to_string(),
+            },
+            messages: vec![make_msg("m-http", "room-http", "codex", "Wake up!")],
+            caller_workspace: Some("/Users/dev/flock".to_string()),
+            is_new_session: false,
+        })
+        .await
+        .unwrap();
+    assert!(disp.delivered);
+    assert_eq!(disp.channel, "app_inbox");
+
+    let inbox_resp = wait_task.await.unwrap();
+    assert!(!inbox_resp.timed_out);
+    assert_eq!(inbox_resp.messages.len(), 1);
+    assert_eq!(inbox_resp.messages[0].content, "Wake up!");
+}
+
+#[tokio::test]
+async fn csrf_tokens_are_redacted_and_cli_only_preference_enforced() {
+    let req = RegisterAntigravityEnvRequest {
+        conversation_id: "c1".to_string(),
+        ls_address: "127.0.0.1:1234".to_string(),
+        csrf_token: "super-secret-csrf".to_string(),
+        project_id: None,
+    };
+    let dbg = format!("{req:?}");
+    assert!(!dbg.contains("super-secret-csrf"));
+    assert!(dbg.contains("[REDACTED]"));
+
+    let hook_env = AntigravityHookLsEnv {
+        ls_address: "127.0.0.1:1234".to_string(),
+        csrf_token: "another-secret".to_string(),
+        project_id: None,
+    };
+    assert!(!format!("{hook_env:?}").contains("another-secret"));
+
+    // CliOnly without agy binary reports offline & defers cleanly even if LS env is registered
+    let tmp = TempDir::new().unwrap();
+    let layout = AntigravityLayout::from_roots(tmp.path().join("home"), tmp.path().join("gemini"));
+    let adapter = AntigravityRuntimeAdapter::with_layout(layout).without_system_agy_probe();
+    adapter.register_env(req).await.unwrap();
+
+    let cli_only_peer = make_peer(DispatchPreference::CliOnly);
+    assert!(!adapter.is_online(&cli_only_peer).await);
+    let outcome = adapter
+        .dispatch(AdapterDispatchRequest {
+            peer: cli_only_peer,
+            room_id: "room-1".to_string(),
+            session_key: "c1".to_string(),
+            strategy: SessionStrategy::Auto,
+            messages: vec![make_msg("m1", "room-1", "human", "hi")],
+            caller_workspace: None,
+            is_new_session: false,
+        })
+        .await
+        .unwrap();
+    assert!(!outcome.delivered);
+    assert_eq!(outcome.channel, "cli");
+    assert!(outcome.defer_reason.is_some());
+}

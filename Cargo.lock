@@ -566,6 +566,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "flock-adapter-antigravity"
+version = "0.1.5"
+dependencies = [
+ "async-trait",
+ "axum",
+ "chrono",
+ "flock-assets",
+ "flock-core",
+ "flock-installer",
+ "flock-sessiongraph",
+ "flock-store",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "flock-assets"
 version = "0.1.5"
 dependencies = [
