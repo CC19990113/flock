@@ -484,7 +484,8 @@ function Resolve-Source([string]$key) {
       if ($reg) { return $reg }
       foreach ($p in @(
         "$env:LOCALAPPDATA\Programs\DeepSeek Harness\DeepSeek Harness.exe",
-        "$env:LOCALAPPDATA\DeepSeek Harness\DeepSeek Harness.exe"
+        "$env:LOCALAPPDATA\DeepSeek Harness\DeepSeek Harness.exe",
+        "$env:ProgramFiles\DeepSeek Harness\DeepSeek Harness.exe"
       )) {
         if ($p -and (Test-Path -LiteralPath $p -PathType Leaf)) { return @{ Path = $p; Index = 0 } }
       }
@@ -779,6 +780,54 @@ fn macos_app_bundle_candidates(app_name: &str, home: Option<&std::path::Path>) -
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn find_first_existing_dir(candidates: &[PathBuf]) -> Option<PathBuf> {
     candidates.iter().find(|p| p.is_dir()).cloned()
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn open_dsh_macos_with<F>(
+    candidates: &[PathBuf],
+    session_id: Option<String>,
+    mut try_open: F,
+) -> Result<OpenInHarnessResult, String>
+where
+    F: FnMut(&[&std::ffi::OsStr]) -> Result<(), String>,
+{
+    // DSH Desktop is GUI-only (no default CLI in PATH and no session deep-link route);
+    // launching focuses/activates the app without jumping to a specific session tab.
+    let target = "DeepSeek Harness";
+    if let Some(app_path) = find_first_existing_dir(candidates) {
+        try_open(&[std::ffi::OsStr::new("-a"), app_path.as_os_str()])?;
+        return Ok(OpenInHarnessResult {
+            mode: "app_activated".to_string(),
+            target: target.to_string(),
+            session_id,
+            command: None,
+            message: format!("Activated {target}."),
+        });
+    }
+
+    // Fall back to LaunchServices lookup or the verified `dsh://open` URL scheme
+    // for installs outside /Applications and ~/Applications.
+    let fallback_attempts: [&[&str]; 2] = [&["-a", target], &["dsh://open"]];
+    for args in fallback_attempts {
+        let os_args: Vec<&std::ffi::OsStr> = args.iter().map(std::ffi::OsStr::new).collect();
+        if try_open(&os_args).is_ok() {
+            return Ok(OpenInHarnessResult {
+                mode: "app_activated".to_string(),
+                target: target.to_string(),
+                session_id,
+                command: None,
+                message: format!("Activated {target}."),
+            });
+        }
+    }
+
+    Ok(OpenInHarnessResult {
+        mode: "copied_fallback".to_string(),
+        target: target.to_string(),
+        session_id,
+        command: None,
+        message: "DeepSeek Harness.app was not found; session ID ready to copy.".to_string(),
+    })
 }
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -1090,29 +1139,22 @@ fn open_in_harness(
             let target = "DeepSeek Harness";
             let candidates =
                 macos_app_bundle_candidates("DeepSeek Harness.app", home.as_deref());
-            let app_path = find_first_existing_dir(&candidates)
-                .unwrap_or_else(|| PathBuf::from("/Applications/DeepSeek Harness.app"));
-            let output = Command::new("/usr/bin/open")
-                .arg("-a")
-                .arg(&app_path)
-                .stdin(Stdio::null())
-                .output()
-                .map_err(|e| format!("Failed to launch {target}: {e}"))?;
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                let detail = if stderr.is_empty() {
-                    format!("exit status {}", output.status)
-                } else {
-                    stderr
-                };
-                return Err(format!("Failed to open {target}: {detail}"));
-            }
-            Ok(OpenInHarnessResult {
-                mode: "app_activated".to_string(),
-                target: target.to_string(),
-                session_id,
-                command: None,
-                message: format!("Activated {target}."),
+            open_dsh_macos_with(&candidates, session_id, |args| {
+                let output = Command::new("/usr/bin/open")
+                    .args(args)
+                    .stdin(Stdio::null())
+                    .output()
+                    .map_err(|e| format!("Failed to launch {target}: {e}"))?;
+                if !output.status.success() {
+                    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                    let detail = if stderr.is_empty() {
+                        format!("exit status {}", output.status)
+                    } else {
+                        stderr
+                    };
+                    return Err(format!("Failed to open {target}: {detail}"));
+                }
+                Ok(())
             })
         }
         "claude_code" | "codex" | "open_code" | "gemini_cli" => {
@@ -1997,6 +2039,8 @@ mod tests {
             Some("agy".to_string())
         );
         assert_eq!(build_cli_resume_command("dsh_desktop", Some("a"), None), None);
+        assert_eq!(build_cli_resume_command("dsh_desktop", None, None), None);
+        assert_eq!(build_cli_resume_command("dsh", Some("sess-1"), None), None);
         assert_eq!(build_cli_resume_command("unknown", Some("a"), None), None);
     }
 
@@ -2037,6 +2081,10 @@ mod tests {
         let agy_missing =
             build_cli_resume_command("antigravity", Some("conv-42"), missing.to_str());
         assert_eq!(agy_missing, Some("agy --resume 'conv-42'".to_string()));
+        assert_eq!(
+            build_cli_resume_command("dsh_desktop", Some("sess-42"), Some(dir_str)),
+            None
+        );
 
         let _ = std::fs::remove_dir(&dir);
     }
@@ -2106,6 +2154,161 @@ mod tests {
         std::fs::write(&exe_file, b"fake").expect("write fake exe");
 
         let real_cands = windows_app_exe_candidates("antigravity", Some(&tmp), None);
+        assert_eq!(find_first_existing_file(&real_cands), Some(exe_file));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn dsh_macos_bundle_candidates_and_launch_fallbacks() {
+        let home = PathBuf::from("/Users/alice");
+        assert_eq!(
+            macos_app_bundle_candidates("DeepSeek Harness.app", Some(&home)),
+            vec![
+                PathBuf::from("/Applications/DeepSeek Harness.app"),
+                PathBuf::from("/Users/alice/Applications/DeepSeek Harness.app"),
+            ]
+        );
+        assert_eq!(
+            macos_app_bundle_candidates("DeepSeek Harness.app", None),
+            vec![PathBuf::from("/Applications/DeepSeek Harness.app")]
+        );
+
+        let tmp = std::env::temp_dir().join(format!(
+            "flock_dsh_macos_bundle_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let missing_sys = tmp.join("Applications").join("DeepSeek Harness.app");
+        let user_bundle = tmp
+            .join("user")
+            .join("Applications")
+            .join("DeepSeek Harness.app");
+        std::fs::create_dir_all(&user_bundle).expect("create fake user DSH .app bundle");
+
+        // 1. Existing bundle path is launched directly via `open -a <bundle_path>`.
+        let mut seen: Vec<Vec<String>> = Vec::new();
+        let res = open_dsh_macos_with(
+            &[missing_sys.clone(), user_bundle.clone()],
+            Some("sess-1".to_string()),
+            |args| {
+                seen.push(args.iter().map(|a| a.to_string_lossy().into_owned()).collect());
+                Ok(())
+            },
+        )
+        .expect("explicit bundle launch should succeed");
+        assert_eq!(res.mode, "app_activated");
+        assert_eq!(res.target, "DeepSeek Harness");
+        assert_eq!(res.session_id.as_deref(), Some("sess-1"));
+        assert_eq!(res.command, None);
+        assert_eq!(
+            seen,
+            vec![vec![
+                "-a".to_string(),
+                user_bundle.to_string_lossy().into_owned()
+            ]]
+        );
+
+        // 2. Missing explicit bundles -> tries `open -a "DeepSeek Harness"` first.
+        let mut seen_ls: Vec<Vec<String>> = Vec::new();
+        let res_ls = open_dsh_macos_with(
+            &[missing_sys.clone()],
+            Some("sess-2".to_string()),
+            |args| {
+                seen_ls.push(args.iter().map(|a| a.to_string_lossy().into_owned()).collect());
+                Ok(())
+            },
+        )
+        .expect("LaunchServices fallback should succeed");
+        assert_eq!(res_ls.mode, "app_activated");
+        assert_eq!(res_ls.command, None);
+        assert_eq!(
+            seen_ls,
+            vec![vec!["-a".to_string(), "DeepSeek Harness".to_string()]]
+        );
+
+        // 3. If `-a "DeepSeek Harness"` fails -> tries `dsh://open`.
+        let mut seen_scheme: Vec<Vec<String>> = Vec::new();
+        let res_scheme = open_dsh_macos_with(
+            &[missing_sys.clone()],
+            Some("sess-3".to_string()),
+            |args| {
+                let row: Vec<String> =
+                    args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+                let ok = row == vec!["dsh://open".to_string()];
+                seen_scheme.push(row);
+                if ok {
+                    Ok(())
+                } else {
+                    Err("not found".to_string())
+                }
+            },
+        )
+        .expect("dsh://open fallback should succeed");
+        assert_eq!(res_scheme.mode, "app_activated");
+        assert_eq!(res_scheme.command, None);
+        assert_eq!(
+            seen_scheme,
+            vec![
+                vec!["-a".to_string(), "DeepSeek Harness".to_string()],
+                vec!["dsh://open".to_string()],
+            ]
+        );
+
+        // 4. If all launch attempts fail -> gracefully returns `copied_fallback` with `command: None`.
+        let mut seen_fail: Vec<Vec<String>> = Vec::new();
+        let res_fallback = open_dsh_macos_with(
+            &[missing_sys],
+            Some("sess-4".to_string()),
+            |args| {
+                seen_fail.push(args.iter().map(|a| a.to_string_lossy().into_owned()).collect());
+                Err("unable to find application".to_string())
+            },
+        )
+        .expect("missing DSH app should return copied_fallback instead of Err");
+        assert_eq!(res_fallback.mode, "copied_fallback");
+        assert_eq!(res_fallback.target, "DeepSeek Harness");
+        assert_eq!(res_fallback.session_id.as_deref(), Some("sess-4"));
+        assert_eq!(res_fallback.command, None);
+        assert_eq!(
+            seen_fail,
+            vec![
+                vec!["-a".to_string(), "DeepSeek Harness".to_string()],
+                vec!["dsh://open".to_string()],
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn windows_app_exe_candidates_includes_all_dsh_install_paths() {
+        let local = PathBuf::from(r"C:\Users\alice\AppData\Local");
+        let pf = PathBuf::from(r"C:\Program Files");
+        let cands = windows_app_exe_candidates("dsh_desktop", Some(&local), Some(&pf));
+        assert_eq!(
+            cands,
+            vec![
+                local
+                    .join("Programs")
+                    .join("DeepSeek Harness")
+                    .join("DeepSeek Harness.exe"),
+                local.join("DeepSeek Harness").join("DeepSeek Harness.exe"),
+                pf.join("DeepSeek Harness").join("DeepSeek Harness.exe"),
+            ]
+        );
+
+        let tmp = std::env::temp_dir().join(format!(
+            "flock_win_dsh_exe_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let pf_dir = tmp.join("Program Files").join("DeepSeek Harness");
+        std::fs::create_dir_all(&pf_dir).expect("create fake Program Files DSH dir");
+        let exe_file = pf_dir.join("DeepSeek Harness.exe");
+        std::fs::write(&exe_file, b"fake").expect("write fake DSH exe");
+
+        let pf_root = tmp.join("Program Files");
+        let real_cands = windows_app_exe_candidates("dsh_desktop", None, Some(&pf_root));
         assert_eq!(find_first_existing_file(&real_cands), Some(exe_file));
         let _ = std::fs::remove_dir_all(&tmp);
     }

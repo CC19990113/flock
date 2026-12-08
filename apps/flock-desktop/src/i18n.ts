@@ -161,7 +161,6 @@ export interface Messages {
     rollbackAll: string;
     restartRequired: string;
     restartAntigravity: string;
-    restartDsh: string;
     restartMessages: Record<HarnessTarget, string>;
     allTargetsLabel: string;
     labels: Record<HarnessKind, string>;
@@ -790,8 +789,6 @@ const EN_MESSAGES: Messages = {
     restartRequired: "Restart Required",
     restartAntigravity:
       "Antigravity plugin files updated. Reload the Antigravity window if the Flock MCP server does not appear automatically.",
-    restartDsh:
-      "DeepSeek Harness (DSH Desktop) patch updated. Please restart DeepSeek Harness Desktop so it loads the dsh-plugin-flock bundle.",
     restartMessages: {
       all: "Harness integrations updated. Reload or restart any open desktop/CLI harness sessions so they pick up the updated Flock MCP configuration.",
       antigravity:
@@ -1572,8 +1569,6 @@ const ZH_MESSAGES: Messages = {
     restartRequired: "需要重启生效",
     restartAntigravity:
       "Antigravity 插件已更新。如果未自动出现 Flock MCP 服务，请重载 Antigravity 窗口。",
-    restartDsh:
-      "DeepSeek Harness (DSH Desktop) 补丁已更新。请重启 DSH Desktop 以加载 dsh-plugin-flock。",
     restartMessages: {
       all: "目标端接入配置已更新。请重载或重启已打开的桌面端 / CLI 会话，以加载最新的 Flock MCP 配置。",
       antigravity:
