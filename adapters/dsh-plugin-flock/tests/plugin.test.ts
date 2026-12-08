@@ -16,7 +16,12 @@ import { WebSocketServer, type WebSocket } from 'ws'
 
 import { apply, inject, name, normalizeUnixSeconds, type FlockRuntime } from '../src/host.ts'
 import { createFlockToolDefinitions } from '../src/tools.ts'
-import { resolveFlockAuthToken, resolveFlockHttpUrl, resolveFlockWsUrl } from '../src/ws-client.ts'
+import {
+  FlockWsClient,
+  resolveFlockAuthToken,
+  resolveFlockHttpUrl,
+  resolveFlockWsUrl,
+} from '../src/ws-client.ts'
 import {
   readStreamFrame,
   sessionIdOf,
@@ -1855,4 +1860,225 @@ test('requestJson enforces timeout and surfaces clear error on malformed JSON', 
   })
   const rosterTimeout = toolsTimeout.find((t) => t.name === 'flock_roster')!
   await assert.rejects(() => rosterTimeout.execute({}, {}), /timed out after 60ms/)
+})
+
+test('resolves FLOCK_ADDR fallback and custom peerId WS path with proper precedence', () => {
+  const prevWs = process.env.FLOCK_WS_URL
+  const prevHttp = process.env.FLOCK_HTTP_URL
+  const prevAddr = process.env.FLOCK_ADDR
+
+  try {
+    delete process.env.FLOCK_WS_URL
+    delete process.env.FLOCK_HTTP_URL
+    delete process.env.FLOCK_ADDR
+
+    assert.equal(resolveFlockWsUrl(), 'ws://127.0.0.1:47200/ws/adapter/dsh')
+    assert.equal(resolveFlockWsUrl(undefined, 'dsh-work'), 'ws://127.0.0.1:47200/ws/adapter/dsh-work')
+    assert.equal(
+      resolveFlockWsUrl(undefined, 'dsh/team 1'),
+      'ws://127.0.0.1:47200/ws/adapter/dsh%2Fteam%201',
+    )
+    assert.equal(resolveFlockHttpUrl(), 'http://127.0.0.1:47200')
+
+    process.env.FLOCK_ADDR = '127.0.0.1:48123'
+    assert.equal(resolveFlockWsUrl(undefined, 'dsh-custom'), 'ws://127.0.0.1:48123/ws/adapter/dsh-custom')
+    assert.equal(resolveFlockHttpUrl(), 'http://127.0.0.1:48123')
+
+    process.env.FLOCK_ADDR = 'https://flock.local:48443/'
+    assert.equal(resolveFlockWsUrl(undefined, 'dsh'), 'wss://flock.local:48443/ws/adapter/dsh')
+    assert.equal(resolveFlockHttpUrl(), 'https://flock.local:48443')
+
+    // Explicit FLOCK_WS_URL / FLOCK_HTTP_URL override FLOCK_ADDR.
+    process.env.FLOCK_WS_URL = 'ws://127.0.0.1:49000/ws/adapter/override'
+    process.env.FLOCK_HTTP_URL = 'http://127.0.0.1:49000/'
+    assert.equal(resolveFlockWsUrl(undefined, 'dsh-custom'), 'ws://127.0.0.1:49000/ws/adapter/override')
+    assert.equal(resolveFlockHttpUrl(), 'http://127.0.0.1:49000')
+
+    // Direct function override wins over everything.
+    assert.equal(
+      resolveFlockWsUrl('ws://127.0.0.1:50000/ws/adapter/direct', 'dsh-custom'),
+      'ws://127.0.0.1:50000/ws/adapter/direct',
+    )
+
+    // FlockWsClient uses peerId in default URL when wsUrl is omitted.
+    delete process.env.FLOCK_WS_URL
+    process.env.FLOCK_ADDR = '127.0.0.1:47555'
+    const client = new FlockWsClient({ peerId: 'dsh-beta' })
+    assert.equal(client.url, 'ws://127.0.0.1:47555/ws/adapter/dsh-beta')
+  } finally {
+    if (prevWs === undefined) delete process.env.FLOCK_WS_URL
+    else process.env.FLOCK_WS_URL = prevWs
+    if (prevHttp === undefined) delete process.env.FLOCK_HTTP_URL
+    else process.env.FLOCK_HTTP_URL = prevHttp
+    if (prevAddr === undefined) delete process.env.FLOCK_ADDR
+    else process.env.FLOCK_ADDR = prevAddr
+  }
+})
+
+test('flock_sessiongraph tool description and source schema list all 7 sources', () => {
+  const tools = createFlockToolDefinitions({ httpUrl: 'http://127.0.0.1:47200' })
+  const sgTool = tools.find((t) => t.name === 'flock_sessiongraph')!
+  assert.ok(sgTool)
+
+  const expectedSources = ['dsh', 'codex', 'antigravity', 'claude', 'opencode', 'gemini', 'flock_rooms']
+  const sourceProp = sgTool.parameters.properties.source as {
+    description: string
+    enum?: string[]
+  }
+  assert.deepEqual(sourceProp.enum, expectedSources)
+  for (const source of expectedSources) {
+    assert.match(sgTool.description, new RegExp(`\\b${source}\\b`))
+    assert.match(sourceProp.description, new RegExp(`\\b${source}\\b`))
+  }
+  assert.doesNotMatch(
+    JSON.stringify({ description: sgTool.description, parameters: sgTool.parameters }),
+    /api[_-]?key|provider|model|preset/i,
+  )
+})
+
+test('live DSH lifecycle events trigger debounced sessions_snapshot and clear errored turns', async () => {
+  const server = await startMockFlockServer()
+  const mutableSessions: SessionSummary[] = [
+    { sessionId: 'sess-1', title: 'Initial', updatedAt: 1700000100 },
+  ]
+  const host = createMockHost({ sessions: mutableSessions })
+
+  apply(host.ctx, {
+    wsUrl: server.wsUrl,
+    httpUrl: server.httpUrl,
+    initialBackoffMs: 50,
+    snapshotDebounceMs: 40,
+  })
+
+  try {
+    await waitFor(
+      () => server.receivedWs.some((m) => m.type === 'sessions_snapshot'),
+      3_000,
+      'initial sessions_snapshot',
+    )
+
+    // Burst of api-session/added + session/created should coalesce into a single debounced snapshot!
+    const snapCountBefore = server.receivedWs.filter((m) => m.type === 'sessions_snapshot').length
+    mutableSessions.push({ sessionId: 'sess-2', title: 'Newly Created', updatedAt: 1733636570500 })
+    host.emitEvent('session/created', { id: 'sess-2', header: { title: 'Newly Created' } })
+    host.emitEvent('api-session/added', { sessionId: 'sess-2', title: 'Newly Created', updatedAt: 1733636570500 })
+
+    const updatedSnap = await waitFor(
+      () => {
+        const snaps = server.receivedWs.filter((m) => m.type === 'sessions_snapshot')
+        return snaps.length > snapCountBefore ? snaps[snaps.length - 1] : undefined
+      },
+      2_000,
+      'debounced sessions_snapshot after api-session/added',
+    )
+    const snapIds = (updatedSnap.sessions as Array<{ session_id: string }>).map((s) => s.session_id)
+    assert.deepEqual(snapIds, ['sess-1', 'sess-2'])
+    // Wait briefly to confirm burst was coalesced to 1 extra snapshot, not 2.
+    await new Promise((r) => setTimeout(r, 70))
+    assert.equal(
+      server.receivedWs.filter((m) => m.type === 'sessions_snapshot').length,
+      snapCountBefore + 1,
+    )
+
+    // api-session/removed triggers another snapshot reflecting removal.
+    const snapBeforeRemove = server.receivedWs.filter((m) => m.type === 'sessions_snapshot').length
+    mutableSessions.splice(1, 1)
+    host.emitEvent('api-session/removed', 'sess-2')
+    const afterRemoveSnap = await waitFor(
+      () => {
+        const snaps = server.receivedWs.filter((m) => m.type === 'sessions_snapshot')
+        return snaps.length > snapBeforeRemove ? snaps[snaps.length - 1] : undefined
+      },
+      2_000,
+      'debounced sessions_snapshot after api-session/removed',
+    )
+    assert.deepEqual(
+      (afterRemoveSnap.sessions as Array<{ session_id: string }>).map((s) => s.session_id),
+      ['sess-1'],
+    )
+
+    // api-session/error clears active turn and emits session_state_changed(idle).
+    host.emitStream({ agent: { session: { id: 'sess-1' } }, frame: { type: 'start' } })
+    await waitFor(
+      () =>
+        server.receivedWs.find(
+          (m) => m.type === 'session_state_changed' && m.session_id === 'sess-1' && m.run_state === 'busy',
+        ),
+      2_000,
+      'sess-1 busy',
+    )
+    const beforeApiError = server.receivedWs.length
+    host.emitEvent('api-session/error', 'sess-1', new Error('backend crashed'))
+    await waitFor(
+      () =>
+        server.receivedWs
+          .slice(beforeApiError)
+          .find((m) => m.type === 'session_state_changed' && m.session_id === 'sess-1' && m.run_state === 'idle'),
+      2_000,
+      'sess-1 idle after api-session/error',
+    )
+  } finally {
+    host.disposeAll()
+    await server.close()
+  }
+})
+
+test('WS keepalive sends periodic pings and reconnects when pong times out', async () => {
+  const received: Array<Record<string, unknown>> = []
+  let connectionCount = 0
+  let respondToPing = false
+
+  const httpServer = createServer((_req, res) => {
+    res.statusCode = 404
+    res.end()
+  })
+  await new Promise<void>((r) => httpServer.listen(0, '127.0.0.1', () => r()))
+  const addr = httpServer.address()
+  assert.ok(addr && typeof addr !== 'string')
+
+  const wss = new WebSocketServer({ server: httpServer, path: '/ws/adapter/dsh' })
+  wss.on('connection', (ws) => {
+    connectionCount += 1
+    ws.on('message', (data) => {
+      const msg = JSON.parse(data.toString()) as Record<string, unknown>
+      received.push(msg)
+      if (msg.type === 'ping' && respondToPing) {
+        ws.send(JSON.stringify({ type: 'pong', ts: msg.ts }))
+      }
+    })
+  })
+
+  const client = new FlockWsClient({
+    url: `ws://127.0.0.1:${addr.port}/ws/adapter/dsh`,
+    initialBackoffMs: 50,
+    maxBackoffMs: 100,
+    pingIntervalMs: 50,
+    pongTimeoutMs: 50,
+  })
+  client.start()
+
+  try {
+    // 1) Server ignores pings -> client sends ping, hits pong timeout, terminates & reconnects.
+    await waitFor(
+      () => received.some((m) => m.type === 'ping') && connectionCount >= 2,
+      3_000,
+      'keepalive ping timeout reconnect',
+    )
+
+    // 2) Now server responds with pong -> connection stays stable without dropping.
+    respondToPing = true
+    const countAfterEnable = connectionCount
+    const pingsBefore = received.filter((m) => m.type === 'ping').length
+    await waitFor(
+      () => received.filter((m) => m.type === 'ping').length >= pingsBefore + 2,
+      2_000,
+      'multiple answered pings',
+    )
+    assert.equal(connectionCount, countAfterEnable)
+  } finally {
+    client.stop()
+    for (const ws of wss.clients) ws.terminate()
+    await new Promise<void>((r) => wss.close(() => r()))
+    await new Promise<void>((r) => httpServer.close(() => r()))
+  }
 })

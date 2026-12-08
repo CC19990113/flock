@@ -31,6 +31,9 @@ export interface FlockPluginConfig {
     readonly authToken?: string;
     readonly initialBackoffMs?: number;
     readonly maxBackoffMs?: number;
+    readonly pingIntervalMs?: number;
+    readonly pongTimeoutMs?: number;
+    readonly snapshotDebounceMs?: number;
     readonly requestTimeoutMs?: number;
 }
 export interface FlockInternals {
@@ -45,6 +48,12 @@ export declare class FlockRuntime {
     get wsClient(): FlockWsClient;
     start(): void;
     stop(): void;
+    scheduleSessionsSnapshot(): void;
+    onSessionCreated(payload?: unknown): void;
+    onSessionAdded(payload?: unknown): void;
+    onSessionRemoved(payload?: unknown): void;
+    onSessionArchived(payload?: unknown): void;
+    onSessionError(payload?: unknown, err?: unknown): void;
     registerTools(): Disposer;
     bindSessionToFlockRoom(sessionId: string, roomId: string, messageId?: string): void;
     listSessions(): Promise<SessionRef[]>;

@@ -98,12 +98,14 @@ export interface FlockWsClientOptions {
     readonly authToken?: string;
     readonly initialBackoffMs?: number;
     readonly maxBackoffMs?: number;
+    readonly pingIntervalMs?: number;
+    readonly pongTimeoutMs?: number;
     readonly onConnected?: () => void | Promise<void>;
     readonly onDisconnected?: () => void;
     readonly onRpcRequest?: (req: RpcRequestMessage) => Promise<unknown>;
     readonly onLog?: (message: string) => void;
 }
-export declare function resolveFlockWsUrl(override?: string): string;
+export declare function resolveFlockWsUrl(override?: string, peerId?: string): string;
 export declare function resolveFlockHttpUrl(override?: string): string;
 export declare function resolveFlockAuthToken(override?: string): string | undefined;
 /**

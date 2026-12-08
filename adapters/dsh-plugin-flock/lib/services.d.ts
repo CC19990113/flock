@@ -155,6 +155,37 @@ export interface FlockContext {
         readonly global?: boolean;
         readonly prepend?: boolean;
     }): (() => void) | void;
+    on(name: 'api-session/added', listener: (summary: SessionSummary | {
+        readonly sessionId?: SessionId;
+    }) => void, options?: {
+        readonly global?: boolean;
+        readonly prepend?: boolean;
+    }): (() => void) | void;
+    on(name: 'api-session/removed', listener: (sessionId: SessionId | {
+        readonly sessionId?: SessionId;
+    }) => void, options?: {
+        readonly global?: boolean;
+        readonly prepend?: boolean;
+    }): (() => void) | void;
+    on(name: 'api-session/status', listener: (sessionId: SessionId, isRunning: boolean) => void, options?: {
+        readonly global?: boolean;
+        readonly prepend?: boolean;
+    }): (() => void) | void;
+    on(name: 'api-session/error', listener: (sessionId: SessionId | {
+        readonly sessionId?: SessionId;
+    }, err?: unknown) => void, options?: {
+        readonly global?: boolean;
+        readonly prepend?: boolean;
+    }): (() => void) | void;
+    on(name: 'workspace/session-archived', listener: (payload: SessionId | {
+        readonly sessionId?: SessionId;
+        readonly session?: {
+            readonly id?: SessionId;
+        };
+    }) => void, options?: {
+        readonly global?: boolean;
+        readonly prepend?: boolean;
+    }): (() => void) | void;
     on(name: 'agent/assistant-stream', listener: (payload: AssistantStreamPayload) => void, options?: {
         readonly global?: boolean;
         readonly prepend?: boolean;

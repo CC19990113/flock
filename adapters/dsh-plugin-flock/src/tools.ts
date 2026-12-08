@@ -487,7 +487,7 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
   const sessionGraphTool: ToolDefinition = {
     name: 'flock_sessiongraph',
     description:
-      'Search and inspect cross-harness session history (dsh, codex, antigravity, claude, flock_rooms) with Chinese bigram + BM25 search. Supports 9 operations: search, session, event, trace, timeline, workspaces, status, touched, index.',
+      'Search and inspect cross-harness session history (dsh, codex, antigravity, claude, opencode, gemini, flock_rooms) with Chinese bigram + BM25 search. Supports 9 operations: search, session, event, trace, timeline, workspaces, status, touched, index.',
     parameters: {
       type: 'object',
       properties: {
@@ -510,7 +510,9 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
         },
         source: {
           type: 'string',
-          description: 'Filter by source harness: dsh, codex, antigravity, claude, or flock_rooms.',
+          enum: ['dsh', 'codex', 'antigravity', 'claude', 'opencode', 'gemini', 'flock_rooms'],
+          description:
+            'Filter by source harness: dsh, codex, antigravity, claude, opencode, gemini, or flock_rooms.',
         },
         since: {
           type: 'number',

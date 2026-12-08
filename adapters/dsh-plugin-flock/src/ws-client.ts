@@ -114,23 +114,46 @@ export interface FlockWsClientOptions {
   readonly authToken?: string
   readonly initialBackoffMs?: number
   readonly maxBackoffMs?: number
+  readonly pingIntervalMs?: number
+  readonly pongTimeoutMs?: number
   readonly onConnected?: () => void | Promise<void>
   readonly onDisconnected?: () => void
   readonly onRpcRequest?: (req: RpcRequestMessage) => Promise<unknown>
   readonly onLog?: (message: string) => void
 }
 
-const DEFAULT_WS_URL = 'ws://127.0.0.1:47200/ws/adapter/dsh'
-const DEFAULT_HTTP_URL = 'http://127.0.0.1:47200'
+const DEFAULT_FLOCK_ADDR = '127.0.0.1:47200'
+const DEFAULT_PEER_ID = 'dsh'
+const DEFAULT_PING_INTERVAL_MS = 20_000
+const DEFAULT_PONG_TIMEOUT_MS = 10_000
 
-export function resolveFlockWsUrl(override?: string): string {
-  const raw = override ?? process.env.FLOCK_WS_URL ?? DEFAULT_WS_URL
-  return raw.trim() || DEFAULT_WS_URL
+function resolveFlockAddr(): { readonly hostPort: string; readonly secure: boolean } {
+  const raw = process.env.FLOCK_ADDR?.trim()
+  if (!raw) return { hostPort: DEFAULT_FLOCK_ADDR, secure: false }
+  const secure = /^https:\/\//i.test(raw) || /^wss:\/\//i.test(raw)
+  const hostPort = raw.replace(/^(https?|wss?):\/\//i, '').replace(/\/+$/, '')
+  return { hostPort: hostPort || DEFAULT_FLOCK_ADDR, secure }
+}
+
+export function resolveFlockWsUrl(override?: string, peerId?: string): string {
+  const trimmedOverride = override?.trim()
+  if (trimmedOverride) return trimmedOverride
+  const envWs = process.env.FLOCK_WS_URL?.trim()
+  if (envWs) return envWs
+  const { hostPort, secure } = resolveFlockAddr()
+  const resolvedPeerId = peerId?.trim() || DEFAULT_PEER_ID
+  const scheme = secure ? 'wss' : 'ws'
+  return `${scheme}://${hostPort}/ws/adapter/${encodeURIComponent(resolvedPeerId)}`
 }
 
 export function resolveFlockHttpUrl(override?: string): string {
-  const raw = override ?? process.env.FLOCK_HTTP_URL ?? DEFAULT_HTTP_URL
-  return (raw.trim() || DEFAULT_HTTP_URL).replace(/\/+$/, '')
+  const trimmedOverride = override?.trim()
+  if (trimmedOverride) return trimmedOverride.replace(/\/+$/, '')
+  const envHttp = process.env.FLOCK_HTTP_URL?.trim()
+  if (envHttp) return envHttp.replace(/\/+$/, '')
+  const { hostPort, secure } = resolveFlockAddr()
+  const scheme = secure ? 'https' : 'http'
+  return `${scheme}://${hostPort}`
 }
 
 export function resolveFlockAuthToken(override?: string): string | undefined {
@@ -161,6 +184,8 @@ export class FlockWsClient {
   readonly #authTokenOverride?: string
   readonly #initialBackoffMs: number
   readonly #maxBackoffMs: number
+  readonly #pingIntervalMs: number
+  readonly #pongTimeoutMs: number
   readonly #onConnected?: () => void | Promise<void>
   readonly #onDisconnected?: () => void
   readonly #onRpcRequest?: (req: RpcRequestMessage) => Promise<unknown>
@@ -169,16 +194,23 @@ export class FlockWsClient {
   #ws: WebSocket | undefined
   #stopped = false
   #reconnectTimer: ReturnType<typeof setTimeout> | undefined
+  #pingTimer: ReturnType<typeof setInterval> | undefined
+  #pongTimer: ReturnType<typeof setTimeout> | undefined
   #currentBackoffMs: number
 
   constructor(options: FlockWsClientOptions = {}) {
-    this.#url = resolveFlockWsUrl(options.url)
-    this.#peerId = options.peerId ?? 'dsh'
+    this.#peerId = options.peerId?.trim() || DEFAULT_PEER_ID
+    this.#url = resolveFlockWsUrl(options.url, this.#peerId)
     this.#adapterVersion = options.adapterVersion ?? '0.1.0'
     this.#capabilities = options.capabilities ?? ['coding', 'workspace', 'sessions', 'tools']
     this.#authTokenOverride = options.authToken
     this.#initialBackoffMs = Math.max(50, options.initialBackoffMs ?? 500)
     this.#maxBackoffMs = Math.max(this.#initialBackoffMs, options.maxBackoffMs ?? 30_000)
+    this.#pingIntervalMs =
+      options.pingIntervalMs !== undefined
+        ? Math.max(0, options.pingIntervalMs)
+        : DEFAULT_PING_INTERVAL_MS
+    this.#pongTimeoutMs = Math.max(20, options.pongTimeoutMs ?? DEFAULT_PONG_TIMEOUT_MS)
     this.#currentBackoffMs = this.#initialBackoffMs
     this.#onConnected = options.onConnected
     this.#onDisconnected = options.onDisconnected
@@ -202,6 +234,7 @@ export class FlockWsClient {
 
   stop(): void {
     this.#stopped = true
+    this.#clearHeartbeatTimers()
     if (this.#reconnectTimer !== undefined) {
       clearTimeout(this.#reconnectTimer)
       this.#reconnectTimer = undefined
@@ -259,6 +292,7 @@ export class FlockWsClient {
         adapter_version: this.#adapterVersion,
         capabilities: this.#capabilities,
       })
+      this.#startHeartbeat(ws)
       if (this.#onConnected !== undefined) {
         void Promise.resolve(this.#onConnected()).catch((error) => {
           this.#log(`onConnected error: ${describeError(error)}`)
@@ -268,6 +302,7 @@ export class FlockWsClient {
 
     ws.on('message', (data) => {
       if (this.#stopped || this.#ws !== ws) return
+      this.#clearPongTimer()
       const text = rawDataToString(data)
       if (text === undefined) return
       let parsed: WsAdapterInboundMessage
@@ -280,6 +315,11 @@ export class FlockWsClient {
       void this.#handleInbound(parsed)
     })
 
+    ws.on('pong', () => {
+      if (this.#stopped || this.#ws !== ws) return
+      this.#clearPongTimer()
+    })
+
     ws.on('error', (error) => {
       // Must attach an error listener so Node EventEmitter does not crash the host.
       this.#log(`ws error (${this.#url}): ${describeError(error)}`)
@@ -287,6 +327,7 @@ export class FlockWsClient {
 
     ws.on('close', () => {
       if (this.#ws !== ws) return
+      this.#clearHeartbeatTimers()
       this.#ws = undefined
       if (this.#onDisconnected !== undefined) {
         try {
@@ -305,6 +346,10 @@ export class FlockWsClient {
     if (msg.type === 'ping') {
       const ts = typeof msg.ts === 'number' ? msg.ts : Date.now()
       this.send({ type: 'pong', ts })
+      return
+    }
+
+    if (msg.type === 'pong') {
       return
     }
 
@@ -338,6 +383,49 @@ export class FlockWsClient {
         })
       }
     }
+  }
+
+  #startHeartbeat(ws: WebSocket): void {
+    this.#clearHeartbeatTimers()
+    if (this.#pingIntervalMs <= 0) return
+
+    this.#pingTimer = setInterval(() => {
+      if (this.#stopped || this.#ws !== ws || ws.readyState !== WebSocket.OPEN) {
+        this.#clearHeartbeatTimers()
+        return
+      }
+      this.send({ type: 'ping', ts: Date.now() })
+      if (this.#pongTimer === undefined) {
+        this.#pongTimer = setTimeout(() => {
+          this.#pongTimer = undefined
+          if (this.#stopped || this.#ws !== ws) return
+          this.#log(`ws pong timeout (${this.#pongTimeoutMs}ms); closing socket to reconnect`)
+          this.#clearHeartbeatTimers()
+          try {
+            ws.terminate()
+          } catch {
+            // Ignore teardown errors.
+          }
+        }, this.#pongTimeoutMs)
+        this.#pongTimer.unref?.()
+      }
+    }, this.#pingIntervalMs)
+    this.#pingTimer.unref?.()
+  }
+
+  #clearPongTimer(): void {
+    if (this.#pongTimer !== undefined) {
+      clearTimeout(this.#pongTimer)
+      this.#pongTimer = undefined
+    }
+  }
+
+  #clearHeartbeatTimers(): void {
+    if (this.#pingTimer !== undefined) {
+      clearInterval(this.#pingTimer)
+      this.#pingTimer = undefined
+    }
+    this.#clearPongTimer()
   }
 
   #scheduleReconnect(): void {

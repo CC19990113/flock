@@ -54,6 +54,9 @@ export interface FlockPluginConfig {
   readonly authToken?: string
   readonly initialBackoffMs?: number
   readonly maxBackoffMs?: number
+  readonly pingIntervalMs?: number
+  readonly pongTimeoutMs?: number
+  readonly snapshotDebounceMs?: number
   readonly requestTimeoutMs?: number
 }
 
@@ -132,6 +135,45 @@ function optionalString(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined
 }
 
+function extractEventSessionId(arg: unknown): string | undefined {
+  if (typeof arg === 'string') return optionalString(arg)
+  if (typeof arg === 'object' && arg !== null) {
+    const rec = arg as Record<string, unknown>
+    const direct =
+      optionalString(rec.sessionId) ??
+      optionalString(rec.session_id) ??
+      optionalString(rec.id) ??
+      sessionIdOf(rec.agent)
+    if (direct !== undefined) return direct
+    if (typeof rec.session === 'object' && rec.session !== null) {
+      return optionalString((rec.session as Record<string, unknown>).id)
+    }
+  }
+  return undefined
+}
+
+function isSubagentPayload(payload: unknown): boolean {
+  if (typeof payload !== 'object' || payload === null) return false
+  const rec = payload as Record<string, unknown>
+  const header =
+    typeof rec.header === 'object' && rec.header !== null
+      ? (rec.header as Record<string, unknown>)
+      : rec
+  const depth =
+    typeof header.delegationDepth === 'number'
+      ? header.delegationDepth
+      : typeof rec.delegationDepth === 'number'
+        ? rec.delegationDepth
+        : undefined
+  return isSubagentHeader(
+    optionalString(header.origin) ?? optionalString(rec.origin),
+    optionalString(header.parentSession) ?? optionalString(rec.parentSession),
+    depth,
+  )
+}
+
+const DEFAULT_SNAPSHOT_DEBOUNCE_MS = 250
+
 export class FlockRuntime {
   readonly #ctx: FlockContext
   readonly #peerId: string
@@ -139,11 +181,14 @@ export class FlockRuntime {
   readonly #httpUrl: string
   readonly #authToken?: string
   readonly #requestTimeoutMs?: number
+  readonly #snapshotDebounceMs: number
   readonly #fetchImpl?: typeof fetch
   readonly #onLog?: (message: string) => void
   readonly #turns = new Map<string, TurnState>()
   readonly #sessionMeta = new Map<string, SessionMetadata>()
   readonly #pendingFlockTurns = new Map<string, PendingFlockTurn[]>()
+  #snapshotDebounceTimer: ReturnType<typeof setTimeout> | undefined
+  #stopped = false
 
   constructor(
     ctx: FlockContext,
@@ -151,19 +196,22 @@ export class FlockRuntime {
     internals: FlockInternals = {},
   ) {
     this.#ctx = ctx
-    this.#peerId = config.peerId ?? 'dsh'
+    this.#peerId = config.peerId?.trim() || 'dsh'
     this.#httpUrl = resolveFlockHttpUrl(config.httpUrl)
     this.#authToken = config.authToken
     this.#requestTimeoutMs = config.requestTimeoutMs
+    this.#snapshotDebounceMs = Math.max(0, config.snapshotDebounceMs ?? DEFAULT_SNAPSHOT_DEBOUNCE_MS)
     this.#fetchImpl = internals.fetchImpl
     this.#onLog = internals.onLog
 
     this.#wsClient = new FlockWsClient({
-      url: resolveFlockWsUrl(config.wsUrl),
+      url: resolveFlockWsUrl(config.wsUrl, this.#peerId),
       peerId: this.#peerId,
       authToken: this.#authToken,
       initialBackoffMs: config.initialBackoffMs,
       maxBackoffMs: config.maxBackoffMs,
+      pingIntervalMs: config.pingIntervalMs,
+      pongTimeoutMs: config.pongTimeoutMs,
       onLog: this.#onLog,
       onConnected: async () => {
         await this.publishSessionsSnapshot()
@@ -177,14 +225,77 @@ export class FlockRuntime {
   }
 
   start(): void {
+    this.#stopped = false
     this.#wsClient.start()
   }
 
   stop(): void {
+    this.#stopped = true
+    if (this.#snapshotDebounceTimer !== undefined) {
+      clearTimeout(this.#snapshotDebounceTimer)
+      this.#snapshotDebounceTimer = undefined
+    }
     this.#wsClient.stop()
     this.#turns.clear()
     this.#pendingFlockTurns.clear()
     this.#sessionMeta.clear()
+  }
+
+  scheduleSessionsSnapshot(): void {
+    if (this.#stopped) return
+    if (this.#snapshotDebounceTimer !== undefined) {
+      clearTimeout(this.#snapshotDebounceTimer)
+    }
+    this.#snapshotDebounceTimer = setTimeout(() => {
+      this.#snapshotDebounceTimer = undefined
+      if (this.#stopped || !this.#wsClient.connected) return
+      void this.publishSessionsSnapshot()
+    }, this.#snapshotDebounceMs)
+    this.#snapshotDebounceTimer.unref?.()
+  }
+
+  onSessionCreated(payload?: unknown): void {
+    if (isSubagentPayload(payload)) return
+    const sessionId = extractEventSessionId(payload)
+    if (sessionId !== undefined && this.#isSubagentSession(sessionId)) return
+    this.scheduleSessionsSnapshot()
+  }
+
+  onSessionAdded(payload?: unknown): void {
+    if (isSubagentPayload(payload)) return
+    const sessionId = extractEventSessionId(payload)
+    if (sessionId !== undefined && this.#isSubagentSession(sessionId)) return
+    this.scheduleSessionsSnapshot()
+  }
+
+  onSessionRemoved(payload?: unknown): void {
+    const sessionId = extractEventSessionId(payload)
+    if (sessionId !== undefined) {
+      this.#turns.delete(sessionId)
+      this.#pendingFlockTurns.delete(sessionId)
+      this.#sessionMeta.delete(sessionId)
+    }
+    this.scheduleSessionsSnapshot()
+  }
+
+  onSessionArchived(payload?: unknown): void {
+    const sessionId = extractEventSessionId(payload)
+    if (sessionId !== undefined) {
+      this.#turns.delete(sessionId)
+      this.#pendingFlockTurns.delete(sessionId)
+      this.#sessionMeta.delete(sessionId)
+    }
+    this.scheduleSessionsSnapshot()
+  }
+
+  onSessionError(payload?: unknown, err?: unknown): void {
+    const sessionId = extractEventSessionId(payload)
+    if (sessionId === undefined || this.#isSubagentSession(sessionId)) return
+    this.#turns.delete(sessionId)
+    if (err !== undefined) {
+      this.#onLog?.(`api-session/error for ${sessionId}: ${describeError(err)}`)
+    }
+    this.#emitSessionState(sessionId, 'idle')
   }
 
   registerTools(): Disposer {
@@ -790,32 +901,120 @@ export function apply(
   ctx.provide('flockBridge', runtime)
 
   ctx.effect(() => {
-    const detachStream = ctx.on(
+    const disposers: Array<() => void> = []
+    const safeRegister = (register: () => (() => void) | void, label: string): void => {
+      try {
+        const detach = register()
+        if (typeof detach === 'function') {
+          disposers.push(detach)
+        }
+      } catch (error) {
+        internals.onLog?.(`failed to attach ${label} listener: ${describeError(error)}`)
+      }
+    }
+
+    safeRegister(
+      () =>
+        ctx.on(
+          'agent/assistant-stream',
+          (payload) => {
+            runtime.onAssistantFrame(payload)
+          },
+          { global: true },
+        ),
       'agent/assistant-stream',
-      (payload) => {
-        runtime.onAssistantFrame(payload)
-      },
-      { global: true },
     )
 
-    const detachApproval = ctx.on('approval/request', runtime.approvalListener(), {
-      global: true,
-      prepend: true,
-    })
+    safeRegister(
+      () =>
+        ctx.on('approval/request', runtime.approvalListener(), {
+          global: true,
+          prepend: true,
+        }),
+      'approval/request',
+    )
 
-    const detachQuestions = ctx.on('user-questions/request', runtime.questionListener(), {
-      global: true,
-      prepend: true,
-    })
+    safeRegister(
+      () =>
+        ctx.on('user-questions/request', runtime.questionListener(), {
+          global: true,
+          prepend: true,
+        }),
+      'user-questions/request',
+    )
+
+    safeRegister(
+      () =>
+        ctx.on(
+          'session/created',
+          (session) => {
+            runtime.onSessionCreated(session)
+          },
+          { global: true },
+        ),
+      'session/created',
+    )
+
+    safeRegister(
+      () =>
+        ctx.on(
+          'api-session/added',
+          (summary) => {
+            runtime.onSessionAdded(summary)
+          },
+          { global: true },
+        ),
+      'api-session/added',
+    )
+
+    safeRegister(
+      () =>
+        ctx.on(
+          'api-session/removed',
+          (sessionId) => {
+            runtime.onSessionRemoved(sessionId)
+          },
+          { global: true },
+        ),
+      'api-session/removed',
+    )
+
+    safeRegister(
+      () =>
+        ctx.on(
+          'workspace/session-archived',
+          (payload) => {
+            runtime.onSessionArchived(payload)
+          },
+          { global: true },
+        ),
+      'workspace/session-archived',
+    )
+
+    safeRegister(
+      () =>
+        ctx.on(
+          'api-session/error',
+          (sessionId, err) => {
+            runtime.onSessionError(sessionId, err)
+          },
+          { global: true },
+        ),
+      'api-session/error',
+    )
 
     const detachTools = runtime.registerTools()
     runtime.start()
 
     return () => {
       try {
-        if (typeof detachStream === 'function') detachStream()
-        if (typeof detachApproval === 'function') detachApproval()
-        if (typeof detachQuestions === 'function') detachQuestions()
+        for (const detach of disposers) {
+          try {
+            detach()
+          } catch (error) {
+            internals.onLog?.(`listener teardown error: ${describeError(error)}`)
+          }
+        }
         detachTools()
         runtime.stop()
       } catch (error) {
