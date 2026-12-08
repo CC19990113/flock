@@ -164,6 +164,8 @@ pub fn write_index_with_progress<F>(
 where
     F: FnMut(usize, usize, usize, &IndexedSession),
 {
+    crate::ensure_safe_index_path(plan.index_path, None).map_err(|error| error.to_string())?;
+
     if let Some(parent) = plan.index_path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)
@@ -216,6 +218,7 @@ where
 }
 
 fn open_writer(path: &Path) -> Result<Connection, String> {
+    crate::ensure_safe_index_path(path, None).map_err(|error| error.to_string())?;
     let connection =
         Connection::open(path).map_err(|error| format!("open {}: {error}", path.display()))?;
     connection

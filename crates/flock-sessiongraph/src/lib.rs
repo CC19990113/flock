@@ -422,11 +422,10 @@ impl SessionGraphEngine {
             .map_err(|_| SessionGraphError::Io("index mutex poisoned".to_owned()))?;
         let started = Instant::now();
 
-        if self.config.index_path.as_os_str().is_empty() {
-            return Err(SessionGraphError::InvalidRequest(
-                "index_path is required".to_owned(),
-            ));
-        }
+        ensure_safe_index_path(
+            &self.config.index_path,
+            self.config.dsh_sessions_root.as_deref(),
+        )?;
 
         let limits = ParseLimits {
             max_entry_chars: self.config.max_entry_chars.max(1),
@@ -847,6 +846,11 @@ impl SessionGraphEngine {
     /// Execute any of the 9 operations:
     /// `search` (default), `session`, `event`, `trace`, `timeline`, `workspaces`, `status`, `touched`, `index`.
     pub fn query(&self, req: SessionGraphQuery) -> Result<serde_json::Value> {
+        ensure_safe_index_path(
+            &self.config.index_path,
+            self.config.dsh_sessions_root.as_deref(),
+        )?;
+
         let op = req
             .operation
             .as_deref()
@@ -998,6 +1002,176 @@ fn default_dsh_home() -> PathBuf {
         .join(".dsh")
 }
 
+fn lexical_normalize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let mut current = lexical_normalize_path(path);
+    for _ in 0..8 {
+        if let Ok(canon) = std::fs::canonicalize(&current) {
+            return canon;
+        }
+        if let Ok(target) = std::fs::read_link(&current) {
+            let resolved = if target.is_absolute() {
+                target
+            } else if let Some(parent) = current.parent() {
+                parent.join(target)
+            } else {
+                target
+            };
+            current = lexical_normalize_path(&resolved);
+            continue;
+        }
+        break;
+    }
+    let mut tail = Vec::new();
+    let mut cur = current.as_path();
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            let mut out = canon_parent;
+            for seg in tail.into_iter().rev() {
+                out.push(seg);
+            }
+            return out;
+        }
+        cur = parent;
+    }
+    current
+}
+
+fn normalized_cmp_key(path: &Path, case_insensitive: bool) -> String {
+    let norm = lexical_normalize_path(path);
+    let mut s = norm.to_string_lossy().replace('\\', "/");
+    while s.len() > 1 && s.ends_with('/') {
+        s.pop();
+    }
+    if case_insensitive {
+        s.to_ascii_lowercase()
+    } else {
+        s
+    }
+}
+
+fn is_forbidden_dsh_index_path_impl(
+    path: &Path,
+    home_dir: Option<&Path>,
+    dsh_home: &Path,
+    case_insensitive: bool,
+) -> bool {
+    let candidate_lex = normalized_cmp_key(path, case_insensitive);
+    let candidate_canon = normalized_cmp_key(&canonicalize_best_effort(path), case_insensitive);
+
+    let mut dsh_roots = vec![dsh_home.to_path_buf()];
+    if let Some(home) = home_dir {
+        dsh_roots.push(home.join(".dsh"));
+    }
+
+    for root in dsh_roots {
+        let sg_dir = root.join("sessiongraph");
+        for file_name in [
+            "index.db",
+            "index.db-wal",
+            "index.db-shm",
+            "index.db-journal",
+            "index.db.tmp",
+        ] {
+            let target = sg_dir.join(file_name);
+            let target_lex = normalized_cmp_key(&target, case_insensitive);
+            if candidate_lex == target_lex || candidate_canon == target_lex {
+                return true;
+            }
+            let target_canon =
+                normalized_cmp_key(&canonicalize_best_effort(&target), case_insensitive);
+            if candidate_lex == target_canon || candidate_canon == target_canon {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+/// Hard Zero-Interference Redline check against explicit `(home_dir, dsh_home)` roots.
+///
+/// Strictly rejects `<dsh_home>/sessiongraph/index.db` and `<home_dir>/.dsh/sessiongraph/index.db`
+/// (plus `-wal`, `-shm`, `-journal`, and `.tmp` sidecars).
+pub fn is_forbidden_dsh_index_path_with_roots(
+    path: &Path,
+    home_dir: Option<&Path>,
+    dsh_home: &Path,
+) -> bool {
+    is_forbidden_dsh_index_path_impl(
+        path,
+        home_dir,
+        dsh_home,
+        cfg!(any(windows, target_os = "macos")),
+    )
+}
+
+/// Hard Zero-Interference Redline check using environment-derived `$DSH_HOME` and `$HOME/.dsh`.
+pub fn is_forbidden_dsh_index_path(path: &Path) -> bool {
+    is_forbidden_dsh_index_path_with_roots(
+        path,
+        default_user_home().as_deref(),
+        &default_dsh_home(),
+    )
+}
+
+pub(crate) fn ensure_safe_index_path(
+    path: &Path,
+    dsh_sessions_root: Option<&Path>,
+) -> Result<()> {
+    if path.as_os_str().is_empty() {
+        return Err(SessionGraphError::InvalidRequest(
+            "index_path is required".to_owned(),
+        ));
+    }
+    let home = default_user_home();
+    if is_forbidden_dsh_index_path_with_roots(path, home.as_deref(), &default_dsh_home()) {
+        return Err(SessionGraphError::InvalidRequest(format!(
+            "refusing to open or write DSH sessiongraph index `{}` (Zero-Interference redline: use $FLOCK_HOME/sessiongraph.db)",
+            path.display()
+        )));
+    }
+    if let Some(sessions_root) = dsh_sessions_root
+        && sessions_root
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("sessions"))
+        && let Some(cfg_dsh_home) = sessions_root.parent()
+        && is_forbidden_dsh_index_path_with_roots(path, home.as_deref(), cfg_dsh_home)
+    {
+        return Err(SessionGraphError::InvalidRequest(format!(
+            "refusing to open or write DSH sessiongraph index `{}` (Zero-Interference redline: use $FLOCK_HOME/sessiongraph.db)",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 fn default_gemini_home() -> PathBuf {
     if let Some(val) = std::env::var_os("GEMINI_HOME").filter(|v| !v.is_empty()) {
         return PathBuf::from(val);
@@ -1070,6 +1244,113 @@ mod tests {
         let path_str = cfg.index_path.to_string_lossy();
         assert!(path_str.ends_with("sessiongraph.db"));
         assert!(!path_str.contains(".dsh/sessiongraph/index.db"));
+    }
+
+    #[test]
+    fn runtime_guard_rejects_writing_or_opening_dsh_sessiongraph_index() {
+        let tmp = TempDir::new().unwrap();
+        let fake_home = tmp.path().join("home");
+        let fake_dsh = tmp.path().join("custom-dsh");
+        fs::create_dir_all(fake_dsh.join("sessions")).unwrap();
+
+        // 1. Direct helper checks against explicit roots (index.db + -wal / -shm / traversal / symlink)
+        for root in [fake_home.join(".dsh"), fake_dsh.clone()] {
+            for name in ["index.db", "index.db-wal", "index.db-shm", "index.db-journal"] {
+                assert!(
+                    is_forbidden_dsh_index_path_with_roots(
+                        &root.join("sessiongraph").join(name),
+                        Some(&fake_home),
+                        &fake_dsh,
+                    ),
+                    "expected {} to be rejected",
+                    root.join("sessiongraph").join(name).display()
+                );
+            }
+        }
+        assert!(is_forbidden_dsh_index_path_with_roots(
+            &fake_dsh
+                .join("sessions")
+                .join("..")
+                .join("sessiongraph")
+                .join("index.db"),
+            Some(&fake_home),
+            &fake_dsh,
+        ));
+        assert!(is_forbidden_dsh_index_path_impl(
+            &fake_dsh.join("SessionGraph").join("INDEX.DB"),
+            Some(&fake_home),
+            &fake_dsh,
+            true,
+        ));
+        assert!(!is_forbidden_dsh_index_path_with_roots(
+            &tmp.path().join("flock").join("sessiongraph.db"),
+            Some(&fake_home),
+            &fake_dsh,
+        ));
+
+        #[cfg(unix)]
+        {
+            fs::create_dir_all(fake_dsh.join("sessiongraph")).unwrap();
+            let real_idx = fake_dsh.join("sessiongraph").join("index.db");
+            let sneaky = tmp.path().join("sneaky-index.db");
+            std::os::unix::fs::symlink(&real_idx, &sneaky).unwrap();
+            assert!(is_forbidden_dsh_index_path_with_roots(
+                &sneaky,
+                Some(&fake_home),
+                &fake_dsh,
+            ));
+        }
+
+        // 2. SessionGraphEngine rejects indexing & querying into <dsh_home>/sessiongraph/index.db
+        //    (and -wal / -shm) when dsh_sessions_root is configured under dsh_home.
+        for name in ["index.db", "index.db-wal", "index.db-shm"] {
+            let forbidden_path = fake_dsh.join("sessiongraph").join(name);
+            let mut cfg = SessionGraphConfig::isolated(&forbidden_path);
+            cfg.dsh_sessions_root = Some(fake_dsh.join("sessions"));
+            let engine = SessionGraphEngine::new(cfg);
+
+            let idx_err = engine.index(IndexRequest::default()).unwrap_err();
+            assert_eq!(idx_err.code(), "SESSIONGRAPH_INVALID_REQUEST");
+            assert!(
+                idx_err.to_string().contains("Zero-Interference"),
+                "unexpected error: {idx_err}"
+            );
+            assert!(
+                !forbidden_path.exists(),
+                "guard must abort before creating {}",
+                forbidden_path.display()
+            );
+
+            let query_err = engine
+                .query(SessionGraphQuery {
+                    operation: Some("status".to_owned()),
+                    ..Default::default()
+                })
+                .unwrap_err();
+            assert_eq!(query_err.code(), "SESSIONGRAPH_INVALID_REQUEST");
+        }
+
+        // 3. SessionGraphEngine and write::write_index also reject env-derived $DSH_HOME/sessiongraph/index.db
+        let env_forbidden = default_dsh_home().join("sessiongraph").join("index.db");
+        let env_engine = SessionGraphEngine::new(SessionGraphConfig::isolated(&env_forbidden));
+        let env_err = env_engine.index(IndexRequest::default()).unwrap_err();
+        assert_eq!(env_err.code(), "SESSIONGRAPH_INVALID_REQUEST");
+
+        let plan = write::WritePlan {
+            index_path: &env_forbidden,
+            force: false,
+            preserve_existing: false,
+            sessions: &[],
+            removed: &[],
+            discovered: 0,
+            failed: 0,
+            indexed_at: 0,
+        };
+        let write_err = write::write_index(&plan).unwrap_err();
+        assert!(
+            write_err.contains("Zero-Interference"),
+            "unexpected write error: {write_err}"
+        );
     }
 
     #[test]
