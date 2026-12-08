@@ -5,43 +5,69 @@ English | [简体中文](./README.zh-CN.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-Edition%202024-orange.svg)](./Cargo.toml)
 [![Tauri v2](https://img.shields.io/badge/Desktop-Tauri%20v2-24C8DB.svg)](./apps/flock-desktop/src-tauri/tauri.conf.json)
-[![Platforms](https://img.shields.io/badge/Platform-macOS%20Universal%20%7C%20Windows%20x64-lightgrey.svg)](https://github.com/CC19990113/flock/releases/latest)
+[![Platforms](https://img.shields.io/badge/Platform-macOS%20arm64%2Fx64%20%7C%20Windows%20x64-lightgrey.svg)](https://github.com/CC19990113/flock/releases/latest)
 
-**Flock** is a local-first, zero-interference **agent-to-agent communication bus and cross-harness SessionGraph**.
+**Flock** is a local-first, zero-interference **agent-to-agent communication bus, unified MCP/Skills hub, and cross-harness SessionGraph**.
 
-Instead of pulling agents into yet another chat aggregator shell, Flock lets **any coding agent** (Antigravity IDE, DeepSeek Harness Desktop, Claude Code, Codex CLI, OpenCode, or Gemini CLI) discover peer workspaces and past sessions through a unified index, then **autonomously invoke and collaborate with another agent** (`Existing` session resume or `New { cwd }` session) through a busy-aware delivery queue.
+Instead of pulling agents into yet another chat aggregator shell, Flock lets coding agents discover peer workspaces and past sessions through a unified index, then **autonomously invoke and collaborate with another agent** (`Existing` session resume or `New { cwd }` session) through a busy-aware delivery queue.
+
+**`v0.2.0`** introduces Flock's **decoupled standalone adapter architecture**: core crates are completely harness-agnostic, while each harness lives in an isolated `crates/flock-adapter-*` crate (`flock-adapter-antigravity` and `flock-adapter-dsh` today, with additional harnesses added cleanly one by one).
 
 ---
 
 ## Core Design Principles
 
 ### 1. Agent-Calls-Agent (Not Another Chat Wrapper)
-- **Live Rooms are read-only observation consoles**: Watch multi-agent collaboration rooms, streaming deltas, hop guardrails, and delivery lifecycles in real time—with one-click **Open in App** (`open_in_harness`) to jump straight to a CLI terminal (`--resume` / `--session`) or activate a GUI harness app.
-- **Autonomous Peer & Session Discovery**: Agents query `flock_roster`, `flock_list_sessions`, and the 9-operation `flock_sessiongraph` MCP tool to decide whether to continue an existing idle/busy session or spin up a fresh session in a target workspace (`cwd`).
+- **Live Rooms are read-only observation consoles**: Watch multi-agent collaboration rooms, real-time streaming deltas (`text`, `thinking`, `tool_call`, `tool_result`, `status`), collapsible work-record timelines, hop guardrails, and delivery lifecycles—with one-click **Open in App** (`open_in_harness`) across macOS and Windows.
+- **Autonomous Peer & Session Discovery**: Agents query `flock_roster`, `flock_list_sessions`, and the 9-operation `flock_sessiongraph` MCP tool to decide whether to continue an existing session or spin up a fresh session in a target workspace (`cwd`).
 - **Busy-Aware Idle Debounce Queue**: Rapid or concurrent messages to a busy session are queued, debounced (`debounce_ms`, default `2000ms`), and safely dispatched once the target session returns to `idle`—with exponential backoff retries and a global Kill Switch.
 
-### 2. Zero-Interference Invariant
-Flock manages **communication routing and read-only session indexing only**. It **never** reads, writes, or exposes APIs or flags to alter any harness's model, provider, proxy, API key, or preset:
-- **Byte-for-byte safety guards** (`verify_json_zero_interference`, `verify_toml_zero_interference`, and fenced `# >>> flock-managed >>>` blocks in `cordis.patch.yml`) reject any unintended byte changes and support atomic rollback from `stash.json` + backups.
-- Never modifies `~/.gemini/config/config.json` (Antigravity's own config) or signed third-party `.app` bundles.
-- Never writes into `~/.dsh/sessiongraph/index.db`; Flock maintains its own isolated `~/.config/flock/sessiongraph.db`.
+### 2. Decoupled Standalone Adapter Architecture (`v0.2.0`)
+Flock's core hub, installer, SessionGraph, and asset engine depend only on five clean trait boundaries—zero harness-specific branching in core:
+- **`HarnessRuntimeAdapter`** (`flock-core`) — session discovery, message dispatch, liveness tracking, and adapter-scoped HTTP/hook routes.
+- **`WsAdapterTransport`** (`flock-core`, backed by generic `WsAdapterBus` in `flock-hub`) — WebSocket session tracking, fail-fast RPC routing, and ping/pong keepalive.
+- **`HarnessInstallerAdapter`** (`flock-installer`) — harness detection, zero-interference installation, atomic rollback, and `doctor` diagnostics.
+- **`SessionSourceScanner`** (`flock-sessiongraph`) — incremental read-only history indexing and on-demand work-record extraction.
+- **`HarnessAssetProvider`** (`flock-assets`) — harness MCP/Skill discovery, adoption, syncing, and rollback.
 
-### 3. Local-First Security
+### 3. Strict Zero-Interference Invariant
+Flock manages **communication routing, read-only session indexing, and opt-in MCP/Skill sync only**. It **never** reads, writes, or exposes APIs or flags to alter any harness's model, provider, proxy, API key, or preset:
+- Never modifies `~/.gemini/config/config.json` (Antigravity's own config) or signed third-party `.app` bundles.
+- Never writes into `~/.dsh/sessiongraph/index.db` (Flock maintains its own isolated `~/.config/flock/sessiongraph.db`) or `cordis.yml`.
+- Never writes Flock symlinks into `~/.agents/skills/`.
+- Enforces byte-for-byte safety guards, fenced `# >>> flock-managed >>>` blocks in `cordis.patch.yml`, and atomic rollback via backups and `stash.json` / `assets-stash.json`.
+
+### 4. Local-First Security
 - `flockd` binds exclusively to `127.0.0.1:47200` with strict `Host` & `Origin` validation (anti-CSRF / DNS-rebinding).
-- Automatically generates a 64-char random Bearer token at `~/.config/flock/auth.token` (`0600` permissions on Unix), wired automatically across CLI, Desktop Console, and harness MCP configs.
+- Automatically generates a 64-char random Bearer token at `~/.config/flock/auth.token` (`0600` permissions on Unix), wired automatically across CLI, Desktop Console, and harness configs.
+- Sensitive asset files (`mcp-library.json`, `assets-stash.json`) are atomically written with `0600` permissions on Unix, and secret values/query tokens are masked in scan and API outputs.
+
+---
+
+## What's New in `v0.2.0`
+
+- **Unified MCP Gateway & Cross-Harness Skills Management**:
+  - Three flat MCP gateway tools (`flock_mcp_list`, `flock_mcp_schema`, `flock_mcp_call`) proxy `stdio`, Streamable HTTP, and SSE downstream servers with on-demand startup, schema caching, and per-peer access control.
+  - **Reversible External Asset Takeover**: Discover and adopt MCP servers and Skills from external tools (Cursor, Windsurf, Claude Desktop, VS Code, Magpie, `~/.agents/skills`, linked skill libraries, and custom `asset-sources.json`) with dry-run diffs, conflict comparison, and exact one-click rollback.
+  - **Host-Bound Non-Portable Filtering**: Automatically filters host-locked OAuth MCP entries, host-internal binaries/relative paths, hidden `.system` entries, and directories without `SKILL.md` so only portable assets are synced across harnesses.
+- **3-Source SessionGraph & On-Demand Work Records**:
+  - Pure-Rust incremental indexing across `dsh`, `antigravity`, and pointer-only `flock_rooms` with Chinese bigram + BM25 search and the 9-operation `flock_sessiongraph` tool (`search`, `session`, `event`, `trace`, `timeline`, `workspaces`, `status`, `touched`, `index`).
+  - On-demand work-record inspection (`GET /api/v1/rooms/{id}/messages/{message_id}/work-record`) reads thinking traces and tool calls directly from source session logs without bloating `flock.db`.
+- **Flock Desktop Overhaul**:
+  - **3 UI Styles × Light/Dark (6 full themes)** + System mode: `Instrument`, `Graphite` (default), and `Ledger`.
+  - **Unified `48px` Topbar** with collapsible navigation (`⌘B` / `Ctrl+B`), animated tab transitions, and first-run SessionGraph constellation wizard.
+  - **Real-Time Streaming & Collapsible Work-Record Timelines**, dedicated `MCP` and `Skills` views, cross-platform macOS/Windows `open_in_harness`, and full English / 简体中文 i18n.
 
 ---
 
 ## Supported Harnesses
 
-| Harness | Integration Mode | Config / Target Path | CLI Resume / Open in App | SessionGraph Indexing |
+| Harness | Adapter Crate | Integration Mode | Capabilities & Open in App | SessionGraph Indexing |
 | --- | --- | --- | --- | --- |
-| **Antigravity IDE** | Plugin + MCP + Rules | `~/.gemini/config/plugins/flock/` | Activate app + copy `session_id` | Yes (`antigravity`) |
-| **DeepSeek Harness (DSH)** | Cordis plugin + WebSocket | `~/.dsh/profiles/desktop/` (fenced `cordis.patch.yml`) | Activate app + copy `session_id` | Yes (`dsh`) |
-| **Claude Code** | JSON MCP (`preserve_order`) | `~/.claude.json` + `~/.claude/settings.json` (`permissions.allow`) | Terminal `claude --resume <id>` | Yes (`claude`) |
-| **Codex CLI** | TOML (`toml_edit`, preserves comments) | `~/.codex/config.toml` | Terminal `codex resume <id>` | Yes (`codex`) |
-| **OpenCode** | JSON MCP (`preserve_order`) | `~/.config/opencode/opencode.json` | Terminal `opencode --session <id>` | — |
-| **Gemini CLI** | JSON MCP (`preserve_order`) | `~/.gemini/settings.json` | Terminal `gemini --resume <id>` | — |
+| **Antigravity** | [`flock-adapter-antigravity`](./crates/flock-adapter-antigravity) | Official plugin (`~/.gemini/config/plugins/flock/`), `hooks.json` (`SessionStart` / `PreInvocation` / `Stop`) lifecycle sync, native MCP background tool `flock_wait_inbox` | **Dual-mode**: Desktop App + `agy` CLI (`app_first` / `app_only` / `cli_only`); activates App or resumes via `agy --resume` | Yes (`antigravity`), read-only `conversation_summaries.db` & transcripts across all 3 data dirs (`antigravity`, `antigravity-cli`, `antigravity-ide`) |
+| **DeepSeek Harness Desktop (DSH)** | [`flock-adapter-dsh`](./crates/flock-adapter-dsh) | Hardened Cordis plugin (`~/.dsh/profiles/desktop/`, fenced `cordis.patch.yml`) + generic `WsAdapterBus` | **GUI App**: activates DeepSeek Harness (`dsh://open` / App focus) + copies `session_id` | Yes (`dsh`), read-only multi-frame zstd (`session.v<N>.jsonl.zstd` & legacy `session.jsonl.zstd`) |
+
+> **Roadmap for Additional Harnesses**: In `v0.2.0`, legacy tightly coupled CLI integrations were intentionally removed from core. Additional harnesses (such as Claude Code, Codex, OpenCode, Gemini CLI, Cursor, etc.) will be added cleanly one by one as standalone `crates/flock-adapter-*` crates implementing the decoupled trait boundaries.
 
 > **Pointer-only `flock_rooms` Graph**: Flock rooms index ONLY room titles and participating `(peer_id, session_id)` links (`session_link`) into `sessiongraph.db`—never duplicating message body content already stored by native harnesses. Full room messages stay in `flock.db` with FTS5 search.
 
@@ -49,16 +75,16 @@ Flock manages **communication routing and read-only session indexing only**. It 
 
 ## Downloads (macOS & Windows)
 
-Prebuilt installers bundle both **Flock Desktop** and the **`flock` CLI + self-contained adapters**—no Rust or Node toolchain required.
+Prebuilt installers for **`v0.2.0`** bundle both **Flock Desktop** and the **`flock` CLI + self-contained adapters**—no Rust or Node toolchain required.
 
 Visit **[GitHub Releases](https://github.com/CC19990113/flock/releases/latest)** to download:
 
 | Platform | Package | Notes |
 | --- | --- | --- |
-| **macOS Apple Silicon** (M-series, `arm64`) | `Flock_0.1.5_arm64.dmg` | Drag `Flock.app` to `/Applications`. Ad-hoc signed: on first launch, run `xattr -cr /Applications/Flock.app`. |
-| **macOS Intel** (`x86_64`) | `Flock_0.1.5_x86_64.dmg` | Drag `Flock.app` to `/Applications`. Ad-hoc signed: on first launch, run `xattr -cr /Applications/Flock.app`. |
-| **Windows x64** (NSIS Installer) | `Flock_0.1.5_x64-setup.exe` | Recommended Windows installer; resolves paths under `%USERPROFILE%` (`C:\Users\<user>\.config\flock`). |
-| **Windows x64** (MSI Installer) | `Flock_0.1.5_x64_en-US.msi` | Enterprise MSI package. |
+| **macOS Apple Silicon** (M-series, `arm64`) | `Flock_0.2.0_arm64.dmg` | Drag `Flock.app` to `/Applications`. Ad-hoc signed: on first launch, run `xattr -cr /Applications/Flock.app`. |
+| **macOS Intel** (`x86_64`) | `Flock_0.2.0_x86_64.dmg` | Drag `Flock.app` to `/Applications`. Ad-hoc signed: on first launch, run `xattr -cr /Applications/Flock.app`. |
+| **Windows x64** (NSIS Installer) | `Flock_0.2.0_x64-setup.exe` | Recommended Windows installer; resolves paths under `%USERPROFILE%` (`C:\Users\<user>\.config\flock`). |
+| **Windows x64** (MSI Installer) | `Flock_0.2.0_x64_en-US.msi` | Enterprise MSI package. |
 | **Windows x64** (Standalone CLI) | `flock.exe` | Standalone CLI & `flockd` daemon binary. |
 
 Verify checksums with `SHA256SUMS.txt` attached to each release.
@@ -70,40 +96,51 @@ Verify checksums with `SHA256SUMS.txt` attached to each release.
 ```mermaid
 flowchart LR
   subgraph Harnesses["Local AI Harnesses"]
-    AG["Antigravity IDE\n(MCP / Plugin)"]
-    DSH["DSH Desktop\n(Cordis WS)"]
-    CLI["Claude / Codex /\nOpenCode / Gemini CLI"]
+    AG["Antigravity\n(App + agy CLI / hooks.json)"]
+    DSH["DSH Desktop\n(Hardened Cordis WS Plugin)"]
   end
 
-  subgraph Hub["flockd (127.0.0.1:47200)"]
-    MCP["/mcp Streamable HTTP\n& REST / WS Bus"]
+  subgraph Adapters["Standalone Adapter Crates"]
+    AGA["flock-adapter-antigravity"]
+    DSHA["flock-adapter-dsh"]
+    NEXT["Future flock-adapter-*"]
+  end
+
+  subgraph Hub["flockd Core (127.0.0.1:47200)"]
+    MCP["/mcp Streamable HTTP\n& REST / WsAdapterBus"]
     Q["Busy-Aware Idle\nDebounce Queue"]
-    Run["CliRunner\n(Zero-Interference)"]
+    GW["Unified MCP Gateway\n& Skills Engine"]
     Store[("flock.db\nSQLite WAL + FTS5")]
-    SG[("sessiongraph.db\nBigram + BM25")]
+    SG[("sessiongraph.db\n3-Source Bigram + BM25")]
   end
 
-  UI["Flock Desktop\n(Tauri v2 Read-Only Console)"]
+  UI["Flock Desktop\n(Tauri v2 · 3 Styles × 6 Themes)"]
 
-  AG <--> MCP
-  DSH <--> MCP
+  AG <--> AGA
+  DSH <--> DSHA
+  AGA <--> MCP
+  DSHA <--> MCP
+  NEXT -.-> MCP
   MCP --> Q
-  Q --> Run --> CLI
   Q <--> Store
+  MCP <--> GW
   MCP <--> SG
   UI <--> MCP
 ```
 
 ### Workspace Layout
 
-- [`crates/flock-core`](./crates/flock-core) — Domain DTOs, `PeerProfile`, `SessionStrategy`, error types, and cross-platform path helpers (`FLOCK_HOME`, `FLOCK_ADDR`, `DSH_HOME`, `GEMINI_HOME`, `USERPROFILE`).
-- [`crates/flock-store`](./crates/flock-store) — SQLite WAL + FTS5 persistence (`flock.db`), `peers.toml` sync, and startup recovery.
-- [`crates/flock-sessiongraph`](./crates/flock-sessiongraph) — Pure-Rust multi-source scanner (`dsh`, `codex`, `antigravity`, `claude`, `flock_rooms`), Chinese bigram + BM25 search, and 9-operation query engine (`search`, `session`, `event`, `trace`, `timeline`, `workspaces`, `status`, `touched`, `index`).
-- [`crates/flock-installer`](./crates/flock-installer) — Declarative 6-harness registry, `detect`, `apply` / `rollback` with JSON/TOML/YAML zero-interference guards, `stash.json`, and `doctor`.
-- [`crates/flock-hub`](./crates/flock-hub) — Axum HTTP/WS server, Streamable HTTP `/mcp` server (`flock_roster`, `flock_list_sessions`, `flock_sessiongraph`, `flock_send`, `flock_room_history`, `flock_report_status`), Busy-Aware Queue, and headless `CliRunner`.
-- [`crates/flock-cli`](./crates/flock-cli) — `flock` CLI & `flockd` daemon runner (`service` LaunchAgent management on macOS).
-- [`adapters/`](./adapters) — `antigravity-flock` plugin & `dsh-plugin-flock` Cordis WebSocket adapter.
-- [`apps/flock-desktop`](./apps/flock-desktop) — Tauri v2 + React + TypeScript desktop console (Live Rooms, Cross-Harness History, Roster, Harnesses, Activity, Settings; EN / 简体中文, Light / Dark / System).
+- [`crates/flock-core`](./crates/flock-core) — Harness-agnostic domain DTOs, `HarnessRuntimeAdapter` & `WsAdapterTransport` traits, atomic filesystem utilities, Zero-Interference path guards, and cross-platform path helpers (`FLOCK_HOME`, `FLOCK_ADDR`, `DSH_HOME`, `GEMINI_HOME`, `USERPROFILE`).
+- [`crates/flock-store`](./crates/flock-store) — SQLite WAL + FTS5 persistence (`flock.db`), `peers.toml` sync, startup migrations, and recovery.
+- [`crates/flock-sessiongraph`](./crates/flock-sessiongraph) — Pure-Rust pluggable `SessionSourceScanner` engine (`dsh`, `antigravity`, `flock_rooms`), Chinese bigram + BM25 search, 9-operation query engine, and on-demand source-log work-record extraction.
+- [`crates/flock-installer`](./crates/flock-installer) — Pluggable `HarnessInstallerAdapter` registry, `detect`, `apply` / `rollback` with Zero-Interference guards, `stash.json`, and `doctor`.
+- [`crates/flock-assets`](./crates/flock-assets) — Pluggable `HarnessAssetProvider` registry, unified MCP library & cross-harness Skills manager, reversible external asset takeover, host-bound non-portable filtering, and `assets-stash.json` rollback.
+- [`crates/flock-hub`](./crates/flock-hub) — Axum HTTP/WS server, generic `WsAdapterBus`, Streamable HTTP `/mcp` server (`flock_roster`, `flock_list_sessions`, `flock_sessiongraph`, `flock_send`, `flock_room_history`, `flock_report_status`, `flock_wait_inbox`, `flock_mcp_list`, `flock_mcp_schema`, `flock_mcp_call`), `McpHubRuntime` proxy gateway, and Busy-Aware Queue.
+- [`crates/flock-adapter-antigravity`](./crates/flock-adapter-antigravity) — Standalone Antigravity adapter (Desktop App + `agy` CLI dual-mode, `hooks.json` lifecycle sync, `flock_wait_inbox`, read-only `conversation_summaries.db` across all 3 data dirs, transcripts, installer, and asset provider).
+- [`crates/flock-adapter-dsh`](./crates/flock-adapter-dsh) — Standalone DeepSeek Harness Desktop adapter (generic `WsAdapterBus` runtime, multi-frame zstd session log scanner, fenced `cordis.patch.yml` installer, and asset provider).
+- [`crates/flock-cli`](./crates/flock-cli) — `flock` CLI & `flockd` daemon runner (`service` LaunchAgent management on macOS, `mcp` / `skill` / `sessiongraph` / `agy` subcommands).
+- [`adapters/`](./adapters) — Native runtime plugins: `antigravity-flock` (`hooks.json`, `mcp_config.json`, `SKILL.md`) & `dsh-plugin-flock` (hardened Cordis WebSocket plugin).
+- [`apps/flock-desktop`](./apps/flock-desktop) — Tauri v2 + React + TypeScript desktop console (Live Rooms, Cross-Harness SessionGraph, MCP Gateway, Skills, Roster, Harnesses, Activity, Settings; 3 UI styles × Light/Dark 6 themes; EN / 简体中文).
 
 ---
 
@@ -125,9 +162,11 @@ flock apply all --dry-run
 flock apply all
 flock doctor
 
-# 4. Query cross-harness history or send a test message
+# 4. Query cross-harness history, inspect MCP/Skills, or send a message
 flock sessiongraph search "auth token"
-flock send --to claude --new --cwd /path/to/repo "Review the latest diff"
+flock mcp scan
+flock skill scan
+flock send --to dsh --new --cwd /path/to/repo "Review the latest diff"
 
 # 5. Emergency Kill Switch
 flock pause
@@ -146,8 +185,8 @@ flock resume
 ```bash
 cargo test --workspace
 cd apps/flock-desktop/src-tauri && cargo test
-cd ../../adapters/dsh-plugin-flock && pnpm install && pnpm build && pnpm test
-cd ../../apps/flock-desktop && pnpm install && pnpm build
+cd ../../adapters/dsh-plugin-flock && pnpm install && pnpm typecheck && pnpm build && pnpm test
+cd ../../apps/flock-desktop && pnpm install && npx tsc --noEmit && pnpm build
 ```
 
 ### Package macOS `.dmg` (Apple Silicon / Intel)
@@ -155,8 +194,8 @@ cd ../../apps/flock-desktop && pnpm install && pnpm build
 ./scripts/package-macos-app.sh --target arm64
 ./scripts/package-macos-app.sh --target x86_64
 # Outputs:
-#   dist/Flock_0.1.5_arm64.dmg
-#   dist/Flock_0.1.5_x86_64.dmg
+#   dist/Flock_0.2.0_arm64.dmg
+#   dist/Flock_0.2.0_x86_64.dmg
 ```
 
 ### Package Windows `.exe` / `.msi`
