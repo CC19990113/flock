@@ -40,11 +40,62 @@ pub fn has_flock_block(bytes: &[u8]) -> bool {
     false
 }
 
-/// Strips the `# >>> flock-managed >>> ... # <<< flock-managed <<<` section from `bytes`,
-/// preserving every byte outside the fence untouched.
-pub fn strip_flock_block_bytes(bytes: &[u8]) -> Result<Vec<u8>> {
+/// Inspects ONLY the lines strictly inside well-formed
+/// `# >>> flock-managed >>> ... # <<< flock-managed <<<` blocks and returns `true`
+/// if `plugin_id` (e.g. `dsh-plugin-flock`) appears as an uncommented YAML token.
+///
+/// Tolerant of DSH YAML reformatting (extra spaces, blank lines, quotes, or block style),
+/// while rejecting malformed fences, commented-out entries, partial token matches, and
+/// occurrences outside the fence.
+pub fn flock_block_contains_plugin(bytes: &[u8], plugin_id: &str) -> bool {
+    let plugin_id = plugin_id.trim();
+    if plugin_id.is_empty() {
+        return false;
+    }
+
+    let mut in_block = false;
+    let mut saw_closed_block = false;
+    let mut inside_lines: Vec<&[u8]> = Vec::new();
+
+    for line in split_lines_preserve(bytes) {
+        let trimmed = trim_line_ending(line);
+        if !in_block {
+            if trimmed == FLOCK_BLOCK_START.as_bytes() {
+                in_block = true;
+                continue;
+            }
+            if trimmed == FLOCK_BLOCK_END.as_bytes() {
+                return false;
+            }
+        } else {
+            if trimmed == FLOCK_BLOCK_START.as_bytes() {
+                return false;
+            }
+            if trimmed == FLOCK_BLOCK_END.as_bytes() {
+                in_block = false;
+                saw_closed_block = true;
+                continue;
+            }
+            inside_lines.push(trimmed);
+        }
+    }
+
+    if in_block || !saw_closed_block {
+        return false;
+    }
+
+    inside_lines.into_iter().any(|raw_line| {
+        let line = String::from_utf8_lossy(raw_line);
+        let uncommented = strip_yaml_inline_comment(&line);
+        contains_yaml_token(uncommented, plugin_id)
+    })
+}
+
+fn strip_flock_block_parts(bytes: &[u8]) -> Result<(Vec<u8>, bool, bool)> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut in_block = false;
+    let mut found_block = false;
+    let mut has_after_block = false;
 
     for line in split_lines_preserve(bytes) {
         let trimmed = trim_line_ending(line);
@@ -58,6 +109,9 @@ pub fn strip_flock_block_bytes(bytes: &[u8]) -> Result<Vec<u8>> {
                     "unexpected `# <<< flock-managed <<<` marker without opening fence".to_string(),
                 ));
             }
+            if found_block {
+                has_after_block = true;
+            }
             out.extend_from_slice(line);
         } else {
             if trimmed == FLOCK_BLOCK_START.as_bytes() {
@@ -67,6 +121,7 @@ pub fn strip_flock_block_bytes(bytes: &[u8]) -> Result<Vec<u8>> {
             }
             if trimmed == FLOCK_BLOCK_END.as_bytes() {
                 in_block = false;
+                found_block = true;
             }
         }
     }
@@ -77,6 +132,13 @@ pub fn strip_flock_block_bytes(bytes: &[u8]) -> Result<Vec<u8>> {
         ));
     }
 
+    Ok((out, found_block, has_after_block))
+}
+
+/// Strips the `# >>> flock-managed >>> ... # <<< flock-managed <<<` section from `bytes`,
+/// preserving every byte outside the fence untouched.
+pub fn strip_flock_block_bytes(bytes: &[u8]) -> Result<Vec<u8>> {
+    let (out, _, _) = strip_flock_block_parts(bytes)?;
     Ok(out)
 }
 
@@ -128,8 +190,19 @@ pub fn build_unpatched_cordis_bytes(
     current_bytes: &[u8],
     had_trailing_newline: Option<bool>,
 ) -> Result<Vec<u8>> {
-    let mut restored = strip_flock_block_bytes(current_bytes)?;
-    if had_trailing_newline == Some(false) && restored.ends_with(b"\n") {
+    let (mut restored, found_block, has_after_block) = strip_flock_block_parts(current_bytes)?;
+    // Only remove the single separator `\n` Flock inserted immediately before
+    // `# >>> flock-managed >>>` when nothing was appended after `# <<< flock-managed <<<`.
+    // If the user later appended YAML after the closing fence, keep both the separator
+    // (to avoid gluing lines together) and the user's own trailing newline.
+    if had_trailing_newline == Some(false)
+        && found_block
+        && !has_after_block
+        && restored.ends_with(b"\n")
+        && restored.len() > 1
+        && !restored[..restored.len() - 1].ends_with(b"\n")
+        && has_separator_newline_before_fence(current_bytes, restored.len() - 1)
+    {
         restored.pop();
     }
     verify_zero_interference(&restored, current_bytes)?;
@@ -199,6 +272,62 @@ fn split_lines_preserve(bytes: &[u8]) -> Vec<&[u8]> {
 fn trim_line_ending(line: &[u8]) -> &[u8] {
     let line = line.strip_suffix(b"\n").unwrap_or(line);
     line.strip_suffix(b"\r").unwrap_or(line)
+}
+
+fn strip_yaml_inline_comment(line: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '\'' => in_single = true,
+            '"' => in_double = true,
+            '#' => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn is_yaml_ident_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '/' | '@')
+}
+
+fn contains_yaml_token(haystack: &str, needle: &str) -> bool {
+    let mut search_start = 0;
+    while let Some(rel) = haystack[search_start..].find(needle) {
+        let start = search_start + rel;
+        let end = start + needle.len();
+        let before_ok = haystack[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_yaml_ident_char(c));
+        let after_ok = haystack[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !is_yaml_ident_char(c));
+        if before_ok && after_ok {
+            return true;
+        }
+        search_start = end;
+    }
+    false
 }
 
 fn has_separator_newline_before_fence(proposed_bytes: &[u8], orig_len: usize) -> bool {
@@ -814,6 +943,155 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn build_unpatched_cordis_preserves_user_appended_yaml_after_fence_when_original_lacked_newline() {
+        // Original file had NO trailing newline
+        let original = b"- insert: [{ id: user-plugin, name: 'user-plugin' }]";
+        let patched = build_patched_cordis_bytes(original).unwrap();
+
+        // 1. Immediate rollback with nothing appended after fence restores original byte-for-byte
+        let restored_clean = build_unpatched_cordis_bytes(&patched, Some(false)).unwrap();
+        assert_eq!(restored_clean, original);
+
+        // 2. Regression case (#51): user later appends YAML after `# <<< flock-managed <<<` ending in `\n`
+        let mut edited_with_nl = patched.clone();
+        edited_with_nl
+            .extend_from_slice(b"- insert: [{ id: later-plugin, name: 'later-plugin' }]\n");
+        let restored_after_edit =
+            build_unpatched_cordis_bytes(&edited_with_nl, Some(false)).unwrap();
+        assert_eq!(
+            restored_after_edit,
+            b"- insert: [{ id: user-plugin, name: 'user-plugin' }]\n- insert: [{ id: later-plugin, name: 'later-plugin' }]\n"
+        );
+        verify_zero_interference(&restored_after_edit, &edited_with_nl).unwrap();
+
+        // 3. User later appends YAML after `# <<< flock-managed <<<` WITHOUT trailing `\n`
+        let mut edited_no_nl = patched.clone();
+        edited_no_nl.extend_from_slice(b"- insert: [{ id: later-plugin }]");
+        let restored_no_nl = build_unpatched_cordis_bytes(&edited_no_nl, Some(false)).unwrap();
+        assert_eq!(
+            restored_no_nl,
+            b"- insert: [{ id: user-plugin, name: 'user-plugin' }]\n- insert: [{ id: later-plugin }]"
+        );
+
+        // 4. User added a blank line before the fence while original lacked trailing newline
+        let with_blank_line = format!(
+            "- insert: [{{ id: user-plugin, name: 'user-plugin' }}]\n\n{}",
+            canonical_flock_block()
+        );
+        let restored_blank =
+            build_unpatched_cordis_bytes(with_blank_line.as_bytes(), Some(false)).unwrap();
+        assert_eq!(
+            restored_blank,
+            b"- insert: [{ id: user-plugin, name: 'user-plugin' }]\n\n"
+        );
+
+        // 5. Fence was already manually removed and file now ends with `\n`
+        let manual_removed = b"- insert: [{ id: user-plugin, name: 'user-plugin' }]\n";
+        let restored_manual = build_unpatched_cordis_bytes(manual_removed, Some(false)).unwrap();
+        assert_eq!(restored_manual, manual_removed);
+    }
+
+    #[test]
+    fn flock_block_contains_plugin_handles_canonical_reformatted_and_negative_cases() {
+        // Canonical format
+        let canonical = format!("- insert: [{{ id: foo }}]\n{}", canonical_flock_block());
+        assert!(flock_block_contains_plugin(
+            canonical.as_bytes(),
+            "dsh-plugin-flock"
+        ));
+
+        // DSH-reformatted flow YAML with extra spaces and blank line inside fence
+        let dsh_reformatted = concat!(
+            "- insert: [ { id: user-a, name: 'user-a' } ]\n",
+            "# >>> flock-managed >>>\n",
+            "- insert: [ { id: dsh-plugin-flock, name: 'dsh-plugin-flock' } ]\n",
+            "\n",
+            "# <<< flock-managed <<<\n",
+        );
+        assert!(flock_block_contains_plugin(
+            dsh_reformatted.as_bytes(),
+            "dsh-plugin-flock"
+        ));
+
+        // Multi-line block YAML with CRLF line endings
+        let block_yaml_crlf = concat!(
+            "# >>> flock-managed >>>\r\n",
+            "- insert:\r\n",
+            "    - id: \"dsh-plugin-flock\"\r\n",
+            "      name: dsh-plugin-flock\r\n",
+            "# <<< flock-managed <<<\r\n",
+        );
+        assert!(flock_block_contains_plugin(
+            block_yaml_crlf.as_bytes(),
+            "dsh-plugin-flock"
+        ));
+
+        // Empty fence -> false
+        let empty_fence = "# >>> flock-managed >>>\n\n# <<< flock-managed <<<\n";
+        assert!(!flock_block_contains_plugin(
+            empty_fence.as_bytes(),
+            "dsh-plugin-flock"
+        ));
+
+        // Unrelated plugin inside fence -> false
+        let unrelated_fence = concat!(
+            "# >>> flock-managed >>>\n",
+            "- insert: [{ id: other-plugin, name: 'other-plugin' }]\n",
+            "# <<< flock-managed <<<\n",
+        );
+        assert!(!flock_block_contains_plugin(
+            unrelated_fence.as_bytes(),
+            "dsh-plugin-flock"
+        ));
+
+        // Substring / prefix / suffix collision inside fence -> false
+        let partial_match = concat!(
+            "# >>> flock-managed >>>\n",
+            "- insert: [{ id: dsh-plugin-flock-dev, name: 'my-dsh-plugin-flock' }]\n",
+            "# <<< flock-managed <<<\n",
+        );
+        assert!(!flock_block_contains_plugin(
+            partial_match.as_bytes(),
+            "dsh-plugin-flock"
+        ));
+
+        // Commented-out plugin inside fence -> false
+        let commented = concat!(
+            "# >>> flock-managed >>>\n",
+            "# - insert: [{ id: dsh-plugin-flock, name: 'dsh-plugin-flock' }]\n",
+            "# <<< flock-managed <<<\n",
+        );
+        assert!(!flock_block_contains_plugin(
+            commented.as_bytes(),
+            "dsh-plugin-flock"
+        ));
+
+        // Plugin present ONLY outside the fence -> false
+        let outside_only = concat!(
+            "- insert: [{ id: dsh-plugin-flock, name: 'dsh-plugin-flock' }]\n",
+            "# >>> flock-managed >>>\n",
+            "# <<< flock-managed <<<\n",
+        );
+        assert!(!flock_block_contains_plugin(
+            outside_only.as_bytes(),
+            "dsh-plugin-flock"
+        ));
+
+        // Unclosed fence -> false
+        let unclosed = concat!(
+            "# >>> flock-managed >>>\n",
+            "- insert: [{ id: dsh-plugin-flock, name: 'dsh-plugin-flock' }]\n",
+        );
+        assert!(!flock_block_contains_plugin(
+            unclosed.as_bytes(),
+            "dsh-plugin-flock"
+        ));
+
+        // Empty plugin_id -> false
+        assert!(!flock_block_contains_plugin(canonical.as_bytes(), ""));
     }
 }
 
