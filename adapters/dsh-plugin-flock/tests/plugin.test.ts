@@ -1176,7 +1176,7 @@ test('attaches Bearer auth token from FLOCK_HOME/auth.token and supports session
   }
 })
 
-test('supports 6-harness target strategies (Existing / New { cwd }) and preserves zero-interference tool schemas', async () => {
+test('supports target strategies (Auto / Existing / New { cwd }) and preserves zero-interference tool schemas', async () => {
   const server = await startMockFlockServer()
   const host = createMockHost()
 
@@ -1191,7 +1191,7 @@ test('supports 6-harness target strategies (Existing / New { cwd }) and preserve
     const listTool = host.registeredTools.get('flock_list_sessions')!.def
     const sendTool = host.registeredTools.get('flock_send')!.def
 
-    for (const peerName of ['antigravity', 'dsh', 'claude', 'codex', 'opencode', 'gemini']) {
+    for (const peerName of ['antigravity', 'dsh']) {
       assert.match(rosterTool.description, new RegExp(peerName, 'i'))
       assert.match(listTool.description, new RegExp(peerName, 'i'))
     }
@@ -1203,13 +1203,13 @@ test('supports 6-harness target strategies (Existing / New { cwd }) and preserve
     await sendTool.execute(
       {
         targets: [
-          { peer_id: 'claude', session_strategy: { type: 'Existing', session_id: 'claude-s1' } },
+          { peer_id: 'antigravity', session_strategy: { type: 'Existing', session_id: 'agy-s1' } },
           {
-            peer_id: 'codex',
+            peer_id: 'antigravity',
             session_strategy: { type: 'New', title: 'Audit', cwd: '/Users/admin/www/flock' },
           },
-          { peer_id: 'opencode', session_strategy: { kind: 'auto' } },
-          { peer_id: 'gemini', session_strategy: { kind: 'new', cwd: '/tmp/ws' } },
+          { peer_id: 'dsh', session_strategy: { kind: 'auto' } },
+          { peer_id: 'dsh', session_strategy: { kind: 'new', cwd: '/tmp/ws' } },
         ],
         content: 'Cross-harness check',
         room_title: 'Cross-harness audit',
@@ -1221,13 +1221,13 @@ test('supports 6-harness target strategies (Existing / New { cwd }) and preserve
     assert.ok(sentReq)
     assert.equal((sentReq.body as Record<string, unknown>).room_title, 'Cross-harness audit')
     assert.deepEqual((sentReq.body as Record<string, unknown>).targets, [
-      { peer_id: 'claude', session_strategy: { kind: 'existing', session_id: 'claude-s1' } },
+      { peer_id: 'antigravity', session_strategy: { kind: 'existing', session_id: 'agy-s1' } },
       {
-        peer_id: 'codex',
+        peer_id: 'antigravity',
         session_strategy: { kind: 'new', title: 'Audit', cwd: '/Users/admin/www/flock' },
       },
-      { peer_id: 'opencode', session_strategy: { kind: 'auto' } },
-      { peer_id: 'gemini', session_strategy: { kind: 'new', cwd: '/tmp/ws' } },
+      { peer_id: 'dsh', session_strategy: { kind: 'auto' } },
+      { peer_id: 'dsh', session_strategy: { kind: 'new', cwd: '/tmp/ws' } },
     ])
   } finally {
     host.disposeAll()
@@ -1329,7 +1329,7 @@ test('filters non-Flock sessions and AgentTeam subagents while binding active tu
     await sendTool.execute(
       {
         room_id: 'room-9',
-        targets: [{ peer_id: 'claude', session_strategy: { kind: 'auto' } }],
+        targets: [{ peer_id: 'antigravity', session_strategy: { kind: 'auto' } }],
         content: 'Check this',
       },
       { agent: { session: { id: 'main-local' } } },
@@ -1915,12 +1915,12 @@ test('resolves FLOCK_ADDR fallback and custom peerId WS path with proper precede
   }
 })
 
-test('flock_sessiongraph tool description and source schema list all 7 sources', () => {
+test('flock_sessiongraph tool description and source schema list all 3 sources', () => {
   const tools = createFlockToolDefinitions({ httpUrl: 'http://127.0.0.1:47200' })
   const sgTool = tools.find((t) => t.name === 'flock_sessiongraph')!
   assert.ok(sgTool)
 
-  const expectedSources = ['dsh', 'codex', 'antigravity', 'claude', 'opencode', 'gemini', 'flock_rooms']
+  const expectedSources = ['dsh', 'antigravity', 'flock_rooms']
   const sourceProp = sgTool.parameters.properties.source as {
     description: string
     enum?: string[]
@@ -2132,8 +2132,8 @@ test('sentViaFlockSend suppresses closing chatter on turn_completed, listSession
     await sendTool.execute(
       {
         room_id: 'room-9',
-        targets: [{ peer_id: 'claude', session_strategy: { kind: 'auto' } }],
-        content: 'Actual message for Claude',
+        targets: [{ peer_id: 'antigravity', session_strategy: { kind: 'auto' } }],
+        content: 'Actual message for Antigravity',
       },
       { agent: { session: { id: 'sess-local-send' } } },
     )
@@ -2141,7 +2141,7 @@ test('sentViaFlockSend suppresses closing chatter on turn_completed, listSession
     const beforeEnd = server.receivedWs.length
     host.emitStream({
       agent: { session: { id: 'sess-local-send' } },
-      frame: { type: 'chunk', chunk: { type: 'text-delta', text: 'Sent to Claude!' } },
+      frame: { type: 'chunk', chunk: { type: 'text-delta', text: 'Sent to Antigravity!' } },
     })
     host.emitStream({ agent: { session: { id: 'sess-local-send' } }, frame: { type: 'end' } })
 
