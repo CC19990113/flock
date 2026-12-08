@@ -1,0 +1,28 @@
+[package]
+name = "flock-adapter-antigravity"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Self-contained Antigravity harness adapter for Flock (layout, summaries DB, transcript parser, SessionGraph scanner, installer, assets, CLI stream, runtime, HTTP routes)"
+
+[dependencies]
+flock-assets = { path = "../flock-assets" }
+flock-core = { path = "../flock-core" }
+flock-installer = { path = "../flock-installer" }
+flock-sessiongraph = { path = "../flock-sessiongraph" }
+flock-store = { path = "../flock-store" }
+
+async-trait = { workspace = true }
+axum = { workspace = true }
+chrono = { workspace = true }
+reqwest = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
