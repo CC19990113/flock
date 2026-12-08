@@ -7,7 +7,7 @@ use flock_core::{
     now_unix_ms, now_unix_secs, ChatMessage, DeliveryRecord, DeliveryStatus,
     MessageWorkRecordResponse, PeerProfile, RunState, SendMessageRequest, SendMessageResponse,
     SessionRef, SessionStrategy, StreamDeltaKind, TargetRoute, WorkStepKind, WsAdapterMessage,
-    WsUiEvent,
+    WsAdapterTransport, WsUiEvent,
 };
 use flock_hub::{build_router, spawn_queue_worker, HubState};
 use flock_store::FlockStore;
@@ -1302,6 +1302,15 @@ async fn test_delivery_retry_backoff_and_manual_retry() {
                             ok: false,
                             result: None,
                             error: Some("transient error".to_string()),
+                        })
+                        .await;
+                } else if method == "list_sessions" {
+                    let _ = out_tx_clone
+                        .send(WsAdapterMessage::RpcResponse {
+                            id,
+                            ok: true,
+                            result: Some(json!([])),
+                            error: None,
                         })
                         .await;
                 }
@@ -4830,4 +4839,720 @@ async fn test_stop_hook_bridge_skips_when_waiter_active_and_respects_permissions
     let del_noreuse = state.store.get_delivery("del-noreuse-1").unwrap().unwrap();
     assert_eq!(del_noreuse.status, DeliveryStatus::WaitingIdle);
     assert_eq!(del_noreuse.attempts, 0);
+}
+
+#[tokio::test]
+async fn test_dsh_ws_snapshot_normalizes_ms_timestamps_and_records_hello_metadata() {
+    let (addr, state, _dir) = start_test_hub().await;
+    let http = reqwest::Client::new();
+    let (ws_tx, _) = connect_mock_adapter(&format!("ws://{addr}/ws/adapter/dsh")).await;
+
+    // 1. Send Hello with version + capabilities -> recorded on WsAdapterBus handle
+    ws_tx
+        .send(WsAdapterMessage::Hello {
+            peer_id: "dsh".to_string(),
+            adapter_version: Some("0.9.3".to_string()),
+            capabilities: vec!["sessions".to_string(), "stream_delta".to_string()],
+        })
+        .await
+        .unwrap();
+
+    // 2. Send SessionsSnapshot with millisecond updated_at (> 100_000_000_000)
+    let ts_ms: i64 = 1_770_000_123_456;
+    let expected_secs: i64 = ts_ms / 1_000;
+    ws_tx
+        .send(WsAdapterMessage::SessionsSnapshot {
+            peer_id: "dsh".to_string(),
+            sessions: vec![SessionRef {
+                peer_id: "dsh".to_string(),
+                session_id: "dsh-ms-1".to_string(),
+                title: Some("Millisecond Session".to_string()),
+                workspace_path: Some("/work/dsh-demo".to_string()),
+                run_state: RunState::Idle,
+                updated_at: ts_ms,
+                summary: None,
+            }],
+        })
+        .await
+        .unwrap();
+
+    // Wait briefly for WS frames to be processed
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Ok(Some(s)) = state.store.get_session("dsh", "dsh-ms-1") {
+            if s.updated_at == expected_secs {
+                break;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected normalized session timestamp in SQLite"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Verify Hello metadata was captured on WsAdapterBus
+    let handle = state
+        .ws_bus
+        .get_handle("dsh")
+        .await
+        .expect("dsh handle should be registered");
+    assert_eq!(handle.adapter_version.as_deref(), Some("0.9.3"));
+    assert_eq!(
+        handle.capabilities,
+        vec!["sessions".to_string(), "stream_delta".to_string()]
+    );
+
+    // Verify SQLite persisted Unix seconds
+    let stored = state.store.get_session("dsh", "dsh-ms-1").unwrap().unwrap();
+    assert_eq!(stored.updated_at, expected_secs);
+
+    // Verify GET /api/v1/peers/dsh/sessions returns normalized Unix seconds
+    let resp: Value = http
+        .get(format!("http://{addr}/api/v1/peers/dsh/sessions"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sessions = resp["sessions"].as_array().unwrap();
+    let found = sessions
+        .iter()
+        .find(|s| s["session_id"] == "dsh-ms-1")
+        .expect("dsh-ms-1 should be returned by /api/v1/peers/dsh/sessions");
+    assert_eq!(found["updated_at"].as_i64(), Some(expected_secs));
+}
+
+#[tokio::test]
+async fn test_dsh_auto_workspace_routing_reuses_same_workspace_or_creates_with_caller_cwd() {
+    let (addr, state, _dir) = start_test_hub().await;
+    let http = reqwest::Client::new();
+
+    let mut dsh = state.store.get_peer("dsh").unwrap().unwrap();
+    dsh.permissions.debounce_ms = 20;
+    state.store.upsert_peer(&dsh).unwrap();
+
+    // Custom mock DSH adapter handling list_sessions, create_session, and inject_prompt
+    let (ws_stream, _) = connect_async(format!("ws://{addr}/ws/adapter/dsh"))
+        .await
+        .unwrap();
+    let (mut write, mut read) = ws_stream.split();
+    let (out_tx, mut out_rx) = mpsc::channel::<WsAdapterMessage>(64);
+    let created_calls = Arc::new(StdMutex::new(Vec::<Value>::new()));
+    let injected_calls = Arc::new(StdMutex::new(Vec::<Value>::new()));
+    let created_clone = Arc::clone(&created_calls);
+    let injected_clone = Arc::clone(&injected_calls);
+    let out_tx_clone = out_tx.clone();
+
+    tokio::spawn(async move {
+        while let Some(msg) = out_rx.recv().await {
+            let txt = serde_json::to_string(&msg).unwrap();
+            if write.send(WsMsg::Text(txt.into())).await.is_err() {
+                break;
+            }
+        }
+    });
+    tokio::spawn(async move {
+        while let Some(Ok(WsMsg::Text(txt))) = read.next().await {
+            if let Ok(WsAdapterMessage::RpcRequest { id, method, params }) =
+                serde_json::from_str::<WsAdapterMessage>(&txt)
+            {
+                match method.as_str() {
+                    "list_sessions" => {
+                        let _ = out_tx_clone
+                            .send(WsAdapterMessage::RpcResponse {
+                                id,
+                                ok: true,
+                                result: Some(json!([])),
+                                error: None,
+                            })
+                            .await;
+                    }
+                    "create_session" => {
+                        created_clone.lock().unwrap().push(params.clone());
+                        let cwd = params.get("cwd").cloned().unwrap_or(Value::Null);
+                        let _ = out_tx_clone
+                            .send(WsAdapterMessage::RpcResponse {
+                                id,
+                                ok: true,
+                                result: Some(json!({
+                                    "session_id": "dsh-created-ws-c",
+                                    "workspace_path": cwd,
+                                })),
+                                error: None,
+                            })
+                            .await;
+                    }
+                    "inject_prompt" => {
+                        injected_clone.lock().unwrap().push(params.clone());
+                        let _ = out_tx_clone
+                            .send(WsAdapterMessage::RpcResponse {
+                                id,
+                                ok: true,
+                                result: Some(json!({ "accepted": true })),
+                                error: None,
+                            })
+                            .await;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    });
+
+    // Seed two DSH sessions in different workspaces (repo-b is newer than repo-a)
+    let now = now_unix_secs();
+    out_tx
+        .send(WsAdapterMessage::SessionsSnapshot {
+            peer_id: "dsh".to_string(),
+            sessions: vec![
+                SessionRef {
+                    peer_id: "dsh".to_string(),
+                    session_id: "dsh-ws-a".to_string(),
+                    title: Some("Repo A".to_string()),
+                    workspace_path: Some("/work/repo-a".to_string()),
+                    run_state: RunState::Idle,
+                    updated_at: now - 100,
+                    summary: None,
+                },
+                SessionRef {
+                    peer_id: "dsh".to_string(),
+                    session_id: "dsh-ws-b".to_string(),
+                    title: Some("Repo B".to_string()),
+                    workspace_path: Some("/work/repo-b".to_string()),
+                    run_state: RunState::Idle,
+                    updated_at: now,
+                    summary: None,
+                },
+            ],
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // Seed caller sessions in store for codex (one in repo-a, one in repo-c)
+    state
+        .store
+        .upsert_session(&SessionRef {
+            peer_id: "codex".to_string(),
+            session_id: "codex-a".to_string(),
+            title: Some("Codex Repo A".to_string()),
+            workspace_path: Some("/work/repo-a".to_string()),
+            run_state: RunState::Idle,
+            updated_at: now,
+            summary: None,
+        })
+        .unwrap();
+    state
+        .store
+        .upsert_session(&SessionRef {
+            peer_id: "codex".to_string(),
+            session_id: "codex-c".to_string(),
+            title: Some("Codex Repo C".to_string()),
+            workspace_path: Some("/work/repo-c".to_string()),
+            run_state: RunState::Idle,
+            updated_at: now,
+            summary: None,
+        })
+        .unwrap();
+
+    // Case 1: codex-a (/work/repo-a) -> dsh Auto must pick same-workspace `dsh-ws-a` (not newer `dsh-ws-b`)
+    let resp1: SendMessageResponse = http
+        .post(format!("http://{addr}/api/v1/messages"))
+        .json(&SendMessageRequest {
+            from_peer: Some("codex".to_string()),
+            from_session: Some("codex-a".to_string()),
+            room_id: Some("room-dsh-ws-match".to_string()),
+            targets: vec![TargetRoute {
+                peer_id: "dsh".to_string(),
+                session_strategy: SessionStrategy::Auto,
+            }],
+            content: "check repo-a build".to_string(),
+            reply_to: None,
+            room_title: None,
+            attachments: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp1.deliveries[0].target_session.as_deref(),
+        Some("dsh-ws-a"),
+        "Auto routing must choose the matching workspace DSH session"
+    );
+
+    let del1_id = resp1.deliveries[0].id.clone();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if state.store.get_delivery(&del1_id).unwrap().unwrap().status == DeliveryStatus::Delivered
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        state.store.get_delivery(&del1_id).unwrap().unwrap().status,
+        DeliveryStatus::Delivered
+    );
+    assert_eq!(created_calls.lock().unwrap().len(), 0);
+    assert_eq!(
+        injected_calls.lock().unwrap()[0]["session_id"],
+        json!("dsh-ws-a")
+    );
+
+    // Case 2: codex-c (/work/repo-c, unmatched) -> dsh Auto must call create_session with caller_workspace cwd
+    let resp2: SendMessageResponse = http
+        .post(format!("http://{addr}/api/v1/messages"))
+        .json(&SendMessageRequest {
+            from_peer: Some("codex".to_string()),
+            from_session: Some("codex-c".to_string()),
+            room_id: Some("room-dsh-ws-new".to_string()),
+            targets: vec![TargetRoute {
+                peer_id: "dsh".to_string(),
+                session_strategy: SessionStrategy::Auto,
+            }],
+            content: "bootstrap repo-c".to_string(),
+            reply_to: None,
+            room_title: None,
+            attachments: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp2.deliveries[0].target_session, None,
+        "unmatched caller workspace with allow_new_session should schedule a new DSH session"
+    );
+
+    let del2_id = resp2.deliveries[0].id.clone();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if state.store.get_delivery(&del2_id).unwrap().unwrap().status == DeliveryStatus::Delivered
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let del2 = state.store.get_delivery(&del2_id).unwrap().unwrap();
+    assert_eq!(del2.status, DeliveryStatus::Delivered);
+    assert_eq!(del2.target_session.as_deref(), Some("dsh-created-ws-c"));
+
+    let created = created_calls.lock().unwrap().clone();
+    assert_eq!(created.len(), 1);
+    assert_eq!(created[0]["cwd"], json!("/work/repo-c"));
+    let injected = injected_calls.lock().unwrap().clone();
+    assert_eq!(injected.len(), 2);
+    assert_eq!(injected[1]["session_id"], json!("dsh-created-ws-c"));
+}
+
+#[tokio::test]
+async fn test_dsh_ws_disconnect_and_replacement_fail_fast_inflight_rpc() {
+    let (addr, state, _dir) = start_test_hub().await;
+
+    // Case 1: Disconnect mid-RPC fails fast (<1s) instead of waiting for 15s timeout
+    let (ws_stream, _) = connect_async(format!("ws://{addr}/ws/adapter/dsh"))
+        .await
+        .unwrap();
+    let (mut ws_write, mut ws_read) = ws_stream.split();
+
+    // Wait for registration
+    let reg_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !state.ws_bus.is_connected("dsh").await {
+        assert!(tokio::time::Instant::now() < reg_deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let state_for_rpc = Arc::clone(&state);
+    let rpc_start = std::time::Instant::now();
+    let rpc_task = tokio::spawn(async move {
+        state_for_rpc
+            .send_rpc(
+                "dsh",
+                "inject_prompt",
+                json!({ "session_id": "s1", "text": "hello" }),
+                Duration::from_secs(15),
+            )
+            .await
+    });
+
+    // Wait until the RPC frame reaches the mock client, then abruptly close without responding
+    let frame = tokio::time::timeout(Duration::from_secs(2), ws_read.next())
+        .await
+        .expect("expected RpcRequest frame")
+        .expect("stream open")
+        .expect("ws ok");
+    assert!(matches!(frame, WsMsg::Text(_)));
+    let _ = ws_write.close().await;
+    drop(ws_write);
+    drop(ws_read);
+
+    let rpc_res = rpc_task.await.unwrap();
+    let elapsed = rpc_start.elapsed();
+    let err = rpc_res.expect_err("RPC must fail when socket disconnects mid-flight");
+    assert!(
+        err.to_string().contains("adapter disconnected"),
+        "expected disconnect error, got: {err}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "RPC disconnect must fail fast (<1s), took {elapsed:?}"
+    );
+
+    // Case 2: Reconnecting a replacement socket for the same peer_id fails fast in-flight RPCs on conn 1
+    let (ws1, _) = connect_async(format!("ws://{addr}/ws/adapter/dsh"))
+        .await
+        .unwrap();
+    let (_ws1_write, mut ws1_read) = ws1.split();
+    let reg_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !state.ws_bus.is_connected("dsh").await {
+        assert!(tokio::time::Instant::now() < reg_deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let state_for_rpc2 = Arc::clone(&state);
+    let replace_start = std::time::Instant::now();
+    let rpc_task2 = tokio::spawn(async move {
+        state_for_rpc2
+            .send_rpc("dsh", "inject_prompt", json!({}), Duration::from_secs(15))
+            .await
+    });
+    let _ = tokio::time::timeout(Duration::from_secs(2), ws1_read.next())
+        .await
+        .expect("expected RpcRequest on conn 1");
+
+    // Open replacement socket for `dsh` while conn 1 still has an unanswered RPC
+    let (_ws2, _) = connect_async(format!("ws://{addr}/ws/adapter/dsh"))
+        .await
+        .unwrap();
+
+    let rpc_res2 = rpc_task2.await.unwrap();
+    let replace_elapsed = replace_start.elapsed();
+    let err2 = rpc_res2.expect_err("RPC on replaced socket must fail fast");
+    assert!(
+        err2.to_string().contains("adapter disconnected"),
+        "expected disconnect error on replacement, got: {err2}"
+    );
+    assert!(
+        replace_elapsed < Duration::from_secs(1),
+        "RPC replacement must fail fast (<1s), took {replace_elapsed:?}"
+    );
+    assert!(
+        state.ws_bus.is_connected("dsh").await,
+        "peer must stay connected on replacement socket"
+    );
+}
+
+#[tokio::test]
+async fn test_dsh_turn_completed_fallback_reply_persists_once_and_skips_when_already_sent() {
+    let (addr, state, _dir) = start_test_hub().await;
+    let http = reqwest::Client::new();
+
+    let mut dsh = state.store.get_peer("dsh").unwrap().unwrap();
+    dsh.permissions.debounce_ms = 20;
+    state.store.upsert_peer(&dsh).unwrap();
+
+    let (ws_tx, injected) = connect_mock_adapter(&format!("ws://{addr}/ws/adapter/dsh")).await;
+    ws_tx
+        .send(WsAdapterMessage::SessionsSnapshot {
+            peer_id: "dsh".to_string(),
+            sessions: vec![SessionRef {
+                peer_id: "dsh".to_string(),
+                session_id: "dsh-turn-1".to_string(),
+                title: Some("DSH Turn Session".to_string()),
+                workspace_path: Some("/work/flock".to_string()),
+                run_state: RunState::Idle,
+                updated_at: now_unix_secs(),
+                summary: None,
+            }],
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // --- Scenario A: DSH does NOT call flock_send -> TurnCompleted persists fallback reply ---
+    let send_a: SendMessageResponse = http
+        .post(format!("http://{addr}/api/v1/messages"))
+        .json(&SendMessageRequest {
+            from_peer: Some("human".to_string()),
+            from_session: None,
+            room_id: Some("room-turn-fallback".to_string()),
+            targets: vec![TargetRoute {
+                peer_id: "dsh".to_string(),
+                session_strategy: SessionStrategy::Existing {
+                    session_id: "dsh-turn-1".to_string(),
+                },
+            }],
+            content: "summarize status".to_string(),
+            reply_to: None,
+            room_title: None,
+            attachments: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let del_a = send_a.deliveries[0].id.clone();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if state.store.get_delivery(&del_a).unwrap().unwrap().status == DeliveryStatus::Delivered {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(injected.lock().unwrap().len(), 1);
+    assert_eq!(
+        state
+            .store
+            .get_session("dsh", "dsh-turn-1")
+            .unwrap()
+            .unwrap()
+            .run_state,
+        RunState::Busy,
+        "DshRuntimeAdapter should optimistically mark session Busy after inject_prompt"
+    );
+
+    ws_tx
+        .send(WsAdapterMessage::TurnCompleted {
+            peer_id: "dsh".to_string(),
+            session_id: "dsh-turn-1".to_string(),
+            room_id: Some("room-turn-fallback".to_string()),
+            content: "Fallback answer from DSH turn".to_string(),
+        })
+        .await
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let msgs = state
+            .store
+            .list_room_messages("room-turn-fallback", 20)
+            .unwrap();
+        if msgs.len() == 2 {
+            assert_eq!(msgs[1].from_peer, "dsh");
+            assert_eq!(msgs[1].from_session.as_deref(), Some("dsh-turn-1"));
+            assert_eq!(msgs[1].content, "Fallback answer from DSH turn");
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected TurnCompleted fallback reply to be persisted"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        state
+            .store
+            .get_session("dsh", "dsh-turn-1")
+            .unwrap()
+            .unwrap()
+            .run_state,
+        RunState::Idle
+    );
+
+    // --- Scenario B: DSH ALREADY called flock_send -> TurnCompleted must NOT duplicate ---
+    let send_b: SendMessageResponse = http
+        .post(format!("http://{addr}/api/v1/messages"))
+        .json(&SendMessageRequest {
+            from_peer: Some("human".to_string()),
+            from_session: None,
+            room_id: Some("room-turn-dedup".to_string()),
+            targets: vec![TargetRoute {
+                peer_id: "dsh".to_string(),
+                session_strategy: SessionStrategy::Existing {
+                    session_id: "dsh-turn-1".to_string(),
+                },
+            }],
+            content: "reply via flock_send".to_string(),
+            reply_to: None,
+            room_title: None,
+            attachments: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let del_b = send_b.deliveries[0].id.clone();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if state.store.get_delivery(&del_b).unwrap().unwrap().status == DeliveryStatus::Delivered {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(injected.lock().unwrap().len(), 2);
+
+    // DSH explicitly replies via flock_send (POST /api/v1/messages -> human)
+    let explicit_reply_resp = http
+        .post(format!("http://{addr}/api/v1/messages"))
+        .json(&SendMessageRequest {
+            from_peer: Some("dsh".to_string()),
+            from_session: Some("dsh-turn-1".to_string()),
+            room_id: Some("room-turn-dedup".to_string()),
+            targets: vec![TargetRoute {
+                peer_id: "human".to_string(),
+                session_strategy: SessionStrategy::Auto,
+            }],
+            content: "Explicit flock_send reply".to_string(),
+            reply_to: Some(send_b.message_id.clone()),
+            room_title: None,
+            attachments: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(explicit_reply_resp.status().is_success());
+
+    // Now DSH emits TurnCompleted with non-empty content -> must NOT insert a duplicate message
+    ws_tx
+        .send(WsAdapterMessage::TurnCompleted {
+            peer_id: "dsh".to_string(),
+            session_id: "dsh-turn-1".to_string(),
+            room_id: Some("room-turn-dedup".to_string()),
+            content: "TurnCompleted trailing summary that must not duplicate".to_string(),
+        })
+        .await
+        .unwrap();
+
+    // Wait until session flips back to Idle, then verify room still has ONLY 2 messages
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while state
+        .store
+        .get_session("dsh", "dsh-turn-1")
+        .unwrap()
+        .unwrap()
+        .run_state
+        != RunState::Idle
+    {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let msgs_b = state
+        .store
+        .list_room_messages("room-turn-dedup", 20)
+        .unwrap();
+    assert_eq!(
+        msgs_b.len(),
+        2,
+        "TurnCompleted must not duplicate reply when DSH already called flock_send"
+    );
+    assert_eq!(msgs_b[1].content, "Explicit flock_send reply");
+}
+
+#[tokio::test]
+async fn test_dsh_work_record_and_session_enrichment_use_dsh_session_scanner() {
+    use flock_sessiongraph::SessionGraphConfig;
+
+    let dir = tempfile::tempdir().unwrap();
+    let dsh_sessions_root = dir.path().join("dsh_sessions");
+    let ws_dir = dsh_sessions_root.join("--Users-dev-flock--");
+    // Colon-encoded session dir (`lark-link:dm:oc_42:0` -> `lark-link~003Adm~003Aoc_42~003A0`)
+    // with legacy v0 `session.jsonl.zstd` log file!
+    let encoded_sess_dir = ws_dir.join("lark-link~003Adm~003Aoc_42~003A0");
+    std::fs::create_dir_all(&encoded_sess_dir).unwrap();
+
+    let jsonl = [
+        r#"{"type":"session","id":"lark-link:dm:oc_42:0","cwd":"/Users/dev/flock","createdAt":1770000000000}"#,
+        r#"{"type":"turn/start","seq":1,"time":1770000000000,"data":{"turn":1}}"#,
+        r#"{"type":"user/message","seq":2,"time":1770000001000,"data":{"turn":1,"source":{"kind":"user"},"content":[{"type":"text","text":"check dsh logs"}]}}"#,
+        r#"{"type":"assistant/message","seq":3,"time":1770000002000,"data":{"turn":1,"message":{"content":[{"type":"reasoning","text":"Inspecting zstd session log"},{"type":"text","text":"DSH v0 log verified"}]}}}"#,
+        r#"{"type":"tool/call","seq":4,"time":1770000003000,"data":{"turn":1,"callId":"call-1","name":"read_file","arguments":{"path":"Cargo.toml"}}}"#,
+        r#"{"type":"tool/result","seq":5,"time":1770000004000,"data":{"turn":1,"message":{"toolCallId":"call-1","content":[{"type":"text","text":"ok"}]}}}"#,
+    ]
+    .join("\n");
+    let compressed = zstd::stream::encode_all(jsonl.as_bytes(), 0).unwrap();
+    std::fs::write(encoded_sess_dir.join("session.jsonl.zstd"), compressed).unwrap();
+
+    let mut cfg = SessionGraphConfig::isolated(dir.path().join("sessiongraph.db"));
+    cfg.dsh_sessions_root = Some(dsh_sessions_root);
+    let sg = flock_hub::new_sessiongraph_engine(cfg);
+    let report = sg
+        .index(flock_sessiongraph::IndexRequest {
+            force: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(report.sessions, 1, "DshSessionScanner must index v0 + ~003A log");
+
+    let store = FlockStore::open(dir.path()).unwrap();
+    let state = HubState::with_sessiongraph(store, sg);
+    // Verify all 4 DSH adapter pieces are registered on HubState & installer registry
+    assert!(state.runtime_adapter(flock_core::HarnessKind::DshDesktop).is_some());
+    assert!(state.asset_paths.provider_for("dsh").is_some());
+    assert!(flock_hub::default_installer_registry()
+        .get_by_id("dsh_desktop")
+        .is_some());
+
+    let addr = start_hub_with_state(Arc::clone(&state)).await;
+    let http = reqwest::Client::new();
+
+    // 1. /api/v1/peers/dsh/sessions enriches with SessionGraph (`source="dsh"`)
+    let sessions_resp: Value = http
+        .get(format!("http://{addr}/api/v1/peers/dsh/sessions"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sessions = sessions_resp["sessions"].as_array().unwrap();
+    assert!(
+        sessions
+            .iter()
+            .any(|s| s["session_id"] == "lark-link:dm:oc_42:0"),
+        "DSH sessions endpoint must include SessionGraph-enriched v0/~003A session, got: {sessions:?}"
+    );
+
+    // 2. Work-record endpoint reads the DSH v0 + ~003A zstd log via DshSessionScanner
+    state.store.ensure_room(Some("room-dsh-wr"), None).unwrap();
+    let msg = ChatMessage {
+        id: "msg-dsh-wr-1".to_string(),
+        room_id: "room-dsh-wr".to_string(),
+        from_peer: "dsh".to_string(),
+        from_session: Some("lark-link:dm:oc_42:0".to_string()),
+        content: "DSH v0 log verified".to_string(),
+        reply_to: None,
+        hop_count: 1,
+        attachments: Vec::new(),
+        created_at: 1_770_000_005_000,
+    };
+    state.store.insert_message(&msg).unwrap();
+
+    let wr: MessageWorkRecordResponse = http
+        .get(format!(
+            "http://{addr}/api/v1/rooms/room-dsh-wr/messages/msg-dsh-wr-1/work-record"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(wr.available, "work record should be available for DSH v0/~003A log: {wr:?}");
+    assert_eq!(wr.source.as_deref(), Some("dsh"));
+    assert_eq!(wr.session_id.as_deref(), Some("lark-link:dm:oc_42:0"));
+    assert!(
+        wr.steps.iter().any(|s| s.kind == WorkStepKind::Thinking),
+        "expected Thinking step in DSH work record, got: {:?}",
+        wr.steps
+    );
+    assert!(
+        wr.steps.iter().any(|s| s.kind == WorkStepKind::ToolCall),
+        "expected ToolCall step in DSH work record, got: {:?}",
+        wr.steps
+    );
 }
