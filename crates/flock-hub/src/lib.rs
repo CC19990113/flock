@@ -31,7 +31,10 @@ pub use cli_runner::{
 };
 pub use mcp_hub::McpHubRuntime;
 pub use queue::spawn_queue_worker;
-pub use state::{default_installer_registry, HarnessManager, HubState, LiveHarnessManager};
+pub use state::{
+    default_installer_registry, new_sessiongraph_engine, AdapterHandle, HarnessManager, HubState,
+    LiveHarnessManager, RpcResult, WsAdapterBus,
+};
 
 /// Ensures simple HTTP MCP clients (e.g. curl without `Accept: application/json, text/event-stream`)
 /// still satisfy rmcp StreamableHttpService's strict Accept check on POST.

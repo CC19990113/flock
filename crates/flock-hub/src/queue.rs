@@ -7,7 +7,7 @@ use flock_core::{
     DeliveryRecord, DeliveryStatus, DispatchPreference, FlockError, HarnessKind,
     HarnessRuntimeAdapter, PeerEndpoint, PeerProfile, Result, RunState, SendMessageRequest,
     SendMessageResponse, SessionFilter, SessionRef, SessionStrategy, StreamDeltaPayload,
-    TargetRoute, WsUiEvent, DEFAULT_MAX_AUTONOMOUS_HOPS,
+    TargetRoute, WsAdapterTransport, WsUiEvent, DEFAULT_MAX_AUTONOMOUS_HOPS,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
@@ -844,7 +844,7 @@ async fn resolve_local_channel(
     peer: &PeerProfile,
     _session_key: &str,
 ) -> LocalDispatchChannel {
-    let app_live = state.adapters.read().await.contains_key(&peer.id);
+    let app_live = state.ws_bus.is_connected(&peer.id).await;
     let cli_avail = state.cli_runner.is_available(peer.harness_kind);
 
     match peer.permissions.dispatch_preference {
@@ -887,8 +887,8 @@ async fn is_target_idle(
         if !adapter.is_online(peer).await {
             return Ok(false);
         }
-        if is_new_session_key(session_key) {
-            return Ok(peer.permissions.allow_new_session);
+        if is_new_session_key(session_key) && !peer.permissions.allow_new_session {
+            return Ok(false);
         }
         return adapter.is_session_idle(peer, session_key).await;
     }
@@ -1072,6 +1072,7 @@ async fn dispatch_ws_adapter(
             _ => (None, None),
         };
         let created = state
+            .ws_bus
             .send_rpc(
                 peer_id,
                 "create_session",
@@ -1088,6 +1089,7 @@ async fn dispatch_ws_adapter(
     };
 
     state
+        .ws_bus
         .send_rpc(
             peer_id,
             "inject_prompt",

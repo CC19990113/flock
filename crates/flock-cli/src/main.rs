@@ -4,6 +4,7 @@ use flock_adapter_antigravity::{
     AntigravityHookLsEnv, AntigravityHookPayload, AntigravityHookRequest, AntigravityHookResponse,
     AntigravityInstallerAdapter, RegisterAntigravityEnvRequest, WaitInboxResponse,
 };
+use flock_adapter_dsh::DshInstallerAdapter;
 use flock_core::{
     flock_addr, flock_base_url, flock_home, launchd_plist_path, load_or_create_auth_token,
     lock_path, logs_dir, pid_path, read_auth_token, HarnessTarget, SendMessageRequest,
@@ -567,6 +568,7 @@ fn build_http_client() -> Result<reqwest::Client> {
 fn build_installer_registry() -> InstallerAdapterRegistry {
     let mut registry = InstallerAdapterRegistry::with_builtins();
     registry.register(Box::new(AntigravityInstallerAdapter::new()));
+    registry.register(Box::new(DshInstallerAdapter::new()));
     registry
 }
 
@@ -2439,9 +2441,10 @@ mod tests {
     }
 
     #[test]
-    fn installer_registry_uses_antigravity_adapter() {
+    fn installer_registry_uses_antigravity_and_dsh_adapters() {
         let reg = build_installer_registry();
         assert!(reg.get_by_id("antigravity").is_some());
+        assert!(reg.get_by_id("dsh_desktop").is_some());
         assert_eq!(reg.all().len(), flock_installer::HARNESS_REGISTRY.len());
     }
 }

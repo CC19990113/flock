@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 flock-adapter-antigravity = { path = "../flock-adapter-antigravity" }
+flock-adapter-dsh = { path = "../flock-adapter-dsh" }
 flock-core = { path = "../flock-core" }
 flock-assets = { path = "../flock-assets" }
 flock-installer = { path = "../flock-installer" }
@@ -29,3 +30,4 @@ uuid = { workspace = true }
 [dev-dependencies]
 tempfile = { workspace = true }
 tokio-tungstenite = { workspace = true }
+zstd = { workspace = true }

@@ -1,8 +1,12 @@
 use crate::cli_runner::{is_cli_harness, sessiongraph_source_for_harness, CliRunner};
 use crate::mcp_hub::McpHubRuntime;
+pub use crate::ws::{AdapterHandle, RpcResult, WsAdapterBus};
 use flock_adapter_antigravity::{
     AntigravityAssetProvider, AntigravityInstallerAdapter, AntigravityLayout,
     AntigravityRuntimeAdapter, AntigravitySessionScanner,
+};
+use flock_adapter_dsh::{
+    DshAssetProvider, DshInstallerAdapter, DshLayout, DshRuntimeAdapter, DshSessionScanner,
 };
 use flock_assets::AssetPaths;
 use flock_core::{
@@ -10,7 +14,7 @@ use flock_core::{
     DispatchPreference, DoctorReport, FlockError, HarnessDetection, HarnessKind,
     HarnessRuntimeAdapter, HarnessTarget, PeerProfile, PeerStatusSummary, Result, RunState,
     SessionFilter, SessionGraphProgressPayload, SessionGraphSourceProgress,
-    SessionGraphSyncRequest, SessionGraphUserConfig, SessionRef, WsAdapterMessage, WsUiEvent,
+    SessionGraphSyncRequest, SessionGraphUserConfig, SessionRef, WsAdapterTransport, WsUiEvent,
 };
 use flock_installer::{InstallerAdapterRegistry, InstallerPaths};
 use flock_sessiongraph::{
@@ -23,18 +27,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{broadcast, mpsc, oneshot, Mutex, Notify, RwLock};
+use tokio::sync::{broadcast, Notify, RwLock};
 use uuid::Uuid;
-
-pub type RpcResult = std::result::Result<Value, String>;
-
-#[derive(Clone)]
-pub struct AdapterHandle {
-    pub conn_id: Uuid,
-    pub peer_id: String,
-    pub tx: mpsc::Sender<WsAdapterMessage>,
-    pub pending_rpcs: Arc<Mutex<HashMap<String, oneshot::Sender<RpcResult>>>>,
-}
 
 /// Abstraction over `flock-installer` so hub routes are testable and clean.
 pub trait HarnessManager: Send + Sync {
@@ -45,10 +39,11 @@ pub trait HarnessManager: Send + Sync {
 }
 
 /// Builds the default [`InstallerAdapterRegistry`] with built-in adapters plus the
-/// first-class Antigravity installer adapter.
+/// first-class Antigravity and DSH installer adapters.
 pub fn default_installer_registry() -> InstallerAdapterRegistry {
     let mut registry = InstallerAdapterRegistry::with_builtins();
     registry.register(Box::new(AntigravityInstallerAdapter::new()));
+    registry.register(Box::new(DshInstallerAdapter::new()));
     registry
 }
 
@@ -77,9 +72,10 @@ pub struct HubState {
     pub started_at: Instant,
     pub http_client: reqwest::Client,
     pub ui_tx: broadcast::Sender<WsUiEvent>,
-    pub adapters: RwLock<HashMap<String, AdapterHandle>>,
+    pub ws_bus: Arc<WsAdapterBus>,
     pub runtime_adapters: HashMap<HarnessKind, Arc<dyn HarnessRuntimeAdapter>>,
     antigravity_adapter: Arc<AntigravityRuntimeAdapter>,
+    dsh_adapter: Arc<DshRuntimeAdapter>,
     pub cli_runner: Arc<CliRunner>,
     pub queue_notify: Arc<Notify>,
     pub harness_manager: Arc<dyn HarnessManager>,
@@ -92,15 +88,30 @@ pub struct HubState {
     pub mcp_hub: Arc<McpHubRuntime>,
 }
 
-fn new_sessiongraph_engine(cfg: SessionGraphConfig) -> Arc<SessionGraphEngine> {
+/// Builds a [`SessionGraphEngine`] with first-class Antigravity and DSH scanners registered.
+pub fn new_sessiongraph_engine(cfg: SessionGraphConfig) -> Arc<SessionGraphEngine> {
     let mut engine = SessionGraphEngine::new(cfg);
     engine.replace_scanner(Box::new(AntigravitySessionScanner::new()));
+    engine.replace_scanner(Box::new(DshSessionScanner::new()));
+    Arc::new(engine)
+}
+
+fn new_sessiongraph_engine_with_dsh_layout(
+    cfg: SessionGraphConfig,
+    dsh_layout: DshLayout,
+) -> Arc<SessionGraphEngine> {
+    let mut engine = SessionGraphEngine::new(cfg);
+    engine.replace_scanner(Box::new(AntigravitySessionScanner::new()));
+    engine.replace_scanner(Box::new(DshSessionScanner::with_layout(dsh_layout)));
     Arc::new(engine)
 }
 
 fn isolated_test_sessiongraph() -> Arc<SessionGraphEngine> {
-    let path = std::env::temp_dir().join(format!("flock-sg-test-{}.db", Uuid::new_v4()));
-    new_sessiongraph_engine(SessionGraphConfig::isolated(path))
+    let id = Uuid::new_v4();
+    let path = std::env::temp_dir().join(format!("flock-sg-test-{id}.db"));
+    let sandbox_home = std::env::temp_dir().join(format!("flock-sg-home-{id}"));
+    let dsh_layout = DshLayout::from_roots(sandbox_home.clone(), sandbox_home.join(".dsh"));
+    new_sessiongraph_engine_with_dsh_layout(SessionGraphConfig::isolated(path), dsh_layout)
 }
 
 fn isolated_test_sg_config_path() -> PathBuf {
@@ -118,6 +129,7 @@ fn isolated_test_asset_paths() -> AssetPaths {
         root.join("repo"),
     )
     .with_provider(Arc::new(AntigravityAssetProvider::new()))
+    .with_provider(Arc::new(DshAssetProvider::new()))
 }
 
 struct SyncingGuard(Arc<AtomicBool>);
@@ -228,14 +240,17 @@ impl HubState {
     pub fn for_daemon(store: FlockStore, auth_token: Option<String>) -> Arc<Self> {
         let mut cfg = SessionGraphConfig::with_index_path(sessiongraph_db_path());
         cfg.num_threads = 2;
+        let dsh_layout = DshLayout::from_env();
         Self::with_all_options_and_adapter(
             store,
             auth_token,
-            new_sessiongraph_engine(cfg),
+            new_sessiongraph_engine_with_dsh_layout(cfg, dsh_layout),
             sessiongraph_config_path(),
             Arc::new(LiveHarnessManager),
             Arc::new(CliRunner::new()),
-            AssetPaths::from_env().with_provider(Arc::new(AntigravityAssetProvider::new())),
+            AssetPaths::from_env()
+                .with_provider(Arc::new(AntigravityAssetProvider::new()))
+                .with_provider(Arc::new(DshAssetProvider::new())),
             AntigravityRuntimeAdapter::new(),
         )
     }
@@ -314,9 +329,13 @@ impl HubState {
         if asset_paths.provider_for("antigravity").is_none() {
             asset_paths.register_provider(Arc::new(AntigravityAssetProvider::new()));
         }
+        if asset_paths.provider_for("dsh").is_none() {
+            asset_paths.register_provider(Arc::new(DshAssetProvider::new()));
+        }
         let (ui_tx, _) = broadcast::channel(512);
         let http_client = reqwest::Client::new();
         let queue_notify = Arc::new(Notify::new());
+        let ws_bus = Arc::new(WsAdapterBus::new());
         let antigravity_adapter = Arc::new(
             agy_adapter
                 .with_store(store.clone())
@@ -324,11 +343,28 @@ impl HubState {
                 .with_queue_notify(Arc::clone(&queue_notify))
                 .with_http_client(http_client.clone()),
         );
+        let dsh_layout = DshLayout::from_roots(
+            asset_paths.installer.home_dir.clone(),
+            asset_paths.installer.dsh_home.clone(),
+        );
+        let dsh_adapter = Arc::new(
+            DshRuntimeAdapter::new(
+                dsh_layout,
+                Arc::clone(&ws_bus) as Arc<dyn WsAdapterTransport>,
+            )
+            .with_store(store.clone())
+            .with_ui_tx(ui_tx.clone())
+            .with_queue_notify(Arc::clone(&queue_notify)),
+        );
         let mut runtime_adapters: HashMap<HarnessKind, Arc<dyn HarnessRuntimeAdapter>> =
             HashMap::new();
         runtime_adapters.insert(
             antigravity_adapter.kind(),
             Arc::clone(&antigravity_adapter) as Arc<dyn HarnessRuntimeAdapter>,
+        );
+        runtime_adapters.insert(
+            dsh_adapter.kind(),
+            Arc::clone(&dsh_adapter) as Arc<dyn HarnessRuntimeAdapter>,
         );
         let mcp_hub = McpHubRuntime::new(asset_paths.clone(), http_client.clone());
         Arc::new(Self {
@@ -336,9 +372,10 @@ impl HubState {
             started_at: Instant::now(),
             http_client,
             ui_tx,
-            adapters: RwLock::new(HashMap::new()),
+            ws_bus,
             runtime_adapters,
             antigravity_adapter,
+            dsh_adapter,
             cli_runner,
             queue_notify,
             harness_manager,
@@ -360,6 +397,11 @@ impl HubState {
     /// Direct accessor for mounting `/api/v1/adapters/antigravity` routes and `flock_wait_inbox`.
     pub fn antigravity_adapter(&self) -> Arc<AntigravityRuntimeAdapter> {
         Arc::clone(&self.antigravity_adapter)
+    }
+
+    /// Direct accessor for the registered [`DshRuntimeAdapter`].
+    pub fn dsh_adapter(&self) -> Arc<DshRuntimeAdapter> {
+        Arc::clone(&self.dsh_adapter)
     }
 
     pub fn load_sessiongraph_user_config(&self) -> SessionGraphUserConfig {
@@ -629,7 +671,7 @@ impl HubState {
         if let Some(adapter) = self.runtime_adapter(peer.harness_kind) {
             return adapter.is_online(peer).await;
         }
-        let app_live = self.adapters.read().await.contains_key(&peer.id);
+        let app_live = self.ws_bus.is_connected(&peer.id).await;
         let cli_avail = self.cli_runner.is_available(peer.harness_kind);
         match peer.permissions.dispatch_preference {
             DispatchPreference::AppFirst => app_live || cli_avail,
@@ -690,49 +732,7 @@ impl HubState {
         params: Value,
         timeout: Duration,
     ) -> Result<Value> {
-        let handle = self
-            .adapters
-            .read()
-            .await
-            .get(peer_id)
-            .cloned()
-            .ok_or_else(|| FlockError::NotFound(format!("peer '{peer_id}' is not connected")))?;
-
-        let rpc_id = Uuid::new_v4().to_string();
-        let (tx, rx) = oneshot::channel();
-        {
-            let mut pending = handle.pending_rpcs.lock().await;
-            pending.insert(rpc_id.clone(), tx);
-        }
-
-        let msg = WsAdapterMessage::RpcRequest {
-            id: rpc_id.clone(),
-            method: method.to_string(),
-            params,
-        };
-
-        if handle.tx.send(msg).await.is_err() {
-            handle.pending_rpcs.lock().await.remove(&rpc_id);
-            return Err(FlockError::Internal(format!(
-                "adapter channel closed for peer '{peer_id}'"
-            )));
-        }
-
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(Ok(val))) => Ok(val),
-            Ok(Ok(Err(err))) => Err(FlockError::Internal(format!(
-                "RPC {method} on peer '{peer_id}' failed: {err}"
-            ))),
-            Ok(Err(_)) => Err(FlockError::Internal(format!(
-                "RPC {method} on peer '{peer_id}' cancelled"
-            ))),
-            Err(_) => {
-                handle.pending_rpcs.lock().await.remove(&rpc_id);
-                Err(FlockError::Internal(format!(
-                    "RPC {method} on peer '{peer_id}' timed out"
-                )))
-            }
-        }
+        self.ws_bus.send_rpc(peer_id, method, params, timeout).await
     }
 
     /// Lists sessions for `peer_id` applying `filter`. Delegates to a registered

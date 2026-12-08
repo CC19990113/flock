@@ -1,4 +1,5 @@
-use crate::state::{AdapterHandle, HubState};
+use crate::state::HubState;
+use async_trait::async_trait;
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
@@ -7,14 +8,230 @@ use axum::{
     response::IntoResponse,
 };
 use flock_core::{
-    now_unix_secs, RunState, SessionFilter, SessionRef, SessionsBatchPayload, UiSnapshotPayload,
-    WsAdapterMessage, WsUiEvent,
+    now_unix_secs, FlockError, Result, RunState, SessionFilter, SessionRef, SessionsBatchPayload,
+    UiSnapshotPayload, WsAdapterMessage, WsAdapterTransport, WsUiEvent,
 };
 use futures_util::{SinkExt, StreamExt};
+use serde_json::Value;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tokio::sync::{broadcast, mpsc, Mutex};
+use std::time::Duration;
+use tokio::sync::{broadcast, mpsc, oneshot, Mutex, Notify, RwLock};
 use uuid::Uuid;
+
+pub type RpcResult = std::result::Result<Value, String>;
+
+/// Default interval between server-initiated `WsAdapterMessage::Ping` frames.
+pub const DEFAULT_WS_PING_INTERVAL: Duration = Duration::from_secs(20);
+/// Default watchdog deadline with no inbound frame/pong before closing a dead half-open socket.
+pub const DEFAULT_WS_PONG_TIMEOUT: Duration = Duration::from_secs(30);
+
+const TIMESTAMP_MS_THRESHOLD: i64 = 100_000_000_000; // 1e11
+
+/// Normalizes a session timestamp into Unix seconds.
+///
+/// Timestamps `> 100_000_000_000` are treated as Unix milliseconds and divided by `1_000`;
+/// non-positive timestamps fall back to `now_unix_secs()`.
+pub(crate) fn normalize_ws_timestamp_secs(ts: i64) -> i64 {
+    if ts <= 0 {
+        now_unix_secs()
+    } else if ts > TIMESTAMP_MS_THRESHOLD {
+        ts / 1_000
+    } else {
+        ts
+    }
+}
+
+#[derive(Clone)]
+pub struct AdapterHandle {
+    pub conn_id: Uuid,
+    pub peer_id: String,
+    pub tx: mpsc::Sender<WsAdapterMessage>,
+    pub pending_rpcs: Arc<Mutex<HashMap<String, oneshot::Sender<RpcResult>>>>,
+    pub adapter_version: Option<String>,
+    pub capabilities: Vec<String>,
+    disconnected: Arc<AtomicBool>,
+    close_notify: Arc<Notify>,
+}
+
+impl AdapterHandle {
+    async fn fail_all_pending(&self) {
+        self.disconnected.store(true, Ordering::Release);
+        self.pending_rpcs.lock().await.clear();
+    }
+}
+
+/// Generic WebSocket adapter connection bus backing `/ws/adapter/:peer_id` and implementing
+/// [`flock_core::WsAdapterTransport`].
+pub struct WsAdapterBus {
+    adapters: RwLock<HashMap<String, AdapterHandle>>,
+    ping_interval: Duration,
+    pong_timeout: Duration,
+}
+
+impl Default for WsAdapterBus {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WsAdapterBus {
+    pub fn new() -> Self {
+        Self::with_keepalive(DEFAULT_WS_PING_INTERVAL, DEFAULT_WS_PONG_TIMEOUT)
+    }
+
+    pub fn with_keepalive(ping_interval: Duration, pong_timeout: Duration) -> Self {
+        Self {
+            adapters: RwLock::new(HashMap::new()),
+            ping_interval,
+            pong_timeout,
+        }
+    }
+
+    pub fn ping_interval(&self) -> Duration {
+        self.ping_interval
+    }
+
+    pub fn pong_timeout(&self) -> Duration {
+        self.pong_timeout
+    }
+
+    /// Registers a new adapter socket handle for `peer_id`.
+    ///
+    /// If an older connection for `peer_id` is replaced, all in-flight RPCs on the replaced
+    /// handle fail fast immediately and the old socket loop is signalled to exit cleanly.
+    pub async fn register(&self, peer_id: String, handle: AdapterHandle) -> Option<AdapterHandle> {
+        let replaced = {
+            let mut map = self.adapters.write().await;
+            map.insert(peer_id, handle)
+        };
+        if let Some(ref prev) = replaced {
+            prev.fail_all_pending().await;
+            prev.close_notify.notify_one();
+        }
+        replaced
+    }
+
+    /// Unregisters `peer_id` only if `conn_id` is still the active connection, failing any
+    /// remaining in-flight RPCs immediately.
+    pub async fn unregister(&self, peer_id: &str, conn_id: Uuid) -> bool {
+        let removed = {
+            let mut map = self.adapters.write().await;
+            if map.get(peer_id).is_some_and(|h| h.conn_id == conn_id) {
+                map.remove(peer_id)
+            } else {
+                None
+            }
+        };
+        if let Some(handle) = removed {
+            handle.fail_all_pending().await;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Records `Hello` metadata (`adapter_version`, `capabilities`) on the active handle matching `conn_id`.
+    pub async fn record_hello(
+        &self,
+        peer_id: &str,
+        conn_id: Uuid,
+        adapter_version: Option<String>,
+        capabilities: Vec<String>,
+    ) {
+        let mut map = self.adapters.write().await;
+        if let Some(handle) = map.get_mut(peer_id) {
+            if handle.conn_id == conn_id {
+                handle.adapter_version = adapter_version;
+                handle.capabilities = capabilities;
+            }
+        }
+    }
+
+    /// Returns a snapshot of the active [`AdapterHandle`] for `peer_id`, if connected.
+    pub async fn get_handle(&self, peer_id: &str) -> Option<AdapterHandle> {
+        self.adapters.read().await.get(peer_id).cloned()
+    }
+}
+
+#[async_trait]
+impl WsAdapterTransport for WsAdapterBus {
+    async fn is_connected(&self, peer_id: &str) -> bool {
+        self.adapters.read().await.contains_key(peer_id)
+    }
+
+    async fn send_rpc(
+        &self,
+        peer_id: &str,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value> {
+        let handle = self
+            .adapters
+            .read()
+            .await
+            .get(peer_id)
+            .cloned()
+            .ok_or_else(|| FlockError::NotFound(format!("peer '{peer_id}' is not connected")))?;
+
+        let rpc_id = Uuid::new_v4().to_string();
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut pending = handle.pending_rpcs.lock().await;
+            if handle.disconnected.load(Ordering::Acquire) {
+                return Err(FlockError::Internal(format!(
+                    "RPC {method} on peer '{peer_id}' failed: adapter disconnected"
+                )));
+            }
+            pending.insert(rpc_id.clone(), tx);
+        }
+
+        let msg = WsAdapterMessage::RpcRequest {
+            id: rpc_id.clone(),
+            method: method.to_string(),
+            params,
+        };
+
+        if handle.tx.send(msg).await.is_err() {
+            handle.pending_rpcs.lock().await.remove(&rpc_id);
+            return Err(FlockError::Internal(format!(
+                "RPC {method} on peer '{peer_id}' failed: adapter disconnected"
+            )));
+        }
+
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(Ok(val))) => Ok(val),
+            Ok(Ok(Err(err))) => Err(FlockError::Internal(format!(
+                "RPC {method} on peer '{peer_id}' failed: {err}"
+            ))),
+            Ok(Err(_)) => Err(FlockError::Internal(format!(
+                "RPC {method} on peer '{peer_id}' failed: adapter disconnected"
+            ))),
+            Err(_) => {
+                handle.pending_rpcs.lock().await.remove(&rpc_id);
+                Err(FlockError::Internal(format!(
+                    "RPC {method} on peer '{peer_id}' timed out"
+                )))
+            }
+        }
+    }
+
+    async fn send_message(&self, peer_id: &str, msg: WsAdapterMessage) -> Result<()> {
+        let handle = self
+            .adapters
+            .read()
+            .await
+            .get(peer_id)
+            .cloned()
+            .ok_or_else(|| FlockError::NotFound(format!("peer '{peer_id}' is not connected")))?;
+
+        handle.tx.send(msg).await.map_err(|_| {
+            FlockError::Internal(format!("adapter disconnected for peer '{peer_id}'"))
+        })
+    }
+}
 
 pub async fn ws_adapter_handler(
     Path(peer_id): Path<String>,
@@ -28,26 +245,52 @@ async fn handle_adapter_socket(socket: WebSocket, peer_id: String, state: Arc<Hu
     let conn_id = Uuid::new_v4();
     let (tx, mut rx) = mpsc::channel::<WsAdapterMessage>(128);
     let pending_rpcs = Arc::new(Mutex::new(HashMap::new()));
+    let disconnected = Arc::new(AtomicBool::new(false));
+    let close_notify = Arc::new(Notify::new());
 
     let handle = AdapterHandle {
         conn_id,
         peer_id: peer_id.clone(),
-        tx,
+        tx: tx.clone(),
         pending_rpcs: Arc::clone(&pending_rpcs),
+        adapter_version: None,
+        capabilities: Vec::new(),
+        disconnected: Arc::clone(&disconnected),
+        close_notify: Arc::clone(&close_notify),
     };
 
-    {
-        let mut map = state.adapters.write().await;
-        map.insert(peer_id.clone(), handle);
-    }
+    state.ws_bus.register(peer_id.clone(), handle.clone()).await;
 
     state.broadcast_peer_update(&peer_id).await;
     state.queue_notify.notify_one();
 
     let (mut ws_tx, mut ws_rx) = socket.split();
+    let ping_every = state.ws_bus.ping_interval();
+    let pong_timeout = state.ws_bus.pong_timeout();
+    let mut last_inbound = tokio::time::Instant::now();
+    let mut next_ping = tokio::time::Instant::now() + ping_every;
 
     loop {
+        let watchdog_deadline = last_inbound + pong_timeout;
         tokio::select! {
+            _ = close_notify.notified() => {
+                let _ = ws_tx.send(Message::Close(None)).await;
+                break;
+            }
+            _ = tokio::time::sleep_until(watchdog_deadline) => {
+                tracing::warn!(peer = %peer_id, "adapter WS keepalive timeout; closing dead socket");
+                let _ = ws_tx.send(Message::Close(None)).await;
+                break;
+            }
+            _ = tokio::time::sleep_until(next_ping) => {
+                next_ping = tokio::time::Instant::now() + ping_every;
+                let ping_msg = WsAdapterMessage::Ping { ts: now_unix_secs() };
+                if let Ok(text) = serde_json::to_string(&ping_msg) {
+                    if ws_tx.send(Message::Text(text.into())).await.is_err() {
+                        break;
+                    }
+                }
+            }
             outgoing = rx.recv() => {
                 match outgoing {
                     Some(msg) => {
@@ -68,17 +311,31 @@ async fn handle_adapter_socket(socket: WebSocket, peer_id: String, state: Arc<Hu
             incoming = ws_rx.next() => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
-                        if let Err(e) = process_adapter_message(&state, &peer_id, &pending_rpcs, &text).await {
+                        last_inbound = tokio::time::Instant::now();
+                        if let Err(e) = process_adapter_message(
+                            &state,
+                            &peer_id,
+                            conn_id,
+                            &tx,
+                            &pending_rpcs,
+                            &text,
+                        ).await {
                             tracing::warn!(peer = %peer_id, "invalid adapter WS message: {e}");
                         }
                     }
                     Some(Ok(Message::Ping(data))) => {
+                        last_inbound = tokio::time::Instant::now();
                         if ws_tx.send(Message::Pong(data)).await.is_err() {
                             break;
                         }
                     }
+                    Some(Ok(Message::Pong(_))) => {
+                        last_inbound = tokio::time::Instant::now();
+                    }
                     Some(Ok(Message::Close(_))) | None => break,
-                    Some(Ok(_)) => {}
+                    Some(Ok(_)) => {
+                        last_inbound = tokio::time::Instant::now();
+                    }
                     Some(Err(e)) => {
                         tracing::debug!(peer = %peer_id, "adapter WS error: {e}");
                         break;
@@ -88,16 +345,11 @@ async fn handle_adapter_socket(socket: WebSocket, peer_id: String, state: Arc<Hu
         }
     }
 
-    // Cleanup only if this connection is still the active one
-    let removed = {
-        let mut map = state.adapters.write().await;
-        if map.get(&peer_id).is_some_and(|h| h.conn_id == conn_id) {
-            map.remove(&peer_id);
-            true
-        } else {
-            false
-        }
-    };
+    // Fail-fast any remaining in-flight RPCs on this socket immediately.
+    handle.fail_all_pending().await;
+
+    // Cleanup only if this connection is still the active one.
+    let removed = state.ws_bus.unregister(&peer_id, conn_id).await;
 
     if removed {
         let _ = state.store.mark_peer_sessions_offline(&peer_id);
@@ -116,23 +368,53 @@ async fn handle_adapter_socket(socket: WebSocket, peer_id: String, state: Arc<Hu
 async fn process_adapter_message(
     state: &Arc<HubState>,
     peer_id: &str,
-    pending_rpcs: &Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<crate::state::RpcResult>>>>,
+    conn_id: Uuid,
+    conn_tx: &mpsc::Sender<WsAdapterMessage>,
+    pending_rpcs: &Arc<Mutex<HashMap<String, oneshot::Sender<RpcResult>>>>,
     raw: &str,
-) -> flock_core::Result<()> {
-    let msg: WsAdapterMessage = serde_json::from_str(raw)?;
-    match msg {
-        WsAdapterMessage::Hello { .. } => {
+) -> Result<()> {
+    let mut msg: WsAdapterMessage = serde_json::from_str(raw)?;
+    let runtime_adapter = state
+        .store
+        .get_peer(peer_id)
+        .ok()
+        .flatten()
+        .and_then(|peer| state.runtime_adapter(peer.harness_kind));
+
+    match &mut msg {
+        WsAdapterMessage::Hello {
+            adapter_version,
+            capabilities,
+            ..
+        } => {
+            state
+                .ws_bus
+                .record_hello(
+                    peer_id,
+                    conn_id,
+                    adapter_version.clone(),
+                    capabilities.clone(),
+                )
+                .await;
+            if let Some(ref adapter) = runtime_adapter {
+                adapter.on_ws_message(peer_id, &msg).await?;
+            }
             state.broadcast_peer_update(peer_id).await;
         }
-        WsAdapterMessage::SessionsSnapshot { mut sessions, .. } => {
-            for s in &mut sessions {
+        WsAdapterMessage::SessionsSnapshot { sessions, .. } => {
+            for s in sessions.iter_mut() {
                 s.peer_id = peer_id.to_string();
+                s.updated_at = normalize_ws_timestamp_secs(s.updated_at);
             }
-            state.store.replace_peer_sessions(peer_id, &sessions)?;
+            let normalized = sessions.clone();
+            state.store.replace_peer_sessions(peer_id, &normalized)?;
             state.broadcast_ui(WsUiEvent::SessionsBatch(SessionsBatchPayload {
                 peer_id: peer_id.to_string(),
-                sessions,
+                sessions: normalized,
             }));
+            if let Some(ref adapter) = runtime_adapter {
+                adapter.on_ws_message(peer_id, &msg).await?;
+            }
             state.broadcast_peer_update(peer_id).await;
             state.queue_notify.notify_one();
         }
@@ -146,18 +428,21 @@ async fn process_adapter_message(
         } => {
             let session = SessionRef {
                 peer_id: peer_id.to_string(),
-                session_id,
-                title,
-                workspace_path,
-                run_state,
-                updated_at: now_unix_secs(),
-                summary,
+                session_id: session_id.clone(),
+                title: title.clone(),
+                workspace_path: workspace_path.clone(),
+                run_state: *run_state,
+                updated_at: normalize_ws_timestamp_secs(now_unix_secs()),
+                summary: summary.clone(),
             };
             state.store.upsert_session(&session)?;
             if let Ok(Some(stored)) = state.store.get_session(peer_id, &session.session_id) {
                 state.broadcast_ui(WsUiEvent::SessionUpdated(stored));
             } else {
                 state.broadcast_ui(WsUiEvent::SessionUpdated(session));
+            }
+            if let Some(ref adapter) = runtime_adapter {
+                adapter.on_ws_message(peer_id, &msg).await?;
             }
             state.broadcast_peer_update(peer_id).await;
             state.queue_notify.notify_one();
@@ -183,33 +468,35 @@ async fn process_adapter_message(
             if let Some(room_id) = valid_room {
                 state.broadcast_ui(WsUiEvent::StreamDelta(flock_core::StreamDeltaPayload {
                     peer_id: peer_id.to_string(),
-                    session_id,
+                    session_id: session_id.clone(),
                     room_id: Some(room_id),
-                    message_id,
-                    kind,
-                    delta,
-                    call_id,
-                    tool_name,
-                    tool_input,
-                    tool_output,
-                    is_error,
+                    message_id: message_id.clone(),
+                    kind: *kind,
+                    delta: delta.clone(),
+                    call_id: call_id.clone(),
+                    tool_name: tool_name.clone(),
+                    tool_input: tool_input.clone(),
+                    tool_output: tool_output.clone(),
+                    is_error: *is_error,
                 }));
             }
-        }
-        WsAdapterMessage::TurnCompleted {
-            session_id,
-            room_id: _,
-            content: _,
-            ..
-        } => {
-            // Ensure session is marked Idle if turn completed (SessionStateChanged usually accompanies this)
-            if let Ok(Some(mut existing)) = state.store.get_session(peer_id, &session_id) {
-                existing.run_state = RunState::Idle;
-                existing.updated_at = now_unix_secs();
-                let _ = state.store.upsert_session(&existing);
-                state.broadcast_ui(WsUiEvent::SessionUpdated(existing));
+            if let Some(ref adapter) = runtime_adapter {
+                adapter.on_ws_message(peer_id, &msg).await?;
             }
-            state.queue_notify.notify_one();
+        }
+        WsAdapterMessage::TurnCompleted { session_id, .. } => {
+            if let Some(ref adapter) = runtime_adapter {
+                adapter.on_ws_message(peer_id, &msg).await?;
+            } else {
+                // Fallback for custom WS peers without a registered HarnessRuntimeAdapter.
+                if let Ok(Some(mut existing)) = state.store.get_session(peer_id, session_id) {
+                    existing.run_state = RunState::Idle;
+                    existing.updated_at = normalize_ws_timestamp_secs(now_unix_secs());
+                    let _ = state.store.upsert_session(&existing);
+                    state.broadcast_ui(WsUiEvent::SessionUpdated(existing));
+                }
+                state.queue_notify.notify_one();
+            }
         }
         WsAdapterMessage::ApprovalBlocked {
             session_id,
@@ -218,14 +505,14 @@ async fn process_adapter_message(
             request_id,
             ..
         } => {
-            let existing = state.store.get_session(peer_id, &session_id).ok().flatten();
+            let existing = state.store.get_session(peer_id, session_id).ok().flatten();
             let updated = SessionRef {
                 peer_id: peer_id.to_string(),
                 session_id: session_id.clone(),
                 title: existing.as_ref().and_then(|s| s.title.clone()),
                 workspace_path: existing.as_ref().and_then(|s| s.workspace_path.clone()),
                 run_state: RunState::WaitingApproval,
-                updated_at: now_unix_secs(),
+                updated_at: normalize_ws_timestamp_secs(now_unix_secs()),
                 summary: existing.and_then(|s| s.summary),
             };
             state.store.upsert_session(&updated)?;
@@ -239,12 +526,15 @@ async fn process_adapter_message(
                 state.broadcast_ui(WsUiEvent::ApprovalBlocked(
                     flock_core::ApprovalBlockedPayload {
                         peer_id: peer_id.to_string(),
-                        session_id,
+                        session_id: session_id.clone(),
                         room_id: Some(room_id),
-                        reason,
-                        request_id,
+                        reason: reason.clone(),
+                        request_id: request_id.clone(),
                     },
                 ));
+            }
+            if let Some(ref adapter) = runtime_adapter {
+                adapter.on_ws_message(peer_id, &msg).await?;
             }
             state.queue_notify.notify_one();
         }
@@ -254,18 +544,18 @@ async fn process_adapter_message(
             result,
             error,
         } => {
-            if let Some(tx) = pending_rpcs.lock().await.remove(&id) {
-                if ok {
-                    let _ = tx.send(Ok(result.unwrap_or(serde_json::Value::Null)));
+            if let Some(tx) = pending_rpcs.lock().await.remove(id.as_str()) {
+                if *ok {
+                    let _ = tx.send(Ok(result.take().unwrap_or(Value::Null)));
                 } else {
-                    let _ = tx.send(Err(error.unwrap_or_else(|| "unknown rpc error".to_string())));
+                    let _ = tx.send(Err(
+                        error.take().unwrap_or_else(|| "unknown rpc error".to_string())
+                    ));
                 }
             }
         }
         WsAdapterMessage::Ping { ts } => {
-            if let Some(handle) = state.adapters.read().await.get(peer_id).cloned() {
-                let _ = handle.tx.send(WsAdapterMessage::Pong { ts }).await;
-            }
+            let _ = conn_tx.send(WsAdapterMessage::Pong { ts: *ts }).await;
         }
         WsAdapterMessage::Pong { .. } | WsAdapterMessage::RpcRequest { .. } => {}
     }
@@ -323,7 +613,7 @@ async fn handle_ui_socket(socket: WebSocket, state: Arc<HubState>) {
     }
 }
 
-async fn build_ui_snapshot(state: &Arc<HubState>) -> flock_core::Result<UiSnapshotPayload> {
+async fn build_ui_snapshot(state: &Arc<HubState>) -> Result<UiSnapshotPayload> {
     let peers = state.build_peer_summaries().await?;
     let mut sessions = Vec::new();
     for peer in &peers {

@@ -627,6 +627,7 @@ dependencies = [
  "anyhow",
  "clap",
  "flock-adapter-antigravity",
+ "flock-adapter-dsh",
  "flock-core",
  "flock-hub",
  "flock-installer",
@@ -663,6 +664,7 @@ dependencies = [
  "axum",
  "chrono",
  "flock-adapter-antigravity",
+ "flock-adapter-dsh",
  "flock-assets",
  "flock-core",
  "flock-installer",
@@ -680,6 +682,7 @@ dependencies = [
  "tower-http",
  "tracing",
  "uuid",
+ "zstd",
 ]
 
 [[package]]
