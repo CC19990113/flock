@@ -1,0 +1,480 @@
+//! [`AntigravitySessionScanner`] implementing [`flock_sessiongraph::SessionSourceScanner`].
+//!
+//! Scans all 3 Antigravity `<app_data_dir>/brain` roots (`antigravity`, `antigravity-cli`,
+//! `antigravity-ide`), enriches sessions with authoritative read-only `conversation_summaries.db`
+//! metadata (`title`, `workspace_path`, `parent_session`, `last_modified_time`), and delegates
+//! transcript + work-record parsing to the unified [`crate::transcript`] parser.
+
+use crate::layout::{APP_DATA_DIR_NAMES, AntigravityLayout, validate_session_id};
+use crate::summaries_db::{ConversationSummary, read_summaries_from_paths};
+use crate::transcript::{
+    TranscriptEventKind, extract_work_record_from_transcript, infer_workspace_from_paths,
+    parse_transcript_file,
+};
+use flock_sessiongraph::{
+    DiscoveredPayload, DiscoveredSession, ParseLimits, ParsedEntry, ParsedSession,
+    SessionGraphConfig, SessionSourceScanner, WorkRecordRequest, WorkRecordResult,
+};
+use std::collections::HashMap;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::sync::RwLock;
+
+/// First-class Antigravity scanner for Flock SessionGraph.
+#[derive(Debug, Default)]
+pub struct AntigravitySessionScanner {
+    /// Optional explicit layout (used in hermetic tests or when injecting a custom `$GEMINI_HOME`).
+    layout: Option<AntigravityLayout>,
+    /// Cached `conversation_summaries.db` entries populated during `scan()` so parallel `parse()`
+    /// calls do not re-open SQLite for every transcript file.
+    summaries_cache: RwLock<HashMap<String, ConversationSummary>>,
+}
+
+impl AntigravitySessionScanner {
+    /// Creates a scanner that derives all 3 `<app_data_dir>` roots from [`SessionGraphConfig`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a scanner pinned to an explicit [`AntigravityLayout`].
+    pub fn with_layout(layout: AntigravityLayout) -> Self {
+        Self {
+            layout: Some(layout),
+            summaries_cache: RwLock::new(HashMap::new()),
+        }
+    }
+
+    fn resolve_brain_and_db_roots(
+        &self,
+        config: &SessionGraphConfig,
+    ) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        if let Some(ref layout) = self.layout {
+            return (layout.brain_dirs(), layout.summaries_db_paths());
+        }
+
+        let Some(root) = config.antigravity_root.as_deref() else {
+            return (Vec::new(), Vec::new());
+        };
+
+        // If `config.antigravity_root` is `<gemini_home>/<app_data_dir>/brain`, expand to all 3
+        // `<app_data_dir>` roots (`antigravity`, `antigravity-cli`, `antigravity-ide`).
+        if let Some(gemini_home) = detect_gemini_home_from_brain_root(root) {
+            let layout = AntigravityLayout::from_gemini_home(gemini_home);
+            return (layout.brain_dirs(), layout.summaries_db_paths());
+        }
+
+        // Custom standalone brain root (e.g. unit test fixture): scan it directly and check
+        // sibling `conversation_summaries.db` in its parent directory.
+        let mut dbs = Vec::new();
+        if let Some(parent) = root.parent() {
+            dbs.push(parent.join("conversation_summaries.db"));
+        }
+        (vec![root.to_path_buf()], dbs)
+    }
+
+    fn lookup_summary(&self, conversation_id: &str, brain_dir: &Path) -> Option<ConversationSummary> {
+        if let Ok(cache) = self.summaries_cache.read() {
+            if let Some(found) = cache.get(conversation_id) {
+                return Some(found.clone());
+            }
+        }
+        // Fallback for direct `parse()` calls without a preceding `scan()`.
+        let app_dir = brain_dir.parent().and_then(Path::parent)?;
+        let db_path = app_dir.join("conversation_summaries.db");
+        let summaries = read_summaries_from_paths(&[db_path]);
+        summaries.get(conversation_id).cloned()
+    }
+}
+
+impl SessionSourceScanner for AntigravitySessionScanner {
+    fn source_id(&self) -> &'static str {
+        "antigravity"
+    }
+
+    fn display_name(&self) -> &'static str {
+        "Antigravity"
+    }
+
+    fn root_path(&self, config: &SessionGraphConfig) -> Option<PathBuf> {
+        if let Some(ref layout) = self.layout {
+            return Some(layout.gemini_home.join("antigravity").join("brain"));
+        }
+        config.antigravity_root.clone()
+    }
+
+    fn scan(&self, config: &SessionGraphConfig) -> Vec<DiscoveredSession> {
+        let (brain_roots, db_paths) = self.resolve_brain_and_db_roots(config);
+        if brain_roots.is_empty() {
+            return Vec::new();
+        }
+
+        let summaries = read_summaries_from_paths(&db_paths);
+        if let Ok(mut cache) = self.summaries_cache.write() {
+            *cache = summaries.clone();
+        }
+
+        let mut by_id: HashMap<String, DiscoveredSession> = HashMap::new();
+        for brain_root in brain_roots {
+            for discovered in scan_brain_root(&brain_root, &summaries) {
+                match by_id.get(&discovered.id_fallback) {
+                    Some(existing) if existing.mtime >= discovered.mtime => {}
+                    _ => {
+                        by_id.insert(discovered.id_fallback.clone(), discovered);
+                    }
+                }
+            }
+        }
+
+        let mut out: Vec<DiscoveredSession> = by_id.into_values().collect();
+        out.sort_by(|a, b| a.id_fallback.cmp(&b.id_fallback));
+        out
+    }
+
+    fn parse(
+        &self,
+        discovered: &DiscoveredSession,
+        limits: &ParseLimits,
+    ) -> Result<ParsedSession, String> {
+        let parsed = parse_transcript_file(&discovered.file_path)?;
+        let brain_dir = discovered.session_dir.as_path();
+        let summary = self.lookup_summary(&discovered.id_fallback, brain_dir);
+
+        let mut entries: Vec<ParsedEntry> = Vec::new();
+        let mut current_turn = 0i64;
+        let mut last_event_time = 0i64;
+
+        for event in &parsed.events {
+            if let Some(ts) = event.time_ms {
+                if ts > last_event_time {
+                    last_event_time = ts;
+                }
+            }
+            let event_time = event.time_ms.unwrap_or(last_event_time);
+
+            match &event.kind {
+                TranscriptEventKind::UserInput { text } => {
+                    current_turn += 1;
+                    push_entry(
+                        &mut entries,
+                        "user",
+                        text.clone(),
+                        event.step_index,
+                        event_time,
+                        Some(current_turn),
+                        limits.max_entry_chars,
+                    );
+                }
+                TranscriptEventKind::PlannerResponse {
+                    tool_calls,
+                    content,
+                    ..
+                } => {
+                    let turn_num = if current_turn == 0 {
+                        current_turn = 1;
+                        1
+                    } else {
+                        current_turn
+                    };
+                    if let Some(c) = content {
+                        if !c.trim().is_empty() {
+                            push_entry(
+                                &mut entries,
+                                "assistant",
+                                c.clone(),
+                                event.step_index,
+                                event_time,
+                                Some(turn_num),
+                                limits.max_entry_chars,
+                            );
+                        }
+                    }
+                    for call in tool_calls {
+                        let tool_text = if call.args_text.is_empty() {
+                            call.name.clone()
+                        } else {
+                            format!("{} {}", call.name, call.args_text)
+                        };
+                        if !tool_text.trim().is_empty() {
+                            push_entry(
+                                &mut entries,
+                                "tool",
+                                tool_text,
+                                event.step_index,
+                                event_time,
+                                Some(turn_num),
+                                limits.tool_call_chars,
+                            );
+                        }
+                    }
+                }
+                TranscriptEventKind::ToolResult { .. } | TranscriptEventKind::Ignored => {}
+            }
+        }
+
+        let summary_mtime = summary
+            .as_ref()
+            .map(|s| s.last_modified_time)
+            .filter(|&t| t > 0);
+        let fallback_mtime = (discovered.mtime > 0).then_some(discovered.mtime);
+
+        let mut created_at = parsed.created_at;
+        let mut last_at = parsed.last_at;
+
+        if let Some(sum_t) = summary_mtime {
+            if last_at < sum_t {
+                last_at = sum_t;
+            }
+            if created_at == 0 {
+                created_at = sum_t;
+            }
+        }
+        if let Some(file_t) = fallback_mtime {
+            if last_at == 0 {
+                last_at = file_t;
+            }
+            if created_at == 0 {
+                created_at = file_t;
+            }
+        }
+        if last_at < created_at {
+            last_at = created_at;
+        }
+
+        // Authoritative enrichment order:
+        // 1. `conversation_summaries.db` primary_workspace
+        // 2. Explicit transcript `cwd`
+        // 3. Git-root inference from tool-call paths
+        // 4. Fallback `"antigravity"`
+        let cwd = summary
+            .as_ref()
+            .and_then(|s| s.primary_workspace.clone())
+            .or(parsed.explicit_cwd)
+            .or_else(|| infer_workspace_from_paths(&parsed.inferred_paths))
+            .unwrap_or_else(|| "antigravity".to_owned());
+
+        // Authoritative title priority:
+        // 1. `conversation_summaries.db` title
+        // 2. Explicit transcript title
+        // 3. `task.md` / `implementation_plan.md` heading
+        // 4. First user message fallback
+        let title = summary
+            .as_ref()
+            .and_then(|s| s.title.clone())
+            .or(parsed.explicit_title)
+            .or_else(|| read_brain_title(brain_dir))
+            .or_else(|| {
+                parsed
+                    .first_user_text
+                    .as_deref()
+                    .and_then(fallback_title_from_text)
+            });
+
+        let parent_session = summary
+            .as_ref()
+            .and_then(|s| s.parent_conversation_id.clone());
+
+        if let Some(ref title_text) = title {
+            if !title_text.trim().is_empty() {
+                push_entry(
+                    &mut entries,
+                    "title",
+                    title_text.clone(),
+                    0,
+                    last_at,
+                    None,
+                    limits.max_entry_chars,
+                );
+            }
+        }
+
+        Ok(ParsedSession {
+            id: discovered.id_fallback.clone(),
+            cwd,
+            created_at,
+            last_at,
+            title,
+            parent_session,
+            origin: Some("antigravity".to_owned()),
+            agent_preset: None,
+            turns: parsed.turns.len() as i64,
+            entries,
+        })
+    }
+
+    fn locate_session_log(&self, config: &SessionGraphConfig, session_id: &str) -> Option<PathBuf> {
+        if !validate_session_id(session_id) {
+            return None;
+        }
+        let (brain_roots, _) = self.resolve_brain_and_db_roots(config);
+        let mut best: Option<(PathBuf, i64)> = None;
+        for root in brain_roots {
+            let Some(candidate) = AntigravityLayout::transcript_path_in(&root, session_id) else {
+                continue;
+            };
+            let Ok(meta) = fs::metadata(&candidate) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let mtime = mtime_millis(&meta);
+            if best.as_ref().is_none_or(|(_, best_m)| mtime >= *best_m) {
+                best = Some((candidate, mtime));
+            }
+        }
+        best.map(|(p, _)| p)
+    }
+
+    fn extract_work_record(
+        &self,
+        source_path: &Path,
+        req: &WorkRecordRequest,
+    ) -> flock_sessiongraph::Result<Option<WorkRecordResult>> {
+        extract_work_record_from_transcript(source_path, req)
+    }
+}
+
+fn detect_gemini_home_from_brain_root(root: &Path) -> Option<PathBuf> {
+    if root.file_name().and_then(|n| n.to_str()) != Some("brain") {
+        return None;
+    }
+    let app_dir = root.parent()?;
+    let app_name = app_dir.file_name().and_then(|n| n.to_str())?;
+    if !APP_DATA_DIR_NAMES.contains(&app_name) {
+        return None;
+    }
+    app_dir.parent().map(Path::to_path_buf)
+}
+
+fn scan_brain_root(
+    brain_root: &Path,
+    summaries: &HashMap<String, ConversationSummary>,
+) -> Vec<DiscoveredSession> {
+    let entries = match fs::read_dir(brain_root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Vec::new(),
+        Err(_) => return Vec::new(),
+    };
+
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        if !is_dir {
+            continue;
+        }
+        let brain_dir = entry.path();
+        let conversation_id = entry.file_name().to_string_lossy().into_owned();
+        if !validate_session_id(&conversation_id) {
+            continue;
+        }
+        let transcript = brain_dir
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        let metadata = match fs::metadata(&transcript) {
+            Ok(meta) if meta.is_file() => meta,
+            _ => continue,
+        };
+        let file_mtime = mtime_millis(&metadata);
+        let summary_mtime = summaries
+            .get(&conversation_id)
+            .map(|s| s.last_modified_time)
+            .unwrap_or(0);
+        let workspace_fallback = summaries
+            .get(&conversation_id)
+            .and_then(|s| s.primary_workspace.clone())
+            .unwrap_or_else(|| "antigravity".to_owned());
+
+        found.push(DiscoveredSession {
+            source: "antigravity",
+            source_path: transcript.to_string_lossy().into_owned(),
+            session_dir: brain_dir,
+            file_path: transcript.clone(),
+            workspace_fallback,
+            id_fallback: conversation_id,
+            mtime: file_mtime.max(summary_mtime),
+            size: metadata.len() as i64,
+            payload: DiscoveredPayload::File(transcript),
+        });
+    }
+    found
+}
+
+fn read_brain_title(brain_dir: &Path) -> Option<String> {
+    for candidate in ["task.md", "implementation_plan.md"] {
+        let path = brain_dir.join(candidate);
+        let Ok(content) = fs::read_to_string(path) else {
+            continue;
+        };
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if let Some(heading) = trimmed.strip_prefix("# ") {
+                let heading = heading.trim();
+                if !heading.is_empty() && !heading.eq_ignore_ascii_case("task") {
+                    return Some(heading.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn push_entry(
+    entries: &mut Vec<ParsedEntry>,
+    kind: &'static str,
+    text: String,
+    seq: i64,
+    time: i64,
+    turn: Option<i64>,
+    max_units: usize,
+) {
+    let (clipped_text, clipped) = clip_utf16(&text, max_units);
+    entries.push(ParsedEntry {
+        seq,
+        time,
+        turn,
+        kind,
+        text: clipped_text,
+        clipped,
+    });
+}
+
+fn clip_utf16(text: &str, max_units: usize) -> (String, bool) {
+    if max_units == 0 {
+        return (String::new(), !text.is_empty());
+    }
+    let mut units = 0usize;
+    let mut end = 0usize;
+    for (idx, ch) in text.char_indices() {
+        let ch_units = ch.len_utf16();
+        if units + ch_units > max_units {
+            return (text[..end].to_owned(), true);
+        }
+        units += ch_units;
+        end = idx + ch.len_utf8();
+    }
+    (text.to_owned(), false)
+}
+
+fn fallback_title_from_text(text: &str) -> Option<String> {
+    let first_line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('<'))?;
+    let (clipped, was_clipped) = clip_utf16(first_line, 80);
+    if was_clipped {
+        Some(format!("{clipped}…"))
+    } else {
+        Some(clipped)
+    }
+}
+
+fn mtime_millis(metadata: &fs::Metadata) -> i64 {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}

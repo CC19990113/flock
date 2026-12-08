@@ -1,0 +1,938 @@
+//! [`AntigravityInstallerAdapter`] implementing [`flock_installer::HarnessInstallerAdapter`].
+//!
+//! Features:
+//! - Atomic staging-directory `apply` (copies plugin bundle including `hooks.json` &
+//!   `scripts/flock-hook.mjs`, replaces/injects `token=<tok>` in `/mcpServers/flock/url`,
+//!   preserves executable permissions, backs up any pre-existing dir, atomically swaps).
+//! - Real `rollback` that restores any saved pre-existing `backup_dir` (not just deleting).
+//! - Accurate `detect` (never falsely marks installed solely because `~/.gemini` exists;
+//!   accurately checks `token_stale`, `running_gui`, and `running_cli` across macOS/Windows/Linux).
+//! - Comprehensive `doctor` (validates `plugin.json`, `mcp_config.json` + token match,
+//!   `hooks.json` presence/validity, partial-install detection, and source drift).
+
+use crate::layout::{ANTIGRAVITY_PEER_ID, AntigravityLayout};
+use flock_core::fs_util::atomic_write_bytes;
+use flock_core::paths::{load_or_create_auth_token, read_auth_token};
+use flock_core::{
+    ApplyResult, DoctorCheck, FlockError, HarnessDetection, HarnessTarget, Result, now_unix_secs,
+};
+use flock_installer::stash::{allocate_backup_dir, load_stash, save_stash};
+use flock_installer::{
+    AntigravityStash, HarnessDescriptor, HarnessInstallerAdapter, HarnessIntegrationKind,
+    InstallerPaths, StashState,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+/// Structured adapter stash payload persisted under `StashState.adapters["antigravity"]`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AntigravityAdapterStash {
+    pub applied_at: i64,
+    pub dest_dir: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_dir: Option<String>,
+    /// True when `dest_dir` already existed before Flock's first install and should be restored on rollback.
+    #[serde(default)]
+    pub restore_on_rollback: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileEntry {
+    bytes: Vec<u8>,
+    executable: bool,
+}
+
+/// Self-contained Antigravity plugin installer adapter.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct AntigravityInstallerAdapter;
+
+impl AntigravityInstallerAdapter {
+    pub const fn new() -> Self {
+        Self
+    }
+
+    pub const fn harness_descriptor() -> HarnessDescriptor {
+        HarnessDescriptor {
+            id: ANTIGRAVITY_PEER_ID,
+            peer_id: ANTIGRAVITY_PEER_ID,
+            name: "Antigravity",
+            target: HarnessTarget::Antigravity,
+            cli_binary: Some("agy"),
+            cli_binary_aliases: &["agy"],
+            supports_gui: true,
+            supports_cli: true,
+            integration: HarnessIntegrationKind::AntigravityPlugin,
+        }
+    }
+}
+
+impl HarnessInstallerAdapter for AntigravityInstallerAdapter {
+    fn id(&self) -> &'static str {
+        ANTIGRAVITY_PEER_ID
+    }
+
+    fn descriptor(&self) -> HarnessDescriptor {
+        Self::harness_descriptor()
+    }
+
+    fn detect(&self, paths: &InstallerPaths) -> Result<HarnessDetection> {
+        let layout = AntigravityLayout::from_installer_paths(paths);
+        let desc = Self::harness_descriptor();
+
+        let app_path = paths
+            .antigravity_app
+            .as_deref()
+            .and_then(|override_p| layout.find_app_bundle(Some(override_p)));
+        let app_exists = app_path.is_some();
+        let data_dir_exists = layout.has_antigravity_data_dir();
+
+        // Include system search dirs only when `path_env` is present (non-sandbox mode).
+        let include_system_dirs = paths.path_env.is_some();
+        let bin_path = layout.find_agy_binary(
+            paths.path_env.as_deref(),
+            &paths.extra_bin_dirs,
+            include_system_dirs,
+        );
+
+        // Accurate detection: NEVER falsely report installed merely because `~/.gemini` exists!
+        let installed = app_exists || data_dir_exists || bin_path.is_some();
+
+        let plugin_dir = layout.plugin_dest_dir();
+        let plugin_json_path = plugin_dir.join("plugin.json");
+        let mcp_json_path = plugin_dir.join("mcp_config.json");
+        let files_present = plugin_json_path.is_file() && mcp_json_path.is_file();
+
+        let current_token = read_auth_token(&paths.flock_home);
+        let token_synced = if !files_present {
+            false
+        } else {
+            fs::read(&mcp_json_path)
+                .ok()
+                .is_some_and(|bytes| mcp_config_matches_token(&bytes, current_token.as_deref()))
+        };
+        let applied = files_present && token_synced;
+
+        let (proc_gui, proc_cli) = if paths.probe_processes {
+            classify_antigravity_processes(&snapshot_processes())
+        } else {
+            (false, false)
+        };
+        let running_gui = desc.supports_gui && proc_gui;
+        let running_cli = desc.supports_cli && (bin_path.is_some() || proc_cli);
+
+        let mut details = format!(
+            "gemini_home={} (data_dir={}), plugin_dir={} (applied={}), app_bundle={}",
+            layout.gemini_home.display(),
+            data_dir_exists,
+            plugin_dir.display(),
+            applied,
+            app_exists
+        );
+        if files_present && !token_synced {
+            details.push_str(", token_stale=true");
+        }
+        if let Some(ref bin) = bin_path {
+            details.push_str(&format!(", bin={}", bin.display()));
+        }
+
+        Ok(HarnessDetection {
+            id: desc.id.to_string(),
+            name: desc.name.to_string(),
+            installed,
+            applied,
+            running: running_gui || running_cli,
+            running_gui,
+            running_cli,
+            supports_gui: desc.supports_gui,
+            supports_cli: desc.supports_cli,
+            details,
+            phase2: false,
+        })
+    }
+
+    fn apply(
+        &self,
+        paths: &InstallerPaths,
+        dry_run: bool,
+        shared_backup: Option<&Path>,
+    ) -> Result<ApplyResult> {
+        let layout = AntigravityLayout::from_installer_paths(paths);
+        let src = paths.antigravity_adapter_src()?;
+        if !src.is_dir() || !src.join("plugin.json").is_file() {
+            return Err(FlockError::NotFound(format!(
+                "Antigravity adapter source not found at {}",
+                src.display()
+            )));
+        }
+
+        let dest = layout.plugin_dest_dir();
+        if layout.is_forbidden_path(&dest) {
+            return Err(FlockError::PermissionDenied(format!(
+                "Refusing to modify forbidden path: {}",
+                dest.display()
+            )));
+        }
+
+        let token = if dry_run {
+            read_auth_token(&paths.flock_home).unwrap_or_else(|| "<generated-on-apply>".to_string())
+        } else {
+            load_or_create_auth_token(&paths.flock_home)?
+        };
+        let src_files = collect_prepared_source_files(&src, &token)?;
+        let dest_files = if dest.exists() {
+            collect_dir_files(&dest)?
+        } else {
+            BTreeMap::new()
+        };
+
+        if files_equal_content(&src_files, &dest_files) {
+            let diff_preview = if dry_run {
+                format_applied_dir_preview(&dest, &dest_files)
+            } else {
+                String::new()
+            };
+            return Ok(ApplyResult {
+                target: HarnessTarget::Antigravity,
+                dry_run,
+                changed: false,
+                diff_preview,
+                backup_path: None,
+                needs_restart: false,
+                message: "Antigravity Flock plugin is already up to date.".to_string(),
+            });
+        }
+
+        let diff_preview = build_dir_diff_preview(&dest, &dest_files, &src_files);
+        if dry_run {
+            return Ok(ApplyResult {
+                target: HarnessTarget::Antigravity,
+                dry_run: true,
+                changed: true,
+                diff_preview,
+                backup_path: None,
+                needs_restart: false,
+                message: format!(
+                    "Dry-run: would atomically install Antigravity Flock plugin to {}",
+                    dest.display()
+                ),
+            });
+        }
+
+        let mut stash = load_stash(paths)?;
+        let prior_stash = read_adapter_stash(&stash);
+        let backup_root = match shared_backup {
+            Some(dir) => dir.to_path_buf(),
+            None => allocate_backup_dir(paths)?,
+        };
+
+        let mut this_apply_backup: Option<String> = None;
+        let existed_before = dest.exists();
+        if existed_before {
+            let agy_backup = backup_root.join("antigravity-flock");
+            write_dir_files(&dest_files, &agy_backup)?;
+            this_apply_backup = Some(agy_backup.display().to_string());
+        }
+
+        // Atomic staging swap: stage into sibling dir, move old dir aside, rename staging -> dest.
+        atomic_swap_directory(&dest, &src_files)?;
+
+        // Preserve the original pre-Flock backup across subsequent re-applies so rollback
+        // restores whatever the user originally had before Flock touched `plugins/flock`.
+        let (recorded_backup, restore_on_rollback) = match prior_stash {
+            Some(prev) => (prev.backup_dir, prev.restore_on_rollback),
+            None => (this_apply_backup.clone(), existed_before),
+        };
+
+        let now = now_unix_secs();
+        let adapter_stash = AntigravityAdapterStash {
+            applied_at: now,
+            dest_dir: dest.display().to_string(),
+            backup_dir: recorded_backup.clone(),
+            restore_on_rollback,
+        };
+        stash.adapters.insert(
+            ANTIGRAVITY_PEER_ID.to_string(),
+            serde_json::to_value(&adapter_stash)?,
+        );
+        // Keep legacy `stash.antigravity` in sync for backward compatibility.
+        stash.antigravity = Some(AntigravityStash {
+            applied_at: now,
+            dest_dir: dest.display().to_string(),
+            backup_dir: recorded_backup,
+        });
+        save_stash(paths, &stash)?;
+        cleanup_empty_dir(&backup_root);
+
+        Ok(ApplyResult {
+            target: HarnessTarget::Antigravity,
+            dry_run: false,
+            changed: true,
+            diff_preview,
+            backup_path: this_apply_backup,
+            needs_restart: false,
+            message: format!(
+                "Installed Antigravity Flock plugin atomically into {} (config.json untouched).",
+                dest.display()
+            ),
+        })
+    }
+
+    fn rollback(
+        &self,
+        paths: &InstallerPaths,
+        dry_run: bool,
+        shared_backup: Option<&Path>,
+    ) -> Result<ApplyResult> {
+        let layout = AntigravityLayout::from_installer_paths(paths);
+        let dest = layout.plugin_dest_dir();
+        let mut stash = load_stash(paths)?;
+        let prior_stash = read_adapter_stash(&stash);
+
+        if !dest.exists() && prior_stash.is_none() {
+            return Ok(ApplyResult {
+                target: HarnessTarget::Antigravity,
+                dry_run,
+                changed: false,
+                diff_preview: String::new(),
+                backup_path: None,
+                needs_restart: false,
+                message: "Antigravity Flock plugin is not installed; nothing to roll back."
+                    .to_string(),
+            });
+        }
+
+        let dest_files = if dest.exists() {
+            collect_dir_files(&dest)?
+        } else {
+            BTreeMap::new()
+        };
+
+        let restore_backup_path = prior_stash
+            .as_ref()
+            .filter(|s| s.restore_on_rollback)
+            .and_then(|s| s.backup_dir.as_deref())
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir());
+
+        let restore_files = match restore_backup_path.as_deref() {
+            Some(backup_dir) => collect_dir_files(backup_dir)?,
+            None => BTreeMap::new(),
+        };
+
+        let diff_preview = build_dir_diff_preview(&dest, &dest_files, &restore_files);
+
+        if dry_run {
+            let msg = if let Some(ref b) = restore_backup_path {
+                format!(
+                    "Dry-run: would remove Antigravity Flock plugin at {} and restore backup from {}",
+                    dest.display(),
+                    b.display()
+                )
+            } else {
+                format!(
+                    "Dry-run: would remove Antigravity Flock plugin at {}",
+                    dest.display()
+                )
+            };
+            return Ok(ApplyResult {
+                target: HarnessTarget::Antigravity,
+                dry_run: true,
+                changed: true,
+                diff_preview,
+                backup_path: None,
+                needs_restart: false,
+                message: msg,
+            });
+        }
+
+        let backup_root = match shared_backup {
+            Some(dir) => dir.to_path_buf(),
+            None => allocate_backup_dir(paths)?,
+        };
+
+        let mut rollback_backup = None;
+        if dest.exists() {
+            let agy_backup = backup_root.join("antigravity-flock-rollback");
+            write_dir_files(&dest_files, &agy_backup)?;
+            rollback_backup = Some(agy_backup.display().to_string());
+        }
+
+        let restored = if let Some(ref backup_dir) = restore_backup_path {
+            let files = collect_dir_files(backup_dir)?;
+            atomic_swap_directory(&dest, &files)?;
+            true
+        } else {
+            if dest.exists() {
+                fs::remove_dir_all(&dest)?;
+            }
+            false
+        };
+
+        stash.adapters.remove(ANTIGRAVITY_PEER_ID);
+        stash.antigravity = None;
+        save_stash(paths, &stash)?;
+        cleanup_empty_dir(&backup_root);
+
+        let message = if restored {
+            format!(
+                "Rolled back Antigravity Flock plugin and restored prior directory at {}.",
+                dest.display()
+            )
+        } else {
+            format!(
+                "Removed Antigravity Flock plugin from {}.",
+                dest.display()
+            )
+        };
+
+        Ok(ApplyResult {
+            target: HarnessTarget::Antigravity,
+            dry_run: false,
+            changed: true,
+            diff_preview,
+            backup_path: rollback_backup,
+            needs_restart: false,
+            message,
+        })
+    }
+
+    fn doctor(&self, paths: &InstallerPaths) -> Result<Vec<DoctorCheck>> {
+        let layout = AntigravityLayout::from_installer_paths(paths);
+        let dest = layout.plugin_dest_dir();
+        let plugin_json_path = dest.join("plugin.json");
+        let mcp_json_path = dest.join("mcp_config.json");
+        let hooks_json_path = dest.join("hooks.json");
+
+        let has_plugin = plugin_json_path.is_file();
+        let has_mcp = mcp_json_path.is_file();
+        let has_hooks = hooks_json_path.is_file();
+        let any_present = has_plugin || has_mcp || has_hooks;
+
+        let mut checks = Vec::new();
+        if !any_present {
+            checks.push(DoctorCheck {
+                name: "antigravity_plugin".to_string(),
+                ok: true,
+                message: format!(
+                    "Antigravity Flock plugin not applied yet ({})",
+                    dest.display()
+                ),
+                target: Some(ANTIGRAVITY_PEER_ID.to_string()),
+            });
+            return Ok(checks);
+        }
+
+        // Partial installation check (e.g. mcp_config.json present without plugin.json or vice versa).
+        if !has_plugin || !has_mcp {
+            checks.push(DoctorCheck {
+                name: "antigravity_plugin".to_string(),
+                ok: false,
+                message: format!(
+                    "Partial Antigravity plugin installation at {} (plugin.json={}, mcp_config.json={}); run `flock apply --target antigravity`",
+                    dest.display(),
+                    has_plugin,
+                    has_mcp
+                ),
+                target: Some(ANTIGRAVITY_PEER_ID.to_string()),
+            });
+            return Ok(checks);
+        }
+
+        let plugin_valid = fs::read_to_string(&plugin_json_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .is_some_and(|v| v.get("name").and_then(Value::as_str) == Some("flock"));
+
+        let mcp_bytes = fs::read(&mcp_json_path).unwrap_or_default();
+        let mcp_url = extract_flock_mcp_url(&mcp_bytes);
+        let auth_token = read_auth_token(&paths.flock_home);
+        let token_ok = mcp_config_matches_token(&mcp_bytes, auth_token.as_deref());
+
+        let plugin_ok = plugin_valid && mcp_url.is_some() && token_ok;
+        let plugin_msg = if !plugin_valid {
+            format!(
+                "Invalid plugin.json at {} (expected JSON with name=\"flock\")",
+                plugin_json_path.display()
+            )
+        } else if mcp_url.is_none() {
+            format!(
+                "Invalid mcp_config.json at {} (missing /mcpServers/flock/url)",
+                mcp_json_path.display()
+            )
+        } else if !token_ok {
+            format!(
+                "Antigravity plugin at {} has stale or missing auth token; run `flock apply --target antigravity`",
+                dest.display()
+            )
+        } else {
+            format!(
+                "Antigravity Flock plugin valid at {} (mcp_url={})",
+                dest.display(),
+                mcp_url.as_deref().unwrap_or("")
+            )
+        };
+        checks.push(DoctorCheck {
+            name: "antigravity_plugin".to_string(),
+            ok: plugin_ok,
+            message: plugin_msg,
+            target: Some(ANTIGRAVITY_PEER_ID.to_string()),
+        });
+
+        // Validate hooks.json presence & JSON validity.
+        let (hooks_ok, hooks_msg) = if !has_hooks {
+            (
+                false,
+                format!(
+                    "hooks.json missing at {}; run `flock apply --target antigravity` to install lifecycle hooks",
+                    hooks_json_path.display()
+                ),
+            )
+        } else {
+            match fs::read_to_string(&hooks_json_path)
+                .ok()
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            {
+                Some(val) if val.is_object() => {
+                    let raw = val.to_string();
+                    let script_missing = raw.contains("scripts/flock-hook.mjs")
+                        && !dest.join("scripts").join("flock-hook.mjs").is_file();
+                    if script_missing {
+                        (
+                            false,
+                            format!(
+                                "hooks.json references scripts/flock-hook.mjs which is missing under {}",
+                                dest.display()
+                            ),
+                        )
+                    } else {
+                        (
+                            true,
+                            format!("hooks.json valid at {}", hooks_json_path.display()),
+                        )
+                    }
+                }
+                _ => (
+                    false,
+                    format!("hooks.json at {} is not valid JSON", hooks_json_path.display()),
+                ),
+            }
+        };
+        checks.push(DoctorCheck {
+            name: "antigravity_hooks".to_string(),
+            ok: hooks_ok,
+            message: hooks_msg,
+            target: Some(ANTIGRAVITY_PEER_ID.to_string()),
+        });
+
+        // Drift check against source adapter when repo_root / bundled adapters exist.
+        if let Ok(src) = paths.antigravity_adapter_src() {
+            if src.is_dir() && src.join("plugin.json").is_file() {
+                if let Some(ref tok) = auth_token {
+                    if let (Ok(expected), Ok(actual)) = (
+                        collect_prepared_source_files(&src, tok),
+                        collect_dir_files(&dest),
+                    ) {
+                        let synced = files_equal_content(&expected, &actual);
+                        checks.push(DoctorCheck {
+                            name: "antigravity_drift".to_string(),
+                            ok: synced,
+                            message: if synced {
+                                "Installed Antigravity plugin matches source adapter".to_string()
+                            } else {
+                                format!(
+                                    "Installed Antigravity plugin at {} has drifted from source {}; run `flock apply --target antigravity`",
+                                    dest.display(),
+                                    src.display()
+                                )
+                            },
+                            target: Some(ANTIGRAVITY_PEER_ID.to_string()),
+                        });
+                    }
+                }
+            }
+        }
+
+        Ok(checks)
+    }
+}
+
+/// Injects or replaces the `token=<token>` query parameter inside `/mcpServers/flock/url`
+/// in `mcp_config.json`. Preserves all other fields and query parameters.
+pub fn inject_token_into_mcp_config(raw: &[u8], token: &str) -> Result<Vec<u8>> {
+    let mut val: Value = serde_json::from_slice(raw)?;
+    if let Some(url_val) = val.pointer_mut("/mcpServers/flock/url") {
+        let base = url_val
+            .as_str()
+            .unwrap_or("http://127.0.0.1:47200/mcp?peer=antigravity");
+        let new_url = upsert_query_param(base, "token", token);
+        *url_val = Value::String(new_url);
+    }
+    let mut out = serde_json::to_vec_pretty(&val)?;
+    out.push(b'\n');
+    Ok(out)
+}
+
+/// Replaces an existing query parameter `key=...` in `url`, or appends it if absent.
+pub fn upsert_query_param(url: &str, key: &str, value: &str) -> String {
+    let (without_frag, frag) = match url.split_once('#') {
+        Some((before, after)) => (before, Some(after)),
+        None => (url, None),
+    };
+
+    let rebuilt = match without_frag.split_once('?') {
+        Some((base, query)) => {
+            let mut replaced = false;
+            let mut params: Vec<String> = query
+                .split('&')
+                .filter(|seg| !seg.is_empty())
+                .map(|seg| {
+                    let k = seg.split_once('=').map(|(k, _)| k).unwrap_or(seg);
+                    if k == key {
+                        replaced = true;
+                        format!("{key}={value}")
+                    } else {
+                        seg.to_string()
+                    }
+                })
+                .collect();
+            if !replaced {
+                params.push(format!("{key}={value}"));
+            }
+            format!("{base}?{}", params.join("&"))
+        }
+        None => format!("{without_frag}?{key}={value}"),
+    };
+
+    match frag {
+        Some(f) => format!("{rebuilt}#{f}"),
+        None => rebuilt,
+    }
+}
+
+fn extract_flock_mcp_url(raw: &[u8]) -> Option<String> {
+    let val: Value = serde_json::from_slice(raw).ok()?;
+    val.pointer("/mcpServers/flock/url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn extract_query_param<'a>(url: &'a str, key: &str) -> Option<&'a str> {
+    let without_frag = url.split('#').next().unwrap_or(url);
+    let (_, query) = without_frag.split_once('?')?;
+    for seg in query.split('&') {
+        if let Some((k, v)) = seg.split_once('=') {
+            if k == key {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn mcp_config_matches_token(raw: &[u8], expected_token: Option<&str>) -> bool {
+    let Some(url) = extract_flock_mcp_url(raw) else {
+        return false;
+    };
+    match expected_token {
+        Some(tok) => extract_query_param(&url, "token") == Some(tok),
+        None => true,
+    }
+}
+
+fn read_adapter_stash(stash: &StashState) -> Option<AntigravityAdapterStash> {
+    if let Some(val) = stash.adapters.get(ANTIGRAVITY_PEER_ID) {
+        if let Ok(parsed) = serde_json::from_value::<AntigravityAdapterStash>(val.clone()) {
+            return Some(parsed);
+        }
+    }
+    stash.antigravity.as_ref().map(|legacy| AntigravityAdapterStash {
+        applied_at: legacy.applied_at,
+        dest_dir: legacy.dest_dir.clone(),
+        backup_dir: legacy.backup_dir.clone(),
+        restore_on_rollback: legacy.backup_dir.is_some(),
+    })
+}
+
+fn collect_prepared_source_files(src: &Path, token: &str) -> Result<BTreeMap<PathBuf, FileEntry>> {
+    let mut files = collect_dir_files(src)?;
+    let mcp_rel = PathBuf::from("mcp_config.json");
+    if let Some(entry) = files.get_mut(&mcp_rel) {
+        entry.bytes = inject_token_into_mcp_config(&entry.bytes, token)?;
+    }
+    Ok(files)
+}
+
+fn collect_dir_files(root: &Path) -> Result<BTreeMap<PathBuf, FileEntry>> {
+    let mut map = BTreeMap::new();
+    collect_recursive(root, root, &mut map)?;
+    Ok(map)
+}
+
+fn collect_recursive(
+    base: &Path,
+    dir: &Path,
+    out: &mut BTreeMap<PathBuf, FileEntry>,
+) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str == ".DS_Store" || name_str == ".git" || name_str == "node_modules" {
+            continue;
+        }
+        let path = entry.path();
+        let meta = fs::metadata(&path)?;
+        if meta.is_dir() {
+            collect_recursive(base, &path, out)?;
+        } else if meta.is_file() {
+            let rel = path
+                .strip_prefix(base)
+                .map_err(|e| FlockError::Internal(e.to_string()))?
+                .to_path_buf();
+            #[cfg(unix)]
+            let executable = {
+                use std::os::unix::fs::PermissionsExt;
+                meta.permissions().mode() & 0o111 != 0
+            };
+            #[cfg(not(unix))]
+            let executable = false;
+            out.insert(
+                rel,
+                FileEntry {
+                    bytes: fs::read(&path)?,
+                    executable,
+                },
+            );
+        }
+    }
+    Ok(())
+}
+
+fn write_dir_files(files: &BTreeMap<PathBuf, FileEntry>, dest: &Path) -> Result<()> {
+    fs::create_dir_all(dest)?;
+    for (rel, entry) in files {
+        let target = dest.join(rel);
+        atomic_write_bytes(&target, &entry.bytes, None, false)?;
+        #[cfg(unix)]
+        if entry.executable {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&target, fs::Permissions::from_mode(0o755));
+        }
+    }
+    Ok(())
+}
+
+/// Atomically installs `files` into `dest` via a sibling staging directory + rename swap.
+fn atomic_swap_directory(dest: &Path, files: &BTreeMap<PathBuf, FileEntry>) -> Result<()> {
+    let parent = dest.parent().ok_or_else(|| {
+        FlockError::InvalidRequest(format!("invalid plugin destination: {}", dest.display()))
+    })?;
+    fs::create_dir_all(parent)?;
+
+    let nonce = Uuid::new_v4().simple().to_string();
+    let staging = parent.join(format!(".flock.staging-{nonce}"));
+    let previous = parent.join(format!(".flock.prev-{nonce}"));
+
+    if let Err(err) = write_dir_files(files, &staging) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(err);
+    }
+
+    let moved_prev = if dest.exists() {
+        if let Err(err) = fs::rename(dest, &previous) {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(err.into());
+        }
+        true
+    } else {
+        false
+    };
+
+    if let Err(err) = fs::rename(&staging, dest) {
+        if moved_prev {
+            let _ = fs::rename(&previous, dest);
+        }
+        let _ = fs::remove_dir_all(&staging);
+        return Err(err.into());
+    }
+
+    if moved_prev {
+        let _ = fs::remove_dir_all(&previous);
+    }
+    Ok(())
+}
+
+fn files_equal_content(
+    a: &BTreeMap<PathBuf, FileEntry>,
+    b: &BTreeMap<PathBuf, FileEntry>,
+) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter()
+        .all(|(k, v)| b.get(k).is_some_and(|bv| bv.bytes == v.bytes))
+}
+
+fn cleanup_empty_dir(dir: &Path) {
+    if let Ok(mut it) = fs::read_dir(dir) {
+        if it.next().is_none() {
+            let _ = fs::remove_dir(dir);
+        }
+    }
+}
+
+fn format_applied_dir_preview(dest_root: &Path, files: &BTreeMap<PathBuf, FileEntry>) -> String {
+    let mut lines = vec![format!(
+        "# Installed Antigravity Flock plugin in {} ({} files):",
+        dest_root.display(),
+        files.len()
+    )];
+    for (rel, entry) in files {
+        lines.push(format!(
+            "  {} ({} bytes)",
+            dest_root.join(rel).display(),
+            entry.bytes.len()
+        ));
+    }
+    if let Some(mcp) = files.get(Path::new("mcp_config.json")) {
+        let mcp_text = String::from_utf8_lossy(&mcp.bytes);
+        lines.push(format!("\n# mcp_config.json:\n{}", mcp_text.trim_end()));
+    }
+    lines.join("\n")
+}
+
+fn build_dir_diff_preview(
+    dest_root: &Path,
+    before: &BTreeMap<PathBuf, FileEntry>,
+    after: &BTreeMap<PathBuf, FileEntry>,
+) -> String {
+    let mut lines = Vec::new();
+    for (rel, entry) in after {
+        let path_display = dest_root.join(rel).display().to_string();
+        match before.get(rel) {
+            None => lines.push(format!("+ {path_display} ({} bytes)", entry.bytes.len())),
+            Some(old) if old.bytes != entry.bytes => lines.push(format!(
+                "~ {path_display} ({} -> {} bytes)",
+                old.bytes.len(),
+                entry.bytes.len()
+            )),
+            Some(_) => {}
+        }
+    }
+    for (rel, entry) in before {
+        if !after.contains_key(rel) {
+            let path_display = dest_root.join(rel).display().to_string();
+            lines.push(format!("- {path_display} ({} bytes)", entry.bytes.len()));
+        }
+    }
+    let mcp_rel = Path::new("mcp_config.json");
+    if let Some(mcp) = after.get(mcp_rel).or_else(|| before.get(mcp_rel)) {
+        let mcp_text = String::from_utf8_lossy(&mcp.bytes);
+        lines.push(format!("\n# mcp_config.json:\n{}", mcp_text.trim_end()));
+    }
+    lines.join("\n")
+}
+
+fn snapshot_processes() -> Vec<String> {
+    #[cfg(unix)]
+    {
+        let Ok(out) = std::process::Command::new("ps")
+            .args(["-axo", "args="])
+            .output()
+        else {
+            return Vec::new();
+        };
+        if !out.status.success() {
+            return Vec::new();
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let Ok(out) = std::process::Command::new("tasklist")
+            .args(["/FO", "CSV", "/NH"])
+            .creation_flags(0x0800_0000)
+            .output()
+        else {
+            return Vec::new();
+        };
+        if !out.status.success() {
+            return Vec::new();
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|line| {
+                let inner = line.trim().strip_prefix('"')?;
+                let end = inner.find('"')?;
+                let image = inner[..end].trim();
+                (!image.is_empty()).then(|| image.to_string())
+            })
+            .collect()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        Vec::new()
+    }
+}
+
+/// Classifies running Antigravity GUI and CLI (`agy`) processes from raw process command lines.
+pub fn classify_antigravity_processes(processes: &[String]) -> (bool, bool) {
+    let mut gui = false;
+    let mut cli = false;
+
+    for args in processes {
+        let lower = args.to_ascii_lowercase();
+
+        // Windows bare executable name from `tasklist`
+        if !args.contains('/') && !args.contains('\\') && lower.ends_with(".exe") {
+            if lower == "antigravity.exe" {
+                gui = true;
+            } else if lower == "agy.exe" {
+                cli = true;
+            }
+            continue;
+        }
+
+        if args.contains("Antigravity.app/Contents/MacOS/Antigravity")
+            || lower.ends_with("/antigravity")
+        {
+            if !lower.contains("antigravity-gateway") && !lower.contains("crashpad_handler") {
+                gui = true;
+            }
+        }
+
+        // CLI `agy` process matching (excluding helper/gateway/app-bundle internal processes)
+        if !lower.contains(".app/contents/")
+            && !lower.contains("crashpad_handler")
+            && !lower.contains("antigravity-gateway")
+            && !lower.contains("flock-desktop")
+            && !lower.contains("flock daemon")
+        {
+            if let Some(tok0) = args.split_whitespace().next() {
+                let base = tok0
+                    .trim_matches(|c| c == '"' || c == '\'')
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or(tok0)
+                    .to_ascii_lowercase();
+                if base == "agy" || base == "agy.exe" {
+                    cli = true;
+                }
+            }
+        }
+    }
+
+    (gui, cli)
+}
