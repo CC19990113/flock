@@ -9,6 +9,7 @@ members = [
     "crates/flock-sessiongraph",
     "crates/flock-assets",
     "crates/flock-adapter-antigravity",
+    "crates/flock-adapter-dsh",
 ]
 
 [workspace.package]

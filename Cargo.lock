@@ -588,6 +588,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "flock-adapter-dsh"
+version = "0.1.5"
+dependencies = [
+ "async-trait",
+ "flock-assets",
+ "flock-core",
+ "flock-installer",
+ "flock-sessiongraph",
+ "flock-store",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+ "zstd",
+]
+
+[[package]]
 name = "flock-assets"
 version = "0.1.5"
 dependencies = [

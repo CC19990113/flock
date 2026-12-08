@@ -1,0 +1,248 @@
+//! [`DshSessionScanner`] implementing [`flock_sessiongraph::SessionSourceScanner`].
+//!
+//! Discovers all DSH zstd session logs (`session.v<N>.jsonl.zstd` AND legacy `session.jsonl.zstd`)
+//! under `$DSH_HOME/sessions`, decodes `--...--` / `~XXXX` workspace fallbacks, locates encoded
+//! session IDs (including `:` -> `~003A`), and delegates both indexing and WorkRecord extraction
+//! to the unified [`crate::session_log`] parser.
+
+use crate::layout::{
+    DSH_PEER_ID, DshLayout, decode_dsh_escapes, decode_dsh_workspace_dir,
+    encode_dsh_session_dir_name, validate_session_id,
+};
+use crate::session_log::{
+    extract_work_record_from_dsh_log, log_version, parse_dsh_log_file, to_parsed_session,
+};
+use flock_sessiongraph::{
+    DiscoveredPayload, DiscoveredSession, ParseLimits, ParsedSession, SessionGraphConfig,
+    SessionSourceScanner, WorkRecordRequest, WorkRecordResult,
+};
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+/// First-class DeepSeek Harness Desktop scanner for Flock SessionGraph.
+#[derive(Debug, Default, Clone)]
+pub struct DshSessionScanner {
+    /// Optional explicit layout (ideal for hermetic tests or custom `$DSH_HOME`).
+    layout: Option<DshLayout>,
+}
+
+impl DshSessionScanner {
+    /// Creates a scanner that reads `dsh_sessions_root` from [`SessionGraphConfig`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a scanner pinned to an explicit [`DshLayout`].
+    pub fn with_layout(layout: DshLayout) -> Self {
+        Self {
+            layout: Some(layout),
+        }
+    }
+
+    fn resolve_sessions_root(&self, config: &SessionGraphConfig) -> Option<PathBuf> {
+        if let Some(ref layout) = self.layout {
+            return Some(layout.sessions_dir());
+        }
+        config.dsh_sessions_root.clone()
+    }
+}
+
+impl SessionSourceScanner for DshSessionScanner {
+    fn source_id(&self) -> &'static str {
+        DSH_PEER_ID
+    }
+
+    fn display_name(&self) -> &'static str {
+        "DSH Desktop"
+    }
+
+    fn root_path(&self, config: &SessionGraphConfig) -> Option<PathBuf> {
+        self.resolve_sessions_root(config)
+    }
+
+    fn scan(&self, config: &SessionGraphConfig) -> Vec<DiscoveredSession> {
+        let Some(root) = self.resolve_sessions_root(config) else {
+            return Vec::new();
+        };
+        scan_dsh_sessions(&root)
+    }
+
+    fn parse(
+        &self,
+        discovered: &DiscoveredSession,
+        limits: &ParseLimits,
+    ) -> Result<ParsedSession, String> {
+        let parsed = parse_dsh_log_file(&discovered.file_path)?;
+        Ok(to_parsed_session(
+            &parsed,
+            &discovered.id_fallback,
+            &discovered.workspace_fallback,
+            discovered.mtime,
+            limits,
+        ))
+    }
+
+    fn locate_session_log(&self, config: &SessionGraphConfig, session_id: &str) -> Option<PathBuf> {
+        if !validate_session_id(session_id) {
+            return None;
+        }
+        let root = self.resolve_sessions_root(config)?;
+        locate_dsh_session_log(&root, session_id)
+    }
+
+    fn extract_work_record(
+        &self,
+        source_path: &Path,
+        req: &WorkRecordRequest,
+    ) -> flock_sessiongraph::Result<Option<WorkRecordResult>> {
+        extract_work_record_from_dsh_log(source_path, req)
+    }
+}
+
+/// Scans `<sessions_root>/<workspace-dir>/<session-dir>/session[.v<N>].jsonl.zstd`,
+/// picking the highest version file (including legacy `v0` `session.jsonl.zstd`) per session dir.
+pub fn scan_dsh_sessions(sessions_root: &Path) -> Vec<DiscoveredSession> {
+    let workspaces = match fs::read_dir(sessions_root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Vec::new(),
+        Err(_) => return Vec::new(),
+    };
+
+    let mut found = Vec::new();
+    for workspace in workspaces.flatten() {
+        let is_dir = workspace.file_type().map(|k| k.is_dir()).unwrap_or(false);
+        if !is_dir {
+            continue;
+        }
+        let workspace_path = workspace.path();
+        let workspace_dir_name = workspace.file_name().to_string_lossy().into_owned();
+        let workspace_fallback =
+            decode_dsh_workspace_dir(&workspace_dir_name).unwrap_or_default();
+
+        let sessions = match fs::read_dir(&workspace_path) {
+            Ok(entries) => entries,
+            Err(_) => continue,
+        };
+
+        for session in sessions.flatten() {
+            let is_dir = session.file_type().map(|k| k.is_dir()).unwrap_or(false);
+            if !is_dir {
+                continue;
+            }
+            let session_dir = session.path();
+            let Some((file_path, _version)) = pick_dsh_log_file(&session_dir) else {
+                continue;
+            };
+            let Ok(metadata) = fs::metadata(&file_path) else {
+                continue;
+            };
+            let raw_dir_name = session_dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let id_fallback = decode_dsh_escapes(&raw_dir_name);
+
+            found.push(DiscoveredSession {
+                source: DSH_PEER_ID,
+                source_path: file_path.to_string_lossy().into_owned(),
+                session_dir,
+                file_path: file_path.clone(),
+                workspace_fallback: workspace_fallback.clone(),
+                id_fallback,
+                mtime: mtime_millis(&metadata),
+                size: metadata.len() as i64,
+                payload: DiscoveredPayload::File(file_path),
+            });
+        }
+    }
+
+    found.sort_by(|left, right| {
+        left.workspace_fallback
+            .cmp(&right.workspace_fallback)
+            .then_with(|| left.session_dir.cmp(&right.session_dir))
+    });
+    found
+}
+
+/// Locates the highest-version DSH session log for `session_id` under `sessions_root`.
+///
+/// Checks BOTH the raw `session_id` directory name and `encode_dsh_session_dir_name(session_id)`
+/// (e.g. `lark-link:dm:oc_1:0` -> `lark-link~003Adm~003Aoc_1~003A0`), skipping unreadable
+/// workspace directories with `continue` (never short-circuiting with `?`).
+pub fn locate_dsh_session_log(sessions_root: &Path, session_id: &str) -> Option<PathBuf> {
+    if !validate_session_id(session_id) {
+        return None;
+    }
+    let trimmed = session_id.trim();
+    let encoded = encode_dsh_session_dir_name(trimmed);
+    let candidate_names: Vec<&str> = if encoded == trimmed {
+        vec![trimmed]
+    } else {
+        vec![trimmed, encoded.as_str()]
+    };
+
+    let workspaces = fs::read_dir(sessions_root).ok()?;
+    let mut best: Option<(PathBuf, u32, i64)> = None;
+
+    for ws_entry in workspaces.flatten() {
+        let is_dir = ws_entry.file_type().map(|k| k.is_dir()).unwrap_or(false);
+        if !is_dir {
+            continue;
+        }
+        let ws_path = ws_entry.path();
+        for name in &candidate_names {
+            let session_dir = ws_path.join(name);
+            if !session_dir.is_dir() {
+                continue;
+            }
+            let Some((file_path, version)) = pick_dsh_log_file(&session_dir) else {
+                continue;
+            };
+            let mtime = fs::metadata(&file_path)
+                .map(|m| mtime_millis(&m))
+                .unwrap_or(0);
+            let is_better = match &best {
+                None => true,
+                Some((_, best_ver, best_mtime)) => {
+                    version > *best_ver || (version == *best_ver && mtime > *best_mtime)
+                }
+            };
+            if is_better {
+                best = Some((file_path, version, mtime));
+            }
+        }
+    }
+
+    best.map(|(path, _, _)| path)
+}
+
+/// Picks the highest-version DSH log file inside `session_dir` (`session.v4.jsonl.zstd` >
+/// `session.v3.jsonl.zstd` > `session.jsonl.zstd`).
+pub fn pick_dsh_log_file(session_dir: &Path) -> Option<(PathBuf, u32)> {
+    let entries = fs::read_dir(session_dir).ok()?;
+    let mut chosen: Option<(PathBuf, u32)> = None;
+    for entry in entries.flatten() {
+        let is_file = entry.file_type().map(|k| k.is_file()).unwrap_or(false);
+        if !is_file {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(version) = log_version(&name) else {
+            continue;
+        };
+        if chosen.as_ref().is_none_or(|(_, best)| version > *best) {
+            chosen = Some((entry.path(), version));
+        }
+    }
+    chosen
+}
+
+fn mtime_millis(metadata: &fs::Metadata) -> i64 {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}
