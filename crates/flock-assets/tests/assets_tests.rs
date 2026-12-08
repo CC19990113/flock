@@ -332,12 +332,32 @@ fn skill_scan_external_symlink_adopt_toggle_zip_import_and_rollback() {
     )
     .unwrap();
 
-    // System .system dir in Codex (must be locked)
+    // System .system dir & empty non-skill dir in Codex (both excluded from discovery; .system remains locked against adopt)
     let codex_sys = sb.paths.canonical_skill_dir("codex").unwrap().join(".system");
     fs::create_dir_all(&codex_sys).unwrap();
+    let codex_empty = sb
+        .paths
+        .canonical_skill_dir("codex")
+        .unwrap()
+        .join("codex-primary-runtime");
+    fs::create_dir_all(&codex_empty).unwrap();
 
     let groups = scan_unmanaged_skills(&sb.paths).unwrap();
-    assert!(groups.iter().find(|g| g.id == ".system").unwrap().locked);
+    assert!(!groups.iter().any(|g| g.id == ".system"));
+    assert!(!groups.iter().any(|g| g.id == "codex-primary-runtime"));
+    assert!(
+        adopt_skill(
+            &sb.paths,
+            AdoptSkillRequest {
+                skill_id: ".system".into(),
+                source_harness: "codex".into(),
+                enabled_peers: BTreeSet::new(),
+                take_over_harnesses: Vec::new(),
+                dry_run: false,
+            }
+        )
+        .is_err()
+    );
     let caveman = groups.iter().find(|g| g.id == "caveman").unwrap();
     assert!(caveman.has_conflict);
     assert_eq!(caveman.instances.len(), 2);
@@ -796,4 +816,85 @@ fn linked_repo_workspace_not_inferred_as_skill_library_and_skips_heavy_dirs() {
     assert_eq!(found.instances[0].file_count, 1);
     assert!(!skills.iter().any(|g| g.id == "other-repo-a"));
     assert!(!skills.iter().any(|g| g.id == "other-repo-b"));
+}
+
+#[test]
+fn filters_host_bound_non_portable_mcps_but_keeps_portable_plugin_mcps() {
+    let sb = Sandbox::new();
+
+    // 1. Antigravity plugins: developer-knowledge requires google_credentials (filtered), gemini-api-docs is public HTTP (kept)
+    let gcloud_plugin = sb
+        .paths
+        .installer
+        .gemini_home
+        .join("config")
+        .join("plugins")
+        .join("google-cloud-developer")
+        .join("mcp_config.json");
+    fs::create_dir_all(gcloud_plugin.parent().unwrap()).unwrap();
+    fs::write(
+        &gcloud_plugin,
+        r#"{
+  "mcpServers": {
+    "developer-knowledge": {
+      "serverUrl": "https://developerknowledge.googleapis.com/mcp",
+      "authProviderType": "google_credentials",
+      "headers": { "X-Goog-Api-Client": "plugin" }
+    }
+  }
+}"#,
+    )
+    .unwrap();
+
+    let gemini_plugin = sb
+        .paths
+        .installer
+        .gemini_home
+        .join("config")
+        .join("plugins")
+        .join("gemini-api")
+        .join("mcp_config.json");
+    fs::create_dir_all(gemini_plugin.parent().unwrap()).unwrap();
+    fs::write(
+        &gemini_plugin,
+        r#"{
+  "mcpServers": {
+    "gemini-api-docs": {
+      "serverUrl": "https://gemini-api-docs-mcp.dev"
+    }
+  }
+}"#,
+    )
+    .unwrap();
+
+    // 2. Codex config: computer-use (relative helper app) & node_repl (ChatGPT.app bundle + host env) filtered; codegraph kept
+    let codex_cfg = sb.paths.installer.codex_config_path();
+    fs::create_dir_all(codex_cfg.parent().unwrap()).unwrap();
+    fs::write(
+        &codex_cfg,
+        r#"[mcp_servers.computer-use]
+command = "./Codex Computer Use.app/Contents/SharedSupport/SkyComputerUseClient.app/Contents/MacOS/SkyComputerUseClient"
+args = ["mcp"]
+cwd = "."
+
+[mcp_servers.node_repl]
+command = "/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl"
+args = []
+
+[mcp_servers.node_repl.env]
+SKY_CUA_SERVICE_PATH = "/tmp/Codex Computer Use.app"
+
+[mcp_servers.codegraph]
+command = "codegraph"
+args = ["serve", "--mcp"]
+"#,
+    )
+    .unwrap();
+
+    let groups = scan_unmanaged_mcps(&sb.paths).unwrap();
+    assert!(groups.iter().any(|g| g.id == "gemini-api-docs"));
+    assert!(groups.iter().any(|g| g.id == "codegraph"));
+    assert!(!groups.iter().any(|g| g.id == "developer-knowledge"));
+    assert!(!groups.iter().any(|g| g.id == "computer-use"));
+    assert!(!groups.iter().any(|g| g.id == "node_repl"));
 }

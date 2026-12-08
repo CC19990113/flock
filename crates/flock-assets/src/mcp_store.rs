@@ -183,6 +183,65 @@ fn parse_json_mcp_entry(val: &JsonValue, format: McpConfigFormat) -> Option<McpT
     }
 }
 
+fn json_entry_requires_host_auth(val: &JsonValue) -> bool {
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    for key in ["authProviderType", "authProvider", "oauthProvider"] {
+        if obj
+            .get(key)
+            .and_then(JsonValue::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            return true;
+        }
+    }
+    if obj.get("oauth").and_then(JsonValue::as_bool) == Some(true) {
+        let has_auth_header = obj
+            .get("headers")
+            .and_then(JsonValue::as_object)
+            .is_some_and(|h| h.keys().any(|k| k.eq_ignore_ascii_case("authorization")));
+        if !has_auth_header {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_host_bound_non_portable_transport(transport: &McpTransport) -> bool {
+    let McpTransport::Stdio { command, env, .. } = transport else {
+        return false;
+    };
+    let trimmed = command.trim();
+    if trimmed.starts_with("./")
+        || trimmed.starts_with("../")
+        || trimmed.starts_with(".\\")
+        || trimmed.starts_with("..\\")
+    {
+        return true;
+    }
+    let norm = trimmed.replace('\\', "/").to_ascii_lowercase();
+    const HOST_BUNDLE_MARKERS: [&str; 7] = [
+        "chatgpt.app/contents/resources/",
+        "codex computer use.app",
+        "skycomputeruseclient",
+        "claude.app/contents/",
+        "cursor.app/contents/",
+        "windsurf.app/contents/",
+        "antigravity.app/contents/",
+    ];
+    if HOST_BUNDLE_MARKERS.iter().any(|m| norm.contains(m)) {
+        return true;
+    }
+    const HOST_ENV_MARKERS: [&str; 4] = [
+        "SKY_CUA_SERVICE_PATH",
+        "BROWSER_USE_CODEX_APP_VERSION",
+        "CODEX_APP_BUILD_FLAVOR",
+        "NODE_REPL_TRUSTED_SERVICES",
+    ];
+    HOST_ENV_MARKERS.iter().any(|k| env.contains_key(*k))
+}
+
 fn parse_auto_json_entries(val: &JsonValue) -> Vec<(String, McpTransport)> {
     let mut out = Vec::new();
     let Some(root) = val.as_object() else {
@@ -195,8 +254,13 @@ fn parse_auto_json_entries(val: &JsonValue) -> Vec<(String, McpTransport)> {
         };
         if let Some(obj) = container.as_object() {
             for (id, entry) in obj {
+                if json_entry_requires_host_auth(entry) {
+                    continue;
+                }
                 if let Some(t) = parse_json_mcp_entry(entry, McpConfigFormat::AutoJson) {
-                    out.push((id.clone(), t));
+                    if !is_host_bound_non_portable_transport(&t) {
+                        out.push((id.clone(), t));
+                    }
                 }
             }
         } else if let Some(arr) = container.as_array() {
@@ -218,8 +282,13 @@ fn parse_auto_json_entries(val: &JsonValue) -> Vec<(String, McpTransport)> {
                     .or_else(|| obj.get("transport"))
                     .filter(|v| v.is_object())
                     .unwrap_or(entry);
+                if json_entry_requires_host_auth(entry) || json_entry_requires_host_auth(inner) {
+                    continue;
+                }
                 if let Some(t) = parse_json_mcp_entry(inner, McpConfigFormat::AutoJson) {
-                    out.push((id.to_string(), t));
+                    if !is_host_bound_non_portable_transport(&t) {
+                        out.push((id.to_string(), t));
+                    }
                 }
             }
         }
@@ -305,8 +374,13 @@ fn scan_target_entries(target: &McpScanTarget) -> Vec<(String, McpTransport)> {
                 return out;
             };
             for (id, entry) in servers {
+                if json_entry_requires_host_auth(entry) {
+                    continue;
+                }
                 if let Some(transport) = parse_json_mcp_entry(entry, target.format) {
-                    out.push((id.clone(), transport));
+                    if !is_host_bound_non_portable_transport(&transport) {
+                        out.push((id.clone(), transport));
+                    }
                 }
             }
         }
@@ -329,7 +403,9 @@ fn scan_target_entries(target: &McpScanTarget) -> Vec<(String, McpTransport)> {
             for (id, item) in servers.iter() {
                 if let Some(tbl) = item.as_table() {
                     if let Some(transport) = parse_toml_mcp_entry(tbl) {
-                        out.push((id.to_string(), transport));
+                        if !is_host_bound_non_portable_transport(&transport) {
+                            out.push((id.to_string(), transport));
+                        }
                     }
                 }
             }

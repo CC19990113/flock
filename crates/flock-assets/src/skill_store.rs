@@ -263,15 +263,14 @@ pub fn scan_unmanaged_skills(paths: &AssetPaths) -> Result<Vec<DiscoveredSkillGr
         if !target.skills_dir.is_dir() {
             continue;
         }
-        let is_external_source =
-            target.harness.starts_with("external:") || target.harness.starts_with("custom:");
-        let is_external_readonly = !target.takeover_supported && is_external_source;
+        let is_external_readonly = !target.takeover_supported
+            && (target.harness.starts_with("external:") || target.harness.starts_with("custom:"));
         let Ok(entries) = fs::read_dir(&target.skills_dir) else {
             continue;
         };
         for entry in entries.flatten() {
             let id = entry.file_name().to_string_lossy().to_string();
-            if id == ".DS_Store" {
+            if id.starts_with('.') {
                 continue;
             }
             let path = entry.path();
@@ -292,7 +291,7 @@ pub fn scan_unmanaged_skills(paths: &AssetPaths) -> Result<Vec<DiscoveredSkillGr
                 continue;
             }
 
-            if is_external_source && path.is_dir() && !path.join("SKILL.md").is_file() {
+            if path.is_dir() && !path.join("SKILL.md").is_file() {
                 continue;
             }
 
