@@ -17,7 +17,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { api, formatDateTime } from "../api";
-import { getHarnessMeta, getHarnessShortLabel } from "../harnesses";
+import { getHarnessMeta } from "../harnesses";
 import { fmt } from "../i18n";
 import { usePreferences } from "../PreferencesContext";
 import {
@@ -33,7 +33,6 @@ import {
   inferPeersFromHarnesses,
   isExternalSourceHarness,
   PeerToggleMatrix,
-  toAssetPeerId,
   togglePeerInList,
 } from "./AssetMatrixShared";
 import { PeerAvatar } from "./PeerAvatar";
@@ -1267,7 +1266,6 @@ export const SkillsView: React.FC<SkillsViewProps> = ({
                   {adoptGroup.instances.map((inst) => {
                     const supported = inst.takeover_supported && !inst.locked;
                     const checked = adoptTakeOverHarnesses.includes(inst.harness);
-                    const peerId = toAssetPeerId(inst.harness);
                     return (
                       <label
                         key={`takeover-${inst.harness}-${inst.path}`}
@@ -1289,7 +1287,7 @@ export const SkillsView: React.FC<SkillsViewProps> = ({
                             }}
                           />
                           <span style={{ fontWeight: 600 }}>
-                            {getHarnessShortLabel(t, peerId ?? inst.harness) || inst.harness}
+                            {formatSourceHarnessLabel(t, inst.harness)}
                           </span>
                         </div>
                         {!inst.takeover_supported && (
