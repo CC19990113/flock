@@ -93,8 +93,11 @@ mkdir -p "${RESOURCES_ADAPTERS}/antigravity-flock" "${RESOURCES_ADAPTERS}/dsh-pl
 
 cp "${REPO_ROOT}/adapters/antigravity-flock/plugin.json" "${RESOURCES_ADAPTERS}/antigravity-flock/"
 cp "${REPO_ROOT}/adapters/antigravity-flock/mcp_config.json" "${RESOURCES_ADAPTERS}/antigravity-flock/"
+cp "${REPO_ROOT}/adapters/antigravity-flock/hooks.json" "${RESOURCES_ADAPTERS}/antigravity-flock/"
 cp -R "${REPO_ROOT}/adapters/antigravity-flock/assets" "${RESOURCES_ADAPTERS}/antigravity-flock/"
 cp -R "${REPO_ROOT}/adapters/antigravity-flock/rules" "${RESOURCES_ADAPTERS}/antigravity-flock/"
+cp -R "${REPO_ROOT}/adapters/antigravity-flock/scripts" "${RESOURCES_ADAPTERS}/antigravity-flock/"
+chmod +x "${RESOURCES_ADAPTERS}/antigravity-flock/scripts/flock-hook.mjs"
 cp -R "${REPO_ROOT}/adapters/antigravity-flock/skills" "${RESOURCES_ADAPTERS}/antigravity-flock/"
 
 cp "${REPO_ROOT}/adapters/dsh-plugin-flock/package.json" "${RESOURCES_ADAPTERS}/dsh-plugin-flock/"

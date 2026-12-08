@@ -46,8 +46,10 @@ jobs:
 
           Copy-Item "adapters/antigravity-flock/plugin.json" "$resDir/adapters/antigravity-flock/"
           Copy-Item "adapters/antigravity-flock/mcp_config.json" "$resDir/adapters/antigravity-flock/"
+          Copy-Item "adapters/antigravity-flock/hooks.json" "$resDir/adapters/antigravity-flock/"
           Copy-Item -Recurse "adapters/antigravity-flock/assets" "$resDir/adapters/antigravity-flock/assets"
           Copy-Item -Recurse "adapters/antigravity-flock/rules" "$resDir/adapters/antigravity-flock/rules"
+          Copy-Item -Recurse "adapters/antigravity-flock/scripts" "$resDir/adapters/antigravity-flock/scripts"
           Copy-Item -Recurse "adapters/antigravity-flock/skills" "$resDir/adapters/antigravity-flock/skills"
 
           Copy-Item "adapters/dsh-plugin-flock/package.json" "$resDir/adapters/dsh-plugin-flock/"
