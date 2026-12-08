@@ -605,7 +605,7 @@ const EN_MESSAGES: Messages = {
       sessiongraph: {
         nav: "Session History",
         title: "Cross-Harness History",
-        subtitle: "Chinese bigram & BM25 search across DSH, Codex, Antigravity, Claude & Flock rooms",
+        subtitle: "Chinese bigram & BM25 search across DSH, Codex, Antigravity, Claude Code, OpenCode, Gemini CLI & Flock Rooms",
       },
       roster: {
         nav: "Roster & Profiles",
@@ -961,7 +961,7 @@ const EN_MESSAGES: Messages = {
     truncatedNote: "Showing top matches",
     emptyPromptTitle: "Search across all your AI harness histories",
     emptyPromptDesc:
-      "Find past discussions, tool calls, and decisions across DSH, Codex, Antigravity, Claude Code, and Flock rooms.",
+      "Find past discussions, tool calls, and decisions across DSH, Codex, Antigravity, Claude Code, OpenCode, Gemini CLI, and Flock Rooms.",
     noResults: "No matching entries found for \"{query}\".",
     untitledSession: "Untitled session",
     setupSourcesBtn: "Setup & Sync Sources",
@@ -973,7 +973,7 @@ const EN_MESSAGES: Messages = {
     subtitle: "Index local AI harness histories into Flock's isolated search graph",
     discoveringTitle: "Scanning Local AI Harnesses...",
     discoveringDesc:
-      "Inspecting DSH, Codex, Antigravity, Claude Code, and Flock Rooms read-only without modifying any source files.",
+      "Inspecting DSH, Codex, Antigravity, Claude Code, OpenCode, Gemini CLI, and Flock Rooms read-only without modifying any source files.",
     selectTitle: "Choose History Sources to Index",
     selectDesc:
       "Checked sources will be indexed into ~/.config/flock/sessiongraph.db. You can reconfigure anytime.",
@@ -1390,7 +1390,7 @@ const ZH_MESSAGES: Messages = {
       sessiongraph: {
         nav: "跨端历史检索",
         title: "跨端历史检索",
-        subtitle: "支持中文二元组与 BM25 排序的 DSH、Codex、Antigravity、Claude 与 Flock 房间检索",
+        subtitle: "支持中文二元组与 BM25 排序的 DSH、Codex、Antigravity、Claude Code、OpenCode、Gemini CLI 与 Flock 房间检索",
       },
       roster: {
         nav: "节点名录",
@@ -1742,7 +1742,7 @@ const ZH_MESSAGES: Messages = {
     truncatedNote: "仅显示前排匹配结果",
     emptyPromptTitle: "统一检索跨端 AI 协作历史",
     emptyPromptDesc:
-      "在 DSH、Codex、Antigravity、Claude Code 与 Flock 房间历史中检索过往讨论、工具调用与决策。",
+      "在 DSH、Codex、Antigravity、Claude Code、OpenCode、Gemini CLI 与 Flock 房间历史中检索过往讨论、工具调用与决策。",
     noResults: "未找到与「{query}」匹配的记录。",
     untitledSession: "未命名会话",
     setupSourcesBtn: "配置同步源",
@@ -1754,7 +1754,7 @@ const ZH_MESSAGES: Messages = {
     subtitle: "将本机多端 AI 协作历史只读索引至 Flock 独立检索图谱",
     discoveringTitle: "正在扫描本机 AI 协作历史...",
     discoveringDesc:
-      "正在只读扫描 DSH、Codex、Antigravity、Claude Code 与 Flock 房间目录，绝不修改任何源端文件。",
+      "正在只读扫描 DSH、Codex、Antigravity、Claude Code、OpenCode、Gemini CLI 与 Flock 房间目录，绝不修改任何源端文件。",
     selectTitle: "选择要索引的历史来源",
     selectDesc:
       "选中的来源将被索引至 ~/.config/flock/sessiongraph.db，之后可随时重新配置。",

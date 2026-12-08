@@ -1455,6 +1455,7 @@ export const App: React.FC = () => {
             {activeTab === "roster" && (
               <RosterView
                 peers={visiblePeers}
+                harnesses={harnesses}
                 onSavePeer={handleSavePeer}
                 onDeletePeer={handleDeletePeer}
                 peerAvatars={peerAvatars}

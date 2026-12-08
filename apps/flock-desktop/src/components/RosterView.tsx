@@ -1,6 +1,7 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Plus, Save, Shield, Trash2, Users } from "lucide-react";
 import { toast } from "sonner";
+import { api } from "../api";
 import { usePreferences } from "../PreferencesContext";
 import {
   getHarnessLabel,
@@ -15,6 +16,7 @@ import { ConfirmDialog } from "./ui/AlertDialog";
 import { UiSwitch } from "./ui/Switch";
 import type {
   DispatchPreference,
+  HarnessDetection,
   HarnessKind,
   PeerProfile,
   PeerStatusSummary,
@@ -22,6 +24,7 @@ import type {
 
 interface RosterViewProps {
   peers: PeerStatusSummary[];
+  harnesses?: HarnessDetection[];
   onSavePeer: (peer: PeerProfile) => Promise<void>;
   onDeletePeer: (id: string) => Promise<void>;
   peerAvatars?: Record<string, string>;
@@ -48,6 +51,7 @@ const DEFAULT_NEW_PEER: PeerProfile = {
 
 export const RosterView: React.FC<RosterViewProps> = ({
   peers,
+  harnesses,
   onSavePeer,
   onDeletePeer,
   peerAvatars,
@@ -60,6 +64,53 @@ export const RosterView: React.FC<RosterViewProps> = ({
   const [allowedCallers, setAllowedCallers] = useState<string[]>([]);
   const [saving, setSaving] = useState(false);
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
+  const [fetchedHarnesses, setFetchedHarnesses] = useState<HarnessDetection[]>([]);
+  const fallbackFetchedRef = useRef(false);
+
+  useEffect(() => {
+    if (harnesses && harnesses.length > 0) return;
+    if (fallbackFetchedRef.current) return;
+    fallbackFetchedRef.current = true;
+    let cancelled = false;
+    void api
+      .listHarnesses()
+      .then((list) => {
+        if (!cancelled) setFetchedHarnesses(list);
+      })
+      .catch(() => {
+        // Fallback silently when daemon is unavailable
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [harnesses]);
+
+  const effectiveHarnesses =
+    harnesses && harnesses.length > 0 ? harnesses : fetchedHarnesses;
+
+  const harnessCapabilitiesByKind = useMemo(() => {
+    const map = new Map<
+      HarnessKind,
+      { supportsGui: boolean; supportsCli: boolean }
+    >();
+    for (const h of effectiveHarnesses) {
+      map.set(getHarnessMeta(h.id).kind, {
+        supportsGui: Boolean(h.supports_gui),
+        supportsCli: Boolean(h.supports_cli),
+      });
+    }
+    return map;
+  }, [effectiveHarnesses]);
+
+  const draftSupportsDualMode = useMemo(() => {
+    if (!draft) return false;
+    const cap = harnessCapabilitiesByKind.get(draft.harness_kind);
+    if (cap) {
+      return cap.supportsGui && cap.supportsCli;
+    }
+    const pref = draft.permissions.dispatch_preference;
+    return pref === "app_only" || pref === "cli_only";
+  }, [draft, harnessCapabilitiesByKind]);
 
   const resolveAvatarUrl = (peerId: string, kind: HarnessKind) => {
     if (!peerAvatars) return undefined;
@@ -564,7 +615,7 @@ export const RosterView: React.FC<RosterViewProps> = ({
                   />
                 </label>
 
-                {draft.harness_kind === "antigravity" && (
+                {draftSupportsDualMode && (
                   <div className="field full">
                     <span className="field-label">{t.harnesses.dispatchModeLabel}</span>
                     <SelectDropdown
