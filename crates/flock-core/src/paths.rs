@@ -443,12 +443,44 @@ fn canonicalize_best_effort(path: &Path) -> PathBuf {
     if let Ok(canon) = std::fs::canonicalize(path) {
         return canon;
     }
-    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
-        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
-            return canon_parent.join(name);
+    let mut current = lexical_normalize_path(path);
+    for _ in 0..8 {
+        if let Ok(canon) = std::fs::canonicalize(&current) {
+            return canon;
         }
+        if let Ok(target) = std::fs::read_link(&current) {
+            let resolved = if target.is_absolute() {
+                target
+            } else if let Some(parent) = current.parent() {
+                parent.join(target)
+            } else {
+                target
+            };
+            current = lexical_normalize_path(&resolved);
+            continue;
+        }
+        break;
     }
-    lexical_normalize_path(path)
+    let mut tail = Vec::new();
+    let mut cur = current.as_path();
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            let mut out = canon_parent;
+            for seg in tail.into_iter().rev() {
+                out.push(seg);
+            }
+            return out;
+        }
+        cur = parent;
+    }
+    current
 }
 
 fn normalized_cmp_key(path: &Path, case_insensitive: bool) -> String {
@@ -516,6 +548,125 @@ pub fn is_forbidden_config_path_with_roots(
 /// (normalized case-insensitively on Windows and macOS).
 pub fn is_forbidden_config_path(path: &Path) -> bool {
     is_forbidden_config_path_with_roots(path, &user_home_dir(), &gemini_home())
+}
+
+fn is_macos_app_bundle_segment(seg: &str) -> bool {
+    let bytes = seg.as_bytes();
+    bytes.len() > 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".app")
+}
+
+fn path_touches_macos_app_bundle(norm_key: &str) -> bool {
+    norm_key.split('/').any(is_macos_app_bundle_segment)
+}
+
+fn candidate_matches_profile_cordis_yml(candidate_key: &str, profiles_key: &str) -> bool {
+    let Some(rest) = candidate_key.strip_prefix(profiles_key) else {
+        return false;
+    };
+    let Some(rest) = rest.strip_prefix('/') else {
+        return false;
+    };
+    let Some((profile, file)) = rest.split_once('/') else {
+        return false;
+    };
+    !profile.is_empty() && !file.contains('/') && file.eq_ignore_ascii_case("cordis.yml")
+}
+
+fn is_forbidden_write_path_impl(
+    path: &Path,
+    home_dir: &Path,
+    gemini_home_dir: &Path,
+    dsh_home_dir: &Path,
+    case_insensitive: bool,
+) -> bool {
+    // 1. `~/.gemini/config/config.json` and `$GEMINI_HOME/config/config.json`
+    if is_forbidden_config_path_impl(path, home_dir, gemini_home_dir, case_insensitive) {
+        return true;
+    }
+
+    let candidate_lex = normalized_cmp_key(path, case_insensitive);
+    let candidate_canon = normalized_cmp_key(&canonicalize_best_effort(path), case_insensitive);
+
+    // 2. Any path inside (or targeting) a macOS `.app/` bundle (e.g. `*.app/Contents/...`)
+    if path_touches_macos_app_bundle(&candidate_lex)
+        || path_touches_macos_app_bundle(&candidate_canon)
+    {
+        return true;
+    }
+
+    let dsh_roots = [home_dir.join(".dsh"), dsh_home_dir.to_path_buf()];
+
+    // 3. `$DSH_HOME/sessiongraph/index.db` (and SQLite WAL/SHM/journal sidecars)
+    for dsh_root in &dsh_roots {
+        let sg_dir = dsh_root.join("sessiongraph");
+        for file_name in [
+            "index.db",
+            "index.db-wal",
+            "index.db-shm",
+            "index.db-journal",
+        ] {
+            let target = sg_dir.join(file_name);
+            let target_lex = normalized_cmp_key(&target, case_insensitive);
+            if candidate_lex == target_lex || candidate_canon == target_lex {
+                return true;
+            }
+            let target_canon =
+                normalized_cmp_key(&canonicalize_best_effort(&target), case_insensitive);
+            if candidate_lex == target_canon || candidate_canon == target_canon {
+                return true;
+            }
+        }
+    }
+
+    // 4. `$DSH_HOME/profiles/*/cordis.yml` (user root cordis file; `cordis.patch.yml` is
+    //    permitted here and guarded separately by the installer's fenced guard and asset redlines)
+    for dsh_root in &dsh_roots {
+        let profiles_dir = dsh_root.join("profiles");
+        let profiles_lex = normalized_cmp_key(&profiles_dir, case_insensitive);
+        if candidate_matches_profile_cordis_yml(&candidate_lex, &profiles_lex)
+            || candidate_matches_profile_cordis_yml(&candidate_canon, &profiles_lex)
+        {
+            return true;
+        }
+        let profiles_canon =
+            normalized_cmp_key(&canonicalize_best_effort(&profiles_dir), case_insensitive);
+        if candidate_matches_profile_cordis_yml(&candidate_lex, &profiles_canon)
+            || candidate_matches_profile_cordis_yml(&candidate_canon, &profiles_canon)
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Hard Zero-Interference Redline write-path check against explicit
+/// `(home_dir, gemini_home, dsh_home)` roots.
+///
+/// Strictly blocks:
+/// - `~/.gemini/config/config.json` and `$GEMINI_HOME/config/config.json`
+/// - Any path inside a macOS `.app/` bundle (e.g. `*.app/Contents/...`)
+/// - `$DSH_HOME/sessiongraph/index.db` (plus `-wal`, `-shm`, `-journal` sidecars)
+/// - `$DSH_HOME/profiles/*/cordis.yml` (user root Cordis file; does not match `cordis.patch.yml`)
+pub fn is_forbidden_write_path_with_roots(
+    path: &Path,
+    home_dir: &Path,
+    gemini_home: &Path,
+    dsh_home: &Path,
+) -> bool {
+    is_forbidden_write_path_impl(
+        path,
+        home_dir,
+        gemini_home,
+        dsh_home,
+        cfg!(any(windows, target_os = "macos")),
+    )
+}
+
+/// Hard Zero-Interference Redline write-path check using environment-derived roots
+/// (`user_home_dir()`, `gemini_home()`, `dsh_home()`).
+pub fn is_forbidden_write_path(path: &Path) -> bool {
+    is_forbidden_write_path_with_roots(path, &user_home_dir(), &gemini_home(), &dsh_home())
 }
 
 /// Returns `$FLOCK_ADDR` or `127.0.0.1:47200`.
@@ -933,5 +1084,197 @@ mod tests {
                 .join("config")
                 .join("config.json")
         ));
+    }
+
+    #[test]
+    fn test_is_forbidden_write_path_redlines() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let custom_gemini = tmp.path().join("custom-gemini");
+        let custom_dsh = tmp.path().join("custom-dsh");
+        std::fs::create_dir_all(home.join(".gemini").join("config")).unwrap();
+        std::fs::create_dir_all(custom_gemini.join("config")).unwrap();
+        std::fs::create_dir_all(home.join(".dsh").join("sessiongraph")).unwrap();
+        std::fs::create_dir_all(home.join(".dsh").join("profiles").join("desktop")).unwrap();
+        std::fs::create_dir_all(custom_dsh.join("sessiongraph")).unwrap();
+        std::fs::create_dir_all(custom_dsh.join("profiles").join("desktop")).unwrap();
+        std::fs::create_dir_all(custom_dsh.join("profiles").join("headless")).unwrap();
+
+        // 1. Forbidden ~/.gemini/config/config.json and $GEMINI_HOME/config/config.json
+        assert!(is_forbidden_write_path_with_roots(
+            &home.join(".gemini").join("config").join("config.json"),
+            &home,
+            &custom_gemini,
+            &custom_dsh,
+        ));
+        assert!(is_forbidden_write_path_with_roots(
+            &custom_gemini.join("config").join("config.json"),
+            &home,
+            &custom_gemini,
+            &custom_dsh,
+        ));
+
+        // 2. macOS .app bundles
+        assert!(is_forbidden_write_path_with_roots(
+            Path::new("/Applications/DeepSeek Harness.app/Contents/Info.plist"),
+            &home,
+            &custom_gemini,
+            &custom_dsh,
+        ));
+        assert!(is_forbidden_write_path_with_roots(
+            &tmp.path()
+                .join("DeepSeek Harness.app")
+                .join("Contents")
+                .join("Resources")
+                .join("app.asar"),
+            &home,
+            &custom_gemini,
+            &custom_dsh,
+        ));
+        assert!(is_forbidden_write_path_with_roots(
+            &tmp.path().join("Antigravity.APP").join("Contents").join("MacOS"),
+            &home,
+            &custom_gemini,
+            &custom_dsh,
+        ));
+        assert!(is_forbidden_write_path_with_roots(
+            Path::new("/Applications/DeepSeek Harness.app"),
+            &home,
+            &custom_gemini,
+            &custom_dsh,
+        ));
+
+        // 3. $DSH_HOME/sessiongraph/index.db and -wal / -shm / -journal (both home/.dsh and custom_dsh)
+        for root in [home.join(".dsh"), custom_dsh.clone()] {
+            for fname in ["index.db", "index.db-wal", "index.db-shm", "index.db-journal"] {
+                assert!(
+                    is_forbidden_write_path_with_roots(
+                        &root.join("sessiongraph").join(fname),
+                        &home,
+                        &custom_gemini,
+                        &custom_dsh,
+                    ),
+                    "expected {fname} under {} to be forbidden",
+                    root.display()
+                );
+            }
+        }
+        // Traversal into DSH sessiongraph/index.db
+        assert!(is_forbidden_write_path_with_roots(
+            &custom_dsh
+                .join("sessions")
+                .join("..")
+                .join("sessiongraph")
+                .join("index.db"),
+            &home,
+            &custom_gemini,
+            &custom_dsh,
+        ));
+
+        // 4. $DSH_HOME/profiles/*/cordis.yml
+        assert!(is_forbidden_write_path_with_roots(
+            &home
+                .join(".dsh")
+                .join("profiles")
+                .join("desktop")
+                .join("cordis.yml"),
+            &home,
+            &custom_gemini,
+            &custom_dsh,
+        ));
+        assert!(is_forbidden_write_path_with_roots(
+            &custom_dsh
+                .join("profiles")
+                .join("headless")
+                .join("cordis.yml"),
+            &home,
+            &custom_gemini,
+            &custom_dsh,
+        ));
+        assert!(is_forbidden_write_path_impl(
+            &custom_dsh
+                .join("profiles")
+                .join("desktop")
+                .join("CORDIS.YML"),
+            &home,
+            &custom_gemini,
+            &custom_dsh,
+            true,
+        ));
+
+        // Symlink pointing to forbidden targets must also be blocked
+        #[cfg(unix)]
+        {
+            let real_cordis = custom_dsh
+                .join("profiles")
+                .join("desktop")
+                .join("cordis.yml");
+            std::fs::write(&real_cordis, b"[]\n").unwrap();
+            let link_cordis = tmp.path().join("sneaky-cordis.yml");
+            std::os::unix::fs::symlink(&real_cordis, &link_cordis).unwrap();
+            assert!(is_forbidden_write_path_with_roots(
+                &link_cordis,
+                &home,
+                &custom_gemini,
+                &custom_dsh,
+            ));
+
+            let real_app = tmp.path().join("Fake.app");
+            std::fs::create_dir_all(real_app.join("Contents")).unwrap();
+            let link_app = tmp.path().join("sneaky-app-link");
+            std::os::unix::fs::symlink(&real_app, &link_app).unwrap();
+            assert!(is_forbidden_write_path_with_roots(
+                &link_app.join("Contents").join("Resources").join("new.txt"),
+                &home,
+                &custom_gemini,
+                &custom_dsh,
+            ));
+        }
+
+        // Allowed paths must NOT be blocked
+        assert!(!is_forbidden_write_path_with_roots(
+            &custom_dsh
+                .join("profiles")
+                .join("desktop")
+                .join("cordis.patch.yml"),
+            &home,
+            &custom_gemini,
+            &custom_dsh,
+        ));
+        assert!(!is_forbidden_write_path_with_roots(
+            &home.join(".config").join("flock").join("sessiongraph.db"),
+            &home,
+            &custom_gemini,
+            &custom_dsh,
+        ));
+        assert!(!is_forbidden_write_path_with_roots(
+            &custom_dsh.join("mcp.json"),
+            &home,
+            &custom_gemini,
+            &custom_dsh,
+        ));
+        assert!(!is_forbidden_write_path_with_roots(
+            &custom_dsh.join("skills"),
+            &home,
+            &custom_gemini,
+            &custom_dsh,
+        ));
+        assert!(!is_forbidden_write_path_with_roots(
+            &home.join(".app").join("settings.json"),
+            &home,
+            &custom_gemini,
+            &custom_dsh,
+        ));
+
+        // Env-backed helper blocks default ~/.dsh/sessiongraph/index.db and .app bundle
+        assert!(is_forbidden_write_path(
+            &user_home_dir()
+                .join(".dsh")
+                .join("sessiongraph")
+                .join("index.db")
+        ));
+        assert!(is_forbidden_write_path(Path::new(
+            "/Applications/DeepSeek Harness.app/Contents/Resources/app.asar"
+        )));
     }
 }

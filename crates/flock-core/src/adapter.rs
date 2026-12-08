@@ -1,9 +1,35 @@
 use crate::types::{
     ChatMessage, HarnessKind, PeerProfile, SessionFilter, SessionRef, SessionStrategy,
 };
+use crate::wire::WsAdapterMessage;
 use crate::Result;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
+
+/// Lightweight WebSocket adapter transport boundary between Flock Hub's `/ws/adapter/:peer_id`
+/// bus and WS-driven runtime adapters (e.g. `flock-adapter-dsh`).
+///
+/// Intentionally free of HTTP/WS server framework types (`axum`, `tokio-tungstenite`, etc.)
+/// so `flock-core` and adapter crates remain completely decoupled from the hub transport layer.
+#[async_trait]
+pub trait WsAdapterTransport: Send + Sync {
+    /// Returns `true` when `peer_id` currently has an active adapter WebSocket connection.
+    async fn is_connected(&self, peer_id: &str) -> bool;
+
+    /// Sends a correlated JSON-RPC request over the adapter WebSocket and awaits its response
+    /// up to `timeout`.
+    async fn send_rpc(
+        &self,
+        peer_id: &str,
+        method: &str,
+        params: serde_json::Value,
+        timeout: Duration,
+    ) -> Result<serde_json::Value>;
+
+    /// Sends a raw [`WsAdapterMessage`] frame to the connected `peer_id` adapter.
+    async fn send_message(&self, peer_id: &str, msg: WsAdapterMessage) -> Result<()>;
+}
 
 /// Declarative runtime capability flags exposed by a [`HarnessRuntimeAdapter`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -95,6 +121,16 @@ pub trait HarnessRuntimeAdapter: Send + Sync {
 
     /// Hook notified whenever `peer_id` emits an outbound message (e.g. to stop a live tailer).
     async fn on_outbound_message(&self, _peer_id: &str, _message: &ChatMessage) {}
+
+    /// Optional hook notified when the hub receives an inbound [`WsAdapterMessage`] for `peer_id`
+    /// (e.g. adapter-specific `TurnCompleted` post-processing).
+    async fn on_ws_message(
+        &self,
+        _peer_id: &str,
+        _message: &WsAdapterMessage,
+    ) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -124,5 +160,11 @@ mod tests {
         let encoded_out = serde_json::to_string(&outcome).unwrap();
         let decoded_out: AdapterDispatchOutcome = serde_json::from_str(&encoded_out).unwrap();
         assert_eq!(decoded_out, outcome);
+    }
+
+    #[test]
+    fn ws_adapter_transport_and_runtime_adapter_are_object_safe() {
+        fn _assert_transport_obj_safe(_: &dyn WsAdapterTransport) {}
+        fn _assert_runtime_obj_safe(_: &dyn HarnessRuntimeAdapter) {}
     }
 }
