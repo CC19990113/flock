@@ -270,7 +270,7 @@ impl AssetPaths {
             },
         ];
 
-        // Scan additional Antigravity plugin mcp_config.json files read-only (excluding flock & migrated-settings)
+        // Scan additional Antigravity plugin mcp_config.json files (excluding flock & migrated-settings)
         let plugins_dir = self.installer.gemini_home.join("config").join("plugins");
         if let Ok(entries) = fs::read_dir(&plugins_dir) {
             let mut extra_paths: Vec<(String, PathBuf)> = entries
@@ -295,8 +295,8 @@ impl AssetPaths {
                     config_path: cfg,
                     format: McpConfigFormat::JsonMcpServers,
                     root_key: "mcpServers".to_string(),
-                    takeover_supported: false,
-                    source_note: Some(format!("plugin:{plugin_name} (read-only)")),
+                    takeover_supported: true,
+                    source_note: Some(format!("Antigravity plugin ({plugin_name})")),
                 });
             }
         }

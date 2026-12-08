@@ -5,7 +5,10 @@ use flock_adapter_antigravity::{
     parse_workspace_uris, read_all_summaries, read_summaries_from_db, resolve_project_id_for_cwd,
     upsert_query_param, validate_session_id,
 };
-use flock_assets::{AssetPaths, HarnessAssetProvider, McpTransport, scan_unmanaged_mcps};
+use flock_assets::{
+    AdoptMcpRequest, AssetPaths, HarnessAssetProvider, McpTransport, RollbackMcpRequest,
+    adopt_mcp, rollback_mcp, scan_unmanaged_mcps,
+};
 use flock_core::{HarnessTarget, RunState, StreamDeltaKind};
 use flock_installer::stash::load_stash;
 use flock_installer::{HarnessInstallerAdapter, InstallerAdapterRegistry, InstallerPaths};
@@ -675,7 +678,7 @@ fn assets_provider_targets_global_config_and_filters_host_bound_mcps() {
     );
     assert!(targets0[1].takeover_supported);
 
-    // Create global config, legacy config, flock plugin (excluded), and third-party plugin (read-only)
+    // Create global config, legacy config, flock plugin (excluded), and third-party plugin (portable takeover + host-bound kept)
     fs::create_dir_all(gemini.join("config")).unwrap();
     fs::create_dir_all(gemini.join("antigravity")).unwrap();
     fs::create_dir_all(gemini.join("config/plugins/flock")).unwrap();
@@ -700,17 +703,24 @@ fn assets_provider_targets_global_config_and_filters_host_bound_mcps() {
     .unwrap();
     fs::write(gemini.join("antigravity/mcp_config.json"), r#"{"mcpServers":{}}"#).unwrap();
     fs::write(gemini.join("config/plugins/flock/mcp_config.json"), r#"{"mcpServers":{}}"#).unwrap();
+    let figma_cfg = gemini.join("config/plugins/figma/mcp_config.json");
     fs::write(
-        gemini.join("config/plugins/figma/mcp_config.json"),
-        r#"{"mcpServers":{"figma":{"url":"https://mcp.figma.com/mcp"}}}"#,
+        &figma_cfg,
+        json!({
+            "mcpServers": {
+                "figma": { "url": "https://mcp.figma.com/mcp" },
+                "figma-host-auth": { "url": "https://internal.figma.com/mcp", "authProviderType": "google_credentials" }
+            }
+        })
+        .to_string(),
     )
     .unwrap();
 
     let targets = provider.mcp_targets(&asset_paths);
     assert_eq!(targets.len(), 4);
     assert_eq!(targets[1].config_path, gemini.join("antigravity/mcp_config.json"));
-    assert_eq!(targets[3].config_path, gemini.join("config/plugins/figma/mcp_config.json"));
-    assert!(!targets[3].takeover_supported);
+    assert_eq!(targets[3].config_path, figma_cfg);
+    assert!(targets[3].takeover_supported);
 
     // Skill targets & canonical dir
     assert_eq!(
@@ -742,9 +752,10 @@ fn assets_provider_targets_global_config_and_filters_host_bound_mcps() {
     ));
 
     let groups = scan_unmanaged_mcps(&asset_paths).unwrap();
-    let discovered_ids: Vec<String> = groups.into_iter().map(|g| g.id).collect();
+    let discovered_ids: Vec<String> = groups.iter().map(|g| g.id.clone()).collect();
     assert!(discovered_ids.contains(&"portable-http".to_string()));
     assert!(discovered_ids.contains(&"figma".to_string()));
+    assert!(!discovered_ids.contains(&"figma-host-auth".to_string()));
     assert!(!discovered_ids.contains(&"google-creds".to_string()));
     assert!(!discovered_ids.contains(&"oauth-srv".to_string()));
     assert!(!discovered_ids.contains(&"ui-vars".to_string()));
@@ -752,6 +763,56 @@ fn assets_provider_targets_global_config_and_filters_host_bound_mcps() {
     assert!(!discovered_ids.contains(&"plugin-data".to_string()));
     assert!(!discovered_ids.contains(&"bundle-bin".to_string()));
     assert!(!discovered_ids.contains(&"mcp-app".to_string()));
+
+    // Adopt portable plugin MCP (`figma`): removes `figma` from plugin config while leaving
+    // sibling host-bound `figma-host-auth` untouched, then `rollback_mcp` restores `figma`.
+    let figma_group = groups.iter().find(|g| g.id == "figma").unwrap();
+    assert!(figma_group.instances[0].takeover_supported);
+
+    adopt_mcp(
+        &asset_paths,
+        AdoptMcpRequest {
+            server_id: "figma".to_string(),
+            source_harness: "antigravity".to_string(),
+            source_config_path: Some(figma_cfg.display().to_string()),
+            enabled_peers: ["antigravity".to_string(), "dsh".to_string()]
+                .into_iter()
+                .collect(),
+            take_over_harnesses: vec!["antigravity".to_string()],
+            dry_run: false,
+        },
+    )
+    .unwrap();
+
+    let after_adopt: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&figma_cfg).unwrap()).unwrap();
+    assert!(after_adopt["mcpServers"].get("figma").is_none());
+    assert_eq!(
+        after_adopt["mcpServers"]["figma-host-auth"]["authProviderType"],
+        "google_credentials"
+    );
+
+    rollback_mcp(
+        &asset_paths,
+        RollbackMcpRequest {
+            server_id: Some("figma".to_string()),
+            harness: Some("antigravity".to_string()),
+            source_config_path: Some(figma_cfg.display().to_string()),
+            dry_run: false,
+        },
+    )
+    .unwrap();
+
+    let after_rollback: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&figma_cfg).unwrap()).unwrap();
+    assert_eq!(
+        after_rollback["mcpServers"]["figma"]["url"],
+        "https://mcp.figma.com/mcp"
+    );
+    assert_eq!(
+        after_rollback["mcpServers"]["figma-host-auth"]["authProviderType"],
+        "google_credentials"
+    );
 }
 
 #[test]

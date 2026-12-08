@@ -4,7 +4,8 @@
 //! - Primary global MCP config: `$GEMINI_HOME/config/mcp_config.json` (shared by App/CLI/IDE)
 //! - Legacy MCP config: `$GEMINI_HOME/antigravity/mcp_config.json` (only when present on disk)
 //! - `migrated-settings` plugin MCP & skills (`takeover_supported: true`)
-//! - Other `$GEMINI_HOME/config/plugins/*/mcp_config.json` excluding `flock` & `migrated-settings` (`takeover_supported: false`)
+//! - Other `$GEMINI_HOME/config/plugins/*/mcp_config.json` excluding `flock` & `migrated-settings`
+//!   (`takeover_supported: true`; host-bound entries remain filtered out by `is_host_bound_mcp`)
 //! - Canonical writable skills dir: `$GEMINI_HOME/config/skills`
 //! - Strict host-bound MCP filtering (`authProviderType`, Antigravity OAuth, UI `variables`,
 //!   `${PLUGIN_ROOT}` / `${PLUGIN_DATA}`, `Antigravity.app/Contents/`, and `ui://` MCP Apps).
@@ -69,7 +70,8 @@ impl HarnessAssetProvider for AntigravityAssetProvider {
             source_note: Some("Antigravity migrated-settings plugin".to_string()),
         });
 
-        // 4. Other Antigravity plugin MCP configs (read-only; excludes `flock` & `migrated-settings`)
+        // 4. Other Antigravity plugin MCP configs (takeover supported for portable entries;
+        // host-bound entries remain filtered out by `is_host_bound_mcp`; excludes `flock` & `migrated-settings`)
         let plugins_dir = layout.plugins_dir();
         if let Ok(entries) = fs::read_dir(&plugins_dir) {
             let mut plugin_dirs: Vec<(String, PathBuf)> = entries
@@ -95,7 +97,7 @@ impl HarnessAssetProvider for AntigravityAssetProvider {
                     config_path,
                     format: McpConfigFormat::JsonMcpServers,
                     root_key: "mcpServers".to_string(),
-                    takeover_supported: false,
+                    takeover_supported: true,
                     source_note: Some(format!("Antigravity plugin ({name})")),
                 });
             }

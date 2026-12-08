@@ -1217,33 +1217,57 @@ fn multi_target_skill_adopt_and_rollback_disambiguate_by_source_target_path() {
 }
 
 #[test]
-fn readonly_plugin_mcp_is_hidden_once_adopted_into_library() {
+fn readonly_target_mcp_is_hidden_once_adopted_into_library() {
+    use flock_assets::{HarnessAssetProvider, McpScanTarget, SkillScanTarget};
+    use std::sync::Arc;
+
     let sb = Sandbox::new();
-    let plugin_cfg = sb
-        .paths
-        .installer
-        .gemini_home
-        .join("config")
-        .join("plugins")
-        .join("third-party")
-        .join("mcp_config.json");
-    fs::create_dir_all(plugin_cfg.parent().unwrap()).unwrap();
+    let readonly_cfg = sb._tmp.path().join("readonly-provider-mcp.json");
     fs::write(
-        &plugin_cfg,
+        &readonly_cfg,
         r#"{"mcpServers":{"docs-mcp":{"serverUrl":"https://docs.example.com/mcp"}}}"#,
     )
     .unwrap();
 
-    let before = scan_unmanaged_mcps(&sb.paths).unwrap();
+    struct ReadonlyProvider {
+        cfg: PathBuf,
+    }
+    impl HarnessAssetProvider for ReadonlyProvider {
+        fn peer_id(&self) -> &'static str {
+            "antigravity"
+        }
+        fn mcp_targets(&self, _paths: &AssetPaths) -> Vec<McpScanTarget> {
+            vec![McpScanTarget {
+                harness: "antigravity".to_string(),
+                config_path: self.cfg.clone(),
+                format: flock_assets::paths::McpConfigFormat::JsonMcpServers,
+                root_key: "mcpServers".to_string(),
+                takeover_supported: false,
+                source_note: Some("readonly provider".to_string()),
+            }]
+        }
+        fn skill_targets(&self, _paths: &AssetPaths) -> Vec<SkillScanTarget> {
+            Vec::new()
+        }
+        fn canonical_skill_dir(&self, _paths: &AssetPaths) -> Option<PathBuf> {
+            None
+        }
+    }
+
+    let paths = sb
+        .paths
+        .with_provider(Arc::new(ReadonlyProvider { cfg: readonly_cfg.clone() }));
+
+    let before = scan_unmanaged_mcps(&paths).unwrap();
     let found = before.iter().find(|g| g.id == "docs-mcp").unwrap();
     assert!(!found.instances[0].takeover_supported);
 
     adopt_mcp(
-        &sb.paths,
+        &paths,
         AdoptMcpRequest {
             server_id: "docs-mcp".into(),
             source_harness: "antigravity".into(),
-            source_config_path: Some(plugin_cfg.display().to_string()),
+            source_config_path: Some(readonly_cfg.display().to_string()),
             enabled_peers: ["dsh".to_string()].into_iter().collect(),
             take_over_harnesses: Vec::new(),
             dry_run: false,
@@ -1251,10 +1275,10 @@ fn readonly_plugin_mcp_is_hidden_once_adopted_into_library() {
     )
     .unwrap();
 
-    let after = scan_unmanaged_mcps(&sb.paths).unwrap();
+    let after = scan_unmanaged_mcps(&paths).unwrap();
     assert!(
         !after.iter().any(|g| g.id == "docs-mcp"),
-        "read-only plugin MCP must be hidden once managed"
+        "read-only target MCP must be hidden once managed"
     );
 }
 
