@@ -1,8 +1,11 @@
 //! [`DshAssetProvider`] implementing [`flock_assets::HarnessAssetProvider`].
 //!
 //! Zero-Interference guarantees:
-//! - MCP targets: `$DSH_HOME/mcp.json` and `$DSH_HOME/profiles/desktop/mcp.json`, ONLY when
-//!   present on disk (`takeover_supported: true`). NEVER adds `cordis.patch.yml`.
+//! - MCP targets: `$DSH_HOME/mcp.json`, `$DSH_HOME/profiles/desktop/mcp.json`, and
+//!   `$DSH_HOME/profiles/desktop/cordis.patch.yml` (`McpConfigFormat::DshCordisPatch`), ONLY when
+//!   present on disk (`takeover_supported: true`). `DshCordisPatch` ONLY parses/removes/restores
+//!   `@deepseek-ai/dsh-mcp-client` items byte-exactly outside `# >>> flock-managed >>>`, never
+//!   re-serializing YAML and never touching model, provider, preset, or Flock fence lines.
 //! - Skill targets & canonical skill dir: `$DSH_HOME/skills` (`takeover_supported: true`).
 //!   NEVER writes symlinks into `~/.agents/skills/`.
 //! - Host-bound MCP filter: rejects relative paths (`./`, `../`), `DeepSeek Harness.app/Contents/`,
@@ -59,7 +62,17 @@ impl HarnessAssetProvider for DshAssetProvider {
             });
         }
 
-        // Zero-Interference Redline: NEVER add `cordis.patch.yml` or `cordis.yml` here.
+        let cordis_patch = layout.cordis_patch_path();
+        if cordis_patch.is_file() {
+            targets.push(McpScanTarget {
+                harness: DSH_PEER_ID.to_string(),
+                config_path: cordis_patch,
+                format: McpConfigFormat::DshCordisPatch,
+                root_key: "insert".to_string(),
+                takeover_supported: true,
+                source_note: Some("DSH cordis.patch.yml".to_string()),
+            });
+        }
         targets
     }
 

@@ -320,6 +320,9 @@ pub enum StashedMcpPayload {
         table_path: Vec<String>,
         fragment: String,
     },
+    YamlBlock {
+        raw_block: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

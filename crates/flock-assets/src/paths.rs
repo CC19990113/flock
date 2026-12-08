@@ -18,6 +18,7 @@ pub enum McpConfigFormat {
     JsonOpenCodeMcp,
     TomlMcpServers,
     AutoJson,
+    DshCordisPatch,
 }
 
 #[derive(Debug, Clone)]

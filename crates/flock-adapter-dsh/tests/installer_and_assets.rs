@@ -2,7 +2,10 @@ use flock_adapter_dsh::{
     DSH_HARNESS_ID, DshAdapterStash, DshAssetProvider, DshInstallerAdapter,
     classify_dsh_processes, is_link_to,
 };
-use flock_assets::{AssetPaths, HarnessAssetProvider, McpTransport};
+use flock_assets::{
+    AdoptMcpRequest, AssetPaths, HarnessAssetProvider, McpConfigFormat, McpTransport,
+    RollbackMcpRequest, adopt_mcp, rollback_mcp, scan_unmanaged_mcps,
+};
 use flock_core::fs_util::create_dir_link;
 use flock_installer::stash::load_stash;
 use flock_installer::{HarnessInstallerAdapter, InstallerPaths};
@@ -244,18 +247,23 @@ fn asset_provider_targets_and_host_bound_filters() {
 
     assert_eq!(provider.peer_id(), "dsh");
 
-    // Even if `cordis.patch.yml` exists, mcp_targets MUST be empty when no mcp.json exists
-    fs::write(installer_paths.dsh_cordis_patch_path(), "[]\n").unwrap();
-    assert!(provider.mcp_targets(&asset_paths).is_empty());
+    // When `cordis.patch.yml` exists (and no mcp.json exists), it is exposed via `DshCordisPatch`
+    let cordis_patch = installer_paths.dsh_cordis_patch_path();
+    fs::write(&cordis_patch, "[]\n").unwrap();
+    let cordis_only = provider.mcp_targets(&asset_paths);
+    assert_eq!(cordis_only.len(), 1);
+    assert_eq!(cordis_only[0].config_path, cordis_patch);
+    assert_eq!(cordis_only[0].format, McpConfigFormat::DshCordisPatch);
+    assert!(cordis_only[0].takeover_supported);
 
-    // Create global and desktop profile mcp.json -> both appear with takeover_supported: true
+    // Create global and desktop profile mcp.json -> all 3 appear with takeover_supported: true
     let global_mcp = installer_paths.dsh_home.join("mcp.json");
     let profile_mcp = installer_paths.dsh_profile_dir().join("mcp.json");
     fs::write(&global_mcp, br#"{"mcpServers":{}}"#).unwrap();
     fs::write(&profile_mcp, br#"{"mcpServers":{}}"#).unwrap();
 
     let targets = provider.mcp_targets(&asset_paths);
-    assert_eq!(targets.len(), 2);
+    assert_eq!(targets.len(), 3);
     assert_eq!(targets[0].config_path, global_mcp);
     assert_eq!(targets[0].source_note.as_deref(), Some("DSH global mcp.json"));
     assert!(targets[0].takeover_supported);
@@ -265,11 +273,9 @@ fn asset_provider_targets_and_host_bound_filters() {
         Some("DSH desktop profile mcp.json")
     );
     assert!(targets[1].takeover_supported);
-    assert!(
-        !targets
-            .iter()
-            .any(|t| t.config_path.ends_with("cordis.patch.yml"))
-    );
+    assert_eq!(targets[2].config_path, cordis_patch);
+    assert_eq!(targets[2].format, McpConfigFormat::DshCordisPatch);
+    assert!(targets[2].takeover_supported);
 
     // Skills: strictly `$DSH_HOME/skills`, NEVER `~/.agents/skills/`
     let canonical = provider.canonical_skill_dir(&asset_paths).unwrap();
@@ -342,4 +348,199 @@ fn asset_provider_targets_and_host_bound_filters() {
         },
         Some(&json!({ "oauth": true }))
     ));
+}
+
+#[test]
+fn cordis_patch_byte_exact_mcp_takeover_and_magpie_stub_cleanup() {
+    use std::sync::Arc;
+
+    let (_tmp, installer_paths) = setup_sandbox();
+    let asset_paths = AssetPaths::for_sandbox(
+        installer_paths.home_dir.clone(),
+        installer_paths.flock_home.clone(),
+        installer_paths.dsh_home.clone(),
+        installer_paths.gemini_home.clone(),
+        installer_paths.repo_root.clone().unwrap(),
+    )
+    .with_provider(Arc::new(DshAssetProvider::new()));
+
+    let cordis_path = installer_paths.dsh_cordis_patch_path();
+    let initial_cordis = "\
+- id: agent-default-model # keep verbatim
+  config:
+    provider: deepseek-account
+    model: deepseek-flash
+
+# adx_report comment preserved verbatim
+- insert:
+    - id: mcp-adx-report
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: adx_report
+        transport: stdio
+        command: '/usr/local/bin/node'
+        args:
+          - '/Users/admin/www/adx-report-mcp/dist/index.js'
+        cwd: '/Users/admin/www/adx-report-mcp'
+
+- insert:
+    - id: sibling-portable
+      name: \"@deepseek-ai/dsh-mcp-client\"
+      config:
+        serverName: docs_helper
+        transport: http
+        url: https://docs.example.com/mcp
+    - id: host-cua
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: dsh_cua
+        transport: stdio
+        command: dsh_cua
+
+- insert:
+    # magpie
+    - id: magpie-mcp-magpie
+      name: \"@deepseek-ai/dsh-mcp-client\"
+      config:
+        serverName: \"magpie\"
+        transport: \"streamable-http\"
+        url: \"http://127.0.0.1:3425/mcp/magpie/hub/dsh\"
+
+# >>> flock-managed >>>
+- insert: [{ id: dsh-plugin-flock, name: 'dsh-plugin-flock' }]
+# <<< flock-managed <<<
+";
+    fs::write(&cordis_path, initial_cordis).unwrap();
+
+    // Also stage an external:magpie `library.json` entry (`magpie-image`)
+    let magpie_lib = installer_paths
+        .home_dir
+        .join(".config")
+        .join("magpie")
+        .join("library.json");
+    fs::create_dir_all(magpie_lib.parent().unwrap()).unwrap();
+    fs::write(
+        &magpie_lib,
+        json!({
+            "servers": [
+                {
+                    "id": "magpie-image",
+                    "command": "/usr/local/bin/magpie",
+                    "args": ["mcp", "image"]
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // 1. Scan discovers portable `adx_report` & `docs_helper` & `magpie-image`,
+    //    filtering out host-bound `dsh_cua` AND competing local stub `magpie` (:3425).
+    let discovered = scan_unmanaged_mcps(&asset_paths).unwrap();
+    let ids: Vec<&str> = discovered.iter().map(|g| g.id.as_str()).collect();
+    assert!(ids.contains(&"adx_report"));
+    assert!(ids.contains(&"docs_helper"));
+    assert!(ids.contains(&"magpie-image"));
+    assert!(!ids.contains(&"dsh_cua"));
+    assert!(!ids.contains(&"magpie"));
+
+    // 2. Adopt `adx_report` from `cordis.patch.yml` -> byte-exact removal, non-MCP & fence untouched
+    adopt_mcp(
+        &asset_paths,
+        AdoptMcpRequest {
+            server_id: "adx_report".to_string(),
+            source_harness: "dsh".to_string(),
+            source_config_path: Some(cordis_path.display().to_string()),
+            enabled_peers: ["dsh".to_string(), "antigravity".to_string()]
+                .into_iter()
+                .collect(),
+            take_over_harnesses: vec!["dsh".to_string()],
+            dry_run: false,
+        },
+    )
+    .unwrap();
+
+    let after_adx = fs::read_to_string(&cordis_path).unwrap();
+    assert!(!after_adx.contains("mcp-adx-report"));
+    assert!(after_adx.contains("provider: deepseek-account"));
+    assert!(after_adx.contains("# adx_report comment preserved verbatim"));
+    assert!(after_adx.contains("# >>> flock-managed >>>\n- insert: [{ id: dsh-plugin-flock, name: 'dsh-plugin-flock' }]\n# <<< flock-managed <<<"));
+    assert!(after_adx.contains("serverName: docs_helper"));
+    assert!(after_adx.contains("serverName: dsh_cua"));
+
+    // 3. Rollback `adx_report` -> cleanly restores block right before `# >>> flock-managed >>>`
+    rollback_mcp(
+        &asset_paths,
+        RollbackMcpRequest {
+            server_id: Some("adx_report".to_string()),
+            harness: Some("dsh".to_string()),
+            source_config_path: Some(cordis_path.display().to_string()),
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    let after_adx_rb = fs::read_to_string(&cordis_path).unwrap();
+    assert!(after_adx_rb.contains("serverName: adx_report"));
+    assert!(after_adx_rb.contains("# >>> flock-managed >>>\n- insert: [{ id: dsh-plugin-flock, name: 'dsh-plugin-flock' }]\n# <<< flock-managed <<<"));
+
+    // 4. Adopt `magpie-image` from `external:magpie` -> automatically retires `:3425` Magpie stub!
+    let dry = adopt_mcp(
+        &asset_paths,
+        AdoptMcpRequest {
+            server_id: "magpie-image".to_string(),
+            source_harness: "external:magpie".to_string(),
+            source_config_path: Some(magpie_lib.display().to_string()),
+            enabled_peers: ["dsh".to_string(), "antigravity".to_string()]
+                .into_iter()
+                .collect(),
+            take_over_harnesses: vec!["external:magpie".to_string()],
+            dry_run: true,
+        },
+    )
+    .unwrap();
+    assert!(
+        dry.actions
+            .iter()
+            .any(|a| a.harness == "dsh" && a.summary.contains("Magpie hub stub")),
+        "dry-run must preview DSH Magpie hub stub retirement: {:#?}",
+        dry.actions
+    );
+
+    adopt_mcp(
+        &asset_paths,
+        AdoptMcpRequest {
+            server_id: "magpie-image".to_string(),
+            source_harness: "external:magpie".to_string(),
+            source_config_path: Some(magpie_lib.display().to_string()),
+            enabled_peers: ["dsh".to_string(), "antigravity".to_string()]
+                .into_iter()
+                .collect(),
+            take_over_harnesses: vec!["external:magpie".to_string()],
+            dry_run: false,
+        },
+    )
+    .unwrap();
+
+    let after_magpie = fs::read_to_string(&cordis_path).unwrap();
+    assert!(!after_magpie.contains("magpie-mcp-magpie"));
+    assert!(!after_magpie.contains("3425/mcp/magpie/hub/dsh"));
+    assert!(after_magpie.contains("- id: agent-default-model # keep verbatim"));
+    assert!(after_magpie.contains("serverName: docs_helper"));
+    assert!(after_magpie.contains("serverName: adx_report"));
+    assert!(after_magpie.contains("# >>> flock-managed >>>\n- insert: [{ id: dsh-plugin-flock, name: 'dsh-plugin-flock' }]\n# <<< flock-managed <<<"));
+
+    // 5. Rollback `magpie` stub restores it losslessly
+    rollback_mcp(
+        &asset_paths,
+        RollbackMcpRequest {
+            server_id: Some("magpie".to_string()),
+            harness: Some("dsh".to_string()),
+            source_config_path: Some(cordis_path.display().to_string()),
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    let after_magpie_rb = fs::read_to_string(&cordis_path).unwrap();
+    assert!(after_magpie_rb.contains("magpie-mcp-magpie"));
+    assert!(after_magpie_rb.contains("http://127.0.0.1:3425/mcp/magpie/hub/dsh"));
 }

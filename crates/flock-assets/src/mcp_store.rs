@@ -1,3 +1,6 @@
+use crate::cordis_mcp::{
+    parse_cordis_mcp_entries, remove_cordis_mcp_entry_bytes, restore_yaml_block_bytes,
+};
 use crate::paths::{AssetPaths, McpConfigFormat, McpScanTarget};
 use crate::types::{
     AdoptMcpRequest, AssetActionPreview, AssetMutationResult, AssetScope, AssetsStashFile,
@@ -14,7 +17,7 @@ use flock_installer::guard::{
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value as JsonValue;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use toml_edit::{DocumentMut, Item as TomlItem, Table as TomlTable};
@@ -176,7 +179,7 @@ fn parse_json_mcp_entry(val: &JsonValue, format: McpConfigFormat) -> Option<McpT
                 cwd,
             })
         }
-        McpConfigFormat::TomlMcpServers => None,
+        McpConfigFormat::TomlMcpServers | McpConfigFormat::DshCordisPatch => None,
         McpConfigFormat::AutoJson => {
             if obj.contains_key("command") && obj.get("command").is_some_and(JsonValue::is_array)
             {
@@ -362,21 +365,34 @@ fn parse_toml_mcp_entry(tbl: &TomlTable) -> Option<McpTransport> {
     })
 }
 
-fn scan_target_entries(paths: &AssetPaths, target: &McpScanTarget) -> Vec<(String, McpTransport)> {
-    let mut out = Vec::new();
-    if !target.config_path.is_file() {
-        return out;
-    }
-    let Ok(bytes) = fs::read(&target.config_path) else {
-        return out;
+fn is_magpie_hub_stub(transport: &McpTransport) -> bool {
+    let url = match transport {
+        McpTransport::Http { url, .. } | McpTransport::Sse { url, .. } => url,
+        McpTransport::Stdio { .. } => return false,
     };
+    let lower = url.trim().to_ascii_lowercase();
+    let is_local = lower.starts_with("http://127.0.0.1:")
+        || lower.starts_with("http://localhost:")
+        || lower.starts_with("https://127.0.0.1:")
+        || lower.starts_with("https://localhost:")
+        || lower.starts_with("http://127.0.0.1/")
+        || lower.starts_with("http://localhost/");
+    is_local && lower.contains("/mcp/magpie/hub/")
+}
+
+fn scan_target_entries_from_bytes(
+    paths: &AssetPaths,
+    target: &McpScanTarget,
+    bytes: &[u8],
+) -> Vec<(String, McpTransport)> {
+    let mut out = Vec::new();
     if bytes.iter().all(|b| b.is_ascii_whitespace()) {
         return out;
     }
 
     match target.format {
         McpConfigFormat::JsonMcpServers | McpConfigFormat::JsonOpenCodeMcp => {
-            let Ok(val) = serde_json::from_slice::<JsonValue>(&bytes) else {
+            let Ok(val) = serde_json::from_slice::<JsonValue>(bytes) else {
                 return out;
             };
             let Some(servers) = val
@@ -404,13 +420,13 @@ fn scan_target_entries(paths: &AssetPaths, target: &McpScanTarget) -> Vec<(Strin
             }
         }
         McpConfigFormat::AutoJson => {
-            let Ok(val) = serde_json::from_slice::<JsonValue>(&bytes) else {
+            let Ok(val) = serde_json::from_slice::<JsonValue>(bytes) else {
                 return out;
             };
             out.extend(parse_auto_json_entries(paths, &target.harness, &val));
         }
         McpConfigFormat::TomlMcpServers => {
-            let Ok(text) = std::str::from_utf8(&bytes) else {
+            let Ok(text) = std::str::from_utf8(bytes) else {
                 return out;
             };
             let Ok(doc) = text.parse::<DocumentMut>() else {
@@ -431,7 +447,39 @@ fn scan_target_entries(paths: &AssetPaths, target: &McpScanTarget) -> Vec<(Strin
                 }
             }
         }
+        McpConfigFormat::DshCordisPatch => {
+            let Ok(text) = std::str::from_utf8(bytes) else {
+                return out;
+            };
+            for entry in parse_cordis_mcp_entries(text) {
+                if json_entry_requires_host_auth(&entry.raw_config_json) {
+                    continue;
+                }
+                if !is_host_bound_non_portable_transport(&entry.transport)
+                    && !paths.is_provider_host_bound_mcp(
+                        &target.harness,
+                        &entry.transport,
+                        Some(&entry.raw_config_json),
+                    )
+                {
+                    out.push((entry.server_id, entry.transport));
+                }
+            }
+        }
     }
+    out
+}
+
+fn scan_target_entries(paths: &AssetPaths, target: &McpScanTarget) -> Vec<(String, McpTransport)> {
+    if !target.config_path.is_file() {
+        return Vec::new();
+    }
+    let Ok(bytes) = fs::read(&target.config_path) else {
+        return Vec::new();
+    };
+    let mut out = scan_target_entries_from_bytes(paths, target, &bytes);
+    // Do not expose competing/dead local Magpie hub stubs as normal upstream MCP servers.
+    out.retain(|(_, t)| !is_magpie_hub_stub(t));
     out
 }
 
@@ -705,39 +753,18 @@ fn restore_json_array_item_bytes(
     Ok(out)
 }
 
-fn read_raw_mcp_for_target(
-    paths: &AssetPaths,
+fn read_raw_mcp_from_bytes(
     target: &McpScanTarget,
+    orig_bytes: &[u8],
     server_id: &str,
-) -> Result<Option<(McpTransport, StashedMcpPayload, Vec<u8>, Vec<u8>)>> {
-    if !target.config_path.is_file() {
-        return Ok(None);
-    }
-    if !target.takeover_supported {
-        let matched = scan_target_entries(paths, target)
-            .into_iter()
-            .find(|(id, _)| id == server_id)
-            .map(|(_, t)| t);
-        return Ok(matched.map(|t| {
-            (
-                t,
-                StashedMcpPayload::Json {
-                    key_path: Vec::new(),
-                    value: JsonValue::Null,
-                },
-                Vec::new(),
-                Vec::new(),
-            )
-        }));
-    }
-    let orig_bytes = fs::read(&target.config_path)?;
+) -> Result<Option<(McpTransport, StashedMcpPayload, Vec<u8>)>> {
     if orig_bytes.iter().all(|b| b.is_ascii_whitespace()) {
         return Ok(None);
     }
 
     match target.format {
         McpConfigFormat::JsonMcpServers | McpConfigFormat::JsonOpenCodeMcp => {
-            let Ok(val) = serde_json::from_slice::<JsonValue>(&orig_bytes) else {
+            let Ok(val) = serde_json::from_slice::<JsonValue>(orig_bytes) else {
                 return Ok(None);
             };
             let Some(entry) = val
@@ -753,19 +780,18 @@ fn read_raw_mcp_for_target(
             };
             let key_path = vec![target.root_key.clone(), server_id.to_string()];
             let key_refs = [target.root_key.as_str(), server_id];
-            let (unpatched, _) = build_unpatched_json_bytes(&orig_bytes, &key_refs, false)?;
+            let (unpatched, _) = build_unpatched_json_bytes(orig_bytes, &key_refs, false)?;
             Ok(Some((
                 transport,
                 StashedMcpPayload::Json {
                     key_path,
                     value: entry.clone(),
                 },
-                orig_bytes,
                 unpatched,
             )))
         }
         McpConfigFormat::AutoJson => {
-            let Ok(val) = serde_json::from_slice::<JsonValue>(&orig_bytes) else {
+            let Ok(val) = serde_json::from_slice::<JsonValue>(orig_bytes) else {
                 return Ok(None);
             };
             let Some(root) = val.as_object() else {
@@ -783,14 +809,13 @@ fn read_raw_mcp_for_target(
                             let key_path = vec![key.to_string(), server_id.to_string()];
                             let key_refs = [key, server_id];
                             let (unpatched, _) =
-                                build_unpatched_json_bytes(&orig_bytes, &key_refs, false)?;
+                                build_unpatched_json_bytes(orig_bytes, &key_refs, false)?;
                             return Ok(Some((
                                 transport,
                                 StashedMcpPayload::Json {
                                     key_path,
                                     value: entry.clone(),
                                 },
-                                orig_bytes,
                                 unpatched,
                             )));
                         }
@@ -830,7 +855,7 @@ fn read_raw_mcp_for_target(
                         else {
                             continue;
                         };
-                        let unpatched = remove_json_array_item_bytes(&orig_bytes, key, idx)?;
+                        let unpatched = remove_json_array_item_bytes(orig_bytes, key, idx)?;
                         return Ok(Some((
                             transport,
                             StashedMcpPayload::JsonArrayItem {
@@ -840,7 +865,6 @@ fn read_raw_mcp_for_target(
                                 index: idx,
                                 value: entry.clone(),
                             },
-                            orig_bytes,
                             unpatched,
                         )));
                     }
@@ -849,7 +873,7 @@ fn read_raw_mcp_for_target(
             Ok(None)
         }
         McpConfigFormat::TomlMcpServers => {
-            let Ok(text) = std::str::from_utf8(&orig_bytes) else {
+            let Ok(text) = std::str::from_utf8(orig_bytes) else {
                 return Ok(None);
             };
             let Ok(doc) = text.parse::<DocumentMut>() else {
@@ -868,7 +892,7 @@ fn read_raw_mcp_for_target(
             };
             let table_path = vec![target.root_key.clone(), server_id.to_string()];
             let table_refs = [target.root_key.as_str(), server_id];
-            let (unpatched, _) = build_unpatched_toml_bytes(&orig_bytes, &table_refs, false)?;
+            let (unpatched, _) = build_unpatched_toml_bytes(orig_bytes, &table_refs, false)?;
             let fragment = serialize_toml_table_fragment(server_id, tbl);
             Ok(Some((
                 transport,
@@ -876,11 +900,57 @@ fn read_raw_mcp_for_target(
                     table_path,
                     fragment,
                 },
-                orig_bytes,
                 unpatched,
             )))
         }
+        McpConfigFormat::DshCordisPatch => {
+            let Ok(text) = std::str::from_utf8(orig_bytes) else {
+                return Ok(None);
+            };
+            let Some(entry) = parse_cordis_mcp_entries(text)
+                .into_iter()
+                .find(|e| e.server_id == server_id)
+            else {
+                return Ok(None);
+            };
+            let (payload, unpatched) = remove_cordis_mcp_entry_bytes(orig_bytes, &entry)?;
+            Ok(Some((entry.transport, payload, unpatched)))
+        }
     }
+}
+
+fn read_raw_mcp_for_target(
+    paths: &AssetPaths,
+    target: &McpScanTarget,
+    server_id: &str,
+) -> Result<Option<(McpTransport, StashedMcpPayload, Vec<u8>, Vec<u8>)>> {
+    if !target.config_path.is_file() {
+        return Ok(None);
+    }
+    if !target.takeover_supported {
+        let matched = scan_target_entries(paths, target)
+            .into_iter()
+            .find(|(id, _)| id == server_id)
+            .map(|(_, t)| t);
+        return Ok(matched.map(|t| {
+            (
+                t,
+                StashedMcpPayload::Json {
+                    key_path: Vec::new(),
+                    value: JsonValue::Null,
+                },
+                Vec::new(),
+                Vec::new(),
+            )
+        }));
+    }
+    let orig_bytes = fs::read(&target.config_path)?;
+    let Some((transport, payload, unpatched)) =
+        read_raw_mcp_from_bytes(target, &orig_bytes, server_id)?
+    else {
+        return Ok(None);
+    };
+    Ok(Some((transport, payload, orig_bytes, unpatched)))
 }
 
 pub fn adopt_mcp(paths: &AssetPaths, req: AdoptMcpRequest) -> Result<AssetMutationResult> {
@@ -964,11 +1034,13 @@ pub fn adopt_mcp(paths: &AssetPaths, req: AdoptMcpRequest) -> Result<AssetMutati
     }];
 
     struct PendingWrite<'a> {
+        server_id: String,
         target: &'a McpScanTarget,
         payload: StashedMcpPayload,
         unpatched_bytes: Vec<u8>,
     }
     let mut pending_writes: Vec<PendingWrite<'_>> = Vec::new();
+    let mut latest_bytes_by_path: HashMap<PathBuf, Vec<u8>> = HashMap::new();
 
     for (target, _, payload, orig_bytes, unpatched_bytes) in &found {
         if !target.takeover_supported || !take_over_set.contains(&target.harness) {
@@ -986,11 +1058,77 @@ pub fn adopt_mcp(paths: &AssetPaths, req: AdoptMcpRequest) -> Result<AssetMutati
             ),
             diff_preview: diff,
         });
+        latest_bytes_by_path.insert(target.config_path.clone(), unpatched_bytes.clone());
         pending_writes.push(PendingWrite {
+            server_id: server_id.clone(),
             target,
             payload: payload.clone(),
             unpatched_bytes: unpatched_bytes.clone(),
         });
+    }
+
+    // When taking over from `external:magpie`, automatically stash & remove competing/dead
+    // local Magpie hub client stubs (e.g. `http://127.0.0.1:3425/mcp/magpie/hub/...`)
+    // from native harnesses (DSH `cordis.patch.yml`, Antigravity `mcp_config.json`, etc.).
+    if take_over_set.contains("external:magpie") {
+        let existing_stash = load_assets_stash(paths).unwrap_or_default();
+        for target in &targets {
+            if !target.takeover_supported
+                || target.harness.starts_with("external:")
+                || target.harness.starts_with("custom:")
+                || !target.config_path.is_file()
+            {
+                continue;
+            }
+            let Ok(mut cur_bytes) = latest_bytes_by_path
+                .get(&target.config_path)
+                .cloned()
+                .map(Ok)
+                .unwrap_or_else(|| fs::read(&target.config_path))
+            else {
+                continue;
+            };
+            let stub_ids: Vec<String> = scan_target_entries_from_bytes(paths, target, &cur_bytes)
+                .into_iter()
+                .filter(|(sid, transport)| {
+                    sid != &server_id && is_magpie_hub_stub(transport)
+                })
+                .map(|(sid, _)| sid)
+                .collect();
+            for stub_id in stub_ids {
+                let cfg_str = target.config_path.display().to_string();
+                let already_stashed = existing_stash.mcp.iter().any(|e| {
+                    e.server_id == stub_id && e.harness == target.harness && e.config_path == cfg_str
+                });
+                let Ok(Some((_, payload, next_bytes))) =
+                    read_raw_mcp_from_bytes(target, &cur_bytes, &stub_id)
+                else {
+                    continue;
+                };
+                if already_stashed && pending_writes.iter().any(|p| p.server_id == stub_id && p.target.config_path == target.config_path) {
+                    continue;
+                }
+                let diff = format_diff_preview(&cfg_str, &cur_bytes, &next_bytes);
+                actions.push(AssetActionPreview {
+                    action: "takeover_remove_direct".to_string(),
+                    harness: target.harness.clone(),
+                    path: cfg_str,
+                    summary: format!(
+                        "Stash and retire local Magpie hub stub `{stub_id}` from {} config",
+                        target.harness
+                    ),
+                    diff_preview: diff,
+                });
+                cur_bytes = next_bytes.clone();
+                latest_bytes_by_path.insert(target.config_path.clone(), cur_bytes.clone());
+                pending_writes.push(PendingWrite {
+                    server_id: stub_id,
+                    target,
+                    payload,
+                    unpatched_bytes: cur_bytes.clone(),
+                });
+            }
+        }
     }
 
     if req.dry_run {
@@ -1026,20 +1164,29 @@ pub fn adopt_mcp(paths: &AssetPaths, req: AdoptMcpRequest) -> Result<AssetMutati
     save_mcp_library(paths, &lib)?;
 
     let mut stash = load_assets_stash(paths)?;
+    let mut written_paths: BTreeSet<PathBuf> = BTreeSet::new();
     for pw in pending_writes {
         let cfg_str = pw.target.config_path.display().to_string();
         stash.mcp.retain(|e| {
-            !(e.server_id == server_id && e.harness == pw.target.harness && e.config_path == cfg_str)
+            !(e.server_id == pw.server_id
+                && e.harness == pw.target.harness
+                && e.config_path == cfg_str)
         });
         stash.mcp.push(McpStashEntry {
-            server_id: server_id.clone(),
+            server_id: pw.server_id,
             harness: pw.target.harness.clone(),
             config_path: cfg_str,
             payload: pw.payload,
             stashed_at: now,
         });
         save_assets_stash(paths, &stash)?;
-        write_atomic_bytes(&pw.target.config_path, &pw.unpatched_bytes, false)?;
+        if written_paths.insert(pw.target.config_path.clone()) {
+            let final_bytes = latest_bytes_by_path
+                .get(&pw.target.config_path)
+                .map(Vec::as_slice)
+                .unwrap_or(&pw.unpatched_bytes);
+            write_atomic_bytes(&pw.target.config_path, final_bytes, false)?;
+        }
     }
 
     Ok(AssetMutationResult {
@@ -1119,6 +1266,9 @@ pub fn rollback_mcp(paths: &AssetPaths, req: RollbackMcpRequest) -> Result<Asset
                 let tbl = deserialize_toml_table_fragment(&entry.server_id, fragment)?;
                 let table_refs: Vec<&str> = table_path.iter().map(String::as_str).collect();
                 restore_toml_table_bytes(&current_bytes, &table_refs, tbl)?
+            }
+            StashedMcpPayload::YamlBlock { raw_block } => {
+                restore_yaml_block_bytes(&current_bytes, raw_block)?
             }
         };
 

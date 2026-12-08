@@ -1,3 +1,4 @@
+pub mod cordis_mcp;
 pub mod mcp_store;
 pub mod paths;
 pub mod provider;
@@ -9,8 +10,8 @@ pub use mcp_store::{
     save_mcp_cache, save_mcp_library, scan_unmanaged_mcps, set_mcp_peers, upsert_managed_mcp,
 };
 pub use paths::{
-    AssetPaths, McpScanTarget, SkillScanTarget, add_custom_source, list_external_sources,
-    load_asset_sources, remove_custom_source, save_asset_sources,
+    AssetPaths, McpConfigFormat, McpScanTarget, SkillScanTarget, add_custom_source,
+    list_external_sources, load_asset_sources, remove_custom_source, save_asset_sources,
 };
 pub use provider::HarnessAssetProvider;
 pub use skill_store::{
@@ -25,6 +26,6 @@ pub use types::{
     DiscoveredSkillInstance, ExternalSourceInfo, MASKED_SECRET, ManagedMcpServer, ManagedSkill,
     McpCacheFile, McpLibraryFile, McpServerRuntimeState, McpServerView, McpStashEntry, McpTransport,
     OriginalSkillState, RollbackMcpRequest, RollbackSkillRequest, SkillLibraryFile,
-    SkillStashEntry, is_locked_asset_id, is_secret_key, mask_map, merge_masked_map,
-    validate_asset_id,
+    SkillStashEntry, StashedMcpPayload, is_locked_asset_id, is_secret_key, mask_map,
+    merge_masked_map, validate_asset_id,
 };
