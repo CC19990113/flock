@@ -27,6 +27,7 @@ export interface SessionSummary {
   readonly agentPreset?: string
   readonly origin?: string
   readonly parentSession?: string
+  readonly delegationDepth?: number
 }
 
 /**
@@ -72,6 +73,9 @@ export interface SessionControllerService {
 
   /** Abort the session's current work. */
   cancel(request: { readonly sessionId: SessionId }): Promise<unknown>
+
+  /** Optional: rename a session's display title without mutating workspace titles. */
+  rename?(request: { readonly sessionId: SessionId; readonly title: string }): Promise<unknown>
 }
 
 /** One registered DSH Workspace. */
@@ -101,6 +105,7 @@ export interface SessionsService {
           readonly agentPreset?: string
           readonly origin?: string
           readonly parentSession?: string
+          readonly delegationDepth?: number
         }
       }
     | undefined
@@ -153,8 +158,10 @@ export interface FlockContext {
         readonly agentPreset?: string
         readonly origin?: string
         readonly parentSession?: string
+        readonly delegationDepth?: number
       }
     }) => void,
+    options?: { readonly global?: boolean; readonly prepend?: boolean },
   ): (() => void) | void
   on(
     name: 'agent/assistant-stream',
@@ -214,10 +221,28 @@ export interface StreamFrame {
   completed?: boolean
   /** True when `frame.type === 'start'`. */
   started?: boolean
+  /** True when the frame signals an error, abort, or cancellation terminating the turn. */
+  failed?: boolean
+  /** Optional error/abort detail when `failed` is true. */
+  error?: string
   /** Chunk kind when a chunk object is present, e.g. `text-delta`, `reasoning-delta`. */
   chunkType?: string
   /** Diagnostic shape when a frame carries no chunk. */
   frameShape?: string
+}
+
+const ERROR_FRAME_TYPES = new Set(['error', 'abort', 'aborted', 'failed', 'cancelled', 'canceled'])
+
+function extractFrameErrorMessage(rec: Record<string, unknown>, fallbackType: string): string {
+  const err = rec.error ?? rec.reason ?? rec.message
+  if (typeof err === 'string' && err.trim().length > 0) return err.trim()
+  if (err instanceof Error && err.message.trim().length > 0) return err.message.trim()
+  if (typeof err === 'object' && err !== null) {
+    const msg = (err as Record<string, unknown>).message
+    if (typeof msg === 'string' && msg.trim().length > 0) return msg.trim()
+    return stringifyToolValue(err) ?? fallbackType
+  }
+  return fallbackType
 }
 
 function readOptionalString(value: unknown): string | undefined {
@@ -283,6 +308,15 @@ export function readStreamFrame(payload: AssistantStreamPayload): StreamFrame {
       ...withId,
       started: true,
       frameShape: `frame:${Object.keys(record).join(',')};type=start`,
+    }
+  }
+  if (typeof record.type === 'string' && ERROR_FRAME_TYPES.has(record.type.toLowerCase())) {
+    const normalizedType = record.type.toLowerCase()
+    return {
+      ...withId,
+      failed: true,
+      error: extractFrameErrorMessage(record, normalizedType),
+      frameShape: `frame:${Object.keys(record).join(',')};type=${normalizedType}`,
     }
   }
 
@@ -386,9 +420,17 @@ export function readStreamFrame(payload: AssistantStreamPayload): StreamFrame {
         },
       }
     }
-    default:
+    default: {
+      if (ERROR_FRAME_TYPES.has(chunkType.toLowerCase())) {
+        return {
+          ...observed,
+          failed: true,
+          error: extractFrameErrorMessage(item, chunkType.toLowerCase()),
+        }
+      }
       // `block-start`, `block-end`, `usage`, `finish`, etc.
       // Only `end` closes the turn; `finish` fires per model step across tool calls.
       return observed
+    }
   }
 }

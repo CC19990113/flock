@@ -16,20 +16,76 @@
  */
 import { sessionIdOf } from "./services.js";
 import { resolveFlockAuthToken, resolveFlockHttpUrl } from "./ws-client.js";
-async function requestJson(fetchImpl, url, init, authTokenOverride) {
+const DEFAULT_HTTP_TIMEOUT_MS = 30_000;
+function combineAbortSignals(callerSignal, timeoutMs) {
+    const timeoutController = new AbortController();
+    const timer = setTimeout(() => {
+        timeoutController.abort(new Error(`Flock HTTP request timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    timer.unref?.();
+    if (callerSignal === undefined) {
+        return {
+            signal: timeoutController.signal,
+            cleanup: () => clearTimeout(timer),
+        };
+    }
+    if (typeof AbortSignal.any === 'function') {
+        return {
+            signal: AbortSignal.any([callerSignal, timeoutController.signal]),
+            cleanup: () => clearTimeout(timer),
+        };
+    }
+    const combined = new AbortController();
+    const onCallerAbort = () => combined.abort(callerSignal.reason);
+    const onTimeoutAbort = () => combined.abort(timeoutController.signal.reason);
+    if (callerSignal.aborted) {
+        combined.abort(callerSignal.reason);
+    }
+    else {
+        callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+        timeoutController.signal.addEventListener('abort', onTimeoutAbort, { once: true });
+    }
+    return {
+        signal: combined.signal,
+        cleanup: () => {
+            clearTimeout(timer);
+            callerSignal.removeEventListener('abort', onCallerAbort);
+            timeoutController.signal.removeEventListener('abort', onTimeoutAbort);
+        },
+    };
+}
+async function requestJson(fetchImpl, url, init, authTokenOverride, timeoutMs = DEFAULT_HTTP_TIMEOUT_MS) {
     const token = resolveFlockAuthToken(authTokenOverride);
     const headers = new Headers(init.headers);
     if (token !== undefined && !headers.has('authorization')) {
         headers.set('Authorization', `Bearer ${token}`);
     }
-    const response = await fetchImpl(url, { ...init, headers });
-    const text = await response.text();
+    const effectiveTimeoutMs = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
+        ? timeoutMs
+        : DEFAULT_HTTP_TIMEOUT_MS;
+    const { signal, cleanup } = combineAbortSignals(init.signal ?? undefined, effectiveTimeoutMs);
+    let response;
+    let text;
+    try {
+        response = await fetchImpl(url, { ...init, headers, signal });
+        text = await response.text();
+    }
+    finally {
+        cleanup();
+    }
     if (!response.ok) {
         throw new Error(`Flock HTTP ${response.status} ${response.statusText}: ${text || url}`);
     }
     if (!text)
         return null;
-    return JSON.parse(text);
+    try {
+        return JSON.parse(text);
+    }
+    catch (error) {
+        const preview = text.length > 200 ? `${text.slice(0, 200)}…` : text;
+        const reason = error instanceof Error ? error.message : String(error);
+        throw new Error(`Flock HTTP ${response.status} returned malformed JSON from ${url}: ${reason} (body: ${preview})`);
+    }
 }
 function readRequiredString(value, field) {
     const trimmed = typeof value === 'string' ? value.trim() : '';
@@ -94,7 +150,9 @@ export function createFlockToolDefinitions(options = {}) {
     const httpUrl = resolveFlockHttpUrl(options.httpUrl);
     const peerId = options.peerId ?? 'dsh';
     const authTokenOverride = options.authToken;
+    const requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
     const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+    const fetchJson = (url, init) => requestJson(fetchImpl, url, init, authTokenOverride, requestTimeoutMs);
     const rosterTool = {
         name: 'flock_roster',
         description: 'List all peer harnesses registered in Flock (antigravity, dsh, claude, codex, opencode, gemini, and any custom peers), their online state, capabilities, permissions, and whether Flock global pause is active.',
@@ -116,10 +174,10 @@ export function createFlockToolDefinitions(options = {}) {
             render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
         },
         execute: async (_args, exec) => {
-            const data = (await requestJson(fetchImpl, `${httpUrl}/api/v1/status`, {
+            const data = (await fetchJson(`${httpUrl}/api/v1/status`, {
                 method: 'GET',
                 signal: exec.signal,
-            }, authTokenOverride));
+            }));
             const peers = Array.isArray(data?.peers) ? data.peers : [];
             const globalPaused = Boolean(data?.paused);
             return { global_paused: globalPaused, peers };
@@ -186,10 +244,10 @@ export function createFlockToolDefinitions(options = {}) {
             }
             const qs = params.toString();
             const url = `${httpUrl}/api/v1/peers/${encodeURIComponent(targetPeer)}/sessions${qs ? `?${qs}` : ''}`;
-            const data = await requestJson(fetchImpl, url, {
+            const data = await fetchJson(url, {
                 method: 'GET',
                 signal: exec.signal,
-            }, authTokenOverride);
+            });
             const sessions = Array.isArray(data)
                 ? data
                 : Array.isArray(data?.sessions)
@@ -279,12 +337,12 @@ export function createFlockToolDefinitions(options = {}) {
             const targetUrl = roomId !== undefined
                 ? `${httpUrl}/api/v1/rooms/${encodeURIComponent(roomId)}/messages`
                 : `${httpUrl}/api/v1/messages`;
-            const res = (await requestJson(fetchImpl, targetUrl, {
+            const res = (await fetchJson(targetUrl, {
                 method: 'POST',
                 headers: { 'content-type': 'application/json' },
                 body: JSON.stringify(payload),
                 signal: exec.signal,
-            }, authTokenOverride));
+            }));
             const messageId = typeof res?.message_id === 'string' ? res.message_id : '';
             const resolvedRoomId = typeof res?.room_id === 'string' ? res.room_id : (roomId ?? '');
             if (resolvedRoomId) {
@@ -340,10 +398,10 @@ export function createFlockToolDefinitions(options = {}) {
                 ? Math.floor(args.limit)
                 : undefined;
             const query = limit !== undefined ? `?limit=${limit}` : '';
-            const data = await requestJson(fetchImpl, `${httpUrl}/api/v1/rooms/${encodeURIComponent(roomId)}/messages${query}`, {
+            const data = await fetchJson(`${httpUrl}/api/v1/rooms/${encodeURIComponent(roomId)}/messages${query}`, {
                 method: 'GET',
                 signal: exec.signal,
-            }, authTokenOverride);
+            });
             const record = typeof data === 'object' && data !== null && !Array.isArray(data)
                 ? data
                 : null;
@@ -470,15 +528,15 @@ export function createFlockToolDefinitions(options = {}) {
                     payload[key] = args[key];
                 }
             }
-            return await requestJson(fetchImpl, `${httpUrl}/api/v1/sessiongraph/query`, {
+            return await fetchJson(`${httpUrl}/api/v1/sessiongraph/query`, {
                 method: 'POST',
                 headers: { 'content-type': 'application/json' },
                 body: JSON.stringify(payload),
                 signal: exec.signal,
-            }, authTokenOverride);
+            });
         },
     };
-    const postMcpGateway = (path, payload, signal) => requestJson(fetchImpl, `${httpUrl}${path}`, {
+    const postMcpGateway = (path, payload, signal) => fetchJson(`${httpUrl}${path}`, {
         method: 'POST',
         headers: {
             'content-type': 'application/json',
@@ -486,7 +544,7 @@ export function createFlockToolDefinitions(options = {}) {
         },
         body: JSON.stringify(payload),
         signal,
-    }, authTokenOverride);
+    });
     const mcpListTool = {
         name: 'flock_mcp_list',
         description: "List Flock-managed MCP servers and cached tool names/descriptions exposed to this DSH peer through Flock's unified MCP gateway.",

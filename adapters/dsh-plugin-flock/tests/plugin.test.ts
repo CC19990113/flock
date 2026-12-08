@@ -14,8 +14,9 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { WebSocketServer, type WebSocket } from 'ws'
 
-import { apply, inject, name, type FlockRuntime } from '../src/host.ts'
-import { resolveFlockAuthToken } from '../src/ws-client.ts'
+import { apply, inject, name, normalizeUnixSeconds, type FlockRuntime } from '../src/host.ts'
+import { createFlockToolDefinitions } from '../src/tools.ts'
+import { resolveFlockAuthToken, resolveFlockHttpUrl, resolveFlockWsUrl } from '../src/ws-client.ts'
 import {
   readStreamFrame,
   sessionIdOf,
@@ -35,7 +36,14 @@ interface MockHostOptions {
   sessions?: SessionSummary[]
   archivedSessionIds?: string[]
   withoutWorkspaceRegistry?: boolean
-  sessionHeaders?: Record<string, { cwd?: string; title?: string; origin?: string; parentSession?: string }>
+  withoutRename?: boolean
+  renameError?: Error
+  onPrompt?: (req: Record<string, unknown>) => void | Promise<void>
+  initialWorkspaces?: Array<{ id?: string; path: string; title: string }>
+  sessionHeaders?: Record<
+    string,
+    { cwd?: string; title?: string; origin?: string; parentSession?: string; delegationDepth?: number }
+  >
 }
 
 function createMockHost(opts: MockHostOptions = {}) {
@@ -45,13 +53,36 @@ function createMockHost(opts: MockHostOptions = {}) {
   const provided = new Map<string, unknown>()
 
   const createCalls: Array<Record<string, unknown>> = []
+  const renameCalls: Array<{ sessionId: string; title: string }> = []
   const promptCalls: Array<Record<string, unknown>> = []
   const cancelCalls: Array<{ sessionId: string }> = []
+  const workspaceSetTitleCalls: Array<{ id: string; title: string }> = []
   let selectModelCalled = false
   let createdCounter = 0
 
   const workspaces = new Map<string, Workspace>()
   let workspaceCounter = 0
+
+  const makeWorkspace = (path: string, initialTitle: string, explicitId?: string): Workspace => {
+    workspaceCounter += 1
+    const id = explicitId ?? `ws-${workspaceCounter}`
+    let currentTitle = initialTitle
+    return {
+      id,
+      path,
+      get title() {
+        return currentTitle
+      },
+      async setTitle(title: string) {
+        workspaceSetTitleCalls.push({ id, title })
+        currentTitle = title
+      },
+    }
+  }
+
+  for (const initWs of opts.initialWorkspaces ?? []) {
+    workspaces.set(initWs.path, makeWorkspace(initWs.path, initWs.title, initWs.id))
+  }
 
   const sessionController = {
     async create(req: Record<string, unknown>) {
@@ -67,8 +98,20 @@ function createMockHost(opts: MockHostOptions = {}) {
           : `session-created-${createdCounter}`
       return { sessionId }
     },
+    ...(opts.withoutRename
+      ? {}
+      : {
+          async rename(req: { sessionId: string; title: string }) {
+            renameCalls.push({ ...req })
+            if (opts.renameError) throw opts.renameError
+            return { renamed: true }
+          },
+        }),
     async prompt(req: Record<string, unknown>, _signal: AbortSignal) {
       promptCalls.push({ ...req })
+      if (opts.onPrompt) {
+        await opts.onPrompt(req)
+      }
       return { accepted: true as const }
     },
     async list(_req: object, _signal: AbortSignal) {
@@ -93,18 +136,7 @@ function createMockHost(opts: MockHostOptions = {}) {
           return workspaces.get(path)
         },
         async create(path: string) {
-          workspaceCounter += 1
-          let currentTitle = path
-          const ws: Workspace = {
-            id: `ws-${workspaceCounter}`,
-            path,
-            get title() {
-              return currentTitle
-            },
-            async setTitle(title: string) {
-              currentTitle = title
-            },
-          }
+          const ws = makeWorkspace(path, path)
           workspaces.set(path, ws)
           return ws
         },
@@ -180,10 +212,18 @@ function createMockHost(opts: MockHostOptions = {}) {
     registeredTools,
     provided,
     createCalls,
+    renameCalls,
     promptCalls,
     cancelCalls,
+    workspaceSetTitleCalls,
+    workspaces,
     get selectModelCalled() {
       return selectModelCalled
+    },
+    emitEvent(eventName: string, ...args: unknown[]) {
+      for (const entry of listeners.get(eventName) ?? []) {
+        entry.listener(...args)
+      }
     },
     emitStream(payload: AssistantStreamPayload) {
       for (const entry of listeners.get('agent/assistant-stream') ?? []) {
@@ -1416,4 +1456,403 @@ test('registers flock_mcp_list, flock_mcp_schema, and flock_mcp_call forwarding 
     if (prevAuthEnv === undefined) delete process.env.FLOCK_AUTH_TOKEN
     else process.env.FLOCK_AUTH_TOKEN = prevAuthEnv
   }
+})
+
+test('normalizes updated_at timestamps from milliseconds to Unix seconds in list_sessions and create_session', async () => {
+  assert.equal(normalizeUnixSeconds(1733636570999), 1733636570)
+  assert.equal(normalizeUnixSeconds(1700000200), 1700000200)
+  assert.ok(normalizeUnixSeconds() < 1e11)
+
+  const server = await startMockFlockServer()
+  const host = createMockHost({
+    sessions: [
+      { sessionId: 'sess-ms', title: 'MS Timestamp', updatedAt: 1733636570987, cwd: '/tmp/a' },
+      { sessionId: 'sess-sec', title: 'Sec Timestamp', updatedAt: 1700000123, cwd: '/tmp/b' },
+    ],
+  })
+
+  apply(host.ctx, {
+    wsUrl: server.wsUrl,
+    httpUrl: server.httpUrl,
+    initialBackoffMs: 50,
+  })
+
+  try {
+    const snap = await waitFor(
+      () => server.receivedWs.find((m) => m.type === 'sessions_snapshot'),
+      3_000,
+      'sessions_snapshot with normalized timestamps',
+    )
+    const snapSessions = snap.sessions as Array<{ session_id: string; updated_at: number }>
+    assert.equal(snapSessions.find((s) => s.session_id === 'sess-ms')?.updated_at, 1733636570)
+    assert.equal(snapSessions.find((s) => s.session_id === 'sess-sec')?.updated_at, 1700000123)
+
+    const createResp = await server.sendRpc('rpc-ts-create', 'create_session', {
+      cwd: '/tmp/ts-proj',
+    })
+    assert.equal(createResp.ok, true)
+    const created = createResp.result as { updated_at: number }
+    assert.ok(created.updated_at > 1_700_000_000 && created.updated_at < 1e11)
+  } finally {
+    host.disposeAll()
+    await server.close()
+  }
+})
+
+test('FIFO #pendingFlockTurns queue preserves distinct {roomId, messageId} and handles stale turn reset', async () => {
+  const server = await startMockFlockServer()
+  const host = createMockHost({
+    sessions: [{ sessionId: 'sess-fifo', title: 'FIFO', updatedAt: 1700000100 }],
+  })
+
+  apply(host.ctx, {
+    wsUrl: server.wsUrl,
+    httpUrl: server.httpUrl,
+    initialBackoffMs: 50,
+  })
+
+  try {
+    await waitFor(
+      () => server.receivedWs.some((m) => m.type === 'hello'),
+      3_000,
+      'hello on fifo test',
+    )
+
+    // Enqueue two Flock prompts on the same session back-to-back.
+    const r1 = await server.sendRpc('rpc-q1', 'inject_prompt', {
+      session_id: 'sess-fifo',
+      text: 'First task',
+      room_id: 'room-A',
+      message_id: 'msg-A',
+    })
+    assert.equal(r1.ok, true)
+
+    const r2 = await server.sendRpc('rpc-q2', 'inject_prompt', {
+      session_id: 'sess-fifo',
+      text: 'Second task',
+      room_id: 'room-B',
+      message_id: 'msg-B',
+    })
+    assert.equal(r2.ok, true)
+
+    // Turn 1 starts, streams, and ends — must bind to room-A / msg-A.
+    const beforeT1 = server.receivedWs.length
+    host.emitStream({ agent: { session: { id: 'sess-fifo' } }, frame: { type: 'start' } })
+    host.emitStream({
+      agent: { session: { id: 'sess-fifo' } },
+      frame: { type: 'chunk', chunk: { type: 'text-delta', text: 'Reply A' } },
+    })
+    // Intentionally omit `end` frame on Turn 1 to also verify stale active turn discard on Turn 2 `start`!
+    await waitFor(
+      () =>
+        server.receivedWs
+          .slice(beforeT1)
+          .find((m) => m.type === 'stream_delta' && m.room_id === 'room-A' && m.message_id === 'msg-A'),
+      2_000,
+      'turn 1 stream_delta for room-A/msg-A',
+    )
+
+    // Turn 2 starts while Turn 1 never sent `end` — must discard stale turn and consume room-B / msg-B!
+    const beforeT2 = server.receivedWs.length
+    host.emitStream({ agent: { session: { id: 'sess-fifo' } }, frame: { type: 'start' } })
+    host.emitStream({
+      agent: { session: { id: 'sess-fifo' } },
+      frame: { type: 'chunk', chunk: { type: 'text-delta', text: 'Reply B' } },
+    })
+    host.emitStream({ agent: { session: { id: 'sess-fifo' } }, frame: { type: 'end' } })
+
+    const t2Delta = await waitFor(
+      () =>
+        server.receivedWs
+          .slice(beforeT2)
+          .find((m) => m.type === 'stream_delta' && m.delta === 'Reply B'),
+      2_000,
+      'turn 2 stream_delta',
+    )
+    assert.equal(t2Delta.room_id, 'room-B')
+    assert.equal(t2Delta.message_id, 'msg-B')
+
+    const t2Done = await waitFor(
+      () =>
+        server.receivedWs
+          .slice(beforeT2)
+          .find((m) => m.type === 'turn_completed'),
+      2_000,
+      'turn 2 turn_completed',
+    )
+    assert.equal(t2Done.room_id, 'room-B')
+    assert.equal(t2Done.content, 'Reply B')
+  } finally {
+    host.disposeAll()
+    await server.close()
+  }
+})
+
+test('rolls back queued Flock turn if sessionController.prompt throws so local prompts never leak', async () => {
+  const server = await startMockFlockServer()
+  let shouldThrow = true
+  const host = createMockHost({
+    sessions: [{ sessionId: 'sess-rb', title: 'Rollback', updatedAt: 1700000100 }],
+    onPrompt: () => {
+      if (shouldThrow) {
+        throw new Error('DSH session busy/rejected')
+      }
+    },
+  })
+
+  apply(host.ctx, {
+    wsUrl: server.wsUrl,
+    httpUrl: server.httpUrl,
+    initialBackoffMs: 50,
+  })
+
+  try {
+    await waitFor(
+      () => server.receivedWs.some((m) => m.type === 'hello'),
+      3_000,
+      'hello on rollback test',
+    )
+
+    const failedResp = await server.sendRpc('rpc-fail-prompt', 'inject_prompt', {
+      session_id: 'sess-rb',
+      text: 'This will fail',
+      room_id: 'room-secret',
+      message_id: 'msg-secret',
+    })
+    assert.equal(failedResp.ok, false)
+    assert.match(String(failedResp.error), /DSH session busy\/rejected/)
+
+    // Now the user runs a LOCAL DSH prompt on the same session — MUST NOT leak to room-secret!
+    shouldThrow = false
+    const beforeLocal = server.receivedWs.length
+    host.emitStream({ agent: { session: { id: 'sess-rb' } }, frame: { type: 'start' } })
+    host.emitStream({
+      agent: { session: { id: 'sess-rb' } },
+      frame: { type: 'chunk', chunk: { type: 'text-delta', text: 'Private local response' } },
+    })
+    host.emitStream({ agent: { session: { id: 'sess-rb' } }, frame: { type: 'end' } })
+
+    await waitFor(
+      () =>
+        server.receivedWs
+          .slice(beforeLocal)
+          .find((m) => m.type === 'session_state_changed' && m.session_id === 'sess-rb' && m.run_state === 'idle'),
+      2_000,
+      'local turn idle',
+    )
+
+    const leaked = server.receivedWs
+      .slice(beforeLocal)
+      .filter((m) => m.type === 'stream_delta' || m.type === 'turn_completed')
+    assert.deepEqual(leaked, [])
+  } finally {
+    host.disposeAll()
+    await server.close()
+  }
+})
+
+test('error and abort stream frames reset stuck busy turns cleanly to idle', async () => {
+  assert.deepEqual(
+    readStreamFrame({ agent: { session: { id: 's1' } }, frame: { type: 'abort', reason: 'user cancelled' } }),
+    { sessionId: 's1', failed: true, error: 'user cancelled', frameShape: 'frame:type,reason;type=abort' },
+  )
+  assert.deepEqual(
+    readStreamFrame({
+      agent: { session: { id: 's1' } },
+      frame: { type: 'chunk', chunk: { type: 'error', error: { message: 'stream crashed' } } },
+    }),
+    { sessionId: 's1', chunkType: 'error', failed: true, error: 'stream crashed' },
+  )
+
+  const server = await startMockFlockServer()
+  const host = createMockHost({
+    sessions: [{ sessionId: 'sess-err', title: 'Error Test', updatedAt: 1700000100 }],
+  })
+
+  apply(host.ctx, {
+    wsUrl: server.wsUrl,
+    httpUrl: server.httpUrl,
+    initialBackoffMs: 50,
+  })
+
+  try {
+    await waitFor(
+      () => server.receivedWs.some((m) => m.type === 'hello'),
+      3_000,
+      'hello on error frame test',
+    )
+
+    await server.sendRpc('rpc-err-inj', 'inject_prompt', {
+      session_id: 'sess-err',
+      text: 'Trigger error',
+      room_id: 'room-err',
+    })
+
+    const beforeErr = server.receivedWs.length
+    host.emitStream({ agent: { session: { id: 'sess-err' } }, frame: { type: 'start' } })
+    host.emitStream({
+      agent: { session: { id: 'sess-err' } },
+      frame: { type: 'chunk', chunk: { type: 'text-delta', text: 'partial...' } },
+    })
+    host.emitStream({
+      agent: { session: { id: 'sess-err' } },
+      frame: { type: 'chunk', chunk: { type: 'error', error: 'rate limit' } },
+    })
+
+    await waitFor(
+      () =>
+        server.receivedWs
+          .slice(beforeErr)
+          .find((m) => m.type === 'session_state_changed' && m.session_id === 'sess-err' && m.run_state === 'idle'),
+      2_000,
+      'idle reset on stream error frame',
+    )
+    assert.equal(
+      server.receivedWs.slice(beforeErr).some((m) => m.type === 'turn_completed'),
+      false,
+    )
+  } finally {
+    host.disposeAll()
+    await server.close()
+  }
+})
+
+test('filters delegationDepth > 0 subagents in listSessions and stream/approval events', async () => {
+  const server = await startMockFlockServer()
+  const host = createMockHost({
+    sessions: [
+      { sessionId: 'main-0', title: 'Root Session', updatedAt: 1700000100, delegationDepth: 0 },
+      { sessionId: 'delegated-1', title: 'Delegated Worker', updatedAt: 1700000200, delegationDepth: 1 },
+      { sessionId: 'delegated-hdr', title: 'Header Delegated', updatedAt: 1700000300 },
+    ],
+    sessionHeaders: {
+      'delegated-hdr': { delegationDepth: 2 },
+    },
+  })
+
+  apply(host.ctx, {
+    wsUrl: server.wsUrl,
+    httpUrl: server.httpUrl,
+    initialBackoffMs: 50,
+  })
+
+  try {
+    const snap = await waitFor(
+      () => server.receivedWs.find((m) => m.type === 'sessions_snapshot'),
+      3_000,
+      'snapshot filtering delegationDepth > 0',
+    )
+    assert.deepEqual(
+      (snap.sessions as Array<{ session_id: string }>).map((s) => s.session_id),
+      ['main-0'],
+    )
+
+    const beforeSub = server.receivedWs.length
+    host.emitStream({ agent: { session: { id: 'delegated-hdr' } }, frame: { type: 'start' } })
+    host.emitStream({
+      agent: { session: { id: 'delegated-hdr' } },
+      frame: { type: 'chunk', chunk: { type: 'text-delta', text: 'hidden' } },
+    })
+    host.emitStream({ agent: { session: { id: 'delegated-hdr' } }, frame: { type: 'end' } })
+    await host.runWaterfall(
+      'approval/request',
+      { agent: { session: { id: 'delegated-hdr' } }, toolName: 'bash', requestId: 'd-apr' },
+      async () => ({ decision: 'allow' }),
+    )
+    await new Promise((r) => setTimeout(r, 40))
+    assert.equal(
+      server.receivedWs.slice(beforeSub).some((m) => m.session_id === 'delegated-hdr'),
+      false,
+    )
+  } finally {
+    host.disposeAll()
+    await server.close()
+  }
+})
+
+test('create_session calls sessionController.rename and NEVER mutates existing workspace title', async () => {
+  const server = await startMockFlockServer()
+  const host = createMockHost({
+    initialWorkspaces: [{ id: 'ws-existing', path: '/tmp/user-repo', title: 'My Custom Workspace' }],
+  })
+
+  apply(host.ctx, {
+    wsUrl: server.wsUrl,
+    httpUrl: server.httpUrl,
+    initialBackoffMs: 50,
+  })
+
+  try {
+    await waitFor(
+      () => server.receivedWs.some((m) => m.type === 'hello'),
+      3_000,
+      'hello on rename test',
+    )
+
+    const resp = await server.sendRpc('rpc-rename-1', 'create_session', {
+      cwd: '/tmp/user-repo',
+      title: 'Flock Room Task',
+    })
+    assert.equal(resp.ok, true)
+    // Workspace title MUST remain untouched (Zero-Interference)!
+    assert.equal(host.workspaceSetTitleCalls.length, 0)
+    assert.equal(host.workspaces.get('/tmp/user-repo')?.title, 'My Custom Workspace')
+    // Session itself gets renamed via sessionController.rename.
+    assert.deepEqual(host.renameCalls, [
+      { sessionId: 'session-created-1', title: 'Flock Room Task' },
+    ])
+  } finally {
+    host.disposeAll()
+    await server.close()
+  }
+
+  // Also verify create_session succeeds gracefully if sessionController.rename throws!
+  const server2 = await startMockFlockServer()
+  const host2 = createMockHost({
+    renameError: new Error('rename unsupported'),
+  })
+  apply(host2.ctx, {
+    wsUrl: server2.wsUrl,
+    httpUrl: server2.httpUrl,
+    initialBackoffMs: 50,
+  })
+  try {
+    await waitFor(() => server2.receivedWs.some((m) => m.type === 'hello'), 3_000, 'hello 2')
+    const resp2 = await server2.sendRpc('rpc-rename-err', 'create_session', {
+      cwd: '/tmp/other-repo',
+      title: 'Resilient Title',
+    })
+    assert.equal(resp2.ok, true)
+    assert.equal(host2.workspaceSetTitleCalls.length, 0)
+  } finally {
+    host2.disposeAll()
+    await server2.close()
+  }
+})
+
+test('requestJson enforces timeout and surfaces clear error on malformed JSON', async () => {
+  // 1) Malformed JSON response
+  const badJsonFetch: typeof fetch = async () =>
+    new Response('<html>502 Bad Gateway</html>', { status: 200 })
+  const toolsBad = createFlockToolDefinitions({
+    httpUrl: 'http://127.0.0.1:47200',
+    fetchImpl: badJsonFetch,
+  })
+  const rosterBad = toolsBad.find((t) => t.name === 'flock_roster')!
+  await assert.rejects(() => rosterBad.execute({}, {}), /returned malformed JSON/)
+
+  // 2) Timeout enforcement
+  const hangingFetch: typeof fetch = async (_url, init) =>
+    await new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => {
+        reject(init.signal?.reason ?? new Error('aborted'))
+      })
+    })
+  const toolsTimeout = createFlockToolDefinitions({
+    httpUrl: 'http://127.0.0.1:47200',
+    requestTimeoutMs: 60,
+    fetchImpl: hangingFetch,
+  })
+  const rosterTimeout = toolsTimeout.find((t) => t.name === 'flock_roster')!
+  await assert.rejects(() => rosterTimeout.execute({}, {}), /timed out after 60ms/)
 })

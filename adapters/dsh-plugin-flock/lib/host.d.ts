@@ -9,12 +9,12 @@
  *   `frame.type === 'end'`), `approval/request`, and `user-questions/request`
  *   events (unconditionally delegating via `next()`).
  * - Registers native DSH tools (`flock_roster`, `flock_list_sessions`,
- *   `flock_send`, `flock_room_history`, `flock_sessiongraph`) that extract
- *   `exec.agent` session IDs.
+ *   `flock_send`, `flock_room_history`, `flock_sessiongraph`, `flock_mcp_list`,
+ *   `flock_mcp_schema`, `flock_mcp_call`) that extract `exec.agent` session IDs.
  *
  * HARD RULE — Zero-Interference Invariant:
- * NEVER call `sessionController.selectModel`, NEVER touch model, provider,
- * Magpie settings, or API keys.
+ * NEVER call `sessionController.selectModel`, NEVER mutate user workspace titles,
+ * and NEVER touch model, provider, Magpie settings, or API keys.
  *
  * @module dsh-plugin-flock/host
  */
@@ -31,11 +31,14 @@ export interface FlockPluginConfig {
     readonly authToken?: string;
     readonly initialBackoffMs?: number;
     readonly maxBackoffMs?: number;
+    readonly requestTimeoutMs?: number;
 }
 export interface FlockInternals {
     readonly fetchImpl?: typeof fetch;
     readonly onLog?: (message: string) => void;
 }
+/** Normalize a timestamp (epoch ms or seconds) to Unix seconds. */
+export declare function normalizeUnixSeconds(raw?: number): number;
 export declare class FlockRuntime {
     #private;
     constructor(ctx: FlockContext, config?: FlockPluginConfig, internals?: FlockInternals);

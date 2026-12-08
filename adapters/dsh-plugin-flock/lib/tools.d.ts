@@ -19,6 +19,7 @@ export interface FlockToolsOptions {
     readonly httpUrl?: string;
     readonly peerId?: string;
     readonly authToken?: string;
+    readonly requestTimeoutMs?: number;
     readonly fetchImpl?: typeof fetch;
     readonly onLog?: (message: string) => void;
     readonly onFlockSendSuccess?: (info: {

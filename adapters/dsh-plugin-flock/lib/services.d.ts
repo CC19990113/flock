@@ -25,6 +25,7 @@ export interface SessionSummary {
     readonly agentPreset?: string;
     readonly origin?: string;
     readonly parentSession?: string;
+    readonly delegationDepth?: number;
 }
 /**
  * The communication-only subset of DSH's session controller.
@@ -72,6 +73,11 @@ export interface SessionControllerService {
     cancel(request: {
         readonly sessionId: SessionId;
     }): Promise<unknown>;
+    /** Optional: rename a session's display title without mutating workspace titles. */
+    rename?(request: {
+        readonly sessionId: SessionId;
+        readonly title: string;
+    }): Promise<unknown>;
 }
 /** One registered DSH Workspace. */
 export interface Workspace {
@@ -97,6 +103,7 @@ export interface SessionsService {
             readonly agentPreset?: string;
             readonly origin?: string;
             readonly parentSession?: string;
+            readonly delegationDepth?: number;
         };
     } | undefined;
 }
@@ -142,8 +149,12 @@ export interface FlockContext {
             readonly agentPreset?: string;
             readonly origin?: string;
             readonly parentSession?: string;
+            readonly delegationDepth?: number;
         };
-    }) => void): (() => void) | void;
+    }) => void, options?: {
+        readonly global?: boolean;
+        readonly prepend?: boolean;
+    }): (() => void) | void;
     on(name: 'agent/assistant-stream', listener: (payload: AssistantStreamPayload) => void, options?: {
         readonly global?: boolean;
         readonly prepend?: boolean;
@@ -200,6 +211,10 @@ export interface StreamFrame {
     completed?: boolean;
     /** True when `frame.type === 'start'`. */
     started?: boolean;
+    /** True when the frame signals an error, abort, or cancellation terminating the turn. */
+    failed?: boolean;
+    /** Optional error/abort detail when `failed` is true. */
+    error?: string;
     /** Chunk kind when a chunk object is present, e.g. `text-delta`, `reasoning-delta`. */
     chunkType?: string;
     /** Diagnostic shape when a frame carries no chunk. */

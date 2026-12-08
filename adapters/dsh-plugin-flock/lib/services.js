@@ -11,6 +11,21 @@
  *
  * @module dsh-plugin-flock/services
  */
+const ERROR_FRAME_TYPES = new Set(['error', 'abort', 'aborted', 'failed', 'cancelled', 'canceled']);
+function extractFrameErrorMessage(rec, fallbackType) {
+    const err = rec.error ?? rec.reason ?? rec.message;
+    if (typeof err === 'string' && err.trim().length > 0)
+        return err.trim();
+    if (err instanceof Error && err.message.trim().length > 0)
+        return err.message.trim();
+    if (typeof err === 'object' && err !== null) {
+        const msg = err.message;
+        if (typeof msg === 'string' && msg.trim().length > 0)
+            return msg.trim();
+        return stringifyToolValue(err) ?? fallbackType;
+    }
+    return fallbackType;
+}
 function readOptionalString(value) {
     return typeof value === 'string' && value.length > 0 ? value : undefined;
 }
@@ -76,6 +91,15 @@ export function readStreamFrame(payload) {
             ...withId,
             started: true,
             frameShape: `frame:${Object.keys(record).join(',')};type=start`,
+        };
+    }
+    if (typeof record.type === 'string' && ERROR_FRAME_TYPES.has(record.type.toLowerCase())) {
+        const normalizedType = record.type.toLowerCase();
+        return {
+            ...withId,
+            failed: true,
+            error: extractFrameErrorMessage(record, normalizedType),
+            frameShape: `frame:${Object.keys(record).join(',')};type=${normalizedType}`,
         };
     }
     const chunk = record.chunk;
@@ -168,10 +192,18 @@ export function readStreamFrame(payload) {
                 },
             };
         }
-        default:
+        default: {
+            if (ERROR_FRAME_TYPES.has(chunkType.toLowerCase())) {
+                return {
+                    ...observed,
+                    failed: true,
+                    error: extractFrameErrorMessage(item, chunkType.toLowerCase()),
+                };
+            }
             // `block-start`, `block-end`, `usage`, `finish`, etc.
             // Only `end` closes the turn; `finish` fires per model step across tool calls.
             return observed;
+        }
     }
 }
 //# sourceMappingURL=services.js.map

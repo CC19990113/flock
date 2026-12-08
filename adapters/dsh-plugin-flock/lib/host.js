@@ -9,12 +9,12 @@
  *   `frame.type === 'end'`), `approval/request`, and `user-questions/request`
  *   events (unconditionally delegating via `next()`).
  * - Registers native DSH tools (`flock_roster`, `flock_list_sessions`,
- *   `flock_send`, `flock_room_history`, `flock_sessiongraph`) that extract
- *   `exec.agent` session IDs.
+ *   `flock_send`, `flock_room_history`, `flock_sessiongraph`, `flock_mcp_list`,
+ *   `flock_mcp_schema`, `flock_mcp_call`) that extract `exec.agent` session IDs.
  *
  * HARD RULE — Zero-Interference Invariant:
- * NEVER call `sessionController.selectModel`, NEVER touch model, provider,
- * Magpie settings, or API keys.
+ * NEVER call `sessionController.selectModel`, NEVER mutate user workspace titles,
+ * and NEVER touch model, provider, Magpie settings, or API keys.
  *
  * @module dsh-plugin-flock/host
  */
@@ -26,11 +26,21 @@ import { FlockWsClient, describeError, resolveFlockHttpUrl, resolveFlockWsUrl, }
 export const name = 'dsh-plugin-flock';
 /** Host services required by this plugin. */
 export const inject = ['sessionController', 'sessions', 'workspaceRegistry', 'tools'];
-function isSubagentHeader(origin, parentSession) {
+function isSubagentHeader(origin, parentSession, delegationDepth) {
     if (typeof origin === 'string' && origin.trim().toLowerCase() === 'subagent') {
         return true;
     }
-    return typeof parentSession === 'string' && parentSession.trim().length > 0;
+    if (typeof parentSession === 'string' && parentSession.trim().length > 0) {
+        return true;
+    }
+    return typeof delegationDepth === 'number' && Number.isFinite(delegationDepth) && delegationDepth > 0;
+}
+/** Normalize a timestamp (epoch ms or seconds) to Unix seconds. */
+export function normalizeUnixSeconds(raw) {
+    if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) {
+        return Math.floor(Date.now() / 1000);
+    }
+    return raw > 1e11 ? Math.floor(raw / 1000) : Math.floor(raw);
 }
 function normalizeRunState(raw) {
     if (typeof raw !== 'string')
@@ -64,6 +74,7 @@ export class FlockRuntime {
     #wsClient;
     #httpUrl;
     #authToken;
+    #requestTimeoutMs;
     #fetchImpl;
     #onLog;
     #turns = new Map();
@@ -74,6 +85,7 @@ export class FlockRuntime {
         this.#peerId = config.peerId ?? 'dsh';
         this.#httpUrl = resolveFlockHttpUrl(config.httpUrl);
         this.#authToken = config.authToken;
+        this.#requestTimeoutMs = config.requestTimeoutMs;
         this.#fetchImpl = internals.fetchImpl;
         this.#onLog = internals.onLog;
         this.#wsClient = new FlockWsClient({
@@ -99,12 +111,14 @@ export class FlockRuntime {
         this.#wsClient.stop();
         this.#turns.clear();
         this.#pendingFlockTurns.clear();
+        this.#sessionMeta.clear();
     }
     registerTools() {
         return registerFlockTools(this.#ctx.tools, {
             httpUrl: this.#httpUrl,
             peerId: this.#peerId,
             authToken: this.#authToken,
+            requestTimeoutMs: this.#requestTimeoutMs,
             fetchImpl: this.#fetchImpl,
             onLog: this.#onLog,
             onFlockSendSuccess: (info) => {
@@ -134,6 +148,7 @@ export class FlockRuntime {
                 ? raw.items
                 : [];
         const archived = new Set(this.#ctx.workspaceRegistry?.archivedSessionIds ?? []);
+        const activeIds = new Set();
         const result = [];
         for (const item of items) {
             if (!item || typeof item.sessionId !== 'string' || !item.sessionId)
@@ -141,9 +156,13 @@ export class FlockRuntime {
             if (archived.has(item.sessionId))
                 continue;
             const liveHeader = this.#ctx.sessions.get(item.sessionId)?.header;
-            if (isSubagentHeader(optionalString(item.origin) ?? optionalString(liveHeader?.origin), optionalString(item.parentSession) ?? optionalString(liveHeader?.parentSession))) {
+            const delegationDepth = typeof item.delegationDepth === 'number'
+                ? item.delegationDepth
+                : liveHeader?.delegationDepth;
+            if (isSubagentHeader(optionalString(item.origin) ?? optionalString(liveHeader?.origin), optionalString(item.parentSession) ?? optionalString(liveHeader?.parentSession), delegationDepth)) {
                 continue;
             }
+            activeIds.add(item.sessionId);
             const tracked = this.#sessionMeta.get(item.sessionId);
             const workspacePath = optionalString(item.workspacePath) ??
                 optionalString(item.cwd) ??
@@ -158,9 +177,17 @@ export class FlockRuntime {
                 ...(title !== undefined ? { title } : {}),
                 ...(workspacePath !== undefined ? { workspace_path: workspacePath } : {}),
                 run_state: runState,
-                updated_at: typeof item.updatedAt === 'number' ? item.updatedAt : Date.now(),
+                updated_at: normalizeUnixSeconds(item.updatedAt),
                 ...(summary !== undefined ? { summary } : {}),
             });
+        }
+        // Prune stale metadata for sessions that no longer appear in DSH's active list.
+        for (const sessionId of this.#sessionMeta.keys()) {
+            if (!activeIds.has(sessionId) &&
+                !this.#turns.has(sessionId) &&
+                !this.#pendingFlockTurns.has(sessionId)) {
+                this.#sessionMeta.delete(sessionId);
+            }
         }
         return result;
     }
@@ -208,9 +235,7 @@ export class FlockRuntime {
             const workspace = existing ?? (await this.#ctx.workspaceRegistry.create(cwd));
             resolvedWorkspaceId = workspace.id;
             resolvedWorkspacePath = workspace.path;
-            if (title !== undefined && workspace.title !== title) {
-                await workspace.setTitle(title);
-            }
+            // Zero-Interference: NEVER call workspace.setTitle(title) on user workspaces!
         }
         // CRITICAL INVARIANT: sessionController.create accepts `workspaceId` OR `cwd`, NEVER both!
         // Also NEVER pass or call `selectModel`.
@@ -228,6 +253,14 @@ export class FlockRuntime {
                     ...(requestedSessionId !== undefined ? { sessionId: requestedSessionId } : {}),
                 };
         const created = await this.#ctx.sessionController.create(createRequest);
+        if (title !== undefined && typeof this.#ctx.sessionController.rename === 'function') {
+            try {
+                await this.#ctx.sessionController.rename({ sessionId: created.sessionId, title });
+            }
+            catch (error) {
+                this.#onLog?.(`sessionController.rename failed for ${created.sessionId}: ${describeError(error)}`);
+            }
+        }
         const header = this.#ctx.sessions.get(created.sessionId)?.header;
         const finalWorkspacePath = resolvedWorkspacePath ?? optionalString(header?.cwd);
         const finalTitle = title ?? optionalString(header?.title);
@@ -242,7 +275,7 @@ export class FlockRuntime {
             ...(finalTitle !== undefined ? { title: finalTitle } : {}),
             ...(finalWorkspacePath !== undefined ? { workspace_path: finalWorkspacePath } : {}),
             run_state: 'idle',
-            updated_at: Date.now(),
+            updated_at: normalizeUnixSeconds(),
         };
         this.#emitSessionState(created.sessionId, 'idle');
         return sessionRef;
@@ -265,16 +298,35 @@ export class FlockRuntime {
             `flock-${randomUUID()}`;
         const roomId = optionalString(params.room_id) ?? optionalString(params.roomId);
         const messageId = optionalString(params.message_id) ?? optionalString(params.messageId);
+        let queuedTurn;
         if (roomId !== undefined) {
-            this.#pendingFlockTurns.set(sessionId, { roomId, messageId });
+            queuedTurn = { roomId, ...(messageId !== undefined ? { messageId } : {}) };
+            const queue = this.#pendingFlockTurns.get(sessionId) ?? [];
+            queue.push(queuedTurn);
+            this.#pendingFlockTurns.set(sessionId, queue);
         }
         // ALWAYS use mode: 'queue' so we NEVER interrupt an in-flight DSH turn.
-        await this.#ctx.sessionController.prompt({
-            requestId,
-            sessionId,
-            mode: 'queue',
-            content: [{ type: 'text', text }],
-        }, new AbortController().signal);
+        try {
+            await this.#ctx.sessionController.prompt({
+                requestId,
+                sessionId,
+                mode: 'queue',
+                content: [{ type: 'text', text }],
+            }, new AbortController().signal);
+        }
+        catch (error) {
+            if (queuedTurn !== undefined) {
+                const queue = this.#pendingFlockTurns.get(sessionId);
+                if (queue !== undefined) {
+                    const idx = queue.lastIndexOf(queuedTurn);
+                    if (idx !== -1)
+                        queue.splice(idx, 1);
+                    if (queue.length === 0)
+                        this.#pendingFlockTurns.delete(sessionId);
+                }
+            }
+            throw error;
+        }
         return {
             accepted: true,
             session_id: sessionId,
@@ -292,13 +344,20 @@ export class FlockRuntime {
         this.#emitSessionState(sessionId, 'idle');
         return { cancelled: true, session_id: sessionId };
     }
+    #shiftPendingFlockTurn(sessionId) {
+        const queue = this.#pendingFlockTurns.get(sessionId);
+        if (queue === undefined || queue.length === 0)
+            return undefined;
+        const pending = queue.shift();
+        if (queue.length === 0) {
+            this.#pendingFlockTurns.delete(sessionId);
+        }
+        return pending;
+    }
     #ensureTurn(sessionId) {
         let turn = this.#turns.get(sessionId);
         if (turn === undefined) {
-            const pending = this.#pendingFlockTurns.get(sessionId);
-            if (pending !== undefined) {
-                this.#pendingFlockTurns.delete(sessionId);
-            }
+            const pending = this.#shiftPendingFlockTurn(sessionId);
             turn = {
                 started: true,
                 buffer: '',
@@ -313,11 +372,11 @@ export class FlockRuntime {
         return turn;
     }
     #activeFlockRoomId(sessionId) {
-        return this.#turns.get(sessionId)?.roomId ?? this.#pendingFlockTurns.get(sessionId)?.roomId;
+        return this.#turns.get(sessionId)?.roomId ?? this.#pendingFlockTurns.get(sessionId)?.[0]?.roomId;
     }
     #isSubagentSession(sessionId) {
         const header = this.#ctx.sessions.get(sessionId)?.header;
-        return isSubagentHeader(header?.origin, header?.parentSession);
+        return isSubagentHeader(header?.origin, header?.parentSession, header?.delegationDepth);
     }
     #sendStreamDelta(sessionId, turn, fields) {
         if (turn.roomId === undefined)
@@ -340,14 +399,21 @@ export class FlockRuntime {
             return;
         let turn = this.#turns.get(sessionId);
         if (parsed.started) {
-            if (turn === undefined) {
-                turn = this.#ensureTurn(sessionId);
+            // Discard any stale active turn so we never reuse stale roomId/messageId/toolNames
+            // and always consume the next entry from the FIFO #pendingFlockTurns queue.
+            if (turn !== undefined) {
+                this.#turns.delete(sessionId);
             }
-            else {
-                turn.started = true;
-                turn.buffer = '';
-            }
+            this.#ensureTurn(sessionId);
             this.#emitSessionState(sessionId, 'busy');
+            return;
+        }
+        if (parsed.failed) {
+            this.#turns.delete(sessionId);
+            if (parsed.error !== undefined) {
+                this.#onLog?.(`assistant stream error for ${sessionId}: ${parsed.error}`);
+            }
+            this.#emitSessionState(sessionId, 'idle');
             return;
         }
         if (parsed.completed) {
@@ -464,6 +530,7 @@ export class FlockRuntime {
         }
         catch (error) {
             if (sessionId !== undefined && !isSubagent) {
+                this.#turns.delete(sessionId);
                 this.#emitSessionState(sessionId, 'idle');
             }
             throw error;
@@ -508,10 +575,10 @@ export class FlockRuntime {
         this.#emitSessionState(sessionId, 'waiting_approval');
     }
     #emitSessionState(sessionId, runState) {
-        const header = this.#ctx.sessions.get(sessionId)?.header;
-        if (isSubagentHeader(header?.origin, header?.parentSession)) {
+        if (this.#isSubagentSession(sessionId)) {
             return;
         }
+        const header = this.#ctx.sessions.get(sessionId)?.header;
         const prev = this.#sessionMeta.get(sessionId);
         const title = prev?.title ?? optionalString(header?.title);
         const workspacePath = prev?.workspacePath ?? optionalString(header?.cwd);
