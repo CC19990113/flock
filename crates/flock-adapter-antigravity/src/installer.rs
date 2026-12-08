@@ -432,7 +432,7 @@ impl HarnessInstallerAdapter for AntigravityInstallerAdapter {
                 name: "antigravity_plugin".to_string(),
                 ok: false,
                 message: format!(
-                    "Partial Antigravity plugin installation at {} (plugin.json={}, mcp_config.json={}); run `flock apply --target antigravity`",
+                    "Partial Antigravity plugin installation at {} (plugin.json={}, mcp_config.json={}); run `flock apply antigravity`",
                     dest.display(),
                     has_plugin,
                     has_mcp
@@ -465,7 +465,7 @@ impl HarnessInstallerAdapter for AntigravityInstallerAdapter {
             )
         } else if !token_ok {
             format!(
-                "Antigravity plugin at {} has stale or missing auth token; run `flock apply --target antigravity`",
+                "Antigravity plugin at {} has stale or missing auth token; run `flock apply antigravity`",
                 dest.display()
             )
         } else {
@@ -487,7 +487,7 @@ impl HarnessInstallerAdapter for AntigravityInstallerAdapter {
             (
                 false,
                 format!(
-                    "hooks.json missing at {}; run `flock apply --target antigravity` to install lifecycle hooks",
+                    "hooks.json missing at {}; run `flock apply antigravity` to install lifecycle hooks",
                     hooks_json_path.display()
                 ),
             )
@@ -544,7 +544,7 @@ impl HarnessInstallerAdapter for AntigravityInstallerAdapter {
                                 "Installed Antigravity plugin matches source adapter".to_string()
                             } else {
                                 format!(
-                                    "Installed Antigravity plugin at {} has drifted from source {}; run `flock apply --target antigravity`",
+                                    "Installed Antigravity plugin at {} has drifted from source {}; run `flock apply antigravity`",
                                     dest.display(),
                                     src.display()
                                 )

@@ -183,16 +183,52 @@ impl AntigravityRegistry {
     }
 }
 
+/// RAII guard that ensures `active_waiters` is ALWAYS decremented when `wait_for_messages`
+/// returns or is cancelled/dropped mid-await (zero permanent waiter leak).
+struct WaiterGuard {
+    active_waiters: Arc<std::sync::Mutex<HashMap<String, usize>>>,
+    session_id: String,
+}
+
+impl Drop for WaiterGuard {
+    fn drop(&mut self) {
+        let mut waiters = self
+            .active_waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = waiters.get_mut(&self.session_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                waiters.remove(&self.session_id);
+            }
+        }
+    }
+}
+
 /// Per-session inbox backing HTTP `GET /wait-inbox`, native MCP `flock_wait_inbox`, and
 /// non-blocking `Stop` hook fast-drain.
 #[derive(Default)]
 pub struct AntigravityInbox {
     queues: Mutex<HashMap<String, VecDeque<ChatMessage>>>,
     notifiers: Mutex<HashMap<String, Arc<Notify>>>,
-    active_waiters: Mutex<HashMap<String, usize>>,
+    active_waiters: Arc<std::sync::Mutex<HashMap<String, usize>>>,
 }
 
 impl AntigravityInbox {
+    fn register_waiter(&self, session_id: &str) -> WaiterGuard {
+        {
+            let mut waiters = self
+                .active_waiters
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *waiters.entry(session_id.to_string()).or_insert(0) += 1;
+        }
+        WaiterGuard {
+            active_waiters: Arc::clone(&self.active_waiters),
+            session_id: session_id.to_string(),
+        }
+    }
+
     async fn notify_for(&self, session_id: &str) -> Arc<Notify> {
         let mut map = self.notifiers.lock().await;
         map.entry(session_id.to_string())
@@ -218,7 +254,7 @@ impl AntigravityInbox {
     pub async fn has_waiter(&self, session_id: &str) -> bool {
         self.active_waiters
             .lock()
-            .await
+            .unwrap_or_else(|e| e.into_inner())
             .get(session_id)
             .copied()
             .unwrap_or(0)
@@ -228,7 +264,7 @@ impl AntigravityInbox {
     pub async fn waiter_session_ids(&self) -> Vec<String> {
         self.active_waiters
             .lock()
-            .await
+            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .filter_map(|(k, v)| (*v > 0).then(|| k.clone()))
             .collect()
@@ -260,6 +296,21 @@ impl AntigravityInbox {
         session_id: &str,
         timeout_secs: u64,
     ) -> WaitInboxResponse {
+        self.wait_for_messages_with_hook(session_id, timeout_secs, || {})
+            .await
+    }
+
+    /// Cancel-safe, lost-wakeup-free inbox waiter that runs `on_registered` *after* acquiring
+    /// the RAII waiter guard and enabling `Notify::notified()`, before awaiting wakeups.
+    pub(crate) async fn wait_for_messages_with_hook<F>(
+        &self,
+        session_id: &str,
+        timeout_secs: u64,
+        on_registered: F,
+    ) -> WaitInboxResponse
+    where
+        F: FnOnce(),
+    {
         let immediate = self.try_drain_nonblocking(session_id).await;
         if !immediate.is_empty() {
             return WaitInboxResponse {
@@ -270,34 +321,39 @@ impl AntigravityInbox {
         }
 
         let notify = self.notify_for(session_id).await;
-        {
-            let mut waiters = self.active_waiters.lock().await;
-            *waiters.entry(session_id.to_string()).or_insert(0) += 1;
-        }
+        let _guard = self.register_waiter(session_id);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs.max(1));
+        let mut on_registered = Some(on_registered);
 
-        let timed_out = tokio::time::timeout(
-            Duration::from_secs(timeout_secs.max(1)),
-            notify.notified(),
-        )
-        .await
-        .is_err();
+        loop {
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            // Register this future in `Notify`'s waiter list BEFORE re-checking the queue or
+            // notifying the queue worker, eliminating the `notify_waiters()` lost-wakeup race.
+            notified.as_mut().enable();
 
-        {
-            let mut waiters = self.active_waiters.lock().await;
-            if let Some(count) = waiters.get_mut(session_id) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    waiters.remove(session_id);
-                }
+            if let Some(hook) = on_registered.take() {
+                hook();
             }
-        }
 
-        let messages = self.try_drain_nonblocking(session_id).await;
-        let is_timed_out = timed_out && messages.is_empty();
-        WaitInboxResponse {
-            session_id: session_id.to_string(),
-            messages,
-            timed_out: is_timed_out,
+            let messages = self.try_drain_nonblocking(session_id).await;
+            if !messages.is_empty() {
+                return WaitInboxResponse {
+                    session_id: session_id.to_string(),
+                    messages,
+                    timed_out: false,
+                };
+            }
+
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                let messages = self.try_drain_nonblocking(session_id).await;
+                let is_timed_out = messages.is_empty();
+                return WaitInboxResponse {
+                    session_id: session_id.to_string(),
+                    messages,
+                    timed_out: is_timed_out,
+                };
+            }
         }
     }
 }
@@ -543,20 +599,27 @@ impl AntigravityRuntimeAdapter {
             ));
         }
 
-        // Ensure session is recorded as Idle while waiting for messages.
+        // Ensure session is recorded as Idle in both live hook registry and store while waiting.
         let existing_store = self
             .store
             .as_ref()
             .and_then(|s| s.get_session(ANTIGRAVITY_PEER_ID, sid).ok().flatten());
         let existing_live = self.registry.get_live_session(sid).await;
 
-        let should_mark_idle = match (&existing_store, &existing_live) {
-            (_, Some(live)) => live.run_state != RunState::Idle,
-            (Some(st), None) => st.run_state != RunState::Idle,
-            (None, None) => true,
-        };
+        let live_needs_idle = existing_live
+            .as_ref()
+            .is_some_and(|live| live.run_state != RunState::Idle);
+        let store_needs_idle = existing_store
+            .as_ref()
+            .map_or(true, |st| st.run_state != RunState::Idle);
 
-        if should_mark_idle {
+        if live_needs_idle {
+            self.registry
+                .upsert_live_session(sid, None, None, RunState::Idle, None, "WaitInbox")
+                .await;
+        }
+
+        if live_needs_idle || store_needs_idle {
             let sess = SessionRef {
                 peer_id: ANTIGRAVITY_PEER_ID.to_string(),
                 session_id: sid.to_string(),
@@ -577,12 +640,15 @@ impl AntigravityRuntimeAdapter {
                 summary: existing_store.and_then(|s| s.summary),
             };
             self.persist_and_broadcast_session(&sess);
-            self.notify_queue();
         }
 
+        // Notify the delivery queue *after* the RAII waiter guard and `notified.enable()` are
+        // registered, unconditionally on waiter attach (even when the session was already Idle).
         Ok(self
             .inbox
-            .wait_for_messages(sid, timeout_secs.clamp(1, 3600))
+            .wait_for_messages_with_hook(sid, timeout_secs.clamp(1, 3600), || {
+                self.notify_queue();
+            })
             .await)
     }
 

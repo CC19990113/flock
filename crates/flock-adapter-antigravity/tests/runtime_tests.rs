@@ -743,3 +743,167 @@ async fn csrf_tokens_are_redacted_and_cli_only_preference_enforced() {
     assert_eq!(outcome.channel, "cli");
     assert!(outcome.defer_reason.is_some());
 }
+
+#[tokio::test]
+async fn wait_for_messages_drop_clears_waiter_immediately_without_leak() {
+    let tmp = TempDir::new().unwrap();
+    let layout = AntigravityLayout::from_roots(tmp.path().join("home"), tmp.path().join("gemini"));
+    let adapter = Arc::new(AntigravityRuntimeAdapter::with_layout(layout));
+
+    let adapter_wait = Arc::clone(&adapter);
+    let handle = tokio::spawn(async move {
+        adapter_wait
+            .inbox()
+            .wait_for_messages("conv-cancel-1", 60)
+            .await
+    });
+
+    // Wait until waiter is registered
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !adapter.inbox().has_waiter("conv-cancel-1").await && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(adapter.inbox().has_waiter("conv-cancel-1").await);
+
+    // Abort/drop the future mid-await -> RAII Drop guard must decrement immediately
+    handle.abort();
+    let _ = handle.await;
+
+    assert!(
+        !adapter.inbox().has_waiter("conv-cancel-1").await,
+        "cancelled wait_for_messages must not leak active_waiters"
+    );
+    assert!(adapter.inbox().waiter_session_ids().await.is_empty());
+}
+
+#[tokio::test]
+async fn wait_inbox_when_already_idle_registers_waiter_before_notifying_queue_and_syncs_live_state()
+{
+    let tmp = TempDir::new().unwrap();
+    let layout = AntigravityLayout::from_roots(tmp.path().join("home"), tmp.path().join("gemini"));
+    let store = FlockStore::open_in_memory().unwrap();
+    let queue_notify = Arc::new(tokio::sync::Notify::new());
+
+    let adapter = Arc::new(
+        AntigravityRuntimeAdapter::with_layout(layout)
+            .with_store(store)
+            .with_queue_notify(Arc::clone(&queue_notify)),
+    );
+
+    // Case 1: Session is ALREADY Idle (normal state after SessionStart/Stop).
+    adapter
+        .handle_hook(
+            "SessionStart",
+            &AntigravityHookPayload {
+                conversation_id: Some("conv-already-idle".to_string()),
+                cwd: Some("/Users/dev/flock".to_string()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    // Consume the permit from SessionStart so we only observe wait_inbox's notification.
+    let _ = tokio::time::timeout(Duration::from_millis(20), queue_notify.notified()).await;
+
+    let adapter_q = Arc::clone(&adapter);
+    let notify_q = Arc::clone(&queue_notify);
+    let queue_worker = tokio::spawn(async move {
+        // Must be woken unconditionally even though the session was already Idle!
+        tokio::time::timeout(Duration::from_secs(2), notify_q.notified())
+            .await
+            .expect("wait_inbox must notify queue even when session is already Idle");
+
+        // At the moment queue wakes, waiter MUST already be registered!
+        assert!(
+            adapter_q.inbox().has_waiter("conv-already-idle").await,
+            "waiter must be registered BEFORE notify_queue fires"
+        );
+
+        // Immediately push a message -> must wake waiter without lost-wakeup race!
+        adapter_q
+            .inbox()
+            .push_messages(
+                "conv-already-idle",
+                vec![make_msg("m-fast", "room-1", "codex", "No lost wakeup!")],
+            )
+            .await;
+    });
+
+    // Yield once so queue_worker is parked on notified()
+    tokio::task::yield_now().await;
+
+    let resp = tokio::time::timeout(
+        Duration::from_secs(2),
+        adapter.wait_inbox("conv-already-idle", 30),
+    )
+    .await
+    .expect("wait_inbox must wake immediately without hanging for timeout")
+    .unwrap();
+    queue_worker.await.unwrap();
+
+    assert!(!resp.timed_out);
+    assert_eq!(resp.messages.len(), 1);
+    assert_eq!(resp.messages[0].content, "No lost wakeup!");
+    assert!(!adapter.inbox().has_waiter("conv-already-idle").await);
+
+    // Case 2: Session was Busy in live_sessions -> wait_inbox must sync live_sessions back to Idle!
+    adapter
+        .handle_hook(
+            "PreInvocation",
+            &AntigravityHookPayload {
+                conversation_id: Some("conv-was-busy".to_string()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        adapter
+            .registry()
+            .get_live_session("conv-was-busy")
+            .await
+            .unwrap()
+            .run_state,
+        RunState::Busy
+    );
+
+    let adapter_q2 = Arc::clone(&adapter);
+    let notify_q2 = Arc::clone(&queue_notify);
+    let worker2 = tokio::spawn(async move {
+        tokio::time::timeout(Duration::from_secs(2), notify_q2.notified())
+            .await
+            .expect("wait_inbox must notify queue");
+        assert!(adapter_q2.inbox().has_waiter("conv-was-busy").await);
+        assert_eq!(
+            adapter_q2
+                .registry()
+                .get_live_session("conv-was-busy")
+                .await
+                .unwrap()
+                .run_state,
+            RunState::Idle,
+            "live_sessions must be synced to Idle before notifying queue"
+        );
+        adapter_q2
+            .inbox()
+            .push_messages(
+                "conv-was-busy",
+                vec![make_msg("m-busy-sync", "room-1", "human", "Synced Idle")],
+            )
+            .await;
+    });
+    tokio::task::yield_now().await;
+
+    let resp2 = tokio::time::timeout(
+        Duration::from_secs(2),
+        adapter.wait_inbox("conv-was-busy", 30),
+    )
+    .await
+    .expect("wait_inbox must return quickly")
+    .unwrap();
+    worker2.await.unwrap();
+    assert!(!resp2.timed_out);
+    assert_eq!(resp2.messages[0].content, "Synced Idle");
+}

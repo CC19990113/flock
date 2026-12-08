@@ -775,20 +775,42 @@ fn installer_doctor_detects_missing_hooks_and_drift() {
 
     let dest = gemini_home.join("config/plugins/flock");
 
-    // Tamper rules/AGENTS.md -> doctor reports drift
+    // Tamper rules/AGENTS.md -> doctor reports drift with valid positional CLI hint
     fs::write(dest.join("rules/AGENTS.md"), "# Drifted\n").unwrap();
     let drift_checks = adapter.doctor(&paths).unwrap();
-    assert!(drift_checks.iter().any(|c| c.name == "antigravity_drift" && !c.ok));
+    let drift_check = drift_checks
+        .iter()
+        .find(|c| c.name == "antigravity_drift" && !c.ok)
+        .expect("expected antigravity_drift failure");
+    assert!(
+        drift_check.message.contains("flock apply antigravity"),
+        "expected valid CLI hint, got: {}",
+        drift_check.message
+    );
+    assert!(
+        !drift_check.message.contains("--target antigravity"),
+        "hint must not use invalid --target flag: {}",
+        drift_check.message
+    );
 
     // Corrupt hooks.json -> doctor reports invalid hooks.json
     fs::write(dest.join("hooks.json"), "{not-json").unwrap();
     let bad_hooks = adapter.doctor(&paths).unwrap();
     assert!(bad_hooks.iter().any(|c| c.name == "antigravity_hooks" && !c.ok));
 
-    // Remove hooks.json -> doctor reports missing hooks.json
+    // Remove hooks.json -> doctor reports missing hooks.json with valid CLI hint
     fs::remove_file(dest.join("hooks.json")).unwrap();
     let missing_hooks = adapter.doctor(&paths).unwrap();
-    assert!(missing_hooks.iter().any(|c| c.name == "antigravity_hooks" && !c.ok));
+    let missing_hook_check = missing_hooks
+        .iter()
+        .find(|c| c.name == "antigravity_hooks" && !c.ok)
+        .expect("expected antigravity_hooks failure");
+    assert!(
+        missing_hook_check.message.contains("flock apply antigravity"),
+        "expected valid CLI hint, got: {}",
+        missing_hook_check.message
+    );
+    assert!(!missing_hook_check.message.contains("--target antigravity"));
 }
 
 #[test]
