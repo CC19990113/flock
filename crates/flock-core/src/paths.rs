@@ -67,46 +67,6 @@ pub fn user_home_dir() -> PathBuf {
     )
 }
 
-/// Returns `$CLAUDE_CONFIG_DIR` or `~/.claude`.
-pub fn claude_config_dir() -> PathBuf {
-    if let Some(val) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()) {
-        return PathBuf::from(val);
-    }
-    user_home_dir().join(".claude")
-}
-
-/// Returns `$CODEX_HOME` or `~/.codex`.
-pub fn codex_home() -> PathBuf {
-    if let Some(val) = std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(val);
-    }
-    user_home_dir().join(".codex")
-}
-
-/// Returns `$OPENCODE_CONFIG_DIR`, `$XDG_CONFIG_HOME/opencode`, or `~/.config/opencode`
-/// (with `%APPDATA%\opencode` fallback on Windows if `~/.config/opencode` does not exist).
-pub fn opencode_config_dir() -> PathBuf {
-    if let Some(val) = std::env::var_os("OPENCODE_CONFIG_DIR").filter(|v| !v.is_empty()) {
-        return PathBuf::from(val);
-    }
-    if let Some(val) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(val).join("opencode");
-    }
-    let default_dir = user_home_dir().join(".config").join("opencode");
-    #[cfg(windows)]
-    {
-        if !default_dir.exists() {
-            if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
-                let win_dir = PathBuf::from(appdata).join("opencode");
-                if win_dir.exists() {
-                    return win_dir;
-                }
-            }
-        }
-    }
-    default_dir
-}
-
 #[derive(Debug, Default)]
 struct CliBinEnv<'a> {
     appdata: Option<&'a Path>,
@@ -120,171 +80,6 @@ fn non_empty_env_path(key: &str) -> Option<PathBuf> {
     std::env::var_os(key)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-}
-
-#[cfg(any(windows, test))]
-fn msix_package_version_key(package_full_name: &str, prefix: &str) -> Vec<u64> {
-    let rest = package_full_name.get(prefix.len()..).unwrap_or("");
-    let version_part = rest.split('_').next().unwrap_or("");
-    let nums: Vec<u64> = version_part
-        .split('.')
-        .filter_map(|seg| seg.parse::<u64>().ok())
-        .collect();
-    if nums.is_empty() { vec![0] } else { nums }
-}
-
-#[cfg(any(windows, test))]
-fn collect_msix_package_sub_dirs(
-    packages: &[(String, PathBuf)],
-    prefix: &str,
-    rel_segments: &[&str],
-) -> Vec<PathBuf> {
-    let mut matching: Vec<(&str, &PathBuf, Vec<u64>)> = packages
-        .iter()
-        .filter(|(name, _)| {
-            name.get(..prefix.len())
-                .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
-        })
-        .map(|(name, root)| {
-            (
-                name.as_str(),
-                root,
-                msix_package_version_key(name, prefix),
-            )
-        })
-        .collect();
-    matching.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.0.cmp(a.0)));
-    matching
-        .into_iter()
-        .filter_map(|(_, root, _)| {
-            let mut candidate = root.clone();
-            for seg in rel_segments {
-                candidate.push(seg);
-            }
-            candidate.is_dir().then_some(candidate)
-        })
-        .collect()
-}
-
-#[cfg(windows)]
-fn windows_msix_packages_from_registry(prefix: &str) -> Vec<(String, PathBuf)> {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
-    use windows_sys::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, KEY_READ, REG_EXPAND_SZ, REG_SZ, RegCloseKey, RegEnumKeyExW,
-        RegOpenKeyExW, RegQueryValueExW,
-    };
-
-    fn to_wide_nul(s: &str) -> Vec<u16> {
-        OsStr::new(s).encode_wide().chain(Some(0)).collect()
-    }
-
-    let subkey_w = to_wide_nul(
-        r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages",
-    );
-    let value_w = to_wide_nul("PackageRootFolder");
-
-    let mut root_key: HKEY = std::ptr::null_mut();
-    let open_rc =
-        unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey_w.as_ptr(), 0, KEY_READ, &mut root_key) };
-    if open_rc != ERROR_SUCCESS || root_key.is_null() {
-        return Vec::new();
-    }
-
-    let mut results = Vec::new();
-    let mut index: u32 = 0;
-    loop {
-        let mut name_buf = vec![0u16; 512];
-        let mut name_len = name_buf.len() as u32;
-        let enum_rc = unsafe {
-            RegEnumKeyExW(
-                root_key,
-                index,
-                name_buf.as_mut_ptr(),
-                &mut name_len,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        };
-        index += 1;
-
-        if enum_rc == ERROR_NO_MORE_ITEMS {
-            break;
-        }
-        if enum_rc == ERROR_MORE_DATA {
-            continue;
-        }
-        if enum_rc != ERROR_SUCCESS {
-            break;
-        }
-
-        let pkg_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
-        if !pkg_name
-            .get(..prefix.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
-        {
-            continue;
-        }
-
-        let pkg_sub_w = to_wide_nul(&pkg_name);
-        let mut pkg_key: HKEY = std::ptr::null_mut();
-        let pkg_rc = unsafe {
-            RegOpenKeyExW(root_key, pkg_sub_w.as_ptr(), 0, KEY_READ, &mut pkg_key)
-        };
-        if pkg_rc != ERROR_SUCCESS || pkg_key.is_null() {
-            continue;
-        }
-
-        let mut val_type: u32 = 0;
-        let mut byte_len: u32 = 0;
-        let size_rc = unsafe {
-            RegQueryValueExW(
-                pkg_key,
-                value_w.as_ptr(),
-                std::ptr::null_mut(),
-                &mut val_type,
-                std::ptr::null_mut(),
-                &mut byte_len,
-            )
-        };
-        if size_rc == ERROR_SUCCESS
-            && (val_type == REG_SZ || val_type == REG_EXPAND_SZ)
-            && byte_len > 0
-        {
-            let mut data_w = vec![0u16; (byte_len as usize).div_ceil(2)];
-            let mut actual_bytes = (data_w.len() * 2) as u32;
-            let read_rc = unsafe {
-                RegQueryValueExW(
-                    pkg_key,
-                    value_w.as_ptr(),
-                    std::ptr::null_mut(),
-                    &mut val_type,
-                    data_w.as_mut_ptr() as *mut u8,
-                    &mut actual_bytes,
-                )
-            };
-            if read_rc == ERROR_SUCCESS {
-                let u16_len = (actual_bytes as usize / 2).min(data_w.len());
-                let raw = String::from_utf16_lossy(&data_w[..u16_len]);
-                let trimmed = raw.trim_end_matches('\0').trim();
-                if !trimmed.is_empty() {
-                    results.push((pkg_name, PathBuf::from(trimmed)));
-                }
-            }
-        }
-
-        unsafe {
-            RegCloseKey(pkg_key);
-        }
-    }
-
-    unsafe {
-        RegCloseKey(root_key);
-    }
-    results
 }
 
 fn extra_cli_bin_dirs_with_env(
@@ -304,16 +99,11 @@ fn extra_cli_bin_dirs_with_env(
             dirs.push(local_path.join("pnpm"));
             dirs.push(local_path.join("Microsoft").join("WinGet").join("Links"));
             dirs.push(local_path.join("Microsoft").join("WindowsApps"));
-            dirs.push(local_path.join("Programs").join("OpenCode").join("resources"));
-            dirs.push(local_path.join("OpenCode").join("resources"));
-            dirs.push(local_path.join("Programs").join("claude-code"));
-            dirs.push(local_path.join("AnthropicClaude"));
             dirs.push(local_path.join("Flock"));
             dirs.push(local_path.join("Flock").join("resources"));
         }
         if let Some(pf) = env.program_files {
             dirs.push(pf.join("nodejs"));
-            dirs.push(pf.join("OpenCode").join("resources"));
             dirs.push(pf.join("Flock"));
             dirs.push(pf.join("Flock").join("resources"));
         }
@@ -324,54 +114,15 @@ fn extra_cli_bin_dirs_with_env(
             dirs.push(nvm.to_path_buf());
         }
         dirs.push(home.join(".bun").join("bin"));
-        dirs.push(home.join(".opencode").join("bin"));
         dirs.push(home.join("scoop").join("shims"));
         dirs.push(home.join(".cargo").join("bin"));
         dirs.push(home.join(".volta").join("bin"));
-
-        // VS Code Claude Code extension native binary (newest version first)
-        let vscode_exts = home.join(".vscode").join("extensions");
-        if let Ok(entries) = std::fs::read_dir(&vscode_exts) {
-            let mut ext_dirs: Vec<PathBuf> = entries
-                .flatten()
-                .filter_map(|e| {
-                    let name = e.file_name().to_string_lossy().into_owned();
-                    if name.starts_with("anthropic.claude-code-") {
-                        let native = e.path().join("resources").join("native-binary");
-                        native.is_dir().then_some(native)
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            ext_dirs.sort_by(|a, b| b.cmp(a));
-            dirs.extend(ext_dirs);
-        }
-
-        // Microsoft Store MSIX Codex Desktop bundled CLI (newest version first)
-        #[cfg(windows)]
-        {
-            let msix_pkgs = windows_msix_packages_from_registry("OpenAI.Codex_");
-            dirs.extend(collect_msix_package_sub_dirs(
-                &msix_pkgs,
-                "OpenAI.Codex_",
-                &["app", "resources"],
-            ));
-        }
     } else {
         dirs.push(home.join(".local").join("bin"));
-        dirs.push(home.join(".opencode").join("bin"));
         dirs.push(home.join(".bun").join("bin"));
         dirs.push(home.join(".cargo").join("bin"));
         dirs.push(PathBuf::from("/usr/local/bin"));
         dirs.push(PathBuf::from("/opt/homebrew/bin"));
-        dirs.push(PathBuf::from("/Applications/Codex.app/Contents/Resources"));
-        dirs.push(
-            home.join("Applications")
-                .join("Codex.app")
-                .join("Contents")
-                .join("Resources"),
-        );
     }
     dirs
 }
@@ -903,28 +654,12 @@ mod tests {
         assert!(dirs.contains(&home.join(".local").join("bin")));
         assert!(dirs.contains(&home.join(".cargo").join("bin")));
         assert!(dirs.contains(&home.join(".bun").join("bin")));
-        assert!(dirs.contains(&home.join(".opencode").join("bin")));
     }
 
     #[test]
-    fn test_windows_extra_cli_bin_dirs_includes_windowsapps_opencode_claude_and_vscode() {
+    fn test_windows_extra_cli_bin_dirs_includes_standard_user_and_runtime_dirs() {
         let tmp = std::env::temp_dir().join(format!("flock-win-dirs-{}", Uuid::new_v4()));
         let home = tmp.join("home");
-        let vscode_v1 = home
-            .join(".vscode")
-            .join("extensions")
-            .join("anthropic.claude-code-2.0.10-win32-x64")
-            .join("resources")
-            .join("native-binary");
-        let vscode_v2 = home
-            .join(".vscode")
-            .join("extensions")
-            .join("anthropic.claude-code-2.1.0-win32-x64")
-            .join("resources")
-            .join("native-binary");
-        std::fs::create_dir_all(&vscode_v1).unwrap();
-        std::fs::create_dir_all(&vscode_v2).unwrap();
-
         let appdata = tmp.join("AppDataRoaming");
         let local = tmp.join("AppDataLocal");
         let pf = tmp.join("ProgramFiles");
@@ -944,65 +679,11 @@ mod tests {
         );
 
         assert!(dirs.contains(&local.join("Microsoft").join("WindowsApps")));
-        assert!(dirs.contains(&local.join("Programs").join("OpenCode").join("resources")));
-        assert!(dirs.contains(&local.join("OpenCode").join("resources")));
-        assert!(dirs.contains(&local.join("Programs").join("claude-code")));
-        assert!(dirs.contains(&local.join("AnthropicClaude")));
         assert!(dirs.contains(&local.join("Flock").join("resources")));
         assert!(dirs.contains(&pf.join("nodejs")));
-        assert!(dirs.contains(&pf.join("OpenCode").join("resources")));
         assert!(dirs.contains(&pf86.join("nodejs")));
         assert!(dirs.contains(&appdata.join("fnm").join("aliases").join("default")));
         assert!(dirs.contains(&nvm));
-
-        let pos_v2 = dirs.iter().position(|p| p == &vscode_v2).expect("v2 present");
-        let pos_v1 = dirs.iter().position(|p| p == &vscode_v1).expect("v1 present");
-        assert!(pos_v2 < pos_v1, "newer VS Code extension should appear first");
-
-        let _ = std::fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn test_collect_msix_package_sub_dirs_filters_and_sorts_newest_first() {
-        let tmp = std::env::temp_dir().join(format!("flock-msix-dirs-{}", Uuid::new_v4()));
-        let codex_v1 = tmp.join("OpenAI.Codex_26.900.0_x64__abc");
-        let codex_v2 = tmp.join("OpenAI.Codex_26.1100.0_x64__abc");
-        let codex_v3 = tmp.join("OpenAI.Codex_26.1201.5006.0_x64__abc");
-        let runtime_pkg = tmp.join("OpenAI.CodexPrimaryRuntime.v26_x64__xyz");
-
-        std::fs::create_dir_all(codex_v1.join("app").join("resources")).unwrap();
-        std::fs::create_dir_all(codex_v2.join("app").join("resources")).unwrap();
-        std::fs::create_dir_all(codex_v3.join("app").join("resources")).unwrap();
-        std::fs::create_dir_all(runtime_pkg.join("app").join("resources")).unwrap();
-
-        let packages = vec![
-            (
-                "OpenAI.CodexPrimaryRuntime.v26_x64__xyz".to_string(),
-                runtime_pkg,
-            ),
-            (
-                "OpenAI.Codex_26.900.0_x64__abc".to_string(),
-                codex_v1.clone(),
-            ),
-            (
-                "OpenAI.Codex_26.1100.0_x64__abc".to_string(),
-                codex_v2.clone(),
-            ),
-            (
-                "OpenAI.Codex_26.1201.5006.0_x64__abc".to_string(),
-                codex_v3.clone(),
-            ),
-        ];
-
-        let dirs = collect_msix_package_sub_dirs(&packages, "OpenAI.Codex_", &["app", "resources"]);
-        assert_eq!(
-            dirs,
-            vec![
-                codex_v3.join("app").join("resources"),
-                codex_v2.join("app").join("resources"),
-                codex_v1.join("app").join("resources"),
-            ]
-        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -1018,7 +699,7 @@ mod tests {
         let default_forbidden = home.join(".gemini").join("config").join("config.json");
         let custom_forbidden = custom_gemini.join("config").join("config.json");
         let allowed_mcp = home.join(".gemini").join("config").join("mcp_config.json");
-        let allowed_gemini_cli = home.join(".gemini").join("settings.json");
+        let allowed_sibling = home.join(".gemini").join("settings.json");
 
         assert!(is_forbidden_config_path_with_roots(
             &default_forbidden,
@@ -1072,7 +753,7 @@ mod tests {
             &custom_gemini
         ));
         assert!(!is_forbidden_config_path_with_roots(
-            &allowed_gemini_cli,
+            &allowed_sibling,
             &home,
             &custom_gemini
         ));

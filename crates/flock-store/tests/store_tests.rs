@@ -12,7 +12,7 @@ fn test_peers_sessions_rooms_fts_and_recovery() {
 
     // Default peers seeded + peers.toml written
     let peers = store.list_peers().unwrap();
-    assert_eq!(peers.len(), 6);
+    assert_eq!(peers.len(), 2);
     assert!(dir.path().join("peers.toml").exists());
 
     // Custom peer upsert & delete
@@ -421,7 +421,7 @@ retry_backoff_ms = 1000
 
     let store = FlockStore::open(dir.path()).unwrap();
     let peers = store.list_peers().unwrap();
-    assert_eq!(peers.len(), 6);
+    assert_eq!(peers.len(), 2);
 
     // Existing user-configured peer must remain intact
     let agy = store.get_peer("antigravity").unwrap().unwrap();
@@ -431,20 +431,212 @@ retry_backoff_ms = 1000
     assert!(!agy.permissions.allow_new_session);
     assert_eq!(agy.permissions.debounce_ms, 5000);
 
-    // Newly seeded default peers must all be present
-    for expected in ["dsh", "claude", "codex", "opencode", "gemini"] {
-        assert!(
-            store.get_peer(expected).unwrap().is_some(),
-            "expected missing default peer {expected} to be seeded"
-        );
-    }
+    // Newly seeded default peer must be present
+    assert!(
+        store.get_peer("dsh").unwrap().is_some(),
+        "expected missing default peer dsh to be seeded"
+    );
 
     // Re-opening must preserve both custom peer and seeded defaults
     drop(store);
     let reopened = FlockStore::open(dir.path()).unwrap();
-    assert_eq!(reopened.list_peers().unwrap().len(), 6);
+    assert_eq!(reopened.list_peers().unwrap().len(), 2);
     assert_eq!(
         reopened.get_peer("antigravity").unwrap().unwrap().display_name,
         "My Custom Antigravity"
     );
+}
+
+#[test]
+fn test_upgrade_boot_prunes_legacy_harnesses_from_toml_and_sqlite() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("flock.db");
+
+    // Pre-populate legacy SQLite database with removed harnesses, their sessions,
+    // a custom Remote peer, and existing rooms/messages/deliveries that must survive.
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE peers (
+                id TEXT PRIMARY KEY,
+                display_name TEXT NOT NULL,
+                harness_kind TEXT NOT NULL,
+                capabilities_json TEXT NOT NULL,
+                description TEXT NOT NULL,
+                endpoint_json TEXT NOT NULL,
+                permissions_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE sessions (
+                peer_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                title TEXT,
+                workspace_path TEXT,
+                run_state TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                summary TEXT,
+                PRIMARY KEY (peer_id, session_id)
+            );
+            CREATE TABLE rooms (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                archived INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE messages (
+                id TEXT PRIMARY KEY,
+                room_id TEXT NOT NULL,
+                from_peer TEXT NOT NULL,
+                from_session TEXT,
+                content TEXT NOT NULL,
+                reply_to TEXT,
+                hop_count INTEGER NOT NULL DEFAULT 0,
+                attachments_json TEXT NOT NULL DEFAULT '[]',
+                created_at INTEGER NOT NULL
+            );
+            CREATE TABLE deliveries (
+                id TEXT PRIMARY KEY,
+                message_id TEXT NOT NULL,
+                room_id TEXT NOT NULL,
+                from_peer TEXT NOT NULL,
+                target_peer TEXT NOT NULL,
+                target_session TEXT,
+                session_strategy_json TEXT NOT NULL,
+                status TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT,
+                debounce_until INTEGER,
+                next_retry_at INTEGER,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                delivered_at INTEGER
+            );
+
+            INSERT INTO peers VALUES
+                ('antigravity', 'Antigravity', '"antigravity"', '[]', 'AGY', '{"kind":"local"}', '{}', 100),
+                ('dsh', 'DSH Desktop', '"dsh_desktop"', '[]', 'DSH', '{"kind":"local"}', '{}', 100),
+                ('claude', 'Claude Code', '"claude_code"', '[]', 'Legacy Claude', '{"kind":"local"}', '{}', 100),
+                ('codex', 'Codex', '"codex"', '[]', 'Legacy Codex', '{"kind":"local"}', '{}', 100),
+                ('opencode', 'OpenCode', '"open_code"', '[]', 'Legacy OpenCode', '{"kind":"local"}', '{}', 100),
+                ('gemini', 'Gemini CLI', '"gemini_cli"', '[]', 'Legacy Gemini', '{"kind":"local"}', '{}', 100),
+                ('custom-codex', 'Custom Codex', '"Codex"', '[]', 'Legacy Custom Kind', '{"kind":"local"}', '{}', 100),
+                ('partner-remote', 'Partner Remote', '"remote"', '["coding"]', 'Keep me', '{"kind":"remote","url":"http://10.0.0.2:47200"}', '{}', 100);
+
+            INSERT INTO sessions VALUES
+                ('dsh', 'dsh-s1', 'DSH work', '/repo', '"idle"', 100, NULL),
+                ('claude', 'claude-s1', 'Old Claude', '/repo', '"idle"', 100, NULL),
+                ('codex', 'codex-s1', 'Old Codex', '/repo', '"idle"', 100, NULL),
+                ('opencode', 'oc-s1', 'Old OpenCode', '/repo', '"idle"', 100, NULL),
+                ('gemini', 'gem-s1', 'Old Gemini', '/repo', '"idle"', 100, NULL),
+                ('custom-codex', 'cc-s1', 'Old Custom', '/repo', '"idle"', 100, NULL);
+
+            INSERT INTO rooms VALUES ('r-legacy', 'History Room', 0, 10, 20);
+            INSERT INTO messages VALUES ('m-legacy', 'r-legacy', 'claude', 'claude-s1', 'historical message', NULL, 0, '[]', 20);
+            INSERT INTO deliveries VALUES ('d-legacy', 'm-legacy', 'r-legacy', 'dsh', 'claude', NULL, '{"kind":"auto"}', '"delivered"', 1, NULL, NULL, NULL, 20, 20, 20);
+            "#,
+        )
+        .unwrap();
+    }
+
+    // Legacy peers.toml containing removed harness variants + a custom remote peer
+    let legacy_toml = r#"
+[[peers]]
+id = "antigravity"
+display_name = "My Antigravity"
+harness_kind = "antigravity"
+description = "Customized AGY"
+
+[peers.endpoint]
+kind = "local"
+
+[[peers]]
+id = "claude"
+display_name = "Claude Code"
+harness_kind = "claude_code"
+description = "Legacy"
+
+[peers.endpoint]
+kind = "local"
+
+[[peers]]
+id = "codex"
+display_name = "Codex"
+harness_kind = "codex"
+description = "Legacy"
+
+[peers.endpoint]
+kind = "local"
+
+[[peers]]
+id = "opencode"
+display_name = "OpenCode"
+harness_kind = "open_code"
+description = "Legacy"
+
+[peers.endpoint]
+kind = "local"
+
+[[peers]]
+id = "gemini"
+display_name = "Gemini CLI"
+harness_kind = "gemini_cli"
+description = "Legacy"
+
+[peers.endpoint]
+kind = "local"
+
+[[peers]]
+id = "partner-remote"
+display_name = "Partner Remote"
+harness_kind = "remote"
+capabilities = ["coding"]
+description = "Keep me"
+
+[peers.endpoint]
+kind = "remote"
+url = "http://10.0.0.2:47200"
+"#;
+    std::fs::write(dir.path().join("peers.toml"), legacy_toml).unwrap();
+
+    // Boot must succeed without crashing and prune all legacy built-in peers & sessions
+    let store = FlockStore::open(dir.path()).unwrap();
+    let mut peer_ids: Vec<String> = store.list_peers().unwrap().into_iter().map(|p| p.id).collect();
+    peer_ids.sort();
+    assert_eq!(peer_ids, vec!["antigravity", "dsh", "partner-remote"]);
+
+    // Customized Antigravity and Remote peer preserved
+    assert_eq!(
+        store.get_peer("antigravity").unwrap().unwrap().display_name,
+        "My Antigravity"
+    );
+    assert_eq!(
+        store.get_peer("partner-remote").unwrap().unwrap().harness_kind,
+        HarnessKind::Remote
+    );
+
+    // No zombie legacy peers or sessions remain
+    for removed in ["claude", "codex", "opencode", "gemini", "custom-codex"] {
+        assert!(store.get_peer(removed).unwrap().is_none());
+        assert!(store.list_sessions(Some(removed)).unwrap().is_empty());
+    }
+    assert_eq!(store.list_sessions(Some("dsh")).unwrap().len(), 1);
+
+    // Rooms, messages, and deliveries are preserved intact
+    assert!(store.get_room("r-legacy").unwrap().is_some());
+    assert!(store.get_message("m-legacy").unwrap().is_some());
+    assert!(store.get_delivery("d-legacy").unwrap().is_some());
+
+    // Rewritten peers.toml must parse strictly with only surviving peers
+    let rewritten = std::fs::read_to_string(dir.path().join("peers.toml")).unwrap();
+    assert!(!rewritten.contains("claude_code"));
+    assert!(!rewritten.contains("codex"));
+    assert!(!rewritten.contains("open_code"));
+    assert!(!rewritten.contains("gemini_cli"));
+
+    // Second boot is idempotent
+    drop(store);
+    let reopened = FlockStore::open(dir.path()).unwrap();
+    assert_eq!(reopened.list_peers().unwrap().len(), 3);
 }

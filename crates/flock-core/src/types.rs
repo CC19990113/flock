@@ -32,14 +32,6 @@ pub enum HarnessKind {
     Antigravity,
     #[serde(alias = "DshDesktop", alias = "dsh")]
     DshDesktop,
-    #[serde(alias = "ClaudeCode", alias = "claude")]
-    ClaudeCode,
-    #[serde(alias = "Codex")]
-    Codex,
-    #[serde(alias = "OpenCode", alias = "opencode")]
-    OpenCode,
-    #[serde(alias = "GeminiCli", alias = "gemini")]
-    GeminiCli,
     #[serde(alias = "Remote")]
     Remote,
 }
@@ -49,10 +41,6 @@ impl fmt::Display for HarnessKind {
         let s = match self {
             Self::Antigravity => "antigravity",
             Self::DshDesktop => "dsh_desktop",
-            Self::ClaudeCode => "claude_code",
-            Self::Codex => "codex",
-            Self::OpenCode => "open_code",
-            Self::GeminiCli => "gemini_cli",
             Self::Remote => "remote",
         };
         f.write_str(s)
@@ -171,62 +159,6 @@ pub fn default_peers() -> Vec<PeerProfile> {
                 "tools".to_string(),
             ],
             description: "DeepSeek Harness Desktop agent peer".to_string(),
-            endpoint: PeerEndpoint::Local,
-            permissions: PeerPermissions::default(),
-        },
-        PeerProfile {
-            id: "claude".to_string(),
-            display_name: "Claude Code".to_string(),
-            harness_kind: HarnessKind::ClaudeCode,
-            capabilities: vec![
-                "coding".to_string(),
-                "cli".to_string(),
-                "terminal".to_string(),
-                "sessions".to_string(),
-            ],
-            description: "Claude Code CLI agent peer".to_string(),
-            endpoint: PeerEndpoint::Local,
-            permissions: PeerPermissions::default(),
-        },
-        PeerProfile {
-            id: "codex".to_string(),
-            display_name: "Codex".to_string(),
-            harness_kind: HarnessKind::Codex,
-            capabilities: vec![
-                "coding".to_string(),
-                "cli".to_string(),
-                "terminal".to_string(),
-                "sessions".to_string(),
-            ],
-            description: "Codex CLI agent peer".to_string(),
-            endpoint: PeerEndpoint::Local,
-            permissions: PeerPermissions::default(),
-        },
-        PeerProfile {
-            id: "opencode".to_string(),
-            display_name: "OpenCode".to_string(),
-            harness_kind: HarnessKind::OpenCode,
-            capabilities: vec![
-                "coding".to_string(),
-                "cli".to_string(),
-                "terminal".to_string(),
-                "sessions".to_string(),
-            ],
-            description: "OpenCode CLI agent peer".to_string(),
-            endpoint: PeerEndpoint::Local,
-            permissions: PeerPermissions::default(),
-        },
-        PeerProfile {
-            id: "gemini".to_string(),
-            display_name: "Gemini CLI".to_string(),
-            harness_kind: HarnessKind::GeminiCli,
-            capabilities: vec![
-                "coding".to_string(),
-                "cli".to_string(),
-                "terminal".to_string(),
-                "sessions".to_string(),
-            ],
-            description: "Gemini CLI agent peer".to_string(),
             endpoint: PeerEndpoint::Local,
             permissions: PeerPermissions::default(),
         },
@@ -523,14 +455,6 @@ pub enum HarnessTarget {
     Antigravity,
     #[serde(alias = "DshDesktop", alias = "dsh")]
     DshDesktop,
-    #[serde(alias = "ClaudeCode", alias = "claude", alias = "claude-code")]
-    ClaudeCode,
-    #[serde(alias = "Codex")]
-    Codex,
-    #[serde(alias = "OpenCode", alias = "opencode", alias = "open-code")]
-    OpenCode,
-    #[serde(alias = "GeminiCli", alias = "gemini", alias = "gemini-cli")]
-    GeminiCli,
 }
 
 impl fmt::Display for HarnessTarget {
@@ -539,10 +463,6 @@ impl fmt::Display for HarnessTarget {
             Self::All => f.write_str("all"),
             Self::Antigravity => f.write_str("antigravity"),
             Self::DshDesktop => f.write_str("dsh_desktop"),
-            Self::ClaudeCode => f.write_str("claude_code"),
-            Self::Codex => f.write_str("codex"),
-            Self::OpenCode => f.write_str("open_code"),
-            Self::GeminiCli => f.write_str("gemini_cli"),
         }
     }
 }
@@ -659,8 +579,8 @@ mod tests {
         assert_eq!(cfg.updated_at, 0);
 
         let sync_req: crate::wire::SessionGraphSyncRequest =
-            serde_json::from_str(r#"{"sources":["dsh","claude"]}"#).unwrap();
-        assert_eq!(sync_req.sources, vec!["dsh", "claude"]);
+            serde_json::from_str(r#"{"sources":["dsh","antigravity"]}"#).unwrap();
+        assert_eq!(sync_req.sources, vec!["dsh", "antigravity"]);
         assert!(!sync_req.force);
         assert!(sync_req.save_setup);
 
@@ -717,33 +637,21 @@ mod tests {
 
         // HarnessTarget aliases & serialization
         assert_eq!(
-            serde_json::from_str::<HarnessTarget>("\"claude\"").unwrap(),
-            HarnessTarget::ClaudeCode
+            serde_json::from_str::<HarnessTarget>("\"all\"").unwrap(),
+            HarnessTarget::All
         );
         assert_eq!(
-            serde_json::from_str::<HarnessTarget>("\"claude_code\"").unwrap(),
-            HarnessTarget::ClaudeCode
+            serde_json::from_str::<HarnessTarget>("\"antigravity\"").unwrap(),
+            HarnessTarget::Antigravity
         );
         assert_eq!(
-            serde_json::from_str::<HarnessTarget>("\"codex\"").unwrap(),
-            HarnessTarget::Codex
+            serde_json::from_str::<HarnessTarget>("\"dsh\"").unwrap(),
+            HarnessTarget::DshDesktop
         );
         assert_eq!(
-            serde_json::from_str::<HarnessTarget>("\"opencode\"").unwrap(),
-            HarnessTarget::OpenCode
+            serde_json::from_str::<HarnessTarget>("\"dsh_desktop\"").unwrap(),
+            HarnessTarget::DshDesktop
         );
-        assert_eq!(
-            serde_json::from_str::<HarnessTarget>("\"open_code\"").unwrap(),
-            HarnessTarget::OpenCode
-        );
-        assert_eq!(
-            serde_json::from_str::<HarnessTarget>("\"gemini\"").unwrap(),
-            HarnessTarget::GeminiCli
-        );
-        assert_eq!(
-            serde_json::from_str::<HarnessTarget>("\"gemini_cli\"").unwrap(),
-            HarnessTarget::GeminiCli
-        );
-        assert_eq!(default_peers().len(), 6);
+        assert_eq!(default_peers().len(), 2);
     }
 }

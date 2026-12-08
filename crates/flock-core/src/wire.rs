@@ -400,7 +400,7 @@ mod tests {
     #[test]
     fn extended_stream_delta_and_work_record_roundtrip() {
         let payload = StreamDeltaPayload {
-            peer_id: "claude".to_string(),
+            peer_id: "antigravity".to_string(),
             session_id: "sess-1".to_string(),
             room_id: Some("room-1".to_string()),
             message_id: Some("msg-1".to_string()),
