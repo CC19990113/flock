@@ -3,7 +3,6 @@ use crate::types::{
     SessionRef, TargetRoute,
 };
 use serde::{Deserialize, Serialize};
-use std::fmt;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HealthResponse {
@@ -61,36 +60,6 @@ pub struct HarnessActionRequest {
     pub target: HarnessTarget,
     #[serde(default)]
     pub dry_run: bool,
-}
-
-/// Registered in-memory ONLY in flockd; never written to disk or logs.
-// TODO(wave2): move RegisterAntigravityEnvRequest & WaitInboxResponse into
-// `flock-adapter-antigravity` once `flock-hub` and `flock-cli` migrate to adapter-owned routes.
-#[derive(Clone, Serialize, Deserialize)]
-pub struct RegisterAntigravityEnvRequest {
-    pub conversation_id: String,
-    pub ls_address: String,
-    pub csrf_token: String,
-    #[serde(default)]
-    pub project_id: Option<String>,
-}
-
-impl fmt::Debug for RegisterAntigravityEnvRequest {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RegisterAntigravityEnvRequest")
-            .field("conversation_id", &self.conversation_id)
-            .field("ls_address", &self.ls_address)
-            .field("csrf_token", &"[REDACTED]")
-            .field("project_id", &self.project_id)
-            .finish()
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WaitInboxResponse {
-    pub session_id: String,
-    pub messages: Vec<ChatMessage>,
-    pub timed_out: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
