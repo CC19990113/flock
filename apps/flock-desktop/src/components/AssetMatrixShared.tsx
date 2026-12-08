@@ -30,7 +30,6 @@ export function formatSourceHarnessLabel(
   if (s === "external:magpie") return "Magpie";
   if (s === "external:agents") return "~/.agents/skills";
   if (s === "external:xdg-agents") return "~/.config/agents/skills";
-  if (s === "external:claude-disabled") return "Claude (Disabled)";
   if (s === "external:linked-lib") return t.externalSources.linkedLibLabel;
   if (s.startsWith("custom:")) return s.slice("custom:".length);
   return getHarnessShortLabel(t, s) || s;
@@ -70,7 +69,7 @@ interface PeerToggleMatrixProps {
 }
 
 /**
- * Renders the 6-harness independent toggle matrix with optional per-peer advisory indicators.
+ * Renders the per-harness independent toggle matrix with optional per-peer advisory indicators.
  */
 export const PeerToggleMatrix: React.FC<PeerToggleMatrixProps> = ({
   t,

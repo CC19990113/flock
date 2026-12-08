@@ -14,10 +14,6 @@ interface PeerAvatarProps {
 const HARNESS_MONOGRAM: Record<HarnessKind, string> = {
   antigravity: "AG",
   dsh_desktop: "DS",
-  claude_code: "CL",
-  codex: "CX",
-  open_code: "OC",
-  gemini_cli: "GM",
   remote: "RM",
 };
 

@@ -37,31 +37,19 @@ type WizardStage = "discovering" | "select" | "syncing" | "done";
 const SOURCE_COLOR: Record<string, string> = {
   dsh: "var(--accent)",
   antigravity: "var(--green)",
-  codex: "var(--blue)",
-  claude: "var(--amber)",
-  opencode: "var(--teal)",
-  gemini: "var(--purple)",
   flock_rooms: "var(--text-secondary)",
 };
 
 const SOURCE_SHORT: Record<string, string> = {
   dsh: "DSH",
-  codex: "Codex",
   antigravity: "Antigravity",
-  claude: "Claude",
-  opencode: "OpenCode",
-  gemini: "Gemini",
   flock_rooms: "Rooms",
 };
 
 const ORBIT_COORDS: Array<{ x: number; y: number }> = [
-  { x: 86, y: 54 },
-  { x: 260, y: 26 },
-  { x: 434, y: 54 },
-  { x: 64, y: 124 },
-  { x: 456, y: 124 },
-  { x: 112, y: 204 },
-  { x: 408, y: 204 },
+  { x: 260, y: 28 },
+  { x: 102, y: 196 },
+  { x: 418, y: 196 },
 ];
 
 interface FeedEntry {

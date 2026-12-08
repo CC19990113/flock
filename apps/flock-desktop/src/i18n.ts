@@ -87,7 +87,6 @@ export interface Messages {
     jumpToRoom: string;
     emptyFilteredRooms: string;
     openInApp: string;
-    openInTerminalTitle: string;
     openGuiAppTitle: string;
     openedTerminalToast: string;
     openedAppCopiedToast: string;
@@ -266,10 +265,7 @@ export interface Messages {
     searching: string;
     sourceLabel: string;
     sourceAll: string;
-    sources: Record<
-      "dsh" | "codex" | "antigravity" | "claude" | "opencode" | "gemini" | "flock_rooms",
-      string
-    >;
+    sources: Record<"dsh" | "antigravity" | "flock_rooms", string>;
     workspacePlaceholder: string;
     reindexBtn: string;
     reindexing: string;
@@ -509,7 +505,6 @@ export interface Messages {
     fileCountSingular: string;
     sourceOriginLabel: string;
     peerAccessLabel: string;
-    opencodeClaudeAdvisory: string;
     editSkillMd: string;
     rollback: string;
     deleteBtn: string;
@@ -604,7 +599,7 @@ const EN_MESSAGES: Messages = {
       sessiongraph: {
         nav: "Session History",
         title: "Cross-Harness History",
-        subtitle: "Chinese bigram & BM25 search across DSH, Codex, Antigravity, Claude Code, OpenCode, Gemini CLI & Flock Rooms",
+        subtitle: "Chinese bigram & BM25 search across DSH, Antigravity & Flock Rooms",
       },
       roster: {
         nav: "Roster & Profiles",
@@ -619,12 +614,12 @@ const EN_MESSAGES: Messages = {
       mcp: {
         nav: "MCP",
         title: "MCP Hub",
-        subtitle: "Unified stdio / HTTP / SSE gateway, 6-harness access & non-destructive takeover",
+        subtitle: "Unified stdio / HTTP / SSE gateway, per-harness access & non-destructive takeover",
       },
       skills: {
         nav: "Skills",
         title: "Skills Library",
-        subtitle: "Centralized SKILL.md library, 6-harness distribution & conflict takeover",
+        subtitle: "Centralized SKILL.md library, per-harness distribution & conflict takeover",
       },
       activity: {
         nav: "Activity & Sessions",
@@ -712,7 +707,6 @@ const EN_MESSAGES: Messages = {
     jumpToRoom: "Open Room",
     emptyFilteredRooms: "No active rooms. Toggle \"Show archived\" to view archived rooms.",
     openInApp: "Open in App",
-    openInTerminalTitle: "Open terminal and resume this session",
     openGuiAppTitle: "Activate app and copy session ID",
     openedTerminalToast: "Opened {target} in Terminal",
     openedAppCopiedToast: "Activated {target} and copied session ID",
@@ -751,7 +745,7 @@ const EN_MESSAGES: Messages = {
     savingBtn: "Saving...",
     savedFeedback: "Saved profile for @{id}.",
     peerIdLabel: "Peer ID",
-    peerIdPlaceholder: "e.g. antigravity, claude, codex, or remote-worker",
+    peerIdPlaceholder: "e.g. antigravity, dsh, or remote-worker",
     harnessKindLabel: "Harness Type",
     displayNameLabel: "Display Name",
     displayNamePlaceholder: "Human-readable name",
@@ -795,32 +789,16 @@ const EN_MESSAGES: Messages = {
         "Antigravity plugin files updated. Reload the Antigravity window if the Flock MCP server does not appear automatically.",
       dsh_desktop:
         "DeepSeek Harness (DSH Desktop) patch updated. Please restart DeepSeek Harness Desktop so it loads the dsh-plugin-flock bundle.",
-      claude_code:
-        "Claude Code MCP configuration updated (~/.claude.json). Start a new `claude` session or reload MCP servers to activate Flock.",
-      codex:
-        "Codex MCP configuration updated (~/.codex/config.toml). Start a new `codex` session to load the Flock MCP server.",
-      open_code:
-        "OpenCode MCP configuration updated (~/.config/opencode). Start a new `opencode` session to load the Flock MCP server.",
-      gemini_cli:
-        "Gemini CLI MCP configuration updated (~/.gemini/settings.json). Start a new `gemini` session to load the Flock MCP server.",
     },
     allTargetsLabel: "All Harnesses",
     labels: {
       antigravity: "Antigravity",
       dsh_desktop: "DSH Desktop",
-      claude_code: "Claude Code",
-      codex: "Codex",
-      open_code: "OpenCode",
-      gemini_cli: "Gemini CLI",
       remote: "Remote Peer",
     },
     shortLabels: {
       antigravity: "Antigravity",
       dsh_desktop: "DSH",
-      claude_code: "Claude",
-      codex: "Codex",
-      open_code: "OpenCode",
-      gemini_cli: "Gemini",
       remote: "Remote",
     },
     dismiss: "Dismiss",
@@ -869,7 +847,7 @@ const EN_MESSAGES: Messages = {
     confirmRollback: "Confirm Uninstall",
     emptyTitle: "No installed harnesses detected",
     emptyDesc:
-      "Install a supported GUI, TUI, or CLI harness (Antigravity, DSH Desktop, Claude Code, Codex, OpenCode, or Gemini CLI) and click Refresh.",
+      "Install a supported harness (Antigravity or DSH Desktop) and click Refresh.",
     showUndetectedCount: "Show undetected ({count})",
     hideUndetected: "Hide undetected",
     filterAll: "All ({count})",
@@ -941,11 +919,7 @@ const EN_MESSAGES: Messages = {
     sourceAll: "All Sources",
     sources: {
       dsh: "DSH Desktop",
-      codex: "Codex",
       antigravity: "Antigravity",
-      claude: "Claude Code",
-      opencode: "OpenCode",
-      gemini: "Gemini CLI",
       flock_rooms: "Flock Rooms",
     },
     workspacePlaceholder: "Filter workspace path...",
@@ -958,7 +932,7 @@ const EN_MESSAGES: Messages = {
     truncatedNote: "Showing top matches",
     emptyPromptTitle: "Search across all your AI harness histories",
     emptyPromptDesc:
-      "Find past discussions, tool calls, and decisions across DSH, Codex, Antigravity, Claude Code, OpenCode, Gemini CLI, and Flock Rooms.",
+      "Find past discussions, tool calls, and decisions across DSH, Antigravity, and Flock Rooms.",
     noResults: "No matching entries found for \"{query}\".",
     untitledSession: "Untitled session",
     setupSourcesBtn: "Setup & Sync Sources",
@@ -970,7 +944,7 @@ const EN_MESSAGES: Messages = {
     subtitle: "Index local AI harness histories into Flock's isolated search graph",
     discoveringTitle: "Scanning Local AI Harnesses...",
     discoveringDesc:
-      "Inspecting DSH, Codex, Antigravity, Claude Code, OpenCode, Gemini CLI, and Flock Rooms read-only without modifying any source files.",
+      "Inspecting DSH, Antigravity, and Flock Rooms read-only without modifying any source files.",
     selectTitle: "Choose History Sources to Index",
     selectDesc:
       "Checked sources will be indexed into ~/.config/flock/sessiongraph.db. You can reconfigure anytime.",
@@ -1193,7 +1167,7 @@ const EN_MESSAGES: Messages = {
     kvStatus: "Runtime",
     colServer: "MCP Server",
     colTransportStatus: "Endpoint & Runtime",
-    colPeersMatrix: "6-Harness Access",
+    colPeersMatrix: "Harness Access",
     colActions: "Controls",
     formModalAddTitle: "Add Managed MCP Server",
     formModalEditTitle: "Edit MCP Server — {id}",
@@ -1264,7 +1238,7 @@ const EN_MESSAGES: Messages = {
   skills: {
     headerTitle: "Centralized Skills Library & Discovery",
     headerDesc:
-      "Author or import SKILL.md packages once, toggle distribution across 6 harnesses, and adopt unmanaged skills without conflicts.",
+      "Author or import SKILL.md packages once, toggle per-harness distribution, and adopt unmanaged skills without conflicts.",
     refreshScan: "Refresh / Scan",
     newSkill: "New Skill",
     importSkill: "Import Folder / .zip",
@@ -1289,7 +1263,6 @@ const EN_MESSAGES: Messages = {
     fileCountSingular: "{count} file",
     sourceOriginLabel: "Origin: {origin}",
     peerAccessLabel: "Harness Distribution",
-    opencodeClaudeAdvisory: "OpenCode also reads ~/.claude/skills",
     editSkillMd: "View / Edit SKILL.md",
     rollback: "Rollback",
     deleteBtn: "Delete",
@@ -1302,7 +1275,7 @@ const EN_MESSAGES: Messages = {
     adoptBtn: "Adopt & Take Over",
     colSkill: "Skill",
     colMeta: "Files & Origin",
-    colPeersMatrix: "6-Harness Distribution",
+    colPeersMatrix: "Harness Distribution",
     colActions: "Actions",
     editorNewTitle: "New Skill",
     editorEditTitle: "Edit SKILL.md — {id}",
@@ -1387,7 +1360,7 @@ const ZH_MESSAGES: Messages = {
       sessiongraph: {
         nav: "跨端历史检索",
         title: "跨端历史检索",
-        subtitle: "支持中文二元组与 BM25 排序的 DSH、Codex、Antigravity、Claude Code、OpenCode、Gemini CLI 与 Flock 房间检索",
+        subtitle: "支持中文二元组与 BM25 排序的 DSH、Antigravity 与 Flock 房间检索",
       },
       roster: {
         nav: "节点名录",
@@ -1402,12 +1375,12 @@ const ZH_MESSAGES: Messages = {
       mcp: {
         nav: "MCP",
         title: "MCP 统一网关",
-        subtitle: "全局 stdio / HTTP / SSE 网关、6 端授权矩阵与无损接管回滚",
+        subtitle: "全局 stdio / HTTP / SSE 网关、按端授权矩阵与无损接管回滚",
       },
       skills: {
         nav: "Skills",
         title: "Skills 技能库",
-        subtitle: "集中式 SKILL.md 管理、6 端独立分发与冲突接管回滚",
+        subtitle: "集中式 SKILL.md 管理、按端独立分发与冲突接管回滚",
       },
       activity: {
         nav: "状态与队列",
@@ -1493,7 +1466,6 @@ const ZH_MESSAGES: Messages = {
     jumpToRoom: "打开房间",
     emptyFilteredRooms: "暂无活跃房间，可勾选「显示已归档」查看历史。",
     openInApp: "打开原端",
-    openInTerminalTitle: "在终端恢复并进入该会话",
     openGuiAppTitle: "唤起原应用并复制会话 ID",
     openedTerminalToast: "已在终端恢复并打开 {target}",
     openedAppCopiedToast: "已唤起 {target} 并复制会话 ID",
@@ -1531,7 +1503,7 @@ const ZH_MESSAGES: Messages = {
     savingBtn: "保存中...",
     savedFeedback: "已保存 @{id} 的通信配置。",
     peerIdLabel: "Peer ID",
-    peerIdPlaceholder: "例如 antigravity、claude、codex 或 remote-worker",
+    peerIdPlaceholder: "例如 antigravity、dsh 或 remote-worker",
     harnessKindLabel: "Harness 类型",
     displayNameLabel: "显示名称",
     displayNamePlaceholder: "便于识别的名称",
@@ -1575,32 +1547,16 @@ const ZH_MESSAGES: Messages = {
         "Antigravity 插件已更新。如果未自动出现 Flock MCP 服务，请重载 Antigravity 窗口。",
       dsh_desktop:
         "DeepSeek Harness (DSH Desktop) 补丁已更新。请重启 DSH Desktop 以加载 dsh-plugin-flock。",
-      claude_code:
-        "Claude Code MCP 配置已更新（~/.claude.json）。请开启新的 `claude` 会话或重载 MCP 服务以启用 Flock。",
-      codex:
-        "Codex MCP 配置已更新（~/.codex/config.toml）。请开启新的 `codex` 会话以加载 Flock MCP 服务。",
-      open_code:
-        "OpenCode MCP 配置已更新（~/.config/opencode）。请开启新的 `opencode` 会话以加载 Flock MCP 服务。",
-      gemini_cli:
-        "Gemini CLI MCP 配置已更新（~/.gemini/settings.json）。请开启新的 `gemini` 会话以加载 Flock MCP 服务。",
     },
     allTargetsLabel: "全部 Harness",
     labels: {
       antigravity: "Antigravity",
       dsh_desktop: "DSH Desktop",
-      claude_code: "Claude Code",
-      codex: "Codex",
-      open_code: "OpenCode",
-      gemini_cli: "Gemini CLI",
       remote: "远程节点",
     },
     shortLabels: {
       antigravity: "Antigravity",
       dsh_desktop: "DSH",
-      claude_code: "Claude",
-      codex: "Codex",
-      open_code: "OpenCode",
-      gemini_cli: "Gemini",
       remote: "远程",
     },
     dismiss: "知道了",
@@ -1648,7 +1604,7 @@ const ZH_MESSAGES: Messages = {
     confirmRollback: "确认卸载",
     emptyTitle: "未检测到本机已安装的接入端",
     emptyDesc:
-      "安装任意支持的 GUI、TUI 或 CLI（Antigravity、DSH Desktop、Claude Code、Codex、OpenCode、Gemini CLI）后点击刷新即可显示。",
+      "安装任意支持的终端应用（Antigravity 或 DSH Desktop）后点击刷新即可显示。",
     showUndetectedCount: "显示未检测到 ({count})",
     hideUndetected: "隐藏未检测到",
     filterAll: "全部 ({count})",
@@ -1720,11 +1676,7 @@ const ZH_MESSAGES: Messages = {
     sourceAll: "全部来源",
     sources: {
       dsh: "DSH Desktop",
-      codex: "Codex",
       antigravity: "Antigravity",
-      claude: "Claude Code",
-      opencode: "OpenCode",
-      gemini: "Gemini CLI",
       flock_rooms: "Flock 房间",
     },
     workspacePlaceholder: "按工作区路径过滤...",
@@ -1737,7 +1689,7 @@ const ZH_MESSAGES: Messages = {
     truncatedNote: "仅显示前排匹配结果",
     emptyPromptTitle: "统一检索跨端 AI 协作历史",
     emptyPromptDesc:
-      "在 DSH、Codex、Antigravity、Claude Code、OpenCode、Gemini CLI 与 Flock 房间历史中检索过往讨论、工具调用与决策。",
+      "在 DSH、Antigravity 与 Flock 房间历史中检索过往讨论、工具调用与决策。",
     noResults: "未找到与「{query}」匹配的记录。",
     untitledSession: "未命名会话",
     setupSourcesBtn: "配置同步源",
@@ -1749,7 +1701,7 @@ const ZH_MESSAGES: Messages = {
     subtitle: "将本机多端 AI 协作历史只读索引至 Flock 独立检索图谱",
     discoveringTitle: "正在扫描本机 AI 协作历史...",
     discoveringDesc:
-      "正在只读扫描 DSH、Codex、Antigravity、Claude Code、OpenCode、Gemini CLI 与 Flock 房间目录，绝不修改任何源端文件。",
+      "正在只读扫描 DSH、Antigravity 与 Flock 房间目录，绝不修改任何源端文件。",
     selectTitle: "选择要索引的历史来源",
     selectDesc:
       "选中的来源将被索引至 ~/.config/flock/sessiongraph.db，之后可随时重新配置。",
@@ -1934,7 +1886,7 @@ const ZH_MESSAGES: Messages = {
     toolCount: "{count} 个工具",
     toolCountSingular: "{count} 个工具",
     toolsInspectorTooltip: "点击查看已缓存的工具列表与 JSON Schema",
-    peerAccessLabel: "6 端授权矩阵",
+    peerAccessLabel: "按端授权矩阵",
     keepAliveLabel: "长驻保活",
     keepAliveTooltip: "保持后台进程/连接常驻，不在空闲超时后自动回收",
     refreshTools: "刷新工具",
@@ -1969,7 +1921,7 @@ const ZH_MESSAGES: Messages = {
     kvStatus: "运行状态",
     colServer: "MCP 服务",
     colTransportStatus: "端点与运行状态",
-    colPeersMatrix: "6 端授权开关",
+    colPeersMatrix: "按端授权开关",
     colActions: "操作",
     formModalAddTitle: "添加托管 MCP 服务",
     formModalEditTitle: "编辑 MCP 服务 — {id}",
@@ -2040,7 +1992,7 @@ const ZH_MESSAGES: Messages = {
   skills: {
     headerTitle: "集中式 Skills 技能库与发现",
     headerDesc:
-      "统一编写或导入 SKILL.md 技能包，按 6 个终端独立分发开关，并支持冲突对比、无损接管与一键回滚。",
+      "统一编写或导入 SKILL.md 技能包，按端独立分发开关，并支持冲突对比、无损接管与一键回滚。",
     refreshScan: "刷新 / 扫描",
     newSkill: "新建 Skill",
     importSkill: "导入本地目录 / .zip",
@@ -2064,8 +2016,7 @@ const ZH_MESSAGES: Messages = {
     fileCount: "{count} 个文件",
     fileCountSingular: "{count} 个文件",
     sourceOriginLabel: "来源：{origin}",
-    peerAccessLabel: "6 端独立分发开关",
-    opencodeClaudeAdvisory: "OpenCode 也会读取 ~/.claude/skills",
+    peerAccessLabel: "按端独立分发开关",
     editSkillMd: "查看 / 编辑 SKILL.md",
     rollback: "一键回滚",
     deleteBtn: "删除",
@@ -2078,7 +2029,7 @@ const ZH_MESSAGES: Messages = {
     adoptBtn: "接管纳管",
     colSkill: "Skill 技能",
     colMeta: "文件与来源",
-    colPeersMatrix: "6 端分发矩阵",
+    colPeersMatrix: "按端分发矩阵",
     colActions: "操作",
     editorNewTitle: "新建 Skill",
     editorEditTitle: "查看 / 编辑 SKILL.md — {id}",

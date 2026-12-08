@@ -34,20 +34,12 @@ interface SessionGraphViewProps {
 const SOURCE_TONE: Record<string, string> = {
   dsh: "accent",
   antigravity: "green",
-  codex: "blue",
-  claude: "amber",
-  opencode: "teal",
-  gemini: "purple",
   flock_rooms: "slate",
 };
 
 const SOURCES: SessionGraphSource[] = [
   "dsh",
-  "codex",
   "antigravity",
-  "claude",
-  "opencode",
-  "gemini",
   "flock_rooms",
 ];
 

@@ -48,13 +48,6 @@ interface OpenInHarnessResult {
   message: string;
 }
 
-const CLI_HARNESS_KINDS = new Set([
-  "claude_code",
-  "codex",
-  "open_code",
-  "gemini_cli",
-]);
-
 async function copyToClipboard(text: string): Promise<boolean> {
   if (!text) return false;
   try {
@@ -833,11 +826,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
                               <button
                                 type="button"
                                 className="msg-open-btn"
-                                title={
-                                  CLI_HARNESS_KINDS.has(senderKind ?? "")
-                                    ? t.rooms.openInTerminalTitle
-                                    : t.rooms.openGuiAppTitle
-                                }
+                                title={t.rooms.openGuiAppTitle}
                                 onClick={() =>
                                   void handleOpenInApp(msg.from_peer, msg.from_session)
                                 }
@@ -926,11 +915,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
                             <button
                               type="button"
                               className="msg-open-btn"
-                              title={
-                                CLI_HARNESS_KINDS.has(streamKind)
-                                  ? t.rooms.openInTerminalTitle
-                                  : t.rooms.openGuiAppTitle
-                              }
+                              title={t.rooms.openGuiAppTitle}
                               onClick={() =>
                                 void handleOpenInApp(stream.peer_id, stream.session_id)
                               }

@@ -1,10 +1,6 @@
 export type HarnessKind =
   | "antigravity"
   | "dsh_desktop"
-  | "claude_code"
-  | "codex"
-  | "open_code"
-  | "gemini_cli"
   | "remote";
 
 export type PeerEndpoint =
@@ -170,11 +166,7 @@ export interface SendMessageResponse {
 export type HarnessTarget =
   | "all"
   | "antigravity"
-  | "dsh_desktop"
-  | "claude_code"
-  | "codex"
-  | "open_code"
-  | "gemini_cli";
+  | "dsh_desktop";
 
 export interface HarnessDetection {
   id: string;
@@ -311,11 +303,7 @@ export type WsUiEvent =
 
 export type SessionGraphSource =
   | "dsh"
-  | "codex"
   | "antigravity"
-  | "claude"
-  | "opencode"
-  | "gemini"
   | "flock_rooms";
 
 export type SessionGraphOperation =
@@ -482,10 +470,6 @@ export interface SessionGraphSyncRequest {
 export const ASSET_PEERS = [
   "antigravity",
   "dsh",
-  "claude",
-  "codex",
-  "opencode",
-  "gemini",
 ] as const;
 
 export type AssetPeerId = (typeof ASSET_PEERS)[number];

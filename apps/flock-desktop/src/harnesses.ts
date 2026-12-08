@@ -33,34 +33,6 @@ const HARNESS_META: Record<HarnessKind, HarnessVisualMeta> = {
     tone: "accent",
     colorVar: "var(--accent)",
   },
-  claude_code: {
-    kind: "claude_code",
-    target: "claude_code",
-    defaultPeerId: "claude",
-    tone: "amber",
-    colorVar: "var(--amber)",
-  },
-  codex: {
-    kind: "codex",
-    target: "codex",
-    defaultPeerId: "codex",
-    tone: "blue",
-    colorVar: "var(--blue)",
-  },
-  open_code: {
-    kind: "open_code",
-    target: "open_code",
-    defaultPeerId: "opencode",
-    tone: "teal",
-    colorVar: "var(--teal)",
-  },
-  gemini_cli: {
-    kind: "gemini_cli",
-    target: "gemini_cli",
-    defaultPeerId: "gemini",
-    tone: "purple",
-    colorVar: "var(--purple)",
-  },
   remote: {
     kind: "remote",
     target: "all",
@@ -73,10 +45,6 @@ const HARNESS_META: Record<HarnessKind, HarnessVisualMeta> = {
 export const LOCAL_HARNESS_KINDS: HarnessKind[] = [
   "antigravity",
   "dsh_desktop",
-  "claude_code",
-  "codex",
-  "open_code",
-  "gemini_cli",
 ];
 
 /**
@@ -88,10 +56,6 @@ export function normalizeHarnessKind(raw?: string | null): HarnessKind {
   const norm = raw.trim().toLowerCase().replace(/-/g, "_");
   if (norm === "antigravity" || norm.includes("antigravity")) return "antigravity";
   if (norm === "dsh" || norm === "dsh_desktop" || norm.includes("dsh")) return "dsh_desktop";
-  if (norm === "claude" || norm === "claude_code" || norm.includes("claude")) return "claude_code";
-  if (norm === "codex" || norm.includes("codex")) return "codex";
-  if (norm === "opencode" || norm === "open_code" || norm.includes("opencode")) return "open_code";
-  if (norm === "gemini" || norm === "gemini_cli" || norm.includes("gemini")) return "gemini_cli";
   return "remote";
 }
 

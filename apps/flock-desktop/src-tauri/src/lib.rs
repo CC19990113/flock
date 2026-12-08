@@ -273,10 +273,6 @@ fn resolve_macos_app_icon(flock_home: &std::path::Path, key: &str) -> Option<Str
     let app_names: &[&str] = match key {
         "antigravity" => &["Antigravity.app"],
         "dsh" => &["DeepSeek Harness.app"],
-        "claude" => &["Claude.app"],
-        "gemini" => &["Gemini.app"],
-        "codex" => &["Codex.app", "ChatGPT.app"],
-        "opencode" => &["OpenCode.app"],
         _ => &[],
     };
 
@@ -490,67 +486,6 @@ function Resolve-Source([string]$key) {
         if ($p -and (Test-Path -LiteralPath $p -PathType Leaf)) { return @{ Path = $p; Index = 0 } }
       }
     }
-    'claude' {
-      $reg = Find-RegIcon '^Claude' @('Claude.exe', 'claude.exe')
-      if ($reg) { return $reg }
-      $cands = @(
-        "$env:LOCALAPPDATA\AnthropicClaude\Claude.exe",
-        "$env:LOCALAPPDATA\Programs\claude-code\claude.exe",
-        "$env:APPDATA\npm\node_modules\@anthropic-ai\claude-code\bin\claude.exe"
-      )
-      $extRoot = "$env:USERPROFILE\.vscode\extensions"
-      if (Test-Path -LiteralPath $extRoot -PathType Container) {
-        $exts = Get-ChildItem -LiteralPath $extRoot -Directory -Filter 'anthropic.claude-code-*' | Sort-Object Name -Descending
-        foreach ($ext in $exts) {
-          $cands += (Join-Path $ext.FullName 'resources\native-binary\claude.exe')
-        }
-      }
-      foreach ($p in $cands) {
-        if ($p -and (Test-Path -LiteralPath $p -PathType Leaf)) { return @{ Path = $p; Index = 0 } }
-      }
-    }
-    'codex' {
-      $reg = Find-RegIcon 'Codex|ChatGPT' @('Codex.exe', 'codex.exe', 'ChatGPT.exe')
-      if ($reg) { return $reg }
-      $p = "$env:LOCALAPPDATA\Microsoft\WindowsApps\codex.exe"
-      if (Test-Path -LiteralPath $p -PathType Leaf) { return @{ Path = $p; Index = 0 } }
-      $pkgReg = 'Registry::HKEY_CURRENT_USER\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages'
-      if (Test-Path -LiteralPath $pkgReg) {
-        $pkgs = Get-ChildItem -LiteralPath $pkgReg -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -like 'OpenAI.Codex_*' } | Sort-Object -Descending -Property @{ Expression = {
-          if ($_.PSChildName -match '^OpenAI\.Codex_(\d+(?:\.\d+)+)_') {
-            try { [version]$Matches[1] } catch { [version]'0.0' }
-          } else {
-            [version]'0.0'
-          }
-        } }, @{ Expression = { $_.PSChildName } }
-        foreach ($pkg in $pkgs) {
-          $root = (Get-ItemProperty -LiteralPath $pkg.PSPath -Name 'PackageRootFolder' -ErrorAction SilentlyContinue).PackageRootFolder
-          if ($root) {
-            foreach ($rel in @('app\Codex.exe', 'app\resources\codex.exe')) {
-              $cand = Join-Path $root $rel
-              if (Test-Path -LiteralPath $cand -PathType Leaf) { return @{ Path = $cand; Index = 0 } }
-            }
-          }
-        }
-      }
-    }
-    'opencode' {
-      $reg = Find-RegIcon 'OpenCode' @('OpenCode.exe', 'opencode-cli.exe')
-      if ($reg) { return $reg }
-      foreach ($p in @(
-        "$env:LOCALAPPDATA\Programs\OpenCode\OpenCode.exe",
-        "$env:LOCALAPPDATA\Programs\OpenCode\resources\opencode-cli.exe",
-        "$env:ProgramFiles\OpenCode\OpenCode.exe"
-      )) {
-        if ($p -and (Test-Path -LiteralPath $p -PathType Leaf)) { return @{ Path = $p; Index = 0 } }
-      }
-    }
-    'gemini' {
-      $reg = Find-RegIcon 'Gemini' @('Gemini.exe')
-      if ($reg) { return $reg }
-      $p = "$env:LOCALAPPDATA\Programs\Gemini\Gemini.exe"
-      if (Test-Path -LiteralPath $p -PathType Leaf) { return @{ Path = $p; Index = 0 } }
-    }
   }
   return $null
 }
@@ -635,7 +570,7 @@ async fn get_peer_avatars() -> std::collections::HashMap<String, String> {
         let mut map = std::collections::HashMap::new();
         let mut missing_apps = Vec::new();
 
-        for key in ["antigravity", "dsh", "claude", "codex", "opencode", "gemini", "human"] {
+        for key in ["antigravity", "dsh", "human"] {
             if let Some(url) = resolve_custom_avatar(&home, key) {
                 map.insert(key.to_string(), url);
             } else if key != "human" {
@@ -716,10 +651,6 @@ fn normalize_open_kind(raw: &str) -> &str {
     match raw.trim().to_ascii_lowercase().as_str() {
         "antigravity" => "antigravity",
         "dsh" | "dsh_desktop" => "dsh_desktop",
-        "claude" | "claude_code" => "claude_code",
-        "codex" => "codex",
-        "opencode" | "open_code" => "open_code",
-        "gemini" | "gemini_cli" => "gemini_cli",
         _ => "",
     }
 }
@@ -736,22 +667,6 @@ fn build_cli_resume_command(
         "antigravity" => match sid {
             Some(id) => format!("agy --resume {}", shell_single_quote(id)),
             None => "agy".to_string(),
-        },
-        "claude_code" => match sid {
-            Some(id) => format!("claude --resume {}", shell_single_quote(id)),
-            None => "claude".to_string(),
-        },
-        "codex" => match sid {
-            Some(id) => format!("codex resume {}", shell_single_quote(id)),
-            None => "codex".to_string(),
-        },
-        "open_code" => match sid {
-            Some(id) => format!("opencode --session {}", shell_single_quote(id)),
-            None => "opencode".to_string(),
-        },
-        "gemini_cli" => match sid {
-            Some(id) => format!("gemini --resume {}", shell_single_quote(id)),
-            None => "gemini".to_string(),
         },
         _ => return None,
     };
@@ -1156,9 +1071,6 @@ fn open_in_harness(
                 }
                 Ok(())
             })
-        }
-        "claude_code" | "codex" | "open_code" | "gemini_cli" => {
-            open_cli_in_macos_terminal(kind, session_id, workspace_path)
         }
         _ => Ok(OpenInHarnessResult {
             mode: "copied_fallback".to_string(),
@@ -1970,58 +1882,12 @@ mod tests {
         assert_eq!(normalize_open_kind("antigravity"), "antigravity");
         assert_eq!(normalize_open_kind(" DSH "), "dsh_desktop");
         assert_eq!(normalize_open_kind("dsh_desktop"), "dsh_desktop");
-        assert_eq!(normalize_open_kind("Claude"), "claude_code");
-        assert_eq!(normalize_open_kind("claude_code"), "claude_code");
-        assert_eq!(normalize_open_kind("codex"), "codex");
-        assert_eq!(normalize_open_kind("opencode"), "open_code");
-        assert_eq!(normalize_open_kind("open_code"), "open_code");
-        assert_eq!(normalize_open_kind("GEMINI"), "gemini_cli");
-        assert_eq!(normalize_open_kind("gemini_cli"), "gemini_cli");
         assert_eq!(normalize_open_kind("remote-peer"), "");
+        assert_eq!(normalize_open_kind("unknown"), "");
     }
 
     #[test]
-    fn build_cli_resume_command_covers_all_clis_with_and_without_session() {
-        assert_eq!(
-            build_cli_resume_command("claude_code", Some("sess-123"), None),
-            Some("claude --resume 'sess-123'".to_string())
-        );
-        assert_eq!(
-            build_cli_resume_command("claude_code", None, None),
-            Some("claude".to_string())
-        );
-        assert_eq!(
-            build_cli_resume_command("claude_code", Some("   "), None),
-            Some("claude".to_string())
-        );
-
-        assert_eq!(
-            build_cli_resume_command("codex", Some("c'id"), None),
-            Some("codex resume 'c'\\''id'".to_string())
-        );
-        assert_eq!(
-            build_cli_resume_command("codex", Some(""), None),
-            Some("codex".to_string())
-        );
-
-        assert_eq!(
-            build_cli_resume_command("open_code", Some("oc-1"), None),
-            Some("opencode --session 'oc-1'".to_string())
-        );
-        assert_eq!(
-            build_cli_resume_command("open_code", None, None),
-            Some("opencode".to_string())
-        );
-
-        assert_eq!(
-            build_cli_resume_command("gemini_cli", Some("gem-1"), None),
-            Some("gemini --resume 'gem-1'".to_string())
-        );
-        assert_eq!(
-            build_cli_resume_command("gemini_cli", None, None),
-            Some("gemini".to_string())
-        );
-
+    fn build_cli_resume_command_covers_supported_clis_with_and_without_session() {
         assert_eq!(
             build_cli_resume_command("antigravity", Some("conv-123"), None),
             Some("agy --resume 'conv-123'".to_string())
@@ -2053,15 +1919,6 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("create temp workspace dir");
         let dir_str = dir.to_str().expect("utf-8 temp dir");
 
-        let cmd = build_cli_resume_command("claude_code", Some("abc"), Some(dir_str));
-        assert_eq!(
-            cmd,
-            Some(format!(
-                "cd {} && claude --resume 'abc'",
-                shell_single_quote(dir_str)
-            ))
-        );
-
         let agy_cmd = build_cli_resume_command("antigravity", Some("conv-42"), Some(dir_str));
         assert_eq!(
             agy_cmd,
@@ -2075,9 +1932,6 @@ mod tests {
         assert!(!agy_str.contains("--provider"));
 
         let missing = dir.join("does_not_exist");
-        let cmd_missing =
-            build_cli_resume_command("codex", Some("abc"), missing.to_str());
-        assert_eq!(cmd_missing, Some("codex resume 'abc'".to_string()));
         let agy_missing =
             build_cli_resume_command("antigravity", Some("conv-42"), missing.to_str());
         assert_eq!(agy_missing, Some("agy --resume 'conv-42'".to_string()));
@@ -2453,7 +2307,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dir");
 
-        let icons = resolve_windows_app_icons(&dir, &["antigravity", "dsh", "claude"]);
+        let icons = resolve_windows_app_icons(&dir, &["antigravity", "dsh"]);
         for url in icons.values() {
             assert!(
                 url.starts_with("data:image/png;base64,"),

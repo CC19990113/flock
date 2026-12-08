@@ -171,13 +171,6 @@ export const SkillsView: React.FC<SkillsViewProps> = ({
     [managed]
   );
 
-  const buildAdvisories = (enabledPeers: string[]) => {
-    if (enabledPeers.includes("claude") && !enabledPeers.includes("opencode")) {
-      return { opencode: t.skills.opencodeClaudeAdvisory };
-    }
-    return undefined;
-  };
-
   // New / Edit SKILL.md
   const openNewSkillModal = () => {
     setEditorIsEdit(false);
@@ -631,7 +624,6 @@ export const SkillsView: React.FC<SkillsViewProps> = ({
                       compact
                       enabledPeers={sk.enabled_peers}
                       peerAvatars={peerAvatars}
-                      advisories={buildAdvisories(sk.enabled_peers)}
                       disabled={!online || busyKey !== null}
                       onToggle={(peerId) =>
                         void handleTogglePeer(sk.id, sk.enabled_peers, peerId)
@@ -674,7 +666,6 @@ export const SkillsView: React.FC<SkillsViewProps> = ({
                         compact
                         enabledPeers={sk.enabled_peers}
                         peerAvatars={peerAvatars}
-                        advisories={buildAdvisories(sk.enabled_peers)}
                         disabled={!online || busyKey !== null}
                         onToggle={(peerId) =>
                           void handleTogglePeer(sk.id, sk.enabled_peers, peerId)
@@ -725,7 +716,6 @@ export const SkillsView: React.FC<SkillsViewProps> = ({
                       t={t}
                       enabledPeers={sk.enabled_peers}
                       peerAvatars={peerAvatars}
-                      advisories={buildAdvisories(sk.enabled_peers)}
                       disabled={!online || busyKey !== null}
                       onToggle={(peerId) =>
                         void handleTogglePeer(sk.id, sk.enabled_peers, peerId)
@@ -1004,7 +994,6 @@ export const SkillsView: React.FC<SkillsViewProps> = ({
               t={t}
               enabledPeers={editorPeers}
               peerAvatars={peerAvatars}
-              advisories={buildAdvisories(editorPeers)}
               onToggle={(peerId) =>
                 setEditorPeers((prev) => togglePeerInList(prev, peerId))
               }
@@ -1086,7 +1075,6 @@ export const SkillsView: React.FC<SkillsViewProps> = ({
               t={t}
               enabledPeers={importPeers}
               peerAvatars={peerAvatars}
-              advisories={buildAdvisories(importPeers)}
               onToggle={(peerId) =>
                 setImportPeers((prev) => togglePeerInList(prev, peerId))
               }
@@ -1250,7 +1238,6 @@ export const SkillsView: React.FC<SkillsViewProps> = ({
                   t={t}
                   enabledPeers={adoptPeers}
                   peerAvatars={peerAvatars}
-                  advisories={buildAdvisories(adoptPeers)}
                   onToggle={(peerId) =>
                     setAdoptPeers((prev) => togglePeerInList(prev, peerId))
                   }
