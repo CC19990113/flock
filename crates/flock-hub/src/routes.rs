@@ -17,12 +17,12 @@ use flock_assets::{
     RollbackMcpRequest, RollbackSkillRequest,
 };
 use flock_core::{
-    now_unix_secs, ApplyResult, DeliveryRecord, DeliveryStatus, DoctorReport, FlockError,
-    HarnessActionRequest, HarnessDetection, HealthResponse, MessageSearchHit,
-    MessageWorkRecordResponse, PeerProfile, PeerStatusSummary, RegisterAntigravityEnvRequest,
-    Room, RoomDeletedPayload, RunState, SendMessageRequest, SendMessageResponse, SessionFilter,
-    SessionGraphSetupResponse, SessionGraphSourceDiscovery, SessionGraphSyncRequest, SessionRef,
-    StatusResponse, UpdateRoomRequest, WaitInboxResponse, WorkRecordStep, WorkStepKind, WsUiEvent,
+    ApplyResult, DeliveryRecord, DeliveryStatus, DoctorReport, FlockError, HarnessActionRequest,
+    HarnessDetection, HealthResponse, MessageSearchHit, MessageWorkRecordResponse, PeerProfile,
+    PeerStatusSummary, Room, RoomDeletedPayload, RunState, SendMessageRequest,
+    SendMessageResponse, SessionFilter, SessionGraphSetupResponse, SessionGraphSourceDiscovery,
+    SessionGraphSyncRequest, StatusResponse, UpdateRoomRequest, WorkRecordStep, WorkStepKind,
+    WsUiEvent,
 };
 use flock_sessiongraph::{
     IndexRequest, SessionGraphError, SessionGraphQuery, WorkRecordRequest,
@@ -233,7 +233,9 @@ pub async fn get_message_work_record(
         sessiongraph_source_for_harness(peer.harness_kind).map(str::to_string)
     } else {
         match msg.from_peer.as_str() {
-            "dsh" | "antigravity" | "claude" | "codex" => Some(msg.from_peer.clone()),
+            "dsh" | "antigravity" | "claude" | "codex" | "opencode" | "gemini" | "flock_rooms" => {
+                Some(msg.from_peer.clone())
+            }
             _ => None,
         }
     };
@@ -578,92 +580,6 @@ pub async fn harnesses_rollback(
 pub async fn harnesses_doctor(State(state): State<Arc<HubState>>) -> ApiResult<DoctorReport> {
     let report = state.harness_manager.doctor()?;
     Ok(Json(report))
-}
-
-pub async fn register_antigravity_env(
-    State(state): State<Arc<HubState>>,
-    Json(req): Json<RegisterAntigravityEnvRequest>,
-) -> ApiResult<Value> {
-    if req.conversation_id.trim().is_empty()
-        || req.ls_address.trim().is_empty()
-        || req.csrf_token.trim().is_empty()
-    {
-        return Err(FlockError::InvalidRequest(
-            "conversation_id, ls_address, and csrf_token are required".to_string(),
-        )
-        .into());
-    }
-    let conv_id = req.conversation_id.clone();
-    state.agy_registry.register(req).await;
-
-    let session = SessionRef {
-        peer_id: "antigravity".to_string(),
-        session_id: conv_id.clone(),
-        title: None,
-        workspace_path: None,
-        run_state: RunState::Idle,
-        updated_at: now_unix_secs(),
-        summary: None,
-    };
-    state.store.upsert_session(&session)?;
-    if let Ok(Some(stored)) = state.store.get_session("antigravity", &conv_id) {
-        state.broadcast_ui(WsUiEvent::SessionUpdated(stored));
-    }
-    state.broadcast_peer_update("antigravity").await;
-    state.queue_notify.notify_one();
-
-    Ok(Json(json!({
-        "ok": true,
-        "conversation_id": conv_id,
-    })))
-}
-
-#[derive(Debug, Deserialize)]
-pub struct WaitInboxQuery {
-    pub session: String,
-    #[serde(default = "default_wait_timeout")]
-    pub timeout_secs: u64,
-}
-
-fn default_wait_timeout() -> u64 {
-    300
-}
-
-pub async fn wait_antigravity_inbox(
-    Query(query): Query<WaitInboxQuery>,
-    State(state): State<Arc<HubState>>,
-) -> ApiResult<WaitInboxResponse> {
-    if query.session.trim().is_empty() {
-        return Err(FlockError::InvalidRequest("session query parameter is required".to_string()).into());
-    }
-
-    // Ensure session exists and is marked Idle while waiting for inbox messages
-    let existing = state.store.get_session("antigravity", &query.session)?;
-    let should_mark_idle = match &existing {
-        None => true,
-        Some(s) => s.run_state == RunState::Offline || s.run_state == RunState::Busy,
-    };
-    if should_mark_idle {
-        let sess = SessionRef {
-            peer_id: "antigravity".to_string(),
-            session_id: query.session.clone(),
-            title: existing.as_ref().and_then(|s| s.title.clone()),
-            workspace_path: existing.as_ref().and_then(|s| s.workspace_path.clone()),
-            run_state: RunState::Idle,
-            updated_at: now_unix_secs(),
-            summary: existing.and_then(|s| s.summary),
-        };
-        state.store.upsert_session(&sess)?;
-        state.broadcast_ui(WsUiEvent::SessionUpdated(sess));
-        state.broadcast_peer_update("antigravity").await;
-        state.queue_notify.notify_one();
-    }
-
-    let resp = state
-        .agy_inbox
-        .wait_for_messages(&query.session, query.timeout_secs.clamp(1, 3600))
-        .await;
-    Ok(Json(resp))
 }
 
 // ============================================================================

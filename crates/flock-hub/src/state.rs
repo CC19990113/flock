@@ -1,22 +1,23 @@
-use crate::antigravity::{
-    list_conversations, scan_transcript_sessions_fallback, AntigravityInbox, AntigravityRegistry,
-    AntigravityTailManager,
-};
 use crate::cli_runner::{is_cli_harness, sessiongraph_source_for_harness, CliRunner};
 use crate::mcp_hub::McpHubRuntime;
+use flock_adapter_antigravity::{
+    AntigravityAssetProvider, AntigravityInstallerAdapter, AntigravityLayout,
+    AntigravityRuntimeAdapter, AntigravitySessionScanner,
+};
 use flock_assets::AssetPaths;
 use flock_core::{
     now_unix_secs, sessiongraph_config_path, sessiongraph_db_path, ApplyResult,
-    DispatchPreference, DoctorReport, FlockError, HarnessDetection, HarnessKind, HarnessTarget,
-    PeerProfile, PeerStatusSummary, Result, RunState, SessionFilter, SessionGraphProgressPayload,
-    SessionGraphSourceProgress, SessionGraphSyncRequest, SessionGraphUserConfig, SessionRef,
-    WsAdapterMessage, WsUiEvent,
+    DispatchPreference, DoctorReport, FlockError, HarnessDetection, HarnessKind,
+    HarnessRuntimeAdapter, HarnessTarget, PeerProfile, PeerStatusSummary, Result, RunState,
+    SessionFilter, SessionGraphProgressPayload, SessionGraphSourceProgress,
+    SessionGraphSyncRequest, SessionGraphUserConfig, SessionRef, WsAdapterMessage, WsUiEvent,
 };
+use flock_installer::{InstallerAdapterRegistry, InstallerPaths};
 use flock_sessiongraph::{
     IndexProgress, IndexRequest, SessionGraphConfig, SessionGraphEngine, SessionGraphQuery,
 };
 use flock_store::FlockStore;
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -43,23 +44,31 @@ pub trait HarnessManager: Send + Sync {
     fn doctor(&self) -> Result<DoctorReport>;
 }
 
+/// Builds the default [`InstallerAdapterRegistry`] with built-in adapters plus the
+/// first-class Antigravity installer adapter.
+pub fn default_installer_registry() -> InstallerAdapterRegistry {
+    let mut registry = InstallerAdapterRegistry::with_builtins();
+    registry.register(Box::new(AntigravityInstallerAdapter::new()));
+    registry
+}
+
 pub struct LiveHarnessManager;
 
 impl HarnessManager for LiveHarnessManager {
     fn detect(&self) -> Result<Vec<HarnessDetection>> {
-        flock_installer::detect()
+        default_installer_registry().detect_all(&InstallerPaths::from_env())
     }
 
     fn apply(&self, target: HarnessTarget, dry_run: bool) -> Result<ApplyResult> {
-        flock_installer::apply(target, dry_run)
+        default_installer_registry().apply_target(&InstallerPaths::from_env(), target, dry_run)
     }
 
     fn rollback(&self, target: HarnessTarget, dry_run: bool) -> Result<ApplyResult> {
-        flock_installer::rollback(target, dry_run)
+        default_installer_registry().rollback_target(&InstallerPaths::from_env(), target, dry_run)
     }
 
     fn doctor(&self) -> Result<DoctorReport> {
-        flock_installer::doctor()
+        default_installer_registry().doctor(&InstallerPaths::from_env())
     }
 }
 
@@ -69,9 +78,8 @@ pub struct HubState {
     pub http_client: reqwest::Client,
     pub ui_tx: broadcast::Sender<WsUiEvent>,
     pub adapters: RwLock<HashMap<String, AdapterHandle>>,
-    pub agy_registry: AntigravityRegistry,
-    pub agy_inbox: AntigravityInbox,
-    pub agy_tailer: AntigravityTailManager,
+    pub runtime_adapters: HashMap<HarnessKind, Arc<dyn HarnessRuntimeAdapter>>,
+    antigravity_adapter: Arc<AntigravityRuntimeAdapter>,
     pub cli_runner: Arc<CliRunner>,
     pub queue_notify: Arc<Notify>,
     pub harness_manager: Arc<dyn HarnessManager>,
@@ -84,9 +92,15 @@ pub struct HubState {
     pub mcp_hub: Arc<McpHubRuntime>,
 }
 
+fn new_sessiongraph_engine(cfg: SessionGraphConfig) -> Arc<SessionGraphEngine> {
+    let mut engine = SessionGraphEngine::new(cfg);
+    engine.replace_scanner(Box::new(AntigravitySessionScanner::new()));
+    Arc::new(engine)
+}
+
 fn isolated_test_sessiongraph() -> Arc<SessionGraphEngine> {
     let path = std::env::temp_dir().join(format!("flock-sg-test-{}.db", Uuid::new_v4()));
-    Arc::new(SessionGraphEngine::new(SessionGraphConfig::isolated(path)))
+    new_sessiongraph_engine(SessionGraphConfig::isolated(path))
 }
 
 fn isolated_test_sg_config_path() -> PathBuf {
@@ -103,6 +117,7 @@ fn isolated_test_asset_paths() -> AssetPaths {
         home.join(".gemini"),
         root.join("repo"),
     )
+    .with_provider(Arc::new(AntigravityAssetProvider::new()))
 }
 
 struct SyncingGuard(Arc<AtomicBool>);
@@ -191,19 +206,37 @@ impl HubState {
         )
     }
 
+    /// Creates a [`HubState`] with a custom [`AntigravityRuntimeAdapter`] (useful for deterministic tests).
+    pub fn with_antigravity_adapter(
+        store: FlockStore,
+        agy_adapter: AntigravityRuntimeAdapter,
+    ) -> Arc<Self> {
+        Self::with_all_options_and_adapter(
+            store,
+            None,
+            isolated_test_sessiongraph(),
+            isolated_test_sg_config_path(),
+            Arc::new(LiveHarnessManager),
+            Arc::new(CliRunner::new()),
+            isolated_test_asset_paths(),
+            agy_adapter,
+        )
+    }
+
     /// Creates a production daemon [`HubState`] pointing SessionGraph at `sessiongraph_db_path()`
     /// and `sessiongraph_config_path()`.
     pub fn for_daemon(store: FlockStore, auth_token: Option<String>) -> Arc<Self> {
         let mut cfg = SessionGraphConfig::with_index_path(sessiongraph_db_path());
         cfg.num_threads = 2;
-        Self::with_all_options_and_assets(
+        Self::with_all_options_and_adapter(
             store,
             auth_token,
-            Arc::new(SessionGraphEngine::new(cfg)),
+            new_sessiongraph_engine(cfg),
             sessiongraph_config_path(),
             Arc::new(LiveHarnessManager),
             Arc::new(CliRunner::new()),
-            AssetPaths::from_env(),
+            AssetPaths::from_env().with_provider(Arc::new(AntigravityAssetProvider::new())),
+            AntigravityRuntimeAdapter::new(),
         )
     }
 
@@ -252,8 +285,51 @@ impl HubState {
         cli_runner: Arc<CliRunner>,
         asset_paths: AssetPaths,
     ) -> Arc<Self> {
+        let agy_layout = AntigravityLayout::from_installer_paths(&asset_paths.installer);
+        let agy_adapter =
+            AntigravityRuntimeAdapter::with_layout(agy_layout).without_system_agy_probe();
+        Self::with_all_options_and_adapter(
+            store,
+            auth_token,
+            sessiongraph,
+            sessiongraph_config_path,
+            harness_manager,
+            cli_runner,
+            asset_paths,
+            agy_adapter,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_all_options_and_adapter(
+        store: FlockStore,
+        auth_token: Option<String>,
+        sessiongraph: Arc<SessionGraphEngine>,
+        sessiongraph_config_path: PathBuf,
+        harness_manager: Arc<dyn HarnessManager>,
+        cli_runner: Arc<CliRunner>,
+        mut asset_paths: AssetPaths,
+        agy_adapter: AntigravityRuntimeAdapter,
+    ) -> Arc<Self> {
+        if asset_paths.provider_for("antigravity").is_none() {
+            asset_paths.register_provider(Arc::new(AntigravityAssetProvider::new()));
+        }
         let (ui_tx, _) = broadcast::channel(512);
         let http_client = reqwest::Client::new();
+        let queue_notify = Arc::new(Notify::new());
+        let antigravity_adapter = Arc::new(
+            agy_adapter
+                .with_store(store.clone())
+                .with_ui_tx(ui_tx.clone())
+                .with_queue_notify(Arc::clone(&queue_notify))
+                .with_http_client(http_client.clone()),
+        );
+        let mut runtime_adapters: HashMap<HarnessKind, Arc<dyn HarnessRuntimeAdapter>> =
+            HashMap::new();
+        runtime_adapters.insert(
+            antigravity_adapter.kind(),
+            Arc::clone(&antigravity_adapter) as Arc<dyn HarnessRuntimeAdapter>,
+        );
         let mcp_hub = McpHubRuntime::new(asset_paths.clone(), http_client.clone());
         Arc::new(Self {
             store,
@@ -261,11 +337,10 @@ impl HubState {
             http_client,
             ui_tx,
             adapters: RwLock::new(HashMap::new()),
-            agy_registry: AntigravityRegistry::default(),
-            agy_inbox: AntigravityInbox::default(),
-            agy_tailer: AntigravityTailManager::default(),
+            runtime_adapters,
+            antigravity_adapter,
             cli_runner,
-            queue_notify: Arc::new(Notify::new()),
+            queue_notify,
             harness_manager,
             auth_token,
             sessiongraph,
@@ -275,6 +350,16 @@ impl HubState {
             asset_paths,
             mcp_hub,
         })
+    }
+
+    /// Returns the registered [`HarnessRuntimeAdapter`] for `kind`, if any.
+    pub fn runtime_adapter(&self, kind: HarnessKind) -> Option<Arc<dyn HarnessRuntimeAdapter>> {
+        self.runtime_adapters.get(&kind).cloned()
+    }
+
+    /// Direct accessor for mounting `/api/v1/adapters/antigravity` routes and `flock_wait_inbox`.
+    pub fn antigravity_adapter(&self) -> Arc<AntigravityRuntimeAdapter> {
+        Arc::clone(&self.antigravity_adapter)
     }
 
     pub fn load_sessiongraph_user_config(&self) -> SessionGraphUserConfig {
@@ -541,14 +626,10 @@ impl HubState {
         if peer.harness_kind == HarnessKind::Remote {
             return true;
         }
-        let app_live = if self.adapters.read().await.contains_key(&peer.id) {
-            true
-        } else if peer.harness_kind == HarnessKind::Antigravity {
-            !self.agy_registry.is_empty().await
-                || !self.agy_inbox.waiter_session_ids().await.is_empty()
-        } else {
-            false
-        };
+        if let Some(adapter) = self.runtime_adapter(peer.harness_kind) {
+            return adapter.is_online(peer).await;
+        }
+        let app_live = self.adapters.read().await.contains_key(&peer.id);
         let cli_avail = self.cli_runner.is_available(peer.harness_kind);
         match peer.permissions.dispatch_preference {
             DispatchPreference::AppFirst => app_live || cli_avail,
@@ -654,80 +735,9 @@ impl HubState {
         }
     }
 
-    /// Queries live sessions from WS adapter or Antigravity LS, falling back to cached DB/transcripts.
-    pub async fn list_sessions_for_peer(&self, peer_id: &str) -> Result<Vec<SessionRef>> {
-        let peer = self
-            .store
-            .get_peer(peer_id)?
-            .ok_or_else(|| FlockError::NotFound(format!("unknown peer '{peer_id}'")))?;
-
-        if self.adapters.read().await.contains_key(peer_id) {
-            if let Ok(val) = self
-                .send_rpc(peer_id, "list_sessions", json!({}), Duration::from_secs(3))
-                .await
-            {
-                let parsed: Option<Vec<SessionRef>> = if val.is_array() {
-                    serde_json::from_value(val).ok()
-                } else if let Some(arr) = val.get("sessions") {
-                    serde_json::from_value(arr.clone()).ok()
-                } else {
-                    None
-                };
-                if let Some(mut sessions) = parsed {
-                    for s in &mut sessions {
-                        s.peer_id = peer_id.to_string();
-                    }
-                    let _ = self.store.replace_peer_sessions(peer_id, &sessions);
-                    return Ok(sessions);
-                }
-            }
-        }
-
-        if peer.harness_kind == HarnessKind::Antigravity {
-            if let Some(entry) = self.agy_registry.any_entry().await {
-                if let Ok(sessions) = list_conversations(&self.http_client, &entry).await {
-                    for s in &sessions {
-                        let _ = self.store.upsert_session(s);
-                    }
-                    return Ok(sessions);
-                }
-            }
-            // Merge wait-inbox active sessions and transcript.jsonl fallback with stored sessions
-            let mut merged = self.store.list_sessions(Some(peer_id))?;
-            for waiter_sid in self.agy_inbox.waiter_session_ids().await {
-                if !merged.iter().any(|s| s.session_id == waiter_sid) {
-                    let s = SessionRef {
-                        peer_id: peer_id.to_string(),
-                        session_id: waiter_sid,
-                        title: Some("Active Antigravity inbox".to_string()),
-                        workspace_path: None,
-                        run_state: RunState::Idle,
-                        updated_at: now_unix_secs(),
-                        summary: None,
-                    };
-                    let _ = self.store.upsert_session(&s);
-                    merged.push(s);
-                }
-            }
-            if merged.is_empty() {
-                for s in scan_transcript_sessions_fallback() {
-                    let _ = self.store.upsert_session(&s);
-                    merged.push(s);
-                }
-            }
-            return Ok(merged);
-        }
-
-        if is_cli_harness(peer.harness_kind) {
-            return self.merge_cli_sessions(peer_id, peer.harness_kind).await;
-        }
-
-        self.store.list_sessions(Some(peer_id))
-    }
-
-    /// Lists sessions for `peer_id` applying `filter`. For CLI harnesses, merges live/stored
-    /// sessions with recent historical sessions from `SessionGraphEngine` so callers can pick
-    /// between `Existing { session_id }` and `New { cwd, title }`.
+    /// Lists sessions for `peer_id` applying `filter`. Delegates to a registered
+    /// [`HarnessRuntimeAdapter`] when present (enriched with SessionGraph history), or merges
+    /// live/stored sessions with SessionGraph history for CLI harnesses.
     pub async fn list_sessions_filtered_for_peer(
         &self,
         peer_id: &str,
@@ -738,12 +748,112 @@ impl HubState {
             .get_peer(peer_id)?
             .ok_or_else(|| FlockError::NotFound(format!("unknown peer '{peer_id}'")))?;
 
+        if let Some(adapter) = self.runtime_adapter(peer.harness_kind) {
+            let live_sessions = adapter
+                .list_sessions(&peer, &SessionFilter::default())
+                .await?;
+            let merged = self
+                .enrich_sessions_with_sessiongraph(peer_id, peer.harness_kind, live_sessions)
+                .await;
+            return Ok(apply_session_filter(merged, filter));
+        }
+
         if !is_cli_harness(peer.harness_kind) {
             return self.store.list_sessions_filtered(Some(peer_id), filter);
         }
 
         let merged = self.merge_cli_sessions(peer_id, peer.harness_kind).await?;
         Ok(apply_session_filter(merged, filter))
+    }
+
+    async fn enrich_sessions_with_sessiongraph(
+        &self,
+        peer_id: &str,
+        harness_kind: HarnessKind,
+        primary_sessions: Vec<SessionRef>,
+    ) -> Vec<SessionRef> {
+        let mut by_id: HashMap<String, SessionRef> =
+            HashMap::with_capacity(primary_sessions.len());
+        for s in primary_sessions {
+            by_id.insert(s.session_id.clone(), s);
+        }
+
+        if let Some(sg_source) = sessiongraph_source_for_harness(harness_kind) {
+            let sg = Arc::clone(&self.sessiongraph);
+            let source_owned = sg_source.to_string();
+            let sg_rows = tokio::task::spawn_blocking(move || {
+                sg.query(SessionGraphQuery {
+                    operation: Some("timeline".to_string()),
+                    source: Some(source_owned),
+                    limit: Some(200),
+                    ..Default::default()
+                })
+            })
+            .await;
+
+            if let Ok(Ok(val)) = sg_rows {
+                if let Some(arr) = val.get("sessions").and_then(Value::as_array) {
+                    for item in arr {
+                        let Some(sid) = item
+                            .get("sessionId")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        else {
+                            continue;
+                        };
+                        let title = item
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        let workspace = item
+                            .get("workspace")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        let raw_last_at =
+                            item.get("lastAt").and_then(Value::as_i64).unwrap_or(0);
+                        let updated_at = normalize_timestamp_secs(raw_last_at);
+
+                        if let Some(existing) = by_id.get_mut(sid) {
+                            if existing.title.is_none() {
+                                existing.title = title;
+                            }
+                            if existing.workspace_path.is_none() {
+                                existing.workspace_path = workspace;
+                            }
+                            if updated_at > existing.updated_at {
+                                existing.updated_at = updated_at;
+                            }
+                        } else {
+                            by_id.insert(
+                                sid.to_string(),
+                                SessionRef {
+                                    peer_id: peer_id.to_string(),
+                                    session_id: sid.to_string(),
+                                    title,
+                                    workspace_path: workspace,
+                                    run_state: RunState::Offline,
+                                    updated_at,
+                                    summary: None,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut merged: Vec<SessionRef> = by_id.into_values().collect();
+        merged.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
+        merged
     }
 
     /// Resolves a session's working directory (`cwd`) from `flock-store` first,
@@ -971,7 +1081,7 @@ fn apply_session_filter(sessions: Vec<SessionRef>, filter: &SessionFilter) -> Ve
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase);
+        .map(|s| s.replace('\\', "/").trim_end_matches('/').to_ascii_lowercase());
     let q_needle = filter
         .query
         .as_deref()
@@ -990,10 +1100,10 @@ fn apply_session_filter(sessions: Vec<SessionRef>, filter: &SessionFilter) -> Ve
                 }
             }
             if let Some(ref wp) = wp_needle {
-                let matches_wp = s
-                    .workspace_path
-                    .as_deref()
-                    .is_some_and(|w| w.to_ascii_lowercase().contains(wp));
+                let matches_wp = s.workspace_path.as_deref().is_some_and(|w| {
+                    let norm = w.replace('\\', "/").trim_end_matches('/').to_ascii_lowercase();
+                    norm.contains(wp)
+                });
                 if !matches_wp {
                     return false;
                 }

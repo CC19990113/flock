@@ -64,12 +64,6 @@ pub struct CliHarnessTemplate {
 impl CliHarnessTemplate {
     pub fn for_harness(kind: HarnessKind) -> Option<Self> {
         match kind {
-            HarnessKind::Antigravity => Some(Self {
-                kind,
-                binary_name: "agy",
-                binary_aliases: &["agy"],
-                sessiongraph_source: "antigravity",
-            }),
             HarnessKind::ClaudeCode => Some(Self {
                 kind,
                 binary_name: "claude",
@@ -102,25 +96,6 @@ impl CliHarnessTemplate {
     pub fn build_args(&self, mode: &CliInvocationMode, prompt: &str) -> Vec<String> {
         let mut args = Vec::new();
         match self.kind {
-            HarnessKind::Antigravity => {
-                // Headless `agy -p` fallback when Antigravity Desktop App is closed.
-                // Zero-Interference: never pass --model, --settings, --mode, or --dangerously-skip-permissions.
-                args.push("-p".to_string());
-                if let Some(dir) = mode.cwd() {
-                    args.push("--add-dir".to_string());
-                    args.push(dir.to_string());
-                }
-                args.push("--output-format".to_string());
-                args.push("stream-json".to_string());
-                if let CliInvocationMode::Existing { session_id, .. } = mode {
-                    args.push("--resume".to_string());
-                    args.push(session_id.clone());
-                }
-                if prompt.starts_with('-') {
-                    args.push("--".to_string());
-                }
-                args.push(prompt.to_string());
-            }
             HarnessKind::ClaudeCode => {
                 // Verified via `claude --help` and empirical Windows `claude -p` tests:
                 // -p/--print (boolean), --allowedTools <tools...> and --add-dir <dir> (variadic,
@@ -867,7 +842,7 @@ impl CliStreamParserState {
         }
 
         match self.kind {
-            HarnessKind::Antigravity | HarnessKind::ClaudeCode => self.feed_claude(&val, on_event),
+            HarnessKind::ClaudeCode => self.feed_claude(&val, on_event),
             HarnessKind::Codex => self.feed_codex(&val, on_event),
             HarnessKind::OpenCode => self.feed_opencode(&val, on_event),
             HarnessKind::GeminiCli => self.feed_gemini(&val, on_event),
@@ -1918,7 +1893,7 @@ fn prepare_cli_spawn(
         // when the CLI supports stdin, or sanitize newlines out of argv.
         if args.iter().any(|a| a.contains('\n') || a.contains('\r')) {
             match kind {
-                HarnessKind::Antigravity | HarnessKind::ClaudeCode => {
+                HarnessKind::ClaudeCode => {
                     let mut stdin_args = CliHarnessTemplate::for_harness(kind)
                         .map(|t| t.build_args(mode, ""))
                         .unwrap_or(args);
@@ -2719,48 +2694,10 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"Done checking.","sess
     }
 
     #[test]
-    fn test_antigravity_cli_template_args_zero_interference() {
-        let tpl = CliHarnessTemplate::for_harness(HarnessKind::Antigravity).unwrap();
-        assert_eq!(tpl.binary_name, "agy");
-
-        let new_args = tpl.build_args(
-            &CliInvocationMode::New {
-                cwd: Some("/Users/admin/www/flock".to_string()),
-                title: None,
-            },
-            "hello agy",
-        );
-        assert_eq!(
-            new_args,
-            vec![
-                "-p",
-                "--add-dir",
-                "/Users/admin/www/flock",
-                "--output-format",
-                "stream-json",
-                "hello agy",
-            ]
-        );
-        assert!(!new_args.iter().any(|a| a.contains("model") || a.contains("settings")));
-
-        let resume_args = tpl.build_args(
-            &CliInvocationMode::Existing {
-                session_id: "conv-123".to_string(),
-                cwd: None,
-            },
-            "-prompt",
-        );
-        assert_eq!(
-            resume_args,
-            vec![
-                "-p",
-                "--output-format",
-                "stream-json",
-                "--resume",
-                "conv-123",
-                "--",
-                "-prompt",
-            ]
+    fn test_antigravity_cli_is_delegated_to_adapter_crate() {
+        assert!(
+            CliHarnessTemplate::for_harness(HarnessKind::Antigravity).is_none(),
+            "Antigravity CLI execution is owned by flock-adapter-antigravity::cli_stream"
         );
     }
 }

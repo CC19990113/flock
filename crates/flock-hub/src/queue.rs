@@ -1,11 +1,11 @@
-use crate::antigravity::{create_conversation, get_conversation};
 use crate::cli_runner::{
     is_cli_harness, CliInvocationMode, CliRunRequest, CliSessionBusyGuard, CliStreamEvent,
 };
 use crate::state::HubState;
 use flock_core::{
-    now_unix_ms, now_unix_secs, ChatMessage, DeliveryRecord, DeliveryStatus, DispatchPreference,
-    FlockError, HarnessKind, PeerEndpoint, PeerProfile, Result, RunState, SendMessageRequest,
+    now_unix_ms, now_unix_secs, AdapterDispatchRequest, AdapterRoutingContext, ChatMessage,
+    DeliveryRecord, DeliveryStatus, DispatchPreference, FlockError, HarnessKind,
+    HarnessRuntimeAdapter, PeerEndpoint, PeerProfile, Result, RunState, SendMessageRequest,
     SendMessageResponse, SessionFilter, SessionRef, SessionStrategy, StreamDeltaPayload,
     TargetRoute, WsUiEvent, DEFAULT_MAX_AUTONOMOUS_HOPS,
 };
@@ -315,14 +315,9 @@ pub async fn validate_and_enqueue(
         created_at: now_ms,
     };
     state.store.insert_message(&message)?;
-    if from_peer == "antigravity" {
-        if let Some(conv_id) = message
-            .from_session
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            state.agy_tailer.stop_tail(conv_id).await;
+    if let Some(ref caller) = caller_profile {
+        if let Some(adapter) = state.runtime_adapter(caller.harness_kind) {
+            adapter.on_outbound_message(&from_peer, &message).await;
         }
     }
     state.broadcast_ui(WsUiEvent::MessageCreated(message.clone()));
@@ -504,22 +499,19 @@ async fn resolve_initial_session(
                 }
             }
 
-            let sessions = state.store.list_sessions(Some(&peer.id))?;
-
-            // 4. For Antigravity, strongly prefer sessions actively listening via `wait-inbox`
-            if peer.harness_kind == HarnessKind::Antigravity {
-                let waiters = state.agy_inbox.waiter_session_ids().await;
-                if !waiters.is_empty() {
-                    if let Some(idle_waiter) = waiters.iter().find(|wid| {
-                        sessions
-                            .iter()
-                            .any(|s| &s.session_id == *wid && s.run_state == RunState::Idle)
-                    }) {
-                        return Ok(Some(idle_waiter.clone()));
-                    }
-                    return Ok(Some(waiters[0].clone()));
-                }
+            // 4. Delegate to registered HarnessRuntimeAdapter when present
+            if let Some(adapter) = state.runtime_adapter(peer.harness_kind) {
+                let caller_workspace =
+                    resolve_caller_workspace(state, from_peer, from_session).await;
+                let ctx = AdapterRoutingContext {
+                    room_id: room_id.to_string(),
+                    caller_workspace,
+                    strategy: strategy.clone(),
+                };
+                return adapter.resolve_auto_session(peer, &ctx).await;
             }
+
+            let sessions = state.store.list_sessions(Some(&peer.id))?;
 
             // 5. Fallback: Prefer Idle, then Busy/WaitingApproval, then any non-Offline session
             if let Some(idle) = sessions.iter().find(|s| s.run_state == RunState::Idle) {
@@ -527,11 +519,6 @@ async fn resolve_initial_session(
             }
             if let Some(active) = sessions.iter().find(|s| s.run_state != RunState::Offline) {
                 return Ok(Some(active.session_id.clone()));
-            }
-            if peer.harness_kind == HarnessKind::Antigravity {
-                if let Some(entry) = state.agy_registry.any_entry().await {
-                    return Ok(Some(entry.conversation_id));
-                }
             }
             Ok(None)
         }
@@ -597,8 +584,8 @@ pub async fn run_queue_tick(state: &Arc<HubState>) -> Result<Option<Instant>> {
         return Ok(None);
     }
 
-    // Best-effort refresh of Antigravity session states for pending deliveries
-    refresh_antigravity_states(state, &pending).await;
+    // Best-effort refresh of runtime adapter session states for pending deliveries
+    refresh_runtime_adapter_states(state, &pending).await;
 
     let now_ms = now_unix_ms();
     let mut earliest_deadline_ms: Option<i64> = None;
@@ -735,13 +722,15 @@ pub async fn run_queue_tick(state: &Arc<HubState>) -> Result<Option<Instant>> {
         };
 
         if now_ms >= deadline_ms && !debouncing_batch.is_empty() {
-            // When routing via CLI, synchronously acquire the in-memory busy slot BEFORE spawning
-            // (including per-room `__new__:{room_id}` slots) so concurrent deliveries cannot race
-            // through `is_target_idle`.
-            let channel = if matches!(peer.endpoint, PeerEndpoint::Local) {
-                resolve_local_channel(state, &peer, &session_key).await
-            } else {
+            // When routing via generic CliRunner (no dedicated runtime adapter), synchronously
+            // acquire the in-memory busy slot BEFORE spawning (including per-room `__new__:{room_id}`
+            // slots) so concurrent deliveries cannot race through `is_target_idle`.
+            let has_runtime_adapter = matches!(peer.endpoint, PeerEndpoint::Local)
+                && state.runtime_adapter(peer.harness_kind).is_some();
+            let channel = if has_runtime_adapter || !matches!(peer.endpoint, PeerEndpoint::Local) {
                 LocalDispatchChannel::App
+            } else {
+                resolve_local_channel(state, &peer, &session_key).await
             };
             let cli_busy_guard = if channel == LocalDispatchChannel::Cli {
                 match state.cli_runner.try_acquire_session(&peer.id, &session_key) {
@@ -804,27 +793,33 @@ pub async fn run_queue_tick(state: &Arc<HubState>) -> Result<Option<Instant>> {
     }))
 }
 
-async fn refresh_antigravity_states(state: &Arc<HubState>, pending: &[DeliveryRecord]) {
-    let mut seen = HashSet::new();
+async fn refresh_runtime_adapter_states(state: &Arc<HubState>, pending: &[DeliveryRecord]) {
+    let mut by_peer: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
     for d in pending {
-        if d.target_peer != "antigravity" {
-            continue;
-        }
         let Some(ref sid) = d.target_session else {
             continue;
         };
-        if !seen.insert(sid.clone()) {
-            continue;
+        if seen.insert((d.target_peer.clone(), sid.clone())) {
+            by_peer
+                .entry(d.target_peer.clone())
+                .or_default()
+                .push(sid.clone());
         }
-        let entry = match state.agy_registry.get(sid).await {
-            Some(e) => Some(e),
-            None => state.agy_registry.any_entry().await,
+    }
+
+    for (peer_id, sids) in by_peer {
+        let Ok(Some(peer)) = state.store.get_peer(&peer_id) else {
+            continue;
         };
-        if let Some(entry) = entry {
-            if let Ok(sess) = get_conversation(&state.http_client, &entry, sid).await {
+        let Some(adapter) = state.runtime_adapter(peer.harness_kind) else {
+            continue;
+        };
+        if let Ok(refreshed) = adapter.refresh_session_states(&peer, &sids).await {
+            for sess in refreshed {
                 let prev = state
                     .store
-                    .get_session("antigravity", sid)
+                    .get_session(&peer.id, &sess.session_id)
                     .ok()
                     .flatten()
                     .map(|s| s.run_state);
@@ -847,15 +842,9 @@ enum LocalDispatchChannel {
 async fn resolve_local_channel(
     state: &Arc<HubState>,
     peer: &PeerProfile,
-    session_key: &str,
+    _session_key: &str,
 ) -> LocalDispatchChannel {
-    let app_live = if peer.harness_kind == HarnessKind::Antigravity {
-        !state.agy_registry.is_empty().await
-            || !state.agy_inbox.waiter_session_ids().await.is_empty()
-            || (!is_new_session_key(session_key) && state.agy_inbox.has_waiter(session_key).await)
-    } else {
-        state.adapters.read().await.contains_key(&peer.id)
-    };
+    let app_live = state.adapters.read().await.contains_key(&peer.id);
     let cli_avail = state.cli_runner.is_available(peer.harness_kind);
 
     match peer.permissions.dispatch_preference {
@@ -894,6 +883,16 @@ async fn is_target_idle(
         return Ok(true);
     }
 
+    if let Some(adapter) = state.runtime_adapter(peer.harness_kind) {
+        if !adapter.is_online(peer).await {
+            return Ok(false);
+        }
+        if is_new_session_key(session_key) {
+            return Ok(peer.permissions.allow_new_session);
+        }
+        return adapter.is_session_idle(peer, session_key).await;
+    }
+
     let channel = resolve_local_channel(state, peer, session_key).await;
     if channel == LocalDispatchChannel::Unavailable {
         return Ok(false);
@@ -926,15 +925,7 @@ async fn is_target_idle(
             }
             Ok(true)
         }
-        LocalDispatchChannel::App => match peer.harness_kind {
-            HarnessKind::Antigravity => {
-                if let Some(s) = session {
-                    return Ok(s.run_state == RunState::Idle);
-                }
-                Ok(state.agy_inbox.has_waiter(session_key).await)
-            }
-            _ => Ok(session.is_some_and(|s| s.run_state == RunState::Idle)),
-        },
+        LocalDispatchChannel::App => Ok(session.is_some_and(|s| s.run_state == RunState::Idle)),
         LocalDispatchChannel::Unavailable => Ok(false),
     }
 }
@@ -990,51 +981,54 @@ async fn dispatch_batch(
                 Err(e) => Err(FlockError::Internal(format!("remote peer failed: {e}"))),
             }
         }
-        PeerEndpoint::Local => match resolve_local_channel(&state, &peer, &session_key).await {
-            LocalDispatchChannel::Cli => {
-                dispatch_cli_runner(
+        PeerEndpoint::Local => {
+            if let Some(adapter) = state.runtime_adapter(peer.harness_kind) {
+                drop(cli_busy_guard);
+                dispatch_runtime_adapter(
                     &state,
+                    &adapter,
                     &peer,
                     &session_key,
-                    &batch,
-                    first_msg,
-                    &prompt_text,
-                    cli_busy_guard,
+                    first_delivery,
+                    &messages,
                 )
                 .await
-            }
-            LocalDispatchChannel::App => {
-                drop(cli_busy_guard);
-                if peer.harness_kind == HarnessKind::Antigravity {
-                    dispatch_antigravity(
-                        &state,
-                        &peer,
-                        &session_key,
-                        first_delivery,
-                        &messages,
-                        &prompt_text,
-                    )
-                    .await
-                } else {
-                    dispatch_ws_adapter(
-                        &state,
-                        &peer.id,
-                        &session_key,
-                        first_delivery,
-                        first_msg,
-                        &prompt_text,
-                    )
-                    .await
+            } else {
+                match resolve_local_channel(&state, &peer, &session_key).await {
+                    LocalDispatchChannel::Cli => {
+                        dispatch_cli_runner(
+                            &state,
+                            &peer,
+                            &session_key,
+                            &batch,
+                            first_msg,
+                            &prompt_text,
+                            cli_busy_guard,
+                        )
+                        .await
+                    }
+                    LocalDispatchChannel::App => {
+                        drop(cli_busy_guard);
+                        dispatch_ws_adapter(
+                            &state,
+                            &peer.id,
+                            &session_key,
+                            first_delivery,
+                            first_msg,
+                            &prompt_text,
+                        )
+                        .await
+                    }
+                    LocalDispatchChannel::Unavailable => {
+                        drop(cli_busy_guard);
+                        Err(FlockError::Internal(format!(
+                            "peer '{}' has no active App or Terminal channel for dispatch preference {:?}",
+                            peer.id, peer.permissions.dispatch_preference
+                        )))
+                    }
                 }
             }
-            LocalDispatchChannel::Unavailable => {
-                drop(cli_busy_guard);
-                Err(FlockError::Internal(format!(
-                    "peer '{}' has no active App or Terminal channel for dispatch preference {:?}",
-                    peer.id, peer.permissions.dispatch_preference
-                )))
-            }
-        },
+        }
     };
 
     match result {
@@ -1112,105 +1106,94 @@ async fn dispatch_ws_adapter(
     Ok(Some(target_session))
 }
 
-async fn dispatch_antigravity(
+async fn dispatch_runtime_adapter(
     state: &Arc<HubState>,
+    adapter: &Arc<dyn HarnessRuntimeAdapter>,
     peer: &PeerProfile,
     session_key: &str,
     first_delivery: &DeliveryRecord,
     messages: &[ChatMessage],
-    prompt_text: &str,
 ) -> Result<Option<String>> {
-    if !is_new_session_key(session_key) {
-        if state.agy_inbox.has_waiter(session_key).await {
-            state
-                .agy_inbox
-                .push_messages(session_key, messages.to_vec())
-                .await;
-            state
-                .agy_tailer
-                .start_tail(
-                    state.ui_tx.clone(),
-                    session_key.to_string(),
-                    messages[0].room_id.clone(),
-                    messages[0].id.clone(),
-                    false,
-                )
-                .await;
-            return Ok(Some(session_key.to_string()));
-        }
-
-        // If nobody is listening on `wait-inbox` for `session_key` and strategy is Auto/New,
-        // open a visible Antigravity conversation instead of silently dropping into an unlistened inbox.
-        if matches!(
-            first_delivery.session_strategy,
-            SessionStrategy::Auto | SessionStrategy::New { .. }
-        ) && peer.permissions.allow_new_session
-        {
-            if let Some(entry) = state.agy_registry.any_entry().await {
-                let room_title = format!("Flock: {}", messages[0].room_id);
-                let title = match &first_delivery.session_strategy {
-                    SessionStrategy::New { title, .. } => title.as_deref().or(Some(room_title.as_str())),
-                    _ => Some(room_title.as_str()),
-                };
-                let conv_id =
-                    create_conversation(&state.http_client, &entry, title, prompt_text).await?;
-                state
-                    .agy_tailer
-                    .start_tail(
-                        state.ui_tx.clone(),
-                        conv_id.clone(),
-                        messages[0].room_id.clone(),
-                        messages[0].id.clone(),
-                        true,
-                    )
-                    .await;
-                return Ok(Some(conv_id));
-            }
-        }
-
-        tracing::warn!(
-            session = %session_key,
-            "dispatch_antigravity: no active wait-inbox listener; buffering into session inbox"
-        );
-        state
-            .agy_inbox
-            .push_messages(session_key, messages.to_vec())
+    let first_msg = &messages[0];
+    let caller_workspace =
+        resolve_caller_workspace(state, &first_msg.from_peer, first_msg.from_session.as_deref())
             .await;
-        state
-            .agy_tailer
-            .start_tail(
-                state.ui_tx.clone(),
-                session_key.to_string(),
-                messages[0].room_id.clone(),
-                messages[0].id.clone(),
-                false,
+    let is_new_session = is_new_session_key(session_key);
+    let dispatch_started_at = now_unix_ms();
+
+    let outcome = adapter
+        .dispatch(AdapterDispatchRequest {
+            peer: peer.clone(),
+            room_id: first_msg.room_id.clone(),
+            session_key: session_key.to_string(),
+            strategy: first_delivery.session_strategy.clone(),
+            messages: messages.to_vec(),
+            caller_workspace,
+            is_new_session,
+        })
+        .await?;
+
+    if !outcome.delivered {
+        let reason = outcome.defer_reason.unwrap_or_else(|| {
+            format!(
+                "adapter '{}' deferred delivery on channel '{}'",
+                peer.id, outcome.channel
             )
-            .await;
-        return Ok(Some(session_key.to_string()));
+        });
+        return Err(FlockError::Internal(reason));
     }
 
-    let entry = state.agy_registry.any_entry().await.ok_or_else(|| {
-        FlockError::Internal(
-            "no Antigravity language server registered in memory; run `flock agy register-env`"
-                .to_string(),
-        )
-    })?;
-    let title = match &first_delivery.session_strategy {
-        SessionStrategy::New { title, .. } => title.as_deref(),
-        _ => None,
-    };
-    let conv_id = create_conversation(&state.http_client, &entry, title, prompt_text).await?;
-    state
-        .agy_tailer
-        .start_tail(
-            state.ui_tx.clone(),
-            conv_id.clone(),
-            messages[0].room_id.clone(),
-            messages[0].id.clone(),
-            true,
-        )
-        .await;
-    Ok(Some(conv_id))
+    let actual_sid = outcome.actual_session_id.trim();
+    let delivered_session = (!actual_sid.is_empty()).then(|| actual_sid.to_string());
+
+    if let Some(ref reply) = outcome.direct_reply {
+        let reply_trimmed = reply.trim();
+        let already_posted = should_skip_cli_stdout_reply(
+            &state.store,
+            &first_msg.room_id,
+            &peer.id,
+            dispatch_started_at,
+        );
+        if !reply_trimmed.is_empty() && !already_posted {
+            let reply_msg = ChatMessage {
+                id: format!("msg-{}", Uuid::new_v4()),
+                room_id: first_msg.room_id.clone(),
+                from_peer: peer.id.clone(),
+                from_session: delivered_session.clone(),
+                content: reply_trimmed.to_string(),
+                reply_to: Some(first_msg.id.clone()),
+                hop_count: first_msg.hop_count.saturating_add(1),
+                attachments: Vec::new(),
+                created_at: now_unix_ms(),
+            };
+            state.store.insert_message(&reply_msg)?;
+            state.broadcast_ui(WsUiEvent::MessageCreated(reply_msg));
+        }
+    }
+
+    if outcome.channel == "cli" {
+        if let Some(ref sid) = delivered_session {
+            let existing = state.store.get_session(&peer.id, sid).ok().flatten();
+            let idle_session = SessionRef {
+                peer_id: peer.id.clone(),
+                session_id: sid.clone(),
+                title: existing.as_ref().and_then(|s| s.title.clone()),
+                workspace_path: existing.as_ref().and_then(|s| s.workspace_path.clone()),
+                run_state: RunState::Idle,
+                updated_at: now_unix_secs(),
+                summary: outcome
+                    .direct_reply
+                    .as_deref()
+                    .and_then(|r| summarize_cli_reply(r.trim()))
+                    .or_else(|| existing.and_then(|s| s.summary)),
+            };
+            let _ = state.store.upsert_session(&idle_session);
+            state.broadcast_ui(WsUiEvent::SessionUpdated(idle_session));
+            state.queue_notify.notify_one();
+        }
+    }
+
+    Ok(delivered_session)
 }
 
 async fn dispatch_cli_runner(

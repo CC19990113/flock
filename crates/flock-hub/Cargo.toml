@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+flock-adapter-antigravity = { path = "../flock-adapter-antigravity" }
 flock-core = { path = "../flock-core" }
 flock-assets = { path = "../flock-assets" }
 flock-installer = { path = "../flock-installer" }

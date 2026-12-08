@@ -1,4 +1,3 @@
-pub mod antigravity;
 pub mod auth;
 pub mod cli_runner;
 pub mod error;
@@ -10,12 +9,17 @@ pub mod state;
 pub mod ws;
 
 use axum::{
-    extract::Request,
+    body::{to_bytes, Body},
+    extract::{Request, State},
     http::{header::ACCEPT, HeaderValue, Method},
     middleware::{self, Next},
     response::Response,
     routing::{get, patch, post, put},
     Router,
+};
+use flock_adapter_antigravity::{AntigravityHookRequest, AntigravityHookResponse};
+use flock_core::{
+    now_unix_ms, DeliveryRecord, DeliveryStatus, HarnessKind, SessionStrategy, WsUiEvent,
 };
 use std::sync::Arc;
 use tokio::net::TcpListener;
@@ -26,7 +30,7 @@ pub use cli_runner::{
 };
 pub use mcp_hub::McpHubRuntime;
 pub use queue::spawn_queue_worker;
-pub use state::{HarnessManager, HubState, LiveHarnessManager};
+pub use state::{default_installer_registry, HarnessManager, HubState, LiveHarnessManager};
 
 /// Ensures simple HTTP MCP clients (e.g. curl without `Accept: application/json, text/event-stream`)
 /// still satisfy rmcp StreamableHttpService's strict Accept check on POST.
@@ -50,11 +54,177 @@ async fn normalize_mcp_accept_header(mut req: Request, next: Next) -> Response {
     next.run(req).await
 }
 
+/// Bridges store-backed pending deliveries into Antigravity's `Stop` lifecycle hook and
+/// broadcasts peer status updates on adapter lifecycle endpoints without coupling core routing
+/// to Antigravity protocol internals.
+async fn antigravity_adapter_hook_bridge(
+    State(state): State<Arc<HubState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+
+    if method == Method::POST && path.ends_with("/register-env") {
+        let resp = next.run(req).await;
+        if resp.status().is_success() {
+            state.broadcast_peer_update("antigravity").await;
+        }
+        return resp;
+    }
+
+    if method != Method::POST || !path.ends_with("/hook") {
+        return next.run(req).await;
+    }
+
+    let (parts, body) = req.into_parts();
+    let body_bytes = match to_bytes(body, 2 * 1024 * 1024).await {
+        Ok(b) => b,
+        Err(_) => return next.run(Request::from_parts(parts, Body::empty())).await,
+    };
+
+    let parsed_req = serde_json::from_slice::<AntigravityHookRequest>(&body_bytes).ok();
+    let mut staged_deliveries: Vec<(DeliveryRecord, String)> = Vec::new();
+
+    if let Some(ref hook_req) = parsed_req {
+        let event = if !hook_req.event.trim().is_empty() {
+            hook_req.event.trim()
+        } else {
+            hook_req
+                .payload
+                .hook_event_name
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+        };
+        let is_stop = matches!(event, "Stop" | "stop");
+        let continuation_active = hook_req.payload.continuation_active.unwrap_or(false);
+        let conv_id = hook_req
+            .payload
+            .conversation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if is_stop
+            && !continuation_active
+            && !state.store.is_paused().unwrap_or(false)
+        {
+            if let Some(conv_id) = conv_id {
+                if let Ok(pending) = state.store.list_pending_deliveries() {
+                    let mut staged_msgs = Vec::new();
+                    for d in pending {
+                        let is_agy_peer = state
+                            .store
+                            .get_peer(&d.target_peer)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|p| p.harness_kind == HarnessKind::Antigravity);
+                        if !is_agy_peer {
+                            continue;
+                        }
+                        let matches_session = match d.target_session.as_deref() {
+                            Some(sid) => sid == conv_id,
+                            None => matches!(d.session_strategy, SessionStrategy::Auto),
+                        };
+                        if !matches_session {
+                            continue;
+                        }
+                        let Ok(Some(msg)) = state.store.get_message(&d.message_id) else {
+                            continue;
+                        };
+                        if let Ok(Some(dispatched)) = state.store.update_delivery(
+                            &d.id,
+                            DeliveryStatus::Dispatched,
+                            Some(conv_id),
+                            Some(d.attempts + 1),
+                            None,
+                            Some(None),
+                            None,
+                        ) {
+                            state.broadcast_ui(WsUiEvent::DeliveryUpdated(dispatched.clone()));
+                            staged_deliveries.push((dispatched, conv_id.to_string()));
+                            staged_msgs.push(msg);
+                        }
+                    }
+                    if !staged_msgs.is_empty() {
+                        state
+                            .antigravity_adapter()
+                            .inbox()
+                            .push_messages(conv_id, staged_msgs)
+                            .await;
+                    }
+                }
+            }
+        }
+    }
+
+    let rebuilt = Request::from_parts(parts, Body::from(body_bytes));
+    let resp = next.run(rebuilt).await;
+
+    if staged_deliveries.is_empty() {
+        if resp.status().is_success() {
+            state.broadcast_peer_update("antigravity").await;
+        }
+        return resp;
+    }
+
+    let (resp_parts, resp_body) = resp.into_parts();
+    let resp_bytes = to_bytes(resp_body, 2 * 1024 * 1024)
+        .await
+        .unwrap_or_default();
+    let continued = resp_parts.status.is_success()
+        && serde_json::from_slice::<AntigravityHookResponse>(&resp_bytes)
+            .ok()
+            .and_then(|r| r.decision)
+            .as_deref()
+            == Some("continue");
+
+    if continued {
+        let now = now_unix_ms();
+        for (d, conv_id) in &staged_deliveries {
+            if let Ok(Some(updated)) = state.store.update_delivery(
+                &d.id,
+                DeliveryStatus::Delivered,
+                Some(conv_id),
+                None,
+                Some(None),
+                Some(None),
+                Some(Some(now)),
+            ) {
+                state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated));
+            }
+        }
+    } else {
+        for (d, _) in &staged_deliveries {
+            if let Ok(Some(updated)) = state.store.update_delivery(
+                &d.id,
+                DeliveryStatus::WaitingIdle,
+                None,
+                None,
+                None,
+                Some(None),
+                None,
+            ) {
+                state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated));
+            }
+        }
+    }
+
+    state.broadcast_peer_update("antigravity").await;
+    Response::from_parts(resp_parts, Body::from(resp_bytes))
+}
+
 pub fn build_router(state: Arc<HubState>) -> Router {
     let mcp_service = mcp::build_mcp_service(Arc::clone(&state));
     let mcp_router = Router::new()
         .route_service("/mcp", mcp_service)
         .layer(middleware::from_fn(normalize_mcp_accept_header));
+
+    let antigravity_router =
+        flock_adapter_antigravity::routes::router(state.antigravity_adapter()).layer(
+            middleware::from_fn_with_state(Arc::clone(&state), antigravity_adapter_hook_bridge),
+        );
 
     let cors = auth::build_cors_layer();
 
@@ -148,17 +318,10 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             "/api/v1/assets/sources/{kind}/{id}",
             axum::routing::delete(routes::assets_remove_source),
         )
-        .route(
-            "/api/v1/adapters/antigravity/register-env",
-            post(routes::register_antigravity_env),
-        )
-        .route(
-            "/api/v1/adapters/antigravity/wait-inbox",
-            get(routes::wait_antigravity_inbox),
-        )
         .route("/ws/adapter/{peer_id}", get(ws::ws_adapter_handler))
         .route("/ws/ui", get(ws::ws_ui_handler))
         .with_state(Arc::clone(&state))
+        .nest("/api/v1/adapters/antigravity", antigravity_router)
         .merge(mcp_router)
         .layer(middleware::from_fn_with_state(
             state,
