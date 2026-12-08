@@ -1,9 +1,15 @@
 //! Self-contained, first-class DeepSeek Harness (DSH) Desktop adapter crate for Flock.
 
+pub mod assets;
+pub mod installer;
 pub mod layout;
 pub mod session_log;
 pub mod sessiongraph;
 
+pub use assets::DshAssetProvider;
+pub use installer::{
+    DshAdapterStash, DshInstallerAdapter, classify_dsh_processes, is_link_to,
+};
 pub use layout::{
     DSH_HARNESS_ID, DSH_PEER_ID, DSH_PLUGIN_NAME, DSH_PROFILE_DESKTOP, DshLayout,
     decode_dsh_escapes, decode_dsh_workspace_dir, encode_dsh_session_dir_name, is_forbidden_path,
