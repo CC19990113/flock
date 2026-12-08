@@ -471,6 +471,7 @@ function Resolve-Source([string]$key) {
       $reg = Find-RegIcon 'Antigravity' @('Antigravity.exe')
       if ($reg) { return $reg }
       foreach ($p in @(
+        "$env:LOCALAPPDATA\Programs\Antigravity\Antigravity.exe",
         "$env:LOCALAPPDATA\Programs\antigravity\Antigravity.exe",
         "$env:LOCALAPPDATA\Antigravity\Antigravity.exe",
         "$env:ProgramFiles\Antigravity\Antigravity.exe"
@@ -731,6 +732,10 @@ fn build_cli_resume_command(
     let sid = session_id.map(str::trim).filter(|s| !s.is_empty());
 
     let cmd = match normalized {
+        "antigravity" => match sid {
+            Some(id) => format!("agy --resume {}", shell_single_quote(id)),
+            None => "agy".to_string(),
+        },
         "claude_code" => match sid {
             Some(id) => format!("claude --resume {}", shell_single_quote(id)),
             None => "claude".to_string(),
@@ -761,8 +766,239 @@ fn build_cli_resume_command(
     }
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn macos_app_bundle_candidates(app_name: &str, home: Option<&std::path::Path>) -> Vec<PathBuf> {
+    let mut candidates = Vec::with_capacity(2);
+    candidates.push(PathBuf::from("/Applications").join(app_name));
+    if let Some(h) = home {
+        candidates.push(h.join("Applications").join(app_name));
+    }
+    candidates
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn find_first_existing_dir(candidates: &[PathBuf]) -> Option<PathBuf> {
+    candidates.iter().find(|p| p.is_dir()).cloned()
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn windows_app_exe_candidates(
+    kind: &str,
+    local_appdata: Option<&std::path::Path>,
+    program_files: Option<&std::path::Path>,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    match kind {
+        "antigravity" => {
+            if let Some(la) = local_appdata {
+                candidates.push(la.join("Programs").join("Antigravity").join("Antigravity.exe"));
+                candidates.push(la.join("Programs").join("antigravity").join("Antigravity.exe"));
+                candidates.push(la.join("Antigravity").join("Antigravity.exe"));
+            }
+            if let Some(pf) = program_files {
+                candidates.push(pf.join("Antigravity").join("Antigravity.exe"));
+            }
+        }
+        "dsh_desktop" => {
+            if let Some(la) = local_appdata {
+                candidates.push(
+                    la.join("Programs")
+                        .join("DeepSeek Harness")
+                        .join("DeepSeek Harness.exe"),
+                );
+                candidates.push(la.join("DeepSeek Harness").join("DeepSeek Harness.exe"));
+            }
+            if let Some(pf) = program_files {
+                candidates.push(pf.join("DeepSeek Harness").join("DeepSeek Harness.exe"));
+            }
+        }
+        _ => {}
+    }
+    candidates
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn find_first_existing_file(candidates: &[PathBuf]) -> Option<PathBuf> {
+    candidates.iter().find(|p| p.is_file()).cloned()
+}
+
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+fn cli_binary_search_dirs(
+    windows_mode: bool,
+    path_var: Option<&std::ffi::OsStr>,
+    home: Option<&std::path::Path>,
+    local_appdata: Option<&std::path::Path>,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(p) = path_var {
+        dirs.extend(std::env::split_paths(p).filter(|d| !d.as_os_str().is_empty()));
+    }
+    if windows_mode {
+        if let Some(h) = home {
+            dirs.push(h.join(".local").join("bin"));
+            dirs.push(h.join(".antigravity").join("antigravity").join("bin"));
+        }
+        if let Some(la) = local_appdata {
+            dirs.push(la.join("Programs").join("Antigravity").join("bin"));
+            dirs.push(la.join("Programs").join("antigravity").join("bin"));
+            dirs.push(la.join("Antigravity").join("bin"));
+        }
+    } else {
+        if let Some(h) = home {
+            dirs.push(h.join(".local").join("bin"));
+            dirs.push(h.join(".antigravity").join("antigravity").join("bin"));
+            dirs.push(h.join(".cargo").join("bin"));
+            dirs.push(h.join(".bun").join("bin"));
+        }
+        dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        dirs.push(PathBuf::from("/usr/local/bin"));
+    }
+    dirs
+}
+
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+fn find_cli_binary_in_dirs(
+    bin_name: &str,
+    dirs: &[PathBuf],
+    windows_mode: bool,
+) -> Option<PathBuf> {
+    let exts: &[&str] = if windows_mode {
+        &["", ".exe", ".cmd", ".bat"]
+    } else {
+        &[""]
+    };
+    for dir in dirs {
+        for ext in exts {
+            let candidate = if ext.is_empty() {
+                dir.join(bin_name)
+            } else {
+                dir.join(format!("{bin_name}{ext}"))
+            };
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn is_cli_binary_available(bin_name: &str) -> bool {
+    let home = user_home_dir_fallback();
+    let local_appdata = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let path_var = std::env::var_os("PATH");
+    let dirs = cli_binary_search_dirs(
+        cfg!(windows),
+        path_var.as_deref(),
+        home.as_deref(),
+        local_appdata.as_deref(),
+    );
+    find_cli_binary_in_dirs(bin_name, &dirs, cfg!(windows)).is_some()
+}
+
 fn resolve_deep_link_url(_kind: &str, _session_id: Option<&str>) -> Option<String> {
     None
+}
+
+#[cfg(target_os = "macos")]
+fn open_cli_in_macos_terminal(
+    kind: &str,
+    session_id: Option<String>,
+    workspace_path: Option<String>,
+) -> Result<OpenInHarnessResult, String> {
+    let cmd = build_cli_resume_command(kind, session_id.as_deref(), workspace_path.as_deref())
+        .ok_or_else(|| format!("Failed to build resume command for {kind}"))?;
+
+    let use_iterm = Command::new("/usr/bin/pgrep")
+        .args(["-xq", "iTerm2"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+
+    let (term_name, script_args): (&str, &[&str]) = if use_iterm {
+        (
+            "iTerm",
+            &[
+                "-e",
+                "on run argv",
+                "-e",
+                "tell application \"iTerm\"",
+                "-e",
+                "activate",
+                "-e",
+                "create window with default profile command (item 1 of argv)",
+                "-e",
+                "end tell",
+                "-e",
+                "end run",
+                "--",
+            ],
+        )
+    } else {
+        (
+            "Terminal",
+            &[
+                "-e",
+                "on run argv",
+                "-e",
+                "tell application \"Terminal\"",
+                "-e",
+                "activate",
+                "-e",
+                "do script (item 1 of argv)",
+                "-e",
+                "end tell",
+                "-e",
+                "end run",
+                "--",
+            ],
+        )
+    };
+
+    let output = Command::new("/usr/bin/osascript")
+        .args(script_args)
+        .arg(&cmd)
+        .stdin(Stdio::null())
+        .output();
+
+    match output {
+        Ok(out) if out.status.success() => Ok(OpenInHarnessResult {
+            mode: "terminal_session".to_string(),
+            target: term_name.to_string(),
+            session_id,
+            command: Some(cmd),
+            message: format!("Opened {kind} session in {term_name}."),
+        }),
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let detail = if stderr.is_empty() {
+                format!("exit status {}", out.status)
+            } else {
+                stderr
+            };
+            Ok(OpenInHarnessResult {
+                mode: "copied_fallback".to_string(),
+                target: term_name.to_string(),
+                session_id,
+                command: Some(cmd),
+                message: format!(
+                    "Could not open {term_name} ({detail}); command ready to copy."
+                ),
+            })
+        }
+        Err(e) => Ok(OpenInHarnessResult {
+            mode: "copied_fallback".to_string(),
+            target: term_name.to_string(),
+            session_id,
+            command: Some(cmd),
+            message: format!(
+                "Could not run osascript for {term_name} ({e}); command ready to copy."
+            ),
+        }),
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -804,15 +1040,61 @@ fn open_in_harness(
         return Err(format!("Failed to open deep link for {kind}: {detail}"));
     }
 
+    let home = user_home_dir_fallback();
+
     match kind {
-        "antigravity" | "dsh_desktop" => {
-            let (target, app_path) = if kind == "antigravity" {
-                ("Antigravity", "/Applications/Antigravity.app")
-            } else {
-                ("DeepSeek Harness", "/Applications/DeepSeek Harness.app")
-            };
+        "antigravity" => {
+            let target = "Antigravity";
+            let candidates = macos_app_bundle_candidates("Antigravity.app", home.as_deref());
+            if let Some(app_path) = find_first_existing_dir(&candidates) {
+                let output = Command::new("/usr/bin/open")
+                    .arg("-a")
+                    .arg(&app_path)
+                    .stdin(Stdio::null())
+                    .output()
+                    .map_err(|e| format!("Failed to launch {target}: {e}"))?;
+                if !output.status.success() {
+                    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                    let detail = if stderr.is_empty() {
+                        format!("exit status {}", output.status)
+                    } else {
+                        stderr
+                    };
+                    return Err(format!("Failed to open {target}: {detail}"));
+                }
+                return Ok(OpenInHarnessResult {
+                    mode: "app_activated".to_string(),
+                    target: target.to_string(),
+                    session_id,
+                    command: None,
+                    message: format!("Activated {target}."),
+                });
+            }
+
+            if is_cli_binary_available("agy") {
+                return open_cli_in_macos_terminal(kind, session_id, workspace_path);
+            }
+
+            let command =
+                build_cli_resume_command(kind, session_id.as_deref(), workspace_path.as_deref());
+            Ok(OpenInHarnessResult {
+                mode: "copied_fallback".to_string(),
+                target: target.to_string(),
+                session_id,
+                command,
+                message: "Antigravity.app and agy CLI were not found; resume command ready to copy."
+                    .to_string(),
+            })
+        }
+        "dsh_desktop" => {
+            let target = "DeepSeek Harness";
+            let candidates =
+                macos_app_bundle_candidates("DeepSeek Harness.app", home.as_deref());
+            let app_path = find_first_existing_dir(&candidates)
+                .unwrap_or_else(|| PathBuf::from("/Applications/DeepSeek Harness.app"));
             let output = Command::new("/usr/bin/open")
-                .args(["-a", app_path])
+                .arg("-a")
+                .arg(&app_path)
                 .stdin(Stdio::null())
                 .output()
                 .map_err(|e| format!("Failed to launch {target}: {e}"))?;
@@ -834,103 +1116,7 @@ fn open_in_harness(
             })
         }
         "claude_code" | "codex" | "open_code" | "gemini_cli" => {
-            let cmd = build_cli_resume_command(
-                kind,
-                session_id.as_deref(),
-                workspace_path.as_deref(),
-            )
-            .ok_or_else(|| format!("Failed to build resume command for {kind}"))?;
-
-            let use_iterm = Command::new("/usr/bin/pgrep")
-                .args(["-xq", "iTerm2"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
-
-            let (term_name, script_args): (&str, &[&str]) = if use_iterm {
-                (
-                    "iTerm",
-                    &[
-                        "-e",
-                        "on run argv",
-                        "-e",
-                        "tell application \"iTerm\"",
-                        "-e",
-                        "activate",
-                        "-e",
-                        "create window with default profile command (item 1 of argv)",
-                        "-e",
-                        "end tell",
-                        "-e",
-                        "end run",
-                        "--",
-                    ],
-                )
-            } else {
-                (
-                    "Terminal",
-                    &[
-                        "-e",
-                        "on run argv",
-                        "-e",
-                        "tell application \"Terminal\"",
-                        "-e",
-                        "activate",
-                        "-e",
-                        "do script (item 1 of argv)",
-                        "-e",
-                        "end tell",
-                        "-e",
-                        "end run",
-                        "--",
-                    ],
-                )
-            };
-
-            let output = Command::new("/usr/bin/osascript")
-                .args(script_args)
-                .arg(&cmd)
-                .stdin(Stdio::null())
-                .output();
-
-            match output {
-                Ok(out) if out.status.success() => Ok(OpenInHarnessResult {
-                    mode: "terminal_session".to_string(),
-                    target: term_name.to_string(),
-                    session_id,
-                    command: Some(cmd),
-                    message: format!("Opened {kind} session in {term_name}."),
-                }),
-                Ok(out) => {
-                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                    let detail = if stderr.is_empty() {
-                        format!("exit status {}", out.status)
-                    } else {
-                        stderr
-                    };
-                    Ok(OpenInHarnessResult {
-                        mode: "copied_fallback".to_string(),
-                        target: term_name.to_string(),
-                        session_id,
-                        command: Some(cmd),
-                        message: format!(
-                            "Could not open {term_name} ({detail}); command ready to copy."
-                        ),
-                    })
-                }
-                Err(e) => Ok(OpenInHarnessResult {
-                    mode: "copied_fallback".to_string(),
-                    target: term_name.to_string(),
-                    session_id,
-                    command: Some(cmd),
-                    message: format!(
-                        "Could not run osascript for {term_name} ({e}); command ready to copy."
-                    ),
-                }),
-            }
+            open_cli_in_macos_terminal(kind, session_id, workspace_path)
         }
         _ => Ok(OpenInHarnessResult {
             mode: "copied_fallback".to_string(),
@@ -942,7 +1128,179 @@ fn open_in_harness(
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+fn find_windows_uninstall_registry_exe(pattern: &str, exe_names: &[&str]) -> Option<PathBuf> {
+    use std::os::windows::process::CommandExt;
+
+    let exe_joined = exe_names.join(",");
+    let script = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$pattern = $env:FLOCK_REG_PATTERN
+$exeNames = ($env:FLOCK_REG_EXES -split ',') | Where-Object { $_ }
+if (-not $pattern -or -not $exeNames) { exit 0 }
+
+foreach ($rp in @(
+  'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+  'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+  'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+)) {
+  $items = Get-ItemProperty -Path $rp -ErrorAction SilentlyContinue
+  foreach ($item in $items) {
+    $dn = [string]$item.DisplayName
+    if (-not $dn -or ($dn -notmatch $pattern)) { continue }
+    $loc = ([string]$item.InstallLocation).Trim().Trim('"', "'").Trim()
+    if ($loc) {
+      foreach ($exe in $exeNames) {
+        $cand = Join-Path $loc $exe
+        if (Test-Path -LiteralPath $cand -PathType Leaf) {
+          Write-Output $cand
+          exit 0
+        }
+      }
+    }
+    $icon = [string]$item.DisplayIcon
+    if ($icon) {
+      $p = $icon.Trim()
+      $comma = $p.LastIndexOf(',')
+      if ($comma -gt 0) {
+        $rhs = $p.Substring($comma + 1).Trim()
+        $parsed = 0
+        if ([int]::TryParse($rhs, [ref]$parsed)) {
+          $p = $p.Substring(0, $comma)
+        }
+      }
+      $p = $p.Trim().Trim('"', "'").Trim()
+      if ($p -and $p.ToLowerInvariant().EndsWith('.exe') -and (Test-Path -LiteralPath $p -PathType Leaf)) {
+        Write-Output $p
+        exit 0
+      }
+    }
+  }
+}
+"#;
+
+    let output = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            script,
+        ])
+        .env("FLOCK_REG_PATTERN", pattern)
+        .env("FLOCK_REG_EXES", &exe_joined)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(0x0800_0000)
+        .output()
+        .ok()?;
+
+    if !output.status.success() {
+        return None;
+    }
+    let found = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(PathBuf::from)?;
+    found.is_file().then_some(found)
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_windows_app_exe(kind: &str) -> Option<PathBuf> {
+    let local_appdata = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let program_files = std::env::var_os("ProgramFiles").map(PathBuf::from);
+    let candidates =
+        windows_app_exe_candidates(kind, local_appdata.as_deref(), program_files.as_deref());
+    if let Some(found) = find_first_existing_file(&candidates) {
+        return Some(found);
+    }
+    match kind {
+        "antigravity" => find_windows_uninstall_registry_exe("Antigravity", &["Antigravity.exe"]),
+        "dsh_desktop" => {
+            find_windows_uninstall_registry_exe("DeepSeek Harness", &["DeepSeek Harness.exe"])
+        }
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[tauri::command]
+fn open_in_harness(
+    harness_kind: String,
+    session_id: Option<String>,
+    workspace_path: Option<String>,
+) -> Result<OpenInHarnessResult, String> {
+    let session_id = session_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let workspace_path = workspace_path
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let kind = normalize_open_kind(&harness_kind);
+    let _ = resolve_deep_link_url(kind, session_id.as_deref());
+
+    match kind {
+        "antigravity" | "dsh_desktop" => {
+            let target = if kind == "antigravity" {
+                "Antigravity"
+            } else {
+                "DeepSeek Harness"
+            };
+            if let Some(exe_path) = resolve_windows_app_exe(kind) {
+                Command::new(&exe_path)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .map_err(|e| format!("Failed to launch {target}: {e}"))?;
+                return Ok(OpenInHarnessResult {
+                    mode: "app_activated".to_string(),
+                    target: target.to_string(),
+                    session_id,
+                    command: None,
+                    message: format!("Activated {target}."),
+                });
+            }
+
+            let command =
+                build_cli_resume_command(kind, session_id.as_deref(), workspace_path.as_deref());
+            let message = if kind == "antigravity" && is_cli_binary_available("agy") {
+                "Antigravity desktop app was not found; agy CLI resume command ready to copy."
+                    .to_string()
+            } else {
+                format!("{target} was not found; command or session ID ready to copy.")
+            };
+            Ok(OpenInHarnessResult {
+                mode: "copied_fallback".to_string(),
+                target: target.to_string(),
+                session_id,
+                command,
+                message,
+            })
+        }
+        _ => {
+            let command =
+                build_cli_resume_command(kind, session_id.as_deref(), workspace_path.as_deref());
+            let target = if kind.is_empty() {
+                harness_kind.trim().to_string()
+            } else {
+                kind.to_string()
+            };
+            Ok(OpenInHarnessResult {
+                mode: "copied_fallback".to_string(),
+                target,
+                session_id,
+                command,
+                message: "CLI resume command or session ID ready to copy.".to_string(),
+            })
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 #[tauri::command]
 fn open_in_harness(
     harness_kind: String,
@@ -969,7 +1327,7 @@ fn open_in_harness(
         target,
         session_id,
         command,
-        message: "Direct harness launch is only supported on macOS; command or session ID ready to copy.".to_string(),
+        message: "Direct harness launch is not supported on this platform; command or session ID ready to copy.".to_string(),
     })
 }
 
@@ -1622,7 +1980,22 @@ mod tests {
             Some("gemini".to_string())
         );
 
-        assert_eq!(build_cli_resume_command("antigravity", Some("a"), None), None);
+        assert_eq!(
+            build_cli_resume_command("antigravity", Some("conv-123"), None),
+            Some("agy --resume 'conv-123'".to_string())
+        );
+        assert_eq!(
+            build_cli_resume_command("antigravity", Some("a'b"), None),
+            Some("agy --resume 'a'\\''b'".to_string())
+        );
+        assert_eq!(
+            build_cli_resume_command("antigravity", None, None),
+            Some("agy".to_string())
+        );
+        assert_eq!(
+            build_cli_resume_command("antigravity", Some("   "), None),
+            Some("agy".to_string())
+        );
         assert_eq!(build_cli_resume_command("dsh_desktop", Some("a"), None), None);
         assert_eq!(build_cli_resume_command("unknown", Some("a"), None), None);
     }
@@ -1645,12 +2018,131 @@ mod tests {
             ))
         );
 
+        let agy_cmd = build_cli_resume_command("antigravity", Some("conv-42"), Some(dir_str));
+        assert_eq!(
+            agy_cmd,
+            Some(format!(
+                "cd {} && agy --resume 'conv-42'",
+                shell_single_quote(dir_str)
+            ))
+        );
+        let agy_str = agy_cmd.as_deref().unwrap_or("");
+        assert!(!agy_str.contains("--model"));
+        assert!(!agy_str.contains("--provider"));
+
         let missing = dir.join("does_not_exist");
         let cmd_missing =
             build_cli_resume_command("codex", Some("abc"), missing.to_str());
         assert_eq!(cmd_missing, Some("codex resume 'abc'".to_string()));
+        let agy_missing =
+            build_cli_resume_command("antigravity", Some("conv-42"), missing.to_str());
+        assert_eq!(agy_missing, Some("agy --resume 'conv-42'".to_string()));
 
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn macos_app_bundle_candidates_checks_system_and_user_applications() {
+        let home = PathBuf::from("/Users/alice");
+        let cands = macos_app_bundle_candidates("Antigravity.app", Some(&home));
+        assert_eq!(
+            cands,
+            vec![
+                PathBuf::from("/Applications/Antigravity.app"),
+                PathBuf::from("/Users/alice/Applications/Antigravity.app"),
+            ]
+        );
+        assert_eq!(
+            macos_app_bundle_candidates("Antigravity.app", None),
+            vec![PathBuf::from("/Applications/Antigravity.app")]
+        );
+
+        let tmp = std::env::temp_dir().join(format!(
+            "flock_macos_app_bundle_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let missing = tmp.join("system").join("Antigravity.app");
+        let user_app = tmp.join("user").join("Applications").join("Antigravity.app");
+        std::fs::create_dir_all(&user_app).expect("create fake user .app bundle");
+
+        assert_eq!(
+            find_first_existing_dir(&[missing, user_app.clone()]),
+            Some(user_app)
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn windows_app_exe_candidates_includes_all_antigravity_install_paths() {
+        let local = PathBuf::from(r"C:\Users\alice\AppData\Local");
+        let pf = PathBuf::from(r"C:\Program Files");
+        let cands = windows_app_exe_candidates("antigravity", Some(&local), Some(&pf));
+        assert_eq!(
+            cands,
+            vec![
+                local
+                    .join("Programs")
+                    .join("Antigravity")
+                    .join("Antigravity.exe"),
+                local
+                    .join("Programs")
+                    .join("antigravity")
+                    .join("Antigravity.exe"),
+                local.join("Antigravity").join("Antigravity.exe"),
+                pf.join("Antigravity").join("Antigravity.exe"),
+            ]
+        );
+        assert!(windows_app_exe_candidates("unknown", Some(&local), Some(&pf)).is_empty());
+
+        let tmp = std::env::temp_dir().join(format!(
+            "flock_win_exe_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let exe_dir = tmp.join("Programs").join("Antigravity");
+        std::fs::create_dir_all(&exe_dir).expect("create fake exe dir");
+        let exe_file = exe_dir.join("Antigravity.exe");
+        std::fs::write(&exe_file, b"fake").expect("write fake exe");
+
+        let real_cands = windows_app_exe_candidates("antigravity", Some(&tmp), None);
+        assert_eq!(find_first_existing_file(&real_cands), Some(exe_file));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn find_cli_binary_in_dirs_detects_agy_on_unix_and_windows() {
+        let tmp = std::env::temp_dir().join(format!(
+            "flock_cli_bin_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let bin_dir = tmp.join(".local").join("bin");
+        std::fs::create_dir_all(&bin_dir).expect("create fake bin dir");
+
+        let agy_unix = bin_dir.join("agy");
+        std::fs::write(&agy_unix, b"#!/bin/sh\n").expect("write fake agy");
+        let search_dirs = cli_binary_search_dirs(false, None, Some(&tmp), None);
+        assert_eq!(
+            find_cli_binary_in_dirs("agy", &search_dirs, false),
+            Some(agy_unix)
+        );
+        assert_eq!(
+            find_cli_binary_in_dirs("nonexistent_cli_xyz", &search_dirs, false),
+            None
+        );
+
+        let win_bin_dir = tmp.join("Programs").join("Antigravity").join("bin");
+        std::fs::create_dir_all(&win_bin_dir).expect("create fake win bin dir");
+        let agy_win = win_bin_dir.join("agy.exe");
+        std::fs::write(&agy_win, b"MZ").expect("write fake agy.exe");
+        let win_dirs = cli_binary_search_dirs(true, None, None, Some(&tmp));
+        assert_eq!(
+            find_cli_binary_in_dirs("agy", &win_dirs, true),
+            Some(agy_win)
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
