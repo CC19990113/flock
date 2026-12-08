@@ -4,10 +4,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const ALL_ASSET_PEERS: [&str; 2] = ["antigravity", "dsh"];
 
-/// Legacy built-in peer IDs removed during harness pruning; silently ignored during
-/// normalization so upgraded machines and stale UI clients never fail with 400 errors.
-pub const LEGACY_ASSET_PEERS: [&str; 4] = ["claude", "codex", "opencode", "gemini"];
-
 pub const MASKED_SECRET: &str = "••••••••";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -575,9 +571,6 @@ pub fn normalize_peer_set(peers: &BTreeSet<String>) -> Result<BTreeSet<String>> 
     let mut out = BTreeSet::new();
     for p in peers {
         let lower = p.trim().to_ascii_lowercase();
-        if LEGACY_ASSET_PEERS.contains(&lower.as_str()) {
-            continue;
-        }
         if !ALL_ASSET_PEERS.contains(&lower.as_str()) {
             return Err(FlockError::InvalidRequest(format!(
                 "unsupported peer `{p}`; expected one of {}",

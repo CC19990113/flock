@@ -575,7 +575,7 @@ command = "node"
 }
 
 #[test]
-fn legacy_stash_backwards_compatibility_and_all_harnesses_token_wiring() {
+fn all_harnesses_apply_token_wiring_and_rollback() {
     let tmp = TempDir::new().unwrap();
     let home = tmp.path().join("home");
     let flock_home = tmp.path().join("flock");
@@ -593,23 +593,8 @@ fn legacy_stash_backwards_compatibility_and_all_harnesses_token_wiring() {
     )
     .unwrap();
 
-    // Seed a legacy stash.json containing old config_harnesses entries AND a pre-existing auth.token
+    // Seed a pre-existing auth.token
     fs::create_dir_all(&flock_home).unwrap();
-    let legacy_stash = r#"{
-  "version": 2,
-  "antigravity": null,
-  "dsh_desktop": null,
-  "config_harnesses": {
-    "claude": {
-      "applied_at": 1700000000,
-      "harness_id": "claude",
-      "config_path": "/tmp/legacy/.claude.json",
-      "existed_before": true
-    }
-  }
-}
-"#;
-    fs::write(flock_home.join("stash.json"), legacy_stash).unwrap();
     let known_token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     fs::write(flock_home.join("auth.token"), format!("{known_token}\n")).unwrap();
 
@@ -623,7 +608,7 @@ fn legacy_stash_backwards_compatibility_and_all_harnesses_token_wiring() {
 
     assert_eq!(HARNESS_REGISTRY.len(), 2);
 
-    // Apply all detected harnesses at once (legacy stash.json must parse cleanly)
+    // Apply all detected harnesses at once
     let res = apply_with_paths(&paths, HarnessTarget::All, false).unwrap();
     assert!(res.changed);
 

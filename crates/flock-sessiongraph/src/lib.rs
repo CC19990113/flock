@@ -261,7 +261,7 @@ pub struct SessionGraphEngine {
 }
 
 impl SessionGraphEngine {
-    /// Construct a new engine using the default built-in scanners (`dsh`, `codex`, `antigravity`, `claude`, `opencode`, `gemini`, `flock_rooms`).
+    /// Construct a new engine using the default built-in scanners (`dsh`, `antigravity`, `flock_rooms`).
     pub fn new(config: SessionGraphConfig) -> Self {
         Self::with_scanners(config, default_scanners())
     }
@@ -329,7 +329,7 @@ impl SessionGraphEngine {
                 let session_count = items.len();
                 let available = root_exists || session_count > 0;
 
-                let total_bytes = if source == "flock_rooms" || source == "opencode" {
+                let total_bytes = if source == "flock_rooms" {
                     if session_count > 0 {
                         root.as_ref()
                             .and_then(|p| std::fs::metadata(p).ok())
@@ -1552,30 +1552,19 @@ mod tests {
         assert!(touched_paths.contains("/Users/dev/flock/src/ads.rs"));
         assert!(touched_paths.contains("/Users/dev/flock/Cargo.toml"));
 
-        // Upgrade-safety: legacy unregistered source rows (e.g. opencode://) return NotFound cleanly
-        // on event query and are pruned automatically on incremental index!
+        // General hygiene: rows belonging to unregistered sources are pruned on incremental index.
         {
             let conn = Connection::open(&index_path).unwrap();
             conn.execute(
                 "INSERT INTO session (id, source, source_path, workspace, title, created_at, last_at, parent_session, origin, agent_preset, turns, entries, source_mtime, source_size)
-                 VALUES ('legacy-oc-1', 'opencode', 'opencode://legacy-oc-1', '/Users/dev/flock', 'Legacy OC', 10, 20, NULL, NULL, NULL, 1, 0, 10, 10)",
+                 VALUES ('unreg-1', 'unregistered', '/nonexistent/unreg-1.jsonl', '/Users/dev/flock', 'Unregistered', 10, 20, NULL, NULL, NULL, 1, 0, 10, 10)",
                 [],
             )
             .unwrap();
         }
-        let legacy_ev_err = engine
-            .query(SessionGraphQuery {
-                operation: Some("event".to_owned()),
-                session_id: Some("legacy-oc-1".to_owned()),
-                seq: Some(1),
-                ..Default::default()
-            })
-            .unwrap_err();
-        assert_eq!(legacy_ev_err.code(), "SESSIONGRAPH_NOT_FOUND");
-
-        let pruned_legacy = engine.index(IndexRequest::default()).unwrap();
-        assert_eq!(pruned_legacy.removed, 1);
-        assert_eq!(pruned_legacy.sessions, 4);
+        let pruned_unregistered = engine.index(IndexRequest::default()).unwrap();
+        assert_eq!(pruned_unregistered.removed, 1);
+        assert_eq!(pruned_unregistered.sessions, 4);
     }
 
     #[test]

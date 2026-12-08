@@ -1322,68 +1322,42 @@ fn rollback_skill_persists_stashed_harnesses_even_when_peer_already_disabled() {
 }
 
 #[test]
-fn upgrade_safety_sanitizes_legacy_peers_in_libraries_and_toggle_calls() {
+fn peer_validation_enforces_supported_asset_peers_strictly() {
     let sb = Sandbox::new();
 
-    // Seed legacy mcp-library.json and skill-library.json containing removed peers
-    let legacy_mcp_lib = r#"{
-  "version": 1,
-  "servers": {
-    "demo-mcp": {
-      "id": "demo-mcp",
-      "scope": "global",
-      "transport": { "type": "http", "url": "http://127.0.0.1:8080/mcp" },
-      "enabled_peers": ["antigravity", "claude", "codex", "opencode", "gemini"],
-      "keep_alive": false,
-      "idle_timeout_secs": 600,
-      "call_timeout_secs": 60,
-      "created_at": 1,
-      "updated_at": 1
-    }
-  }
-}"#;
-    fs::write(sb.paths.mcp_library_path(), legacy_mcp_lib).unwrap();
-
-    let skill_dir = sb.paths.skills_dir().join("demo-skill");
-    fs::create_dir_all(&skill_dir).unwrap();
-    fs::write(
-        skill_dir.join("SKILL.md"),
-        "---\nname: demo-skill\ndescription: Legacy\n---\n# Demo\n",
+    upsert_managed_mcp(
+        &sb.paths,
+        ManagedMcpServer {
+            id: "demo-mcp".into(),
+            scope: Default::default(),
+            description: None,
+            transport: McpTransport::Http {
+                url: "http://127.0.0.1:8080/mcp".into(),
+                headers: BTreeMap::new(),
+            },
+            enabled_peers: ["antigravity".to_string()].into_iter().collect(),
+            keep_alive: false,
+            idle_timeout_secs: 600,
+            call_timeout_secs: 60,
+            created_at: 0,
+            updated_at: 0,
+        },
     )
     .unwrap();
-    let legacy_skill_lib = r#"{
-  "version": 1,
-  "skills": {
-    "demo-skill": {
-      "id": "demo-skill",
-      "name": "demo-skill",
-      "description": "Legacy",
-      "scope": "global",
-      "enabled_peers": ["dsh", "claude", "codex", "opencode", "gemini"],
-      "created_at": 1,
-      "updated_at": 1
-    }
-  }
-}"#;
-    fs::write(sb.paths.skill_library_path(), legacy_skill_lib).unwrap();
 
-    // 1. Loading libraries silently filters out legacy peers
-    let mcp_lib = load_mcp_library(&sb.paths).unwrap();
-    assert_eq!(
-        mcp_lib.servers.get("demo-mcp").unwrap().enabled_peers,
-        ["antigravity".to_string()].into_iter().collect()
-    );
-    let skill_lib = load_skill_library(&sb.paths).unwrap();
-    assert_eq!(
-        skill_lib.skills.get("demo-skill").unwrap().enabled_peers,
-        ["dsh".to_string()].into_iter().collect()
-    );
+    create_or_update_skill(
+        &sb.paths,
+        "demo-skill",
+        "---\nname: demo-skill\ndescription: Demo\n---\n# Demo\n",
+        ["dsh".to_string()].into_iter().collect(),
+    )
+    .unwrap();
 
-    // 2. Toggling with legacy peer IDs included succeeds without 400 and drops legacy IDs
+    // Supported peers succeed
     let updated_mcp = set_mcp_peers(
         &sb.paths,
         "demo-mcp",
-        ["antigravity", "dsh", "claude", "codex", "opencode", "gemini"]
+        ["antigravity", "dsh"]
             .into_iter()
             .map(str::to_string)
             .collect(),
@@ -1399,10 +1373,7 @@ fn upgrade_safety_sanitizes_legacy_peers_in_libraries_and_toggle_calls() {
     let updated_skill = set_skill_peers(
         &sb.paths,
         "demo-skill",
-        ["antigravity", "claude", "gemini"]
-            .into_iter()
-            .map(str::to_string)
-            .collect(),
+        ["antigravity"].into_iter().map(str::to_string).collect(),
     )
     .unwrap();
     assert_eq!(
@@ -1410,15 +1381,27 @@ fn upgrade_safety_sanitizes_legacy_peers_in_libraries_and_toggle_calls() {
         ["antigravity".to_string()].into_iter().collect()
     );
 
-    // 3. Truly unknown peers still fail validation
-    assert!(
-        set_mcp_peers(
-            &sb.paths,
-            "demo-mcp",
-            ["totally-unknown".to_string()].into_iter().collect()
-        )
-        .is_err()
-    );
+    // Unsupported peers fail validation cleanly
+    for bad_peer in ["claude", "codex", "opencode", "gemini", "totally-unknown"] {
+        assert!(
+            set_mcp_peers(
+                &sb.paths,
+                "demo-mcp",
+                [bad_peer.to_string()].into_iter().collect()
+            )
+            .is_err(),
+            "expected MCP peer `{bad_peer}` to be rejected"
+        );
+        assert!(
+            set_skill_peers(
+                &sb.paths,
+                "demo-skill",
+                [bad_peer.to_string()].into_iter().collect()
+            )
+            .is_err(),
+            "expected Skill peer `{bad_peer}` to be rejected"
+        );
+    }
 }
 
 #[test]

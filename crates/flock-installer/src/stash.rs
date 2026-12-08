@@ -34,9 +34,6 @@ pub struct StashState {
     pub antigravity: Option<AntigravityStash>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dsh_desktop: Option<DshDesktopStash>,
-    /// Legacy config-harness stash entries preserved opaquely for upgrade compatibility.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub config_harnesses: BTreeMap<String, serde_json::Value>,
     /// Generic per-adapter opaque stash payloads (used by pluggable `HarnessInstallerAdapter`s).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub adapters: BTreeMap<String, serde_json::Value>,
@@ -48,7 +45,6 @@ impl Default for StashState {
             version: 2,
             antigravity: None,
             dsh_desktop: None,
-            config_harnesses: BTreeMap::new(),
             adapters: BTreeMap::new(),
         }
     }

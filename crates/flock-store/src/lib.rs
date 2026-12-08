@@ -190,82 +190,22 @@ impl FlockStore {
 
     fn sync_peers_on_boot(&self) -> Result<()> {
         let mut toml_existed = false;
-        let mut pruned_from_toml = 0usize;
         if let Some(ref toml_path) = self.peers_toml_path {
             if toml_path.exists() {
                 toml_existed = true;
                 let raw = std::fs::read_to_string(toml_path)?;
-                let value: toml::Value = toml::from_str(&raw)
+                let cfg: PeersConfig = toml::from_str(&raw)
                     .map_err(|e| FlockError::Storage(format!("invalid peers.toml: {e}")))?;
-                if let Some(entries) = value.get("peers").and_then(toml::Value::as_array) {
-                    for entry in entries {
-                        let legacy_kind = entry
-                            .get("harness_kind")
-                            .and_then(toml::Value::as_str)
-                            .is_some_and(is_legacy_harness_kind);
-                        let legacy_id = entry
-                            .get("id")
-                            .and_then(toml::Value::as_str)
-                            .is_some_and(is_legacy_builtin_peer_id);
-                        if legacy_kind || legacy_id {
-                            pruned_from_toml += 1;
-                            continue;
-                        }
-                        let peer: PeerProfile = entry
-                            .clone()
-                            .try_into()
-                            .map_err(|e| FlockError::Storage(format!("invalid peers.toml: {e}")))?;
-                        self.upsert_peer_db_only(&peer)?;
-                    }
+                for peer in cfg.peers {
+                    self.upsert_peer_db_only(&peer)?;
                 }
             }
         }
-        let pruned_from_db = self.prune_legacy_peers_in_db()?;
         let inserted = self.seed_missing_default_peers()?;
-        if !toml_existed || inserted > 0 || pruned_from_toml > 0 || pruned_from_db > 0 {
+        if !toml_existed || inserted > 0 {
             self.write_peers_toml()?;
         }
         Ok(())
-    }
-
-    fn prune_legacy_peers_in_db(&self) -> Result<usize> {
-        let conn = self.lock_conn()?;
-        let mut stmt = conn
-            .prepare("SELECT id, harness_kind FROM peers")
-            .map_err(|e| FlockError::Storage(e.to_string()))?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })
-            .map_err(|e| FlockError::Storage(e.to_string()))?;
-
-        let mut legacy_ids = Vec::new();
-        for row in rows {
-            let (id, kind_raw) = row.map_err(|e| FlockError::Storage(e.to_string()))?;
-            let normalized_kind = kind_raw.trim().trim_matches('"');
-            if is_legacy_harness_kind(normalized_kind) || is_legacy_builtin_peer_id(&id) {
-                legacy_ids.push(id);
-            }
-        }
-        drop(stmt);
-
-        for id in &legacy_ids {
-            conn.execute("DELETE FROM peers WHERE id = ?1", params![id])
-                .map_err(|e| FlockError::Storage(e.to_string()))?;
-            conn.execute("DELETE FROM sessions WHERE peer_id = ?1", params![id])
-                .map_err(|e| FlockError::Storage(e.to_string()))?;
-        }
-
-        // Also purge any orphaned session rows for removed built-in harnesses.
-        for legacy_id in LEGACY_BUILTIN_PEER_IDS {
-            conn.execute(
-                "DELETE FROM sessions WHERE LOWER(peer_id) = ?1 AND NOT EXISTS (SELECT 1 FROM peers WHERE LOWER(id) = ?1)",
-                params![legacy_id],
-            )
-            .map_err(|e| FlockError::Storage(e.to_string()))?;
-        }
-
-        Ok(legacy_ids.len())
     }
 
     fn seed_missing_default_peers(&self) -> Result<usize> {
@@ -1227,28 +1167,6 @@ impl FlockStore {
         };
         Ok(count.max(0) as usize)
     }
-}
-
-const LEGACY_BUILTIN_PEER_IDS: &[&str] = &["claude", "codex", "opencode", "gemini"];
-
-fn is_legacy_harness_kind(raw: &str) -> bool {
-    matches!(
-        raw.trim().to_ascii_lowercase().as_str(),
-        "claude_code"
-            | "claudecode"
-            | "claude"
-            | "codex"
-            | "open_code"
-            | "opencode"
-            | "gemini_cli"
-            | "geminicli"
-            | "gemini"
-    )
-}
-
-fn is_legacy_builtin_peer_id(id: &str) -> bool {
-    let lower = id.trim().to_ascii_lowercase();
-    LEGACY_BUILTIN_PEER_IDS.contains(&lower.as_str())
 }
 
 fn row_to_peer(row: &rusqlite::Row<'_>) -> rusqlite::Result<PeerProfile> {

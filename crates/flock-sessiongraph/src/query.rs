@@ -1415,11 +1415,6 @@ fn read_raw_log(
             .collect();
         return Ok(RawLog { events });
     }
-    if source_path.starts_with("opencode://") {
-        return Err(not_found(format!(
-            "legacy opencode session \"{id}\" is no longer supported"
-        )));
-    }
 
     let buffer = fs::read(&source_path).map_err(|error| {
         io_error(format!(
