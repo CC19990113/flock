@@ -15,7 +15,8 @@ use crate::flock_rooms::FlockRoomsScanner;
 use crate::gemini::GeminiScanner;
 use crate::opencode::OpenCodeScanner;
 use crate::parse::{parse_session_log, ParseLimits, ParsedSession};
-use crate::SessionGraphConfig;
+use crate::work_record::{WorkRecordRequest, WorkRecordResult};
+use crate::{Result as SessionGraphResult, SessionGraphConfig};
 
 /// Directory name fallback reported for Codex sessions.
 const CODEX_WORKSPACE_DIR: &str = "codex";
@@ -92,6 +93,21 @@ pub trait SessionSourceScanner: Send + Sync {
         discovered: &DiscoveredSession,
         limits: &ParseLimits,
     ) -> Result<ParsedSession, String>;
+
+    /// Locate an unindexed session's primary log file on disk for `session_id`, if any.
+    fn locate_session_log(&self, _config: &SessionGraphConfig, _session_id: &str) -> Option<PathBuf> {
+        None
+    }
+
+    /// Extract a per-turn [`WorkRecordResult`] directly from `source_path`, returning `Ok(None)`
+    /// to fall back to built-in parsers.
+    fn extract_work_record(
+        &self,
+        _source_path: &Path,
+        _req: &WorkRecordRequest,
+    ) -> SessionGraphResult<Option<WorkRecordResult>> {
+        Ok(None)
+    }
 }
 
 /// Return the default built-in scanners: `dsh`, `codex`, `antigravity`, `claude`, `opencode`, `gemini`, `flock_rooms`.
@@ -105,6 +121,33 @@ pub fn default_scanners() -> Vec<Box<dyn SessionSourceScanner>> {
         Box::new(GeminiScanner),
         Box::new(FlockRoomsScanner),
     ]
+}
+
+/// Build the default built-in scanner list with one scanner replaced (matching `source_id`)
+/// or appended if not present.
+pub fn default_scanners_with_override(
+    custom: Box<dyn SessionSourceScanner>,
+) -> Vec<Box<dyn SessionSourceScanner>> {
+    let mut scanners = default_scanners();
+    let target_id = custom.source_id();
+    if let Some(slot) = scanners.iter_mut().find(|s| s.source_id() == target_id) {
+        *slot = custom;
+    } else {
+        scanners.push(custom);
+    }
+    scanners
+}
+
+/// Discover sessions across an arbitrary caller-supplied slice of [`SessionSourceScanner`]s.
+pub fn scan_with_scanners(
+    config: &SessionGraphConfig,
+    scanners: &[Box<dyn SessionSourceScanner>],
+) -> Vec<DiscoveredSession> {
+    let mut out = Vec::new();
+    for scanner in scanners {
+        out.extend(scanner.scan(config));
+    }
+    out
 }
 
 /// Built-in scanner for DSH zstd JSONL session logs (`$DSH_HOME/sessions`).

@@ -19,7 +19,7 @@ use crate::parse::{
     argument_text, clip_text, number_field, parse_iso_millis, parse_record, string_field,
 };
 use crate::query::open_index;
-use crate::scan::{log_version, running_wsl_home_dirs, should_probe_wsl};
+use crate::scan::{log_version, running_wsl_home_dirs, should_probe_wsl, SessionSourceScanner};
 use crate::{write, SessionGraphConfig, SessionGraphEngine};
 
 const MAX_WORK_STEP_CHARS: usize = 8_000;
@@ -114,14 +114,35 @@ impl ParsedTurn {
 }
 
 impl SessionGraphEngine {
-    /// Reads the matching turn's thinking/tool-call work steps directly from the source harness log.
+    /// Reads the matching turn's thinking/tool-call work steps directly from the source harness log,
+    /// consulting registered [`SessionSourceScanner`] implementations first.
     pub fn read_work_record(&self, req: &WorkRecordRequest) -> WorkRecordResult {
-        read_work_record_with_config(&self.config, req)
+        read_work_record_with_scanners(&self.config, &self.scanners, req)
     }
+}
+
+/// Validates that `session_id` is safe to join onto a filesystem path (no path separators or `..`).
+pub(crate) fn is_safe_session_id(session_id: &str) -> bool {
+    let trimmed = session_id.trim();
+    !trimmed.is_empty()
+        && trimmed != "."
+        && trimmed != ".."
+        && !trimmed.contains('/')
+        && !trimmed.contains('\\')
+        && !trimmed.contains('\0')
+        && !trimmed.contains("..")
 }
 
 pub fn read_work_record_with_config(
     config: &SessionGraphConfig,
+    req: &WorkRecordRequest,
+) -> WorkRecordResult {
+    read_work_record_with_scanners(config, &[], req)
+}
+
+pub fn read_work_record_with_scanners(
+    config: &SessionGraphConfig,
+    scanners: &[Box<dyn SessionSourceScanner>],
     req: &WorkRecordRequest,
 ) -> WorkRecordResult {
     let session_id = req.session_id.trim();
@@ -136,7 +157,46 @@ pub fn read_work_record_with_config(
         };
     }
 
-    let (source, turns) = match load_turns_for_session(config, req.source.as_deref(), session_id) {
+    if !is_safe_session_id(session_id) {
+        return WorkRecordResult {
+            available: false,
+            source: req.source.clone(),
+            session_id: Some(session_id.to_owned()),
+            turn: None,
+            steps: Vec::new(),
+            note: Some("invalid session_id: path traversal segments are not allowed".to_owned()),
+        };
+    }
+
+    let hint = req
+        .source
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    // Consult registered custom/pluggable scanners first when locating & extracting work records.
+    if let Some((source, path)) = locate_source_log_with_scanners(config, scanners, hint, session_id)
+    {
+        if let Some(scanner) = scanners.iter().find(|s| s.source_id() == source) {
+            match scanner.extract_work_record(&path, req) {
+                Ok(Some(res)) => return res,
+                Err(err) => {
+                    return WorkRecordResult {
+                        available: false,
+                        source: Some(source),
+                        session_id: Some(session_id.to_owned()),
+                        turn: None,
+                        steps: Vec::new(),
+                        note: Some(err.to_string()),
+                    };
+                }
+                Ok(None) => {}
+            }
+        }
+    }
+
+    let (source, turns) =
+        match load_turns_for_session(config, scanners, hint, session_id) {
         Ok(res) => res,
         Err((src, reason)) => {
             return WorkRecordResult {
@@ -201,6 +261,7 @@ pub fn read_work_record_with_config(
 
 fn load_turns_for_session(
     config: &SessionGraphConfig,
+    scanners: &[Box<dyn SessionSourceScanner>],
     source_hint: Option<&str>,
     session_id: &str,
 ) -> Result<(String, Vec<ParsedTurn>), (Option<String>, String)> {
@@ -224,7 +285,7 @@ fn load_turns_for_session(
         }
     }
 
-    if let Some((source, path)) = locate_source_log(config, hint, session_id) {
+    if let Some((source, path)) = locate_source_log_with_scanners(config, scanners, hint, session_id) {
         let text = read_log_text(&path).map_err(|reason| (Some(source.clone()), reason))?;
         let turns = match source.as_str() {
             "dsh" => parse_dsh_turns(&text),
@@ -266,11 +327,16 @@ fn indexed_source_is_opencode(config: &SessionGraphConfig, session_id: &str) -> 
     row.is_some_and(|(src, sp)| src == "opencode" && sp.starts_with(OPENCODE_SOURCE_PREFIX))
 }
 
-fn locate_source_log(
+fn locate_source_log_with_scanners(
     config: &SessionGraphConfig,
+    scanners: &[Box<dyn SessionSourceScanner>],
     source_hint: Option<&str>,
     session_id: &str,
 ) -> Option<(String, PathBuf)> {
+    if !is_safe_session_id(session_id) {
+        return None;
+    }
+
     // 1. Check SessionGraph SQLite index first.
     if let Ok(conn) = open_index(&config.index_path) {
         let row: Option<(String, String)> = conn
@@ -294,7 +360,22 @@ fn locate_source_log(
         }
     }
 
-    // 2. Direct filesystem fallback for freshly created / unindexed sessions.
+    // 2. Ask registered pluggable scanners next (respecting source_hint if provided).
+    for scanner in scanners {
+        let sid = scanner.source_id();
+        if let Some(hint) = source_hint {
+            if sid != hint {
+                continue;
+            }
+        }
+        if let Some(path) = scanner.locate_session_log(config, session_id) {
+            if path.is_file() {
+                return Some((sid.to_owned(), path));
+            }
+        }
+    }
+
+    // 3. Direct filesystem fallback for freshly created / unindexed sessions.
     let order: Vec<&str> = match source_hint.map(str::trim).filter(|s| !s.is_empty()) {
         Some(hint) => vec![hint],
         None => vec!["dsh", "antigravity", "claude", "codex", "gemini"],
@@ -1759,5 +1840,111 @@ mod tests {
         assert_eq!(gm_res.steps[0].text.as_deref(), Some("Plan: Read Cargo.toml"));
         assert_eq!(gm_res.steps[1].tool_name.as_deref(), Some("read_file"));
         assert_eq!(gm_res.steps[2].tool_output.as_deref(), Some("[workspace]"));
+    }
+
+    #[test]
+    fn rejects_path_traversal_session_ids_and_delegates_to_pluggable_scanner() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = SessionGraphConfig::isolated(tmp.path().join("sg.db"));
+
+        // Path traversal attempts must be rejected cleanly
+        for bad_id in ["../secret", "a/b", r"a\b", "..", "."] {
+            let res = read_work_record_with_config(
+                &cfg,
+                &WorkRecordRequest {
+                    source: Some("antigravity".to_owned()),
+                    session_id: bad_id.to_owned(),
+                    target_time_ms: None,
+                    message_content: None,
+                    max_steps: None,
+                },
+            );
+            assert!(!res.available, "bad_id `{bad_id}` must not succeed");
+            assert!(
+                res.note
+                    .as_deref()
+                    .is_some_and(|n| n.contains("path traversal")),
+                "expected path traversal error for `{bad_id}`, got {:?}",
+                res.note
+            );
+        }
+
+        // Pluggable scanner overrides locate_session_log + extract_work_record
+        let custom_log = tmp.path().join("custom-conv-42.log");
+        fs::write(&custom_log, "custom payload").unwrap();
+
+        struct CustomScanner {
+            log_path: PathBuf,
+        }
+
+        impl SessionSourceScanner for CustomScanner {
+            fn source_id(&self) -> &'static str {
+                "antigravity"
+            }
+
+            fn scan(&self, _config: &SessionGraphConfig) -> Vec<crate::DiscoveredSession> {
+                Vec::new()
+            }
+
+            fn parse(
+                &self,
+                _discovered: &crate::DiscoveredSession,
+                _limits: &crate::ParseLimits,
+            ) -> Result<crate::ParsedSession, String> {
+                Err("unused".to_owned())
+            }
+
+            fn locate_session_log(
+                &self,
+                _config: &SessionGraphConfig,
+                session_id: &str,
+            ) -> Option<PathBuf> {
+                (session_id == "conv-42").then(|| self.log_path.clone())
+            }
+
+            fn extract_work_record(
+                &self,
+                source_path: &Path,
+                req: &WorkRecordRequest,
+            ) -> crate::Result<Option<WorkRecordResult>> {
+                assert_eq!(source_path, self.log_path);
+                Ok(Some(WorkRecordResult {
+                    available: true,
+                    source: Some("antigravity".to_owned()),
+                    session_id: Some(req.session_id.clone()),
+                    turn: Some(7),
+                    steps: vec![WorkRecordStep {
+                        seq: 1,
+                        time: 9999,
+                        kind: WorkStepKind::Thinking,
+                        text: Some("from custom antigravity scanner".to_owned()),
+                        call_id: None,
+                        tool_name: None,
+                        tool_input: None,
+                        tool_output: None,
+                        is_error: None,
+                    }],
+                    note: None,
+                }))
+            }
+        }
+
+        let scanners = crate::default_scanners_with_override(Box::new(CustomScanner {
+            log_path: custom_log,
+        }));
+        let engine = SessionGraphEngine::with_scanners(cfg, scanners);
+        let res = engine.read_work_record(&WorkRecordRequest {
+            source: Some("antigravity".to_owned()),
+            session_id: "conv-42".to_owned(),
+            target_time_ms: None,
+            message_content: None,
+            max_steps: None,
+        });
+        assert!(res.available);
+        assert_eq!(res.turn, Some(7));
+        assert_eq!(
+            res.steps[0].text.as_deref(),
+            Some("from custom antigravity scanner")
+        );
     }
 }

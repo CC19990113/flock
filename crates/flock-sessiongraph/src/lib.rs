@@ -42,12 +42,12 @@ pub use gemini::GeminiScanner;
 pub use opencode::OpenCodeScanner;
 pub use parse::{ParseLimits, ParsedEntry, ParsedSession};
 pub use scan::{
-    default_scanners, CodexScanner, DiscoveredPayload, DiscoveredSession, DshScanner,
-    SessionSourceScanner,
+    default_scanners, default_scanners_with_override, scan_with_scanners, CodexScanner,
+    DiscoveredPayload, DiscoveredSession, DshScanner, SessionSourceScanner,
 };
 pub use work_record::{
-    read_work_record_with_config, WorkRecordRequest, WorkRecordResult, WorkRecordStep,
-    WorkStepKind,
+    read_work_record_with_config, read_work_record_with_scanners, WorkRecordRequest,
+    WorkRecordResult, WorkRecordStep, WorkStepKind,
 };
 
 /// Default cap on stored message text, in UTF-16 code units.
@@ -327,6 +327,21 @@ impl SessionGraphEngine {
     /// Read-only access to the engine configuration.
     pub fn config(&self) -> &SessionGraphConfig {
         &self.config
+    }
+
+    /// Read-only access to the registered source scanners.
+    pub fn scanners(&self) -> &[Box<dyn SessionSourceScanner>] {
+        &self.scanners
+    }
+
+    /// Replaces any registered scanner with the same `source_id`, or appends `scanner`.
+    pub fn replace_scanner(&mut self, scanner: Box<dyn SessionSourceScanner>) {
+        let target_id = scanner.source_id();
+        if let Some(slot) = self.scanners.iter_mut().find(|s| s.source_id() == target_id) {
+            *slot = scanner;
+        } else {
+            self.scanners.push(scanner);
+        }
     }
 
     /// Actual bounded Rayon worker thread count (`1..=4`).
