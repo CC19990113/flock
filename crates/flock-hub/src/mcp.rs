@@ -97,7 +97,7 @@ fn map_sg_err(err: SessionGraphError) -> ErrorData {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ListSessionsParams {
-    /// Target peer ID (e.g. "dsh", "antigravity", "claude", "codex", "opencode", or "gemini").
+    /// Target peer ID (e.g. "dsh" or "antigravity").
     pub peer_id: String,
     /// Optional workspace path substring filter.
     #[serde(default)]
@@ -130,7 +130,7 @@ pub struct SessionGraphParams {
     /// Workspace path filter.
     #[serde(default)]
     pub workspace: Option<String>,
-    /// Source filter ("dsh", "codex", "antigravity", "claude", "opencode", "gemini", "flock_rooms").
+    /// Source filter ("dsh", "antigravity", "flock_rooms").
     #[serde(default)]
     pub source: Option<String>,
     /// Lower bound timestamp in Unix ms.
@@ -184,7 +184,7 @@ pub struct McpAttachment {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct McpTargetRoute {
-    /// Target peer ID (e.g. "dsh", "antigravity", "claude", "codex", "opencode", "gemini", or "human" when replying directly to a human-initiated room message).
+    /// Target peer ID (e.g. "dsh", "antigravity", or "human" when replying directly to a human-initiated room message).
     pub peer_id: String,
     /// Session routing strategy: "auto", {"kind":"auto"}, {"kind":"new","title":"...","cwd":"..."}, or {"kind":"existing","session_id":"..."}.
     #[serde(default)]
@@ -300,7 +300,7 @@ impl FlockMcpServer {
         }))
     }
 
-    #[tool(description = "List known sessions/conversations and their Idle/Busy state for a given Flock peer (including SessionGraph history for CLI peers), with optional workspace_path, query, run_state, limit, and offset filters.")]
+    #[tool(description = "List known sessions/conversations and their Idle/Busy state for a given Flock peer (enriched with SessionGraph history), with optional workspace_path, query, run_state, limit, and offset filters.")]
     pub async fn flock_list_sessions(
         &self,
         Parameters(params): Parameters<ListSessionsParams>,
@@ -464,7 +464,7 @@ impl FlockMcpServer {
         }))
     }
 
-    #[tool(description = "Query or index the cross-harness SessionGraph (dsh, codex, antigravity, claude, opencode, gemini, flock_rooms). Supports operations: search (default), session, event, trace, timeline, workspaces, status, touched, index.")]
+    #[tool(description = "Query or index the cross-harness SessionGraph (dsh, antigravity, flock_rooms). Supports operations: search (default), session, event, trace, timeline, workspaces, status, touched, index.")]
     pub async fn flock_sessiongraph(
         &self,
         Parameters(params): Parameters<SessionGraphParams>,

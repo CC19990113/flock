@@ -1,12 +1,8 @@
-use crate::cli_runner::{
-    is_cli_harness, CliInvocationMode, CliRunRequest, CliSessionBusyGuard, CliStreamEvent,
-};
 use crate::state::HubState;
 use flock_core::{
     now_unix_ms, now_unix_secs, AdapterDispatchRequest, AdapterRoutingContext, ChatMessage,
-    DeliveryRecord, DeliveryStatus, DispatchPreference, FlockError, HarnessKind,
-    HarnessRuntimeAdapter, PeerEndpoint, PeerProfile, Result, RunState, SendMessageRequest,
-    SendMessageResponse, SessionFilter, SessionRef, SessionStrategy, StreamDeltaPayload,
+    DeliveryRecord, DeliveryStatus, FlockError, HarnessRuntimeAdapter, PeerEndpoint, PeerProfile,
+    Result, RunState, SendMessageRequest, SendMessageResponse, SessionRef, SessionStrategy,
     TargetRoute, WsAdapterTransport, WsUiEvent, DEFAULT_MAX_AUTONOMOUS_HOPS,
 };
 use serde_json::{json, Value};
@@ -380,27 +376,6 @@ async fn resolve_caller_workspace(
     state.resolve_session_workspace(from_peer, sid).await
 }
 
-async fn resolve_new_cli_cwd(
-    state: &Arc<HubState>,
-    explicit_cwd: Option<&str>,
-    from_peer: &str,
-    from_session: Option<&str>,
-) -> Option<String> {
-    if let Some(dir) = explicit_cwd.map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(dir.to_string());
-    }
-    if let Some(caller_wp) = resolve_caller_workspace(state, from_peer, from_session).await {
-        if std::path::Path::new(&caller_wp).is_dir() {
-            return Some(caller_wp);
-        }
-    }
-    let home = flock_core::user_home_dir();
-    if home.is_dir() {
-        return Some(home.to_string_lossy().into_owned());
-    }
-    None
-}
-
 async fn resolve_initial_session(
     state: &Arc<HubState>,
     peer: &PeerProfile,
@@ -452,51 +427,6 @@ async fn resolve_initial_session(
                 .cloned()
             {
                 return Ok(Some(sid));
-            }
-
-            // 3b. For Codex, prefer interactive / Codex Desktop sessions matching caller's workspace
-            if peer.harness_kind == HarnessKind::Codex {
-                let caller_wp = resolve_caller_workspace(state, from_peer, from_session).await;
-                if let Some(sid) = state
-                    .find_preferred_cli_auto_session(
-                        &peer.id,
-                        peer.harness_kind,
-                        caller_wp.as_deref(),
-                    )
-                    .await
-                {
-                    return Ok(Some(sid));
-                }
-            }
-
-            // 3c. For non-Codex CLI peers (e.g. Claude Code, OpenCode, Gemini CLI), when no
-            // room-local affinity exists yet, align with the caller's workspace instead of
-            // hijacking an unrelated repository's idle session.
-            if is_cli_harness(peer.harness_kind) && peer.harness_kind != HarnessKind::Codex {
-                if let Some(caller_wp) =
-                    resolve_caller_workspace(state, from_peer, from_session).await
-                {
-                    let cli_sessions = state
-                        .list_sessions_filtered_for_peer(
-                            &peer.id,
-                            &SessionFilter {
-                                limit: Some(200),
-                                ..Default::default()
-                            },
-                        )
-                        .await?;
-                    if let Some(matched) = cli_sessions.iter().find(|s| {
-                        s.run_state == RunState::Idle
-                            && s.workspace_path
-                                .as_deref()
-                                .is_some_and(|wp| crate::state::workspaces_match(wp, &caller_wp))
-                    }) {
-                        return Ok(Some(matched.session_id.clone()));
-                    }
-                    if peer.permissions.allow_new_session {
-                        return Ok(None);
-                    }
-                }
             }
 
             // 4. Delegate to registered HarnessRuntimeAdapter when present
@@ -722,40 +652,6 @@ pub async fn run_queue_tick(state: &Arc<HubState>) -> Result<Option<Instant>> {
         };
 
         if now_ms >= deadline_ms && !debouncing_batch.is_empty() {
-            // When routing via generic CliRunner (no dedicated runtime adapter), synchronously
-            // acquire the in-memory busy slot BEFORE spawning (including per-room `__new__:{room_id}`
-            // slots) so concurrent deliveries cannot race through `is_target_idle`.
-            let has_runtime_adapter = matches!(peer.endpoint, PeerEndpoint::Local)
-                && state.runtime_adapter(peer.harness_kind).is_some();
-            let channel = if has_runtime_adapter || !matches!(peer.endpoint, PeerEndpoint::Local) {
-                LocalDispatchChannel::App
-            } else {
-                resolve_local_channel(state, &peer, &session_key).await
-            };
-            let cli_busy_guard = if channel == LocalDispatchChannel::Cli {
-                match state.cli_runner.try_acquire_session(&peer.id, &session_key) {
-                    Some(guard) => Some(guard),
-                    None => {
-                        for d in debouncing_batch {
-                            if let Some(updated) = state.store.update_delivery(
-                                &d.id,
-                                DeliveryStatus::WaitingIdle,
-                                None,
-                                None,
-                                None,
-                                Some(None),
-                                None,
-                            )? {
-                                state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated));
-                            }
-                        }
-                        continue;
-                    }
-                }
-            } else {
-                None
-            };
-
             // Mark all deliveries in this batch Dispatched synchronously before spawning task
             let mut dispatched = Vec::with_capacity(debouncing_batch.len());
             for d in debouncing_batch {
@@ -778,8 +674,7 @@ pub async fn run_queue_tick(state: &Arc<HubState>) -> Result<Option<Instant>> {
                 let peer_clone = peer.clone();
                 let sk_clone = session_key.clone();
                 tokio::spawn(async move {
-                    dispatch_batch(state_clone, peer_clone, sk_clone, dispatched, cli_busy_guard)
-                        .await;
+                    dispatch_batch(state_clone, peer_clone, sk_clone, dispatched).await;
                 });
             }
         } else {
@@ -832,48 +727,6 @@ async fn refresh_runtime_adapter_states(state: &Arc<HubState>, pending: &[Delive
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LocalDispatchChannel {
-    App,
-    Cli,
-    Unavailable,
-}
-
-async fn resolve_local_channel(
-    state: &Arc<HubState>,
-    peer: &PeerProfile,
-    _session_key: &str,
-) -> LocalDispatchChannel {
-    let app_live = state.ws_bus.is_connected(&peer.id).await;
-    let cli_avail = state.cli_runner.is_available(peer.harness_kind);
-
-    match peer.permissions.dispatch_preference {
-        DispatchPreference::AppFirst => {
-            if app_live {
-                LocalDispatchChannel::App
-            } else if cli_avail {
-                LocalDispatchChannel::Cli
-            } else {
-                LocalDispatchChannel::Unavailable
-            }
-        }
-        DispatchPreference::AppOnly => {
-            if app_live {
-                LocalDispatchChannel::App
-            } else {
-                LocalDispatchChannel::Unavailable
-            }
-        }
-        DispatchPreference::CliOnly => {
-            if cli_avail {
-                LocalDispatchChannel::Cli
-            } else {
-                LocalDispatchChannel::Unavailable
-            }
-        }
-    }
-}
-
 async fn is_target_idle(
     state: &Arc<HubState>,
     peer: &PeerProfile,
@@ -893,41 +746,14 @@ async fn is_target_idle(
         return adapter.is_session_idle(peer, session_key).await;
     }
 
-    let channel = resolve_local_channel(state, peer, session_key).await;
-    if channel == LocalDispatchChannel::Unavailable {
+    if !state.ws_bus.is_connected(&peer.id).await {
         return Ok(false);
     }
-
     if is_new_session_key(session_key) {
-        if !peer.permissions.allow_new_session {
-            return Ok(false);
-        }
-        return match channel {
-            LocalDispatchChannel::Cli => {
-                Ok(!state.cli_runner.is_session_busy(&peer.id, session_key))
-            }
-            LocalDispatchChannel::App => Ok(true),
-            LocalDispatchChannel::Unavailable => Ok(false),
-        };
+        return Ok(peer.permissions.allow_new_session);
     }
-
     let session = state.store.get_session(&peer.id, session_key)?;
-    match channel {
-        LocalDispatchChannel::Cli => {
-            if state.cli_runner.is_session_busy(&peer.id, session_key) {
-                return Ok(false);
-            }
-            if session
-                .as_ref()
-                .is_some_and(|s| matches!(s.run_state, RunState::Busy | RunState::WaitingApproval))
-            {
-                return Ok(false);
-            }
-            Ok(true)
-        }
-        LocalDispatchChannel::App => Ok(session.is_some_and(|s| s.run_state == RunState::Idle)),
-        LocalDispatchChannel::Unavailable => Ok(false),
-    }
+    Ok(session.is_some_and(|s| s.run_state == RunState::Idle))
 }
 
 async fn dispatch_batch(
@@ -935,7 +761,6 @@ async fn dispatch_batch(
     peer: PeerProfile,
     session_key: String,
     batch: Vec<DeliveryRecord>,
-    cli_busy_guard: Option<CliSessionBusyGuard>,
 ) {
     let mut messages = Vec::with_capacity(batch.len());
     for d in &batch {
@@ -983,7 +808,6 @@ async fn dispatch_batch(
         }
         PeerEndpoint::Local => {
             if let Some(adapter) = state.runtime_adapter(peer.harness_kind) {
-                drop(cli_busy_guard);
                 dispatch_runtime_adapter(
                     &state,
                     &adapter,
@@ -993,40 +817,21 @@ async fn dispatch_batch(
                     &messages,
                 )
                 .await
+            } else if state.ws_bus.is_connected(&peer.id).await {
+                dispatch_ws_adapter(
+                    &state,
+                    &peer.id,
+                    &session_key,
+                    first_delivery,
+                    first_msg,
+                    &prompt_text,
+                )
+                .await
             } else {
-                match resolve_local_channel(&state, &peer, &session_key).await {
-                    LocalDispatchChannel::Cli => {
-                        dispatch_cli_runner(
-                            &state,
-                            &peer,
-                            &session_key,
-                            &batch,
-                            first_msg,
-                            &prompt_text,
-                            cli_busy_guard,
-                        )
-                        .await
-                    }
-                    LocalDispatchChannel::App => {
-                        drop(cli_busy_guard);
-                        dispatch_ws_adapter(
-                            &state,
-                            &peer.id,
-                            &session_key,
-                            first_delivery,
-                            first_msg,
-                            &prompt_text,
-                        )
-                        .await
-                    }
-                    LocalDispatchChannel::Unavailable => {
-                        drop(cli_busy_guard);
-                        Err(FlockError::Internal(format!(
-                            "peer '{}' has no active App or Terminal channel for dispatch preference {:?}",
-                            peer.id, peer.permissions.dispatch_preference
-                        )))
-                    }
-                }
+                Err(FlockError::Internal(format!(
+                    "peer '{}' has no active runtime adapter or WebSocket channel",
+                    peer.id
+                )))
             }
         }
     };
@@ -1196,292 +1001,6 @@ async fn dispatch_runtime_adapter(
     }
 
     Ok(delivered_session)
-}
-
-async fn dispatch_cli_runner(
-    state: &Arc<HubState>,
-    peer: &PeerProfile,
-    session_key: &str,
-    batch: &[DeliveryRecord],
-    first_msg: &ChatMessage,
-    prompt_text: &str,
-    mut cli_busy_guard: Option<CliSessionBusyGuard>,
-) -> Result<Option<String>> {
-    let first_delivery = &batch[0];
-    let is_new = is_new_session_key(session_key);
-    let mode = if is_new {
-        let (title, explicit_cwd) = match &first_delivery.session_strategy {
-            SessionStrategy::New { title, cwd } => (title.clone(), cwd.clone()),
-            _ => (None, None),
-        };
-        let cwd = resolve_new_cli_cwd(
-            state,
-            explicit_cwd.as_deref(),
-            &first_msg.from_peer,
-            first_msg.from_session.as_deref(),
-        )
-        .await;
-        CliInvocationMode::New { cwd, title }
-    } else {
-        let cwd = state.resolve_session_workspace(&peer.id, session_key).await;
-        CliInvocationMode::Existing {
-            session_id: session_key.to_string(),
-            cwd,
-        }
-    };
-
-    if cli_busy_guard.is_none() {
-        let guard = state
-            .cli_runner
-            .try_acquire_session(&peer.id, session_key)
-            .ok_or_else(|| {
-                FlockError::Internal(format!(
-                    "CLI session '{session_key}' on peer '{}' is already busy",
-                    peer.id
-                ))
-            })?;
-        cli_busy_guard = Some(guard);
-    }
-
-    let existing_session = if !is_new {
-        state.store.get_session(&peer.id, session_key).ok().flatten()
-    } else {
-        None
-    };
-
-    if !is_new {
-        let busy_session = SessionRef {
-            peer_id: peer.id.clone(),
-            session_id: session_key.to_string(),
-            title: existing_session.as_ref().and_then(|s| s.title.clone()),
-            workspace_path: existing_session
-                .as_ref()
-                .and_then(|s| s.workspace_path.clone())
-                .or_else(|| mode.cwd().map(str::to_string)),
-            run_state: RunState::Busy,
-            updated_at: now_unix_secs(),
-            summary: existing_session.as_ref().and_then(|s| s.summary.clone()),
-        };
-        let _ = state.store.upsert_session(&busy_session);
-        state.broadcast_ui(WsUiEvent::SessionUpdated(busy_session));
-        state.broadcast_peer_update(&peer.id).await;
-    }
-
-    let mut stream_session_id = if !is_new {
-        session_key.to_string()
-    } else {
-        format!("pending-{}", first_delivery.id)
-    };
-    let ui_tx = state.ui_tx.clone();
-    let stream_peer_id = peer.id.clone();
-    let stream_room_id = first_msg.room_id.clone();
-    let stream_msg_id = first_msg.id.clone();
-    let dispatch_started_at = now_unix_ms();
-
-    let discovered_guard: Arc<std::sync::Mutex<Option<CliSessionBusyGuard>>> =
-        Arc::new(std::sync::Mutex::new(None));
-    let discovered_sid: Arc<std::sync::Mutex<Option<String>>> =
-        Arc::new(std::sync::Mutex::new(None));
-    let batch_ids: Vec<String> = batch.iter().map(|d| d.id.clone()).collect();
-    let state_cb = Arc::clone(state);
-    let discovered_guard_cb = Arc::clone(&discovered_guard);
-    let discovered_sid_cb = Arc::clone(&discovered_sid);
-    let mode_cwd_cb = mode.cwd().map(str::to_string);
-    let mode_title_cb = mode.title().map(str::to_string);
-
-    let run_result = state
-        .cli_runner
-        .run_streaming(
-            CliRunRequest {
-                peer_id: peer.id.clone(),
-                harness_kind: peer.harness_kind,
-                mode: mode.clone(),
-                prompt: prompt_text.to_string(),
-                timeout: None,
-            },
-            move |ev| match ev {
-                CliStreamEvent::SessionDiscovered(sid) => {
-                    stream_session_id = sid.clone();
-                    let is_first_discovery = discovered_sid_cb
-                        .lock()
-                        .map(|mut g| {
-                            if g.as_deref() == Some(sid.as_str()) {
-                                false
-                            } else {
-                                *g = Some(sid.clone());
-                                true
-                            }
-                        })
-                        .unwrap_or(false);
-                    if is_new && is_first_discovery {
-                        if let Some(guard) =
-                            state_cb.cli_runner.try_acquire_session(&stream_peer_id, &sid)
-                        {
-                            if let Ok(mut g) = discovered_guard_cb.lock() {
-                                *g = Some(guard);
-                            }
-                        }
-                        for did in &batch_ids {
-                            if let Ok(Some(updated)) = state_cb.store.update_delivery(
-                                did,
-                                DeliveryStatus::Dispatched,
-                                Some(&sid),
-                                None,
-                                None,
-                                None,
-                                None,
-                            ) {
-                                let _ = ui_tx.send(WsUiEvent::DeliveryUpdated(updated));
-                            }
-                        }
-                        let busy_session = SessionRef {
-                            peer_id: stream_peer_id.clone(),
-                            session_id: sid,
-                            title: mode_title_cb.clone(),
-                            workspace_path: mode_cwd_cb.clone(),
-                            run_state: RunState::Busy,
-                            updated_at: now_unix_secs(),
-                            summary: None,
-                        };
-                        let _ = state_cb.store.upsert_session(&busy_session);
-                        let _ = ui_tx.send(WsUiEvent::SessionUpdated(busy_session));
-                    }
-                }
-                CliStreamEvent::Delta {
-                    kind,
-                    delta,
-                    call_id,
-                    tool_name,
-                    tool_input,
-                    tool_output,
-                    is_error,
-                } => {
-                    let _ = ui_tx.send(WsUiEvent::StreamDelta(StreamDeltaPayload {
-                        peer_id: stream_peer_id.clone(),
-                        session_id: stream_session_id.clone(),
-                        room_id: Some(stream_room_id.clone()),
-                        message_id: Some(stream_msg_id.clone()),
-                        kind,
-                        delta,
-                        call_id,
-                        tool_name,
-                        tool_input,
-                        tool_output,
-                        is_error,
-                    }));
-                }
-            },
-        )
-        .await;
-
-    // Release busy guards before marking session Idle and notifying queue.
-    drop(cli_busy_guard);
-    if let Ok(mut g) = discovered_guard.lock() {
-        g.take();
-    }
-
-    let output = match run_result {
-        Ok(out) => out,
-        Err(err) => {
-            if !is_new {
-                let idle_session = SessionRef {
-                    peer_id: peer.id.clone(),
-                    session_id: session_key.to_string(),
-                    title: existing_session.as_ref().and_then(|s| s.title.clone()),
-                    workspace_path: existing_session
-                        .as_ref()
-                        .and_then(|s| s.workspace_path.clone())
-                        .or_else(|| mode.cwd().map(str::to_string)),
-                    run_state: RunState::Idle,
-                    updated_at: now_unix_secs(),
-                    summary: existing_session.as_ref().and_then(|s| s.summary.clone()),
-                };
-                let _ = state.store.upsert_session(&idle_session);
-                state.broadcast_ui(WsUiEvent::SessionUpdated(idle_session));
-                state.broadcast_peer_update(&peer.id).await;
-            } else if let Some(sid) = discovered_sid.lock().ok().and_then(|g| g.clone()) {
-                let idle_session = SessionRef {
-                    peer_id: peer.id.clone(),
-                    session_id: sid,
-                    title: mode.title().map(str::to_string),
-                    workspace_path: mode.cwd().map(str::to_string),
-                    run_state: RunState::Idle,
-                    updated_at: now_unix_secs(),
-                    summary: None,
-                };
-                let _ = state.store.upsert_session(&idle_session);
-                state.broadcast_ui(WsUiEvent::SessionUpdated(idle_session));
-                state.broadcast_peer_update(&peer.id).await;
-            }
-            state.queue_notify.notify_one();
-            return Err(err);
-        }
-    };
-
-    let resolved_session_id = output
-        .session_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| (!is_new).then(|| session_key.to_string()))
-        .unwrap_or_else(|| format!("{}-{}", peer.id, Uuid::new_v4()));
-
-    let reply_trimmed = output.reply_text.trim();
-    let already_posted_to_room =
-        should_skip_cli_stdout_reply(&state.store, &first_msg.room_id, &peer.id, dispatch_started_at);
-    if !reply_trimmed.is_empty() && !already_posted_to_room {
-        // Post CLI assistant reply directly to the room (no outbound deliveries created -> echo/loop safe).
-        let reply_msg = ChatMessage {
-            id: format!("msg-{}", Uuid::new_v4()),
-            room_id: first_msg.room_id.clone(),
-            from_peer: peer.id.clone(),
-            from_session: Some(resolved_session_id.clone()),
-            content: reply_trimmed.to_string(),
-            reply_to: Some(first_msg.id.clone()),
-            hop_count: first_msg.hop_count.saturating_add(1),
-            attachments: Vec::new(),
-            created_at: now_unix_ms(),
-        };
-        state.store.insert_message(&reply_msg)?;
-        state.broadcast_ui(WsUiEvent::MessageCreated(reply_msg));
-    }
-
-    if !is_new && resolved_session_id != session_key {
-        if let Ok(Some(mut old)) = state.store.get_session(&peer.id, session_key) {
-            old.run_state = RunState::Idle;
-            old.updated_at = now_unix_secs();
-            let _ = state.store.upsert_session(&old);
-            state.broadcast_ui(WsUiEvent::SessionUpdated(old));
-        }
-    }
-
-    let idle_session = SessionRef {
-        peer_id: peer.id.clone(),
-        session_id: resolved_session_id.clone(),
-        title: existing_session
-            .as_ref()
-            .and_then(|s| s.title.clone())
-            .or_else(|| mode.title().map(str::to_string)),
-        workspace_path: existing_session
-            .as_ref()
-            .and_then(|s| s.workspace_path.clone())
-            .or_else(|| mode.cwd().map(str::to_string)),
-        run_state: RunState::Idle,
-        updated_at: now_unix_secs(),
-        summary: summarize_cli_reply(reply_trimmed)
-            .or_else(|| existing_session.as_ref().and_then(|s| s.summary.clone())),
-    };
-    state.store.upsert_session(&idle_session)?;
-    let stored = state
-        .store
-        .get_session(&peer.id, &resolved_session_id)?
-        .unwrap_or(idle_session);
-    state.broadcast_ui(WsUiEvent::SessionUpdated(stored));
-    state.broadcast_peer_update(&peer.id).await;
-    state.queue_notify.notify_one();
-
-    Ok(Some(resolved_session_id))
 }
 
 fn derive_room_title_from_content(content: &str) -> Option<String> {
@@ -1694,7 +1213,7 @@ mod tests {
             .insert_message(&ChatMessage {
                 id: "msg-old".to_string(),
                 room_id: "room-1".to_string(),
-                from_peer: "claude".to_string(),
+                from_peer: "antigravity".to_string(),
                 from_session: None,
                 content: "earlier greeting".to_string(),
                 reply_to: None,
@@ -1719,7 +1238,7 @@ mod tests {
         assert!(!should_skip_cli_stdout_reply(
             &store,
             "room-1",
-            "claude",
+            "antigravity",
             started_at
         ));
 
@@ -1727,7 +1246,7 @@ mod tests {
             .insert_message(&ChatMessage {
                 id: "msg-sent".to_string(),
                 room_id: "room-1".to_string(),
-                from_peer: "claude".to_string(),
+                from_peer: "antigravity".to_string(),
                 from_session: Some("sess-1".to_string()),
                 content: "sent via flock_send".to_string(),
                 reply_to: None,
@@ -1739,7 +1258,7 @@ mod tests {
         assert!(should_skip_cli_stdout_reply(
             &store,
             "room-1",
-            "claude",
+            "antigravity",
             started_at
         ));
     }
@@ -1790,7 +1309,7 @@ mod tests {
 
         // Explicit reply_to after >= 5m room-wide silence also resets to hop=1
         let stale_latest = make_msg("m-stale", "dsh", 8, now - HOP_ROOM_COOLDOWN_MS);
-        let stale_parent = make_msg("m-stale-p", "codex", 8, now - HOP_ROOM_COOLDOWN_MS - 1_000);
+        let stale_parent = make_msg("m-stale-p", "antigravity", 8, now - HOP_ROOM_COOLDOWN_MS - 1_000);
         assert_eq!(
             compute_autonomous_hop_count(false, now, Some(&stale_parent), Some(&stale_latest)),
             1

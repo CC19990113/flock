@@ -47,13 +47,6 @@ enum CliTarget {
     Antigravity,
     #[value(alias = "dsh", alias = "dsh_desktop")]
     DshDesktop,
-    #[value(alias = "claude", alias = "claude_code")]
-    ClaudeCode,
-    Codex,
-    #[value(alias = "opencode", alias = "open_code")]
-    OpenCode,
-    #[value(alias = "gemini", alias = "gemini_cli")]
-    GeminiCli,
 }
 
 impl From<CliTarget> for HarnessTarget {
@@ -62,10 +55,6 @@ impl From<CliTarget> for HarnessTarget {
             CliTarget::All => HarnessTarget::All,
             CliTarget::Antigravity => HarnessTarget::Antigravity,
             CliTarget::DshDesktop => HarnessTarget::DshDesktop,
-            CliTarget::ClaudeCode => HarnessTarget::ClaudeCode,
-            CliTarget::Codex => HarnessTarget::Codex,
-            CliTarget::OpenCode => HarnessTarget::OpenCode,
-            CliTarget::GeminiCli => HarnessTarget::GeminiCli,
         }
     }
 }
@@ -89,7 +78,7 @@ enum Commands {
     Detect,
     /// Install/apply Flock adapter wiring for harnesses (Zero-Interference guarded)
     Apply {
-        /// Target harness (all, antigravity, dsh/dsh-desktop, claude/claude-code, codex, opencode/open-code, gemini/gemini-cli)
+        /// Target harness (all, antigravity, dsh/dsh-desktop)
         #[arg(value_enum, default_value_t = CliTarget::All)]
         target: CliTarget,
         #[arg(long)]
@@ -97,7 +86,7 @@ enum Commands {
     },
     /// Roll back Flock adapter wiring from backups
     Rollback {
-        /// Target harness (all, antigravity, dsh/dsh-desktop, claude/claude-code, codex, opencode/open-code, gemini/gemini-cli)
+        /// Target harness (all, antigravity, dsh/dsh-desktop)
         #[arg(value_enum, default_value_t = CliTarget::All)]
         target: CliTarget,
         #[arg(long)]
@@ -202,7 +191,7 @@ struct SessiongraphArgs {
     /// Workspace path filter
     #[arg(long)]
     workspace: Option<String>,
-    /// Source filter (dsh, codex, antigravity, claude, opencode, gemini, flock_rooms)
+    /// Source filter (dsh, antigravity, flock_rooms)
     #[arg(long)]
     source: Option<String>,
     /// Maximum results to return
@@ -218,7 +207,7 @@ struct SessiongraphArgs {
 
 #[derive(Args)]
 struct SendArgs {
-    /// Target peer ID (repeatable, e.g. antigravity, dsh, claude, codex, opencode, gemini)
+    /// Target peer ID (repeatable, e.g. antigravity, dsh)
     #[arg(long = "to", required = true)]
     targets: Vec<String>,
     /// Sender peer ID (defaults to "human")
@@ -1974,23 +1963,13 @@ mod tests {
     }
 
     #[test]
-    fn cli_apply_and_rollback_accept_all_six_harness_targets_and_aliases() {
+    fn cli_apply_and_rollback_accept_supported_harness_targets_and_aliases() {
         let cases = [
             ("all", HarnessTarget::All),
             ("antigravity", HarnessTarget::Antigravity),
             ("dsh", HarnessTarget::DshDesktop),
             ("dsh-desktop", HarnessTarget::DshDesktop),
             ("dsh_desktop", HarnessTarget::DshDesktop),
-            ("claude", HarnessTarget::ClaudeCode),
-            ("claude-code", HarnessTarget::ClaudeCode),
-            ("claude_code", HarnessTarget::ClaudeCode),
-            ("codex", HarnessTarget::Codex),
-            ("opencode", HarnessTarget::OpenCode),
-            ("open-code", HarnessTarget::OpenCode),
-            ("open_code", HarnessTarget::OpenCode),
-            ("gemini", HarnessTarget::GeminiCli),
-            ("gemini-cli", HarnessTarget::GeminiCli),
-            ("gemini_cli", HarnessTarget::GeminiCli),
         ];
 
         for (arg, expected) in cases {
@@ -2021,14 +2000,14 @@ mod tests {
     }
 
     #[test]
-    fn cli_send_parses_cli_peer_with_new_session_cwd_and_existing_session() {
+    fn cli_send_parses_peers_with_new_session_cwd_and_existing_session() {
         let parsed_new = Cli::try_parse_from([
             "flock",
             "send",
             "--to",
-            "claude",
+            "antigravity",
             "--to",
-            "codex",
+            "dsh",
             "--new-session",
             "--cwd",
             "/tmp/repo",
@@ -2040,7 +2019,7 @@ mod tests {
         .unwrap();
         match parsed_new.command {
             Commands::Send(args) => {
-                assert_eq!(args.targets, vec!["claude", "codex"]);
+                assert_eq!(args.targets, vec!["antigravity", "dsh"]);
                 assert!(args.new_session);
                 assert_eq!(args.cwd.as_deref(), Some("/tmp/repo"));
                 assert_eq!(args.title.as_deref(), Some("Review"));
@@ -2053,17 +2032,17 @@ mod tests {
             "flock",
             "send",
             "--to",
-            "gemini",
+            "antigravity",
             "--session",
-            "gem-sess-1",
+            "agy-sess-1",
             "--content",
             "Resume task",
         ])
         .unwrap();
         match parsed_existing.command {
             Commands::Send(args) => {
-                assert_eq!(args.targets, vec!["gemini"]);
-                assert_eq!(args.session.as_deref(), Some("gem-sess-1"));
+                assert_eq!(args.targets, vec!["antigravity"]);
+                assert_eq!(args.session.as_deref(), Some("agy-sess-1"));
                 assert_eq!(args.content.as_deref(), Some("Resume task"));
             }
             _ => panic!("expected Commands::Send"),
@@ -2095,9 +2074,9 @@ mod tests {
             "adopt",
             "github",
             "--from",
-            "claude",
+            "antigravity",
             "--peers",
-            "claude,codex",
+            "antigravity,dsh",
             "--dry-run",
         ])
         .unwrap();
@@ -2112,8 +2091,8 @@ mod tests {
                     },
             } => {
                 assert_eq!(id, "github");
-                assert_eq!(from, "claude");
-                assert_eq!(peers.as_deref(), Some("claude,codex"));
+                assert_eq!(from, "antigravity");
+                assert_eq!(peers.as_deref(), Some("antigravity,dsh"));
                 assert!(dry_run);
             }
             _ => panic!("expected Commands::Mcp Adopt"),
@@ -2126,7 +2105,7 @@ mod tests {
             "--id",
             "github",
             "--harness",
-            "codex",
+            "antigravity",
             "--dry-run",
         ])
         .unwrap();
@@ -2140,14 +2119,14 @@ mod tests {
                     },
             } => {
                 assert_eq!(id.as_deref(), Some("github"));
-                assert_eq!(harness.as_deref(), Some("codex"));
+                assert_eq!(harness.as_deref(), Some("antigravity"));
                 assert!(dry_run);
             }
             _ => panic!("expected Commands::Mcp Rollback"),
         }
 
         let toggle = Cli::try_parse_from([
-            "flock", "mcp", "toggle", "github", "--peer", "gemini", "--enable",
+            "flock", "mcp", "toggle", "github", "--peer", "dsh", "--enable",
         ])
         .unwrap();
         match toggle.command {
@@ -2161,7 +2140,7 @@ mod tests {
                     },
             } => {
                 assert_eq!(id, "github");
-                assert_eq!(peer, "gemini");
+                assert_eq!(peer, "dsh");
                 assert!(enable);
                 assert!(!disable);
             }
@@ -2174,7 +2153,7 @@ mod tests {
             "toggle",
             "github",
             "--peer",
-            "gemini",
+            "dsh",
             "--enable",
             "--disable",
         ])
@@ -2267,7 +2246,7 @@ mod tests {
             "--from",
             "dsh",
             "--peers",
-            "dsh,claude",
+            "dsh,antigravity",
             "--dry-run",
         ])
         .unwrap();
@@ -2283,7 +2262,7 @@ mod tests {
             } => {
                 assert_eq!(id, "my-skill");
                 assert_eq!(from, "dsh");
-                assert_eq!(peers.as_deref(), Some("dsh,claude"));
+                assert_eq!(peers.as_deref(), Some("dsh,antigravity"));
                 assert!(dry_run);
             }
             _ => panic!("expected Commands::Skill Adopt"),
@@ -2321,7 +2300,7 @@ mod tests {
             "toggle",
             "my-skill",
             "--peer",
-            "codex",
+            "antigravity",
             "--disable",
         ])
         .unwrap();
@@ -2336,7 +2315,7 @@ mod tests {
                     },
             } => {
                 assert_eq!(id, "my-skill");
-                assert_eq!(peer, "codex");
+                assert_eq!(peer, "antigravity");
                 assert!(!enable);
                 assert!(disable);
             }
@@ -2351,7 +2330,7 @@ mod tests {
             "--id",
             "custom-skill",
             "--peers",
-            "claude,antigravity",
+            "dsh,antigravity",
         ])
         .unwrap();
         match import.command {
@@ -2360,7 +2339,7 @@ mod tests {
             } => {
                 assert_eq!(path, "/tmp/my-skill");
                 assert_eq!(id.as_deref(), Some("custom-skill"));
-                assert_eq!(peers.as_deref(), Some("claude,antigravity"));
+                assert_eq!(peers.as_deref(), Some("dsh,antigravity"));
             }
             _ => panic!("expected Commands::Skill Import"),
         }
@@ -2369,26 +2348,22 @@ mod tests {
     #[test]
     fn cli_peer_csv_and_toggle_helpers_work() {
         assert_eq!(
-            parse_peers_csv(Some(" Claude , codex, , claude ")),
-            vec!["claude".to_string(), "codex".to_string()]
+            parse_peers_csv(Some(" Antigravity , dsh, , antigravity ")),
+            vec!["antigravity".to_string(), "dsh".to_string()]
         );
         assert!(parse_peers_csv(None).is_empty());
 
-        let current = vec!["claude".to_string(), "codex".to_string()];
+        let current = vec!["antigravity".to_string()];
         assert_eq!(
-            compute_toggled_peers(&current, "Gemini", true, false).unwrap(),
-            vec![
-                "claude".to_string(),
-                "codex".to_string(),
-                "gemini".to_string()
-            ]
+            compute_toggled_peers(&current, "DSH", true, false).unwrap(),
+            vec!["antigravity".to_string(), "dsh".to_string()]
         );
         assert_eq!(
-            compute_toggled_peers(&current, "codex", false, true).unwrap(),
-            vec!["claude".to_string()]
+            compute_toggled_peers(&["antigravity".to_string(), "dsh".to_string()], "dsh", false, true).unwrap(),
+            vec!["antigravity".to_string()]
         );
-        assert!(compute_toggled_peers(&current, "codex", false, false).is_err());
-        assert!(compute_toggled_peers(&current, "codex", true, true).is_err());
+        assert!(compute_toggled_peers(&current, "dsh", false, false).is_err());
+        assert!(compute_toggled_peers(&current, "dsh", true, true).is_err());
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use crate::cli_runner::resolve_stdio_command;
+use crate::stdio_cmd::resolve_stdio_command;
 use chrono::Utc;
 use flock_assets::{
     AssetPaths, CachedMcpServerTools, CachedMcpTool, ManagedMcpServer, McpCacheFile,

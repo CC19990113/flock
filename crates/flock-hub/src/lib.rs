@@ -1,11 +1,11 @@
 pub mod auth;
-pub mod cli_runner;
 pub mod error;
 pub mod mcp;
 pub mod mcp_hub;
 pub mod queue;
 pub mod routes;
 pub mod state;
+pub mod stdio_cmd;
 pub mod ws;
 
 use axum::{
@@ -25,15 +25,11 @@ use flock_core::{
 use std::sync::Arc;
 use tokio::net::TcpListener;
 
-pub use cli_runner::{
-    is_cli_harness, sessiongraph_source_for_harness, CliHarnessTemplate, CliInvocationMode,
-    CliRunOutput, CliRunRequest, CliRunner,
-};
 pub use mcp_hub::McpHubRuntime;
 pub use queue::spawn_queue_worker;
 pub use state::{
-    default_installer_registry, new_sessiongraph_engine, AdapterHandle, HarnessManager, HubState,
-    LiveHarnessManager, RpcResult, WsAdapterBus,
+    default_installer_registry, new_sessiongraph_engine, sessiongraph_source_for_harness,
+    AdapterHandle, HarnessManager, HubState, LiveHarnessManager, RpcResult, WsAdapterBus,
 };
 
 /// Ensures simple HTTP MCP clients (e.g. curl without `Accept: application/json, text/event-stream`)

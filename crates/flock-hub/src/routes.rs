@@ -1,7 +1,6 @@
-use crate::cli_runner::sessiongraph_source_for_harness;
 use crate::error::HubHttpError;
 use crate::queue::validate_and_enqueue;
-use crate::state::HubState;
+use crate::state::{sessiongraph_source_for_harness, HubState};
 use axum::{
     extract::{Path, Query, State},
     http::HeaderMap,
@@ -233,9 +232,7 @@ pub async fn get_message_work_record(
         sessiongraph_source_for_harness(peer.harness_kind).map(str::to_string)
     } else {
         match msg.from_peer.as_str() {
-            "dsh" | "antigravity" | "claude" | "codex" | "opencode" | "gemini" | "flock_rooms" => {
-                Some(msg.from_peer.clone())
-            }
+            "dsh" | "antigravity" | "flock_rooms" => Some(msg.from_peer.clone()),
             _ => None,
         }
     };

@@ -1,4 +1,3 @@
-use crate::cli_runner::{is_cli_harness, sessiongraph_source_for_harness, CliRunner};
 use crate::mcp_hub::McpHubRuntime;
 pub use crate::ws::{AdapterHandle, RpcResult, WsAdapterBus};
 use flock_adapter_antigravity::{
@@ -10,11 +9,11 @@ use flock_adapter_dsh::{
 };
 use flock_assets::AssetPaths;
 use flock_core::{
-    now_unix_secs, sessiongraph_config_path, sessiongraph_db_path, ApplyResult,
-    DispatchPreference, DoctorReport, FlockError, HarnessDetection, HarnessKind,
-    HarnessRuntimeAdapter, HarnessTarget, PeerProfile, PeerStatusSummary, Result, RunState,
-    SessionFilter, SessionGraphProgressPayload, SessionGraphSourceProgress,
-    SessionGraphSyncRequest, SessionGraphUserConfig, SessionRef, WsAdapterTransport, WsUiEvent,
+    now_unix_secs, sessiongraph_config_path, sessiongraph_db_path, ApplyResult, DoctorReport,
+    FlockError, HarnessDetection, HarnessKind, HarnessRuntimeAdapter, HarnessTarget, PeerProfile,
+    PeerStatusSummary, Result, RunState, SessionFilter, SessionGraphProgressPayload,
+    SessionGraphSourceProgress, SessionGraphSyncRequest, SessionGraphUserConfig, SessionRef,
+    WsAdapterTransport, WsUiEvent,
 };
 use flock_installer::{InstallerAdapterRegistry, InstallerPaths};
 use flock_sessiongraph::{
@@ -29,6 +28,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, Notify, RwLock};
 use uuid::Uuid;
+
+/// Maps a [`HarnessKind`] to its SessionGraph source ID, if indexed locally.
+pub fn sessiongraph_source_for_harness(kind: HarnessKind) -> Option<&'static str> {
+    match kind {
+        HarnessKind::DshDesktop => Some("dsh"),
+        HarnessKind::Antigravity => Some("antigravity"),
+        HarnessKind::Remote => None,
+    }
+}
 
 /// Abstraction over `flock-installer` so hub routes are testable and clean.
 pub trait HarnessManager: Send + Sync {
@@ -76,7 +84,6 @@ pub struct HubState {
     pub runtime_adapters: HashMap<HarnessKind, Arc<dyn HarnessRuntimeAdapter>>,
     antigravity_adapter: Arc<AntigravityRuntimeAdapter>,
     dsh_adapter: Arc<DshRuntimeAdapter>,
-    pub cli_runner: Arc<CliRunner>,
     pub queue_notify: Arc<Notify>,
     pub harness_manager: Arc<dyn HarnessManager>,
     pub auth_token: Option<String>,
@@ -190,34 +197,6 @@ impl HubState {
         )
     }
 
-    /// Creates a [`HubState`] with a custom [`CliRunner`] (useful for deterministic tests).
-    pub fn with_cli_runner(store: FlockStore, cli_runner: Arc<CliRunner>) -> Arc<Self> {
-        Self::with_all_options(
-            store,
-            None,
-            isolated_test_sessiongraph(),
-            isolated_test_sg_config_path(),
-            Arc::new(LiveHarnessManager),
-            cli_runner,
-        )
-    }
-
-    /// Creates a [`HubState`] with custom [`SessionGraphEngine`] and [`CliRunner`] (useful for tests).
-    pub fn with_sessiongraph_and_cli_runner(
-        store: FlockStore,
-        sessiongraph: Arc<SessionGraphEngine>,
-        cli_runner: Arc<CliRunner>,
-    ) -> Arc<Self> {
-        Self::with_all_options(
-            store,
-            None,
-            sessiongraph,
-            isolated_test_sg_config_path(),
-            Arc::new(LiveHarnessManager),
-            cli_runner,
-        )
-    }
-
     /// Creates a [`HubState`] with a custom [`AntigravityRuntimeAdapter`] (useful for deterministic tests).
     pub fn with_antigravity_adapter(
         store: FlockStore,
@@ -229,7 +208,6 @@ impl HubState {
             isolated_test_sessiongraph(),
             isolated_test_sg_config_path(),
             Arc::new(LiveHarnessManager),
-            Arc::new(CliRunner::new()),
             isolated_test_asset_paths(),
             agy_adapter,
         )
@@ -247,7 +225,6 @@ impl HubState {
             new_sessiongraph_engine_with_dsh_layout(cfg, dsh_layout),
             sessiongraph_config_path(),
             Arc::new(LiveHarnessManager),
-            Arc::new(CliRunner::new()),
             AssetPaths::from_env()
                 .with_provider(Arc::new(AntigravityAssetProvider::new()))
                 .with_provider(Arc::new(DshAssetProvider::new())),
@@ -262,31 +239,12 @@ impl HubState {
         sessiongraph_config_path: PathBuf,
         harness_manager: Arc<dyn HarnessManager>,
     ) -> Arc<Self> {
-        Self::with_all_options(
-            store,
-            auth_token,
-            sessiongraph,
-            sessiongraph_config_path,
-            harness_manager,
-            Arc::new(CliRunner::new()),
-        )
-    }
-
-    pub fn with_all_options(
-        store: FlockStore,
-        auth_token: Option<String>,
-        sessiongraph: Arc<SessionGraphEngine>,
-        sessiongraph_config_path: PathBuf,
-        harness_manager: Arc<dyn HarnessManager>,
-        cli_runner: Arc<CliRunner>,
-    ) -> Arc<Self> {
         Self::with_all_options_and_assets(
             store,
             auth_token,
             sessiongraph,
             sessiongraph_config_path,
             harness_manager,
-            cli_runner,
             isolated_test_asset_paths(),
         )
     }
@@ -297,7 +255,6 @@ impl HubState {
         sessiongraph: Arc<SessionGraphEngine>,
         sessiongraph_config_path: PathBuf,
         harness_manager: Arc<dyn HarnessManager>,
-        cli_runner: Arc<CliRunner>,
         asset_paths: AssetPaths,
     ) -> Arc<Self> {
         let agy_layout = AntigravityLayout::from_installer_paths(&asset_paths.installer);
@@ -309,7 +266,6 @@ impl HubState {
             sessiongraph,
             sessiongraph_config_path,
             harness_manager,
-            cli_runner,
             asset_paths,
             agy_adapter,
         )
@@ -322,7 +278,6 @@ impl HubState {
         sessiongraph: Arc<SessionGraphEngine>,
         sessiongraph_config_path: PathBuf,
         harness_manager: Arc<dyn HarnessManager>,
-        cli_runner: Arc<CliRunner>,
         mut asset_paths: AssetPaths,
         agy_adapter: AntigravityRuntimeAdapter,
     ) -> Arc<Self> {
@@ -376,7 +331,6 @@ impl HubState {
             runtime_adapters,
             antigravity_adapter,
             dsh_adapter,
-            cli_runner,
             queue_notify,
             harness_manager,
             auth_token,
@@ -404,11 +358,23 @@ impl HubState {
         Arc::clone(&self.dsh_adapter)
     }
 
+    fn registered_sessiongraph_sources(&self) -> HashSet<&'static str> {
+        self.sessiongraph
+            .scanners()
+            .iter()
+            .map(|s| s.source_id())
+            .collect()
+    }
+
     pub fn load_sessiongraph_user_config(&self) -> SessionGraphUserConfig {
         let Ok(raw) = std::fs::read_to_string(&self.sessiongraph_config_path) else {
             return SessionGraphUserConfig::default();
         };
-        serde_json::from_str::<SessionGraphUserConfig>(&raw).unwrap_or_default()
+        let mut cfg = serde_json::from_str::<SessionGraphUserConfig>(&raw).unwrap_or_default();
+        let registered = self.registered_sessiongraph_sources();
+        cfg.enabled_sources
+            .retain(|s| registered.contains(s.as_str()));
+        cfg
     }
 
     pub fn save_sessiongraph_user_config(&self, cfg: &SessionGraphUserConfig) -> Result<()> {
@@ -461,15 +427,16 @@ impl HubState {
 
     /// Starts an asynchronous SessionGraph sync/index job with streaming WebSocket progress.
     pub fn start_sessiongraph_sync(self: &Arc<Self>, req: SessionGraphSyncRequest) -> Result<String> {
+        let registered = self.registered_sessiongraph_sources();
         let sources: Vec<String> = req
             .sources
             .into_iter()
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && registered.contains(s.as_str()))
             .collect();
         if sources.is_empty() {
             return Err(FlockError::InvalidRequest(
-                "at least one source must be selected".to_string(),
+                "at least one supported source must be selected".to_string(),
             ));
         }
 
@@ -671,13 +638,7 @@ impl HubState {
         if let Some(adapter) = self.runtime_adapter(peer.harness_kind) {
             return adapter.is_online(peer).await;
         }
-        let app_live = self.ws_bus.is_connected(&peer.id).await;
-        let cli_avail = self.cli_runner.is_available(peer.harness_kind);
-        match peer.permissions.dispatch_preference {
-            DispatchPreference::AppFirst => app_live || cli_avail,
-            DispatchPreference::AppOnly => app_live,
-            DispatchPreference::CliOnly => cli_avail,
-        }
+        self.ws_bus.is_connected(&peer.id).await
     }
 
     pub async fn build_peer_summaries(&self) -> Result<Vec<PeerStatusSummary>> {
@@ -736,8 +697,7 @@ impl HubState {
     }
 
     /// Lists sessions for `peer_id` applying `filter`. Delegates to a registered
-    /// [`HarnessRuntimeAdapter`] when present (enriched with SessionGraph history), or merges
-    /// live/stored sessions with SessionGraph history for CLI harnesses.
+    /// [`HarnessRuntimeAdapter`] when present (enriched with SessionGraph history).
     pub async fn list_sessions_filtered_for_peer(
         &self,
         peer_id: &str,
@@ -758,12 +718,7 @@ impl HubState {
             return Ok(apply_session_filter(merged, filter));
         }
 
-        if !is_cli_harness(peer.harness_kind) {
-            return self.store.list_sessions_filtered(Some(peer_id), filter);
-        }
-
-        let merged = self.merge_cli_sessions(peer_id, peer.harness_kind).await?;
-        Ok(apply_session_filter(merged, filter))
+        self.store.list_sessions_filtered(Some(peer_id), filter)
     }
 
     async fn enrich_sessions_with_sessiongraph(
@@ -894,177 +849,6 @@ impl HubState {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
     }
-
-    /// Selects a preferred existing CLI session for `SessionStrategy::Auto` when no room-local
-    /// session affinity exists yet. For Codex, prefers threads matching `caller_workspace` first,
-    /// then interactive / Desktop sessions over headless `codex_exec` runs so replies route back
-    /// into visible Codex App threads without jumping across repositories.
-    pub async fn find_preferred_cli_auto_session(
-        &self,
-        peer_id: &str,
-        harness_kind: HarnessKind,
-        caller_workspace: Option<&str>,
-    ) -> Option<String> {
-        if harness_kind != HarnessKind::Codex || !self.cli_runner.is_available(harness_kind) {
-            return None;
-        }
-
-        let sg = Arc::clone(&self.sessiongraph);
-        let sg_rows = tokio::task::spawn_blocking(move || {
-            sg.query(SessionGraphQuery {
-                operation: Some("timeline".to_string()),
-                source: Some("codex".to_string()),
-                limit: Some(50),
-                ..Default::default()
-            })
-        })
-        .await
-        .ok()?
-        .ok()?;
-
-        let arr = sg_rows.get("sessions").and_then(Value::as_array)?;
-        let mut candidates: Vec<CodexSessionCandidate> = Vec::with_capacity(arr.len());
-        for item in arr {
-            let Some(sid) = item
-                .get("sessionId")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                continue;
-            };
-            let origin = item
-                .get("origin")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            let workspace = item
-                .get("workspace")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            let raw_last_at = item.get("lastAt").and_then(Value::as_i64).unwrap_or(0);
-            let updated_at = normalize_timestamp_secs(raw_last_at);
-            candidates.push(CodexSessionCandidate {
-                session_id: sid.to_string(),
-                origin,
-                workspace,
-                updated_at,
-            });
-        }
-
-        let busy_ids = self.cli_runner.busy_sessions_for_peer(peer_id);
-        pick_preferred_codex_session(&candidates, &busy_ids, caller_workspace)
-    }
-
-    async fn merge_cli_sessions(
-        &self,
-        peer_id: &str,
-        harness_kind: HarnessKind,
-    ) -> Result<Vec<SessionRef>> {
-        let stored = self.store.list_sessions(Some(peer_id))?;
-        let cli_available = self.cli_runner.is_available(harness_kind);
-        let busy_ids = self.cli_runner.busy_sessions_for_peer(peer_id);
-
-        let mut by_id: HashMap<String, SessionRef> = HashMap::with_capacity(stored.len());
-        for mut s in stored {
-            if busy_ids.contains(&s.session_id) {
-                s.run_state = RunState::Busy;
-            }
-            by_id.insert(s.session_id.clone(), s);
-        }
-
-        if let Some(sg_source) = sessiongraph_source_for_harness(harness_kind) {
-            let sg = Arc::clone(&self.sessiongraph);
-            let source_owned = sg_source.to_string();
-            let sg_rows = tokio::task::spawn_blocking(move || {
-                sg.query(SessionGraphQuery {
-                    operation: Some("timeline".to_string()),
-                    source: Some(source_owned),
-                    limit: Some(200),
-                    ..Default::default()
-                })
-            })
-            .await;
-
-            if let Ok(Ok(val)) = sg_rows {
-                if let Some(arr) = val.get("sessions").and_then(Value::as_array) {
-                    for item in arr {
-                        let Some(sid) = item
-                            .get("sessionId")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        else {
-                            continue;
-                        };
-                        let title = item
-                            .get("title")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string);
-                        let workspace = item
-                            .get("workspace")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string);
-                        let raw_last_at = item
-                            .get("lastAt")
-                            .and_then(Value::as_i64)
-                            .unwrap_or(0);
-                        let updated_at = normalize_timestamp_secs(raw_last_at);
-
-                        if let Some(existing) = by_id.get_mut(sid) {
-                            if existing.title.is_none() {
-                                existing.title = title;
-                            }
-                            if existing.workspace_path.is_none() {
-                                existing.workspace_path = workspace;
-                            }
-                            if updated_at > existing.updated_at {
-                                existing.updated_at = updated_at;
-                            }
-                            if busy_ids.contains(sid) {
-                                existing.run_state = RunState::Busy;
-                            }
-                        } else {
-                            let run_state = if busy_ids.contains(sid) {
-                                RunState::Busy
-                            } else if cli_available {
-                                RunState::Idle
-                            } else {
-                                RunState::Offline
-                            };
-                            by_id.insert(
-                                sid.to_string(),
-                                SessionRef {
-                                    peer_id: peer_id.to_string(),
-                                    session_id: sid.to_string(),
-                                    title,
-                                    workspace_path: workspace,
-                                    run_state,
-                                    updated_at,
-                                    summary: None,
-                                },
-                            );
-                        }
-                    }
-                }
-            }
-        }
-
-        let mut merged: Vec<SessionRef> = by_id.into_values().collect();
-        merged.sort_by(|a, b| {
-            b.updated_at
-                .cmp(&a.updated_at)
-                .then_with(|| a.session_id.cmp(&b.session_id))
-        });
-        Ok(merged)
-    }
 }
 
 fn normalize_timestamp_secs(ts: i64) -> i64 {
@@ -1128,208 +912,4 @@ fn apply_session_filter(sessions: Vec<SessionRef>, filter: &SessionFilter) -> Ve
         .skip(offset)
         .take(limit)
         .collect()
-}
-
-pub(crate) fn normalize_workspace_for_compare(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    #[cfg(windows)]
-    {
-        let mut s = trimmed.replace('/', "\\");
-        if let Some(rest) = s.strip_prefix(r"\\?\") {
-            s = rest.to_string();
-        }
-        while s.len() > 3 && s.ends_with('\\') {
-            s.pop();
-        }
-        if s.len() == 2 && s.as_bytes()[1] == b':' {
-            s.push('\\');
-        }
-        Some(s.to_lowercase())
-    }
-    #[cfg(not(windows))]
-    {
-        let mut s = trimmed.to_string();
-        while s.len() > 1 && s.ends_with('/') {
-            s.pop();
-        }
-        Some(s)
-    }
-}
-
-pub(crate) fn workspaces_match(a: &str, b: &str) -> bool {
-    match (
-        normalize_workspace_for_compare(a),
-        normalize_workspace_for_compare(b),
-    ) {
-        (Some(na), Some(nb)) => na == nb,
-        _ => false,
-    }
-}
-
-#[derive(Debug, Clone)]
-struct CodexSessionCandidate {
-    session_id: String,
-    origin: Option<String>,
-    workspace: Option<String>,
-    updated_at: i64,
-}
-
-fn is_interactive_codex_origin(origin: Option<&str>) -> bool {
-    !origin.is_some_and(|o| o.trim().eq_ignore_ascii_case("codex_exec"))
-}
-
-fn pick_preferred_codex_session(
-    candidates: &[CodexSessionCandidate],
-    busy_ids: &HashSet<String>,
-    caller_workspace: Option<&str>,
-) -> Option<String> {
-    if candidates.is_empty() {
-        return None;
-    }
-    let mut sorted = candidates.to_vec();
-    sorted.sort_by(|a, b| {
-        b.updated_at
-            .cmp(&a.updated_at)
-            .then_with(|| a.session_id.cmp(&b.session_id))
-    });
-
-    if let Some(cw) = caller_workspace.map(str::trim).filter(|s| !s.is_empty()) {
-        let same_ws = |c: &&CodexSessionCandidate| {
-            c.workspace
-                .as_deref()
-                .is_some_and(|wp| workspaces_match(wp, cw))
-        };
-        if let Some(matched) = sorted
-            .iter()
-            .find(|c| {
-                same_ws(c)
-                    && is_interactive_codex_origin(c.origin.as_deref())
-                    && !busy_ids.contains(&c.session_id)
-            })
-            .or_else(|| {
-                sorted
-                    .iter()
-                    .find(|c| same_ws(c) && is_interactive_codex_origin(c.origin.as_deref()))
-            })
-            .or_else(|| {
-                sorted
-                    .iter()
-                    .find(|c| same_ws(c) && !busy_ids.contains(&c.session_id))
-            })
-            .or_else(|| sorted.iter().find(|c| same_ws(c)))
-        {
-            return Some(matched.session_id.clone());
-        }
-    }
-
-    sorted
-        .iter()
-        .find(|c| is_interactive_codex_origin(c.origin.as_deref()) && !busy_ids.contains(&c.session_id))
-        .or_else(|| {
-            sorted
-                .iter()
-                .find(|c| is_interactive_codex_origin(c.origin.as_deref()))
-        })
-        .or_else(|| sorted.iter().find(|c| !busy_ids.contains(&c.session_id)))
-        .or_else(|| sorted.first())
-        .map(|c| c.session_id.clone())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn mk_codex_candidate(
-        session_id: &str,
-        origin: Option<&str>,
-        workspace: Option<&str>,
-        updated_at: i64,
-    ) -> CodexSessionCandidate {
-        CodexSessionCandidate {
-            session_id: session_id.to_string(),
-            origin: origin.map(str::to_string),
-            workspace: workspace.map(str::to_string),
-            updated_at,
-        }
-    }
-
-    #[test]
-    fn test_pick_preferred_codex_session_prefers_interactive_over_exec() {
-        let empty_busy = HashSet::new();
-        assert_eq!(pick_preferred_codex_session(&[], &empty_busy, None), None);
-
-        // Even if a headless codex_exec session is newer, an interactive Desktop session wins.
-        let candidates = vec![
-            mk_codex_candidate("ses-exec-newer", Some("codex_exec"), None, 200),
-            mk_codex_candidate("ses-desktop", Some("Codex Desktop"), None, 150),
-        ];
-        assert_eq!(
-            pick_preferred_codex_session(&candidates, &empty_busy, None).as_deref(),
-            Some("ses-desktop")
-        );
-
-        // Busy interactive session is skipped in favor of another idle interactive session.
-        let candidates2 = vec![
-            mk_codex_candidate("ses-desktop-busy", Some("Codex Desktop"), None, 300),
-            mk_codex_candidate("ses-desktop-idle", Some("Codex Desktop"), None, 250),
-            mk_codex_candidate("ses-exec-newest", Some("codex_exec"), None, 400),
-        ];
-        let mut busy = HashSet::new();
-        busy.insert("ses-desktop-busy".to_string());
-        assert_eq!(
-            pick_preferred_codex_session(&candidates2, &busy, None).as_deref(),
-            Some("ses-desktop-idle")
-        );
-
-        // Falls back to headless exec session if no interactive sessions exist.
-        let exec_only = vec![
-            mk_codex_candidate("ses-exec-1", Some("codex_exec"), None, 100),
-            mk_codex_candidate("ses-exec-2", Some("codex_exec"), None, 200),
-        ];
-        assert_eq!(
-            pick_preferred_codex_session(&exec_only, &empty_busy, None).as_deref(),
-            Some("ses-exec-2")
-        );
-    }
-
-    #[test]
-    fn test_pick_preferred_codex_session_prefers_caller_workspace() {
-        let mut busy = HashSet::new();
-        busy.insert("ses-repo-a-busy".to_string());
-
-        // 1. Same-workspace interactive session beats newer interactive session in another repo.
-        let candidates = vec![
-            mk_codex_candidate(
-                "ses-repo-b-newer",
-                Some("Codex Desktop"),
-                Some("/tmp/repo-b"),
-                500,
-            ),
-            mk_codex_candidate(
-                "ses-repo-a-idle",
-                Some("Codex Desktop"),
-                Some("/tmp/repo-a"),
-                200,
-            ),
-            mk_codex_candidate(
-                "ses-repo-a-busy",
-                Some("Codex Desktop"),
-                Some("/tmp/repo-a"),
-                300,
-            ),
-        ];
-        assert_eq!(
-            pick_preferred_codex_session(&candidates, &busy, Some("/tmp/repo-a/")).as_deref(),
-            Some("ses-repo-a-idle")
-        );
-
-        // 2. When caller workspace has no match, fall back to global interactive session.
-        assert_eq!(
-            pick_preferred_codex_session(&candidates, &busy, Some("/tmp/repo-c")).as_deref(),
-            Some("ses-repo-b-newer")
-        );
-    }
 }
