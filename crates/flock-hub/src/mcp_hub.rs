@@ -5,6 +5,7 @@ use flock_assets::{
     McpServerRuntimeState, McpTransport, load_mcp_cache, load_mcp_library, save_mcp_cache,
 };
 use flock_core::{FlockError, Result};
+use futures_util::future::join_all;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -574,6 +575,7 @@ pub struct McpHubRuntime {
     http: reqwest::Client,
     pool: RwLock<HashMap<String, Arc<Mutex<LiveMcpConnection>>>>,
     runtime_states: RwLock<HashMap<String, McpServerRuntimeState>>,
+    cache_lock: Mutex<()>,
 }
 
 impl McpHubRuntime {
@@ -583,6 +585,7 @@ impl McpHubRuntime {
             http,
             pool: RwLock::new(HashMap::new()),
             runtime_states: RwLock::new(HashMap::new()),
+            cache_lock: Mutex::new(()),
         })
     }
 
@@ -714,6 +717,7 @@ impl McpHubRuntime {
                 Ok(v) => v,
                 Err(err) => {
                     let _ = self.disconnect_server(server_id).await;
+                    let _guard = self.cache_lock.lock().await;
                     let mut cache = load_mcp_cache(&self.asset_paths)?;
                     cache
                         .servers
@@ -721,6 +725,7 @@ impl McpHubRuntime {
                         .or_default()
                         .last_error = Some(err.to_string());
                     let _ = save_mcp_cache(&self.asset_paths, &cache);
+                    drop(_guard);
                     self.runtime_states.write().await.insert(
                         server_id.to_string(),
                         McpServerRuntimeState {
@@ -764,16 +769,19 @@ impl McpHubRuntime {
         }
 
         let now = Utc::now().timestamp();
-        let mut cache: McpCacheFile = load_mcp_cache(&self.asset_paths)?;
-        cache.servers.insert(
-            server_id.to_string(),
-            CachedMcpServerTools {
-                updated_at: now,
-                last_error: None,
-                tools: all_tools.clone(),
-            },
-        );
-        save_mcp_cache(&self.asset_paths, &cache)?;
+        {
+            let _guard = self.cache_lock.lock().await;
+            let mut cache: McpCacheFile = load_mcp_cache(&self.asset_paths)?;
+            cache.servers.insert(
+                server_id.to_string(),
+                CachedMcpServerTools {
+                    updated_at: now,
+                    last_error: None,
+                    tools: all_tools.clone(),
+                },
+            );
+            save_mcp_cache(&self.asset_paths, &cache)?;
+        }
 
         self.runtime_states.write().await.insert(
             server_id.to_string(),
@@ -808,14 +816,25 @@ impl McpHubRuntime {
             .filter(|s| !s.is_empty())
             .map(str::to_ascii_lowercase);
 
-        // If caller targeted a specific uncached server, lazily refresh it on demand
-        if let Some(sid) = filter_srv {
-            if let Some(srv) = lib.servers.get(sid) {
-                if Self::server_allowed_for_peer(srv, peer_id) && !cache.servers.contains_key(sid) {
-                    let _ = self.refresh_server_tools(sid).await;
-                    cache = load_mcp_cache(&self.asset_paths)?;
-                }
-            }
+        // Lazily auto-warm ALL uncached servers matching peer_id + optional filter_srv concurrently
+        let uncached_ids: Vec<String> = lib
+            .servers
+            .iter()
+            .filter(|(id, srv)| {
+                Self::server_allowed_for_peer(srv, peer_id)
+                    && filter_srv.is_none_or(|target| id.as_str() == target)
+                    && !cache.servers.contains_key(id.as_str())
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        if !uncached_ids.is_empty() {
+            join_all(
+                uncached_ids
+                    .iter()
+                    .map(|sid| self.refresh_server_tools(sid)),
+            )
+            .await;
+            cache = load_mcp_cache(&self.asset_paths)?;
         }
 
         let runtime = self.server_runtime_statuses().await;

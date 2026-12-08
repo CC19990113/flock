@@ -698,8 +698,13 @@ pub async fn mcp_upsert_server(
     })
     .await
     .map_err(|e| FlockError::Internal(format!("upsert mcp task failed: {e}")))??;
-    // Disconnect cached pool entry so updated transport/env/keep_alive takes effect cleanly
+    // Disconnect cached pool entry so updated transport/env/keep_alive takes effect cleanly,
+    // then warm tool cache & connection in background so the gateway stays ready immediately.
     let _ = state.mcp_hub.disconnect_server(&id_for_disconnect).await;
+    let hub = Arc::clone(&state.mcp_hub);
+    tokio::spawn(async move {
+        let _ = hub.refresh_server_tools(&id_for_disconnect).await;
+    });
     Ok(Json(saved.masked()))
 }
 
@@ -764,9 +769,17 @@ pub async fn mcp_adopt(
     Json(req): Json<AdoptMcpRequest>,
 ) -> ApiResult<AssetMutationResult> {
     let paths = state.asset_paths.clone();
+    let server_id = req.server_id.clone();
+    let is_dry_run = req.dry_run;
     let res = tokio::task::spawn_blocking(move || adopt_mcp(&paths, req))
         .await
         .map_err(|e| FlockError::Internal(format!("adopt mcp task failed: {e}")))??;
+    if !is_dry_run {
+        let hub = Arc::clone(&state.mcp_hub);
+        tokio::spawn(async move {
+            let _ = hub.refresh_server_tools(&server_id).await;
+        });
+    }
     Ok(Json(res))
 }
 

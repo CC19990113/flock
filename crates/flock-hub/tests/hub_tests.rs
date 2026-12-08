@@ -4370,3 +4370,95 @@ async fn test_ws_send_rpc_cancel_cleans_pending_rpcs_and_stale_socket_frames_are
         "stale replaced socket SessionsSnapshot must be ignored"
     );
 }
+
+#[tokio::test]
+async fn test_mcp_list_tools_auto_warms_all_uncached_servers_without_filter() {
+    use flock_assets::{upsert_managed_mcp, ManagedMcpServer, McpTransport};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    async fn mock_mcp_endpoint(Json(req): Json<Value>) -> Json<Value> {
+        let id = req.get("id").cloned().unwrap_or(json!(null));
+        let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+        match method {
+            "initialize" => Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": { "tools": {} },
+                    "serverInfo": { "name": "mock-mcp", "version": "0.1.0" }
+                }
+            })),
+            "tools/list" => Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "tools": [
+                        {
+                            "name": "ping_tool",
+                            "description": "Returns pong",
+                            "inputSchema": { "type": "object" }
+                        }
+                    ]
+                }
+            })),
+            _ => Json(json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
+        }
+    }
+
+    let listener1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port1 = listener1.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let app = Router::new().route("/mcp", post(mock_mcp_endpoint));
+        axum::serve(listener1, app).await.unwrap();
+    });
+
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port2 = listener2.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let app = Router::new().route("/mcp", post(mock_mcp_endpoint));
+        axum::serve(listener2, app).await.unwrap();
+    });
+
+    let (_addr, state, _dir) = start_test_hub().await;
+    let enabled: BTreeSet<String> = ["antigravity", "dsh"].into_iter().map(str::to_string).collect();
+    for (srv_id, port) in [("mock_one", port1), ("mock_two", port2)] {
+        upsert_managed_mcp(
+            &state.asset_paths,
+            ManagedMcpServer {
+                id: srv_id.to_string(),
+                scope: Default::default(),
+                description: None,
+                transport: McpTransport::Http {
+                    url: format!("http://127.0.0.1:{port}/mcp"),
+                    headers: BTreeMap::new(),
+                },
+                enabled_peers: enabled.clone(),
+                keep_alive: false,
+                idle_timeout_secs: 600,
+                call_timeout_secs: 15,
+                created_at: 0,
+                updated_at: 0,
+            },
+        )
+        .unwrap();
+    }
+
+    // Call unfiltered list_tools_for_peer(Some("antigravity"), None, None) — BOTH servers must auto-warm!
+    let res = state
+        .mcp_hub
+        .list_tools_for_peer(Some("antigravity"), None, None)
+        .await
+        .unwrap();
+    let servers = res["servers"].as_array().unwrap();
+    assert_eq!(servers.len(), 2);
+    assert!(servers.iter().all(|s| s["cached"] == json!(true) && s["tool_count"] == json!(1)));
+
+    let tools = res["tools"].as_array().unwrap();
+    let tool_servers: Vec<&str> = tools
+        .iter()
+        .filter_map(|t| t["server"].as_str())
+        .collect();
+    assert!(tool_servers.contains(&"mock_one"));
+    assert!(tool_servers.contains(&"mock_two"));
+}
