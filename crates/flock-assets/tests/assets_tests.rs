@@ -1,10 +1,11 @@
 use flock_assets::{
     AdoptMcpRequest, AdoptSkillRequest, AssetPaths, HarnessAssetProvider, ManagedMcpServer,
     McpScanTarget, McpTransport, RollbackMcpRequest, RollbackSkillRequest, SkillScanTarget,
-    add_custom_source, adopt_mcp, adopt_skill, create_or_update_skill, import_skill_from_path,
-    list_external_sources, load_mcp_library, load_skill_library, read_skill_content,
-    remove_custom_source, rollback_mcp, rollback_skill, scan_unmanaged_mcps,
-    scan_unmanaged_skills, set_mcp_peers, set_skill_peers, upsert_managed_mcp,
+    add_custom_source, adopt_mcp, adopt_skill, create_or_update_skill, delete_managed_mcp,
+    import_skill_from_path, list_external_sources, load_mcp_cache, load_mcp_library,
+    load_skill_library, read_skill_content, remove_custom_source, rollback_mcp, rollback_skill,
+    scan_unmanaged_mcps, scan_unmanaged_skills, set_mcp_peers, set_skill_peers,
+    upsert_managed_mcp,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -1516,4 +1517,99 @@ fn harness_asset_provider_overrides_targets_and_host_bound_filter() {
 
     let skills = scan_unmanaged_skills(&paths).unwrap();
     assert!(skills.iter().any(|g| g.id == "prov-skill"));
+}
+
+#[test]
+fn delete_managed_mcp_auto_rolls_back_stashed_configs_and_reappears_in_scan() {
+    let sb = Sandbox::new();
+    let agy_cfg = sb.paths.installer.gemini_home.join("antigravity").join("mcp_config.json");
+    fs::create_dir_all(agy_cfg.parent().unwrap()).unwrap();
+    fs::write(
+        &agy_cfg,
+        r#"{
+  "mcpServers": {
+    "demo-mcp": {
+      "command": "node",
+      "args": ["/tmp/demo.js"]
+    }
+  }
+}"#,
+    )
+    .unwrap();
+
+    // 1. Adopt with takeover
+    adopt_mcp(
+        &sb.paths,
+        AdoptMcpRequest {
+            server_id: "demo-mcp".into(),
+            source_harness: "antigravity".into(),
+            source_config_path: None,
+            enabled_peers: ["antigravity".to_string()].into_iter().collect(),
+            take_over_harnesses: vec!["antigravity".into()],
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    assert!(load_mcp_library(&sb.paths).unwrap().servers.contains_key("demo-mcp"));
+    assert!(!fs::read_to_string(&agy_cfg).unwrap().contains("demo-mcp"));
+    assert_eq!(
+        rollback_mcp(
+            &sb.paths,
+            RollbackMcpRequest {
+                server_id: Some("demo-mcp".into()),
+                harness: None,
+                source_config_path: None,
+                dry_run: true,
+            },
+        )
+        .unwrap()
+        .actions
+        .len(),
+        1
+    );
+    assert!(!scan_unmanaged_mcps(&sb.paths).unwrap().iter().any(|g| g.id == "demo-mcp"));
+
+    // 2. Delete must auto-rollback original config, clear stash, and reappear in unmanaged scan
+    assert!(delete_managed_mcp(&sb.paths, "demo-mcp").unwrap());
+    assert!(!load_mcp_library(&sb.paths).unwrap().servers.contains_key("demo-mcp"));
+    assert!(!load_mcp_cache(&sb.paths).unwrap().servers.contains_key("demo-mcp"));
+    assert!(
+        rollback_mcp(
+            &sb.paths,
+            RollbackMcpRequest {
+                server_id: Some("demo-mcp".into()),
+                harness: None,
+                source_config_path: None,
+                dry_run: true,
+            },
+        )
+        .unwrap()
+        .actions
+        .is_empty()
+    );
+    assert!(fs::read_to_string(&agy_cfg).unwrap().contains("demo-mcp"));
+    assert!(scan_unmanaged_mcps(&sb.paths).unwrap().iter().any(|g| g.id == "demo-mcp"));
+
+    // 3. Manually added (unstashed) MCP still deletes cleanly; deleting missing returns false
+    upsert_managed_mcp(
+        &sb.paths,
+        ManagedMcpServer {
+            id: "manual-mcp".into(),
+            scope: Default::default(),
+            description: None,
+            transport: McpTransport::Http {
+                url: "http://127.0.0.1:9999/mcp".into(),
+                headers: BTreeMap::new(),
+            },
+            enabled_peers: ["antigravity".to_string()].into_iter().collect(),
+            keep_alive: false,
+            idle_timeout_secs: 600,
+            call_timeout_secs: 60,
+            created_at: 0,
+            updated_at: 0,
+        },
+    )
+    .unwrap();
+    assert!(delete_managed_mcp(&sb.paths, "manual-mcp").unwrap());
+    assert!(!delete_managed_mcp(&sb.paths, "manual-mcp").unwrap());
 }

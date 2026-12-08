@@ -591,6 +591,24 @@ pub fn delete_managed_mcp(paths: &AssetPaths, id: &str) -> Result<bool> {
     if let Some(reason) = is_locked_asset_id(&id) {
         return Err(FlockError::InvalidRequest(reason.to_string()));
     }
+    let existing_lib = load_mcp_library(paths)?;
+    if !existing_lib.servers.contains_key(&id) {
+        return Ok(false);
+    }
+
+    // Delete means rollback: restore any stashed original harness/manager entries before removing
+    // from Flock's library so failure to restore never orphans the managed entry.
+    rollback_mcp(
+        paths,
+        RollbackMcpRequest {
+            server_id: Some(id.clone()),
+            harness: None,
+            source_config_path: None,
+            dry_run: false,
+        },
+    )?;
+
+    // Reload library because `rollback_mcp` mutates `enabled_peers` on `mcp-library.json`.
     let mut lib = load_mcp_library(paths)?;
     let removed = lib.servers.remove(&id).is_some();
     if removed {

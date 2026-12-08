@@ -31,6 +31,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Duration;
 
 pub type ApiResult<T> = std::result::Result<Json<T>, HubHttpError>;
 
@@ -699,13 +700,14 @@ pub async fn mcp_upsert_server(
     .await
     .map_err(|e| FlockError::Internal(format!("upsert mcp task failed: {e}")))??;
     // Disconnect cached pool entry so updated transport/env/keep_alive takes effect cleanly,
-    // then warm tool cache & connection in background so the gateway stays ready immediately.
+    // then refresh tool cache synchronously (bounded timeout, best-effort) so UI stays up-to-date.
     let _ = state.mcp_hub.disconnect_server(&id_for_disconnect).await;
-    let hub = Arc::clone(&state.mcp_hub);
-    tokio::spawn(async move {
-        let _ = hub.refresh_server_tools(&id_for_disconnect).await;
-    });
+    best_effort_refresh_mcp_tools(&state.mcp_hub, &id_for_disconnect).await;
     Ok(Json(saved.masked()))
+}
+
+async fn best_effort_refresh_mcp_tools(hub: &crate::mcp_hub::McpHubRuntime, server_id: &str) {
+    let _ = tokio::time::timeout(Duration::from_secs(12), hub.refresh_server_tools(server_id)).await;
 }
 
 pub async fn mcp_delete_server(
@@ -735,10 +737,14 @@ pub async fn mcp_set_peers(
     Json(body): Json<SetPeersBody>,
 ) -> ApiResult<ManagedMcpServer> {
     let paths = state.asset_paths.clone();
+    let server_id = id.clone();
     let saved =
         tokio::task::spawn_blocking(move || set_mcp_peers(&paths, &id, body.enabled_peers))
             .await
             .map_err(|e| FlockError::Internal(format!("set mcp peers task failed: {e}")))??;
+    if !saved.enabled_peers.is_empty() {
+        best_effort_refresh_mcp_tools(&state.mcp_hub, &server_id).await;
+    }
     Ok(Json(saved.masked()))
 }
 
@@ -775,10 +781,7 @@ pub async fn mcp_adopt(
         .await
         .map_err(|e| FlockError::Internal(format!("adopt mcp task failed: {e}")))??;
     if !is_dry_run {
-        let hub = Arc::clone(&state.mcp_hub);
-        tokio::spawn(async move {
-            let _ = hub.refresh_server_tools(&server_id).await;
-        });
+        best_effort_refresh_mcp_tools(&state.mcp_hub, &server_id).await;
     }
     Ok(Json(res))
 }

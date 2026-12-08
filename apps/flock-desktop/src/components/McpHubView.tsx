@@ -10,11 +10,9 @@ import {
   PlugZap,
   Plus,
   RefreshCw,
-  RotateCcw,
   Search,
   Server,
   Trash2,
-  Unplug,
   Wrench,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -323,12 +321,6 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
   const [adoptTakeOverHarnesses, setAdoptTakeOverHarnesses] = useState<string[]>([]);
   const [adoptPreview, setAdoptPreview] = useState<AssetMutationResult | null>(null);
 
-  // Rollback Dry-Run Modal
-  const [rollbackTarget, setRollbackTarget] = useState<{
-    serverId: string | null;
-    result: AssetMutationResult;
-  } | null>(null);
-
   // Delete Confirm Modal
   const [deleteTargetId, setDeleteTargetId] = useState<string | null>(null);
   const [sourcesOpen, setSourcesOpen] = useState(false);
@@ -455,11 +447,6 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
     [managed]
   );
 
-  const hasAnyStashed = useMemo(
-    () => managed.some((m) => m.stashed_harnesses.length > 0),
-    [managed]
-  );
-
   // Form helpers
   const openAddModal = () => {
     const init = buildInitialForm();
@@ -576,6 +563,7 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
       setManaged((prev) =>
         prev.map((m) => (m.server.id === serverId ? { ...m, server: saved } : m))
       );
+      await loadOverview();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
     } finally {
@@ -598,36 +586,6 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
       setManaged((prev) =>
         prev.map((m) => (m.server.id === server.id ? { ...m, server: saved } : m))
       );
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyKey(null);
-    }
-  };
-
-  const handleRefreshTools = async (serverId: string) => {
-    setBusyKey(`refresh:${serverId}`);
-    try {
-      const res = await api.refreshMcpServer(serverId);
-      toast.success(
-        fmt(t.mcp.refreshedToolsToast, { id: serverId, count: res.tools.length })
-      );
-      await loadOverview();
-      if (inspectorServerId === serverId) {
-        void fetchInspectorTools(serverId, inspectorQuery);
-      }
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyKey(null);
-    }
-  };
-
-  const handleDisconnectServer = async (serverId: string) => {
-    setBusyKey(`disconnect:${serverId}`);
-    try {
-      await api.disconnectMcpServer(serverId);
-      toast.success(fmt(t.mcp.disconnectedToast, { id: serverId }));
       await loadOverview();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
@@ -770,40 +728,6 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
     }
   };
 
-  // Rollback (Dry-Run -> Confirm)
-  const handleRollbackDryRun = async (serverId: string | null) => {
-    setBusyKey(`rollback:dry:${serverId ?? "all"}`);
-    try {
-      const result = await api.rollbackMcp({
-        server_id: serverId,
-        dry_run: true,
-      });
-      setRollbackTarget({ serverId, result });
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyKey(null);
-    }
-  };
-
-  const handleRollbackConfirm = async () => {
-    if (!rollbackTarget) return;
-    setBusyKey(`rollback:exec:${rollbackTarget.serverId ?? "all"}`);
-    try {
-      const result = await api.rollbackMcp({
-        server_id: rollbackTarget.serverId,
-        dry_run: false,
-      });
-      toast.success(result.message);
-      setRollbackTarget(null);
-      await loadOverview();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyKey(null);
-    }
-  };
-
   const renderRuntimeBadge = (status: string) => {
     const key = status.trim().toLowerCase();
     const label = t.mcp.runtimeStatuses[key] ?? status;
@@ -844,34 +768,8 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
 
   const renderManagedActions = (item: McpServerView) => {
     const srv = item.server;
-    const isConnected =
-      item.runtime_status.toLowerCase() === "running" ||
-      item.runtime_status.toLowerCase() === "connected";
     return (
       <div className="asset-card-actions">
-        <button
-          type="button"
-          className="btn btn-sm"
-          disabled={!online || busyKey !== null}
-          onClick={() => void handleRefreshTools(srv.id)}
-        >
-          <RefreshCw
-            size={12}
-            className={busyKey === `refresh:${srv.id}` ? "spin" : ""}
-          />
-          {t.mcp.refreshTools}
-        </button>
-        {isConnected && (
-          <button
-            type="button"
-            className="btn btn-sm"
-            disabled={!online || busyKey !== null}
-            onClick={() => void handleDisconnectServer(srv.id)}
-          >
-            <Unplug size={12} />
-            {t.mcp.disconnect}
-          </button>
-        )}
         <button
           type="button"
           className="btn btn-sm"
@@ -881,17 +779,6 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
           <Pencil size={12} />
           {t.mcp.edit}
         </button>
-        {item.stashed_harnesses.length > 0 && (
-          <button
-            type="button"
-            className="btn btn-sm"
-            disabled={!online || busyKey !== null}
-            onClick={() => void handleRollbackDryRun(srv.id)}
-          >
-            <RotateCcw size={12} />
-            {t.mcp.rollback}
-          </button>
-        )}
         <button
           type="button"
           className="btn btn-danger btn-sm"
@@ -1142,16 +1029,6 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
           >
             <Plus size={13} />
             {t.mcp.addMcp}
-          </button>
-
-          <button
-            type="button"
-            className="btn btn-danger btn-sm"
-            disabled={!online || busyKey !== null || !hasAnyStashed}
-            onClick={() => void handleRollbackDryRun(null)}
-          >
-            <RotateCcw size={13} />
-            {t.mcp.globalRollback}
           </button>
         </div>
       </div>
@@ -1901,31 +1778,13 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
             : ""
         }
         footer={
-          <>
-            {inspectorServerId && (
-              <button
-                type="button"
-                className="btn"
-                disabled={!online || busyKey !== null}
-                onClick={() => void handleRefreshTools(inspectorServerId)}
-              >
-                <RefreshCw
-                  size={13}
-                  className={
-                    busyKey === `refresh:${inspectorServerId}` ? "spin" : ""
-                  }
-                />
-                {t.mcp.refreshTools}
-              </button>
-            )}
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={() => setInspectorServerId(null)}
-            >
-              {t.mcp.close}
-            </button>
-          </>
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={() => setInspectorServerId(null)}
+          >
+            {t.mcp.close}
+          </button>
         }
       >
         {inspectorServerId && (
@@ -2211,58 +2070,6 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
               </div>
             </>
           ))}
-      </ModalDialog>
-
-      {/* Rollback Dry-Run Preview Modal */}
-      <ModalDialog
-        open={rollbackTarget !== null}
-        onOpenChange={(open) => {
-          if (!open && busyKey === null) setRollbackTarget(null);
-        }}
-        closeLabel={t.mcp.close}
-        title={
-          rollbackTarget
-            ? rollbackTarget.serverId
-              ? fmt(t.mcp.rollbackSingleTitle, { id: rollbackTarget.serverId })
-              : t.mcp.rollbackGlobalTitle
-            : t.mcp.rollbackPreviewTitle
-        }
-        footer={
-          rollbackTarget ? (
-            <>
-              <button
-                type="button"
-                className="btn"
-                disabled={busyKey !== null}
-                onClick={() => setRollbackTarget(null)}
-              >
-                {rollbackTarget.result.actions.length > 0 ? t.mcp.cancel : t.mcp.close}
-              </button>
-              {rollbackTarget.result.actions.length > 0 && (
-                <button
-                  type="button"
-                  className="btn btn-danger"
-                  disabled={busyKey !== null}
-                  onClick={() => void handleRollbackConfirm()}
-                >
-                  <RotateCcw size={13} />
-                  {t.mcp.rollbackConfirmBtn}
-                </button>
-              )}
-            </>
-          ) : null
-        }
-      >
-        {rollbackTarget && (
-          <AssetMutationPreviewBody
-            result={rollbackTarget.result}
-            actionsHeading={fmt(t.mcp.mutationPreviewActions, {
-              count: rollbackTarget.result.actions.length,
-            })}
-            emptyMessage={t.mcp.rollbackNoActions}
-            t={t}
-          />
-        )}
       </ModalDialog>
 
       {/* Delete Confirmation */}
