@@ -1134,7 +1134,8 @@ const EN_MESSAGES: Messages = {
     toolsInspectorTooltip: "Click to inspect cached tools & JSON schemas",
     peerAccessLabel: "Harness Access Matrix",
     keepAliveLabel: "Keep Alive",
-    keepAliveTooltip: "Keep process/session warm instead of reaping on idle timeout",
+    keepAliveTooltip:
+      "Keep warm instead of closing after idle timeout (default 600s). Mainly useful for stdio servers to avoid cold-start spawn latency and keep in-process state; HTTP/SSE servers run externally so toggling this has minimal effect.",
     refreshTools: "Refresh Tools",
     disconnect: "Disconnect",
     edit: "Edit",
@@ -1888,7 +1889,8 @@ const ZH_MESSAGES: Messages = {
     toolsInspectorTooltip: "点击查看已缓存的工具列表与 JSON Schema",
     peerAccessLabel: "按端授权矩阵",
     keepAliveLabel: "长驻保活",
-    keepAliveTooltip: "保持后台进程/连接常驻，不在空闲超时后自动回收",
+    keepAliveTooltip:
+      "关闭时默认空闲 600 秒自动回收连接。主要对 stdio 服务有用（免冷启动重拉进程、保留进程内会话状态）；HTTP / SSE 服务端本身常驻，开不开基本无感。",
     refreshTools: "刷新工具",
     disconnect: "断开连接",
     edit: "编辑",

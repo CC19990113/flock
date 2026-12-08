@@ -48,6 +48,7 @@ Flock manages **communication routing, read-only session indexing, and opt-in MC
 
 - **Unified MCP Gateway & Cross-Harness Skills Management**:
   - Three flat MCP gateway tools (`flock_mcp_list`, `flock_mcp_schema`, `flock_mcp_call`) proxy `stdio`, Streamable HTTP, and SSE downstream servers with on-demand startup, schema caching, and per-peer access control.
+  - **Per-Server `keep_alive` Policy**: Defaults to `false` (reaps idle connections after `idle_timeout_secs`, default `600s`). Primarily useful for `stdio` servers to avoid cold-start subprocess spawns and preserve in-process state (e.g., browser debugging sessions); `HTTP`/`SSE` upstreams run externally, so reconnecting after idle is near-instant.
   - **Reversible External Asset Takeover**: Discover and adopt MCP servers and Skills from external tools (Cursor, Windsurf, Claude Desktop, VS Code, Magpie, `~/.agents/skills`, linked skill libraries, and custom `asset-sources.json`) with dry-run diffs, conflict comparison, and exact one-click rollback.
   - **Host-Bound Non-Portable Filtering**: Automatically filters host-locked OAuth MCP entries, host-internal binaries/relative paths, hidden `.system` entries, and directories without `SKILL.md` so only portable assets are synced across harnesses.
 - **3-Source SessionGraph & On-Demand Work Records**:
