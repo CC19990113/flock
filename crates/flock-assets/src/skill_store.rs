@@ -1,5 +1,5 @@
 use crate::mcp_store::{
-    load_assets_stash, load_json_or_default, save_assets_stash, save_json_atomic,
+    load_assets_stash, load_json_or_default, paths_match, save_assets_stash, save_json_atomic,
 };
 use crate::paths::AssetPaths;
 use crate::types::{
@@ -138,21 +138,7 @@ fn dir_stats_and_hash(root: &Path) -> (usize, String, String) {
 }
 
 pub(crate) fn is_link_entry(path: &Path) -> bool {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
-    }
-    false
+    flock_core::fs_util::is_link_path(path)
 }
 
 fn read_link_target(path: &Path) -> Option<PathBuf> {
@@ -185,52 +171,12 @@ fn remove_link_only(link_path: &Path) -> Result<()> {
             link_path.display()
         )));
     }
-    #[cfg(unix)]
-    {
-        fs::remove_file(link_path)?;
-    }
-    #[cfg(windows)]
-    {
-        if fs::remove_dir(link_path).is_err() {
-            fs::remove_file(link_path)?;
-        }
-    }
+    flock_core::fs_util::remove_dir_link(link_path)?;
     Ok(())
 }
 
 fn create_dir_link(target: &Path, link: &Path) -> Result<()> {
-    if let Some(parent) = link.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(target, link)?;
-        Ok(())
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        let output = std::process::Command::new("cmd")
-            .args([
-                "/C",
-                "mklink",
-                "/J",
-                &link.to_string_lossy(),
-                &target.to_string_lossy(),
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            return Err(FlockError::Io(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                format!("mklink /J failed: {} {}", stdout.trim(), stderr.trim()),
-            )));
-        }
-        Ok(())
-    }
+    flock_core::fs_util::create_dir_link(target, link)
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
@@ -452,14 +398,30 @@ pub fn adopt_skill(paths: &AssetPaths, req: AdoptSkillRequest) -> Result<AssetMu
         }
     }
 
+    let wanted_path = req
+        .source_target_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let source_entry = found
         .iter()
-        .find(|(t, ..)| t.harness == req.source_harness)
+        .find(|(t, candidate, ..)| {
+            t.harness == req.source_harness
+                && wanted_path
+                    .is_none_or(|p| paths_match(candidate, p) || paths_match(&t.skills_dir, p))
+        })
         .ok_or_else(|| {
-            FlockError::NotFound(format!(
-                "skill `{skill_id}` was not found in source harness `{}`",
-                req.source_harness
-            ))
+            if let Some(p) = wanted_path {
+                FlockError::NotFound(format!(
+                    "skill `{skill_id}` was not found in source harness `{}` at `{p}`",
+                    req.source_harness
+                ))
+            } else {
+                FlockError::NotFound(format!(
+                    "skill `{skill_id}` was not found in source harness `{}`",
+                    req.source_harness
+                ))
+            }
         })?;
     let source_dir = source_entry.1.clone();
     let canonical_dest = paths.skills_dir().join(&skill_id);
@@ -928,13 +890,20 @@ pub fn rollback_skill(
     }
     let mut stash = load_assets_stash(paths)?;
     let mut matching_indices = Vec::new();
+    let wanted_path = req
+        .source_target_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     for (idx, entry) in stash.skills.iter().enumerate() {
         let match_skill = req
             .skill_id
             .as_ref()
             .is_none_or(|sid| sid == &entry.skill_id);
         let match_harness = req.harness.as_ref().is_none_or(|h| h == &entry.harness);
-        if match_skill && match_harness {
+        let match_path =
+            wanted_path.is_none_or(|p| paths_match(Path::new(&entry.target_path), p));
+        if match_skill && match_harness && match_path {
             matching_indices.push(idx);
         }
     }
@@ -1036,16 +1005,24 @@ pub fn rollback_skill(
     let mut changed = false;
     for (skill_id, harness) in rolled_back_pairs {
         if let Some(sk) = lib.skills.get_mut(&skill_id) {
+            let mut entry_changed = false;
             if sk.enabled_peers.remove(&harness) {
-                sk.updated_at = Utc::now().timestamp();
-                changed = true;
+                entry_changed = true;
             }
-            sk.stashed_harnesses = stash
+            let next_stashed: Vec<String> = stash
                 .skills
                 .iter()
                 .filter(|e| e.skill_id == skill_id)
                 .map(|e| e.harness.clone())
                 .collect();
+            if sk.stashed_harnesses != next_stashed {
+                sk.stashed_harnesses = next_stashed;
+                entry_changed = true;
+            }
+            if entry_changed {
+                sk.updated_at = Utc::now().timestamp();
+                changed = true;
+            }
         }
     }
     if changed {

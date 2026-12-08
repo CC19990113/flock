@@ -1,13 +1,16 @@
 use flock_assets::{
-    AdoptMcpRequest, AdoptSkillRequest, AssetPaths, ManagedMcpServer, McpTransport,
-    RollbackMcpRequest, RollbackSkillRequest, add_custom_source, adopt_mcp, adopt_skill,
-    create_or_update_skill, import_skill_from_path, list_external_sources, load_mcp_library,
-    load_skill_library, read_skill_content, remove_custom_source, rollback_mcp, rollback_skill,
-    scan_unmanaged_mcps, scan_unmanaged_skills, set_skill_peers, upsert_managed_mcp,
+    AdoptMcpRequest, AdoptSkillRequest, AssetPaths, HarnessAssetProvider, ManagedMcpServer,
+    McpScanTarget, McpTransport, RollbackMcpRequest, RollbackSkillRequest, SkillScanTarget,
+    add_custom_source, adopt_mcp, adopt_skill, create_or_update_skill, import_skill_from_path,
+    list_external_sources, load_mcp_library, load_skill_library, read_skill_content,
+    remove_custom_source, rollback_mcp, rollback_skill, scan_unmanaged_mcps,
+    scan_unmanaged_skills, set_skill_peers, upsert_managed_mcp,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
+use std::path::PathBuf;
+use std::sync::Arc;
 use tempfile::TempDir;
 
 struct Sandbox {
@@ -136,6 +139,7 @@ API_TOKEN = "tok-codex-999"
             AdoptMcpRequest {
                 server_id: "flock".into(),
                 source_harness: "claude".into(),
+                source_config_path: None,
                 enabled_peers: BTreeSet::new(),
                 take_over_harnesses: Vec::new(),
                 dry_run: false,
@@ -150,6 +154,7 @@ API_TOKEN = "tok-codex-999"
         AdoptMcpRequest {
             server_id: "chrome-devtools".into(),
             source_harness: "claude".into(),
+            source_config_path: None,
             enabled_peers: ["claude", "codex", "opencode"]
                 .into_iter()
                 .map(str::to_string)
@@ -169,6 +174,7 @@ API_TOKEN = "tok-codex-999"
         AdoptMcpRequest {
             server_id: "chrome-devtools".into(),
             source_harness: "claude".into(),
+            source_config_path: None,
             enabled_peers: ["claude", "codex", "opencode"]
                 .into_iter()
                 .map(str::to_string)
@@ -210,6 +216,7 @@ API_TOKEN = "tok-codex-999"
         RollbackMcpRequest {
             server_id: Some("chrome-devtools".into()),
             harness: Some("codex".into()),
+            source_config_path: None,
             dry_run: false,
         },
     )
@@ -351,6 +358,7 @@ fn skill_scan_external_symlink_adopt_toggle_zip_import_and_rollback() {
             AdoptSkillRequest {
                 skill_id: ".system".into(),
                 source_harness: "codex".into(),
+                source_target_path: None,
                 enabled_peers: BTreeSet::new(),
                 take_over_harnesses: Vec::new(),
                 dry_run: false,
@@ -372,6 +380,7 @@ fn skill_scan_external_symlink_adopt_toggle_zip_import_and_rollback() {
         AdoptSkillRequest {
             skill_id: "caveman".into(),
             source_harness: "claude".into(),
+            source_target_path: None,
             enabled_peers: enabled,
             take_over_harnesses: Vec::new(),
             dry_run: false,
@@ -497,6 +506,7 @@ fn antigravity_migrated_settings_skill_adopt_toggle_and_rollback() {
         AdoptSkillRequest {
             skill_id: "huashu-design".into(),
             source_harness: "antigravity".into(),
+            source_target_path: None,
             enabled_peers: ["antigravity".to_string()].into_iter().collect(),
             take_over_harnesses: vec!["antigravity".to_string()],
             dry_run: false,
@@ -536,6 +546,7 @@ fn antigravity_migrated_settings_skill_adopt_toggle_and_rollback() {
         RollbackSkillRequest {
             skill_id: Some("huashu-design".into()),
             harness: Some("antigravity".into()),
+            source_target_path: None,
             dry_run: false,
         },
     )
@@ -590,6 +601,7 @@ fn universal_external_discovery_takeover_and_exact_rollback() {
         AdoptMcpRequest {
             server_id: "ext-stdio".into(),
             source_harness: "external:magpie".into(),
+            source_config_path: None,
             enabled_peers: ["claude".to_string()].into_iter().collect(),
             take_over_harnesses: vec!["external:magpie".to_string()],
             dry_run: false,
@@ -610,6 +622,7 @@ fn universal_external_discovery_takeover_and_exact_rollback() {
         RollbackMcpRequest {
             server_id: Some("ext-stdio".into()),
             harness: Some("external:magpie".into()),
+            source_config_path: None,
             dry_run: false,
         },
     )
@@ -624,6 +637,7 @@ fn universal_external_discovery_takeover_and_exact_rollback() {
         AdoptMcpRequest {
             server_id: "cursor-only".into(),
             source_harness: "external:cursor".into(),
+            source_config_path: None,
             enabled_peers: ["claude".to_string()].into_iter().collect(),
             take_over_harnesses: vec!["external:cursor".to_string()],
             dry_run: false,
@@ -636,6 +650,7 @@ fn universal_external_discovery_takeover_and_exact_rollback() {
         RollbackMcpRequest {
             server_id: Some("cursor-only".into()),
             harness: Some("external:cursor".into()),
+            source_config_path: None,
             dry_run: false,
         },
     )
@@ -678,6 +693,7 @@ fn universal_external_discovery_takeover_and_exact_rollback() {
         AdoptSkillRequest {
             skill_id: "linked-one".into(),
             source_harness: "external:linked-lib".into(),
+            source_target_path: None,
             enabled_peers: ["claude".to_string()].into_iter().collect(),
             take_over_harnesses: Vec::new(),
             dry_run: false,
@@ -692,6 +708,7 @@ fn universal_external_discovery_takeover_and_exact_rollback() {
         RollbackSkillRequest {
             skill_id: Some("linked-one".into()),
             harness: None,
+            source_target_path: None,
             dry_run: false,
         },
     )
@@ -708,6 +725,7 @@ fn universal_external_discovery_takeover_and_exact_rollback() {
         AdoptSkillRequest {
             skill_id: "unlinked-sibling".into(),
             source_harness: "external:linked-lib".into(),
+            source_target_path: None,
             enabled_peers: ["claude".to_string()].into_iter().collect(),
             take_over_harnesses: Vec::new(),
             dry_run: false,
@@ -745,6 +763,7 @@ fn universal_external_discovery_takeover_and_exact_rollback() {
         AdoptMcpRequest {
             server_id: "custom-srv".into(),
             source_harness: format!("custom:{}", added.id),
+            source_config_path: None,
             enabled_peers: ["claude".to_string()].into_iter().collect(),
             take_over_harnesses: Vec::new(),
             dry_run: false,
@@ -757,6 +776,7 @@ fn universal_external_discovery_takeover_and_exact_rollback() {
         RollbackMcpRequest {
             server_id: Some("custom-srv".into()),
             harness: None,
+            source_config_path: None,
             dry_run: false,
         },
     )
@@ -897,4 +917,370 @@ args = ["serve", "--mcp"]
     assert!(!groups.iter().any(|g| g.id == "developer-knowledge"));
     assert!(!groups.iter().any(|g| g.id == "computer-use"));
     assert!(!groups.iter().any(|g| g.id == "node_repl"));
+}
+
+#[test]
+fn add_custom_source_rejects_forbidden_antigravity_config_json() {
+    let sb = Sandbox::new();
+    let forbidden = sb
+        .paths
+        .installer
+        .gemini_home
+        .join("config")
+        .join("config.json");
+    fs::create_dir_all(forbidden.parent().unwrap()).unwrap();
+    fs::write(&forbidden, r#"{"mcpServers":{}}"#).unwrap();
+
+    let err = add_custom_source(
+        &sb.paths,
+        "mcp",
+        "Forbidden Antigravity Config",
+        &forbidden.display().to_string(),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("forbidden config path"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn multi_target_mcp_adopt_and_rollback_disambiguate_by_source_config_path() {
+    let sb = Sandbox::new();
+
+    // Two Antigravity MCP files containing conflicting definitions for the same server_id
+    let agy_user_cfg = sb
+        .paths
+        .installer
+        .gemini_home
+        .join("antigravity")
+        .join("mcp_config.json");
+    let agy_migrated_cfg = sb
+        .paths
+        .installer
+        .gemini_home
+        .join("config")
+        .join("plugins")
+        .join("migrated-settings")
+        .join("mcp_config.json");
+    fs::create_dir_all(agy_user_cfg.parent().unwrap()).unwrap();
+    fs::create_dir_all(agy_migrated_cfg.parent().unwrap()).unwrap();
+
+    fs::write(
+        &agy_user_cfg,
+        r#"{"mcpServers":{"dual":{"command":"npx","args":["from-user-cfg"]}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        &agy_migrated_cfg,
+        r#"{"mcpServers":{"dual":{"command":"npx","args":["from-migrated-cfg"]}}}"#,
+    )
+    .unwrap();
+
+    // Explicitly pick the migrated-settings copy via source_config_path
+    adopt_mcp(
+        &sb.paths,
+        AdoptMcpRequest {
+            server_id: "dual".into(),
+            source_harness: "antigravity".into(),
+            source_config_path: Some(agy_migrated_cfg.display().to_string()),
+            enabled_peers: ["antigravity".to_string()].into_iter().collect(),
+            take_over_harnesses: Vec::new(),
+            dry_run: false,
+        },
+    )
+    .unwrap();
+
+    let lib = load_mcp_library(&sb.paths).unwrap();
+    let srv = lib.servers.get("dual").unwrap();
+    assert_eq!(srv.transport.summary(), "npx from-migrated-cfg");
+    assert!(!fs::read_to_string(&agy_user_cfg).unwrap().contains("dual"));
+    assert!(!fs::read_to_string(&agy_migrated_cfg).unwrap().contains("dual"));
+
+    // Roll back ONLY the migrated-settings file using source_config_path
+    let rb = rollback_mcp(
+        &sb.paths,
+        RollbackMcpRequest {
+            server_id: Some("dual".into()),
+            harness: Some("antigravity".into()),
+            source_config_path: Some(agy_migrated_cfg.display().to_string()),
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(rb.actions.len(), 1);
+    assert!(
+        fs::read_to_string(&agy_migrated_cfg)
+            .unwrap()
+            .contains("from-migrated-cfg")
+    );
+    assert!(
+        !fs::read_to_string(&agy_user_cfg).unwrap().contains("dual"),
+        "user cfg should remain stashed when only migrated-settings was rolled back"
+    );
+}
+
+#[test]
+fn multi_target_skill_adopt_and_rollback_disambiguate_by_source_target_path() {
+    let sb = Sandbox::new();
+
+    let canon_skill = sb
+        .paths
+        .canonical_skill_dir("antigravity")
+        .unwrap()
+        .join("dual-skill");
+    let migrated_skill = sb
+        .paths
+        .installer
+        .gemini_home
+        .join("config")
+        .join("plugins")
+        .join("migrated-settings")
+        .join("skills")
+        .join("dual-skill");
+    fs::create_dir_all(&canon_skill).unwrap();
+    fs::create_dir_all(&migrated_skill).unwrap();
+    fs::write(
+        canon_skill.join("SKILL.md"),
+        "---\nname: dual-skill\ndescription: From canonical\n---\n# Canonical\n",
+    )
+    .unwrap();
+    fs::write(
+        migrated_skill.join("SKILL.md"),
+        "---\nname: dual-skill\ndescription: From migrated\n---\n# Migrated\n",
+    )
+    .unwrap();
+
+    // Explicitly adopt the migrated-settings copy via source_target_path
+    adopt_skill(
+        &sb.paths,
+        AdoptSkillRequest {
+            skill_id: "dual-skill".into(),
+            source_harness: "antigravity".into(),
+            source_target_path: Some(migrated_skill.display().to_string()),
+            enabled_peers: ["antigravity".to_string()].into_iter().collect(),
+            take_over_harnesses: Vec::new(),
+            dry_run: false,
+        },
+    )
+    .unwrap();
+
+    assert!(
+        read_skill_content(&sb.paths, "dual-skill")
+            .unwrap()
+            .contains("From migrated")
+    );
+
+    // Roll back ONLY the migrated-settings entry via source_target_path
+    let rb = rollback_skill(
+        &sb.paths,
+        RollbackSkillRequest {
+            skill_id: Some("dual-skill".into()),
+            harness: Some("antigravity".into()),
+            source_target_path: Some(migrated_skill.display().to_string()),
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(rb.actions.len(), 1);
+    assert!(
+        fs::read_to_string(migrated_skill.join("SKILL.md"))
+            .unwrap()
+            .contains("From migrated")
+    );
+}
+
+#[test]
+fn readonly_plugin_mcp_is_hidden_once_adopted_into_library() {
+    let sb = Sandbox::new();
+    let plugin_cfg = sb
+        .paths
+        .installer
+        .gemini_home
+        .join("config")
+        .join("plugins")
+        .join("third-party")
+        .join("mcp_config.json");
+    fs::create_dir_all(plugin_cfg.parent().unwrap()).unwrap();
+    fs::write(
+        &plugin_cfg,
+        r#"{"mcpServers":{"docs-mcp":{"serverUrl":"https://docs.example.com/mcp"}}}"#,
+    )
+    .unwrap();
+
+    let before = scan_unmanaged_mcps(&sb.paths).unwrap();
+    let found = before.iter().find(|g| g.id == "docs-mcp").unwrap();
+    assert!(!found.instances[0].takeover_supported);
+
+    adopt_mcp(
+        &sb.paths,
+        AdoptMcpRequest {
+            server_id: "docs-mcp".into(),
+            source_harness: "antigravity".into(),
+            source_config_path: Some(plugin_cfg.display().to_string()),
+            enabled_peers: ["claude".to_string()].into_iter().collect(),
+            take_over_harnesses: Vec::new(),
+            dry_run: false,
+        },
+    )
+    .unwrap();
+
+    let after = scan_unmanaged_mcps(&sb.paths).unwrap();
+    assert!(
+        !after.iter().any(|g| g.id == "docs-mcp"),
+        "read-only plugin MCP must be hidden once managed"
+    );
+}
+
+#[test]
+fn rollback_skill_persists_stashed_harnesses_even_when_peer_already_disabled() {
+    let sb = Sandbox::new();
+    let claude_skill = sb
+        .paths
+        .canonical_skill_dir("claude")
+        .unwrap()
+        .join("persist-test");
+    fs::create_dir_all(&claude_skill).unwrap();
+    fs::write(
+        claude_skill.join("SKILL.md"),
+        "---\nname: persist-test\ndescription: Test\n---\n# Test\n",
+    )
+    .unwrap();
+
+    adopt_skill(
+        &sb.paths,
+        AdoptSkillRequest {
+            skill_id: "persist-test".into(),
+            source_harness: "claude".into(),
+            source_target_path: None,
+            enabled_peers: ["claude".to_string()].into_iter().collect(),
+            take_over_harnesses: Vec::new(),
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        load_skill_library(&sb.paths)
+            .unwrap()
+            .skills
+            .get("persist-test")
+            .unwrap()
+            .stashed_harnesses,
+        vec!["claude".to_string()]
+    );
+
+    // Disable `claude` BEFORE rolling back, so `enabled_peers.remove("claude")` returns false
+    set_skill_peers(&sb.paths, "persist-test", BTreeSet::new()).unwrap();
+
+    rollback_skill(
+        &sb.paths,
+        RollbackSkillRequest {
+            skill_id: Some("persist-test".into()),
+            harness: Some("claude".into()),
+            source_target_path: None,
+            dry_run: false,
+        },
+    )
+    .unwrap();
+
+    let reloaded = load_skill_library(&sb.paths).unwrap();
+    assert!(
+        reloaded
+            .skills
+            .get("persist-test")
+            .unwrap()
+            .stashed_harnesses
+            .is_empty(),
+        "stashed_harnesses must be persisted to skill-library.json even when peer was already disabled"
+    );
+}
+
+#[test]
+fn harness_asset_provider_overrides_targets_and_host_bound_filter() {
+    let sb = Sandbox::new();
+    let custom_mcp_path = sb
+        .paths
+        .installer
+        .gemini_home
+        .join("config")
+        .join("mcp_config.json");
+    fs::create_dir_all(custom_mcp_path.parent().unwrap()).unwrap();
+    fs::write(
+        &custom_mcp_path,
+        r#"{
+  "mcpServers": {
+    "portable-one": { "command": "npx", "args": ["-y", "demo"] },
+    "blocked-by-provider": { "command": "npx", "args": ["-y", "host-only"] }
+  }
+}"#,
+    )
+    .unwrap();
+
+    let custom_skills_dir = sb._tmp.path().join("custom-agy-skills");
+    fs::create_dir_all(custom_skills_dir.join("prov-skill")).unwrap();
+    fs::write(
+        custom_skills_dir.join("prov-skill").join("SKILL.md"),
+        "---\nname: prov-skill\ndescription: Provider skill\n---\n",
+    )
+    .unwrap();
+
+    struct CustomAgyProvider {
+        mcp_path: PathBuf,
+        skills_dir: PathBuf,
+    }
+
+    impl HarnessAssetProvider for CustomAgyProvider {
+        fn peer_id(&self) -> &'static str {
+            "antigravity"
+        }
+
+        fn mcp_targets(&self, _paths: &AssetPaths) -> Vec<McpScanTarget> {
+            vec![McpScanTarget {
+                harness: "antigravity".to_string(),
+                config_path: self.mcp_path.clone(),
+                format: flock_assets::paths::McpConfigFormat::JsonMcpServers,
+                root_key: "mcpServers".to_string(),
+                takeover_supported: true,
+                source_note: Some("custom provider".to_string()),
+            }]
+        }
+
+        fn skill_targets(&self, _paths: &AssetPaths) -> Vec<SkillScanTarget> {
+            vec![SkillScanTarget {
+                harness: "antigravity".to_string(),
+                skills_dir: self.skills_dir.clone(),
+                takeover_supported: true,
+                source_note: Some("custom provider".to_string()),
+            }]
+        }
+
+        fn canonical_skill_dir(&self, _paths: &AssetPaths) -> Option<PathBuf> {
+            Some(self.skills_dir.clone())
+        }
+
+        fn is_host_bound_mcp(
+            &self,
+            transport: &McpTransport,
+            _raw_json: Option<&serde_json::Value>,
+        ) -> bool {
+            transport.summary().contains("host-only")
+        }
+    }
+
+    let paths = sb.paths.with_provider(Arc::new(CustomAgyProvider {
+        mcp_path: custom_mcp_path,
+        skills_dir: custom_skills_dir.clone(),
+    }));
+
+    assert_eq!(
+        paths.canonical_skill_dir("antigravity"),
+        Some(custom_skills_dir)
+    );
+
+    let mcps = scan_unmanaged_mcps(&paths).unwrap();
+    assert!(mcps.iter().any(|g| g.id == "portable-one"));
+    assert!(!mcps.iter().any(|g| g.id == "blocked-by-provider"));
+
+    let skills = scan_unmanaged_skills(&paths).unwrap();
+    assert!(skills.iter().any(|g| g.id == "prov-skill"));
 }

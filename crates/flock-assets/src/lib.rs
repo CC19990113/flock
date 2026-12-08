@@ -1,5 +1,6 @@
 pub mod mcp_store;
 pub mod paths;
+pub mod provider;
 pub mod skill_store;
 pub mod types;
 
@@ -11,6 +12,7 @@ pub use paths::{
     AssetPaths, McpScanTarget, SkillScanTarget, add_custom_source, list_external_sources,
     load_asset_sources, remove_custom_source, save_asset_sources,
 };
+pub use provider::HarnessAssetProvider;
 pub use skill_store::{
     adopt_skill, create_or_update_skill, delete_skill, import_skill_from_path, load_skill_library,
     parse_skill_frontmatter, read_skill_content, rollback_skill, save_skill_library,

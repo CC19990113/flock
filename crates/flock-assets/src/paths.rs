@@ -1,10 +1,16 @@
 use crate::mcp_store::{load_json_or_default, save_json_atomic};
-use crate::types::{AssetSourcesFile, CustomAssetSource, ExternalSourceInfo, validate_asset_id};
+use crate::provider::HarnessAssetProvider;
+use crate::types::{
+    AssetSourcesFile, CustomAssetSource, ExternalSourceInfo, McpTransport, validate_asset_id,
+};
 use flock_core::{FlockError, Result};
 use flock_installer::InstallerPaths;
+use serde_json::Value as JsonValue;
 use std::collections::BTreeSet;
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McpConfigFormat {
@@ -32,15 +38,27 @@ pub struct SkillScanTarget {
     pub source_note: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AssetPaths {
     pub installer: InstallerPaths,
+    providers: Vec<Arc<dyn HarnessAssetProvider>>,
+}
+
+impl fmt::Debug for AssetPaths {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let provider_ids: Vec<&str> = self.providers.iter().map(|p| p.peer_id()).collect();
+        f.debug_struct("AssetPaths")
+            .field("installer", &self.installer)
+            .field("providers", &provider_ids)
+            .finish()
+    }
 }
 
 impl AssetPaths {
     pub fn from_env() -> Self {
         Self {
             installer: InstallerPaths::from_env(),
+            providers: Vec::new(),
         }
     }
 
@@ -59,7 +77,43 @@ impl AssetPaths {
                 gemini_home,
                 repo_root,
             ),
+            providers: Vec::new(),
         }
+    }
+
+    /// Registers or replaces a pluggable [`HarnessAssetProvider`] matching `provider.peer_id()`.
+    pub fn register_provider(&mut self, provider: Arc<dyn HarnessAssetProvider>) {
+        let peer_id = provider.peer_id();
+        if let Some(slot) = self.providers.iter_mut().find(|p| p.peer_id() == peer_id) {
+            *slot = provider;
+        } else {
+            self.providers.push(provider);
+        }
+    }
+
+    /// Builder-style helper to register a [`HarnessAssetProvider`].
+    pub fn with_provider(mut self, provider: Arc<dyn HarnessAssetProvider>) -> Self {
+        self.register_provider(provider);
+        self
+    }
+
+    /// Returns a registered provider for `peer_id`, if any.
+    pub fn provider_for(&self, peer_id: &str) -> Option<&dyn HarnessAssetProvider> {
+        self.providers
+            .iter()
+            .find(|p| p.peer_id() == peer_id)
+            .map(Arc::as_ref)
+    }
+
+    /// Checks whether a registered provider marks this MCP entry as host-bound / non-portable.
+    pub fn is_provider_host_bound_mcp(
+        &self,
+        harness: &str,
+        transport: &McpTransport,
+        raw_json: Option<&JsonValue>,
+    ) -> bool {
+        self.provider_for(harness)
+            .is_some_and(|p| p.is_host_bound_mcp(transport, raw_json))
     }
 
     pub fn flock_home(&self) -> &PathBuf {
@@ -301,6 +355,15 @@ impl AssetPaths {
             }
         }
 
+        // Apply pluggable HarnessAssetProvider overrides (replaces built-in targets for that peer_id)
+        if !self.providers.is_empty() {
+            for provider in &self.providers {
+                let peer_id = provider.peer_id();
+                targets.retain(|t| t.harness != peer_id);
+                targets.extend(provider.mcp_targets(self));
+            }
+        }
+
         let mut seen_paths: BTreeSet<PathBuf> = targets
             .iter()
             .map(|t| fs::canonicalize(&t.config_path).unwrap_or_else(|_| t.config_path.clone()))
@@ -364,6 +427,9 @@ impl AssetPaths {
 
     /// Canonical writable skill directory per harness (NEVER `~/.agents/skills/`).
     pub fn canonical_skill_dir(&self, harness: &str) -> Option<PathBuf> {
+        if let Some(provider) = self.provider_for(harness) {
+            return provider.canonical_skill_dir(self);
+        }
         match harness {
             "claude" => Some(self.installer.claude_dir().join("skills")),
             "codex" => Some(self.installer.codex_dir().join("skills")),
@@ -431,6 +497,15 @@ impl AssetPaths {
                 takeover_supported: true,
                 source_note: Some("migrated-settings plugin".to_string()),
             });
+        }
+
+        // Apply pluggable HarnessAssetProvider overrides (replaces built-in skill targets for that peer_id)
+        if !self.providers.is_empty() {
+            for provider in &self.providers {
+                let peer_id = provider.peer_id();
+                targets.retain(|t| t.harness != peer_id);
+                targets.extend(provider.skill_targets(self));
+            }
         }
 
         let mut seen_dirs: BTreeSet<PathBuf> = targets
@@ -640,6 +715,18 @@ pub fn add_custom_source(
         ));
     }
     let resolved = expand_tilde_path(raw_path, &paths.installer.home_dir);
+    if flock_core::paths::is_forbidden_config_path(&resolved)
+        || flock_core::paths::is_forbidden_config_path_with_roots(
+            &resolved,
+            &paths.installer.home_dir,
+            &paths.installer.gemini_home,
+        )
+    {
+        return Err(FlockError::InvalidRequest(format!(
+            "refusing to add forbidden config path `{}` (Zero-Interference redline)",
+            resolved.display()
+        )));
+    }
     if kind_norm == "mcp" && !resolved.is_file() {
         return Err(FlockError::NotFound(format!(
             "MCP config file not found: {}",

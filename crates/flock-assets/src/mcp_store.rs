@@ -20,20 +20,25 @@ use std::path::{Path, PathBuf};
 use toml_edit::{DocumentMut, Item as TomlItem, Table as TomlTable};
 
 pub(crate) fn write_atomic_bytes(path: &Path, bytes: &[u8], secret_0600: bool) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+    flock_core::fs_util::atomic_write_bytes(path, bytes, None, secret_0600)
+}
+
+pub(crate) fn paths_match(candidate: &Path, requested: &str) -> bool {
+    let trimmed = requested.trim();
+    if trimmed.is_empty() {
+        return false;
     }
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-    fs::write(&tmp, bytes)?;
-    #[cfg(unix)]
-    if secret_0600 {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    if candidate.display().to_string() == trimmed {
+        return true;
     }
-    #[cfg(not(unix))]
-    let _ = secret_0600;
-    fs::rename(&tmp, path)?;
-    Ok(())
+    let req_path = Path::new(trimmed);
+    if candidate == req_path {
+        return true;
+    }
+    match (fs::canonicalize(candidate), fs::canonicalize(req_path)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
 }
 
 pub(crate) fn load_json_or_default<T: DeserializeOwned + Default>(path: &Path) -> Result<T> {
@@ -242,7 +247,11 @@ fn is_host_bound_non_portable_transport(transport: &McpTransport) -> bool {
     HOST_ENV_MARKERS.iter().any(|k| env.contains_key(*k))
 }
 
-fn parse_auto_json_entries(val: &JsonValue) -> Vec<(String, McpTransport)> {
+fn parse_auto_json_entries(
+    paths: &AssetPaths,
+    harness: &str,
+    val: &JsonValue,
+) -> Vec<(String, McpTransport)> {
     let mut out = Vec::new();
     let Some(root) = val.as_object() else {
         return out;
@@ -258,7 +267,9 @@ fn parse_auto_json_entries(val: &JsonValue) -> Vec<(String, McpTransport)> {
                     continue;
                 }
                 if let Some(t) = parse_json_mcp_entry(entry, McpConfigFormat::AutoJson) {
-                    if !is_host_bound_non_portable_transport(&t) {
+                    if !is_host_bound_non_portable_transport(&t)
+                        && !paths.is_provider_host_bound_mcp(harness, &t, Some(entry))
+                    {
                         out.push((id.clone(), t));
                     }
                 }
@@ -286,7 +297,9 @@ fn parse_auto_json_entries(val: &JsonValue) -> Vec<(String, McpTransport)> {
                     continue;
                 }
                 if let Some(t) = parse_json_mcp_entry(inner, McpConfigFormat::AutoJson) {
-                    if !is_host_bound_non_portable_transport(&t) {
+                    if !is_host_bound_non_portable_transport(&t)
+                        && !paths.is_provider_host_bound_mcp(harness, &t, Some(inner))
+                    {
                         out.push((id.to_string(), t));
                     }
                 }
@@ -349,7 +362,7 @@ fn parse_toml_mcp_entry(tbl: &TomlTable) -> Option<McpTransport> {
     })
 }
 
-fn scan_target_entries(target: &McpScanTarget) -> Vec<(String, McpTransport)> {
+fn scan_target_entries(paths: &AssetPaths, target: &McpScanTarget) -> Vec<(String, McpTransport)> {
     let mut out = Vec::new();
     if !target.config_path.is_file() {
         return out;
@@ -378,7 +391,13 @@ fn scan_target_entries(target: &McpScanTarget) -> Vec<(String, McpTransport)> {
                     continue;
                 }
                 if let Some(transport) = parse_json_mcp_entry(entry, target.format) {
-                    if !is_host_bound_non_portable_transport(&transport) {
+                    if !is_host_bound_non_portable_transport(&transport)
+                        && !paths.is_provider_host_bound_mcp(
+                            &target.harness,
+                            &transport,
+                            Some(entry),
+                        )
+                    {
                         out.push((id.clone(), transport));
                     }
                 }
@@ -388,7 +407,7 @@ fn scan_target_entries(target: &McpScanTarget) -> Vec<(String, McpTransport)> {
             let Ok(val) = serde_json::from_slice::<JsonValue>(&bytes) else {
                 return out;
             };
-            out.extend(parse_auto_json_entries(&val));
+            out.extend(parse_auto_json_entries(paths, &target.harness, &val));
         }
         McpConfigFormat::TomlMcpServers => {
             let Ok(text) = std::str::from_utf8(&bytes) else {
@@ -403,7 +422,9 @@ fn scan_target_entries(target: &McpScanTarget) -> Vec<(String, McpTransport)> {
             for (id, item) in servers.iter() {
                 if let Some(tbl) = item.as_table() {
                     if let Some(transport) = parse_toml_mcp_entry(tbl) {
-                        if !is_host_bound_non_portable_transport(&transport) {
+                        if !is_host_bound_non_portable_transport(&transport)
+                            && !paths.is_provider_host_bound_mcp(&target.harness, &transport, None)
+                        {
                             out.push((id.to_string(), transport));
                         }
                     }
@@ -421,10 +442,12 @@ pub fn scan_unmanaged_mcps(paths: &AssetPaths) -> Result<Vec<DiscoveredMcpGroup>
     let mut grouped: BTreeMap<String, Vec<DiscoveredMcpInstance>> = BTreeMap::new();
 
     for target in paths.mcp_scan_targets() {
-        let is_external_readonly = !target.takeover_supported
-            && (target.harness.starts_with("external:") || target.harness.starts_with("custom:"));
-        for (id, transport) in scan_target_entries(&target) {
-            if is_external_readonly && managed_ids.contains(&id) {
+        // Any read-only target (`!takeover_supported`, including read-only plugin configs and
+        // external read-only sources) cannot be removed from disk upon adoption, so hide entries
+        // that are already adopted into Flock's managed MCP library.
+        let is_readonly = !target.takeover_supported;
+        for (id, transport) in scan_target_entries(paths, &target) {
+            if is_readonly && managed_ids.contains(&id) {
                 continue;
             }
             let lock_reason = is_locked_asset_id(&id).map(str::to_string);
@@ -683,6 +706,7 @@ fn restore_json_array_item_bytes(
 }
 
 fn read_raw_mcp_for_target(
+    paths: &AssetPaths,
     target: &McpScanTarget,
     server_id: &str,
 ) -> Result<Option<(McpTransport, StashedMcpPayload, Vec<u8>, Vec<u8>)>> {
@@ -690,7 +714,7 @@ fn read_raw_mcp_for_target(
         return Ok(None);
     }
     if !target.takeover_supported {
-        let matched = scan_target_entries(target)
+        let matched = scan_target_entries(paths, target)
             .into_iter()
             .find(|(id, _)| id == server_id)
             .map(|(_, t)| t);
@@ -870,20 +894,35 @@ pub fn adopt_mcp(paths: &AssetPaths, req: AdoptMcpRequest) -> Result<AssetMutati
         Vec::new();
     for target in &targets {
         if let Some((transport, payload, orig_bytes, unpatched_bytes)) =
-            read_raw_mcp_for_target(target, &server_id)?
+            read_raw_mcp_for_target(paths, target, &server_id)?
         {
             found.push((target, transport, payload, orig_bytes, unpatched_bytes));
         }
     }
 
+    let wanted_path = req
+        .source_config_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let chosen = found
         .iter()
-        .find(|(t, ..)| t.harness == req.source_harness)
+        .find(|(t, ..)| {
+            t.harness == req.source_harness
+                && wanted_path.is_none_or(|p| paths_match(&t.config_path, p))
+        })
         .ok_or_else(|| {
-            FlockError::NotFound(format!(
-                "MCP `{server_id}` was not found in source harness `{}`",
-                req.source_harness
-            ))
+            if let Some(p) = wanted_path {
+                FlockError::NotFound(format!(
+                    "MCP `{server_id}` was not found in source harness `{}` at `{p}`",
+                    req.source_harness
+                ))
+            } else {
+                FlockError::NotFound(format!(
+                    "MCP `{server_id}` was not found in source harness `{}`",
+                    req.source_harness
+                ))
+            }
         })?;
     let canonical_transport = chosen.1.clone();
 
@@ -1016,13 +1055,20 @@ pub fn rollback_mcp(paths: &AssetPaths, req: RollbackMcpRequest) -> Result<Asset
     }
     let mut stash = load_assets_stash(paths)?;
     let mut matching_indices = Vec::new();
+    let wanted_path = req
+        .source_config_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     for (idx, entry) in stash.mcp.iter().enumerate() {
         let match_server = req
             .server_id
             .as_ref()
             .is_none_or(|sid| sid == &entry.server_id);
         let match_harness = req.harness.as_ref().is_none_or(|h| h == &entry.harness);
-        if match_server && match_harness {
+        let match_path =
+            wanted_path.is_none_or(|p| paths_match(Path::new(&entry.config_path), p));
+        if match_server && match_harness && match_path {
             matching_indices.push(idx);
         }
     }

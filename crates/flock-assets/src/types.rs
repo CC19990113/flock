@@ -380,6 +380,8 @@ pub struct AdoptMcpRequest {
     pub server_id: String,
     pub source_harness: String,
     #[serde(default)]
+    pub source_config_path: Option<String>,
+    #[serde(default)]
     pub enabled_peers: BTreeSet<String>,
     #[serde(default)]
     pub take_over_harnesses: Vec<String>,
@@ -394,6 +396,8 @@ pub struct RollbackMcpRequest {
     #[serde(default)]
     pub harness: Option<String>,
     #[serde(default)]
+    pub source_config_path: Option<String>,
+    #[serde(default)]
     pub dry_run: bool,
 }
 
@@ -401,6 +405,8 @@ pub struct RollbackMcpRequest {
 pub struct AdoptSkillRequest {
     pub skill_id: String,
     pub source_harness: String,
+    #[serde(default)]
+    pub source_target_path: Option<String>,
     #[serde(default)]
     pub enabled_peers: BTreeSet<String>,
     #[serde(default)]
@@ -415,6 +421,8 @@ pub struct RollbackSkillRequest {
     pub skill_id: Option<String>,
     #[serde(default)]
     pub harness: Option<String>,
+    #[serde(default)]
+    pub source_target_path: Option<String>,
     #[serde(default)]
     pub dry_run: bool,
 }
