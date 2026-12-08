@@ -1,14 +1,19 @@
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use flock_adapter_antigravity::{
+    AntigravityHookLsEnv, AntigravityHookPayload, AntigravityHookRequest, AntigravityHookResponse,
+    AntigravityInstallerAdapter, RegisterAntigravityEnvRequest, WaitInboxResponse,
+};
 use flock_core::{
     flock_addr, flock_base_url, flock_home, launchd_plist_path, load_or_create_auth_token,
-    lock_path, logs_dir, pid_path, read_auth_token, HarnessTarget, RegisterAntigravityEnvRequest,
-    SendMessageRequest, SessionStrategy, TargetRoute,
+    lock_path, logs_dir, pid_path, read_auth_token, HarnessTarget, SendMessageRequest,
+    SessionStrategy, TargetRoute,
 };
+use flock_installer::{InstallerAdapterRegistry, InstallerPaths};
 use flock_store::FlockStore;
 use serde_json::{json, Value};
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -262,6 +267,12 @@ enum AgyAction {
         csrf_token: String,
         #[arg(long, env = "ANTIGRAVITY_PROJECT_ID")]
         project_id: Option<String>,
+    },
+    /// Handle an Antigravity lifecycle hook event (SessionStart, PreInvocation, Stop); strictly fail-open
+    Hook {
+        /// Hook event name (SessionStart, PreInvocation, Stop); inferred from stdin JSON if omitted
+        #[arg(long)]
+        event: Option<String>,
     },
 }
 
@@ -553,16 +564,139 @@ fn build_http_client() -> Result<reqwest::Client> {
         .build()?)
 }
 
+fn build_installer_registry() -> InstallerAdapterRegistry {
+    let mut registry = InstallerAdapterRegistry::with_builtins();
+    registry.register(Box::new(AntigravityInstallerAdapter::new()));
+    registry
+}
+
+fn build_hook_request(
+    event_flag: Option<&str>,
+    raw_stdin: &str,
+    env_conv_id: Option<String>,
+    env_ls_address: Option<String>,
+    env_csrf_token: Option<String>,
+    env_project_id: Option<String>,
+) -> AntigravityHookRequest {
+    let mut payload = serde_json::from_str::<AntigravityHookPayload>(raw_stdin).unwrap_or_default();
+    if payload
+        .conversation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none()
+    {
+        payload.conversation_id = env_conv_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+    }
+
+    let event = event_flag
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            payload
+                .hook_event_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+
+    let ls_env = match (
+        env_ls_address
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        env_csrf_token
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+    ) {
+        (Some(ls_address), Some(csrf_token)) => Some(AntigravityHookLsEnv {
+            ls_address,
+            csrf_token,
+            project_id: env_project_id
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+        }),
+        _ => None,
+    };
+
+    AntigravityHookRequest {
+        event,
+        payload,
+        ls_env,
+    }
+}
+
+fn build_hook_request_from_stdin_and_env(
+    event_flag: Option<&str>,
+    raw_stdin: &str,
+) -> AntigravityHookRequest {
+    build_hook_request(
+        event_flag,
+        raw_stdin,
+        std::env::var("ANTIGRAVITY_CONVERSATION_ID").ok(),
+        std::env::var("ANTIGRAVITY_LS_ADDRESS").ok(),
+        std::env::var("ANTIGRAVITY_CSRF_TOKEN").ok(),
+        std::env::var("ANTIGRAVITY_PROJECT_ID").ok(),
+    )
+}
+
+/// Executes `flock agy hook` strictly fail-open: never returns an error and always prints a valid
+/// JSON object (`{}` or `{"decision":"continue","reason":"..."}`) to stdout.
+async fn run_agy_hook_fail_open(base_url: &str, event: Option<&str>, raw_stdin: &str) -> String {
+    let req = build_hook_request_from_stdin_and_env(event, raw_stdin);
+    let mut headers = reqwest::header::HeaderMap::new();
+    if let Some(token) = resolve_cli_auth_token() {
+        if let Ok(val) = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}")) {
+            headers.insert(reqwest::header::AUTHORIZATION, val);
+        }
+    }
+
+    let Ok(client) = reqwest::Client::builder()
+        .default_headers(headers)
+        .timeout(Duration::from_millis(1500))
+        .build()
+    else {
+        return "{}".to_string();
+    };
+
+    let url = format!("{base_url}/api/v1/adapters/antigravity/hook");
+    let resp = match client.post(&url).json(&req).send().await {
+        Ok(r) if r.status().is_success() => r
+            .json::<AntigravityHookResponse>()
+            .await
+            .unwrap_or_else(|_| AntigravityHookResponse::empty()),
+        _ => AntigravityHookResponse::empty(),
+    };
+
+    serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    init_logging(matches!(cli.command, Commands::Daemon { .. }));
-
     let base_url = cli
         .url
         .as_deref()
         .map(|u| u.trim_end_matches('/').to_string())
         .unwrap_or_else(flock_base_url);
+
+    // Strictly fail-open fast path for Antigravity lifecycle hooks: never pollute stdout or exit non-zero.
+    if let Commands::Agy {
+        action: AgyAction::Hook { event },
+    } = cli.command
+    {
+        let mut raw_stdin = String::new();
+        let _ = std::io::stdin().read_to_string(&mut raw_stdin);
+        let out = run_agy_hook_fail_open(&base_url, event.as_deref(), &raw_stdin).await;
+        println!("{out}");
+        return Ok(());
+    }
+
+    init_logging(matches!(cli.command, Commands::Daemon { .. }));
     let client = build_http_client()?;
 
     match cli.command {
@@ -594,7 +728,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Commands::Detect => {
-            let detections = flock_installer::detect()?;
+            let detections = build_installer_registry().detect_all(&InstallerPaths::from_env())?;
             let v = serde_json::to_value(&detections)?;
             print_output(&v, cli.json, |_| {
                 for d in &detections {
@@ -613,7 +747,11 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Commands::Apply { target, dry_run } => {
-            let res = flock_installer::apply(target.into(), dry_run)?;
+            let res = build_installer_registry().apply_target(
+                &InstallerPaths::from_env(),
+                target.into(),
+                dry_run,
+            )?;
             let v = serde_json::to_value(&res)?;
             print_output(&v, cli.json, |_| {
                 println!(
@@ -631,7 +769,11 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Commands::Rollback { target, dry_run } => {
-            let res = flock_installer::rollback(target.into(), dry_run)?;
+            let res = build_installer_registry().rollback_target(
+                &InstallerPaths::from_env(),
+                target.into(),
+                dry_run,
+            )?;
             let v = serde_json::to_value(&res)?;
             print_output(&v, cli.json, |_| {
                 println!(
@@ -646,7 +788,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Commands::Doctor => {
-            let report = flock_installer::doctor()?;
+            let report = build_installer_registry().doctor(&InstallerPaths::from_env())?;
             let daemon_ok = client
                 .get(format!("{base_url}/healthz"))
                 .timeout(Duration::from_secs(2))
@@ -884,29 +1026,33 @@ async fn main() -> Result<()> {
                 });
                 Ok(())
             }
+            AgyAction::Hook { .. } => unreachable!("handled in fail-open fast path"),
         },
         Commands::WaitInbox {
-            peer: _,
+            peer,
             session,
             timeout,
         } => {
+            let normalized_peer = peer.trim().to_ascii_lowercase();
+            anyhow::ensure!(
+                normalized_peer == "antigravity",
+                "wait-inbox is only supported for peer 'antigravity' (got '{peer}')"
+            );
             let url = format!(
                 "{base_url}/api/v1/adapters/antigravity/wait-inbox?session={}&timeout_secs={timeout}",
                 urlencoding_simple(&session)
             );
             let v: Value = get_json(&client, &url).await?;
-            print_output(&v, cli.json, |val| {
-                let msgs = val["messages"].as_array().cloned().unwrap_or_default();
-                if msgs.is_empty() {
-                    println!("No messages received (timed_out={})", val["timed_out"]);
+            let parsed: WaitInboxResponse =
+                serde_json::from_value(v.clone()).context("invalid wait-inbox response payload")?;
+            print_output(&v, cli.json, |_| {
+                if parsed.messages.is_empty() {
+                    println!("No messages received (timed_out={})", parsed.timed_out);
                 } else {
-                    for m in msgs {
+                    for m in &parsed.messages {
                         println!(
                             "[room:{}] @{} ({}): {}",
-                            m["room_id"].as_str().unwrap_or(""),
-                            m["from_peer"].as_str().unwrap_or(""),
-                            m["id"].as_str().unwrap_or(""),
-                            m["content"].as_str().unwrap_or("")
+                            m.room_id, m.from_peer, m.id, m.content
                         );
                     }
                 }
@@ -2241,5 +2387,61 @@ mod tests {
         );
         assert!(compute_toggled_peers(&current, "codex", false, false).is_err());
         assert!(compute_toggled_peers(&current, "codex", true, true).is_err());
+    }
+
+    #[test]
+    fn cli_agy_hook_parses_event_and_builds_request_leniently() {
+        let parsed = Cli::try_parse_from(["flock", "agy", "hook", "--event", "Stop"]).unwrap();
+        match parsed.command {
+            Commands::Agy {
+                action: AgyAction::Hook { event },
+            } => assert_eq!(event.as_deref(), Some("Stop")),
+            _ => panic!("expected Commands::Agy Hook"),
+        }
+
+        // Invalid stdin JSON must not panic or error
+        let req = build_hook_request(Some("Stop"), "{not valid json", None, None, None, None);
+        assert_eq!(req.event, "Stop");
+        assert_eq!(req.payload.conversation_id, None);
+        assert!(req.ls_env.is_none());
+
+        // Inferred event from camelCase stdin JSON when --event omitted, plus LS env capture
+        let req2 = build_hook_request(
+            None,
+            r#"{"hookEventName":"SessionStart","conversationId":"conv-1","cwd":"/tmp/ws"}"#,
+            None,
+            Some("127.0.0.1:49999".to_string()),
+            Some("secret-csrf".to_string()),
+            Some("proj-1".to_string()),
+        );
+        assert_eq!(req2.event, "SessionStart");
+        assert_eq!(req2.payload.conversation_id.as_deref(), Some("conv-1"));
+        assert_eq!(req2.payload.cwd.as_deref(), Some("/tmp/ws"));
+        let ls = req2.ls_env.expect("ls_env should be captured");
+        assert_eq!(ls.ls_address, "127.0.0.1:49999");
+        assert_eq!(ls.project_id.as_deref(), Some("proj-1"));
+    }
+
+    #[tokio::test]
+    async fn agy_hook_fail_open_returns_empty_json_when_daemon_unreachable() {
+        // Bind and immediately drop a TCP listener to obtain a guaranteed closed localhost port
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let out = run_agy_hook_fail_open(
+            &format!("http://127.0.0.1:{port}"),
+            Some("Stop"),
+            r#"{"conversationId":"conv-offline","fullyIdle":true}"#,
+        )
+        .await;
+        assert_eq!(out, "{}");
+    }
+
+    #[test]
+    fn installer_registry_uses_antigravity_adapter() {
+        let reg = build_installer_registry();
+        assert!(reg.get_by_id("antigravity").is_some());
+        assert_eq!(reg.all().len(), flock_installer::HARNESS_REGISTRY.len());
     }
 }

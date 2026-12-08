@@ -607,6 +607,7 @@ version = "0.1.5"
 dependencies = [
  "anyhow",
  "clap",
+ "flock-adapter-antigravity",
  "flock-core",
  "flock-hub",
  "flock-installer",
@@ -642,6 +643,7 @@ dependencies = [
  "async-trait",
  "axum",
  "chrono",
+ "flock-adapter-antigravity",
  "flock-assets",
  "flock-core",
  "flock-installer",
