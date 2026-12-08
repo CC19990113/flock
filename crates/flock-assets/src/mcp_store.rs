@@ -540,6 +540,72 @@ fn restore_toml_table_bytes(
     Ok(proposed)
 }
 
+fn remove_json_array_item_bytes(
+    orig_bytes: &[u8],
+    array_key: &str,
+    index: usize,
+) -> Result<Vec<u8>> {
+    let mut val: JsonValue = serde_json::from_slice(orig_bytes).map_err(|e| {
+        FlockError::InvalidRequest(format!("invalid JSON config for array removal: {e}"))
+    })?;
+    let arr = val
+        .as_object_mut()
+        .and_then(|o| o.get_mut(array_key))
+        .and_then(JsonValue::as_array_mut)
+        .ok_or_else(|| {
+            FlockError::InvalidRequest(format!("JSON config missing array key `{array_key}`"))
+        })?;
+    if index >= arr.len() {
+        return Err(FlockError::InvalidRequest(format!(
+            "array index {index} out of bounds for `{array_key}`"
+        )));
+    }
+    arr.remove(index);
+    let mut out = serde_json::to_vec_pretty(&val)?;
+    out.push(b'\n');
+    Ok(out)
+}
+
+fn restore_json_array_item_bytes(
+    current_bytes: &[u8],
+    array_key: &str,
+    match_field: &str,
+    match_value: &str,
+    index: usize,
+    value: JsonValue,
+) -> Result<Vec<u8>> {
+    let mut val: JsonValue = if current_bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        JsonValue::Object(serde_json::Map::new())
+    } else {
+        serde_json::from_slice(current_bytes).map_err(|e| {
+            FlockError::InvalidRequest(format!("invalid JSON config for array restore: {e}"))
+        })?
+    };
+    let root = val.as_object_mut().ok_or_else(|| {
+        FlockError::InvalidRequest("expected JSON root object for array restore".to_string())
+    })?;
+    let slot = root
+        .entry(array_key.to_string())
+        .or_insert_with(|| JsonValue::Array(Vec::new()));
+    let arr = slot.as_array_mut().ok_or_else(|| {
+        FlockError::InvalidRequest(format!("JSON key `{array_key}` is not an array"))
+    })?;
+    let already_present = arr.iter().any(|item| {
+        item.as_object()
+            .and_then(|o| o.get(match_field))
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            == Some(match_value)
+    });
+    if !already_present {
+        let pos = index.min(arr.len());
+        arr.insert(pos, value);
+    }
+    let mut out = serde_json::to_vec_pretty(&val)?;
+    out.push(b'\n');
+    Ok(out)
+}
+
 fn read_raw_mcp_for_target(
     target: &McpScanTarget,
     server_id: &str,
@@ -598,7 +664,90 @@ fn read_raw_mcp_for_target(
                 unpatched,
             )))
         }
-        McpConfigFormat::AutoJson => Ok(None),
+        McpConfigFormat::AutoJson => {
+            let Ok(val) = serde_json::from_slice::<JsonValue>(&orig_bytes) else {
+                return Ok(None);
+            };
+            let Some(root) = val.as_object() else {
+                return Ok(None);
+            };
+            for key in ["mcpServers", "servers", "mcp"] {
+                let Some(container) = root.get(key) else {
+                    continue;
+                };
+                if let Some(obj) = container.as_object() {
+                    if let Some(entry) = obj.get(server_id) {
+                        if let Some(transport) =
+                            parse_json_mcp_entry(entry, McpConfigFormat::AutoJson)
+                        {
+                            let key_path = vec![key.to_string(), server_id.to_string()];
+                            let key_refs = [key, server_id];
+                            let (unpatched, _) =
+                                build_unpatched_json_bytes(&orig_bytes, &key_refs, false)?;
+                            return Ok(Some((
+                                transport,
+                                StashedMcpPayload::Json {
+                                    key_path,
+                                    value: entry.clone(),
+                                },
+                                orig_bytes,
+                                unpatched,
+                            )));
+                        }
+                    }
+                } else if let Some(arr) = container.as_array() {
+                    for (idx, entry) in arr.iter().enumerate() {
+                        let Some(obj) = entry.as_object() else {
+                            continue;
+                        };
+                        let matched_field = if obj
+                            .get("id")
+                            .and_then(JsonValue::as_str)
+                            .map(str::trim)
+                            == Some(server_id)
+                        {
+                            Some("id")
+                        } else if obj
+                            .get("name")
+                            .and_then(JsonValue::as_str)
+                            .map(str::trim)
+                            == Some(server_id)
+                        {
+                            Some("name")
+                        } else {
+                            None
+                        };
+                        let Some(match_field) = matched_field else {
+                            continue;
+                        };
+                        let inner = obj
+                            .get("config")
+                            .or_else(|| obj.get("transport"))
+                            .filter(|v| v.is_object())
+                            .unwrap_or(entry);
+                        let Some(transport) =
+                            parse_json_mcp_entry(inner, McpConfigFormat::AutoJson)
+                        else {
+                            continue;
+                        };
+                        let unpatched = remove_json_array_item_bytes(&orig_bytes, key, idx)?;
+                        return Ok(Some((
+                            transport,
+                            StashedMcpPayload::JsonArrayItem {
+                                array_key: key.to_string(),
+                                match_field: match_field.to_string(),
+                                match_value: server_id.to_string(),
+                                index: idx,
+                                value: entry.clone(),
+                            },
+                            orig_bytes,
+                            unpatched,
+                        )));
+                    }
+                }
+            }
+            Ok(None)
+        }
         McpConfigFormat::TomlMcpServers => {
             let Ok(text) = std::str::from_utf8(&orig_bytes) else {
                 return Ok(None);
@@ -827,6 +976,20 @@ pub fn rollback_mcp(paths: &AssetPaths, req: RollbackMcpRequest) -> Result<Asset
                 let key_refs: Vec<&str> = key_path.iter().map(String::as_str).collect();
                 build_patched_json_bytes(&current_bytes, &key_refs, value.clone())?
             }
+            StashedMcpPayload::JsonArrayItem {
+                array_key,
+                match_field,
+                match_value,
+                index,
+                value,
+            } => restore_json_array_item_bytes(
+                &current_bytes,
+                array_key,
+                match_field,
+                match_value,
+                *index,
+                value.clone(),
+            )?,
             StashedMcpPayload::Toml {
                 table_path,
                 fragment,

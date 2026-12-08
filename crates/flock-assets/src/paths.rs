@@ -284,7 +284,7 @@ impl AssetPaths {
             }
         }
 
-        // Scan DSH mcp.json files if present (read-only)
+        // Scan DSH mcp.json files if present (reversible takeover supported)
         for dsh_mcp in [
             self.installer.dsh_home.join("mcp.json"),
             self.installer.dsh_profile_dir().join("mcp.json"),
@@ -295,8 +295,8 @@ impl AssetPaths {
                     config_path: dsh_mcp,
                     format: McpConfigFormat::JsonMcpServers,
                     root_key: "mcpServers".to_string(),
-                    takeover_supported: false,
-                    source_note: Some("DSH mcp.json (read-only)".to_string()),
+                    takeover_supported: true,
+                    source_note: Some("DSH mcp.json".to_string()),
                 });
             }
         }
@@ -306,7 +306,7 @@ impl AssetPaths {
             .map(|t| fs::canonicalize(&t.config_path).unwrap_or_else(|_| t.config_path.clone()))
             .collect();
 
-        // External read-only MCP config probes
+        // External MCP config probes (reversible takeover & exact rollback)
         for (harness_id, label, path) in self.builtin_external_mcp_probes() {
             if !path.is_file() {
                 continue;
@@ -320,12 +320,12 @@ impl AssetPaths {
                 config_path: path,
                 format: McpConfigFormat::AutoJson,
                 root_key: String::new(),
-                takeover_supported: false,
-                source_note: Some(format!("{label} (read-only)")),
+                takeover_supported: true,
+                source_note: Some(label.to_string()),
             });
         }
 
-        // User-added custom MCP scan sources (read-only)
+        // User-added custom MCP scan sources (reversible takeover & exact rollback)
         if let Ok(sources) = load_asset_sources(self) {
             for src in sources.mcp_sources {
                 let path = PathBuf::from(&src.path);
@@ -353,8 +353,8 @@ impl AssetPaths {
                     } else {
                         String::new()
                     },
-                    takeover_supported: false,
-                    source_note: Some(format!("{} (custom, read-only)", src.label)),
+                    takeover_supported: true,
+                    source_note: Some(format!("{} (custom)", src.label)),
                 });
             }
         }
@@ -441,7 +441,7 @@ impl AssetPaths {
             fs::canonicalize(self.skills_dir()).unwrap_or_else(|_| self.skills_dir());
         seen_dirs.insert(flock_skills_canon.clone());
 
-        // Built-in external skill locations (strictly read-only)
+        // Built-in external skill locations (reversible takeover & exact rollback; Flock never writes symlinks into these dirs)
         for (harness_id, label, dir) in self.builtin_external_skill_probes() {
             if !dir.is_dir() {
                 continue;
@@ -453,8 +453,8 @@ impl AssetPaths {
             targets.push(SkillScanTarget {
                 harness: harness_id.to_string(),
                 skills_dir: dir,
-                takeover_supported: false,
-                source_note: Some(format!("{label} (read-only)")),
+                takeover_supported: true,
+                source_note: Some(label.to_string()),
             });
         }
 
@@ -516,12 +516,12 @@ impl AssetPaths {
             targets.push(SkillScanTarget {
                 harness: "external:linked-lib".to_string(),
                 skills_dir: parent,
-                takeover_supported: false,
+                takeover_supported: true,
                 source_note: Some(display),
             });
         }
 
-        // User-added custom skill scan directories (read-only)
+        // User-added custom skill scan directories (reversible takeover & exact rollback)
         if let Ok(sources) = load_asset_sources(self) {
             for src in sources.skill_sources {
                 let dir = PathBuf::from(&src.path);
@@ -535,8 +535,8 @@ impl AssetPaths {
                 targets.push(SkillScanTarget {
                     harness: format!("custom:{}", src.id),
                     skills_dir: dir,
-                    takeover_supported: false,
-                    source_note: Some(format!("{} (custom, read-only)", src.label)),
+                    takeover_supported: true,
+                    source_note: Some(format!("{} (custom)", src.label)),
                 });
             }
         }

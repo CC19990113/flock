@@ -316,6 +316,13 @@ pub enum StashedMcpPayload {
         key_path: Vec<String>,
         value: serde_json::Value,
     },
+    JsonArrayItem {
+        array_key: String,
+        match_field: String,
+        match_value: String,
+        index: usize,
+        value: serde_json::Value,
+    },
     Toml {
         table_path: Vec<String>,
         fragment: String,

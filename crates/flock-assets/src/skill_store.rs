@@ -258,14 +258,14 @@ pub fn scan_unmanaged_skills(paths: &AssetPaths) -> Result<Vec<DiscoveredSkillGr
         .map(|l| l.skills.into_keys().collect())
         .unwrap_or_default();
     let mut grouped: BTreeMap<String, Vec<DiscoveredSkillInstance>> = BTreeMap::new();
-    let mut linked_canon_by_id: BTreeMap<String, BTreeSet<PathBuf>> = BTreeMap::new();
 
     for target in paths.skill_scan_targets() {
         if !target.skills_dir.is_dir() {
             continue;
         }
-        let is_external_readonly = !target.takeover_supported
-            && (target.harness.starts_with("external:") || target.harness.starts_with("custom:"));
+        let is_external_source =
+            target.harness.starts_with("external:") || target.harness.starts_with("custom:");
+        let is_external_readonly = !target.takeover_supported && is_external_source;
         let Ok(entries) = fs::read_dir(&target.skills_dir) else {
             continue;
         };
@@ -292,32 +292,12 @@ pub fn scan_unmanaged_skills(paths: &AssetPaths) -> Result<Vec<DiscoveredSkillGr
                 continue;
             }
 
-            if is_external_readonly && path.is_dir() && !path.join("SKILL.md").is_file() {
+            if is_external_source && path.is_dir() && !path.join("SKILL.md").is_file() {
                 continue;
             }
 
             if is_external_readonly && managed_ids.contains(&id) {
                 continue;
-            }
-
-            let canon_entry = fs::canonicalize(&path).ok();
-            if !is_external_readonly && is_symlink {
-                if let Some(ref c) = canon_entry {
-                    linked_canon_by_id
-                        .entry(id.clone())
-                        .or_default()
-                        .insert(c.clone());
-                }
-            }
-            if target.harness == "external:linked-lib" {
-                if let Some(ref c) = canon_entry {
-                    if linked_canon_by_id
-                        .get(&id)
-                        .is_some_and(|set| set.contains(c))
-                    {
-                        continue;
-                    }
-                }
             }
 
             let lock_reason = is_locked_asset_id(&id).map(str::to_string);
@@ -428,6 +408,29 @@ fn reconcile_skill_links(
     Ok(())
 }
 
+fn safe_backup_subdir(harness: &str, skills_dir: &Path, has_source_note: bool) -> String {
+    let sanitized: String = harness
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if has_source_note || harness.contains(':') {
+        let mut hash: u32 = 0x811c9dc5;
+        for &b in skills_dir.to_string_lossy().as_bytes() {
+            hash ^= b as u32;
+            hash = hash.wrapping_mul(0x01000193);
+        }
+        format!("{sanitized}-{hash:08x}")
+    } else {
+        sanitized
+    }
+}
+
 pub fn adopt_skill(paths: &AssetPaths, req: AdoptSkillRequest) -> Result<AssetMutationResult> {
     let skill_id = validate_asset_id(&req.skill_id)?;
     if let Some(reason) = is_locked_asset_id(&skill_id) {
@@ -512,17 +515,29 @@ pub fn adopt_skill(paths: &AssetPaths, req: AdoptSkillRequest) -> Result<AssetMu
         if points_into_dir(candidate, &paths.skills_dir()) {
             continue;
         }
+        let is_native = crate::types::ALL_ASSET_PEERS.contains(&target.harness.as_str());
         let summary = if *is_link {
+            let link_desc = link_target
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "unknown".to_string());
+            if is_native {
+                format!(
+                    "Record original symlink target ({link_desc}) and replace link with Flock symlink (external target untouched)"
+                )
+            } else {
+                format!(
+                    "Record original symlink target ({link_desc}) and remove external symlink (reversible via rollback)"
+                )
+            }
+        } else if is_native {
             format!(
-                "Record original symlink target ({}) and replace link with Flock symlink (external target untouched)",
-                link_target
-                    .as_ref()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "unknown".to_string())
+                "Back up {} physical directory to skill-backups and replace with Flock symlink",
+                target.harness
             )
         } else {
             format!(
-                "Back up {} physical directory to skill-backups and replace with Flock symlink",
+                "Back up {} directory to skill-backups and remove external copy (reversible via rollback)",
                 target.harness
             )
         };
@@ -577,11 +592,11 @@ pub fn adopt_skill(paths: &AssetPaths, req: AdoptSkillRequest) -> Result<AssetMu
                 original_target: orig_target,
             }
         } else {
-            let backup_subdir = if target.source_note.is_some() {
-                format!("{}-migrated", target.harness)
-            } else {
-                target.harness.clone()
-            };
+            let backup_subdir = safe_backup_subdir(
+                &target.harness,
+                &target.skills_dir,
+                target.source_note.is_some(),
+            );
             let backup_dir = paths
                 .skill_backups_dir()
                 .join(&skill_id)
@@ -932,6 +947,13 @@ pub fn rollback_skill(
             message: "No stashed Skill takeover entries matched rollback filter".to_string(),
         });
     }
+
+    // Restore PhysicalDir backups before ExternalSymlink entries so symlink targets exist first.
+    matching_indices.sort_by_key(|&idx| match stash.skills[idx].original_state {
+        OriginalSkillState::PhysicalDir { .. } => 0u8,
+        OriginalSkillState::ExternalSymlink { .. } => 1u8,
+        OriginalSkillState::DidNotExist => 2u8,
+    });
 
     let mut actions = Vec::new();
     for &idx in &matching_indices {

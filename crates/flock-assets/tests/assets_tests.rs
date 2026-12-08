@@ -530,7 +530,7 @@ fn antigravity_migrated_settings_skill_adopt_toggle_and_rollback() {
 }
 
 #[test]
-fn universal_external_discovery_and_custom_sources_read_only() {
+fn universal_external_discovery_takeover_and_exact_rollback() {
     let sb = Sandbox::new();
     let home = &sb.paths.installer.home_dir;
 
@@ -549,38 +549,80 @@ fn universal_external_discovery_and_custom_sources_read_only() {
   "mcp": [
     { "name": "ext-stdio", "transport": "stdio", "command": "uvx", "args": ["demo"], "env": { "SECRET_TOKEN": "s1" } },
     { "name": "ext-http", "url": "http://127.0.0.1:9999/mcp" }
-  ]
+  ],
+  "keepMe": true
 }"#;
     fs::write(&magpie_lib, magpie_raw).unwrap();
 
     let mcps = scan_unmanaged_mcps(&sb.paths).unwrap();
     let c_only = mcps.iter().find(|g| g.id == "cursor-only").unwrap();
     assert_eq!(c_only.instances[0].harness, "external:cursor");
-    assert!(!c_only.instances[0].takeover_supported);
+    assert!(c_only.instances[0].takeover_supported);
 
     let ext_stdio = mcps.iter().find(|g| g.id == "ext-stdio").unwrap();
     assert_eq!(ext_stdio.instances[0].harness, "external:magpie");
+    assert!(ext_stdio.instances[0].takeover_supported);
     assert!(mcps.iter().any(|g| g.id == "ext-http"));
 
-    // Adopt ext-stdio from external:magpie -> leaves external file untouched & hides from discovered
+    // Adopt ext-stdio and take over external:magpie -> removes array element cleanly & rolls back verbatim
     let res = adopt_mcp(
         &sb.paths,
         AdoptMcpRequest {
             server_id: "ext-stdio".into(),
             source_harness: "external:magpie".into(),
             enabled_peers: ["claude".to_string()].into_iter().collect(),
-            take_over_harnesses: Vec::new(),
+            take_over_harnesses: vec!["external:magpie".to_string()],
             dry_run: false,
         },
     )
     .unwrap();
     assert!(!res.dry_run);
-    assert_eq!(fs::read_to_string(&magpie_lib).unwrap(), magpie_raw);
+    let magpie_after = fs::read_to_string(&magpie_lib).unwrap();
+    assert!(!magpie_after.contains("ext-stdio"));
+    assert!(magpie_after.contains("ext-http"));
+    assert!(magpie_after.contains("\"keepMe\": true"));
     assert!(load_mcp_library(&sb.paths).unwrap().servers.contains_key("ext-stdio"));
     let mcps_after = scan_unmanaged_mcps(&sb.paths).unwrap();
     assert!(!mcps_after.iter().any(|g| g.id == "ext-stdio"));
 
-    // 2. Vendor-agnostic external symlink library inference discovers unlinked sibling skill
+    rollback_mcp(
+        &sb.paths,
+        RollbackMcpRequest {
+            server_id: Some("ext-stdio".into()),
+            harness: Some("external:magpie".into()),
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    let magpie_restored = fs::read_to_string(&magpie_lib).unwrap();
+    assert!(magpie_restored.contains("ext-stdio"));
+    assert!(magpie_restored.contains("\"SECRET_TOKEN\": \"s1\""));
+
+    // Adopt cursor-only from external:cursor + exact rollback
+    adopt_mcp(
+        &sb.paths,
+        AdoptMcpRequest {
+            server_id: "cursor-only".into(),
+            source_harness: "external:cursor".into(),
+            enabled_peers: ["claude".to_string()].into_iter().collect(),
+            take_over_harnesses: vec!["external:cursor".to_string()],
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    assert!(!fs::read_to_string(&cursor_mcp).unwrap().contains("cursor-only"));
+    rollback_mcp(
+        &sb.paths,
+        RollbackMcpRequest {
+            server_id: Some("cursor-only".into()),
+            harness: Some("external:cursor".into()),
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    assert!(fs::read_to_string(&cursor_mcp).unwrap().contains("cursor-only"));
+
+    // 2. Vendor-agnostic external symlink library inference discovers unlinked sibling & supports full takeover/rollback
     let ext_lib = sb._tmp.path().join("third-party-skills");
     fs::create_dir_all(ext_lib.join("linked-one")).unwrap();
     fs::write(
@@ -602,13 +644,44 @@ fn universal_external_discovery_and_custom_sources_read_only() {
 
     let skills = scan_unmanaged_skills(&sb.paths).unwrap();
     let linked_group = skills.iter().find(|g| g.id == "linked-one").unwrap();
-    // Avoids noisy duplicate row for already-linked skill
-    assert_eq!(linked_group.instances.len(), 1);
-    assert_eq!(linked_group.instances[0].harness, "dsh");
+    assert!(linked_group.instances.iter().any(|i| i.harness == "dsh" && i.takeover_supported));
+    assert!(
+        linked_group
+            .instances
+            .iter()
+            .any(|i| i.harness == "external:linked-lib" && i.takeover_supported)
+    );
+
+    // Adopt linked-one taking over both dsh symlink and external:linked-lib physical dir, then rollback both
+    adopt_skill(
+        &sb.paths,
+        AdoptSkillRequest {
+            skill_id: "linked-one".into(),
+            source_harness: "external:linked-lib".into(),
+            enabled_peers: ["claude".to_string()].into_iter().collect(),
+            take_over_harnesses: Vec::new(),
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    assert!(!dsh_linked.exists());
+    assert!(!ext_lib.join("linked-one").exists());
+
+    rollback_skill(
+        &sb.paths,
+        RollbackSkillRequest {
+            skill_id: Some("linked-one".into()),
+            harness: None,
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    assert!(ext_lib.join("linked-one").join("SKILL.md").is_file());
+    assert!(fs::symlink_metadata(&dsh_linked).is_ok());
 
     let sibling_group = skills.iter().find(|g| g.id == "unlinked-sibling").unwrap();
     assert_eq!(sibling_group.instances[0].harness, "external:linked-lib");
-    assert!(!sibling_group.instances[0].takeover_supported);
+    assert!(sibling_group.instances[0].takeover_supported);
 
     adopt_skill(
         &sb.paths,
@@ -628,7 +701,7 @@ fn universal_external_discovery_and_custom_sources_read_only() {
             .any(|g| g.id == "unlinked-sibling")
     );
 
-    // 3. Custom scan source add/list/remove
+    // 3. Custom scan source add/list/scan/takeover/rollback/remove
     let custom_mcp_file = sb._tmp.path().join("custom-tool-mcp.json");
     fs::write(
         &custom_mcp_file,
@@ -646,6 +719,29 @@ fn universal_external_discovery_and_custom_sources_read_only() {
     assert!(listed.iter().any(|s| s.custom && s.id == added.id));
     let mcps_with_custom = scan_unmanaged_mcps(&sb.paths).unwrap();
     assert!(mcps_with_custom.iter().any(|g| g.id == "custom-srv"));
+
+    adopt_mcp(
+        &sb.paths,
+        AdoptMcpRequest {
+            server_id: "custom-srv".into(),
+            source_harness: format!("custom:{}", added.id),
+            enabled_peers: ["claude".to_string()].into_iter().collect(),
+            take_over_harnesses: Vec::new(),
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    assert!(!fs::read_to_string(&custom_mcp_file).unwrap().contains("custom-srv"));
+    rollback_mcp(
+        &sb.paths,
+        RollbackMcpRequest {
+            server_id: Some("custom-srv".into()),
+            harness: None,
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    assert!(fs::read_to_string(&custom_mcp_file).unwrap().contains("custom-srv"));
 
     assert!(remove_custom_source(&sb.paths, "mcp", &added.id).unwrap());
     let mcps_without_custom = scan_unmanaged_mcps(&sb.paths).unwrap();

@@ -1352,10 +1352,10 @@ const EN_MESSAGES: Messages = {
     externalSourcesBtn: "External Sources",
   },
   externalSources: {
-    modalTitleMcp: "External MCP Scan Sources (Read-Only)",
-    modalTitleSkill: "External Skill Scan Sources (Read-Only)",
+    modalTitleMcp: "External MCP Scan Sources",
+    modalTitleSkill: "External Skill Scan Sources",
     modalDesc:
-      "Auto-detected third-party managers plus your custom read-only paths. Flock never modifies external files.",
+      "Auto-detected third-party managers plus your custom paths. You can take them over into Flock with full backup and one-click rollback.",
     autoHeading: "Auto-Detected Sources",
     customHeading: "Custom Scan Sources",
     emptyAuto: "No extra external sources detected on disk.",
@@ -2130,10 +2130,10 @@ const ZH_MESSAGES: Messages = {
     externalSourcesBtn: "外部扫描源",
   },
   externalSources: {
-    modalTitleMcp: "外部 MCP 扫描源（只读发现）",
-    modalTitleSkill: "外部 Skill 扫描源（只读发现）",
+    modalTitleMcp: "外部 MCP 扫描源",
+    modalTitleSkill: "外部 Skill 扫描源",
     modalDesc:
-      "展示自动探测到的第三方工具来源及你手动添加的只读目录/配置。Flock 绝不修改这些外部文件。",
+      "自动探测到的第三方工具来源及你手动添加的目录/配置；接管前均会完整暂存备份，支持随时一键无损回滚。",
     autoHeading: "自动探测到的外部来源",
     customHeading: "自定义扫描源",
     emptyAuto: "当前未探测到额外的外部来源。",
