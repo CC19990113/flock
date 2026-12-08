@@ -3664,7 +3664,7 @@ async fn test_dispatch_preference_app_first_fallback_app_only_and_cli_only() {
     #[cfg(windows)]
     let agy_script = {
         let p = dir.path().join("mock-agy.cmd");
-        let content = "@echo off\r\necho {\"type\":\"result\",\"result\":\"AGY_CLI_OK\",\"conversation_id\":\"agy-cli-conv-1\"}\r\n";
+        let content = "@echo off\r\necho {\"type\":\"result\",\"status\":\"success\",\"response\":\"AGY_CLI_OK\",\"conversation_id\":\"agy-cli-conv-1\"}\r\n";
         std::fs::write(&p, content).unwrap();
         p
     };
@@ -3672,27 +3672,19 @@ async fn test_dispatch_preference_app_first_fallback_app_only_and_cli_only() {
     let agy_script = {
         use std::os::unix::fs::PermissionsExt;
         let p = dir.path().join("mock-agy.sh");
-        let content = "#!/bin/sh\necho '{\"type\":\"result\",\"result\":\"AGY_CLI_OK\",\"conversation_id\":\"agy-cli-conv-1\"}'\n";
+        let content = "#!/bin/sh\necho '{\"type\":\"result\",\"status\":\"success\",\"response\":\"AGY_CLI_OK\",\"conversation_id\":\"agy-cli-conv-1\"}'\n";
         std::fs::write(&p, content).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         p
     };
 
-    let mut overrides = std::collections::HashMap::new();
-    overrides.insert(flock_core::HarnessKind::Antigravity, agy_script);
-    let cli_runner = Arc::new(flock_hub::CliRunner::with_overrides(
-        overrides,
-        false,
-        Duration::from_secs(10),
-    ));
-    let sg_cfg = flock_sessiongraph::SessionGraphConfig::with_index_path(
-        dir.path().join("sessiongraph.db"),
+    let agy_layout = flock_adapter_antigravity::AntigravityLayout::from_roots(
+        dir.path().join("home"),
+        dir.path().join("gemini"),
     );
-    let state = HubState::with_sessiongraph_and_cli_runner(
-        store,
-        Arc::new(flock_sessiongraph::SessionGraphEngine::new(sg_cfg)),
-        cli_runner,
-    );
+    let agy_adapter = flock_adapter_antigravity::AntigravityRuntimeAdapter::with_layout(agy_layout)
+        .with_agy_binary(agy_script);
+    let state = HubState::with_antigravity_adapter(store, agy_adapter);
     let addr = start_hub_with_state(Arc::clone(&state)).await;
     let http = reqwest::Client::new();
 
@@ -3783,21 +3775,32 @@ async fn test_dispatch_preference_app_first_fallback_app_only_and_cli_only() {
         "AppOnly must not fall back to CLI when App is closed"
     );
 
-    // 3. CliOnly: even with an agy_inbox waiter active, peer remains online via CLI and routes to CLI.
-    let waiter_state = Arc::clone(&state);
+    // 3. CliOnly: even with an inbox waiter active, peer remains online via CLI and routes to CLI.
+    let waiter_adapter = state.antigravity_adapter();
     tokio::spawn(async move {
-        let _ = waiter_state
-            .agy_inbox
+        let _ = waiter_adapter
+            .inbox()
             .wait_for_messages("agy-app-waiter-1", 5_000)
             .await;
     });
     for _ in 0..20 {
-        if state.agy_inbox.has_waiter("agy-app-waiter-1").await {
+        if state
+            .antigravity_adapter()
+            .inbox()
+            .has_waiter("agy-app-waiter-1")
+            .await
+        {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(state.agy_inbox.has_waiter("agy-app-waiter-1").await);
+    assert!(
+        state
+            .antigravity_adapter()
+            .inbox()
+            .has_waiter("agy-app-waiter-1")
+            .await
+    );
     let mut cli_only_peer = agy_peer;
     cli_only_peer.permissions.dispatch_preference = flock_core::DispatchPreference::CliOnly;
     cli_only_peer.permissions.debounce_ms = 50;
@@ -4192,4 +4195,443 @@ async fn test_skills_rest_crud_and_peer_toggles() {
         .await
         .unwrap();
     assert_eq!(removed_src.status().as_u16(), 200);
+}
+
+#[tokio::test]
+async fn test_antigravity_hook_lifecycle_session_list_and_stop_continue() {
+    let (addr, state, _dir) = start_test_hub().await;
+    let mut agy = state.store.get_peer("antigravity").unwrap().unwrap();
+    agy.permissions.debounce_ms = 30;
+    state.store.upsert_peer(&agy).unwrap();
+
+    let http = reqwest::Client::new();
+    let hook_url = format!("http://{addr}/api/v1/adapters/antigravity/hook");
+
+    // 1. SessionStart -> appears in list_sessions("antigravity") with real workspace_path
+    let start_resp: Value = http
+        .post(&hook_url)
+        .json(&json!({
+            "event": "SessionStart",
+            "payload": {
+                "hookEventName": "SessionStart",
+                "conversationId": "conv-hook-e2e",
+                "cwd": "/Users/dev/flock-repo"
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(start_resp, json!({}));
+
+    let sessions_resp: Value = http
+        .get(format!("http://{addr}/api/v1/peers/antigravity/sessions"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sessions = sessions_resp["sessions"].as_array().unwrap();
+    let sess = sessions
+        .iter()
+        .find(|s| s["session_id"] == "conv-hook-e2e")
+        .expect("SessionStart session must appear in peer sessions");
+    assert_eq!(sess["workspace_path"], "/Users/dev/flock-repo");
+    assert_eq!(sess["run_state"], "idle");
+
+    // 2. PreInvocation -> session transitions to Busy
+    let pre_resp: Value = http
+        .post(&hook_url)
+        .json(&json!({
+            "event": "PreInvocation",
+            "payload": {
+                "hookEventName": "PreInvocation",
+                "conversationId": "conv-hook-e2e"
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pre_resp, json!({}));
+
+    let sessions_busy: Value = http
+        .get(format!("http://{addr}/api/v1/peers/antigravity/sessions"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sess_busy = sessions_busy["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["session_id"] == "conv-hook-e2e")
+        .unwrap();
+    assert_eq!(sess_busy["run_state"], "busy");
+
+    // 3. Send a message while Busy -> stays pending (Busy-Aware Idle Delivery)
+    let send_resp: SendMessageResponse = http
+        .post(format!("http://{addr}/api/v1/messages"))
+        .json(&SendMessageRequest {
+            from_peer: Some("claude".to_string()),
+            from_session: Some("claude-sess-1".to_string()),
+            room_id: Some("room-hook-1".to_string()),
+            targets: vec![TargetRoute {
+                peer_id: "antigravity".to_string(),
+                session_strategy: SessionStrategy::Existing {
+                    session_id: "conv-hook-e2e".to_string(),
+                },
+            }],
+            content: "Please review PR #42".to_string(),
+            reply_to: None,
+            room_title: None,
+            attachments: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let del_id = send_resp.deliveries[0].id.clone();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let pending_del = state.store.get_delivery(&del_id).unwrap().unwrap();
+    assert_ne!(pending_del.status, DeliveryStatus::Delivered);
+
+    // 4. Stop with continuationActive=true -> returns {} and does NOT drain pending message
+    let guarded_resp: Value = http
+        .post(&hook_url)
+        .json(&json!({
+            "event": "Stop",
+            "payload": {
+                "hookEventName": "Stop",
+                "conversationId": "conv-hook-e2e",
+                "fullyIdle": false,
+                "continuationActive": true
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(guarded_resp, json!({}));
+    assert_ne!(
+        state.store.get_delivery(&del_id).unwrap().unwrap().status,
+        DeliveryStatus::Delivered
+    );
+
+    // 5. Stop with continuationActive=false -> returns decision="continue", delivers cleanly
+    let continue_resp: Value = http
+        .post(&hook_url)
+        .json(&json!({
+            "event": "Stop",
+            "payload": {
+                "hookEventName": "Stop",
+                "conversationId": "conv-hook-e2e",
+                "fullyIdle": true,
+                "continuationActive": false
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(continue_resp["decision"], "continue");
+    let reason = continue_resp["reason"].as_str().unwrap();
+    assert!(reason.contains("Please review PR #42"), "reason={reason}");
+    assert!(reason.contains("room-hook-1"), "reason={reason}");
+
+    let delivered_del = state.store.get_delivery(&del_id).unwrap().unwrap();
+    assert_eq!(delivered_del.status, DeliveryStatus::Delivered);
+    assert_eq!(
+        delivered_del.target_session.as_deref(),
+        Some("conv-hook-e2e")
+    );
+
+    // 6. Follow-up Stop with no pending messages -> returns {} and marks Idle
+    let idle_resp: Value = http
+        .post(&hook_url)
+        .json(&json!({
+            "event": "Stop",
+            "payload": {
+                "hookEventName": "Stop",
+                "conversationId": "conv-hook-e2e",
+                "fullyIdle": true,
+                "continuationActive": false
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(idle_resp, json!({}));
+}
+
+#[tokio::test]
+async fn test_mcp_flock_wait_inbox_wakes_and_returns_formatted_payload() {
+    let (addr, state, _dir) = start_test_hub().await;
+    let mut agy = state.store.get_peer("antigravity").unwrap().unwrap();
+    agy.permissions.debounce_ms = 30;
+    state.store.upsert_peer(&agy).unwrap();
+
+    let http = reqwest::Client::new();
+    let mcp_url = format!("http://{addr}/mcp?peer=antigravity");
+
+    // Initialize MCP session
+    let init_resp = http
+        .post(&mcp_url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "agy-wait-test", "version": "0.2.0" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(init_resp.status().is_success());
+    let mcp_session = init_resp
+        .headers()
+        .get("mcp-session-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    let notif_resp = http
+        .post(&mcp_url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Mcp-Session-Id", &mcp_session)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(notif_resp.status().is_success());
+
+    // Check tools/list exposes flock_wait_inbox and 7-source flock_sessiongraph description
+    let list_http_resp = http
+        .post(&mcp_url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Mcp-Session-Id", &mcp_session)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": {}
+        }))
+        .send()
+        .await
+        .unwrap();
+    let list_resp = parse_mcp_json_or_sse(list_http_resp).await;
+    let tools = list_resp["result"]["tools"].as_array().unwrap();
+    assert!(
+        tools.iter().any(|t| t["name"] == "flock_wait_inbox"),
+        "flock_wait_inbox tool must be exposed via MCP"
+    );
+    let sg_tool = tools
+        .iter()
+        .find(|t| t["name"] == "flock_sessiongraph")
+        .unwrap();
+    let sg_desc = sg_tool["description"].as_str().unwrap();
+    for src in [
+        "dsh",
+        "codex",
+        "antigravity",
+        "claude",
+        "opencode",
+        "gemini",
+        "flock_rooms",
+    ] {
+        assert!(
+            sg_desc.contains(src),
+            "flock_sessiongraph description should list '{src}': {sg_desc}"
+        );
+    }
+
+    // Spawn native MCP flock_wait_inbox call in background
+    let wait_http = http.clone();
+    let wait_url = mcp_url.clone();
+    let wait_sid = mcp_session.clone();
+    let wait_task = tokio::spawn(async move {
+        let resp = wait_http
+            .post(&wait_url)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json, text/event-stream")
+            .header("Mcp-Session-Id", &wait_sid)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "flock_wait_inbox",
+                    "arguments": {
+                        "session_id": "conv-mcp-wait-1",
+                        "timeout_secs": 5
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        parse_mcp_json_or_sse(resp).await
+    });
+
+    // Wait for listener registration
+    for _ in 0..40 {
+        if state
+            .antigravity_adapter()
+            .inbox()
+            .has_waiter("conv-mcp-wait-1")
+            .await
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        state
+            .antigravity_adapter()
+            .inbox()
+            .has_waiter("conv-mcp-wait-1")
+            .await
+    );
+
+    // Send a Flock message targeting conv-mcp-wait-1
+    let sent: SendMessageResponse = http
+        .post(format!("http://{addr}/api/v1/messages"))
+        .json(&SendMessageRequest {
+            from_peer: Some("codex".to_string()),
+            from_session: Some("codex-thread-9".to_string()),
+            room_id: Some("room-mcp-wake".to_string()),
+            targets: vec![TargetRoute {
+                peer_id: "antigravity".to_string(),
+                session_strategy: SessionStrategy::Existing {
+                    session_id: "conv-mcp-wait-1".to_string(),
+                },
+            }],
+            content: "Wake up via MCP flock_wait_inbox!".to_string(),
+            reply_to: None,
+            room_title: None,
+            attachments: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let call_res = wait_task.await.unwrap();
+    let text = call_res["result"]["content"][0]["text"].as_str().unwrap();
+    let payload: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(payload["session_id"], "conv-mcp-wait-1");
+    assert_eq!(payload["timed_out"], false);
+    let msgs = payload["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0]["room_id"], "room-mcp-wake");
+    assert_eq!(msgs[0]["message_id"], sent.message_id);
+    assert_eq!(msgs[0]["from_peer"], "codex");
+    assert_eq!(msgs[0]["from_session"], "codex-thread-9");
+    assert_eq!(msgs[0]["content"], "Wake up via MCP flock_wait_inbox!");
+}
+
+#[tokio::test]
+async fn test_antigravity_existing_unlistened_does_not_falsely_mark_delivered() {
+    let (addr, state, _dir) = start_test_hub().await;
+    let mut agy = state.store.get_peer("antigravity").unwrap().unwrap();
+    agy.permissions.debounce_ms = 20;
+    agy.permissions.max_retries = 1;
+    agy.permissions.retry_backoff_ms = 20;
+    agy.permissions.dispatch_preference = flock_core::DispatchPreference::AppOnly;
+    state.store.upsert_peer(&agy).unwrap();
+
+    let http = reqwest::Client::new();
+
+    // Register session via SessionStart so peer is online and session is Idle,
+    // but NO wait-inbox listener and NO active PreInvocation turn exist.
+    let start_resp = http
+        .post(format!("http://{addr}/api/v1/adapters/antigravity/hook"))
+        .json(&json!({
+            "event": "SessionStart",
+            "payload": {
+                "conversationId": "conv-unlistened-1",
+                "cwd": "/tmp/ws"
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(start_resp.status().is_success());
+
+    let send_resp: SendMessageResponse = http
+        .post(format!("http://{addr}/api/v1/messages"))
+        .json(&SendMessageRequest {
+            from_peer: Some("human".to_string()),
+            from_session: None,
+            room_id: Some("room-unlistened".to_string()),
+            targets: vec![TargetRoute {
+                peer_id: "antigravity".to_string(),
+                session_strategy: SessionStrategy::Existing {
+                    session_id: "conv-unlistened-1".to_string(),
+                },
+            }],
+            content: "Are you listening?".to_string(),
+            reply_to: None,
+            room_title: None,
+            attachments: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let del_id = send_resp.deliveries[0].id.clone();
+
+    let mut final_del = None;
+    for _ in 0..40 {
+        let d = state.store.get_delivery(&del_id).unwrap().unwrap();
+        assert_ne!(
+            d.status,
+            DeliveryStatus::Delivered,
+            "unlistened Existing Antigravity session must NEVER falsely mark Delivered"
+        );
+        if d.status == DeliveryStatus::Failed {
+            final_del = Some(d);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let failed = final_del.expect("delivery should fail cleanly after retry budget exhausted");
+    assert_eq!(failed.status, DeliveryStatus::Failed);
+    let err = failed.last_error.unwrap_or_default();
+    assert!(
+        err.contains("No active wait-inbox listener"),
+        "expected actionable defer reason, got: {err}"
+    );
 }

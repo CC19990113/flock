@@ -246,6 +246,16 @@ pub struct ReportStatusParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct WaitInboxParams {
+    /// Optional Antigravity conversation/session ID to listen on. If omitted, uses the latest active Antigravity session.
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// Maximum seconds to wait for incoming messages (default 300, max 600).
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct McpListParams {
     /// Optional managed MCP server ID to filter or inspect.
     #[serde(default)]
@@ -454,7 +464,7 @@ impl FlockMcpServer {
         }))
     }
 
-    #[tool(description = "Query or index the cross-harness SessionGraph (DSH, Codex, Antigravity, Claude, Flock rooms). Supports operations: search (default), session, event, trace, timeline, workspaces, status, touched, index.")]
+    #[tool(description = "Query or index the cross-harness SessionGraph (dsh, codex, antigravity, claude, opencode, gemini, flock_rooms). Supports operations: search (default), session, event, trace, timeline, workspaces, status, touched, index.")]
     pub async fn flock_sessiongraph(
         &self,
         Parameters(params): Parameters<SessionGraphParams>,
@@ -522,6 +532,55 @@ impl FlockMcpServer {
         json_result(res)
     }
 
+    #[tool(description = "Long-poll wait for incoming Flock messages addressed to an Antigravity conversation/session (designed for background MCP wakeup). Returns delivered messages with room_id, message_id, from_peer, from_session, and content.")]
+    pub async fn flock_wait_inbox(
+        &self,
+        Parameters(params): Parameters<WaitInboxParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let adapter = self.state.antigravity_adapter();
+        let session_id = match params
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(sid) => sid.to_string(),
+            None => resolve_latest_antigravity_session(&self.state, &adapter)
+                .await
+                .ok_or_else(|| {
+                    ErrorData::invalid_params(
+                        "session_id was omitted and no active Antigravity session is registered yet; pass session_id explicitly or wait for SessionStart hook",
+                        None,
+                    )
+                })?,
+        };
+        let timeout_secs = params.timeout_secs.unwrap_or(300).clamp(1, 600);
+        let resp = adapter
+            .wait_inbox(&session_id, timeout_secs)
+            .await
+            .map_err(map_flock_err)?;
+        let messages: Vec<Value> = resp
+            .messages
+            .iter()
+            .map(|m| {
+                json!({
+                    "room_id": m.room_id,
+                    "message_id": m.id,
+                    "from_peer": m.from_peer,
+                    "from_session": m.from_session,
+                    "content": m.content,
+                    "reply_to": m.reply_to,
+                    "created_at": m.created_at,
+                })
+            })
+            .collect();
+        json_result(json!({
+            "session_id": resp.session_id,
+            "timed_out": resp.timed_out,
+            "messages": messages,
+        }))
+    }
+
     #[tool(description = "List MCP servers and cached tool names/descriptions exposed to the calling harness through Flock's unified MCP gateway.")]
     pub async fn flock_mcp_list(
         &self,
@@ -581,6 +640,38 @@ impl FlockMcpServer {
 
 #[tool_handler(
     name = "flock",
-    instructions = "Flock multi-harness communication hub & unified MCP gateway. Use flock_roster, flock_list_sessions, flock_send, flock_room_history, flock_report_status, and flock_sessiongraph for multi-agent collaboration, and flock_mcp_list / flock_mcp_schema / flock_mcp_call to discover and call managed MCP tools."
+    instructions = "Flock multi-harness communication hub & unified MCP gateway. Use flock_roster, flock_list_sessions, flock_send, flock_room_history, flock_report_status, flock_wait_inbox, and flock_sessiongraph for multi-agent collaboration, and flock_mcp_list / flock_mcp_schema / flock_mcp_call to discover and call managed MCP tools."
 )]
 impl rmcp::ServerHandler for FlockMcpServer {}
+
+async fn resolve_latest_antigravity_session(
+    state: &HubState,
+    adapter: &flock_adapter_antigravity::AntigravityRuntimeAdapter,
+) -> Option<String> {
+    let mut live = adapter.registry().all_live_sessions().await;
+    if !live.is_empty() {
+        live.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
+        return Some(live.remove(0).session_id);
+    }
+    if let Some(entry) = adapter.registry().any_ls_entry().await {
+        return Some(entry.conversation_id);
+    }
+    if let Ok(mut stored) = state.store.list_sessions(Some("antigravity")) {
+        if !stored.is_empty() {
+            stored.sort_by(|a, b| {
+                b.updated_at
+                    .cmp(&a.updated_at)
+                    .then_with(|| a.session_id.cmp(&b.session_id))
+            });
+            if let Some(active) = stored.iter().find(|s| s.run_state != RunState::Offline) {
+                return Some(active.session_id.clone());
+            }
+            return Some(stored.remove(0).session_id);
+        }
+    }
+    None
+}
