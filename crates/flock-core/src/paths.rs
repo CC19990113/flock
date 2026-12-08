@@ -422,6 +422,102 @@ pub fn gemini_home() -> PathBuf {
     user_home_dir().join(".gemini")
 }
 
+fn lexical_normalize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            return canon_parent.join(name);
+        }
+    }
+    lexical_normalize_path(path)
+}
+
+fn normalized_cmp_key(path: &Path, case_insensitive: bool) -> String {
+    let norm = lexical_normalize_path(path);
+    let mut s = norm.to_string_lossy().replace('\\', "/");
+    while s.len() > 1 && s.ends_with('/') {
+        s.pop();
+    }
+    if case_insensitive {
+        s.to_ascii_lowercase()
+    } else {
+        s
+    }
+}
+
+fn is_forbidden_config_path_impl(
+    path: &Path,
+    home_dir: &Path,
+    gemini_home_dir: &Path,
+    case_insensitive: bool,
+) -> bool {
+    let forbidden_targets = [
+        home_dir.join(".gemini").join("config").join("config.json"),
+        gemini_home_dir.join("config").join("config.json"),
+    ];
+
+    let candidate_lex = normalized_cmp_key(path, case_insensitive);
+    let candidate_canon =
+        normalized_cmp_key(&canonicalize_best_effort(path), case_insensitive);
+
+    for target in &forbidden_targets {
+        let target_lex = normalized_cmp_key(target, case_insensitive);
+        if candidate_lex == target_lex || candidate_canon == target_lex {
+            return true;
+        }
+        let target_canon =
+            normalized_cmp_key(&canonicalize_best_effort(target), case_insensitive);
+        if candidate_lex == target_canon || candidate_canon == target_canon {
+            return true;
+        }
+    }
+    false
+}
+
+/// Hard Zero-Interference Redline check against explicit `(home_dir, gemini_home_dir)` roots.
+///
+/// Strictly rejects `<home_dir>/.gemini/config/config.json` and
+/// `<gemini_home_dir>/config/config.json` (normalized lexically + via canonicalized parent,
+/// case-insensitively on Windows and macOS).
+pub fn is_forbidden_config_path_with_roots(
+    path: &Path,
+    home_dir: &Path,
+    gemini_home_dir: &Path,
+) -> bool {
+    is_forbidden_config_path_impl(
+        path,
+        home_dir,
+        gemini_home_dir,
+        cfg!(any(windows, target_os = "macos")),
+    )
+}
+
+/// Hard Zero-Interference Redline: returns `true` if `path` resolves to
+/// `~/.gemini/config/config.json` or `$GEMINI_HOME/config/config.json`
+/// (normalized case-insensitively on Windows and macOS).
+pub fn is_forbidden_config_path(path: &Path) -> bool {
+    is_forbidden_config_path_with_roots(path, &user_home_dir(), &gemini_home())
+}
+
 /// Returns `$FLOCK_ADDR` or `127.0.0.1:47200`.
 pub fn flock_addr() -> String {
     std::env::var("FLOCK_ADDR")
@@ -758,5 +854,84 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_is_forbidden_config_path_redline() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let custom_gemini = tmp.path().join("custom-gemini");
+        std::fs::create_dir_all(home.join(".gemini").join("config")).unwrap();
+        std::fs::create_dir_all(custom_gemini.join("config")).unwrap();
+
+        let default_forbidden = home.join(".gemini").join("config").join("config.json");
+        let custom_forbidden = custom_gemini.join("config").join("config.json");
+        let allowed_mcp = home.join(".gemini").join("config").join("mcp_config.json");
+        let allowed_gemini_cli = home.join(".gemini").join("settings.json");
+
+        assert!(is_forbidden_config_path_with_roots(
+            &default_forbidden,
+            &home,
+            &custom_gemini
+        ));
+        assert!(is_forbidden_config_path_with_roots(
+            &custom_forbidden,
+            &home,
+            &custom_gemini
+        ));
+        // Traversal segments (`..` / `.`) must still be rejected
+        let traversed = home
+            .join(".gemini")
+            .join("config")
+            .join("plugins")
+            .join("..")
+            .join("config.json");
+        assert!(is_forbidden_config_path_with_roots(
+            &traversed,
+            &home,
+            &custom_gemini
+        ));
+
+        // Case-insensitive match (Windows/macOS mode)
+        let upper_case = home.join(".GEMINI").join("Config").join("CONFIG.JSON");
+        assert!(is_forbidden_config_path_impl(
+            &upper_case,
+            &home,
+            &custom_gemini,
+            true
+        ));
+
+        // Symlink pointing to forbidden config.json must also be rejected
+        #[cfg(unix)]
+        {
+            std::fs::write(&default_forbidden, b"{}").unwrap();
+            let sneaky_link = tmp.path().join("sneaky.json");
+            std::os::unix::fs::symlink(&default_forbidden, &sneaky_link).unwrap();
+            assert!(is_forbidden_config_path_with_roots(
+                &sneaky_link,
+                &home,
+                &custom_gemini
+            ));
+        }
+
+        // Allowed sibling files must pass
+        assert!(!is_forbidden_config_path_with_roots(
+            &allowed_mcp,
+            &home,
+            &custom_gemini
+        ));
+        assert!(!is_forbidden_config_path_with_roots(
+            &allowed_gemini_cli,
+            &home,
+            &custom_gemini
+        ));
+
+        // Env-backed helper matches current user_home_dir/.gemini/config/config.json
+        assert!(is_forbidden_config_path(
+            &user_home_dir()
+                .join(".gemini")
+                .join("config")
+                .join("config.json")
+        ));
     }
 }

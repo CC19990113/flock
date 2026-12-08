@@ -64,6 +64,8 @@ pub struct HarnessActionRequest {
 }
 
 /// Registered in-memory ONLY in flockd; never written to disk or logs.
+// TODO(wave2): move RegisterAntigravityEnvRequest & WaitInboxResponse into
+// `flock-adapter-antigravity` once `flock-hub` and `flock-cli` migrate to adapter-owned routes.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct RegisterAntigravityEnvRequest {
     pub conversation_id: String,
