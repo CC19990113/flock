@@ -5556,3 +5556,124 @@ async fn test_dsh_work_record_and_session_enrichment_use_dsh_session_scanner() {
         wr.steps
     );
 }
+
+#[tokio::test]
+async fn test_ws_send_rpc_cancel_cleans_pending_rpcs_and_stale_socket_frames_are_ignored() {
+    let (addr, state, _dir) = start_test_hub().await;
+
+    // 1. Connect socket #1 for `dsh`.
+    let (ws1, _) = connect_async(format!("ws://{addr}/ws/adapter/dsh"))
+        .await
+        .unwrap();
+    let (mut ws1_write, mut ws1_read) = ws1.split();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !state.ws_bus.is_connected("dsh").await {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let handle1 = state.ws_bus.get_handle("dsh").await.expect("handle1");
+
+    // Start an RPC that will never get a reply, wait until the frame reaches ws1, then drop/abort the future.
+    let state_rpc = Arc::clone(&state);
+    let rpc_task = tokio::spawn(async move {
+        state_rpc
+            .send_rpc(
+                "dsh",
+                "inject_prompt",
+                json!({ "session_id": "s-cancel", "text": "drop me" }),
+                Duration::from_secs(30),
+            )
+            .await
+    });
+
+    let frame = tokio::time::timeout(Duration::from_secs(2), ws1_read.next())
+        .await
+        .expect("expected RpcRequest frame")
+        .expect("stream open")
+        .expect("ws ok");
+    assert!(matches!(frame, WsMsg::Text(_)));
+    assert_eq!(
+        handle1.pending_rpcs.lock().unwrap().len(),
+        1,
+        "expected 1 in-flight pending RPC before cancellation"
+    );
+
+    rpc_task.abort();
+    let _ = rpc_task.await;
+    assert_eq!(
+        handle1.pending_rpcs.lock().unwrap().len(),
+        0,
+        "dropping send_rpc future mid-await must immediately remove rpc_id from pending_rpcs"
+    );
+
+    // 2. Open replacement socket #2 for `dsh` and publish its canonical SessionsSnapshot.
+    let (ws2, _) = connect_async(format!("ws://{addr}/ws/adapter/dsh"))
+        .await
+        .unwrap();
+    let (mut ws2_write, _ws2_read) = ws2.split();
+
+    let replace_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while state
+        .ws_bus
+        .get_handle("dsh")
+        .await
+        .is_none_or(|h| h.conn_id == handle1.conn_id)
+    {
+        assert!(tokio::time::Instant::now() < replace_deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let fresh_snap = WsAdapterMessage::SessionsSnapshot {
+        peer_id: "dsh".to_string(),
+        sessions: vec![SessionRef {
+            peer_id: "dsh".to_string(),
+            session_id: "fresh-sess-2".to_string(),
+            title: Some("Fresh Socket 2".to_string()),
+            workspace_path: Some("/work/fresh".to_string()),
+            run_state: RunState::Idle,
+            updated_at: now_unix_secs(),
+            summary: None,
+        }],
+    };
+    ws2_write
+        .send(WsMsg::Text(
+            serde_json::to_string(&fresh_snap).unwrap().into(),
+        ))
+        .await
+        .unwrap();
+
+    let snap_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while state.store.get_session("dsh", "fresh-sess-2").unwrap().is_none() {
+        assert!(tokio::time::Instant::now() < snap_deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Attempt to send a stale SessionsSnapshot over socket #1 (already replaced).
+    let stale_snap = WsAdapterMessage::SessionsSnapshot {
+        peer_id: "dsh".to_string(),
+        sessions: vec![SessionRef {
+            peer_id: "dsh".to_string(),
+            session_id: "stale-sess-1".to_string(),
+            title: Some("Stale Socket 1".to_string()),
+            workspace_path: Some("/work/stale".to_string()),
+            run_state: RunState::Idle,
+            updated_at: now_unix_secs(),
+            summary: None,
+        }],
+    };
+    let _ = ws1_write
+        .send(WsMsg::Text(
+            serde_json::to_string(&stale_snap).unwrap().into(),
+        ))
+        .await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let stored = state.store.list_sessions(Some("dsh")).unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(
+        stored[0].session_id, "fresh-sess-2",
+        "stale replaced socket SessionsSnapshot must be ignored"
+    );
+}

@@ -86,12 +86,58 @@ impl Drop for InflightGuard {
 
 #[derive(Debug, Clone)]
 struct ActiveDispatch {
+    dispatch_id: Uuid,
     peer_id: String,
     room_id: String,
     reply_to: Option<String>,
     hop_count: u32,
     started_at_ms: i64,
     reply_already_posted: bool,
+}
+
+/// RAII rollback guard that removes a newly-registered `ActiveDispatch` entry if
+/// `inject_prompt` fails or the dispatch future is cancelled/dropped mid-await.
+struct ActiveDispatchRollbackGuard<'a> {
+    active_dispatches: &'a StdMutex<HashMap<String, ActiveDispatch>>,
+    key: String,
+    dispatch_id: Uuid,
+    armed: bool,
+}
+
+impl<'a> ActiveDispatchRollbackGuard<'a> {
+    fn new(
+        active_dispatches: &'a StdMutex<HashMap<String, ActiveDispatch>>,
+        key: String,
+        dispatch_id: Uuid,
+    ) -> Self {
+        Self {
+            active_dispatches,
+            key,
+            dispatch_id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ActiveDispatchRollbackGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut active = self
+                .active_dispatches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if active
+                .get(&self.key)
+                .is_some_and(|entry| entry.dispatch_id == self.dispatch_id)
+            {
+                active.remove(&self.key);
+            }
+        }
+    }
 }
 
 /// Runtime adapter for DeepSeek Harness Desktop communicating over [`WsAdapterTransport`].
@@ -212,33 +258,16 @@ impl DshRuntimeAdapter {
         }
     }
 
-    fn has_peer_replied_in_store(
-        &self,
-        room_id: &str,
-        peer_id: &str,
-        since_ms: Option<i64>,
-        fallback_content: &str,
-    ) -> bool {
+    fn has_peer_replied_in_store(&self, room_id: &str, peer_id: &str, since_ms: i64) -> bool {
         let Some(ref store) = self.store else {
             return false;
         };
         let Ok(messages) = store.list_room_messages(room_id, 50) else {
             return false;
         };
-        match since_ms {
-            Some(ts) => messages
-                .iter()
-                .any(|m| m.from_peer == peer_id && m.created_at >= ts),
-            None => {
-                // Without an active dispatch timestamp, avoid duplicating an identical recent message.
-                let cutoff = now_unix_ms().saturating_sub(60_000);
-                messages.iter().any(|m| {
-                    m.from_peer == peer_id
-                        && m.created_at >= cutoff
-                        && m.content.trim() == fallback_content
-                })
-            }
-        }
+        messages
+            .iter()
+            .any(|m| m.from_peer == peer_id && m.created_at >= since_ms)
     }
 }
 
@@ -497,8 +526,10 @@ impl HarnessRuntimeAdapter for DshRuntimeAdapter {
         let dispatch_started_at = now_unix_ms();
 
         // Register active dispatch before `inject_prompt` so even an immediate `flock_send`
-        // callback during RPC execution is tracked properly.
+        // callback during RPC execution is tracked properly, guarded with an RAII drop-rollback
+        // so errors or future cancellations never leave a stale `ActiveDispatch`.
         let dispatch_key = inflight_key(&req.peer.id, &target_session);
+        let dispatch_id = Uuid::new_v4();
         {
             let mut active = self
                 .active_dispatches
@@ -507,6 +538,7 @@ impl HarnessRuntimeAdapter for DshRuntimeAdapter {
             active.insert(
                 dispatch_key.clone(),
                 ActiveDispatch {
+                    dispatch_id,
                     peer_id: req.peer.id.clone(),
                     room_id: req.room_id.clone(),
                     reply_to: first_msg.map(|m| m.id.clone()),
@@ -516,9 +548,13 @@ impl HarnessRuntimeAdapter for DshRuntimeAdapter {
                 },
             );
         }
+        let mut active_rollback_guard = ActiveDispatchRollbackGuard::new(
+            &self.active_dispatches,
+            dispatch_key,
+            dispatch_id,
+        );
 
-        let inject_res = self
-            .ws
+        self.ws
             .send_rpc(
                 &req.peer.id,
                 "inject_prompt",
@@ -532,15 +568,9 @@ impl HarnessRuntimeAdapter for DshRuntimeAdapter {
                 }),
                 INJECT_PROMPT_RPC_TIMEOUT,
             )
-            .await;
+            .await?;
 
-        if let Err(err) = inject_res {
-            self.active_dispatches
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&dispatch_key);
-            return Err(err);
-        }
+        active_rollback_guard.disarm();
 
         // Optimistically mark session Busy in store + UI so the very next queue tick cannot
         // double-dispatch before DSH emits `SessionStateChanged(Busy)`.
@@ -598,8 +628,22 @@ impl HarnessRuntimeAdapter for DshRuntimeAdapter {
 
     async fn on_ws_message(&self, peer_id: &str, message: &WsAdapterMessage) -> Result<()> {
         match message {
-            WsAdapterMessage::SessionsSnapshot { .. }
-            | WsAdapterMessage::SessionStateChanged { .. } => {
+            WsAdapterMessage::SessionsSnapshot { .. } => {
+                self.invalidate_list_cache(peer_id).await;
+                Ok(())
+            }
+            WsAdapterMessage::SessionStateChanged {
+                session_id,
+                run_state,
+                ..
+            } => {
+                if matches!(run_state, RunState::Idle | RunState::Offline) {
+                    let dispatch_key = inflight_key(peer_id, session_id);
+                    self.active_dispatches
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&dispatch_key);
+                }
                 self.invalidate_list_cache(peer_id).await;
                 Ok(())
             }
@@ -637,49 +681,43 @@ impl HarnessRuntimeAdapter for DshRuntimeAdapter {
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&dispatch_key);
 
-                // 3. Echo-safe fallback room reply persistence when DSH finished a turn without
-                //    already calling `flock_send` in that room.
-                let effective_room = room_id
+                // 3. Echo-safe fallback room reply persistence ONLY when an active Flock dispatch
+                //    exists for this exact room and DSH did not already reply via `flock_send`.
+                let reported_room = room_id
                     .as_deref()
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| active.as_ref().map(|d| d.room_id.as_str()));
+                    .filter(|s| !s.is_empty());
                 let trimmed_content = content.trim();
 
-                if let Some(rid) = effective_room
-                    && !trimmed_content.is_empty()
-                {
-                    let already_marked = active
-                        .as_ref()
-                        .is_some_and(|d| d.reply_already_posted);
-                    let already_in_store = self.has_peer_replied_in_store(
-                        rid,
-                        peer_id,
-                        active.as_ref().map(|d| d.started_at_ms),
-                        trimmed_content,
-                    );
+                if let Some(active) = active {
+                    let room_matches = match reported_room {
+                        Some(rid) => active.room_id == rid,
+                        None => true,
+                    };
+                    if room_matches && !trimmed_content.is_empty() {
+                        let rid = active.room_id.as_str();
+                        let already_in_store =
+                            self.has_peer_replied_in_store(rid, peer_id, active.started_at_ms);
 
-                    if !already_marked && !already_in_store {
-                        if let Some(ref store) = self.store {
-                            if store.get_room(rid)?.is_none() {
-                                let _ = store.ensure_room(Some(rid), None)?;
+                        if !active.reply_already_posted && !already_in_store {
+                            if let Some(ref store) = self.store {
+                                if store.get_room(rid)?.is_none() {
+                                    let _ = store.ensure_room(Some(rid), None)?;
+                                }
+                                let reply_msg = ChatMessage {
+                                    id: format!("msg-{}", Uuid::new_v4()),
+                                    room_id: rid.to_string(),
+                                    from_peer: peer_id.to_string(),
+                                    from_session: Some(session_id.clone()),
+                                    content: trimmed_content.to_string(),
+                                    reply_to: active.reply_to.clone(),
+                                    hop_count: active.hop_count.saturating_add(1),
+                                    attachments: Vec::new(),
+                                    created_at: now_unix_ms(),
+                                };
+                                store.insert_message(&reply_msg)?;
+                                self.broadcast_ui(WsUiEvent::MessageCreated(reply_msg));
                             }
-                            let reply_msg = ChatMessage {
-                                id: format!("msg-{}", Uuid::new_v4()),
-                                room_id: rid.to_string(),
-                                from_peer: peer_id.to_string(),
-                                from_session: Some(session_id.clone()),
-                                content: trimmed_content.to_string(),
-                                reply_to: active.as_ref().and_then(|d| d.reply_to.clone()),
-                                hop_count: active
-                                    .as_ref()
-                                    .map(|d| d.hop_count.saturating_add(1))
-                                    .unwrap_or(0),
-                                attachments: Vec::new(),
-                                created_at: now_unix_ms(),
-                            };
-                            store.insert_message(&reply_msg)?;
-                            self.broadcast_ui(WsUiEvent::MessageCreated(reply_msg));
                         }
                     }
                 }
@@ -812,11 +850,19 @@ fn apply_session_filter(sessions: &mut Vec<SessionRef>, filter: &SessionFilter) 
     }
 }
 
-fn workspace_matches(actual: &str, filter: &str) -> bool {
-    let a = actual.replace('\\', "/").to_ascii_lowercase();
-    let f = filter.replace('\\', "/").to_ascii_lowercase();
-    let a = a.trim_end_matches('/');
-    let f = f.trim_end_matches('/');
+/// Returns `true` if `actual` and `filter` refer to the same workspace or one is a
+/// strict subdirectory of the other. Root `"/"` matches only `"/"`, never arbitrary Unix paths.
+pub fn workspace_matches(actual: &str, filter: &str) -> bool {
+    let a_raw = actual.trim().replace('\\', "/").to_ascii_lowercase();
+    let f_raw = filter.trim().replace('\\', "/").to_ascii_lowercase();
+    if a_raw.is_empty() || f_raw.is_empty() {
+        return false;
+    }
+    let a = a_raw.trim_end_matches('/');
+    let f = f_raw.trim_end_matches('/');
+    if a.is_empty() || f.is_empty() {
+        return a.is_empty() && f.is_empty();
+    }
     a == f || a.starts_with(&format!("{f}/")) || f.starts_with(&format!("{a}/"))
 }
 

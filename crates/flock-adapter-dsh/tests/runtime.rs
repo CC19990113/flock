@@ -534,3 +534,173 @@ async fn runtime_new_session_inflight_guard_blocks_duplicate_session_spawn() {
     let _ = handle.await;
     assert!(adapter.is_session_idle(&peer, "__new__:room-new").await.unwrap());
 }
+
+#[tokio::test]
+async fn runtime_turn_completed_ignores_human_initiated_turns_and_clears_stale_dispatches() {
+    let tmp = TempDir::new().unwrap();
+    let store = FlockStore::open(tmp.path()).unwrap();
+    let room_a = store.ensure_room(Some("room-a"), Some("Room A")).unwrap();
+    let room_b = store.ensure_room(Some("room-b"), Some("Room B")).unwrap();
+
+    let ws = Arc::new(MockWsTransport::new(true));
+    let adapter = Arc::new(
+        DshRuntimeAdapter::new(DshLayout::from_dsh_home(tmp.path()), ws.clone())
+            .with_store(store.clone()),
+    );
+    let peer = dsh_peer(DispatchPreference::AppFirst, true);
+
+    // 1. Human-initiated DSH turn (no active_dispatches) calling flock_send then emitting
+    //    TurnCompleted with closing chatter MUST NOT persist bogus closing chatter into the room!
+    adapter
+        .on_ws_message(
+            "dsh",
+            &WsAdapterMessage::TurnCompleted {
+                peer_id: "dsh".to_string(),
+                session_id: "dsh-human-1".to_string(),
+                room_id: Some(room_a.id.clone()),
+                content: "Sent to Claude!".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        store.list_room_messages(&room_a.id, 20).unwrap().is_empty(),
+        "human-initiated TurnCompleted must never persist closing chatter into room"
+    );
+
+    // 2. Dispatch for Room A, then SessionStateChanged(Idle) (e.g. aborted turn without TurnCompleted)
+    //    MUST clear stale active_dispatches so a later TurnCompleted does not persist or reuse Room A metadata.
+    let outcome = adapter
+        .dispatch(AdapterDispatchRequest {
+            peer: peer.clone(),
+            room_id: room_a.id.clone(),
+            session_key: "dsh-sess-stale".to_string(),
+            strategy: SessionStrategy::Existing {
+                session_id: "dsh-sess-stale".to_string(),
+            },
+            messages: vec![sample_msg("m-a1", &room_a.id, "human", "Room A prompt")],
+            caller_workspace: None,
+            is_new_session: false,
+        })
+        .await
+        .unwrap();
+    assert!(outcome.delivered);
+
+    adapter
+        .on_ws_message(
+            "dsh",
+            &WsAdapterMessage::SessionStateChanged {
+                peer_id: "dsh".to_string(),
+                session_id: "dsh-sess-stale".to_string(),
+                run_state: RunState::Idle,
+                title: None,
+                workspace_path: None,
+                summary: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    adapter
+        .on_ws_message(
+            "dsh",
+            &WsAdapterMessage::TurnCompleted {
+                peer_id: "dsh".to_string(),
+                session_id: "dsh-sess-stale".to_string(),
+                room_id: Some(room_a.id.clone()),
+                content: "Late stale turn completed".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        store.list_room_messages(&room_a.id, 20).unwrap().is_empty(),
+        "SessionStateChanged(Idle) must clear stale active_dispatches"
+    );
+
+    // 3. Cross-room mismatch: active dispatch for Room A, TurnCompleted arrives for Room B ->
+    //    must NOT persist or leak Room A's reply_to/hop_count into Room B.
+    let outcome2 = adapter
+        .dispatch(AdapterDispatchRequest {
+            peer: peer.clone(),
+            room_id: room_a.id.clone(),
+            session_key: "dsh-sess-cross".to_string(),
+            strategy: SessionStrategy::Existing {
+                session_id: "dsh-sess-cross".to_string(),
+            },
+            messages: vec![sample_msg("m-a2", &room_a.id, "human", "Room A prompt 2")],
+            caller_workspace: None,
+            is_new_session: false,
+        })
+        .await
+        .unwrap();
+    assert!(outcome2.delivered);
+
+    adapter
+        .on_ws_message(
+            "dsh",
+            &WsAdapterMessage::TurnCompleted {
+                peer_id: "dsh".to_string(),
+                session_id: "dsh-sess-cross".to_string(),
+                room_id: Some(room_b.id.clone()),
+                content: "Wrong room reply".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(store.list_room_messages(&room_a.id, 20).unwrap().is_empty());
+    assert!(store.list_room_messages(&room_b.id, 20).unwrap().is_empty());
+
+    // 4. Cancellation mid-inject_prompt rolls back active_dispatches via RAII drop guard.
+    *ws.inject_delay.lock().unwrap() = Some(Duration::from_secs(5));
+    let bg = Arc::clone(&adapter);
+    let peer_bg = peer.clone();
+    let room_a_id = room_a.id.clone();
+    let handle = tokio::spawn(async move {
+        bg.dispatch(AdapterDispatchRequest {
+            peer: peer_bg,
+            room_id: room_a_id,
+            session_key: "dsh-sess-cancel".to_string(),
+            strategy: SessionStrategy::Existing {
+                session_id: "dsh-sess-cancel".to_string(),
+            },
+            messages: vec![sample_msg("m-cancel", "room-a", "human", "Cancel me")],
+            caller_workspace: None,
+            is_new_session: false,
+        })
+        .await
+    });
+    ws.inject_started.notified().await;
+    handle.abort();
+    let _ = handle.await;
+
+    adapter
+        .on_ws_message(
+            "dsh",
+            &WsAdapterMessage::TurnCompleted {
+                peer_id: "dsh".to_string(),
+                session_id: "dsh-sess-cancel".to_string(),
+                room_id: Some(room_a.id.clone()),
+                content: "Should not persist after cancelled inject_prompt".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        store.list_room_messages(&room_a.id, 20).unwrap().is_empty(),
+        "cancelled inject_prompt must roll back active_dispatches"
+    );
+}
+
+#[test]
+fn workspace_matches_does_not_treat_root_slash_as_wildcard() {
+    use flock_adapter_dsh::runtime::workspace_matches;
+
+    assert!(!workspace_matches("/", "/Users/admin/www/flock"));
+    assert!(!workspace_matches("/Users/admin/www/flock", "/"));
+    assert!(workspace_matches("/", "/"));
+    assert!(!workspace_matches("", "/"));
+    assert!(workspace_matches("/Users/admin/www/flock", "/Users/admin/www/flock/"));
+    assert!(workspace_matches("/Users/admin/www/flock/crates", "/Users/admin/www/flock"));
+    assert!(!workspace_matches("/Users/admin/www/flock2", "/Users/admin/www/flock"));
+}

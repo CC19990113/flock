@@ -15,9 +15,9 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
-use tokio::sync::{broadcast, mpsc, oneshot, Mutex, Notify, RwLock};
+use tokio::sync::{broadcast, mpsc, oneshot, Notify, RwLock};
 use uuid::Uuid;
 
 pub type RpcResult = std::result::Result<Value, String>;
@@ -48,7 +48,7 @@ pub struct AdapterHandle {
     pub conn_id: Uuid,
     pub peer_id: String,
     pub tx: mpsc::Sender<WsAdapterMessage>,
-    pub pending_rpcs: Arc<Mutex<HashMap<String, oneshot::Sender<RpcResult>>>>,
+    pub pending_rpcs: Arc<StdMutex<HashMap<String, oneshot::Sender<RpcResult>>>>,
     pub adapter_version: Option<String>,
     pub capabilities: Vec<String>,
     disconnected: Arc<AtomicBool>,
@@ -56,9 +56,28 @@ pub struct AdapterHandle {
 }
 
 impl AdapterHandle {
-    async fn fail_all_pending(&self) {
+    fn fail_all_pending(&self) {
         self.disconnected.store(true, Ordering::Release);
-        self.pending_rpcs.lock().await.clear();
+        self.pending_rpcs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+}
+
+/// RAII guard that unconditionally removes an in-flight `rpc_id` from `pending_rpcs`
+/// even when the `send_rpc` future is cancelled/dropped mid-await.
+struct PendingRpcGuard {
+    pending_rpcs: Arc<StdMutex<HashMap<String, oneshot::Sender<RpcResult>>>>,
+    rpc_id: String,
+}
+
+impl Drop for PendingRpcGuard {
+    fn drop(&mut self) {
+        self.pending_rpcs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.rpc_id);
     }
 }
 
@@ -107,7 +126,7 @@ impl WsAdapterBus {
             map.insert(peer_id, handle)
         };
         if let Some(ref prev) = replaced {
-            prev.fail_all_pending().await;
+            prev.fail_all_pending();
             prev.close_notify.notify_one();
         }
         replaced
@@ -125,7 +144,7 @@ impl WsAdapterBus {
             }
         };
         if let Some(handle) = removed {
-            handle.fail_all_pending().await;
+            handle.fail_all_pending();
             true
         } else {
             false
@@ -153,6 +172,15 @@ impl WsAdapterBus {
     pub async fn get_handle(&self, peer_id: &str) -> Option<AdapterHandle> {
         self.adapters.read().await.get(peer_id).cloned()
     }
+
+    /// Returns `true` if `conn_id` is still the active connection for `peer_id`.
+    pub async fn is_active_connection(&self, peer_id: &str, conn_id: Uuid) -> bool {
+        self.adapters
+            .read()
+            .await
+            .get(peer_id)
+            .is_some_and(|h| h.conn_id == conn_id)
+    }
 }
 
 #[async_trait]
@@ -179,7 +207,10 @@ impl WsAdapterTransport for WsAdapterBus {
         let rpc_id = Uuid::new_v4().to_string();
         let (tx, rx) = oneshot::channel();
         {
-            let mut pending = handle.pending_rpcs.lock().await;
+            let mut pending = handle
+                .pending_rpcs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if handle.disconnected.load(Ordering::Acquire) {
                 return Err(FlockError::Internal(format!(
                     "RPC {method} on peer '{peer_id}' failed: adapter disconnected"
@@ -187,6 +218,10 @@ impl WsAdapterTransport for WsAdapterBus {
             }
             pending.insert(rpc_id.clone(), tx);
         }
+        let _rpc_guard = PendingRpcGuard {
+            pending_rpcs: Arc::clone(&handle.pending_rpcs),
+            rpc_id: rpc_id.clone(),
+        };
 
         let msg = WsAdapterMessage::RpcRequest {
             id: rpc_id.clone(),
@@ -195,7 +230,6 @@ impl WsAdapterTransport for WsAdapterBus {
         };
 
         if handle.tx.send(msg).await.is_err() {
-            handle.pending_rpcs.lock().await.remove(&rpc_id);
             return Err(FlockError::Internal(format!(
                 "RPC {method} on peer '{peer_id}' failed: adapter disconnected"
             )));
@@ -209,12 +243,9 @@ impl WsAdapterTransport for WsAdapterBus {
             Ok(Err(_)) => Err(FlockError::Internal(format!(
                 "RPC {method} on peer '{peer_id}' failed: adapter disconnected"
             ))),
-            Err(_) => {
-                handle.pending_rpcs.lock().await.remove(&rpc_id);
-                Err(FlockError::Internal(format!(
-                    "RPC {method} on peer '{peer_id}' timed out"
-                )))
-            }
+            Err(_) => Err(FlockError::Internal(format!(
+                "RPC {method} on peer '{peer_id}' timed out"
+            ))),
         }
     }
 
@@ -244,7 +275,7 @@ pub async fn ws_adapter_handler(
 async fn handle_adapter_socket(socket: WebSocket, peer_id: String, state: Arc<HubState>) {
     let conn_id = Uuid::new_v4();
     let (tx, mut rx) = mpsc::channel::<WsAdapterMessage>(128);
-    let pending_rpcs = Arc::new(Mutex::new(HashMap::new()));
+    let pending_rpcs = Arc::new(StdMutex::new(HashMap::new()));
     let disconnected = Arc::new(AtomicBool::new(false));
     let close_notify = Arc::new(Notify::new());
 
@@ -346,7 +377,7 @@ async fn handle_adapter_socket(socket: WebSocket, peer_id: String, state: Arc<Hu
     }
 
     // Fail-fast any remaining in-flight RPCs on this socket immediately.
-    handle.fail_all_pending().await;
+    handle.fail_all_pending();
 
     // Cleanup only if this connection is still the active one.
     let removed = state.ws_bus.unregister(&peer_id, conn_id).await;
@@ -370,9 +401,13 @@ async fn process_adapter_message(
     peer_id: &str,
     conn_id: Uuid,
     conn_tx: &mpsc::Sender<WsAdapterMessage>,
-    pending_rpcs: &Arc<Mutex<HashMap<String, oneshot::Sender<RpcResult>>>>,
+    pending_rpcs: &Arc<StdMutex<HashMap<String, oneshot::Sender<RpcResult>>>>,
     raw: &str,
 ) -> Result<()> {
+    if !state.ws_bus.is_active_connection(peer_id, conn_id).await {
+        tracing::debug!(peer = %peer_id, %conn_id, "ignoring frame from stale replaced adapter socket");
+        return Ok(());
+    }
     let mut msg: WsAdapterMessage = serde_json::from_str(raw)?;
     let runtime_adapter = state
         .store
@@ -544,7 +579,11 @@ async fn process_adapter_message(
             result,
             error,
         } => {
-            if let Some(tx) = pending_rpcs.lock().await.remove(id.as_str()) {
+            let tx = pending_rpcs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(id.as_str());
+            if let Some(tx) = tx {
                 if *ok {
                     let _ = tx.send(Ok(result.take().unwrap_or(Value::Null)));
                 } else {
@@ -555,7 +594,7 @@ async fn process_adapter_message(
             }
         }
         WsAdapterMessage::Ping { ts } => {
-            let _ = conn_tx.send(WsAdapterMessage::Pong { ts: *ts }).await;
+            let _ = conn_tx.try_send(WsAdapterMessage::Pong { ts: *ts });
         }
         WsAdapterMessage::Pong { .. } | WsAdapterMessage::RpcRequest { .. } => {}
     }
