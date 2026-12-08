@@ -551,7 +551,7 @@ impl AssetPaths {
                 let Ok(meta) = fs::symlink_metadata(&p) else {
                     continue;
                 };
-                if !meta.file_type().is_symlink() {
+                if !flock_core::fs_util::is_link_or_junction(&meta) {
                     continue;
                 }
                 let Ok(target) = fs::read_link(&p) else {
@@ -696,6 +696,22 @@ fn slugify_source_id(label: &str) -> String {
     }
 }
 
+fn is_forbidden_cordis_source_path(path: &Path) -> bool {
+    let matches_cordis_name = |p: &Path| {
+        p.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+            name.eq_ignore_ascii_case("cordis.patch.yml")
+                || name.eq_ignore_ascii_case("cordis.yml")
+        })
+    };
+    if matches_cordis_name(path) {
+        return true;
+    }
+    if fs::canonicalize(path).is_ok_and(|canon| matches_cordis_name(&canon)) {
+        return true;
+    }
+    fs::read_link(path).is_ok_and(|target| matches_cordis_name(&target))
+}
+
 pub fn add_custom_source(
     paths: &AssetPaths,
     kind: &str,
@@ -715,12 +731,14 @@ pub fn add_custom_source(
         ));
     }
     let resolved = expand_tilde_path(raw_path, &paths.installer.home_dir);
-    if flock_core::paths::is_forbidden_config_path(&resolved)
-        || flock_core::paths::is_forbidden_config_path_with_roots(
+    if flock_core::paths::is_forbidden_write_path(&resolved)
+        || flock_core::paths::is_forbidden_write_path_with_roots(
             &resolved,
             &paths.installer.home_dir,
             &paths.installer.gemini_home,
+            &paths.installer.dsh_home,
         )
+        || is_forbidden_cordis_source_path(&resolved)
     {
         return Err(FlockError::InvalidRequest(format!(
             "refusing to add forbidden config path `{}` (Zero-Interference redline)",

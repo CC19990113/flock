@@ -945,6 +945,128 @@ fn add_custom_source_rejects_forbidden_antigravity_config_json() {
 }
 
 #[test]
+fn add_custom_source_rejects_dsh_cordis_app_bundle_and_sessiongraph_redlines() {
+    let sb = Sandbox::new();
+    let dsh_profile = sb.paths.installer.dsh_profile_dir();
+    fs::create_dir_all(&dsh_profile).unwrap();
+
+    // 1. cordis.patch.yml
+    let cordis_patch = dsh_profile.join("cordis.patch.yml");
+    fs::write(&cordis_patch, "- insert: []\n").unwrap();
+    let err = add_custom_source(
+        &sb.paths,
+        "mcp",
+        "DSH Cordis Patch",
+        &cordis_patch.display().to_string(),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("Zero-Interference redline"),
+        "unexpected error: {err}"
+    );
+
+    // 2. cordis.yml
+    let cordis_root = dsh_profile.join("cordis.yml");
+    fs::write(&cordis_root, "[]\n").unwrap();
+    let err = add_custom_source(
+        &sb.paths,
+        "mcp",
+        "DSH Cordis Root",
+        &cordis_root.display().to_string(),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("Zero-Interference redline"),
+        "unexpected error: {err}"
+    );
+
+    // 3. Symlink to cordis.patch.yml
+    #[cfg(unix)]
+    {
+        let sneaky_link = sb.paths.installer.home_dir.join("sneaky-mcp.json");
+        std::os::unix::fs::symlink(&cordis_patch, &sneaky_link).unwrap();
+        let err = add_custom_source(
+            &sb.paths,
+            "mcp",
+            "Sneaky Cordis Link",
+            &sneaky_link.display().to_string(),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("Zero-Interference redline"),
+            "unexpected error: {err}"
+        );
+    }
+
+    // 4. macOS .app/Contents/... (both MCP file and skill dir)
+    let app_resources = sb
+        .paths
+        .installer
+        .home_dir
+        .join("DeepSeek Harness.app")
+        .join("Contents")
+        .join("Resources");
+    fs::create_dir_all(&app_resources).unwrap();
+    let app_mcp = app_resources.join("mcp.json");
+    fs::write(&app_mcp, r#"{"mcpServers":{}}"#).unwrap();
+    let err = add_custom_source(
+        &sb.paths,
+        "mcp",
+        "DSH Bundle MCP",
+        &app_mcp.display().to_string(),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("Zero-Interference redline"),
+        "unexpected error: {err}"
+    );
+    let err = add_custom_source(
+        &sb.paths,
+        "skill",
+        "DSH Bundle Skills",
+        &app_resources.display().to_string(),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("Zero-Interference redline"),
+        "unexpected error: {err}"
+    );
+
+    // 5. $DSH_HOME/sessiongraph/index.db
+    let dsh_sg_db = sb
+        .paths
+        .installer
+        .dsh_home
+        .join("sessiongraph")
+        .join("index.db");
+    fs::create_dir_all(dsh_sg_db.parent().unwrap()).unwrap();
+    fs::write(&dsh_sg_db, b"").unwrap();
+    let err = add_custom_source(
+        &sb.paths,
+        "mcp",
+        "DSH SessionGraph DB",
+        &dsh_sg_db.display().to_string(),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("Zero-Interference redline"),
+        "unexpected error: {err}"
+    );
+
+    // 6. Normal custom MCP file still succeeds
+    let normal_mcp = sb.paths.installer.dsh_home.join("custom-mcp.json");
+    fs::write(&normal_mcp, r#"{"mcpServers":{}}"#).unwrap();
+    let added = add_custom_source(
+        &sb.paths,
+        "mcp",
+        "Custom DSH MCP",
+        &normal_mcp.display().to_string(),
+    )
+    .unwrap();
+    assert_eq!(added.id, "custom-dsh-mcp");
+}
+
+#[test]
 fn multi_target_mcp_adopt_and_rollback_disambiguate_by_source_config_path() {
     let sb = Sandbox::new();
 
