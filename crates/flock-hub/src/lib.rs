@@ -19,7 +19,8 @@ use axum::{
 };
 use flock_adapter_antigravity::{AntigravityHookRequest, AntigravityHookResponse};
 use flock_core::{
-    now_unix_ms, DeliveryRecord, DeliveryStatus, HarnessKind, SessionStrategy, WsUiEvent,
+    now_unix_ms, DeliveryRecord, DeliveryStatus, DispatchPreference, HarnessKind, SessionStrategy,
+    WsUiEvent,
 };
 use std::sync::Arc;
 use tokio::net::TcpListener;
@@ -111,48 +112,60 @@ async fn antigravity_adapter_hook_bridge(
             && !state.store.is_paused().unwrap_or(false)
         {
             if let Some(conv_id) = conv_id {
-                if let Ok(pending) = state.store.list_pending_deliveries() {
-                    let mut staged_msgs = Vec::new();
-                    for d in pending {
-                        let is_agy_peer = state
-                            .store
-                            .get_peer(&d.target_peer)
-                            .ok()
-                            .flatten()
-                            .is_some_and(|p| p.harness_kind == HarnessKind::Antigravity);
-                        if !is_agy_peer {
-                            continue;
+                // If an active wait-inbox / flock_wait_inbox waiter is listening on `conv_id`,
+                // skip staging in the Stop bridge to avoid waking the waiter and then resetting
+                // deliveries to WaitingIdle (which would cause duplicate delivery).
+                if !state.antigravity_adapter().inbox().has_waiter(conv_id).await {
+                    if let Ok(pending) = state.store.list_pending_deliveries() {
+                        let mut staged_msgs = Vec::new();
+                        for d in pending {
+                            let Some(peer) = state
+                                .store
+                                .get_peer(&d.target_peer)
+                                .ok()
+                                .flatten()
+                                .filter(|p| {
+                                    p.harness_kind == HarnessKind::Antigravity
+                                        && p.permissions.dispatch_preference
+                                            != DispatchPreference::CliOnly
+                                })
+                            else {
+                                continue;
+                            };
+                            let matches_session = match d.target_session.as_deref() {
+                                Some(sid) => sid == conv_id,
+                                None => {
+                                    matches!(d.session_strategy, SessionStrategy::Auto)
+                                        && peer.permissions.allow_reuse_session
+                                }
+                            };
+                            if !matches_session {
+                                continue;
+                            }
+                            let Ok(Some(msg)) = state.store.get_message(&d.message_id) else {
+                                continue;
+                            };
+                            if let Ok(Some(dispatched)) = state.store.update_delivery(
+                                &d.id,
+                                DeliveryStatus::Dispatched,
+                                Some(conv_id),
+                                Some(d.attempts + 1),
+                                None,
+                                Some(None),
+                                None,
+                            ) {
+                                state.broadcast_ui(WsUiEvent::DeliveryUpdated(dispatched.clone()));
+                                staged_deliveries.push((dispatched, conv_id.to_string()));
+                                staged_msgs.push(msg);
+                            }
                         }
-                        let matches_session = match d.target_session.as_deref() {
-                            Some(sid) => sid == conv_id,
-                            None => matches!(d.session_strategy, SessionStrategy::Auto),
-                        };
-                        if !matches_session {
-                            continue;
+                        if !staged_msgs.is_empty() {
+                            state
+                                .antigravity_adapter()
+                                .inbox()
+                                .push_messages(conv_id, staged_msgs)
+                                .await;
                         }
-                        let Ok(Some(msg)) = state.store.get_message(&d.message_id) else {
-                            continue;
-                        };
-                        if let Ok(Some(dispatched)) = state.store.update_delivery(
-                            &d.id,
-                            DeliveryStatus::Dispatched,
-                            Some(conv_id),
-                            Some(d.attempts + 1),
-                            None,
-                            Some(None),
-                            None,
-                        ) {
-                            state.broadcast_ui(WsUiEvent::DeliveryUpdated(dispatched.clone()));
-                            staged_deliveries.push((dispatched, conv_id.to_string()));
-                            staged_msgs.push(msg);
-                        }
-                    }
-                    if !staged_msgs.is_empty() {
-                        state
-                            .antigravity_adapter()
-                            .inbox()
-                            .push_messages(conv_id, staged_msgs)
-                            .await;
                     }
                 }
             }

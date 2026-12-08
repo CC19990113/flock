@@ -4635,3 +4635,199 @@ async fn test_antigravity_existing_unlistened_does_not_falsely_mark_delivered() 
         "expected actionable defer reason, got: {err}"
     );
 }
+
+#[tokio::test]
+async fn test_stop_hook_bridge_skips_when_waiter_active_and_respects_permissions() {
+    // Start router without background queue worker so we test the Stop hook bridge deterministically.
+    let dir = tempfile::tempdir().unwrap();
+    let store = FlockStore::open(dir.path()).unwrap();
+    let state = HubState::new(store);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let app = build_router(Arc::clone(&state));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let http = reqwest::Client::new();
+    let hook_url = format!("http://{addr}/api/v1/adapters/antigravity/hook");
+
+    // Helper to seed a room + message + pending delivery directly in store
+    let seed_pending = |room_id: &str,
+                        msg_id: &str,
+                        del_id: &str,
+                        target_session: Option<&str>,
+                        strategy: SessionStrategy| {
+        let now = flock_core::now_unix_ms();
+        let _ = state.store.ensure_room(Some(room_id), Some(room_id)).unwrap();
+        state
+            .store
+            .insert_message(&flock_core::ChatMessage {
+                id: msg_id.to_string(),
+                room_id: room_id.to_string(),
+                from_peer: "codex".to_string(),
+                from_session: None,
+                content: format!("payload-{msg_id}"),
+                reply_to: None,
+                hop_count: 0,
+                attachments: Vec::new(),
+                created_at: now,
+            })
+            .unwrap();
+        state
+            .store
+            .insert_delivery(&flock_core::DeliveryRecord {
+                id: del_id.to_string(),
+                message_id: msg_id.to_string(),
+                room_id: room_id.to_string(),
+                from_peer: "codex".to_string(),
+                target_peer: "antigravity".to_string(),
+                target_session: target_session.map(str::to_string),
+                session_strategy: strategy,
+                status: DeliveryStatus::WaitingIdle,
+                attempts: 0,
+                last_error: None,
+                debounce_until: None,
+                next_retry_at: None,
+                created_at: now,
+                updated_at: now,
+                delivered_at: None,
+            })
+            .unwrap();
+    };
+
+    // 1. When a wait-inbox waiter is active on `conv-wait-race`, Stop hook bridge MUST skip
+    //    staging so it never wakes the waiter and then resets delivery to WaitingIdle.
+    seed_pending(
+        "room-race",
+        "msg-race-1",
+        "del-race-1",
+        Some("conv-wait-race"),
+        SessionStrategy::Existing {
+            session_id: "conv-wait-race".to_string(),
+        },
+    );
+
+    let wait_adapter = state.antigravity_adapter();
+    let wait_task = tokio::spawn(async move {
+        wait_adapter
+            .inbox()
+            .wait_for_messages("conv-wait-race", 5)
+            .await
+    });
+    for _ in 0..40 {
+        if state
+            .antigravity_adapter()
+            .inbox()
+            .has_waiter("conv-wait-race")
+            .await
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        state
+            .antigravity_adapter()
+            .inbox()
+            .has_waiter("conv-wait-race")
+            .await
+    );
+
+    let stop_while_waiting: Value = http
+        .post(&hook_url)
+        .json(&json!({
+            "event": "Stop",
+            "payload": {
+                "hookEventName": "Stop",
+                "conversationId": "conv-wait-race",
+                "continuationActive": false
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(stop_while_waiting, json!({}));
+
+    // Waiter must NOT have been woken by the Stop hook bridge, and delivery attempts stayed 0!
+    assert!(
+        !wait_task.is_finished(),
+        "Stop hook bridge must not push into inbox while wait_inbox listener is active"
+    );
+    let del_after_wait = state.store.get_delivery("del-race-1").unwrap().unwrap();
+    assert_eq!(del_after_wait.status, DeliveryStatus::WaitingIdle);
+    assert_eq!(del_after_wait.attempts, 0);
+    wait_task.abort();
+    let _ = wait_task.await;
+
+    // 2. When peer dispatch_preference is CliOnly, Stop hook bridge MUST skip staging!
+    let mut agy = state.store.get_peer("antigravity").unwrap().unwrap();
+    agy.permissions.dispatch_preference = flock_core::DispatchPreference::CliOnly;
+    state.store.upsert_peer(&agy).unwrap();
+
+    seed_pending(
+        "room-cli-only",
+        "msg-cli-1",
+        "del-cli-1",
+        Some("conv-cli-only"),
+        SessionStrategy::Existing {
+            session_id: "conv-cli-only".to_string(),
+        },
+    );
+    let stop_cli_only: Value = http
+        .post(&hook_url)
+        .json(&json!({
+            "event": "Stop",
+            "payload": {
+                "hookEventName": "Stop",
+                "conversationId": "conv-cli-only",
+                "continuationActive": false
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(stop_cli_only, json!({}));
+    let del_cli = state.store.get_delivery("del-cli-1").unwrap().unwrap();
+    assert_eq!(del_cli.status, DeliveryStatus::WaitingIdle);
+    assert_eq!(del_cli.attempts, 0);
+
+    // 3. When allow_reuse_session is false, Stop hook bridge MUST NOT stage Auto (target_session=None)
+    agy.permissions.dispatch_preference = flock_core::DispatchPreference::AppFirst;
+    agy.permissions.allow_reuse_session = false;
+    state.store.upsert_peer(&agy).unwrap();
+
+    seed_pending(
+        "room-no-reuse",
+        "msg-noreuse-1",
+        "del-noreuse-1",
+        None,
+        SessionStrategy::Auto,
+    );
+    let stop_no_reuse: Value = http
+        .post(&hook_url)
+        .json(&json!({
+            "event": "Stop",
+            "payload": {
+                "hookEventName": "Stop",
+                "conversationId": "conv-any",
+                "continuationActive": false
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(stop_no_reuse, json!({}));
+    let del_noreuse = state.store.get_delivery("del-noreuse-1").unwrap().unwrap();
+    assert_eq!(del_noreuse.status, DeliveryStatus::WaitingIdle);
+    assert_eq!(del_noreuse.attempts, 0);
+}
