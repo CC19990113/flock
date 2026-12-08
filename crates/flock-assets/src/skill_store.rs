@@ -3,7 +3,7 @@ use crate::mcp_store::{
 };
 use crate::paths::AssetPaths;
 use crate::types::{
-    AdoptSkillRequest, AssetActionPreview, AssetMutationResult, AssetScope,
+    ALL_ASSET_PEERS, AdoptSkillRequest, AssetActionPreview, AssetMutationResult, AssetScope,
     DiscoveredSkillGroup, DiscoveredSkillInstance, ManagedSkill, OriginalSkillState,
     RollbackSkillRequest, SkillLibraryFile, SkillStashEntry, is_locked_asset_id,
     normalize_peer_set, validate_asset_id,
@@ -16,7 +16,13 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 pub fn load_skill_library(paths: &AssetPaths) -> Result<SkillLibraryFile> {
-    load_json_or_default(&paths.skill_library_path())
+    let mut lib: SkillLibraryFile = load_json_or_default(&paths.skill_library_path())?;
+    for skill in lib.skills.values_mut() {
+        skill
+            .enabled_peers
+            .retain(|p| ALL_ASSET_PEERS.contains(&p.as_str()));
+    }
+    Ok(lib)
 }
 
 pub fn save_skill_library(paths: &AssetPaths, lib: &SkillLibraryFile) -> Result<()> {

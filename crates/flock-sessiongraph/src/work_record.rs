@@ -1,5 +1,5 @@
 //! On-demand extraction of per-turn model work records (thinking, tool calls, tool results)
-//! directly from source harness session logs (`dsh`, `antigravity`, `claude`, `codex`, `opencode`, `gemini`).
+//! directly from source harness session logs (`dsh`, `antigravity`).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -8,18 +8,12 @@ use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::codex::codex_fallback_id;
 use crate::decode::decompress_session_log;
-use crate::gemini::{extract_gemini_content_text, is_gemini_session_filename, load_gemini_conversation};
-use crate::opencode::{
-    load_opencode_session_messages_and_parts, normalize_opencode_ms, opencode_session_exists,
-    OPENCODE_SOURCE_PREFIX,
-};
 use crate::parse::{
     argument_text, clip_text, number_field, parse_iso_millis, parse_record, string_field,
 };
 use crate::query::open_index;
-use crate::scan::{log_version, running_wsl_home_dirs, should_probe_wsl, SessionSourceScanner};
+use crate::scan::{log_version, SessionSourceScanner};
 use crate::{write, SessionGraphConfig, SessionGraphEngine};
 
 const MAX_WORK_STEP_CHARS: usize = 8_000;
@@ -195,8 +189,7 @@ pub fn read_work_record_with_scanners(
         }
     }
 
-    let (source, turns) =
-        match load_turns_for_session(config, scanners, hint, session_id) {
+    let (source, turns) = match load_turns_for_session(config, scanners, hint, session_id) {
         Ok(res) => res,
         Err((src, reason)) => {
             return WorkRecordResult {
@@ -267,64 +260,17 @@ fn load_turns_for_session(
 ) -> Result<(String, Vec<ParsedTurn>), (Option<String>, String)> {
     let hint = source_hint.map(str::trim).filter(|s| !s.is_empty());
 
-    // OpenCode is stored in SQLite (`opencode.db`), not per-session flat log files.
-    let should_try_opencode_first = hint == Some("opencode") || indexed_source_is_opencode(config, session_id);
-    if should_try_opencode_first {
-        if let Some(db_path) = config.opencode_db_path.as_deref() {
-            if opencode_session_exists(db_path, session_id) {
-                let turns = parse_opencode_turns(db_path, session_id)
-                    .map_err(|reason| (Some("opencode".to_owned()), reason))?;
-                return Ok(("opencode".to_owned(), turns));
-            }
-        }
-        if hint == Some("opencode") {
-            return Err((
-                Some("opencode".to_owned()),
-                "Source session log not found on disk".to_owned(),
-            ));
-        }
-    }
-
     if let Some((source, path)) = locate_source_log_with_scanners(config, scanners, hint, session_id) {
         let text = read_log_text(&path).map_err(|reason| (Some(source.clone()), reason))?;
         let turns = match source.as_str() {
             "dsh" => parse_dsh_turns(&text),
             "antigravity" => parse_antigravity_turns(&text),
-            "claude" => parse_claude_turns(&text),
-            "codex" => parse_codex_turns(&text),
-            "gemini" => parse_gemini_turns(&text),
             _ => Vec::new(),
         };
         return Ok((source, turns));
     }
 
-    if hint.is_none() {
-        if let Some(db_path) = config.opencode_db_path.as_deref() {
-            if opencode_session_exists(db_path, session_id) {
-                let turns = parse_opencode_turns(db_path, session_id)
-                    .map_err(|reason| (Some("opencode".to_owned()), reason))?;
-                return Ok(("opencode".to_owned(), turns));
-            }
-        }
-    }
-
     Err((None, "Source session log not found on disk".to_owned()))
-}
-
-fn indexed_source_is_opencode(config: &SessionGraphConfig, session_id: &str) -> bool {
-    let Ok(conn) = open_index(&config.index_path) else {
-        return false;
-    };
-    let row: Option<(String, String)> = conn
-        .query_row(
-            "SELECT source, source_path FROM session WHERE id = ?1 LIMIT 1",
-            params![session_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()
-        .ok()
-        .flatten();
-    row.is_some_and(|(src, sp)| src == "opencode" && sp.starts_with(OPENCODE_SOURCE_PREFIX))
 }
 
 fn locate_source_log_with_scanners(
@@ -342,7 +288,7 @@ fn locate_source_log_with_scanners(
         let row: Option<(String, String)> = conn
             .query_row(
                 "SELECT source, source_path FROM session
-                 WHERE id = ?1 AND source != 'flock_rooms' AND source != 'opencode'
+                 WHERE id = ?1 AND source IN ('dsh', 'antigravity')
                  LIMIT 1",
                 params![session_id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
@@ -378,7 +324,7 @@ fn locate_source_log_with_scanners(
     // 3. Direct filesystem fallback for freshly created / unindexed sessions.
     let order: Vec<&str> = match source_hint.map(str::trim).filter(|s| !s.is_empty()) {
         Some(hint) => vec![hint],
-        None => vec!["dsh", "antigravity", "claude", "codex", "gemini"],
+        None => vec!["dsh", "antigravity"],
     };
 
     for src in order {
@@ -402,101 +348,7 @@ fn locate_source_log_with_scanners(
                     }
                 }
             }
-            "claude" => {
-                if let Some(root) = config.claude_root.as_deref() {
-                    if let Some(p) = find_claude_session_file(root, session_id) {
-                        return Some(("claude".to_owned(), p));
-                    }
-                    if should_probe_wsl(root) {
-                        for wsl_home in running_wsl_home_dirs() {
-                            let wsl_claude = wsl_home.join(".claude").join("projects");
-                            if let Some(p) = find_claude_session_file(&wsl_claude, session_id) {
-                                return Some(("claude".to_owned(), p));
-                            }
-                        }
-                    }
-                }
-            }
-            "codex" => {
-                if let Some(root) = config.codex_root.as_deref() {
-                    if let Some(p) = find_codex_session_file(root, session_id) {
-                        return Some(("codex".to_owned(), p));
-                    }
-                    if should_probe_wsl(root) {
-                        for wsl_home in running_wsl_home_dirs() {
-                            let wsl_codex = wsl_home.join(".codex");
-                            if let Some(p) = find_codex_session_file(&wsl_codex, session_id) {
-                                return Some(("codex".to_owned(), p));
-                            }
-                        }
-                    }
-                }
-            }
-            "gemini" => {
-                if let Some(root) = config.gemini_root.as_deref() {
-                    if let Some(p) = find_gemini_session_file(root, session_id) {
-                        return Some(("gemini".to_owned(), p));
-                    }
-                }
-            }
             _ => {}
-        }
-    }
-
-    None
-}
-
-fn find_gemini_session_file(gemini_root: &Path, session_id: &str) -> Option<PathBuf> {
-    let projects = fs::read_dir(gemini_root).ok()?;
-    let short_suffix = session_id.get(..8);
-    let mut fallback_candidates = Vec::new();
-
-    for project in projects.flatten() {
-        if !project.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-            continue;
-        }
-        let chats_dir = project.path().join("chats");
-        let Ok(files) = fs::read_dir(&chats_dir) else {
-            continue;
-        };
-        for file in files.flatten() {
-            if !file.file_type().map(|t| t.is_file()).unwrap_or(false) {
-                continue;
-            }
-            let name = file.file_name().to_string_lossy().into_owned();
-            if !is_gemini_session_filename(&name) {
-                continue;
-            }
-            let path = file.path();
-            let stem_match = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .is_some_and(|s| s == session_id);
-            if stem_match {
-                return Some(path);
-            }
-            let name_hint = name.contains(session_id)
-                || short_suffix.is_some_and(|short| {
-                    name.ends_with(&format!("-{short}.json"))
-                        || name.ends_with(&format!("-{short}.jsonl"))
-                });
-            if name_hint {
-                if let Ok(text) = fs::read_to_string(&path) {
-                    if load_gemini_conversation(&text).session_id.as_deref() == Some(session_id) {
-                        return Some(path);
-                    }
-                }
-            } else {
-                fallback_candidates.push(path);
-            }
-        }
-    }
-
-    for path in fallback_candidates {
-        if let Ok(text) = fs::read_to_string(&path) {
-            if load_gemini_conversation(&text).session_id.as_deref() == Some(session_id) {
-                return Some(path);
-            }
         }
     }
 
@@ -529,64 +381,6 @@ fn find_dsh_session_file(sessions_root: &Path, session_id: &str) -> Option<PathB
         }
         if let Some((p, _)) = best {
             return Some(p);
-        }
-    }
-    None
-}
-
-fn find_claude_session_file(claude_root: &Path, session_id: &str) -> Option<PathBuf> {
-    let target_name = format!("{session_id}.jsonl");
-    let projects = fs::read_dir(claude_root).ok()?;
-    for project in projects.flatten() {
-        if !project.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-            continue;
-        }
-        let candidate = project.path().join(&target_name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
-fn find_codex_session_file(codex_root: &Path, session_id: &str) -> Option<PathBuf> {
-    for (dir, depth) in [
-        (codex_root.join("sessions"), 3u32),
-        (codex_root.join("archived_sessions"), 0u32),
-    ] {
-        if let Some(found) = walk_codex_for_session(&dir, depth, session_id) {
-            return Some(found);
-        }
-    }
-    None
-}
-
-fn walk_codex_for_session(dir: &Path, depth: u32, session_id: &str) -> Option<PathBuf> {
-    let entries = fs::read_dir(dir).ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if ft.is_dir() {
-            if depth > 0 {
-                if let Some(found) = walk_codex_for_session(&path, depth - 1, session_id) {
-                    return Some(found);
-                }
-            }
-            continue;
-        }
-        if !ft.is_file() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.starts_with("rollout-")
-            || !(name.ends_with(".jsonl") || name.ends_with(".jsonl.zst"))
-        {
-            continue;
-        }
-        if codex_fallback_id(&path) == session_id || name.contains(session_id) {
-            return Some(path);
         }
     }
     None
@@ -866,570 +660,6 @@ fn parse_antigravity_turns(text: &str) -> Vec<ParsedTurn> {
     turns
 }
 
-fn parse_claude_turns(text: &str) -> Vec<ParsedTurn> {
-    let mut turns: Vec<ParsedTurn> = Vec::new();
-    let mut last_time = 0i64;
-
-    for (idx, raw_line) in text.split('\n').enumerate() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let Some(record) = parse_record(line) else {
-            continue;
-        };
-        let seq = (idx + 1) as i64;
-        let time = string_field(&record, "timestamp")
-            .and_then(parse_iso_millis)
-            .unwrap_or(last_time);
-        if time > last_time {
-            last_time = time;
-        }
-
-        match string_field(&record, "type").unwrap_or("") {
-            "user" => {
-                if record.get("isMeta").and_then(Value::as_bool) == Some(true) {
-                    continue;
-                }
-                let Some(content) = record.get("message").and_then(|m| m.get("content")) else {
-                    continue;
-                };
-                let mut has_tool_result = false;
-                if let Some(blocks) = content.as_array() {
-                    for block in blocks {
-                        if string_field(block, "type") == Some("tool_result") {
-                            has_tool_result = true;
-                            let turn = ensure_turn(&mut turns, time);
-                            turn.touch_time(time);
-                            let call_id = string_field(block, "tool_use_id").map(str::to_owned);
-                            let output = block
-                                .get("content")
-                                .map(extract_text_from_value)
-                                .unwrap_or_default();
-                            let is_error = block.get("is_error").and_then(Value::as_bool);
-                            turn.steps.push(WorkRecordStep {
-                                seq,
-                                time,
-                                kind: WorkStepKind::ToolResult,
-                                text: None,
-                                call_id,
-                                tool_name: None,
-                                tool_input: None,
-                                tool_output: (!output.trim().is_empty()).then_some(output),
-                                is_error,
-                            });
-                        }
-                    }
-                }
-                if !has_tool_result {
-                    let user_txt = extract_text_from_value(content);
-                    if !user_txt.trim().is_empty() {
-                        let turn_idx = (turns.len() + 1) as i64;
-                        turns.push(ParsedTurn::new(turn_idx, time));
-                    }
-                }
-            }
-            "assistant" => {
-                let Some(blocks) = record
-                    .get("message")
-                    .and_then(|m| m.get("content"))
-                    .and_then(Value::as_array)
-                else {
-                    continue;
-                };
-                let turn = ensure_turn(&mut turns, time);
-                turn.touch_time(time);
-                for block in blocks {
-                    match string_field(block, "type").unwrap_or("") {
-                        "thinking" => {
-                            if let Some(thinking) = string_field(block, "thinking")
-                                .or_else(|| string_field(block, "text"))
-                            {
-                                if !thinking.trim().is_empty() {
-                                    turn.steps.push(WorkRecordStep {
-                                        seq,
-                                        time,
-                                        kind: WorkStepKind::Thinking,
-                                        text: Some(thinking.to_owned()),
-                                        call_id: None,
-                                        tool_name: None,
-                                        tool_input: None,
-                                        tool_output: None,
-                                        is_error: None,
-                                    });
-                                }
-                            }
-                        }
-                        "tool_use" => {
-                            let name = string_field(block, "name").unwrap_or("tool").to_owned();
-                            let call_id = string_field(block, "id").map(str::to_owned);
-                            let args_val = block.get("input");
-                            let input = argument_text(args_val);
-                            if name.contains("flock_send") {
-                                if let Some(content) = extract_flock_send_content(args_val) {
-                                    turn.flock_send_contents.push(content);
-                                }
-                            }
-                            turn.steps.push(WorkRecordStep {
-                                seq,
-                                time,
-                                kind: WorkStepKind::ToolCall,
-                                text: None,
-                                call_id,
-                                tool_name: Some(name),
-                                tool_input: (!input.trim().is_empty()).then_some(input),
-                                tool_output: None,
-                                is_error: None,
-                            });
-                        }
-                        "text" => {
-                            if let Some(t) = string_field(block, "text") {
-                                if !t.trim().is_empty() {
-                                    turn.assistant_texts.push(t.to_owned());
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    turns
-}
-
-fn parse_codex_turns(text: &str) -> Vec<ParsedTurn> {
-    let mut turns: Vec<ParsedTurn> = Vec::new();
-    let mut last_turn_id: Option<String> = None;
-    let mut last_time = 0i64;
-
-    for (idx, raw_line) in text.split('\n').enumerate() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let Some(record) = parse_record(line) else {
-            continue;
-        };
-        let time = string_field(&record, "timestamp")
-            .and_then(parse_iso_millis)
-            .unwrap_or(last_time);
-        if time > last_time {
-            last_time = time;
-        }
-        let seq = number_field(&record, "ordinal").unwrap_or((idx + 1) as i64);
-        let payload = record.get("payload").filter(|v| v.is_object());
-
-        match string_field(&record, "type").unwrap_or("") {
-            "turn_context" => {
-                if let Some(p) = payload {
-                    if let Some(tid) = string_field(p, "turn_id") {
-                        if last_turn_id.as_deref() != Some(tid) {
-                            last_turn_id = Some(tid.to_owned());
-                            let turn_idx = (turns.len() + 1) as i64;
-                            turns.push(ParsedTurn::new(turn_idx, time));
-                        }
-                    }
-                }
-            }
-            "response_item" => {
-                let Some(p) = payload else {
-                    continue;
-                };
-                let turn = ensure_turn(&mut turns, time);
-                turn.touch_time(time);
-                match string_field(p, "type").unwrap_or("") {
-                    "reasoning" => {
-                        let thinking = extract_codex_reasoning(p);
-                        if !thinking.trim().is_empty() {
-                            turn.steps.push(WorkRecordStep {
-                                seq,
-                                time,
-                                kind: WorkStepKind::Thinking,
-                                text: Some(thinking),
-                                call_id: None,
-                                tool_name: None,
-                                tool_input: None,
-                                tool_output: None,
-                                is_error: None,
-                            });
-                        }
-                    }
-                    "function_call" => {
-                        let name = string_field(p, "name").unwrap_or("tool").to_owned();
-                        let call_id = string_field(p, "call_id").map(str::to_owned);
-                        let args_val = p.get("arguments");
-                        let input = argument_text(args_val);
-                        if name.contains("flock_send") {
-                            if let Some(content) = extract_flock_send_content(args_val) {
-                                turn.flock_send_contents.push(content);
-                            }
-                        }
-                        turn.steps.push(WorkRecordStep {
-                            seq,
-                            time,
-                            kind: WorkStepKind::ToolCall,
-                            text: None,
-                            call_id,
-                            tool_name: Some(name),
-                            tool_input: (!input.trim().is_empty()).then_some(input),
-                            tool_output: None,
-                            is_error: None,
-                        });
-                    }
-                    "custom_tool_call" => {
-                        let name = string_field(p, "name").unwrap_or("tool").to_owned();
-                        let call_id = string_field(p, "call_id").map(str::to_owned);
-                        let input = argument_text(p.get("input"));
-                        turn.steps.push(WorkRecordStep {
-                            seq,
-                            time,
-                            kind: WorkStepKind::ToolCall,
-                            text: None,
-                            call_id,
-                            tool_name: Some(name),
-                            tool_input: (!input.trim().is_empty()).then_some(input),
-                            tool_output: None,
-                            is_error: None,
-                        });
-                    }
-                    "web_search_call" => {
-                        let action = p.get("action").filter(|v| v.is_object());
-                        let query = action
-                            .and_then(|a| string_field(a, "query"))
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| argument_text(action.and_then(|a| a.get("queries"))));
-                        turn.steps.push(WorkRecordStep {
-                            seq,
-                            time,
-                            kind: WorkStepKind::ToolCall,
-                            text: None,
-                            call_id: string_field(p, "id").map(str::to_owned),
-                            tool_name: Some("web_search".to_owned()),
-                            tool_input: (!query.trim().is_empty()).then_some(query),
-                            tool_output: None,
-                            is_error: None,
-                        });
-                    }
-                    "function_call_output" | "custom_tool_call_output" => {
-                        let call_id = string_field(p, "call_id").map(str::to_owned);
-                        let output = p
-                            .get("output")
-                            .map(extract_text_from_value)
-                            .unwrap_or_default();
-                        turn.steps.push(WorkRecordStep {
-                            seq,
-                            time,
-                            kind: WorkStepKind::ToolResult,
-                            text: None,
-                            call_id,
-                            tool_name: None,
-                            tool_input: None,
-                            tool_output: (!output.trim().is_empty()).then_some(output),
-                            is_error: None,
-                        });
-                    }
-                    "message" => {
-                        if string_field(p, "role") == Some("assistant") {
-                            let text = p
-                                .get("content")
-                                .map(extract_text_from_value)
-                                .unwrap_or_default();
-                            if !text.trim().is_empty() {
-                                turn.assistant_texts.push(text);
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            _ => {}
-        }
-    }
-
-    turns
-}
-
-fn parse_opencode_turns(db_path: &Path, session_id: &str) -> Result<Vec<ParsedTurn>, String> {
-    let (messages, parts_by_msg) = load_opencode_session_messages_and_parts(db_path, session_id)?;
-    let mut turns: Vec<ParsedTurn> = Vec::new();
-    let mut seq = 0i64;
-
-    for msg in &messages {
-        let msg_time = normalize_opencode_ms(msg.time_created);
-        let msg_val = parse_record(&msg.data);
-        let role = msg_val
-            .as_ref()
-            .and_then(|v| string_field(v, "role"))
-            .unwrap_or("assistant");
-        let Some(parts) = parts_by_msg.get(&msg.id) else {
-            continue;
-        };
-
-        if role == "user" {
-            let has_text = parts.iter().any(|p| {
-                parse_record(&p.data).is_some_and(|v| {
-                    string_field(&v, "type") == Some("text")
-                        && string_field(&v, "text").is_some_and(|t| !t.trim().is_empty())
-                })
-            });
-            if has_text {
-                let turn_idx = (turns.len() + 1) as i64;
-                turns.push(ParsedTurn::new(turn_idx, msg_time));
-            }
-            seq += parts.len() as i64;
-            continue;
-        }
-
-        let turn = ensure_turn(&mut turns, msg_time);
-        turn.touch_time(msg_time);
-        for part in parts {
-            seq += 1;
-            let part_time = normalize_opencode_ms(part.time_created).max(msg_time);
-            turn.touch_time(part_time);
-            let Some(part_val) = parse_record(&part.data) else {
-                continue;
-            };
-            match string_field(&part_val, "type").unwrap_or("") {
-                "reasoning" => {
-                    if let Some(thinking) = string_field(&part_val, "text") {
-                        if !thinking.trim().is_empty() {
-                            turn.steps.push(WorkRecordStep {
-                                seq,
-                                time: part_time,
-                                kind: WorkStepKind::Thinking,
-                                text: Some(thinking.to_owned()),
-                                call_id: None,
-                                tool_name: None,
-                                tool_input: None,
-                                tool_output: None,
-                                is_error: None,
-                            });
-                        }
-                    }
-                }
-                "tool" => {
-                    let name = string_field(&part_val, "tool").unwrap_or("tool").to_owned();
-                    let call_id = string_field(&part_val, "callID").map(str::to_owned);
-                    let state_obj = part_val.get("state");
-                    let input_val = state_obj.and_then(|s| s.get("input"));
-                    let input = argument_text(input_val);
-                    if name.contains("flock_send") {
-                        if let Some(content) = extract_flock_send_content(input_val) {
-                            turn.flock_send_contents.push(content);
-                        }
-                    }
-                    turn.steps.push(WorkRecordStep {
-                        seq,
-                        time: part_time,
-                        kind: WorkStepKind::ToolCall,
-                        text: None,
-                        call_id: call_id.clone(),
-                        tool_name: Some(name),
-                        tool_input: (!input.trim().is_empty()).then_some(input),
-                        tool_output: None,
-                        is_error: None,
-                    });
-
-                    let status = state_obj.and_then(|s| string_field(s, "status"));
-                    let output = state_obj
-                        .and_then(|s| s.get("output").or_else(|| s.get("error")))
-                        .map(extract_text_from_value)
-                        .unwrap_or_default();
-                    if !output.trim().is_empty() {
-                        turn.steps.push(WorkRecordStep {
-                            seq,
-                            time: part_time,
-                            kind: WorkStepKind::ToolResult,
-                            text: None,
-                            call_id,
-                            tool_name: None,
-                            tool_input: None,
-                            tool_output: Some(output),
-                            is_error: status.map(|s| s == "error"),
-                        });
-                    }
-                }
-                "text" => {
-                    if let Some(t) = string_field(&part_val, "text") {
-                        if !t.trim().is_empty() {
-                            turn.assistant_texts.push(t.to_owned());
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    Ok(turns)
-}
-
-fn parse_gemini_turns(text: &str) -> Vec<ParsedTurn> {
-    let conv = load_gemini_conversation(text);
-    let mut turns: Vec<ParsedTurn> = Vec::new();
-    let mut last_time = conv.start_time.or(conv.last_updated).unwrap_or(0);
-
-    for (idx, msg) in conv.messages.iter().enumerate() {
-        let seq = (idx + 1) as i64;
-        let time = string_field(msg, "timestamp")
-            .and_then(parse_iso_millis)
-            .unwrap_or(last_time);
-        if time > last_time {
-            last_time = time;
-        }
-        let mtype = string_field(msg, "type").unwrap_or("");
-        match mtype {
-            "user" => {
-                let user_txt = msg
-                    .get("content")
-                    .map(extract_gemini_content_text)
-                    .unwrap_or_default();
-                if !user_txt.trim().is_empty() {
-                    let turn_idx = (turns.len() + 1) as i64;
-                    turns.push(ParsedTurn::new(turn_idx, time));
-                }
-            }
-            "gemini" | "assistant" | "model" => {
-                let turn = ensure_turn(&mut turns, time);
-                turn.touch_time(time);
-
-                if let Some(thoughts) = msg.get("thoughts").and_then(Value::as_array) {
-                    for thought in thoughts {
-                        let thought_text = match thought {
-                            Value::String(s) => s.trim().to_owned(),
-                            Value::Object(map) => {
-                                let subj = map
-                                    .get("subject")
-                                    .and_then(Value::as_str)
-                                    .map(str::trim)
-                                    .unwrap_or("");
-                                let desc = map
-                                    .get("description")
-                                    .or_else(|| map.get("text"))
-                                    .and_then(Value::as_str)
-                                    .map(str::trim)
-                                    .unwrap_or("");
-                                match (subj.is_empty(), desc.is_empty()) {
-                                    (false, false) => format!("{subj}: {desc}"),
-                                    (false, true) => subj.to_owned(),
-                                    (true, false) => desc.to_owned(),
-                                    (true, true) => String::new(),
-                                }
-                            }
-                            _ => String::new(),
-                        };
-                        if !thought_text.is_empty() {
-                            turn.steps.push(WorkRecordStep {
-                                seq,
-                                time,
-                                kind: WorkStepKind::Thinking,
-                                text: Some(thought_text),
-                                call_id: None,
-                                tool_name: None,
-                                tool_input: None,
-                                tool_output: None,
-                                is_error: None,
-                            });
-                        }
-                    }
-                }
-
-                if let Some(tool_calls) = msg.get("toolCalls").and_then(Value::as_array) {
-                    for tc in tool_calls {
-                        let name = string_field(tc, "name")
-                            .or_else(|| string_field(tc, "displayName"))
-                            .unwrap_or("tool")
-                            .to_owned();
-                        let call_id = string_field(tc, "id").map(str::to_owned);
-                        let args_val = tc.get("args");
-                        let input = argument_text(args_val);
-                        if name.contains("flock_send") {
-                            if let Some(content) = extract_flock_send_content(args_val) {
-                                turn.flock_send_contents.push(content);
-                            }
-                        }
-                        turn.steps.push(WorkRecordStep {
-                            seq,
-                            time,
-                            kind: WorkStepKind::ToolCall,
-                            text: None,
-                            call_id: call_id.clone(),
-                            tool_name: Some(name),
-                            tool_input: (!input.trim().is_empty()).then_some(input),
-                            tool_output: None,
-                            is_error: None,
-                        });
-
-                        let status = string_field(tc, "status");
-                        let result_text = tc
-                            .get("resultDisplay")
-                            .or_else(|| tc.get("result"))
-                            .map(extract_text_from_value)
-                            .unwrap_or_default();
-                        if !result_text.trim().is_empty() {
-                            turn.steps.push(WorkRecordStep {
-                                seq,
-                                time,
-                                kind: WorkStepKind::ToolResult,
-                                text: None,
-                                call_id,
-                                tool_name: None,
-                                tool_input: None,
-                                tool_output: Some(result_text),
-                                is_error: status.map(|s| s.eq_ignore_ascii_case("error")),
-                            });
-                        }
-                    }
-                }
-
-                if let Some(body) = msg.get("content").map(extract_gemini_content_text) {
-                    if !body.trim().is_empty() {
-                        turn.assistant_texts.push(body);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    turns
-}
-
-fn extract_codex_reasoning(payload: &Value) -> String {
-    let mut parts = Vec::new();
-    if let Some(summary) = payload.get("summary").and_then(Value::as_array) {
-        for item in summary {
-            if let Some(t) = string_field(item, "text") {
-                if !t.trim().is_empty() {
-                    parts.push(t.trim().to_owned());
-                }
-            }
-        }
-    }
-    if parts.is_empty() {
-        if let Some(content) = payload.get("content").and_then(Value::as_array) {
-            for item in content {
-                if let Some(t) = string_field(item, "text") {
-                    if !t.trim().is_empty() {
-                        parts.push(t.trim().to_owned());
-                    }
-                }
-            }
-        }
-    }
-    if parts.is_empty() {
-        if let Some(t) = string_field(payload, "text") {
-            if !t.trim().is_empty() {
-                parts.push(t.trim().to_owned());
-            }
-        }
-    }
-    parts.join("\n")
-}
-
 fn extract_flock_send_content(raw: Option<&Value>) -> Option<String> {
     let val = raw?;
     match val {
@@ -1622,10 +852,9 @@ mod tests {
     }
 
     #[test]
-    fn extracts_antigravity_claude_and_codex_work_records() {
+    fn extracts_antigravity_work_records() {
         let tmp = TempDir::new().unwrap();
 
-        // Antigravity fixture (unindexed fallback)
         let ag_root = tmp.path().join("brain");
         let ag_logs = ag_root
             .join("conv-agy-1")
@@ -1640,41 +869,8 @@ mod tests {
         .join("\n");
         fs::write(ag_logs.join("transcript.jsonl"), ag_log).unwrap();
 
-        // Claude fixture
-        let cl_root = tmp.path().join("claude_projects");
-        fs::create_dir_all(cl_root.join("proj-a")).unwrap();
-        let cl_log = [
-            r#"{"type":"user","timestamp":"2026-12-04T10:00:00Z","message":{"content":"Audit queue.rs"}}"#,
-            r#"{"type":"assistant","timestamp":"2026-12-04T10:00:01Z","message":{"content":[{"type":"thinking","thinking":"Inspecting queue logic"},{"type":"tool_use","id":"tu-1","name":"Read","input":{"file_path":"queue.rs"}}]}}"#,
-            r#"{"type":"user","timestamp":"2026-12-04T10:00:02Z","message":{"content":[{"type":"tool_result","tool_use_id":"tu-1","content":"fn run_queue_tick() {}"}]}}"#,
-            r#"{"type":"assistant","timestamp":"2026-12-04T10:00:03Z","message":{"content":[{"type":"text","text":"Queue looks healthy."}]}}"#,
-        ]
-        .join("\n");
-        fs::write(cl_root.join("proj-a").join("claude-s1.jsonl"), cl_log).unwrap();
-
-        // Codex fixture
-        let cx_root = tmp.path().join("codex");
-        fs::create_dir_all(cx_root.join("sessions/2026/12/04")).unwrap();
-        let cx_log = [
-            r#"{"timestamp":"2026-12-04T10:00:00Z","ordinal":1,"type":"turn_context","payload":{"turn_id":"t1"}}"#,
-            r#"{"timestamp":"2026-12-04T10:00:01Z","ordinal":2,"type":"response_item","payload":{"type":"reasoning","summary":[{"type":"summary_text","text":"Need to run cargo check"}]}}"#,
-            r#"{"timestamp":"2026-12-04T10:00:02Z","ordinal":3,"type":"response_item","payload":{"type":"function_call","call_id":"fc-1","name":"shell","arguments":"{\"cmd\":\"cargo check\"}"}}"#,
-            r#"{"timestamp":"2026-12-04T10:00:03Z","ordinal":4,"type":"response_item","payload":{"type":"function_call_output","call_id":"fc-1","output":"Finished dev profile"}}"#,
-            r#"{"timestamp":"2026-12-04T10:00:04Z","ordinal":5,"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Build succeeded."}]}}"#,
-        ]
-        .join("\n");
-        fs::write(
-            cx_root
-                .join("sessions/2026/12/04")
-                .join("rollout-2026-12-04T10-00-00-019d2d03-6b7c-7f50-94f2-0df2a1c99a49.jsonl"),
-            cx_log,
-        )
-        .unwrap();
-
         let mut cfg = SessionGraphConfig::isolated(tmp.path().join("sg.db"));
         cfg.antigravity_root = Some(ag_root);
-        cfg.claude_root = Some(cl_root);
-        cfg.codex_root = Some(cx_root);
 
         let ag_res = read_work_record_with_config(
             &cfg,
@@ -1690,156 +886,6 @@ mod tests {
         assert_eq!(ag_res.steps.len(), 4);
         assert_eq!(ag_res.steps[0].kind, WorkStepKind::Thinking);
         assert_eq!(ag_res.steps[1].tool_name.as_deref(), Some("run_command"));
-
-        let cl_res = read_work_record_with_config(
-            &cfg,
-            &WorkRecordRequest {
-                source: Some("claude".to_owned()),
-                session_id: "claude-s1".to_owned(),
-                target_time_ms: None,
-                message_content: Some("Queue looks healthy.".to_owned()),
-                max_steps: None,
-            },
-        );
-        assert!(cl_res.available);
-        assert_eq!(cl_res.steps.len(), 3);
-        assert_eq!(cl_res.steps[0].kind, WorkStepKind::Thinking);
-        assert_eq!(cl_res.steps[1].kind, WorkStepKind::ToolCall);
-        assert_eq!(cl_res.steps[2].kind, WorkStepKind::ToolResult);
-
-        let cx_res = read_work_record_with_config(
-            &cfg,
-            &WorkRecordRequest {
-                source: Some("codex".to_owned()),
-                session_id: "019d2d03-6b7c-7f50-94f2-0df2a1c99a49".to_owned(),
-                target_time_ms: None,
-                message_content: Some("Build succeeded.".to_owned()),
-                max_steps: None,
-            },
-        );
-        assert!(cx_res.available);
-        assert_eq!(cx_res.steps.len(), 3);
-        assert_eq!(cx_res.steps[0].text.as_deref(), Some("Need to run cargo check"));
-        assert_eq!(cx_res.steps[1].tool_name.as_deref(), Some("shell"));
-        assert_eq!(
-            cx_res.steps[2].tool_output.as_deref(),
-            Some("Finished dev profile")
-        );
-    }
-
-    #[test]
-    fn extracts_opencode_and_gemini_work_records() {
-        let tmp = TempDir::new().unwrap();
-
-        // OpenCode SQLite fixture
-        let oc_db = tmp.path().join("opencode.db");
-        {
-            let conn = rusqlite::Connection::open(&oc_db).unwrap();
-            conn.execute_batch(
-                "CREATE TABLE session (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, parent_id TEXT, slug TEXT NOT NULL, directory TEXT NOT NULL, title TEXT NOT NULL, version TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL);
-                 CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL);
-                 CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT NOT NULL, session_id TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL);",
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO session VALUES ('ses_oc_wr', 'p1', NULL, 's1', '/tmp/proj', 'OC WR', '1.0', 1000, 2000)",
-                [],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO message VALUES ('m1', 'ses_oc_wr', 1100, 1100, ?1)",
-                params![r#"{"role":"user"}"#],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO part VALUES ('p1', 'm1', 'ses_oc_wr', 1100, 1100, ?1)",
-                params![r#"{"type":"text","text":"Run check"}"#],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO message VALUES ('m2', 'ses_oc_wr', 1200, 1500, ?1)",
-                params![r#"{"role":"assistant"}"#],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO part VALUES ('p2', 'm2', 'ses_oc_wr', 1210, 1210, ?1)",
-                params![r#"{"type":"reasoning","text":"Checking Cargo status"}"#],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO part VALUES ('p3', 'm2', 'ses_oc_wr', 1300, 1300, ?1)",
-                params![r#"{"type":"tool","tool":"bash","callID":"c1","state":{"status":"completed","input":{"command":"cargo check"},"output":"ok"}}"#],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO part VALUES ('p4', 'm2', 'ses_oc_wr', 1400, 1400, ?1)",
-                params![r#"{"type":"text","text":"All green."}"#],
-            )
-            .unwrap();
-        }
-
-        // Gemini CLI fixture
-        let gm_root = tmp.path().join("gemini_tmp");
-        fs::create_dir_all(gm_root.join("proj/chats")).unwrap();
-        fs::write(
-            gm_root.join("proj/chats/session-2026-12-05T10-00-gemwr123.json"),
-            serde_json::json!({
-                "sessionId": "gemwr123-full",
-                "startTime": "2026-12-05T10:00:00Z",
-                "lastUpdated": "2026-12-05T10:01:00Z",
-                "messages": [
-                    {"id":"u1","type":"user","timestamp":"2026-12-05T10:00:01Z","content":"Inspect files"},
-                    {
-                        "id":"g1",
-                        "type":"gemini",
-                        "timestamp":"2026-12-05T10:00:05Z",
-                        "thoughts":[{"subject":"Plan","description":"Read Cargo.toml"}],
-                        "toolCalls":[{"id":"tc1","name":"read_file","args":{"path":"Cargo.toml"},"status":"success","resultDisplay":"[workspace]"}],
-                        "content":"Inspected Cargo.toml."
-                    }
-                ]
-            })
-            .to_string(),
-        )
-        .unwrap();
-
-        let mut cfg = SessionGraphConfig::isolated(tmp.path().join("sg.db"));
-        cfg.opencode_db_path = Some(oc_db);
-        cfg.gemini_root = Some(gm_root);
-
-        let oc_res = read_work_record_with_config(
-            &cfg,
-            &WorkRecordRequest {
-                source: Some("opencode".to_owned()),
-                session_id: "ses_oc_wr".to_owned(),
-                target_time_ms: None,
-                message_content: Some("All green.".to_owned()),
-                max_steps: None,
-            },
-        );
-        assert!(oc_res.available);
-        assert_eq!(oc_res.steps.len(), 3);
-        assert_eq!(oc_res.steps[0].kind, WorkStepKind::Thinking);
-        assert_eq!(oc_res.steps[0].text.as_deref(), Some("Checking Cargo status"));
-        assert_eq!(oc_res.steps[1].tool_name.as_deref(), Some("bash"));
-        assert_eq!(oc_res.steps[2].tool_output.as_deref(), Some("ok"));
-
-        let gm_res = read_work_record_with_config(
-            &cfg,
-            &WorkRecordRequest {
-                source: Some("gemini".to_owned()),
-                session_id: "gemwr123-full".to_owned(),
-                target_time_ms: None,
-                message_content: Some("Inspected Cargo.toml.".to_owned()),
-                max_steps: None,
-            },
-        );
-        assert!(gm_res.available);
-        assert_eq!(gm_res.steps.len(), 3);
-        assert_eq!(gm_res.steps[0].kind, WorkStepKind::Thinking);
-        assert_eq!(gm_res.steps[0].text.as_deref(), Some("Plan: Read Cargo.toml"));
-        assert_eq!(gm_res.steps[1].tool_name.as_deref(), Some("read_file"));
-        assert_eq!(gm_res.steps[2].tool_output.as_deref(), Some("[workspace]"));
     }
 
     #[test]

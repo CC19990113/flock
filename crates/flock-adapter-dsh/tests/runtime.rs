@@ -558,7 +558,7 @@ async fn runtime_turn_completed_ignores_human_initiated_turns_and_clears_stale_d
                 peer_id: "dsh".to_string(),
                 session_id: "dsh-human-1".to_string(),
                 room_id: Some(room_a.id.clone()),
-                content: "Sent to Claude!".to_string(),
+                content: "Sent to Antigravity!".to_string(),
             },
         )
         .await

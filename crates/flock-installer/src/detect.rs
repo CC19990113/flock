@@ -1,13 +1,10 @@
-use crate::guard::{
-    CLAUDE_FLOCK_MCP_PERMISSION_ENTRIES, has_flock_block, json_array_contains_all,
-    json_has_key_path, toml_has_table_path,
-};
+use crate::guard::has_flock_block;
 use crate::paths::InstallerPaths;
 use crate::registry::{HARNESS_REGISTRY, HarnessDescriptor, HarnessIntegrationKind};
 use flock_core::paths::read_auth_token;
 use flock_core::{HarnessDetection, HarnessTarget, Result};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 #[cfg(any(unix, windows))]
 use std::process::Command;
 
@@ -17,7 +14,7 @@ struct ProcessEntry {
     args: String,
 }
 
-/// Detects installed, applied, and running status for all 6 Flock harnesses.
+/// Detects installed, applied, and running status for all Flock harnesses.
 pub fn detect_with_paths(paths: &InstallerPaths) -> Result<Vec<HarnessDetection>> {
     let processes = if paths.probe_processes {
         snapshot_processes()
@@ -52,16 +49,6 @@ fn detect_descriptor_with_processes(
     match desc.integration {
         HarnessIntegrationKind::AntigravityPlugin => detect_antigravity(paths, desc, processes),
         HarnessIntegrationKind::DshDesktopCordis => detect_dsh_desktop(paths, desc, processes),
-        HarnessIntegrationKind::JsonMcpConfig { key_path, .. } => {
-            detect_config_harness(paths, desc, processes, |bytes| {
-                json_has_key_path(bytes, key_path)
-            })
-        }
-        HarnessIntegrationKind::TomlMcpConfig { table_path, .. } => {
-            detect_config_harness(paths, desc, processes, |bytes| {
-                toml_has_table_path(bytes, table_path)
-            })
-        }
     }
 }
 
@@ -187,115 +174,11 @@ fn detect_dsh_desktop(
     }
 }
 
-fn detect_config_harness<F>(
-    paths: &InstallerPaths,
-    desc: &HarnessDescriptor,
-    processes: &[ProcessEntry],
-    has_flock_entry: F,
-) -> HarnessDetection
-where
-    F: Fn(&[u8]) -> bool,
-{
-    let bin_path = find_harness_cli_binary(desc, paths);
-    let config_path = desc
-        .config_path(paths)
-        .unwrap_or_else(|| paths.home_dir.clone());
-    let config_exists = config_path.is_file();
-
-    let extra_dir_exists = match desc.target {
-        HarnessTarget::ClaudeCode => paths.claude_dir().exists(),
-        HarnessTarget::Codex => paths.codex_dir().exists(),
-        HarnessTarget::OpenCode => paths.opencode_dir().exists(),
-        HarnessTarget::GeminiCli => {
-            paths.gemini_home.join("oauth_creds.json").is_file()
-                || paths.gemini_home.join("tmp").is_dir()
-        }
-        _ => false,
-    };
-
-    let installed = config_exists || extra_dir_exists || bin_path.is_some();
-
-    let raw_bytes = fs::read(&config_path).ok();
-    let entry_present = raw_bytes.as_deref().is_some_and(has_flock_entry);
-    let token_synced = !entry_present
-        || raw_bytes
-            .as_deref()
-            .is_some_and(|bytes| config_has_current_token(paths, bytes));
-    let permissions_synced = if desc.target == HarnessTarget::ClaudeCode {
-        fs::read(paths.claude_settings_path())
-            .ok()
-            .as_deref()
-            .is_some_and(|bytes| {
-                json_array_contains_all(
-                    bytes,
-                    &["permissions", "allow"],
-                    CLAUDE_FLOCK_MCP_PERMISSION_ENTRIES,
-                )
-            })
-    } else {
-        true
-    };
-    let applied = entry_present && token_synced && permissions_synced;
-
-    let details = format_config_details(
-        &config_path,
-        config_exists,
-        applied,
-        entry_present && !token_synced,
-        entry_present && !permissions_synced,
-        bin_path.as_deref(),
-    );
-
-    let (proc_gui, proc_cli) = classify_running_modes(processes, desc.target);
-    let running_gui = desc.supports_gui && proc_gui;
-    let running_cli = desc.supports_cli && (bin_path.is_some() || proc_cli);
-
-    HarnessDetection {
-        id: desc.id.to_string(),
-        name: desc.name.to_string(),
-        installed,
-        applied,
-        running: running_gui || running_cli,
-        running_gui,
-        running_cli,
-        supports_gui: desc.supports_gui,
-        supports_cli: desc.supports_cli,
-        details,
-        phase2: false,
-    }
-}
-
 fn config_has_current_token(paths: &InstallerPaths, bytes: &[u8]) -> bool {
     match read_auth_token(&paths.flock_home) {
         Some(token) => String::from_utf8_lossy(bytes).contains(&format!("token={token}")),
         None => true,
     }
-}
-
-fn format_config_details(
-    config_path: &Path,
-    config_exists: bool,
-    applied: bool,
-    token_stale: bool,
-    mcp_permissions_missing: bool,
-    bin_path: Option<&Path>,
-) -> String {
-    let mut parts = vec![format!(
-        "config={} (exists={}, applied={})",
-        config_path.display(),
-        config_exists,
-        applied
-    )];
-    if token_stale {
-        parts.push("token_stale=true".to_string());
-    }
-    if mcp_permissions_missing {
-        parts.push("mcp_permissions_missing=true".to_string());
-    }
-    if let Some(bin) = bin_path {
-        parts.push(format!("bin={}", bin.display()));
-    }
-    parts.join(", ")
 }
 
 /// Returns `true` if `meta` is a symbolic link or a Windows NTFS reparse point / junction.
@@ -477,9 +360,6 @@ fn classify_running_modes(processes: &[ProcessEntry], target: HarnessTarget) -> 
             match target {
                 HarnessTarget::Antigravity if lower == "antigravity.exe" => gui = true,
                 HarnessTarget::DshDesktop if lower == "deepseek harness.exe" => gui = true,
-                HarnessTarget::OpenCode if lower == "opencode.exe" => gui = true,
-                HarnessTarget::OpenCode if lower == "opencode-cli.exe" => cli = true,
-                HarnessTarget::GeminiCli if lower == "gemini.exe" => cli = true,
                 _ => {}
             }
             continue;
@@ -499,22 +379,7 @@ fn classify_running_modes(processes: &[ProcessEntry], target: HarnessTarget) -> 
                     gui = true;
                 }
             }
-            HarnessTarget::ClaudeCode => {
-                if args.contains("Claude.app/Contents/MacOS/Claude") {
-                    gui = true;
-                }
-            }
-            HarnessTarget::Codex => {
-                if args.contains("Codex.app/Contents/MacOS/Codex") {
-                    gui = true;
-                }
-            }
-            HarnessTarget::OpenCode => {
-                if args.contains("OpenCode.app/Contents/MacOS/OpenCode") {
-                    gui = true;
-                }
-            }
-            HarnessTarget::GeminiCli | HarnessTarget::All => {}
+            HarnessTarget::All => {}
         }
 
         // macOS / Unix CLI terminal process matching.
@@ -523,36 +388,6 @@ fn classify_running_modes(processes: &[ProcessEntry], target: HarnessTarget) -> 
             HarnessTarget::DshDesktop => {
                 matches_cli_process(args, &["dsh"], &["/dsh/cli.js", "/dsh-cli/cli.js"])
             }
-            HarnessTarget::ClaudeCode => matches_cli_process(
-                args,
-                &["claude"],
-                &[
-                    "/claude",
-                    "/claude.js",
-                    "/claude-code/cli.js",
-                    "/@anthropic-ai/claude-code/cli.js",
-                ],
-            ),
-            HarnessTarget::Codex => matches_cli_process(
-                args,
-                &["codex"],
-                &["/codex", "/codex.js", "/@openai/codex/bin/codex.js"],
-            ),
-            HarnessTarget::OpenCode => matches_cli_process(
-                args,
-                &["opencode", "opencode-cli"],
-                &["/opencode", "/opencode-cli", "/opencode/bin/opencode"],
-            ),
-            HarnessTarget::GeminiCli => matches_cli_process(
-                args,
-                &["gemini"],
-                &[
-                    "/gemini",
-                    "/gemini.js",
-                    "/gemini-cli/dist/index.js",
-                    "/@google/gemini-cli/dist/index.js",
-                ],
-            ),
             HarnessTarget::All => false,
         };
         if is_cli {
@@ -579,26 +414,16 @@ mod tests {
     }
 
     #[test]
-    fn classifies_gui_apps_and_rejects_helpers_and_consumer_gemini() {
+    fn classifies_gui_apps_and_rejects_helpers() {
         let procs = vec![
             proc_entry("/Applications/Antigravity.app/Contents/MacOS/Antigravity --remote-debugging-port=0"),
             proc_entry("/Applications/Antigravity.app/Contents/Frameworks/Antigravity Helper.app/Contents/MacOS/Antigravity Helper"),
             proc_entry("/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness --expose-internals /Applications/DeepSeek Harness.app/Contents/Resources/app.asar/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/index.js"),
             proc_entry("/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness --profile larkqa --no-open"),
-            proc_entry("/Applications/Claude.app/Contents/MacOS/Claude"),
-            proc_entry("/Applications/Claude Code URL Handler.app/Contents/MacOS/Claude Code URL Handler"),
-            proc_entry("/Applications/Codex.app/Contents/MacOS/Codex"),
-            proc_entry("/Applications/OpenCode.app/Contents/MacOS/OpenCode"),
-            proc_entry("/Applications/Gemini.app/Contents/MacOS/Gemini"),
         ];
 
         assert_eq!(classify_running_modes(&procs, HarnessTarget::Antigravity), (true, false));
         assert_eq!(classify_running_modes(&procs, HarnessTarget::DshDesktop), (true, false));
-        assert_eq!(classify_running_modes(&procs, HarnessTarget::ClaudeCode), (true, false));
-        assert_eq!(classify_running_modes(&procs, HarnessTarget::Codex), (true, false));
-        assert_eq!(classify_running_modes(&procs, HarnessTarget::OpenCode), (true, false));
-        // Consumer Gemini.app must NOT count as Gemini CLI GUI.
-        assert_eq!(classify_running_modes(&procs, HarnessTarget::GeminiCli), (false, false));
 
         // --no-open DSH background daemon alone does not count as active GUI.
         let no_open_only = vec![proc_entry(
@@ -611,37 +436,21 @@ mod tests {
     }
 
     #[test]
-    fn classifies_cli_binaries_and_node_wrappers_and_ignores_false_positives() {
+    fn classifies_cli_binaries_and_ignores_false_positives() {
         let procs = vec![
-            proc_entry("/usr/local/bin/claude"),
-            proc_entry("/opt/homebrew/bin/codex --search"),
-            proc_entry("/Users/admin/.local/bin/opencode-cli serve"),
-            proc_entry("node --no-warnings /usr/local/lib/node_modules/@google/gemini-cli/dist/index.js"),
             proc_entry("/usr/local/bin/dsh"),
             proc_entry("/usr/local/bin/agy chat"),
             // False positives that must be excluded:
-            proc_entry("/Users/admin/.trae/extensions/openai.chatgpt-26.908.40401-darwin-arm64/bin/macos-aarch64/codex -c features.code_mode_host=true app-server"),
             proc_entry("/usr/local/bin/node /usr/local/lib/node_modules/antigravity-gateway/src/service-runner.js"),
             proc_entry("/Users/admin/.dsh/gemini-bridge/cli-proxy-api --config /Users/admin/.dsh/gemini-bridge/config.yaml"),
-            proc_entry("/Applications/Gemini.app/Contents/Helpers/crashpad_handler --database=/tmp"),
+            proc_entry("/Applications/Antigravity.app/Contents/Helpers/crashpad_handler --database=/tmp"),
         ];
 
         assert_eq!(classify_running_modes(&procs, HarnessTarget::Antigravity), (false, true));
         assert_eq!(classify_running_modes(&procs, HarnessTarget::DshDesktop), (false, true));
-        assert_eq!(classify_running_modes(&procs, HarnessTarget::ClaudeCode), (false, true));
-        assert_eq!(classify_running_modes(&procs, HarnessTarget::Codex), (false, true));
-        assert_eq!(classify_running_modes(&procs, HarnessTarget::OpenCode), (false, true));
-        assert_eq!(classify_running_modes(&procs, HarnessTarget::GeminiCli), (false, true));
 
-        let false_positives_only = procs[6..].to_vec();
-        for target in [
-            HarnessTarget::Antigravity,
-            HarnessTarget::DshDesktop,
-            HarnessTarget::ClaudeCode,
-            HarnessTarget::Codex,
-            HarnessTarget::OpenCode,
-            HarnessTarget::GeminiCli,
-        ] {
+        let false_positives_only = procs[2..].to_vec();
+        for target in [HarnessTarget::Antigravity, HarnessTarget::DshDesktop] {
             assert_eq!(classify_running_modes(&false_positives_only, target), (false, false));
         }
     }
@@ -649,11 +458,11 @@ mod tests {
     #[test]
     fn classifies_simultaneous_gui_and_cli_running() {
         let procs = vec![
-            proc_entry("/Applications/Claude.app/Contents/MacOS/Claude"),
-            proc_entry("/usr/local/bin/claude -p hello"),
+            proc_entry("/Applications/Antigravity.app/Contents/MacOS/Antigravity"),
+            proc_entry("/usr/local/bin/agy chat"),
         ];
         assert_eq!(
-            classify_running_modes(&procs, HarnessTarget::ClaudeCode),
+            classify_running_modes(&procs, HarnessTarget::Antigravity),
             (true, true)
         );
     }
@@ -664,53 +473,32 @@ mod tests {
         let dir = tmp.path().join("npm");
         fs::create_dir_all(&dir).unwrap();
 
-        fs::write(dir.join("codex"), "#!/bin/sh\n").unwrap();
-        assert_eq!(find_binary_in_dirs("codex", &[dir.clone()], true), None);
+        fs::write(dir.join("agy"), "#!/bin/sh\n").unwrap();
+        assert_eq!(find_binary_in_dirs("agy", &[dir.clone()], true), None);
 
-        fs::write(dir.join("codex.bat"), "@echo off\r\n").unwrap();
+        fs::write(dir.join("agy.bat"), "@echo off\r\n").unwrap();
         assert_eq!(
-            find_binary_in_dirs("codex", &[dir.clone()], true),
-            Some(dir.join("codex.bat"))
+            find_binary_in_dirs("agy", &[dir.clone()], true),
+            Some(dir.join("agy.bat"))
         );
 
-        fs::write(dir.join("codex.cmd"), "@echo off\r\n").unwrap();
+        fs::write(dir.join("agy.cmd"), "@echo off\r\n").unwrap();
         assert_eq!(
-            find_binary_in_dirs("codex", &[dir.clone()], true),
-            Some(dir.join("codex.cmd"))
+            find_binary_in_dirs("agy", &[dir.clone()], true),
+            Some(dir.join("agy.cmd"))
         );
 
-        fs::write(dir.join("codex.exe"), "MZ").unwrap();
+        fs::write(dir.join("agy.exe"), "MZ").unwrap();
         assert_eq!(
-            find_binary_in_dirs("codex", &[dir.clone()], true),
-            Some(dir.join("codex.exe"))
+            find_binary_in_dirs("agy", &[dir.clone()], true),
+            Some(dir.join("agy.exe"))
         );
 
         // Non-Windows mode matches bare binary
         assert_eq!(
-            find_binary_in_dirs("codex", &[dir.clone()], false),
-            Some(dir.join("codex"))
+            find_binary_in_dirs("agy", &[dir.clone()], false),
+            Some(dir.join("agy"))
         );
-    }
-
-    #[test]
-    fn detects_opencode_cli_alias_in_windows_mode() {
-        let tmp = tempfile::tempdir().unwrap();
-        let res_dir = tmp.path().join("OpenCode").join("resources");
-        fs::create_dir_all(&res_dir).unwrap();
-        fs::write(res_dir.join("opencode-cli.exe"), "MZ").unwrap();
-
-        let mut paths = InstallerPaths::for_sandbox(
-            tmp.path().to_path_buf(),
-            tmp.path().join("flock"),
-            tmp.path().join("dsh"),
-            tmp.path().join("gemini"),
-            tmp.path().to_path_buf(),
-        );
-        paths.extra_bin_dirs = vec![res_dir.clone()];
-        let desc = HarnessDescriptor::find_by_id("opencode").unwrap();
-
-        let found = find_binary_for_paths_mode(desc.cli_binary_aliases, &paths, true);
-        assert_eq!(found, Some(res_dir.join("opencode-cli.exe")));
     }
 
     #[test]
@@ -743,11 +531,11 @@ mod tests {
     }
 
     #[test]
-    fn capability_matrix_and_consumer_claude_app_do_not_expose_unsupported_gui_or_cli() {
+    fn capability_matrix_respects_supported_gui_and_cli_modes() {
         let tmp = tempfile::tempdir().unwrap();
         let bin_dir = tmp.path().join("bin");
         fs::create_dir_all(&bin_dir).unwrap();
-        for name in ["agy", "dsh", "claude", "codex", "opencode", "gemini"] {
+        for name in ["agy", "dsh"] {
             #[cfg(windows)]
             let file = format!("{name}.exe");
             #[cfg(not(windows))]
@@ -766,6 +554,7 @@ mod tests {
         paths.probe_processes = false;
 
         let detected = detect_with_paths(&paths).unwrap();
+        assert_eq!(detected.len(), 2);
         let by_id = |id: &str| detected.iter().find(|d| d.id == id).unwrap().clone();
 
         let agy = by_id("antigravity");
@@ -775,23 +564,5 @@ mod tests {
         let dsh = by_id("dsh_desktop");
         assert_eq!((dsh.supports_gui, dsh.supports_cli), (true, false));
         assert!(!dsh.running_cli);
-
-        for id in ["claude", "codex", "opencode", "gemini"] {
-            let item = by_id(id);
-            assert_eq!(
-                (item.supports_gui, item.supports_cli),
-                (false, true),
-                "harness {id}"
-            );
-            assert!(!item.running_gui, "harness {id} must not report running_gui");
-            assert!(item.running_cli, "harness {id} should report running_cli");
-        }
-
-        // Consumer Claude.app must never be promoted to Flock GUI running when supports_gui is false.
-        let desc = HarnessDescriptor::find_by_id("claude").unwrap();
-        let procs = vec![proc_entry("/Applications/Claude.app/Contents/MacOS/Claude")];
-        let (proc_gui, _) = classify_running_modes(&procs, desc.target);
-        assert!(proc_gui);
-        assert!(!(desc.supports_gui && proc_gui));
     }
 }

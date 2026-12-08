@@ -240,7 +240,7 @@ async fn hook_lifecycle_tracks_state_and_stop_hook_drains_queued_messages() {
             strategy: SessionStrategy::Existing {
                 session_id: "conv-hook-1".to_string(),
             },
-            messages: vec![make_msg("m1", "room-42", "claude", "Please check clippy")],
+            messages: vec![make_msg("m1", "room-42", "dsh", "Please check clippy")],
             caller_workspace: Some("/Users/dev/flock".to_string()),
             is_new_session: false,
         })
@@ -685,7 +685,7 @@ async fn http_routes_serve_register_env_wait_inbox_and_hook() {
             strategy: SessionStrategy::Existing {
                 session_id: "conv-http-1".to_string(),
             },
-            messages: vec![make_msg("m-http", "room-http", "codex", "Wake up!")],
+            messages: vec![make_msg("m-http", "room-http", "dsh", "Wake up!")],
             caller_workspace: Some("/Users/dev/flock".to_string()),
             is_new_session: false,
         })
@@ -825,7 +825,7 @@ async fn wait_inbox_when_already_idle_registers_waiter_before_notifying_queue_an
             .inbox()
             .push_messages(
                 "conv-already-idle",
-                vec![make_msg("m-fast", "room-1", "codex", "No lost wakeup!")],
+                vec![make_msg("m-fast", "room-1", "dsh", "No lost wakeup!")],
             )
             .await;
     });

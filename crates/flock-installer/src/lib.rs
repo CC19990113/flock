@@ -16,22 +16,18 @@ pub use flock_core::{
     HarnessTarget, Result,
 };
 pub use guard::{
-    CLAUDE_FLOCK_MCP_PERMISSION_ENTRIES, FLOCK_BLOCK_END, FLOCK_BLOCK_START, FLOCK_DSH_PATCH_LINE,
-    build_patched_cordis_bytes, build_patched_json_allowlist_bytes, build_patched_json_bytes,
-    build_patched_toml_bytes, build_unpatched_cordis_bytes, build_unpatched_json_allowlist_bytes,
+    FLOCK_BLOCK_END, FLOCK_BLOCK_START, FLOCK_DSH_PATCH_LINE, build_patched_cordis_bytes,
+    build_patched_json_bytes, build_patched_toml_bytes, build_unpatched_cordis_bytes,
     build_unpatched_json_bytes, build_unpatched_toml_bytes, canonical_flock_block,
-    flock_block_contains_plugin, has_flock_block, json_array_contains_all, json_array_contains_any,
-    json_get_key_path, json_has_key_path, json_strict_eq_preserving_order, strip_flock_block_bytes,
-    toml_get_string, toml_has_table_path, verify_json_allowlist_zero_interference,
+    flock_block_contains_plugin, has_flock_block, json_get_key_path, json_has_key_path,
+    json_strict_eq_preserving_order, strip_flock_block_bytes, toml_get_string, toml_has_table_path,
     verify_json_zero_interference, verify_toml_zero_interference, verify_zero_interference,
 };
 pub use paths::{InstallerPaths, resolve_repo_root};
 pub use registry::{HARNESS_REGISTRY, HarnessDescriptor, HarnessIntegrationKind};
-pub use stash::{
-    AntigravityStash, CompanionSettingsStash, ConfigFileStash, DshDesktopStash, StashState,
-};
+pub use stash::{AntigravityStash, DshDesktopStash, StashState};
 
-/// Detects all 6 Flock harnesses using environment roots.
+/// Detects all Flock harnesses using environment roots.
 pub fn detect() -> Result<Vec<HarnessDetection>> {
     detect_with_paths(&InstallerPaths::from_env())
 }

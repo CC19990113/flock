@@ -2,14 +2,11 @@ use flock_core::{FlockError, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const ALL_ASSET_PEERS: [&str; 6] = [
-    "antigravity",
-    "dsh",
-    "claude",
-    "codex",
-    "opencode",
-    "gemini",
-];
+pub const ALL_ASSET_PEERS: [&str; 2] = ["antigravity", "dsh"];
+
+/// Legacy built-in peer IDs removed during harness pruning; silently ignored during
+/// normalization so upgraded machines and stale UI clients never fail with 400 errors.
+pub const LEGACY_ASSET_PEERS: [&str; 4] = ["claude", "codex", "opencode", "gemini"];
 
 pub const MASKED_SECRET: &str = "••••••••";
 
@@ -578,6 +575,9 @@ pub fn normalize_peer_set(peers: &BTreeSet<String>) -> Result<BTreeSet<String>> 
     let mut out = BTreeSet::new();
     for p in peers {
         let lower = p.trim().to_ascii_lowercase();
+        if LEGACY_ASSET_PEERS.contains(&lower.as_str()) {
+            continue;
+        }
         if !ALL_ASSET_PEERS.contains(&lower.as_str()) {
             return Err(FlockError::InvalidRequest(format!(
                 "unsupported peer `{p}`; expected one of {}",
@@ -610,11 +610,11 @@ mod tests {
         assert_eq!(merged.get("API_TOKEN").unwrap(), "sk-real-123");
         assert_eq!(merged.get("PORT").unwrap(), "9090");
 
-        let real_url = "http://127.0.0.1:47200/mcp?peer=claude&token=secret-tok&api_key=k99#frag";
+        let real_url = "http://127.0.0.1:47200/mcp?peer=antigravity&token=secret-tok&api_key=k99#frag";
         let masked_url = mask_url_secrets(real_url);
         assert_eq!(
             masked_url,
-            format!("http://127.0.0.1:47200/mcp?peer=claude&token={MASKED_SECRET}&api_key={MASKED_SECRET}#frag")
+            format!("http://127.0.0.1:47200/mcp?peer=antigravity&token={MASKED_SECRET}&api_key={MASKED_SECRET}#frag")
         );
         let existing_http = McpTransport::Http {
             url: real_url.to_string(),

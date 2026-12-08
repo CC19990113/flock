@@ -234,51 +234,14 @@ impl AssetPaths {
                 "Windsurf",
                 home.join(".windsurf").join("skills"),
             ),
-            (
-                "external:claude-disabled",
-                "Claude (Disabled)",
-                self.installer.claude_dir().join("skills_disabled"),
-            ),
         ]
     }
 
-    /// Returns all MCP config files to scan across the 6 harnesses and external tools.
+    /// Returns all MCP config files to scan across supported harnesses and external tools.
     /// Zero-Interference Redline: NEVER reads or writes `~/.gemini/config/config.json`
     /// and NEVER mutates user-written `cordis.patch.yml` or any external tool's files.
     pub fn mcp_scan_targets(&self) -> Vec<McpScanTarget> {
         let mut targets = vec![
-            McpScanTarget {
-                harness: "claude".to_string(),
-                config_path: self.installer.claude_config_path(),
-                format: McpConfigFormat::JsonMcpServers,
-                root_key: "mcpServers".to_string(),
-                takeover_supported: true,
-                source_note: None,
-            },
-            McpScanTarget {
-                harness: "codex".to_string(),
-                config_path: self.installer.codex_config_path(),
-                format: McpConfigFormat::TomlMcpServers,
-                root_key: "mcp_servers".to_string(),
-                takeover_supported: true,
-                source_note: None,
-            },
-            McpScanTarget {
-                harness: "opencode".to_string(),
-                config_path: self.installer.opencode_config_path(),
-                format: McpConfigFormat::JsonOpenCodeMcp,
-                root_key: "mcp".to_string(),
-                takeover_supported: true,
-                source_note: None,
-            },
-            McpScanTarget {
-                harness: "gemini".to_string(),
-                config_path: self.installer.gemini_settings_path(),
-                format: McpConfigFormat::JsonMcpServers,
-                root_key: "mcpServers".to_string(),
-                takeover_supported: true,
-                source_note: None,
-            },
             McpScanTarget {
                 harness: "antigravity".to_string(),
                 config_path: self
@@ -431,46 +394,18 @@ impl AssetPaths {
             return provider.canonical_skill_dir(self);
         }
         match harness {
-            "claude" => Some(self.installer.claude_dir().join("skills")),
-            "codex" => Some(self.installer.codex_dir().join("skills")),
             "dsh" => Some(self.installer.dsh_home.join("skills")),
-            "opencode" => Some(self.installer.opencode_dir().join("skills")),
-            "gemini" => Some(self.installer.gemini_home.join("skills")),
             "antigravity" => Some(self.installer.gemini_home.join("config").join("skills")),
             _ => None,
         }
     }
 
-    /// Returns all skill directories to scan across the 6 harnesses and external managers.
+    /// Returns all skill directories to scan across supported harnesses and external managers.
     pub fn skill_scan_targets(&self) -> Vec<SkillScanTarget> {
         let mut targets = vec![
             SkillScanTarget {
-                harness: "claude".to_string(),
-                skills_dir: self.installer.claude_dir().join("skills"),
-                takeover_supported: true,
-                source_note: None,
-            },
-            SkillScanTarget {
-                harness: "codex".to_string(),
-                skills_dir: self.installer.codex_dir().join("skills"),
-                takeover_supported: true,
-                source_note: None,
-            },
-            SkillScanTarget {
                 harness: "dsh".to_string(),
                 skills_dir: self.installer.dsh_home.join("skills"),
-                takeover_supported: true,
-                source_note: None,
-            },
-            SkillScanTarget {
-                harness: "opencode".to_string(),
-                skills_dir: self.installer.opencode_dir().join("skills"),
-                takeover_supported: true,
-                source_note: None,
-            },
-            SkillScanTarget {
-                harness: "gemini".to_string(),
-                skills_dir: self.installer.gemini_home.join("skills"),
                 takeover_supported: true,
                 source_note: None,
             },

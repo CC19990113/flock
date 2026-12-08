@@ -4,7 +4,7 @@ use flock_assets::{
     add_custom_source, adopt_mcp, adopt_skill, create_or_update_skill, import_skill_from_path,
     list_external_sources, load_mcp_library, load_skill_library, read_skill_content,
     remove_custom_source, rollback_mcp, rollback_skill, scan_unmanaged_mcps,
-    scan_unmanaged_skills, set_skill_peers, upsert_managed_mcp,
+    scan_unmanaged_skills, set_mcp_peers, set_skill_peers, upsert_managed_mcp,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -41,19 +41,25 @@ impl Sandbox {
 fn mcp_scan_conflict_adopt_zero_interference_and_exact_rollback() {
     let sb = Sandbox::new();
 
-    // Seed Claude ~/.claude.json with unrelated keys + flock (locked) + chrome-devtools
-    let claude_cfg = sb.paths.installer.claude_config_path();
+    // Seed Antigravity ~/.gemini/antigravity/mcp_config.json with unrelated keys + flock (locked) + chrome-devtools
+    let agy_cfg = sb
+        .paths
+        .installer
+        .gemini_home
+        .join("antigravity")
+        .join("mcp_config.json");
+    fs::create_dir_all(agy_cfg.parent().unwrap()).unwrap();
     fs::write(
-        &claude_cfg,
+        &agy_cfg,
         r#"{
-  "userModel": "sonnet",
+  "userModel": "gemini",
   "numStartups": 42,
   "mcpServers": {
-    "flock": { "type": "http", "url": "http://127.0.0.1:47200/mcp?peer=claude&token=secret-flock-tok" },
+    "flock": { "type": "http", "url": "http://127.0.0.1:47200/mcp?peer=antigravity&token=secret-flock-tok" },
     "chrome-devtools": {
       "command": "npx",
       "args": ["-y", "chrome-devtools-mcp@latest"],
-      "env": { "API_TOKEN": "tok-claude-123" }
+      "env": { "API_TOKEN": "tok-agy-123" }
     }
   }
 }
@@ -61,40 +67,48 @@ fn mcp_scan_conflict_adopt_zero_interference_and_exact_rollback() {
     )
     .unwrap();
 
-    // Seed Codex ~/.codex/config.toml with comments + model + flock + conflicting chrome-devtools
-    let codex_cfg = sb.paths.installer.codex_config_path();
-    fs::create_dir_all(codex_cfg.parent().unwrap()).unwrap();
+    // Seed custom TOML source with comments + model + flock + conflicting chrome-devtools (exercises TOML zero-interference)
+    let toml_cfg = sb._tmp.path().join("custom-tool").join("config.toml");
+    fs::create_dir_all(toml_cfg.parent().unwrap()).unwrap();
     fs::write(
-        &codex_cfg,
+        &toml_cfg,
         r#"# User comment preserved
-model = "gpt-5"
+model = "custom-v1"
 
 [mcp_servers.flock]
-url = "http://127.0.0.1:47200/mcp?peer=codex&token=secret-flock-tok"
+url = "http://127.0.0.1:47200/mcp?peer=antigravity&token=secret-flock-tok"
 
 [mcp_servers.chrome-devtools]
 command = "npx"
 args = ["-y", "chrome-devtools-mcp@0.9.0"]
 
 [mcp_servers.chrome-devtools.env]
-API_TOKEN = "tok-codex-999"
+API_TOKEN = "tok-toml-999"
 "#,
     )
     .unwrap();
+    let custom_toml = add_custom_source(
+        &sb.paths,
+        "mcp",
+        "Custom TOML",
+        &toml_cfg.display().to_string(),
+    )
+    .unwrap();
+    let custom_toml_harness = format!("custom:{}", custom_toml.id);
 
-    // Seed OpenCode ~/.config/opencode/opencode.json
-    let oc_cfg = sb.paths.installer.opencode_config_path();
-    fs::create_dir_all(oc_cfg.parent().unwrap()).unwrap();
+    // Seed DSH ~/.dsh/mcp.json
+    let dsh_cfg = sb.paths.installer.dsh_home.join("mcp.json");
+    fs::create_dir_all(dsh_cfg.parent().unwrap()).unwrap();
     fs::write(
-        &oc_cfg,
+        &dsh_cfg,
         r#"{
-  "$schema": "https://opencode.ai/config.json",
-  "mcp": {
-    "flock": { "type": "remote", "url": "http://127.0.0.1:47200/mcp?peer=opencode&token=secret-flock-tok" },
+  "$schema": "https://dsh.local/mcp.json",
+  "mcpServers": {
+    "flock": { "type": "http", "url": "http://127.0.0.1:47200/mcp?peer=dsh&token=secret-flock-tok" },
     "chrome-devtools": {
-      "type": "local",
-      "command": ["npx", "-y", "chrome-devtools-mcp@latest"],
-      "environment": { "API_TOKEN": "tok-oc-777" }
+      "command": "npx",
+      "args": ["-y", "chrome-devtools-mcp@latest"],
+      "env": { "API_TOKEN": "tok-dsh-777" }
     }
   }
 }
@@ -107,7 +121,7 @@ API_TOKEN = "tok-codex-999"
     fs::create_dir_all(agy_forbidden.parent().unwrap()).unwrap();
     fs::write(&agy_forbidden, r#"{"secret":"untouched"}"#).unwrap();
 
-    // 1. Scan discovers chrome-devtools (conflict between codex and claude) and locked flock without false conflict
+    // 1. Scan discovers chrome-devtools (conflict between TOML and antigravity) and locked flock without false conflict
     let groups = scan_unmanaged_mcps(&sb.paths).unwrap();
     let flock_group = groups.iter().find(|g| g.id == "flock").unwrap();
     assert!(flock_group.locked);
@@ -138,7 +152,7 @@ API_TOKEN = "tok-codex-999"
             &sb.paths,
             AdoptMcpRequest {
                 server_id: "flock".into(),
-                source_harness: "claude".into(),
+                source_harness: "antigravity".into(),
                 source_config_path: None,
                 enabled_peers: BTreeSet::new(),
                 take_over_harnesses: Vec::new(),
@@ -148,14 +162,14 @@ API_TOKEN = "tok-codex-999"
         .is_err()
     );
 
-    // 3. Dry-run adopt chrome-devtools from claude leaves all files untouched
+    // 3. Dry-run adopt chrome-devtools from antigravity leaves all files untouched
     let dry = adopt_mcp(
         &sb.paths,
         AdoptMcpRequest {
             server_id: "chrome-devtools".into(),
-            source_harness: "claude".into(),
+            source_harness: "antigravity".into(),
             source_config_path: None,
-            enabled_peers: ["claude", "codex", "opencode"]
+            enabled_peers: ["antigravity", "dsh"]
                 .into_iter()
                 .map(str::to_string)
                 .collect(),
@@ -166,16 +180,16 @@ API_TOKEN = "tok-codex-999"
     .unwrap();
     assert!(dry.dry_run);
     assert_eq!(dry.actions.len(), 4); // 1 import + 3 takeover removals
-    assert!(fs::read_to_string(&claude_cfg).unwrap().contains("chrome-devtools"));
+    assert!(fs::read_to_string(&agy_cfg).unwrap().contains("chrome-devtools"));
 
     // 4. Real adopt removes direct entries and preserves unrelated keys & comments
     let res = adopt_mcp(
         &sb.paths,
         AdoptMcpRequest {
             server_id: "chrome-devtools".into(),
-            source_harness: "claude".into(),
+            source_harness: "antigravity".into(),
             source_config_path: None,
-            enabled_peers: ["claude", "codex", "opencode"]
+            enabled_peers: ["antigravity", "dsh"]
                 .into_iter()
                 .map(str::to_string)
                 .collect(),
@@ -186,69 +200,61 @@ API_TOKEN = "tok-codex-999"
     .unwrap();
     assert!(!res.dry_run);
 
-    let claude_after = fs::read_to_string(&claude_cfg).unwrap();
-    assert!(!claude_after.contains("chrome-devtools"));
-    assert!(claude_after.contains(r#""userModel": "sonnet""#));
-    assert!(claude_after.contains(r#""flock""#));
+    let agy_after = fs::read_to_string(&agy_cfg).unwrap();
+    assert!(!agy_after.contains("chrome-devtools"));
+    assert!(agy_after.contains(r#""userModel": "gemini""#));
+    assert!(agy_after.contains(r#""flock""#));
 
-    let codex_after = fs::read_to_string(&codex_cfg).unwrap();
-    assert!(!codex_after.contains("chrome-devtools"));
-    assert!(codex_after.contains("# User comment preserved"));
-    assert!(codex_after.contains(r#"model = "gpt-5""#));
+    let toml_after = fs::read_to_string(&toml_cfg).unwrap();
+    assert!(!toml_after.contains("chrome-devtools"));
+    assert!(toml_after.contains("# User comment preserved"));
+    assert!(toml_after.contains(r#"model = "custom-v1""#));
 
-    let oc_after = fs::read_to_string(&oc_cfg).unwrap();
-    assert!(!oc_after.contains("chrome-devtools"));
-    assert!(oc_after.contains(r#""$schema""#));
+    let dsh_after = fs::read_to_string(&dsh_cfg).unwrap();
+    assert!(!dsh_after.contains("chrome-devtools"));
+    assert!(dsh_after.contains(r#""$schema""#));
 
     let lib = load_mcp_library(&sb.paths).unwrap();
     let srv = lib.servers.get("chrome-devtools").unwrap();
     match &srv.transport {
         McpTransport::Stdio { env, .. } => {
-            // Canonical stored real unmasked secret from chosen source (claude)
-            assert_eq!(env.get("API_TOKEN").unwrap(), "tok-claude-123");
+            // Canonical stored real unmasked secret from chosen source (antigravity)
+            assert_eq!(env.get("API_TOKEN").unwrap(), "tok-agy-123");
         }
         _ => panic!("expected stdio"),
     }
 
-    // 5. Partial rollback for codex only restores codex's exact original entry & disables codex in library
-    let rb_codex = rollback_mcp(
+    // 5. Partial rollback for custom TOML restores exact original TOML entry & comments
+    let rb_toml = rollback_mcp(
         &sb.paths,
         RollbackMcpRequest {
             server_id: Some("chrome-devtools".into()),
-            harness: Some("codex".into()),
+            harness: Some(custom_toml_harness),
             source_config_path: None,
             dry_run: false,
         },
     )
     .unwrap();
-    assert_eq!(rb_codex.actions.len(), 1);
-    let codex_restored = fs::read_to_string(&codex_cfg).unwrap();
-    assert!(codex_restored.contains("chrome-devtools-mcp@0.9.0"));
-    assert!(codex_restored.contains("tok-codex-999"));
-    assert!(codex_restored.contains("# User comment preserved"));
-    let lib_after_codex_rb = load_mcp_library(&sb.paths).unwrap();
+    assert_eq!(rb_toml.actions.len(), 1);
+    let toml_restored = fs::read_to_string(&toml_cfg).unwrap();
+    assert!(toml_restored.contains("chrome-devtools-mcp@0.9.0"));
+    assert!(toml_restored.contains("tok-toml-999"));
+    assert!(toml_restored.contains("# User comment preserved"));
+    let lib_after_toml_rb = load_mcp_library(&sb.paths).unwrap();
     assert!(
-        !lib_after_codex_rb
+        lib_after_toml_rb
             .servers
             .get("chrome-devtools")
             .unwrap()
             .enabled_peers
-            .contains("codex")
-    );
-    assert!(
-        lib_after_codex_rb
-            .servers
-            .get("chrome-devtools")
-            .unwrap()
-            .enabled_peers
-            .contains("claude")
+            .contains("antigravity")
     );
 
-    // 6. Global rollback restores remaining claude & opencode entries
+    // 6. Global rollback restores remaining antigravity & dsh entries
     let rb_all = rollback_mcp(&sb.paths, RollbackMcpRequest::default()).unwrap();
     assert_eq!(rb_all.actions.len(), 2);
-    assert!(fs::read_to_string(&claude_cfg).unwrap().contains("tok-claude-123"));
-    assert!(fs::read_to_string(&oc_cfg).unwrap().contains("tok-oc-777"));
+    assert!(fs::read_to_string(&agy_cfg).unwrap().contains("tok-agy-123"));
+    assert!(fs::read_to_string(&dsh_cfg).unwrap().contains("tok-dsh-777"));
     assert_eq!(
         fs::read_to_string(&agy_forbidden).unwrap(),
         r#"{"secret":"untouched"}"#
@@ -270,7 +276,7 @@ fn upsert_preserves_masked_secrets() {
             env,
             cwd: None,
         },
-        enabled_peers: ["claude".to_string()].into_iter().collect(),
+        enabled_peers: ["antigravity".to_string()].into_iter().collect(),
         keep_alive: false,
         idle_timeout_secs: 600,
         call_timeout_secs: 60,
@@ -294,7 +300,7 @@ fn upsert_preserves_masked_secrets() {
                 env: masked_env,
                 cwd: None,
             },
-            enabled_peers: ["claude".to_string()].into_iter().collect(),
+            enabled_peers: ["antigravity".to_string()].into_iter().collect(),
             keep_alive: true,
             idle_timeout_secs: 600,
             call_timeout_secs: 60,
@@ -316,7 +322,7 @@ fn upsert_preserves_masked_secrets() {
 fn skill_scan_external_symlink_adopt_toggle_zip_import_and_rollback() {
     let sb = Sandbox::new();
 
-    // External repo directory pointed to by Claude symlink (must NEVER be moved or deleted!)
+    // External repo directory pointed to by Antigravity symlink (must NEVER be moved or deleted!)
     let ext_repo = sb._tmp.path().join("external-caveman-repo");
     fs::create_dir_all(&ext_repo).unwrap();
     fs::write(
@@ -325,39 +331,43 @@ fn skill_scan_external_symlink_adopt_toggle_zip_import_and_rollback() {
     )
     .unwrap();
 
-    let claude_skill = sb.paths.canonical_skill_dir("claude").unwrap().join("caveman");
-    fs::create_dir_all(claude_skill.parent().unwrap()).unwrap();
+    let agy_skill = sb
+        .paths
+        .canonical_skill_dir("antigravity")
+        .unwrap()
+        .join("caveman");
+    fs::create_dir_all(agy_skill.parent().unwrap()).unwrap();
     #[cfg(unix)]
-    std::os::unix::fs::symlink(&ext_repo, &claude_skill).unwrap();
+    std::os::unix::fs::symlink(&ext_repo, &agy_skill).unwrap();
 
-    // Physical directory in Codex with different content (conflict!)
-    let codex_skill = sb.paths.canonical_skill_dir("codex").unwrap().join("caveman");
-    fs::create_dir_all(&codex_skill).unwrap();
+    // Physical directory in DSH with different content (conflict!)
+    let dsh_skill = sb.paths.canonical_skill_dir("dsh").unwrap().join("caveman");
+    fs::create_dir_all(&dsh_skill).unwrap();
     fs::write(
-        codex_skill.join("SKILL.md"),
-        "---\nname: caveman\ndescription: Codex local caveman\n---\n# Codex\n",
+        dsh_skill.join("SKILL.md"),
+        "---\nname: caveman\ndescription: DSH local caveman\n---\n# DSH\n",
     )
     .unwrap();
 
-    // System .system dir & empty non-skill dir in Codex (both excluded from discovery; .system remains locked against adopt)
-    let codex_sys = sb.paths.canonical_skill_dir("codex").unwrap().join(".system");
-    fs::create_dir_all(&codex_sys).unwrap();
-    let codex_empty = sb
+    // System .system dir & empty non-skill dir in DSH (both excluded from discovery; .system remains locked against adopt)
+    let dsh_sys = sb.paths.canonical_skill_dir("dsh").unwrap().join(".system");
+    fs::create_dir_all(&dsh_sys).unwrap();
+    let dsh_empty = sb
         .paths
-        .canonical_skill_dir("codex")
+        .canonical_skill_dir("dsh")
         .unwrap()
-        .join("codex-primary-runtime");
-    fs::create_dir_all(&codex_empty).unwrap();
+        .join("empty-runtime-dir");
+    fs::create_dir_all(&dsh_empty).unwrap();
 
     let groups = scan_unmanaged_skills(&sb.paths).unwrap();
     assert!(!groups.iter().any(|g| g.id == ".system"));
-    assert!(!groups.iter().any(|g| g.id == "codex-primary-runtime"));
+    assert!(!groups.iter().any(|g| g.id == "empty-runtime-dir"));
     assert!(
         adopt_skill(
             &sb.paths,
             AdoptSkillRequest {
                 skill_id: ".system".into(),
-                source_harness: "codex".into(),
+                source_harness: "dsh".into(),
                 source_target_path: None,
                 enabled_peers: BTreeSet::new(),
                 take_over_harnesses: Vec::new(),
@@ -370,8 +380,8 @@ fn skill_scan_external_symlink_adopt_toggle_zip_import_and_rollback() {
     assert!(caveman.has_conflict);
     assert_eq!(caveman.instances.len(), 2);
 
-    // Adopt caveman choosing claude as source of truth, enabling claude + codex + gemini
-    let enabled: BTreeSet<String> = ["claude", "codex", "gemini"]
+    // Adopt caveman choosing antigravity as source of truth, enabling antigravity + dsh
+    let enabled: BTreeSet<String> = ["antigravity", "dsh"]
         .into_iter()
         .map(str::to_string)
         .collect();
@@ -379,7 +389,7 @@ fn skill_scan_external_symlink_adopt_toggle_zip_import_and_rollback() {
         &sb.paths,
         AdoptSkillRequest {
             skill_id: "caveman".into(),
-            source_harness: "claude".into(),
+            source_harness: "antigravity".into(),
             source_target_path: None,
             enabled_peers: enabled,
             take_over_harnesses: Vec::new(),
@@ -397,42 +407,30 @@ fn skill_scan_external_symlink_adopt_toggle_zip_import_and_rollback() {
             .contains("External caveman skill")
     );
 
-    // Claude, Codex, Gemini now link to Flock's canonical dir; Antigravity does not
-    let gemini_skill = sb.paths.canonical_skill_dir("gemini").unwrap().join("caveman");
-    let agy_skill = sb
-        .paths
-        .canonical_skill_dir("antigravity")
-        .unwrap()
-        .join("caveman");
-    assert!(fs::read_link(&claude_skill).unwrap().ends_with("skills/caveman"));
-    assert!(fs::read_link(&codex_skill).unwrap().ends_with("skills/caveman"));
-    assert!(fs::read_link(&gemini_skill).unwrap().ends_with("skills/caveman"));
-    assert!(!agy_skill.exists());
+    // Antigravity and DSH now link to Flock's canonical dir
+    assert!(fs::read_link(&agy_skill).unwrap().ends_with("skills/caveman"));
+    assert!(fs::read_link(&dsh_skill).unwrap().ends_with("skills/caveman"));
 
-    // Toggle peers: turn off codex, turn on antigravity
+    // Toggle peers: turn off dsh, keep antigravity
     let toggled = set_skill_peers(
         &sb.paths,
         "caveman",
-        ["claude", "antigravity"]
-            .into_iter()
-            .map(str::to_string)
-            .collect(),
+        ["antigravity"].into_iter().map(str::to_string).collect(),
     )
     .unwrap();
     assert!(toggled.enabled_peers.contains("antigravity"));
-    assert!(!codex_skill.exists());
-    assert!(!gemini_skill.exists());
+    assert!(!dsh_skill.exists());
     assert!(agy_skill.exists());
 
-    // Rollback caveman restores Codex's original physical content AND Claude's original external symlink
+    // Rollback caveman restores DSH's original physical content AND Antigravity's original external symlink
     let rb = rollback_skill(&sb.paths, RollbackSkillRequest::default()).unwrap();
     assert_eq!(rb.actions.len(), 2);
     assert!(
-        fs::read_to_string(codex_skill.join("SKILL.md"))
+        fs::read_to_string(dsh_skill.join("SKILL.md"))
             .unwrap()
-            .contains("Codex local caveman")
+            .contains("DSH local caveman")
     );
-    assert_eq!(fs::read_link(&claude_skill).unwrap(), ext_repo);
+    assert_eq!(fs::read_link(&agy_skill).unwrap(), ext_repo);
 
     // Zip import test (and zip-slip rejection)
     let good_zip = sb._tmp.path().join("my-zip-skill.zip");
@@ -468,7 +466,7 @@ fn skill_scan_external_symlink_adopt_toggle_zip_import_and_rollback() {
         &sb.paths,
         "custom-test",
         "---\nname: Custom Test\ndescription: Hello\n---\n# Hi\n",
-        ["opencode".to_string()].into_iter().collect(),
+        ["antigravity".to_string()].into_iter().collect(),
     )
     .unwrap();
     assert_eq!(custom.name, "Custom Test");
@@ -602,7 +600,7 @@ fn universal_external_discovery_takeover_and_exact_rollback() {
             server_id: "ext-stdio".into(),
             source_harness: "external:magpie".into(),
             source_config_path: None,
-            enabled_peers: ["claude".to_string()].into_iter().collect(),
+            enabled_peers: ["antigravity".to_string()].into_iter().collect(),
             take_over_harnesses: vec!["external:magpie".to_string()],
             dry_run: false,
         },
@@ -638,7 +636,7 @@ fn universal_external_discovery_takeover_and_exact_rollback() {
             server_id: "cursor-only".into(),
             source_harness: "external:cursor".into(),
             source_config_path: None,
-            enabled_peers: ["claude".to_string()].into_iter().collect(),
+            enabled_peers: ["antigravity".to_string()].into_iter().collect(),
             take_over_harnesses: vec!["external:cursor".to_string()],
             dry_run: false,
         },
@@ -694,7 +692,7 @@ fn universal_external_discovery_takeover_and_exact_rollback() {
             skill_id: "linked-one".into(),
             source_harness: "external:linked-lib".into(),
             source_target_path: None,
-            enabled_peers: ["claude".to_string()].into_iter().collect(),
+            enabled_peers: ["antigravity".to_string()].into_iter().collect(),
             take_over_harnesses: Vec::new(),
             dry_run: false,
         },
@@ -726,7 +724,7 @@ fn universal_external_discovery_takeover_and_exact_rollback() {
             skill_id: "unlinked-sibling".into(),
             source_harness: "external:linked-lib".into(),
             source_target_path: None,
-            enabled_peers: ["claude".to_string()].into_iter().collect(),
+            enabled_peers: ["antigravity".to_string()].into_iter().collect(),
             take_over_harnesses: Vec::new(),
             dry_run: false,
         },
@@ -764,7 +762,7 @@ fn universal_external_discovery_takeover_and_exact_rollback() {
             server_id: "custom-srv".into(),
             source_harness: format!("custom:{}", added.id),
             source_config_path: None,
-            enabled_peers: ["claude".to_string()].into_iter().collect(),
+            enabled_peers: ["antigravity".to_string()].into_iter().collect(),
             take_over_harnesses: Vec::new(),
             dry_run: false,
         },
@@ -887,11 +885,10 @@ fn filters_host_bound_non_portable_mcps_but_keeps_portable_plugin_mcps() {
     )
     .unwrap();
 
-    // 2. Codex config: computer-use (relative helper app) & node_repl (ChatGPT.app bundle + host env) filtered; codegraph kept
-    let codex_cfg = sb.paths.installer.codex_config_path();
-    fs::create_dir_all(codex_cfg.parent().unwrap()).unwrap();
+    // 2. Custom TOML source: host-bound helper apps filtered; portable codegraph kept
+    let custom_toml = sb._tmp.path().join("host-bound-test.toml");
     fs::write(
-        &codex_cfg,
+        &custom_toml,
         r#"[mcp_servers.computer-use]
 command = "./Codex Computer Use.app/Contents/SharedSupport/SkyComputerUseClient.app/Contents/MacOS/SkyComputerUseClient"
 args = ["mcp"]
@@ -908,6 +905,13 @@ SKY_CUA_SERVICE_PATH = "/tmp/Codex Computer Use.app"
 command = "codegraph"
 args = ["serve", "--mcp"]
 "#,
+    )
+    .unwrap();
+    add_custom_source(
+        &sb.paths,
+        "mcp",
+        "Host Bound TOML",
+        &custom_toml.display().to_string(),
     )
     .unwrap();
 
@@ -1240,7 +1244,7 @@ fn readonly_plugin_mcp_is_hidden_once_adopted_into_library() {
             server_id: "docs-mcp".into(),
             source_harness: "antigravity".into(),
             source_config_path: Some(plugin_cfg.display().to_string()),
-            enabled_peers: ["claude".to_string()].into_iter().collect(),
+            enabled_peers: ["dsh".to_string()].into_iter().collect(),
             take_over_harnesses: Vec::new(),
             dry_run: false,
         },
@@ -1257,14 +1261,14 @@ fn readonly_plugin_mcp_is_hidden_once_adopted_into_library() {
 #[test]
 fn rollback_skill_persists_stashed_harnesses_even_when_peer_already_disabled() {
     let sb = Sandbox::new();
-    let claude_skill = sb
+    let dsh_skill = sb
         .paths
-        .canonical_skill_dir("claude")
+        .canonical_skill_dir("dsh")
         .unwrap()
         .join("persist-test");
-    fs::create_dir_all(&claude_skill).unwrap();
+    fs::create_dir_all(&dsh_skill).unwrap();
     fs::write(
-        claude_skill.join("SKILL.md"),
+        dsh_skill.join("SKILL.md"),
         "---\nname: persist-test\ndescription: Test\n---\n# Test\n",
     )
     .unwrap();
@@ -1273,9 +1277,9 @@ fn rollback_skill_persists_stashed_harnesses_even_when_peer_already_disabled() {
         &sb.paths,
         AdoptSkillRequest {
             skill_id: "persist-test".into(),
-            source_harness: "claude".into(),
+            source_harness: "dsh".into(),
             source_target_path: None,
-            enabled_peers: ["claude".to_string()].into_iter().collect(),
+            enabled_peers: ["dsh".to_string()].into_iter().collect(),
             take_over_harnesses: Vec::new(),
             dry_run: false,
         },
@@ -1288,17 +1292,17 @@ fn rollback_skill_persists_stashed_harnesses_even_when_peer_already_disabled() {
             .get("persist-test")
             .unwrap()
             .stashed_harnesses,
-        vec!["claude".to_string()]
+        vec!["dsh".to_string()]
     );
 
-    // Disable `claude` BEFORE rolling back, so `enabled_peers.remove("claude")` returns false
+    // Disable `dsh` BEFORE rolling back, so `enabled_peers.remove("dsh")` returns false
     set_skill_peers(&sb.paths, "persist-test", BTreeSet::new()).unwrap();
 
     rollback_skill(
         &sb.paths,
         RollbackSkillRequest {
             skill_id: Some("persist-test".into()),
-            harness: Some("claude".into()),
+            harness: Some("dsh".into()),
             source_target_path: None,
             dry_run: false,
         },
@@ -1314,6 +1318,106 @@ fn rollback_skill_persists_stashed_harnesses_even_when_peer_already_disabled() {
             .stashed_harnesses
             .is_empty(),
         "stashed_harnesses must be persisted to skill-library.json even when peer was already disabled"
+    );
+}
+
+#[test]
+fn upgrade_safety_sanitizes_legacy_peers_in_libraries_and_toggle_calls() {
+    let sb = Sandbox::new();
+
+    // Seed legacy mcp-library.json and skill-library.json containing removed peers
+    let legacy_mcp_lib = r#"{
+  "version": 1,
+  "servers": {
+    "demo-mcp": {
+      "id": "demo-mcp",
+      "scope": "global",
+      "transport": { "type": "http", "url": "http://127.0.0.1:8080/mcp" },
+      "enabled_peers": ["antigravity", "claude", "codex", "opencode", "gemini"],
+      "keep_alive": false,
+      "idle_timeout_secs": 600,
+      "call_timeout_secs": 60,
+      "created_at": 1,
+      "updated_at": 1
+    }
+  }
+}"#;
+    fs::write(sb.paths.mcp_library_path(), legacy_mcp_lib).unwrap();
+
+    let skill_dir = sb.paths.skills_dir().join("demo-skill");
+    fs::create_dir_all(&skill_dir).unwrap();
+    fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: demo-skill\ndescription: Legacy\n---\n# Demo\n",
+    )
+    .unwrap();
+    let legacy_skill_lib = r#"{
+  "version": 1,
+  "skills": {
+    "demo-skill": {
+      "id": "demo-skill",
+      "name": "demo-skill",
+      "description": "Legacy",
+      "scope": "global",
+      "enabled_peers": ["dsh", "claude", "codex", "opencode", "gemini"],
+      "created_at": 1,
+      "updated_at": 1
+    }
+  }
+}"#;
+    fs::write(sb.paths.skill_library_path(), legacy_skill_lib).unwrap();
+
+    // 1. Loading libraries silently filters out legacy peers
+    let mcp_lib = load_mcp_library(&sb.paths).unwrap();
+    assert_eq!(
+        mcp_lib.servers.get("demo-mcp").unwrap().enabled_peers,
+        ["antigravity".to_string()].into_iter().collect()
+    );
+    let skill_lib = load_skill_library(&sb.paths).unwrap();
+    assert_eq!(
+        skill_lib.skills.get("demo-skill").unwrap().enabled_peers,
+        ["dsh".to_string()].into_iter().collect()
+    );
+
+    // 2. Toggling with legacy peer IDs included succeeds without 400 and drops legacy IDs
+    let updated_mcp = set_mcp_peers(
+        &sb.paths,
+        "demo-mcp",
+        ["antigravity", "dsh", "claude", "codex", "opencode", "gemini"]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+    )
+    .unwrap();
+    assert_eq!(
+        updated_mcp.enabled_peers,
+        ["antigravity".to_string(), "dsh".to_string()]
+            .into_iter()
+            .collect()
+    );
+
+    let updated_skill = set_skill_peers(
+        &sb.paths,
+        "demo-skill",
+        ["antigravity", "claude", "gemini"]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+    )
+    .unwrap();
+    assert_eq!(
+        updated_skill.enabled_peers,
+        ["antigravity".to_string()].into_iter().collect()
+    );
+
+    // 3. Truly unknown peers still fail validation
+    assert!(
+        set_mcp_peers(
+            &sb.paths,
+            "demo-mcp",
+            ["totally-unknown".to_string()].into_iter().collect()
+        )
+        .is_err()
     );
 }
 

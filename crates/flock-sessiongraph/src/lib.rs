@@ -2,11 +2,7 @@
 //!
 //! Indexes sessions from:
 //! - `dsh` (`$DSH_HOME/sessions`, multi-frame zstd JSONL)
-//! - `codex` (`~/.codex`, rollout logs + `session_index.jsonl`)
 //! - `antigravity` (`$GEMINI_HOME/antigravity/brain/*/.system_generated/logs/transcript.jsonl`)
-//! - `claude` (`~/.claude/projects/*/*.jsonl`)
-//! - `opencode` (read-only `~/.local/share/opencode/opencode.db`)
-//! - `gemini` (`$GEMINI_HOME/tmp/*/chats/session-*.{json,jsonl}`)
 //! - `flock_rooms` (read-only `$FLOCK_HOME/flock.db` room titles & participating session-ID links)
 //!
 //! Always writes ONLY to the configured `index_path` (default `$FLOCK_HOME/sessiongraph.db`).
@@ -22,12 +18,8 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 pub mod antigravity;
-pub mod claude;
-pub mod codex;
 pub mod decode;
 pub mod flock_rooms;
-pub mod gemini;
-pub mod opencode;
 pub mod parse;
 pub mod query;
 pub mod scan;
@@ -36,14 +28,11 @@ pub mod work_record;
 pub mod write;
 
 pub use antigravity::AntigravityScanner;
-pub use claude::ClaudeScanner;
 pub use flock_rooms::FlockRoomsScanner;
-pub use gemini::GeminiScanner;
-pub use opencode::OpenCodeScanner;
 pub use parse::{ParseLimits, ParsedEntry, ParsedSession};
 pub use scan::{
-    default_scanners, default_scanners_with_override, scan_with_scanners, CodexScanner,
-    DiscoveredPayload, DiscoveredSession, DshScanner, SessionSourceScanner,
+    default_scanners, default_scanners_with_override, scan_with_scanners, DiscoveredPayload,
+    DiscoveredSession, DshScanner, SessionSourceScanner,
 };
 pub use work_record::{
     read_work_record_with_config, read_work_record_with_scanners, WorkRecordRequest,
@@ -96,18 +85,8 @@ pub struct SessionGraphConfig {
     pub index_path: PathBuf,
     /// DSH sessions directory (`$DSH_HOME/sessions`).
     pub dsh_sessions_root: Option<PathBuf>,
-    /// Codex home directory (`~/.codex`).
-    pub codex_root: Option<PathBuf>,
     /// Antigravity brain directory (`$GEMINI_HOME/antigravity/brain`).
     pub antigravity_root: Option<PathBuf>,
-    /// Claude projects directory (`~/.claude/projects`).
-    pub claude_root: Option<PathBuf>,
-    /// OpenCode SQLite database path (`~/.local/share/opencode/opencode.db`), opened strictly read-only.
-    #[serde(default)]
-    pub opencode_db_path: Option<PathBuf>,
-    /// Gemini CLI temporary chat projects directory (`$GEMINI_HOME/tmp`).
-    #[serde(default)]
-    pub gemini_root: Option<PathBuf>,
     /// Flock SQLite database path (`$FLOCK_HOME/flock.db`), opened strictly read-only.
     pub flock_db_path: Option<PathBuf>,
     /// Bounded Rayon worker threads for parsing (`1..=4`, default `2`).
@@ -123,23 +102,10 @@ pub struct SessionGraphConfig {
 impl Default for SessionGraphConfig {
     fn default() -> Self {
         let flock_home = default_flock_home();
-        let home = default_user_home();
-        let codex_root = std::env::var_os("CODEX_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| home.as_ref().map(|h| h.join(".codex")));
-        let claude_root = std::env::var_os("CLAUDE_CONFIG_DIR")
-            .filter(|v| !v.is_empty())
-            .map(|v| PathBuf::from(v).join("projects"))
-            .or_else(|| home.as_ref().map(|h| h.join(".claude").join("projects")));
         Self {
             index_path: flock_home.join("sessiongraph.db"),
             dsh_sessions_root: Some(default_dsh_home().join("sessions")),
-            codex_root,
             antigravity_root: Some(default_gemini_home().join("antigravity").join("brain")),
-            claude_root,
-            opencode_db_path: default_opencode_db_path(home.as_deref()),
-            gemini_root: Some(default_gemini_home().join("tmp")),
             flock_db_path: Some(flock_home.join("flock.db")),
             num_threads: DEFAULT_NUM_THREADS,
             max_entry_chars: DEFAULT_MAX_ENTRY_CHARS,
@@ -163,11 +129,7 @@ impl SessionGraphConfig {
         Self {
             index_path: index_path.into(),
             dsh_sessions_root: None,
-            codex_root: None,
             antigravity_root: None,
-            claude_root: None,
-            opencode_db_path: None,
-            gemini_root: None,
             flock_db_path: None,
             num_threads: DEFAULT_NUM_THREADS,
             max_entry_chars: DEFAULT_MAX_ENTRY_CHARS,
@@ -538,10 +500,7 @@ impl SessionGraphEngine {
             }
             if item.size > 0
                 && (item.size as u64) > max_file_bytes
-                && matches!(
-                    item.payload,
-                    DiscoveredPayload::File(_) | DiscoveredPayload::CodexFile { .. }
-                )
+                && matches!(item.payload, DiscoveredPayload::File(_))
             {
                 failed.push(FailedSession {
                     path: item.source_path.clone(),
@@ -713,10 +672,16 @@ impl SessionGraphEngine {
             }
         }
 
+        let registered_sources: HashSet<&str> =
+            self.scanners.iter().map(|s| s.source_id()).collect();
         let mut removed: Vec<String> = Vec::new();
         if let Some(rows) = previous.as_ref() {
             for (source_path, row) in rows {
                 if write::is_live_source(source_path) {
+                    continue;
+                }
+                if !registered_sources.contains(row.source.as_str()) {
+                    removed.push(row.id.clone());
                     continue;
                 }
                 if seen.contains(source_path) {
@@ -879,7 +844,6 @@ impl SessionGraphEngine {
         query::run_query(
             &self.config.index_path,
             self.config.flock_db_path.as_deref(),
-            self.config.opencode_db_path.as_deref(),
             &req,
         )
     }
@@ -1181,28 +1145,6 @@ fn default_gemini_home() -> PathBuf {
         .join(".gemini")
 }
 
-fn default_opencode_db_path(home: Option<&Path>) -> Option<PathBuf> {
-    if let Some(val) = std::env::var_os("OPENCODE_DATA_DIR").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(val).join("opencode.db"));
-    }
-    let home_share = home.map(|h| h.join(".local").join("share").join("opencode").join("opencode.db"));
-    if cfg!(windows) {
-        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-            let candidate = PathBuf::from(local_app_data)
-                .join("opencode")
-                .join("opencode.db");
-            if candidate.is_file() || home_share.as_ref().is_none_or(|p| !p.is_file()) {
-                return Some(candidate);
-            }
-        }
-        return home_share;
-    }
-    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(xdg).join("opencode").join("opencode.db"));
-    }
-    home_share
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -1354,7 +1296,7 @@ mod tests {
     }
 
     #[test]
-    fn indexes_all_five_sources_and_supports_all_nine_operations() {
+    fn indexes_all_three_sources_and_supports_all_nine_operations() {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path();
 
@@ -1381,25 +1323,7 @@ mod tests {
             ],
         );
 
-        // 2. Codex source
-        let codex_root = root.join("codex");
-        fs::create_dir_all(&codex_root).unwrap();
-        fs::write(
-            codex_root.join("session_index.jsonl"),
-            r#"{"id":"codex-1","thread_name":"Codex 架构梳理"}"#,
-        )
-        .unwrap();
-        write_zstd_jsonl(
-            &codex_root.join("sessions/2026/12/03/rollout-2026-12-03T10-00-00-codex-1.jsonl.zst"),
-            &[
-                json!({"timestamp":"2026-12-03T10:00:00Z","ordinal":0,"type":"session_meta","payload":{"session_id":"codex-1","cwd":"/Users/dev/flock","timestamp":"2026-12-03T10:00:00Z","originator":"codex_cli_rs"}}),
-                json!({"timestamp":"2026-12-03T10:00:01Z","ordinal":1,"type":"turn_context","payload":{"turn_id":"t1"}}),
-                json!({"timestamp":"2026-12-03T10:00:02Z","ordinal":2,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"检查 Codex 会话索引"}]}}),
-                json!({"timestamp":"2026-12-03T10:00:03Z","ordinal":3,"type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch","input":"*** Update File: /Users/dev/flock/src/codex.rs\n@@"}}),
-            ],
-        );
-
-        // 3. Antigravity source
+        // 2. Antigravity source
         let ag_root = root.join("gemini/antigravity/brain");
         let ag_log_dir = ag_root.join("ag-conv-1/.system_generated/logs");
         fs::create_dir_all(&ag_log_dir).unwrap();
@@ -1414,73 +1338,7 @@ mod tests {
         )
         .unwrap();
 
-        // 4. Claude source
-        let claude_root = root.join("claude/projects");
-        let claude_proj = claude_root.join("-Users-dev-flock");
-        fs::create_dir_all(&claude_proj).unwrap();
-        fs::write(
-            claude_proj.join("claude-1.jsonl"),
-            [
-                r#"{"type":"user","cwd":"/Users/dev/flock","sessionId":"claude-1","timestamp":"2026-12-03T12:00:00Z","message":{"role":"user","content":"Claude 中文检索测试"}}"#,
-                r#"{"type":"assistant","cwd":"/Users/dev/flock","sessionId":"claude-1","timestamp":"2026-12-03T12:00:05Z","message":{"role":"assistant","content":[{"type":"text","text":"正在检索。"},{"type":"tool_use","name":"Edit","input":{"file_path":"/Users/dev/flock/src/claude.rs"}}]}}"#,
-                r#"{"type":"ai-title","aiTitle":"Claude 检索","sessionId":"claude-1"}"#,
-            ]
-            .join("\n"),
-        )
-        .unwrap();
-
-        // 5. OpenCode SQLite source
-        let opencode_db = root.join("opencode.db");
-        {
-            let conn = Connection::open(&opencode_db).unwrap();
-            conn.execute_batch(
-                "CREATE TABLE session (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, parent_id TEXT, slug TEXT NOT NULL, directory TEXT NOT NULL, title TEXT NOT NULL, version TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL);
-                 CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL);
-                 CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT NOT NULL, session_id TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL);",
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO session (id, project_id, parent_id, slug, directory, title, version, time_created, time_updated)
-                 VALUES ('oc-1', 'p1', NULL, 's1', '/Users/dev/flock', 'OpenCode 索引测试', '1.0', 2500, 2600)",
-                [],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO message (id, session_id, time_created, time_updated, data)
-                 VALUES ('ocm-1', 'oc-1', 2510, 2510, ?1)",
-                params![r#"{"role":"user"}"#],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO part (id, message_id, session_id, time_created, time_updated, data)
-                 VALUES ('ocp-1', 'ocm-1', 'oc-1', 2520, 2520, ?1)",
-                params![r#"{"type":"text","text":"OpenCode 搜索验证"}"#],
-            )
-            .unwrap();
-        }
-
-        // 6. Gemini CLI source
-        let gemini_tmp = root.join("gemini/tmp");
-        let gemini_proj = gemini_tmp.join("flock");
-        fs::create_dir_all(gemini_proj.join("chats")).unwrap();
-        fs::write(gemini_proj.join(".project_root"), "/Users/dev/flock\n").unwrap();
-        fs::write(
-            gemini_proj.join("chats/session-2026-12-03T13-00-gem1.json"),
-            serde_json::to_string(&json!({
-                "sessionId": "gem-1",
-                "startTime": "2026-12-03T13:00:00Z",
-                "lastUpdated": "2026-12-03T13:01:00Z",
-                "summary": "Gemini CLI 检索",
-                "messages": [
-                    {"id":"u1","type":"user","timestamp":"2026-12-03T13:00:01Z","content":"Gemini 中文搜索验证"},
-                    {"id":"g1","type":"gemini","timestamp":"2026-12-03T13:00:05Z","content":"已验证 Gemini 扫描。","toolCalls":[{"id":"tc1","name":"read_file","args":{"file_path":"/Users/dev/flock/src/gemini.rs"}}]}
-                ]
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        // 7. Flock rooms SQLite source
+        // 3. Flock rooms SQLite source
         let flock_db = root.join("flock.db");
         {
             let conn = Connection::open(&flock_db).unwrap();
@@ -1502,7 +1360,7 @@ mod tests {
             .unwrap();
             conn.execute(
                 "INSERT INTO messages (id, room_id, from_peer, from_session, content, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params!["m2", "room-alpha", "codex", Some("sess-codex-002"), "收到，已同步到工作区", 3020i64],
+                params!["m2", "room-alpha", "antigravity", Some("sess-ag-002"), "收到，已同步到工作区", 3020i64],
             )
             .unwrap();
             conn.execute(
@@ -1516,11 +1374,7 @@ mod tests {
         let cfg = SessionGraphConfig {
             index_path: index_path.clone(),
             dsh_sessions_root: Some(dsh_root),
-            codex_root: Some(codex_root),
             antigravity_root: Some(ag_root),
-            claude_root: Some(claude_root),
-            opencode_db_path: Some(opencode_db),
-            gemini_root: Some(gemini_tmp),
             flock_db_path: Some(flock_db),
             num_threads: 2,
             ..SessionGraphConfig::isolated(index_path.clone())
@@ -1536,12 +1390,12 @@ mod tests {
             })
             .unwrap();
         assert_eq!(idx_res["operation"], "index");
-        assert_eq!(idx_res["sessions"], 8);
-        assert_eq!(idx_res["discovered"], 8);
+        assert_eq!(idx_res["sessions"], 4);
+        assert_eq!(idx_res["discovered"], 4);
 
-        // Incremental run skips unchanged sessions across all 7 sources
+        // Incremental run skips unchanged sessions across all 3 sources
         let inc = engine.index(IndexRequest::default()).unwrap();
-        assert_eq!(inc.skipped, 8);
+        assert_eq!(inc.skipped, 4);
         assert_eq!(inc.added, 0);
         assert_eq!(inc.updated, 0);
 
@@ -1563,7 +1417,7 @@ mod tests {
         let link_hit_from = engine
             .query(SessionGraphQuery {
                 operation: Some("search".to_owned()),
-                query: Some("sess-codex-002".to_owned()),
+                query: Some("sess-ag-002".to_owned()),
                 limit: Some(10),
                 ..Default::default()
             })
@@ -1626,26 +1480,6 @@ mod tests {
             .unwrap();
         assert_eq!(room_ev["event"]["data"]["fromPeer"], "human");
 
-        let oc_ev = engine
-            .query(SessionGraphQuery {
-                operation: Some("event".to_owned()),
-                session_id: Some("oc-1".to_owned()),
-                seq: Some(1),
-                ..Default::default()
-            })
-            .unwrap();
-        assert_eq!(oc_ev["event"]["type"], "opencode/user/text");
-
-        let gem_ev = engine
-            .query(SessionGraphQuery {
-                operation: Some("event".to_owned()),
-                session_id: Some("gem-1".to_owned()),
-                seq: Some(2),
-                ..Default::default()
-            })
-            .unwrap();
-        assert_eq!(gem_ev["event"]["type"], "gemini");
-
         // Op 4: trace (session lineage & event replacement)
         let trace_sess = engine
             .query(SessionGraphQuery {
@@ -1678,7 +1512,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(tl_res["operation"], "timeline");
-        assert_eq!(tl_res["sessions"].as_array().unwrap().len(), 8);
+        assert_eq!(tl_res["sessions"].as_array().unwrap().len(), 4);
 
         // Op 6: workspaces
         let ws_res = engine
@@ -1699,7 +1533,7 @@ mod tests {
             .unwrap();
         assert_eq!(st_res["operation"], "status");
         assert_eq!(st_res["indexed"], true);
-        assert_eq!(st_res["sessions"], 8);
+        assert_eq!(st_res["sessions"], 4);
 
         // Op 8: touched
         let touched_res = engine
@@ -1716,10 +1550,32 @@ mod tests {
             .map(|f| f["path"].as_str().unwrap())
             .collect();
         assert!(touched_paths.contains("/Users/dev/flock/src/ads.rs"));
-        assert!(touched_paths.contains("/Users/dev/flock/src/codex.rs"));
         assert!(touched_paths.contains("/Users/dev/flock/Cargo.toml"));
-        assert!(touched_paths.contains("/Users/dev/flock/src/claude.rs"));
-        assert!(touched_paths.contains("/Users/dev/flock/src/gemini.rs"));
+
+        // Upgrade-safety: legacy unregistered source rows (e.g. opencode://) return NotFound cleanly
+        // on event query and are pruned automatically on incremental index!
+        {
+            let conn = Connection::open(&index_path).unwrap();
+            conn.execute(
+                "INSERT INTO session (id, source, source_path, workspace, title, created_at, last_at, parent_session, origin, agent_preset, turns, entries, source_mtime, source_size)
+                 VALUES ('legacy-oc-1', 'opencode', 'opencode://legacy-oc-1', '/Users/dev/flock', 'Legacy OC', 10, 20, NULL, NULL, NULL, 1, 0, 10, 10)",
+                [],
+            )
+            .unwrap();
+        }
+        let legacy_ev_err = engine
+            .query(SessionGraphQuery {
+                operation: Some("event".to_owned()),
+                session_id: Some("legacy-oc-1".to_owned()),
+                seq: Some(1),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert_eq!(legacy_ev_err.code(), "SESSIONGRAPH_NOT_FOUND");
+
+        let pruned_legacy = engine.index(IndexRequest::default()).unwrap();
+        assert_eq!(pruned_legacy.removed, 1);
+        assert_eq!(pruned_legacy.sessions, 4);
     }
 
     #[test]
@@ -1889,7 +1745,7 @@ mod tests {
     }
 
     #[test]
-    fn discover_reports_all_five_sources_without_creating_index() {
+    fn discover_reports_all_three_sources_without_creating_index() {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path();
 
@@ -1903,11 +1759,12 @@ mod tests {
             &[json!({"type":"session","id":"s2","createdAt":20,"cwd":"/proj-b"})],
         );
 
-        let claude_root = root.join("claude/projects");
-        fs::create_dir_all(claude_root.join("-Users-dev-flock")).unwrap();
+        let ag_root = root.join("gemini/antigravity/brain");
+        let ag_logs = ag_root.join("conv-1/.system_generated/logs");
+        fs::create_dir_all(&ag_logs).unwrap();
         fs::write(
-            claude_root.join("-Users-dev-flock/c1.jsonl"),
-            r#"{"type":"user","cwd":"/Users/dev/flock","sessionId":"c1","timestamp":"2026-12-03T00:00:00Z","message":{"role":"user","content":"hi"}}"#,
+            ag_logs.join("transcript.jsonl"),
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-12-03T00:00:00Z","cwd":"/Users/dev/flock","content":"hi"}"#,
         )
         .unwrap();
 
@@ -1915,11 +1772,7 @@ mod tests {
         let cfg = SessionGraphConfig {
             index_path: index_path.clone(),
             dsh_sessions_root: Some(dsh_root),
-            codex_root: Some(root.join("missing-codex")),
-            antigravity_root: Some(root.join("missing-ag")),
-            claude_root: Some(claude_root),
-            opencode_db_path: Some(root.join("missing-opencode.db")),
-            gemini_root: Some(root.join("missing-gemini-tmp")),
+            antigravity_root: Some(ag_root),
             flock_db_path: Some(root.join("missing-flock.db")),
             ..SessionGraphConfig::isolated(index_path.clone())
         };
@@ -1927,7 +1780,7 @@ mod tests {
         let infos = engine.discover();
         // Read-only discovery must never create the SQLite index file.
         assert!(!index_path.exists());
-        assert_eq!(infos.len(), 7);
+        assert_eq!(infos.len(), 3);
 
         let dsh = infos.iter().find(|i| i.source == "dsh").unwrap();
         assert_eq!(dsh.display_name, "DSH Desktop");
@@ -1936,16 +1789,13 @@ mod tests {
         assert!(dsh.total_bytes > 0);
         assert_eq!(dsh.workspaces_sample, vec!["proj-a", "proj-b"]);
 
-        let codex = infos.iter().find(|i| i.source == "codex").unwrap();
-        assert_eq!(codex.display_name, "OpenAI Codex");
-        assert!(!codex.available);
-        assert_eq!(codex.session_count, 0);
+        let agy = infos.iter().find(|i| i.source == "antigravity").unwrap();
+        assert!(agy.available);
+        assert_eq!(agy.session_count, 1);
 
-        let claude = infos.iter().find(|i| i.source == "claude").unwrap();
-        assert_eq!(claude.display_name, "Claude Code");
-        assert!(claude.available);
-        assert_eq!(claude.session_count, 1);
-        assert_eq!(claude.workspaces_sample, vec!["-Users-dev-flock"]);
+        let rooms = infos.iter().find(|i| i.source == "flock_rooms").unwrap();
+        assert!(!rooms.available);
+        assert_eq!(rooms.session_count, 0);
     }
 
     #[test]
@@ -1962,11 +1812,12 @@ mod tests {
             ],
         );
 
-        let claude_root = root.join("claude/projects");
-        fs::create_dir_all(claude_root.join("proj")).unwrap();
+        let ag_root = root.join("gemini/antigravity/brain");
+        let ag_logs = ag_root.join("ag-prune-1/.system_generated/logs");
+        fs::create_dir_all(&ag_logs).unwrap();
         fs::write(
-            claude_root.join("proj/c1.jsonl"),
-            r#"{"type":"user","cwd":"/Users/dev/proj","sessionId":"c1","timestamp":"2026-12-03T00:00:00Z","message":{"role":"user","content":"claude entry"}}"#,
+            ag_logs.join("transcript.jsonl"),
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-12-03T00:00:00Z","cwd":"/Users/dev/proj","content":"antigravity_prune_marker"}"#,
         )
         .unwrap();
 
@@ -1974,7 +1825,7 @@ mod tests {
         let cfg = SessionGraphConfig {
             index_path: index_path.clone(),
             dsh_sessions_root: Some(dsh_root),
-            claude_root: Some(claude_root),
+            antigravity_root: Some(ag_root),
             ..SessionGraphConfig::isolated(index_path)
         };
         let engine = SessionGraphEngine::new(cfg);
@@ -2006,7 +1857,7 @@ mod tests {
                     .as_deref()
                     .is_some_and(|line| line.starts_with("[sqlite] "))));
 
-        // Force rebuild with only ["dsh"] must cleanly prune unchecked "claude" rows.
+        // Force rebuild with only ["dsh"] must cleanly prune unchecked "antigravity" rows.
         let pruned = engine
             .index_with_progress(
                 IndexRequest {
@@ -2019,13 +1870,13 @@ mod tests {
             .unwrap();
         assert_eq!(pruned.sessions, 1);
 
-        let claude_hits = engine
+        let ag_hits = engine
             .query(SessionGraphQuery {
-                query: Some("claude".to_owned()),
+                query: Some("antigravity_prune_marker".to_owned()),
                 ..Default::default()
             })
             .unwrap();
-        assert_eq!(claude_hits["total"], 0);
+        assert_eq!(ag_hits["total"], 0);
     }
 
     #[test]

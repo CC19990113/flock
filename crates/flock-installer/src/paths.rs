@@ -1,6 +1,4 @@
-use flock_core::paths::{
-    dsh_home, extra_cli_bin_dirs, flock_home, gemini_home, opencode_config_dir, user_home_dir,
-};
+use flock_core::paths::{dsh_home, extra_cli_bin_dirs, flock_home, gemini_home, user_home_dir};
 use flock_core::{FlockError, Result};
 use std::path::{Path, PathBuf};
 
@@ -13,9 +11,6 @@ pub struct InstallerPaths {
     pub flock_home: PathBuf,
     pub dsh_home: PathBuf,
     pub gemini_home: PathBuf,
-    pub claude_config_dir: Option<PathBuf>,
-    pub codex_home: Option<PathBuf>,
-    pub opencode_config_dir: Option<PathBuf>,
     pub extra_bin_dirs: Vec<PathBuf>,
     pub repo_root: Option<PathBuf>,
     pub antigravity_app: Option<PathBuf>,
@@ -26,7 +21,6 @@ pub struct InstallerPaths {
 
 impl InstallerPaths {
     /// Builds [`InstallerPaths`] from `FLOCK_HOME`, `DSH_HOME`, `GEMINI_HOME`,
-    /// `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `OPENCODE_CONFIG_DIR`,
     /// `FLOCK_REPO_ROOT`, `USERPROFILE`/`HOME`, and `PATH`.
     pub fn from_env() -> Self {
         let home_dir = user_home_dir();
@@ -36,13 +30,6 @@ impl InstallerPaths {
             flock_home: flock_home(),
             dsh_home: dsh_home(),
             gemini_home: gemini_home(),
-            claude_config_dir: std::env::var_os("CLAUDE_CONFIG_DIR")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from),
-            codex_home: std::env::var_os("CODEX_HOME")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from),
-            opencode_config_dir: Some(opencode_config_dir()),
             extra_bin_dirs,
             repo_root: resolve_repo_root(),
             antigravity_app: {
@@ -101,9 +88,6 @@ impl InstallerPaths {
             flock_home,
             dsh_home,
             gemini_home,
-            claude_config_dir: None,
-            codex_home: None,
-            opencode_config_dir: None,
             extra_bin_dirs: Vec::new(),
             repo_root: Some(repo_root),
             antigravity_app: None,
@@ -159,76 +143,9 @@ impl InstallerPaths {
         Ok(root.join("adapters").join("dsh-plugin-flock"))
     }
 
-    pub fn claude_dir(&self) -> PathBuf {
-        self.claude_config_dir
-            .clone()
-            .unwrap_or_else(|| self.home_dir.join(".claude"))
-    }
-
-    pub fn claude_settings_path(&self) -> PathBuf {
-        self.claude_dir().join("settings.json")
-    }
-
-    pub fn claude_config_path(&self) -> PathBuf {
-        if let Some(dir) = &self.claude_config_dir {
-            return dir.join(".claude.json");
-        }
-        self.home_dir.join(".claude.json")
-    }
-
-    pub fn codex_dir(&self) -> PathBuf {
-        self.codex_home
-            .clone()
-            .unwrap_or_else(|| self.home_dir.join(".codex"))
-    }
-
-    pub fn codex_config_path(&self) -> PathBuf {
-        self.codex_dir().join("config.toml")
-    }
-
-    pub fn opencode_dir(&self) -> PathBuf {
-        self.opencode_config_dir
-            .clone()
-            .unwrap_or_else(|| self.home_dir.join(".config").join("opencode"))
-    }
-
-    /// Resolves OpenCode's JSON config path.
-    /// Prefers `opencode.json` if it exists; falls back to `opencode.jsonc` ONLY if
-    /// `opencode.json` does not exist AND `opencode.jsonc` parses cleanly as pure JSON
-    /// (so user comments in `.jsonc` are never stripped); otherwise targets `opencode.json`.
-    pub fn opencode_config_path(&self) -> PathBuf {
-        let dir = self.opencode_dir();
-        let json_path = dir.join("opencode.json");
-        if json_path.exists() {
-            return json_path;
-        }
-        let jsonc_path = dir.join("opencode.jsonc");
-        if jsonc_path.is_file()
-            && std::fs::read(&jsonc_path)
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-                .is_some()
-        {
-            return jsonc_path;
-        }
-        json_path
-    }
-
     /// Antigravity CLI (`agy`) state directory (`~/.gemini/antigravity-cli`).
     pub fn antigravity_cli_dir(&self) -> PathBuf {
         self.gemini_home.join("antigravity-cli")
-    }
-
-    /// Gemini CLI temporary session directory (`~/.gemini/tmp`).
-    /// Note: `~/.gemini/antigravity-cli` belongs to Antigravity CLI (`agy`), NOT Gemini CLI.
-    pub fn gemini_cli_dir(&self) -> PathBuf {
-        self.gemini_home.join("tmp")
-    }
-
-    /// Gemini CLI user settings file (`~/.gemini/settings.json`).
-    /// Zero-Interference Redline: NEVER touches `~/.gemini/config/config.json` (Antigravity's config).
-    pub fn gemini_settings_path(&self) -> PathBuf {
-        self.gemini_home.join("settings.json")
     }
 }
 

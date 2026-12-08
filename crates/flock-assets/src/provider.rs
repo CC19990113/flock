@@ -9,7 +9,7 @@ use std::path::PathBuf;
 /// register it on [`AssetPaths`] so their MCP/Skill scan targets, canonical skill directory,
 /// and host-bound non-portable filters live inside the adapter instead of `flock-assets`.
 pub trait HarnessAssetProvider: Send + Sync {
-    /// Canonical peer/harness ID (e.g. `"antigravity"`, `"dsh"`, `"claude"`).
+    /// Canonical peer/harness ID (e.g. `"antigravity"`, `"dsh"`).
     fn peer_id(&self) -> &'static str;
 
     /// Returns all MCP configuration scan targets owned by this harness.

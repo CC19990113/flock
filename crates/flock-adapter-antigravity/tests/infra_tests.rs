@@ -458,11 +458,7 @@ fn sessiongraph_scanner_covers_three_roots_enriches_from_summaries_and_extracts_
     let config = SessionGraphConfig {
         index_path: tmp.path().join("sessiongraph.db"),
         dsh_sessions_root: None,
-        codex_root: None,
         antigravity_root: Some(app_brain.clone()),
-        claude_root: None,
-        opencode_db_path: None,
-        gemini_root: None,
         flock_db_path: None,
         num_threads: 1,
         max_entry_chars: 4_000,
@@ -844,11 +840,7 @@ fn sessiongraph_falls_back_to_task_md_and_git_root_when_summaries_absent() {
     let config = SessionGraphConfig {
         index_path: tmp.path().join("sg.db"),
         dsh_sessions_root: None,
-        codex_root: None,
         antigravity_root: Some(brain_root),
-        claude_root: None,
-        opencode_db_path: None,
-        gemini_root: None,
         flock_db_path: None,
         num_threads: 1,
         max_entry_chars: 4_000,

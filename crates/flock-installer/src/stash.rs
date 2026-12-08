@@ -28,40 +28,15 @@ pub struct DshDesktopStash {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct CompanionSettingsStash {
-    pub settings_path: String,
-    pub existed_before: bool,
-    #[serde(default)]
-    pub parent_existed_before: bool,
-    #[serde(default)]
-    pub array_existed_before: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub backup_file: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ConfigFileStash {
-    pub applied_at: i64,
-    pub harness_id: String,
-    pub config_path: String,
-    pub existed_before: bool,
-    #[serde(default)]
-    pub parent_key_existed_before: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub backup_file: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub companion_settings: Option<CompanionSettingsStash>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StashState {
     pub version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub antigravity: Option<AntigravityStash>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dsh_desktop: Option<DshDesktopStash>,
+    /// Legacy config-harness stash entries preserved opaquely for upgrade compatibility.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub config_harnesses: BTreeMap<String, ConfigFileStash>,
+    pub config_harnesses: BTreeMap<String, serde_json::Value>,
     /// Generic per-adapter opaque stash payloads (used by pluggable `HarnessInstallerAdapter`s).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub adapters: BTreeMap<String, serde_json::Value>,

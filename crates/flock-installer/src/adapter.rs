@@ -16,7 +16,7 @@ use std::path::Path;
 /// register it into [`InstallerAdapterRegistry`] to own their full `detect` / `apply` /
 /// `rollback` / `doctor` lifecycle without leaking harness internals into `flock-installer`.
 pub trait HarnessInstallerAdapter: Send + Sync {
-    /// Canonical harness ID (e.g. `"antigravity"`, `"dsh_desktop"`, `"claude"`).
+    /// Canonical harness ID (e.g. `"antigravity"`, `"dsh_desktop"`).
     fn id(&self) -> &'static str;
 
     /// Declarative metadata describing this harness.
@@ -112,7 +112,7 @@ impl InstallerAdapterRegistry {
         }
     }
 
-    /// Creates a registry pre-populated with built-in adapters for all 6 harnesses.
+    /// Creates a registry pre-populated with built-in adapters for all supported harnesses.
     pub fn with_builtins() -> Self {
         let mut reg = Self::new();
         for &desc in HARNESS_REGISTRY {
