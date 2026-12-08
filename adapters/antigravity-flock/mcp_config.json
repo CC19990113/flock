@@ -1,7 +1,26 @@
 {
   "mcpServers": {
     "flock": {
-      "url": "http://127.0.0.1:47200/mcp?peer=antigravity"
+      "url": "http://127.0.0.1:47200/mcp?peer=antigravity",
+      "timeoutSeconds": -1,
+      "tools": {
+        "flock_wait_inbox": {
+          "background": "always",
+          "eager": true
+        },
+        "flock_roster": {
+          "eager": true
+        },
+        "flock_list_sessions": {
+          "eager": true
+        },
+        "flock_send": {
+          "eager": true
+        },
+        "flock_room_history": {
+          "eager": true
+        }
+      }
     }
   }
 }

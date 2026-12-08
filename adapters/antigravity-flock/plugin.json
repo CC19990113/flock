@@ -1,11 +1,13 @@
 {
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "flock",
   "displayName": "Flock",
+  "version": "0.2.0",
   "description": "Connect Antigravity to peer AI coding harnesses via Flock for autonomous multi-harness collaboration.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Check the Flock roster and see which peer harnesses (@dsh, @claude, @codex, @opencode, @gemini) and sessions are online",
     "Discover recent sessions in this workspace and ask @dsh, @claude, or @codex to review the changes and reply back here",
-    "Register this conversation with Flock and wait for incoming peer messages"
+    "Search cross-harness history via Flock SessionGraph and coordinate a follow-up task with the right peer"
   ]
 }

@@ -1,0 +1,25 @@
+{
+  "flock-lifecycle": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node ./scripts/flock-hook.mjs SessionStart",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./scripts/flock-hook.mjs PreInvocation",
+        "timeout": 5
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./scripts/flock-hook.mjs Stop",
+        "timeout": 5
+      }
+    ]
+  }
+}
