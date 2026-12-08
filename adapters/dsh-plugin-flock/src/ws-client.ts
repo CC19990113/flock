@@ -227,8 +227,9 @@ export class FlockWsClient {
   }
 
   start(): void {
-    if (this.#stopped) return
+    this.#stopped = false
     if (this.#ws !== undefined || this.#reconnectTimer !== undefined) return
+    this.#currentBackoffMs = this.#initialBackoffMs
     this.#connect()
   }
 

@@ -113,10 +113,10 @@ export class FlockWsClient {
         return this.#ws !== undefined && this.#ws.readyState === WebSocket.OPEN;
     }
     start() {
-        if (this.#stopped)
-            return;
+        this.#stopped = false;
         if (this.#ws !== undefined || this.#reconnectTimer !== undefined)
             return;
+        this.#currentBackoffMs = this.#initialBackoffMs;
         this.#connect();
     }
     stop() {

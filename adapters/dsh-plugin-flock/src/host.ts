@@ -70,6 +70,7 @@ interface TurnState {
   buffer: string
   roomId?: string
   messageId?: string
+  sentViaFlockSend?: boolean
   toolNames: Map<string, string>
 }
 
@@ -320,6 +321,7 @@ export class FlockRuntime {
     const turn = this.#turns.get(sessionId)
     if (turn !== undefined) {
       turn.roomId = trimmedRoom
+      turn.sentViaFlockSend = true
       if (messageId !== undefined && messageId.trim().length > 0) {
         turn.messageId = messageId.trim()
       }
@@ -369,8 +371,17 @@ export class FlockRuntime {
         optionalString(item.title) ?? optionalString(liveHeader?.title) ?? tracked?.title
 
       const summary = optionalString(item.summary) ?? tracked?.summary
-      const runState =
+      const baseRunState =
         tracked?.runState ?? normalizeRunState(item.runState) ?? ('idle' as const)
+      const hasActiveOrPendingTurn =
+        this.#turns.has(item.sessionId) ||
+        (this.#pendingFlockTurns.get(item.sessionId)?.length ?? 0) > 0
+      const runState: RunState =
+        baseRunState === 'waiting_approval'
+          ? 'waiting_approval'
+          : hasActiveOrPendingTurn
+            ? 'busy'
+            : baseRunState
 
       result.push({
         peer_id: this.#peerId,
@@ -565,6 +576,22 @@ export class FlockRuntime {
       throw error
     }
 
+    // Mark session busy immediately upon prompt acceptance so a fast list_sessions RPC
+    // before DSH emits its `start` frame never clobbers optimistic Busy back to Idle.
+    const header = this.#ctx.sessions.get(sessionId)?.header
+    const prev = this.#sessionMeta.get(sessionId)
+    if (prev?.runState !== 'waiting_approval') {
+      const title = prev?.title ?? optionalString(header?.title)
+      const workspacePath = prev?.workspacePath ?? optionalString(header?.cwd)
+      const summary = prev?.summary
+      this.#sessionMeta.set(sessionId, {
+        runState: 'busy',
+        ...(title !== undefined ? { title } : {}),
+        ...(workspacePath !== undefined ? { workspacePath } : {}),
+        ...(summary !== undefined ? { summary } : {}),
+      })
+    }
+
     return {
       accepted: true,
       session_id: sessionId,
@@ -678,7 +705,7 @@ export class FlockRuntime {
     }
 
     if (parsed.completed) {
-      const content = turn?.buffer ?? ''
+      const content = turn?.sentViaFlockSend ? '' : (turn?.buffer ?? '')
       const roomId = turn?.roomId
       this.#turns.delete(sessionId)
       if (roomId !== undefined) {

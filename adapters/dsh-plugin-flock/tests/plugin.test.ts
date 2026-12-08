@@ -2082,3 +2082,103 @@ test('WS keepalive sends periodic pings and reconnects when pong times out', asy
     await new Promise<void>((r) => httpServer.close(() => r()))
   }
 })
+
+test('sentViaFlockSend suppresses closing chatter on turn_completed, listSessions stays busy after inject_prompt, and wsClient restarts after stop()', async () => {
+  const server = await startMockFlockServer()
+  const host = createMockHost({
+    sessions: [
+      { sessionId: 'sess-p0', title: 'P0 Guard', updatedAt: 1700000100, runState: 'idle' },
+      { sessionId: 'sess-local-send', title: 'Local Send', updatedAt: 1700000200, runState: 'idle' },
+    ],
+  })
+
+  apply(host.ctx, {
+    wsUrl: server.wsUrl,
+    httpUrl: server.httpUrl,
+    initialBackoffMs: 50,
+  })
+
+  try {
+    await waitFor(
+      () => server.receivedWs.some((m) => m.type === 'hello'),
+      3_000,
+      'hello on p0 guard test',
+    )
+
+    // 1. After inject_prompt succeeds (and BEFORE DSH emits any `start` frame),
+    //    list_sessions MUST report `run_state: 'busy'` so Hub never clobbers optimistic Busy.
+    const injResp = await server.sendRpc('rpc-p0-inj', 'inject_prompt', {
+      session_id: 'sess-p0',
+      text: 'Do work',
+      room_id: 'room-p0',
+      message_id: 'msg-p0',
+    })
+    assert.equal(injResp.ok, true)
+
+    const listResp = await server.sendRpc('rpc-p0-list', 'list_sessions', {})
+    assert.equal(listResp.ok, true)
+    const listed = listResp.result as Array<{ session_id: string; run_state: string }>
+    assert.equal(
+      listed.find((s) => s.session_id === 'sess-p0')?.run_state,
+      'busy',
+      'list_sessions must report busy immediately after inject_prompt before start frame',
+    )
+    assert.equal(listed.find((s) => s.session_id === 'sess-local-send')?.run_state, 'idle')
+
+    // 2. When a turn calls `flock_send` (setting sentViaFlockSend), `turn_completed` MUST emit empty content
+    //    so closing chatter to the human never duplicates into the room.
+    host.emitStream({ agent: { session: { id: 'sess-local-send' } }, frame: { type: 'start' } })
+    const sendTool = host.registeredTools.get('flock_send')!.def
+    await sendTool.execute(
+      {
+        room_id: 'room-9',
+        targets: [{ peer_id: 'claude', session_strategy: { kind: 'auto' } }],
+        content: 'Actual message for Claude',
+      },
+      { agent: { session: { id: 'sess-local-send' } } },
+    )
+
+    const beforeEnd = server.receivedWs.length
+    host.emitStream({
+      agent: { session: { id: 'sess-local-send' } },
+      frame: { type: 'chunk', chunk: { type: 'text-delta', text: 'Sent to Claude!' } },
+    })
+    host.emitStream({ agent: { session: { id: 'sess-local-send' } }, frame: { type: 'end' } })
+
+    const completed = await waitFor(
+      () =>
+        server.receivedWs
+          .slice(beforeEnd)
+          .find((m) => m.type === 'turn_completed' && m.session_id === 'sess-local-send'),
+      2_000,
+      'turn_completed after flock_send',
+    )
+    assert.equal(completed.room_id, 'room-9')
+    assert.equal(
+      completed.content,
+      '',
+      'turn_completed must send empty content when turn already called flock_send',
+    )
+
+    // 3. FlockWsClient.start() after stop() actually reconnects!
+    const runtime = host.provided.get('flockBridge') as {
+      start: () => void
+      stop: () => void
+      wsClient: FlockWsClient
+    }
+    assert.ok(runtime)
+    const hellosBefore = server.receivedWs.filter((m) => m.type === 'hello').length
+    runtime.stop()
+    assert.equal(runtime.wsClient.connected, false)
+    runtime.start()
+    await waitFor(
+      () => server.receivedWs.filter((m) => m.type === 'hello').length > hellosBefore,
+      3_000,
+      'reconnect hello after runtime.stop() -> runtime.start()',
+    )
+    assert.equal(runtime.wsClient.connected, true)
+  } finally {
+    host.disposeAll()
+    await server.close()
+  }
+})
