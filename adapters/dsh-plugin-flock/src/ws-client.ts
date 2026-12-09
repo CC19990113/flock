@@ -126,6 +126,21 @@ const DEFAULT_FLOCK_ADDR = '127.0.0.1:47200'
 const DEFAULT_PEER_ID = 'dsh'
 const DEFAULT_PING_INTERVAL_MS = 20_000
 const DEFAULT_PONG_TIMEOUT_MS = 10_000
+const MAX_PENDING_OUTBOUND = 64
+
+function shouldQueueOutbound(message: WsAdapterOutboundMessage): boolean {
+  switch (message.type) {
+    case 'turn_completed':
+    case 'session_state_changed':
+    case 'approval_blocked':
+    case 'sessions_snapshot':
+      return true
+    case 'stream_delta':
+      return message.kind === 'status' && message.is_error === true
+    default:
+      return false
+  }
+}
 
 function resolveFlockAddr(): { readonly hostPort: string; readonly secure: boolean } {
   const raw = process.env.FLOCK_ADDR?.trim()
@@ -197,6 +212,7 @@ export class FlockWsClient {
   #pingTimer: ReturnType<typeof setInterval> | undefined
   #pongTimer: ReturnType<typeof setTimeout> | undefined
   #currentBackoffMs: number
+  readonly #pendingOutbound: WsAdapterOutboundMessage[] = []
 
   constructor(options: FlockWsClientOptions = {}) {
     this.#peerId = options.peerId?.trim() || DEFAULT_PEER_ID
@@ -226,6 +242,10 @@ export class FlockWsClient {
     return this.#ws !== undefined && this.#ws.readyState === WebSocket.OPEN
   }
 
+  get pendingOutboundCount(): number {
+    return this.#pendingOutbound.length
+  }
+
   start(): void {
     this.#stopped = false
     if (this.#ws !== undefined || this.#reconnectTimer !== undefined) return
@@ -235,6 +255,7 @@ export class FlockWsClient {
 
   stop(): void {
     this.#stopped = true
+    this.#pendingOutbound.length = 0
     this.#clearHeartbeatTimers()
     if (this.#reconnectTimer !== undefined) {
       clearTimeout(this.#reconnectTimer)
@@ -256,13 +277,56 @@ export class FlockWsClient {
 
   send(message: WsAdapterOutboundMessage): boolean {
     const ws = this.#ws
-    if (ws === undefined || ws.readyState !== WebSocket.OPEN) return false
+    if (ws === undefined || ws.readyState !== WebSocket.OPEN) {
+      if (!this.#stopped && shouldQueueOutbound(message)) {
+        this.#enqueueOutbound(message)
+      }
+      return false
+    }
     try {
       ws.send(JSON.stringify(message))
       return true
     } catch (error) {
       this.#log(`ws send error: ${describeError(error)}`)
+      if (!this.#stopped && shouldQueueOutbound(message)) {
+        this.#enqueueOutbound(message)
+      }
       return false
+    }
+  }
+
+  #enqueueOutbound(message: WsAdapterOutboundMessage): void {
+    if (message.type === 'sessions_snapshot') {
+      const idx = this.#pendingOutbound.findIndex((m) => m.type === 'sessions_snapshot')
+      if (idx !== -1) {
+        this.#pendingOutbound[idx] = message
+        return
+      }
+    } else if (message.type === 'session_state_changed') {
+      const idx = this.#pendingOutbound.findIndex(
+        (m) => m.type === 'session_state_changed' && m.session_id === message.session_id,
+      )
+      if (idx !== -1) {
+        this.#pendingOutbound[idx] = message
+        return
+      }
+    }
+    if (this.#pendingOutbound.length >= MAX_PENDING_OUTBOUND) {
+      this.#pendingOutbound.shift()
+    }
+    this.#pendingOutbound.push(message)
+  }
+
+  #flushPendingOutbound(ws: WebSocket): void {
+    while (this.#pendingOutbound.length > 0 && this.#ws === ws && ws.readyState === WebSocket.OPEN) {
+      const next = this.#pendingOutbound[0]
+      try {
+        ws.send(JSON.stringify(next))
+        this.#pendingOutbound.shift()
+      } catch (error) {
+        this.#log(`ws flush error: ${describeError(error)}`)
+        break
+      }
     }
   }
 
@@ -293,6 +357,7 @@ export class FlockWsClient {
         adapter_version: this.#adapterVersion,
         capabilities: this.#capabilities,
       })
+      this.#flushPendingOutbound(ws)
       this.#startHeartbeat(ws)
       if (this.#onConnected !== undefined) {
         void Promise.resolve(this.#onConnected()).catch((error) => {

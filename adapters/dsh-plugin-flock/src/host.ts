@@ -289,14 +289,28 @@ export class FlockRuntime {
     this.scheduleSessionsSnapshot()
   }
 
+  #abortActiveTurn(sessionId: string, reason?: string): void {
+    const turn = this.#turns.get(sessionId)
+    if (turn?.roomId !== undefined) {
+      const trimmedReason = reason?.trim()
+      this.#sendStreamDelta(sessionId, turn, {
+        kind: 'status',
+        delta: trimmedReason && trimmedReason.length > 0 ? trimmedReason : 'Turn failed',
+        is_error: true,
+      })
+    }
+    this.#turns.delete(sessionId)
+    this.#emitSessionState(sessionId, 'idle')
+  }
+
   onSessionError(payload?: unknown, err?: unknown): void {
     const sessionId = extractEventSessionId(payload)
     if (sessionId === undefined || this.#isSubagentSession(sessionId)) return
-    this.#turns.delete(sessionId)
-    if (err !== undefined) {
-      this.#onLog?.(`api-session/error for ${sessionId}: ${describeError(err)}`)
+    const reason = err !== undefined ? describeError(err) : undefined
+    if (reason !== undefined) {
+      this.#onLog?.(`api-session/error for ${sessionId}: ${reason}`)
     }
-    this.#emitSessionState(sessionId, 'idle')
+    this.#abortActiveTurn(sessionId, reason)
   }
 
   registerTools(): Disposer {
@@ -696,11 +710,10 @@ export class FlockRuntime {
     }
 
     if (parsed.failed) {
-      this.#turns.delete(sessionId)
       if (parsed.error !== undefined) {
         this.#onLog?.(`assistant stream error for ${sessionId}: ${parsed.error}`)
       }
-      this.#emitSessionState(sessionId, 'idle')
+      this.#abortActiveTurn(sessionId, parsed.error)
       return
     }
 

@@ -116,6 +116,7 @@ export declare class FlockWsClient {
     constructor(options?: FlockWsClientOptions);
     get url(): string;
     get connected(): boolean;
+    get pendingOutboundCount(): number;
     start(): void;
     stop(): void;
     send(message: WsAdapterOutboundMessage): boolean;

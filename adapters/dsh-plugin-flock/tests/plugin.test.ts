@@ -1716,6 +1716,12 @@ test('error and abort stream frames reset stuck busy turns cleanly to idle', asy
       server.receivedWs.slice(beforeErr).some((m) => m.type === 'turn_completed'),
       false,
     )
+    const errDelta = server.receivedWs
+      .slice(beforeErr)
+      .find((m) => m.type === 'stream_delta' && m.kind === 'status' && m.is_error === true)
+    assert.ok(errDelta, 'expected status error stream_delta on failed turn')
+    assert.equal(errDelta.room_id, 'room-err')
+    assert.equal(errDelta.delta, 'rate limit')
   } finally {
     host.disposeAll()
     await server.close()
@@ -2177,6 +2183,122 @@ test('sentViaFlockSend suppresses closing chatter on turn_completed, listSession
       'reconnect hello after runtime.stop() -> runtime.start()',
     )
     assert.equal(runtime.wsClient.connected, true)
+  } finally {
+    host.disposeAll()
+    await server.close()
+  }
+})
+
+test('FlockWsClient queues lifecycle frames while disconnected and api-session/error notifies bound room', async () => {
+  const server = await startMockFlockServer()
+  const host = createMockHost({
+    sessions: [
+      { sessionId: 'sess-err-evt', title: 'Error Event', updatedAt: 1700000100, runState: 'idle' },
+    ],
+  })
+
+  apply(host.ctx, {
+    wsUrl: server.wsUrl,
+    httpUrl: server.httpUrl,
+    initialBackoffMs: 50,
+  })
+
+  try {
+    await waitFor(
+      () => server.receivedWs.some((m) => m.type === 'hello'),
+      3_000,
+      'hello on disconnect queue test',
+    )
+
+    // 1. api-session/error on a bound Flock turn emits status error delta + idle without turn_completed
+    await server.sendRpc('rpc-err-evt', 'inject_prompt', {
+      session_id: 'sess-err-evt',
+      text: 'Do failing work',
+      room_id: 'room-err-evt',
+      message_id: 'msg-err-evt',
+    })
+    const beforeEvt = server.receivedWs.length
+    host.emitStream({ agent: { session: { id: 'sess-err-evt' } }, frame: { type: 'start' } })
+    host.emitEvent('api-session/error', 'sess-err-evt', new Error('upstream boom'))
+
+    await waitFor(
+      () =>
+        server.receivedWs
+          .slice(beforeEvt)
+          .find((m) => m.type === 'session_state_changed' && m.session_id === 'sess-err-evt' && m.run_state === 'idle'),
+      2_000,
+      'idle after api-session/error',
+    )
+    const errStatus = server.receivedWs
+      .slice(beforeEvt)
+      .find((m) => m.type === 'stream_delta' && m.kind === 'status' && m.is_error === true)
+    assert.ok(errStatus, 'api-session/error must emit error status delta to room')
+    assert.equal(errStatus.room_id, 'room-err-evt')
+    assert.match(String(errStatus.delta), /upstream boom/)
+    assert.equal(
+      server.receivedWs.slice(beforeEvt).some((m) => m.type === 'turn_completed'),
+      false,
+    )
+
+    // 2. While disconnected (before socket opens), critical lifecycle messages queue up & flush after hello
+    const wsClient = new FlockWsClient({
+      url: server.wsUrl,
+      peerId: 'dsh-queued',
+      initialBackoffMs: 50,
+    })
+    const beforeQueue = server.receivedWs.length
+    assert.equal(
+      wsClient.send({
+        type: 'stream_delta',
+        peer_id: 'dsh-queued',
+        session_id: 's-q',
+        room_id: 'r-q',
+        kind: 'text',
+        delta: 'volatile-chunk',
+      }),
+      false,
+    )
+    wsClient.send({
+      type: 'session_state_changed',
+      peer_id: 'dsh-queued',
+      session_id: 's-q',
+      run_state: 'busy',
+    })
+    wsClient.send({
+      type: 'session_state_changed',
+      peer_id: 'dsh-queued',
+      session_id: 's-q',
+      run_state: 'idle',
+    })
+    wsClient.send({
+      type: 'turn_completed',
+      peer_id: 'dsh-queued',
+      session_id: 's-q',
+      room_id: 'r-q',
+      content: 'buffered final reply',
+    })
+    // 1 coalesced session_state_changed + 1 turn_completed (volatile stream_delta dropped)
+    assert.equal(wsClient.pendingOutboundCount, 2)
+
+    wsClient.start()
+    await waitFor(
+      () =>
+        server.receivedWs
+          .slice(beforeQueue)
+          .some((m) => m.type === 'turn_completed' && m.peer_id === 'dsh-queued'),
+      3_000,
+      'queued turn_completed flushed on connect',
+    )
+    const flushed = server.receivedWs.slice(beforeQueue).filter((m) => m.peer_id === 'dsh-queued')
+    assert.equal(flushed[0]?.type, 'hello')
+    assert.equal(flushed.some((m) => m.type === 'stream_delta'), false)
+    const stateMsgs = flushed.filter((m) => m.type === 'session_state_changed')
+    assert.equal(stateMsgs.length, 1)
+    assert.equal(stateMsgs[0]?.run_state, 'idle')
+    const tc = flushed.find((m) => m.type === 'turn_completed')
+    assert.equal(tc?.content, 'buffered final reply')
+    assert.equal(wsClient.pendingOutboundCount, 0)
+    wsClient.stop()
   } finally {
     host.disposeAll()
     await server.close()

@@ -15,6 +15,20 @@ const DEFAULT_FLOCK_ADDR = '127.0.0.1:47200';
 const DEFAULT_PEER_ID = 'dsh';
 const DEFAULT_PING_INTERVAL_MS = 20_000;
 const DEFAULT_PONG_TIMEOUT_MS = 10_000;
+const MAX_PENDING_OUTBOUND = 64;
+function shouldQueueOutbound(message) {
+    switch (message.type) {
+        case 'turn_completed':
+        case 'session_state_changed':
+        case 'approval_blocked':
+        case 'sessions_snapshot':
+            return true;
+        case 'stream_delta':
+            return message.kind === 'status' && message.is_error === true;
+        default:
+            return false;
+    }
+}
 function resolveFlockAddr() {
     const raw = process.env.FLOCK_ADDR?.trim();
     if (!raw)
@@ -87,6 +101,7 @@ export class FlockWsClient {
     #pingTimer;
     #pongTimer;
     #currentBackoffMs;
+    #pendingOutbound = [];
     constructor(options = {}) {
         this.#peerId = options.peerId?.trim() || DEFAULT_PEER_ID;
         this.#url = resolveFlockWsUrl(options.url, this.#peerId);
@@ -112,6 +127,9 @@ export class FlockWsClient {
     get connected() {
         return this.#ws !== undefined && this.#ws.readyState === WebSocket.OPEN;
     }
+    get pendingOutboundCount() {
+        return this.#pendingOutbound.length;
+    }
     start() {
         this.#stopped = false;
         if (this.#ws !== undefined || this.#reconnectTimer !== undefined)
@@ -121,6 +139,7 @@ export class FlockWsClient {
     }
     stop() {
         this.#stopped = true;
+        this.#pendingOutbound.length = 0;
         this.#clearHeartbeatTimers();
         if (this.#reconnectTimer !== undefined) {
             clearTimeout(this.#reconnectTimer);
@@ -142,15 +161,55 @@ export class FlockWsClient {
     }
     send(message) {
         const ws = this.#ws;
-        if (ws === undefined || ws.readyState !== WebSocket.OPEN)
+        if (ws === undefined || ws.readyState !== WebSocket.OPEN) {
+            if (!this.#stopped && shouldQueueOutbound(message)) {
+                this.#enqueueOutbound(message);
+            }
             return false;
+        }
         try {
             ws.send(JSON.stringify(message));
             return true;
         }
         catch (error) {
             this.#log(`ws send error: ${describeError(error)}`);
+            if (!this.#stopped && shouldQueueOutbound(message)) {
+                this.#enqueueOutbound(message);
+            }
             return false;
+        }
+    }
+    #enqueueOutbound(message) {
+        if (message.type === 'sessions_snapshot') {
+            const idx = this.#pendingOutbound.findIndex((m) => m.type === 'sessions_snapshot');
+            if (idx !== -1) {
+                this.#pendingOutbound[idx] = message;
+                return;
+            }
+        }
+        else if (message.type === 'session_state_changed') {
+            const idx = this.#pendingOutbound.findIndex((m) => m.type === 'session_state_changed' && m.session_id === message.session_id);
+            if (idx !== -1) {
+                this.#pendingOutbound[idx] = message;
+                return;
+            }
+        }
+        if (this.#pendingOutbound.length >= MAX_PENDING_OUTBOUND) {
+            this.#pendingOutbound.shift();
+        }
+        this.#pendingOutbound.push(message);
+    }
+    #flushPendingOutbound(ws) {
+        while (this.#pendingOutbound.length > 0 && this.#ws === ws && ws.readyState === WebSocket.OPEN) {
+            const next = this.#pendingOutbound[0];
+            try {
+                ws.send(JSON.stringify(next));
+                this.#pendingOutbound.shift();
+            }
+            catch (error) {
+                this.#log(`ws flush error: ${describeError(error)}`);
+                break;
+            }
         }
     }
     #connect() {
@@ -180,6 +239,7 @@ export class FlockWsClient {
                 adapter_version: this.#adapterVersion,
                 capabilities: this.#capabilities,
             });
+            this.#flushPendingOutbound(ws);
             this.#startHeartbeat(ws);
             if (this.#onConnected !== undefined) {
                 void Promise.resolve(this.#onConnected()).catch((error) => {

@@ -258,7 +258,7 @@ export function createFlockToolDefinitions(options = {}) {
     };
     const sendTool = {
         name: 'flock_send',
-        description: 'Send a non-blocking message to one or more Flock peer targets (antigravity, dsh, or "human" when replying directly in a Flock room) using Auto, Existing { session_id }, or New { title, cwd } session strategies. Automatically attaches this DSH session ID so replies route back to this window.',
+        description: 'Send a non-blocking message to one or more Flock peer targets (antigravity, dsh, or "human" when replying directly in a Flock room) using Auto, Existing { session_id }, or New { title, cwd } session strategies. Automatically attaches this DSH session ID so replies route back to this window. Note: calling flock_send suppresses automatic turn_completed fallback text for that turn to prevent closing-chatter echo; call flock_send again if you have additional updates in the same turn. Subagent sessions are isolated and excluded from Flock room streaming.',
         parameters: {
             type: 'object',
             properties: {
