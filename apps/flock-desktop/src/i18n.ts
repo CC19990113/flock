@@ -226,6 +226,9 @@ export interface Messages {
     kvPath: string;
     kvBinary: string;
     kvStatus: string;
+    newInstalledToastTitle: string;
+    newInstalledToastDesc: string;
+    goConfigure: string;
   };
   activity: {
     sessionsHeading: string;
@@ -874,6 +877,9 @@ const EN_MESSAGES: Messages = {
     kvPath: "Config",
     kvBinary: "Binary",
     kvStatus: "Status",
+    newInstalledToastTitle: "New harness detected: {names}",
+    newInstalledToastDesc: "Not connected to Flock yet. Configure now?",
+    goConfigure: "Configure",
   },
   activity: {
     sessionsHeading: "Live Peer Sessions ({count})",
@@ -1643,6 +1649,9 @@ const ZH_MESSAGES: Messages = {
     kvPath: "配置路径",
     kvBinary: "二进制",
     kvStatus: "状态检查",
+    newInstalledToastTitle: "检测到新安装端：{names}",
+    newInstalledToastDesc: "尚未接入 Flock，可前往接入管理一键完成配置。",
+    goConfigure: "前往接入",
   },
   activity: {
     sessionsHeading: "活跃节点会话 ({count})",

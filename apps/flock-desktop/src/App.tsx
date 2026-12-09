@@ -34,7 +34,7 @@ import {
 } from "./api";
 import { usePreferences } from "./PreferencesContext";
 import { fmt } from "./i18n";
-import { getHarnessMeta } from "./harnesses";
+import { getHarnessLabel, getHarnessMeta } from "./harnesses";
 import { ActivityView } from "./components/ActivityView";
 import { HarnessesView } from "./components/HarnessesView";
 import { McpHubView } from "./components/McpHubView";
@@ -270,6 +270,12 @@ export const App: React.FC = () => {
   selectedRoomRef.current = selectedRoomId;
   const sidebarCollapsedRef = useRef(sidebarCollapsed);
   sidebarCollapsedRef.current = sidebarCollapsed;
+  const knownHarnessesRef = useRef<Map<
+    string,
+    { installed: boolean; applied: boolean }
+  > | null>(null);
+  const promptedNewHarnessesRef = useRef<Set<string>>(new Set());
+  const lastWakeDetectAtRef = useRef<number>(0);
 
   const getSidebarNavBtn = useCallback((tab: NavTab): HTMLButtonElement | null => {
     return tab === "settings" ? sidebarSettingsRef.current : (navItemRefs.current[tab] ?? null);
@@ -427,33 +433,84 @@ export const App: React.FC = () => {
     });
   }, []);
 
-  useEffect(() => {
+  const refreshPeerAvatars = useCallback(async () => {
     if (!isTauriEnv()) return;
-    let cancelled = false;
-    void (async () => {
-      try {
-        const { invoke } = await import("@tauri-apps/api/core");
-        const avatars = await invoke<Record<string, string>>("get_peer_avatars");
-        if (!cancelled && avatars) {
-          setPeerAvatars(avatars);
-        }
-      } catch {
-        // Ignore outside Tauri
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  const refreshHarnesses = useCallback(async () => {
     try {
-      const det = await api.listHarnesses();
-      setHarnesses(det);
+      const { invoke } = await import("@tauri-apps/api/core");
+      const avatars = await invoke<Record<string, string>>("get_peer_avatars");
+      if (avatars) {
+        setPeerAvatars(avatars);
+      }
     } catch {
-      // Keep previously known harness detection state
+      // Ignore outside Tauri
     }
   }, []);
+
+  useEffect(() => {
+    void refreshPeerAvatars();
+  }, [refreshPeerAvatars]);
+
+  const applyHarnessesSnapshot = useCallback(
+    (det: HarnessDetection[], notifyNew: boolean) => {
+      setHarnesses(det);
+      const prevMap = knownHarnessesRef.current;
+      const nextMap = new Map<string, { installed: boolean; applied: boolean }>();
+      const newlyInstalled: HarnessDetection[] = [];
+
+      for (const h of det) {
+        nextMap.set(h.id, { installed: h.installed, applied: h.applied });
+        if (!h.installed || h.applied) {
+          promptedNewHarnessesRef.current.delete(h.id);
+        }
+        if (prevMap) {
+          const prev = prevMap.get(h.id);
+          if (prev && !prev.installed && h.installed) {
+            newlyInstalled.push(h);
+          }
+        }
+      }
+      knownHarnessesRef.current = nextMap;
+
+      if (newlyInstalled.length > 0) {
+        void refreshPeerAvatars();
+      }
+
+      if (!notifyNew || newlyInstalled.length === 0) return;
+
+      const unappliedNew = newlyInstalled.filter(
+        (h) => !h.applied && !promptedNewHarnessesRef.current.has(h.id)
+      );
+      if (unappliedNew.length === 0) return;
+
+      for (const h of unappliedNew) {
+        promptedNewHarnessesRef.current.add(h.id);
+      }
+      const names = unappliedNew
+        .map((h) => getHarnessLabel(t, h.id) || h.name)
+        .join("、");
+      toast.info(fmt(t.harnesses.newInstalledToastTitle, { names }), {
+        description: t.harnesses.newInstalledToastDesc,
+        duration: 10000,
+        action: {
+          label: t.harnesses.goConfigure,
+          onClick: () => setActiveTab("harnesses"),
+        },
+      });
+    },
+    [refreshPeerAvatars, t]
+  );
+
+  const refreshHarnesses = useCallback(
+    async (notifyNew = true) => {
+      try {
+        const det = await api.listHarnesses();
+        applyHarnessesSnapshot(det, notifyNew);
+      } catch {
+        // Keep previously known harness detection state
+      }
+    },
+    [applyHarnessesSnapshot]
+  );
 
   const refreshAll = useCallback(async () => {
     try {
@@ -808,7 +865,31 @@ export const App: React.FC = () => {
   // Refresh harness detection once when daemon comes online (instead of every 10s poll)
   useEffect(() => {
     if (!online) return;
-    void refreshHarnesses();
+    lastWakeDetectAtRef.current = Date.now();
+    void refreshHarnesses(true);
+  }, [online, refreshHarnesses]);
+
+  // Re-detect harnesses whenever the window is brought back into focus / un-minimized
+  useEffect(() => {
+    if (!online) return;
+    const triggerWakeScan = () => {
+      if (document.visibilityState === "hidden") return;
+      const now = Date.now();
+      if (now - lastWakeDetectAtRef.current < 5000) return;
+      lastWakeDetectAtRef.current = now;
+      void refreshHarnesses(true);
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        triggerWakeScan();
+      }
+    };
+    window.addEventListener("focus", triggerWakeScan);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.removeEventListener("focus", triggerWakeScan);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
   }, [online, refreshHarnesses]);
 
   // First-run SessionGraph onboarding check when daemon comes online
@@ -1468,9 +1549,10 @@ export const App: React.FC = () => {
             {activeTab === "harnesses" && (
               <HarnessesView
                 online={online}
+                harnesses={harnesses}
                 peers={peers}
                 peerAvatars={peerAvatars}
-                onHarnessesUpdated={setHarnesses}
+                onHarnessesUpdated={(list) => applyHarnessesSnapshot(list, false)}
                 onSavePeer={handleSavePeer}
                 onOpenWizard={handleOpenWizard}
               />

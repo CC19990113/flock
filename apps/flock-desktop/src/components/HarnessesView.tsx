@@ -38,6 +38,7 @@ import type {
 
 interface HarnessesViewProps {
   online: boolean;
+  harnesses?: HarnessDetection[];
   peers?: PeerStatusSummary[];
   peerAvatars?: Record<string, string>;
   onHarnessesUpdated?: (list: HarnessDetection[]) => void;
@@ -102,6 +103,7 @@ function parseHarnessDetails(
 
 export const HarnessesView: React.FC<HarnessesViewProps> = ({
   online,
+  harnesses: externalHarnesses,
   peers,
   peerAvatars,
   onHarnessesUpdated,
@@ -112,7 +114,9 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
   const uiStyle = preferences.uiStyle;
   const resolveAvatarUrl = (hId: string, defaultPeerId: string) =>
     peerAvatars?.[hId] ?? peerAvatars?.[defaultPeerId];
-  const [harnesses, setHarnesses] = useState<HarnessDetection[]>([]);
+  const [harnesses, setHarnesses] = useState<HarnessDetection[]>(
+    externalHarnesses ?? []
+  );
   const [doctor, setDoctor] = useState<DoctorReport | null>(null);
   const [loading, setLoading] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -150,6 +154,12 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
       setLoading(false);
     }
   };
+
+  useEffect(() => {
+    if (externalHarnesses && externalHarnesses.length > 0) {
+      setHarnesses(externalHarnesses);
+    }
+  }, [externalHarnesses]);
 
   useEffect(() => {
     if (online) {
