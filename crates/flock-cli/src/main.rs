@@ -7,6 +7,7 @@ use flock_adapter_antigravity::{
 use flock_adapter_claude::ClaudeInstallerAdapter;
 use flock_adapter_codex::CodexInstallerAdapter;
 use flock_adapter_dsh::DshInstallerAdapter;
+use flock_adapter_grok::GrokInstallerAdapter;
 use flock_core::{
     flock_addr, flock_base_url, flock_home, launchd_plist_path, load_or_create_auth_token,
     lock_path, logs_dir, pid_path, read_auth_token, HarnessTarget, SendMessageRequest,
@@ -59,6 +60,16 @@ enum CliTarget {
         alias = "claude_desktop"
     )]
     Claude,
+    #[value(
+        name = "grok",
+        alias = "grok_build",
+        alias = "grok-build",
+        alias = "cursor",
+        alias = "cursor-agent",
+        alias = "cursor_agent",
+        alias = "agent"
+    )]
+    Grok,
 }
 
 impl From<CliTarget> for HarnessTarget {
@@ -69,6 +80,7 @@ impl From<CliTarget> for HarnessTarget {
             CliTarget::DshDesktop => HarnessTarget::DshDesktop,
             CliTarget::ChatGpt => HarnessTarget::ChatGpt,
             CliTarget::Claude => HarnessTarget::Claude,
+            CliTarget::Grok => HarnessTarget::Grok,
         }
     }
 }
@@ -92,7 +104,7 @@ enum Commands {
     Detect,
     /// Install/apply Flock adapter wiring for harnesses (Zero-Interference guarded)
     Apply {
-        /// Target harness (all, antigravity, dsh/dsh-desktop, chatgpt/codex, claude)
+        /// Target harness (all, antigravity, dsh/dsh-desktop, chatgpt/codex, claude, grok/cursor)
         #[arg(value_enum, default_value_t = CliTarget::All)]
         target: CliTarget,
         #[arg(long)]
@@ -100,7 +112,7 @@ enum Commands {
     },
     /// Roll back Flock adapter wiring from backups
     Rollback {
-        /// Target harness (all, antigravity, dsh/dsh-desktop, chatgpt/codex, claude)
+        /// Target harness (all, antigravity, dsh/dsh-desktop, chatgpt/codex, claude, grok/cursor)
         #[arg(value_enum, default_value_t = CliTarget::All)]
         target: CliTarget,
         #[arg(long)]
@@ -205,7 +217,7 @@ struct SessiongraphArgs {
     /// Workspace path filter
     #[arg(long)]
     workspace: Option<String>,
-    /// Source filter (dsh, antigravity, chatgpt, claude, flock_rooms)
+    /// Source filter (dsh, antigravity, chatgpt, claude, grok, flock_rooms)
     #[arg(long)]
     source: Option<String>,
     /// Maximum results to return
@@ -221,7 +233,7 @@ struct SessiongraphArgs {
 
 #[derive(Args)]
 struct SendArgs {
-    /// Target peer ID (repeatable, e.g. antigravity, dsh, chatgpt, claude)
+    /// Target peer ID (repeatable, e.g. antigravity, dsh, chatgpt, claude, grok)
     #[arg(long = "to", required = true)]
     targets: Vec<String>,
     /// Sender peer ID (defaults to "human")
@@ -574,6 +586,7 @@ fn build_installer_registry() -> InstallerAdapterRegistry {
     registry.register(Box::new(DshInstallerAdapter::new()));
     registry.register(Box::new(CodexInstallerAdapter::new()));
     registry.register(Box::new(ClaudeInstallerAdapter::new()));
+    registry.register(Box::new(GrokInstallerAdapter::new()));
     registry
 }
 
@@ -2013,6 +2026,13 @@ mod tests {
             ("claude_code", HarnessTarget::Claude),
             ("claude-desktop", HarnessTarget::Claude),
             ("claude_desktop", HarnessTarget::Claude),
+            ("grok", HarnessTarget::Grok),
+            ("grok_build", HarnessTarget::Grok),
+            ("grok-build", HarnessTarget::Grok),
+            ("cursor", HarnessTarget::Grok),
+            ("cursor-agent", HarnessTarget::Grok),
+            ("cursor_agent", HarnessTarget::Grok),
+            ("agent", HarnessTarget::Grok),
         ];
 
         for (arg, expected) in cases {
@@ -2459,13 +2479,16 @@ mod tests {
     }
 
     #[test]
-    fn installer_registry_uses_antigravity_dsh_chatgpt_and_claude_adapters() {
+    fn installer_registry_uses_antigravity_dsh_chatgpt_claude_and_grok_adapters() {
         let reg = build_installer_registry();
         assert!(reg.get_by_id("antigravity").is_some());
         assert!(reg.get_by_id("dsh_desktop").is_some());
         assert!(reg.get_by_id("chatgpt").is_some());
         let claude = reg.get_by_id("claude").expect("claude adapter registered");
         assert!(!claude.is_external_placeholder());
+        let grok = reg.get_by_id("grok").expect("grok adapter registered");
+        assert!(!grok.is_external_placeholder());
+        assert_eq!(grok.descriptor().target, HarnessTarget::Grok);
         assert_eq!(reg.all().len(), flock_installer::HARNESS_REGISTRY.len() + 1);
     }
 }

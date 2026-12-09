@@ -15,6 +15,9 @@ use flock_adapter_codex::{
 use flock_adapter_dsh::{
     DshAssetProvider, DshInstallerAdapter, DshLayout, DshRuntimeAdapter, DshSessionScanner,
 };
+use flock_adapter_grok::{
+    GrokAssetProvider, GrokInstallerAdapter, GrokLayout, GrokRuntimeAdapter, GrokSessionScanner,
+};
 use flock_assets::AssetPaths;
 use flock_core::{
     now_unix_secs, sessiongraph_config_path, sessiongraph_db_path, ApplyResult, DoctorReport,
@@ -44,6 +47,7 @@ pub fn sessiongraph_source_for_harness(kind: HarnessKind) -> Option<&'static str
         HarnessKind::Antigravity => Some("antigravity"),
         HarnessKind::ChatGpt => Some("chatgpt"),
         HarnessKind::Claude => Some("claude"),
+        HarnessKind::Grok => Some("grok"),
         HarnessKind::Remote => None,
     }
 }
@@ -57,13 +61,14 @@ pub trait HarnessManager: Send + Sync {
 }
 
 /// Builds the default [`InstallerAdapterRegistry`] with built-in adapters plus the
-/// first-class Antigravity, DSH, Codex, and Claude installer adapters.
+/// first-class Antigravity, DSH, Codex, Claude, and Grok Build installer adapters.
 pub fn default_installer_registry() -> InstallerAdapterRegistry {
     let mut registry = InstallerAdapterRegistry::with_builtins();
     registry.register(Box::new(AntigravityInstallerAdapter::new()));
     registry.register(Box::new(DshInstallerAdapter::new()));
     registry.register(Box::new(CodexInstallerAdapter::new()));
     registry.register(Box::new(ClaudeInstallerAdapter::new()));
+    registry.register(Box::new(GrokInstallerAdapter::new()));
     registry
 }
 
@@ -98,6 +103,7 @@ pub struct HubState {
     dsh_adapter: Arc<DshRuntimeAdapter>,
     codex_adapter: Arc<CodexRuntimeAdapter>,
     claude_adapter: Arc<ClaudeRuntimeAdapter>,
+    grok_adapter: Arc<GrokRuntimeAdapter>,
     pub queue_notify: Arc<Notify>,
     pub harness_manager: Arc<dyn HarnessManager>,
     pub auth_token: Option<String>,
@@ -110,17 +116,22 @@ pub struct HubState {
     pub mcp_hub: Arc<McpHubRuntime>,
 }
 
-/// Builds a [`SessionGraphEngine`] with first-class Antigravity, DSH, Codex, and Claude scanners registered.
+/// Builds a [`SessionGraphEngine`] with first-class Antigravity, DSH, Codex, Claude, and Grok Build scanners registered.
 ///
-/// When `cfg` has any built-in source disabled (e.g. `SessionGraphConfig::isolated`), `CodexSessionScanner`
-/// and `ClaudeSessionScanner` are sandboxed to `<index_dir>/.codex` and `<index_dir>/.claude` so
-/// hermetic tests never scan the host's real `~/.codex` or `~/.claude`.
+/// When `cfg` has any built-in source disabled (e.g. `SessionGraphConfig::isolated`), `CodexSessionScanner`,
+/// `ClaudeSessionScanner`, and `GrokSessionScanner` are sandboxed to `<index_dir>/.codex`,
+/// `<index_dir>/.claude`, and `<index_dir>/.cursor` so hermetic tests never scan the host's real
+/// `~/.codex`, `~/.claude`, or `~/.cursor`.
 pub fn new_sessiongraph_engine(cfg: SessionGraphConfig) -> Arc<SessionGraphEngine> {
     let is_full_env_cfg = cfg.dsh_sessions_root.is_some()
         && cfg.antigravity_root.is_some()
         && cfg.flock_db_path.is_some();
-    let (codex_scanner, claude_scanner) = if is_full_env_cfg {
-        (CodexSessionScanner::new(), ClaudeSessionScanner::new())
+    let (codex_scanner, claude_scanner, grok_scanner) = if is_full_env_cfg {
+        (
+            CodexSessionScanner::new(),
+            ClaudeSessionScanner::new(),
+            GrokSessionScanner::new(),
+        )
     } else {
         let sandbox_root = cfg
             .index_path
@@ -137,6 +148,10 @@ pub fn new_sessiongraph_engine(cfg: SessionGraphConfig) -> Arc<SessionGraphEngin
                 sandbox_root.clone(),
                 sandbox_root.join(".claude"),
             )),
+            GrokSessionScanner::with_layout(GrokLayout::from_roots(
+                sandbox_root.clone(),
+                sandbox_root.join(".cursor"),
+            )),
         )
     };
     let mut engine = SessionGraphEngine::new(cfg);
@@ -144,6 +159,7 @@ pub fn new_sessiongraph_engine(cfg: SessionGraphConfig) -> Arc<SessionGraphEngin
     engine.replace_scanner(Box::new(DshSessionScanner::new()));
     engine.replace_scanner(Box::new(codex_scanner));
     engine.replace_scanner(Box::new(claude_scanner));
+    engine.replace_scanner(Box::new(grok_scanner));
     Arc::new(engine)
 }
 
@@ -152,12 +168,14 @@ fn new_sessiongraph_engine_with_layouts(
     dsh_layout: DshLayout,
     codex_layout: CodexLayout,
     claude_layout: ClaudeLayout,
+    grok_layout: GrokLayout,
 ) -> Arc<SessionGraphEngine> {
     let mut engine = SessionGraphEngine::new(cfg);
     engine.replace_scanner(Box::new(AntigravitySessionScanner::new()));
     engine.replace_scanner(Box::new(DshSessionScanner::with_layout(dsh_layout)));
     engine.replace_scanner(Box::new(CodexSessionScanner::with_layout(codex_layout)));
     engine.replace_scanner(Box::new(ClaudeSessionScanner::with_layout(claude_layout)));
+    engine.replace_scanner(Box::new(GrokSessionScanner::with_layout(grok_layout)));
     Arc::new(engine)
 }
 
@@ -168,11 +186,13 @@ fn isolated_test_sessiongraph() -> Arc<SessionGraphEngine> {
     let dsh_layout = DshLayout::from_roots(sandbox_home.clone(), sandbox_home.join(".dsh"));
     let codex_layout = CodexLayout::from_roots(sandbox_home.clone(), sandbox_home.join(".codex"));
     let claude_layout = ClaudeLayout::from_roots(sandbox_home.clone(), sandbox_home.join(".claude"));
+    let grok_layout = GrokLayout::from_roots(sandbox_home.clone(), sandbox_home.join(".cursor"));
     new_sessiongraph_engine_with_layouts(
         SessionGraphConfig::isolated(path),
         dsh_layout,
         codex_layout,
         claude_layout,
+        grok_layout,
     )
 }
 
@@ -194,6 +214,7 @@ fn isolated_test_asset_paths() -> AssetPaths {
     .with_provider(Arc::new(DshAssetProvider::new()))
     .with_provider(Arc::new(CodexAssetProvider::new()))
     .with_provider(Arc::new(ClaudeAssetProvider::new()))
+    .with_provider(Arc::new(GrokAssetProvider::new()))
 }
 
 struct SyncingGuard(Arc<AtomicBool>);
@@ -278,17 +299,25 @@ impl HubState {
         let dsh_layout = DshLayout::from_env();
         let codex_layout = CodexLayout::from_env();
         let claude_layout = ClaudeLayout::from_env();
+        let grok_layout = GrokLayout::from_env();
         Self::with_all_options_and_adapter(
             store,
             auth_token,
-            new_sessiongraph_engine_with_layouts(cfg, dsh_layout, codex_layout, claude_layout),
+            new_sessiongraph_engine_with_layouts(
+                cfg,
+                dsh_layout,
+                codex_layout,
+                claude_layout,
+                grok_layout,
+            ),
             sessiongraph_config_path(),
             Arc::new(LiveHarnessManager),
             AssetPaths::from_env()
                 .with_provider(Arc::new(AntigravityAssetProvider::new()))
                 .with_provider(Arc::new(DshAssetProvider::new()))
                 .with_provider(Arc::new(CodexAssetProvider::new()))
-                .with_provider(Arc::new(ClaudeAssetProvider::new())),
+                .with_provider(Arc::new(ClaudeAssetProvider::new()))
+                .with_provider(Arc::new(GrokAssetProvider::new())),
             AntigravityRuntimeAdapter::new(),
         )
     }
@@ -354,6 +383,9 @@ impl HubState {
         if asset_paths.provider_for("claude").is_none() {
             asset_paths.register_provider(Arc::new(ClaudeAssetProvider::new()));
         }
+        if asset_paths.provider_for("grok").is_none() {
+            asset_paths.register_provider(Arc::new(GrokAssetProvider::new()));
+        }
         let (ui_tx, _) = broadcast::channel(512);
         let http_client = reqwest::Client::new();
         let queue_notify = Arc::new(Notify::new());
@@ -398,6 +430,16 @@ impl HubState {
             claude_builder = claude_builder.with_binary_override(None, false);
         }
         let claude_adapter = Arc::new(claude_builder);
+        let grok_layout = GrokLayout::from_installer_paths(&asset_paths.installer);
+        let mut grok_builder = GrokRuntimeAdapter::new()
+            .with_layout(grok_layout)
+            .with_store(store.clone())
+            .with_ui_tx(ui_tx.clone())
+            .with_queue_notify(Arc::clone(&queue_notify));
+        if asset_paths.installer.path_env.is_none() {
+            grok_builder = grok_builder.with_binary_override(None, false);
+        }
+        let grok_adapter = Arc::new(grok_builder);
         let mut runtime_adapters: HashMap<HarnessKind, Arc<dyn HarnessRuntimeAdapter>> =
             HashMap::new();
         runtime_adapters.insert(
@@ -416,6 +458,10 @@ impl HubState {
             claude_adapter.kind(),
             Arc::clone(&claude_adapter) as Arc<dyn HarnessRuntimeAdapter>,
         );
+        runtime_adapters.insert(
+            grok_adapter.kind(),
+            Arc::clone(&grok_adapter) as Arc<dyn HarnessRuntimeAdapter>,
+        );
         let mcp_hub = McpHubRuntime::new(asset_paths.clone(), http_client.clone());
         Arc::new(Self {
             store,
@@ -428,6 +474,7 @@ impl HubState {
             dsh_adapter,
             codex_adapter,
             claude_adapter,
+            grok_adapter,
             queue_notify,
             harness_manager,
             auth_token,
@@ -464,6 +511,11 @@ impl HubState {
     /// Direct accessor for the registered [`ClaudeRuntimeAdapter`].
     pub fn claude_adapter(&self) -> Arc<ClaudeRuntimeAdapter> {
         Arc::clone(&self.claude_adapter)
+    }
+
+    /// Direct accessor for the registered [`GrokRuntimeAdapter`].
+    pub fn grok_adapter(&self) -> Arc<GrokRuntimeAdapter> {
+        Arc::clone(&self.grok_adapter)
     }
 
     fn registered_sessiongraph_sources(&self) -> HashSet<&'static str> {

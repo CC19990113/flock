@@ -4732,3 +4732,218 @@ async fn test_claude_work_record_and_session_enrichment_use_claude_session_scann
         wr.steps
     );
 }
+
+#[tokio::test]
+async fn hub_wires_grok_across_installer_sessiongraph_assets_and_runtime() {
+    let store = FlockStore::open_in_memory().unwrap();
+    let state = HubState::new(store);
+
+    // 1. Default peer seeded
+    let grok_peer = state.store.get_peer("grok").unwrap().unwrap();
+    assert_eq!(grok_peer.display_name, "Grok Build");
+    assert_eq!(grok_peer.harness_kind, flock_core::HarnessKind::Grok);
+    assert_eq!(
+        grok_peer.permissions.dispatch_preference,
+        flock_core::DispatchPreference::AppFirst
+    );
+
+    // 2. Runtime adapter registered
+    let adapter = state.runtime_adapter(flock_core::HarnessKind::Grok).unwrap();
+    assert_eq!(adapter.kind(), flock_core::HarnessKind::Grok);
+    assert!(adapter.capabilities().supports_cli);
+    assert!(adapter.capabilities().supports_gui);
+    assert!(adapter.capabilities().supports_live_stream);
+    assert_eq!(
+        flock_core::HarnessRuntimeAdapter::kind(state.grok_adapter().as_ref()),
+        flock_core::HarnessKind::Grok
+    );
+
+    // 3. Installer adapter registered (replaces ExternalAdapter placeholder in HARNESS_REGISTRY)
+    let installer_reg = flock_hub::default_installer_registry();
+    let grok_installer = installer_reg.get_by_id("grok").unwrap();
+    assert_eq!(
+        grok_installer.descriptor().target,
+        flock_core::HarnessTarget::Grok
+    );
+    assert!(!grok_installer.is_external_placeholder());
+
+    // 4. SessionGraph scanner registered
+    let scanner_ids: Vec<&str> = state
+        .sessiongraph
+        .scanners()
+        .iter()
+        .map(|s| s.source_id())
+        .collect();
+    assert!(scanner_ids.contains(&"grok"), "scanners={scanner_ids:?}");
+    assert_eq!(
+        flock_hub::sessiongraph_source_for_harness(flock_core::HarnessKind::Grok),
+        Some("grok")
+    );
+
+    // 5. Asset provider registered and suppresses external:cursor probes
+    assert!(state.asset_paths.provider_for("grok").is_some());
+    assert!(state.asset_paths.canonical_skill_dir("grok").is_some());
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let cursor_dir = home.join(".cursor");
+    let skill_dir = cursor_dir.join("skills").join("cursor-only-skill");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        cursor_dir.join("mcp.json"),
+        r#"{"mcpServers":{"demo":{"command":"npx","args":["demo-mcp"]}}}"#,
+    )
+    .unwrap();
+    std::fs::write(skill_dir.join("SKILL.md"), "# Demo\n").unwrap();
+
+    let raw_assets = flock_assets::AssetPaths::for_sandbox(
+        home.clone(),
+        home.join(".config").join("flock"),
+        home.join(".dsh"),
+        home.join(".gemini"),
+        dir.path().join("repo"),
+    );
+    let external_before = flock_assets::list_external_sources(&raw_assets).unwrap();
+    assert!(
+        external_before
+            .iter()
+            .any(|s| s.id == "external:cursor" && s.kind == "mcp"),
+        "expected external:cursor MCP probe when no grok provider is registered: {external_before:?}"
+    );
+    assert!(
+        external_before
+            .iter()
+            .any(|s| s.id == "external:cursor" && s.kind == "skill"),
+        "expected external:cursor skill probe when no grok provider is registered: {external_before:?}"
+    );
+
+    let hub_with_assets = HubState::with_all_options_and_assets(
+        FlockStore::open_in_memory().unwrap(),
+        None,
+        flock_hub::new_sessiongraph_engine(flock_sessiongraph::SessionGraphConfig::isolated(
+            dir.path().join("sg.db"),
+        )),
+        dir.path().join("sg.json"),
+        Arc::new(flock_hub::LiveHarnessManager),
+        raw_assets,
+    );
+    assert!(hub_with_assets.asset_paths.provider_for("grok").is_some());
+    assert!(
+        !hub_with_assets
+            .asset_paths
+            .mcp_scan_targets()
+            .iter()
+            .any(|t| t.harness == "external:cursor")
+    );
+    assert!(
+        !hub_with_assets
+            .asset_paths
+            .skill_scan_targets()
+            .iter()
+            .any(|t| t.harness == "external:cursor")
+    );
+    let external_after =
+        flock_assets::list_external_sources(&hub_with_assets.asset_paths).unwrap();
+    assert!(
+        !external_after.iter().any(|s| s.id == "external:cursor"),
+        "GrokAssetProvider registered on HubState must suppress external:cursor: {external_after:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_grok_work_record_and_session_enrichment_use_grok_session_scanner() {
+    use flock_sessiongraph::SessionGraphConfig;
+
+    let dir = tempfile::tempdir().unwrap();
+    let sg_db_path = dir.path().join("sessiongraph.db");
+    let proj_dir = dir
+        .path()
+        .join(".cursor")
+        .join("projects")
+        .join("Users-dev-flock");
+    let tx_dir = proj_dir.join("agent-transcripts").join("grok-sess-1");
+    std::fs::create_dir_all(&tx_dir).unwrap();
+    std::fs::write(
+        proj_dir.join("repo.json"),
+        r#"{"id":"r1","cwd":"/Users/dev/flock"}"#,
+    )
+    .unwrap();
+
+    let jsonl = [
+        r#"{"role":"user","session_id":"grok-sess-1","timestamp":"2026-12-09T10:00:00Z","message":{"content":[{"type":"text","text":"check grok session logs"}]}}"#,
+        r#"{"role":"assistant","session_id":"grok-sess-1","timestamp":"2026-12-09T10:00:02Z","message":{"content":[{"type":"thinking","thinking":"Inspecting Grok JSONL"},{"type":"tool_use","id":"call_1","name":"Read","input":{"file_path":"Cargo.toml"}},{"type":"text","text":"Grok log verified"}]}}"#,
+        r#"{"role":"user","session_id":"grok-sess-1","timestamp":"2026-12-09T10:00:03Z","message":{"content":[{"type":"tool_result","tool_use_id":"call_1","content":"ok"}]}}"#,
+        r#"{"type":"turn_ended","status":"success"}"#,
+    ]
+    .join("\n");
+    std::fs::write(tx_dir.join("grok-sess-1.jsonl"), jsonl).unwrap();
+
+    let sg = flock_hub::new_sessiongraph_engine(SessionGraphConfig::isolated(sg_db_path));
+    let report = sg
+        .index(flock_sessiongraph::IndexRequest {
+            force: true,
+            sources: Some(vec!["grok".to_string()]),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(report.sessions, 1, "GrokSessionScanner must index Grok JSONL log");
+
+    let store = FlockStore::open(dir.path()).unwrap();
+    let state = HubState::with_sessiongraph(store, sg);
+    let addr = start_hub_with_state(Arc::clone(&state)).await;
+    let http = reqwest::Client::new();
+
+    // 1. /api/v1/peers/grok/sessions enriches with SessionGraph (`source="grok"`)
+    let sessions_resp: Value = http
+        .get(format!("http://{addr}/api/v1/peers/grok/sessions"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sessions = sessions_resp["sessions"].as_array().unwrap();
+    assert!(
+        sessions.iter().any(|s| s["session_id"] == "grok-sess-1"),
+        "Grok sessions endpoint must include SessionGraph-enriched session, got: {sessions:?}"
+    );
+
+    // 2. Work-record endpoint reads the Grok JSONL log via GrokSessionScanner
+    state.store.ensure_room(Some("room-grok-wr"), None).unwrap();
+    let msg = ChatMessage {
+        id: "msg-grok-wr-1".to_string(),
+        room_id: "room-grok-wr".to_string(),
+        from_peer: "grok".to_string(),
+        from_session: Some("grok-sess-1".to_string()),
+        content: "Grok log verified".to_string(),
+        reply_to: None,
+        hop_count: 1,
+        attachments: Vec::new(),
+        created_at: 1_765_274_405_000,
+    };
+    state.store.insert_message(&msg).unwrap();
+
+    let wr: MessageWorkRecordResponse = http
+        .get(format!(
+            "http://{addr}/api/v1/rooms/room-grok-wr/messages/msg-grok-wr-1/work-record"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(wr.available, "work record should be available for Grok JSONL log: {wr:?}");
+    assert_eq!(wr.source.as_deref(), Some("grok"));
+    assert_eq!(wr.session_id.as_deref(), Some("grok-sess-1"));
+    assert!(
+        wr.steps.iter().any(|s| s.kind == WorkStepKind::Thinking),
+        "expected Thinking step in Grok work record, got: {:?}",
+        wr.steps
+    );
+    assert!(
+        wr.steps.iter().any(|s| s.kind == WorkStepKind::ToolCall),
+        "expected ToolCall step in Grok work record, got: {:?}",
+        wr.steps
+    );
+}

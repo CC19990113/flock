@@ -9,6 +9,7 @@ flock-adapter-antigravity = { path = "../flock-adapter-antigravity" }
 flock-adapter-claude = { path = "../flock-adapter-claude" }
 flock-adapter-codex = { path = "../flock-adapter-codex" }
 flock-adapter-dsh = { path = "../flock-adapter-dsh" }
+flock-adapter-grok = { path = "../flock-adapter-grok" }
 flock-core = { path = "../flock-core" }
 flock-assets = { path = "../flock-assets" }
 flock-installer = { path = "../flock-installer" }
