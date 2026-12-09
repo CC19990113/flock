@@ -12,6 +12,7 @@ members = [
     "crates/flock-adapter-claude",
     "crates/flock-adapter-codex",
     "crates/flock-adapter-dsh",
+    "crates/flock-adapter-grok",
 ]
 
 [workspace.package]

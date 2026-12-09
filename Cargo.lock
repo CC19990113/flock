@@ -647,6 +647,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "flock-adapter-grok"
+version = "0.2.1"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "flock-assets",
+ "flock-core",
+ "flock-installer",
+ "flock-sessiongraph",
+ "flock-store",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "flock-assets"
 version = "0.2.1"
 dependencies = [
