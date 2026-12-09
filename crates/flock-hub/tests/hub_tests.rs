@@ -4537,3 +4537,53 @@ async fn test_mcp_list_tools_auto_warms_all_uncached_servers_without_filter() {
     assert!(tool_servers.contains(&"mock_one"));
     assert!(tool_servers.contains(&"mock_two"));
 }
+
+#[tokio::test]
+async fn hub_wires_chatgpt_across_installer_sessiongraph_assets_and_runtime() {
+    let store = FlockStore::open_in_memory().unwrap();
+    let state = HubState::new(store);
+
+    // 1. Default peer seeded
+    let chatgpt_peer = state.store.get_peer("chatgpt").unwrap().unwrap();
+    assert_eq!(chatgpt_peer.display_name, "ChatGPT");
+    assert_eq!(chatgpt_peer.harness_kind, flock_core::HarnessKind::ChatGpt);
+    assert_eq!(
+        chatgpt_peer.permissions.dispatch_preference,
+        flock_core::DispatchPreference::AppFirst
+    );
+
+    // 2. Runtime adapter registered
+    let adapter = state.runtime_adapter(flock_core::HarnessKind::ChatGpt).unwrap();
+    assert_eq!(adapter.kind(), flock_core::HarnessKind::ChatGpt);
+    assert!(adapter.capabilities().supports_cli);
+    assert!(adapter.capabilities().supports_gui);
+    assert!(adapter.capabilities().supports_live_stream);
+
+    // 3. Installer adapter registered
+    let installer_reg = flock_hub::default_installer_registry();
+    let chatgpt_installer = installer_reg.get_by_id("chatgpt").unwrap();
+    assert_eq!(
+        chatgpt_installer.descriptor().target,
+        flock_core::HarnessTarget::ChatGpt
+    );
+
+    // 4. SessionGraph scanner registered
+    let scanner_ids: Vec<&str> = state
+        .sessiongraph
+        .scanners()
+        .iter()
+        .map(|s| s.source_id())
+        .collect();
+    assert!(
+        scanner_ids.contains(&"chatgpt"),
+        "scanners={scanner_ids:?}"
+    );
+    assert_eq!(
+        flock_hub::sessiongraph_source_for_harness(flock_core::HarnessKind::ChatGpt),
+        Some("chatgpt")
+    );
+
+    // 5. Asset provider registered
+    assert!(state.asset_paths.provider_for("chatgpt").is_some());
+    assert!(state.asset_paths.canonical_skill_dir("chatgpt").is_some());
+}

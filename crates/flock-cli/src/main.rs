@@ -4,6 +4,7 @@ use flock_adapter_antigravity::{
     AntigravityHookLsEnv, AntigravityHookPayload, AntigravityHookRequest, AntigravityHookResponse,
     AntigravityInstallerAdapter, RegisterAntigravityEnvRequest, WaitInboxResponse,
 };
+use flock_adapter_codex::CodexInstallerAdapter;
 use flock_adapter_dsh::DshInstallerAdapter;
 use flock_core::{
     flock_addr, flock_base_url, flock_home, launchd_plist_path, load_or_create_auth_token,
@@ -47,6 +48,8 @@ enum CliTarget {
     Antigravity,
     #[value(alias = "dsh", alias = "dsh_desktop")]
     DshDesktop,
+    #[value(name = "chatgpt", alias = "codex")]
+    ChatGpt,
 }
 
 impl From<CliTarget> for HarnessTarget {
@@ -55,6 +58,7 @@ impl From<CliTarget> for HarnessTarget {
             CliTarget::All => HarnessTarget::All,
             CliTarget::Antigravity => HarnessTarget::Antigravity,
             CliTarget::DshDesktop => HarnessTarget::DshDesktop,
+            CliTarget::ChatGpt => HarnessTarget::ChatGpt,
         }
     }
 }
@@ -78,7 +82,7 @@ enum Commands {
     Detect,
     /// Install/apply Flock adapter wiring for harnesses (Zero-Interference guarded)
     Apply {
-        /// Target harness (all, antigravity, dsh/dsh-desktop)
+        /// Target harness (all, antigravity, dsh/dsh-desktop, chatgpt/codex)
         #[arg(value_enum, default_value_t = CliTarget::All)]
         target: CliTarget,
         #[arg(long)]
@@ -86,7 +90,7 @@ enum Commands {
     },
     /// Roll back Flock adapter wiring from backups
     Rollback {
-        /// Target harness (all, antigravity, dsh/dsh-desktop)
+        /// Target harness (all, antigravity, dsh/dsh-desktop, chatgpt/codex)
         #[arg(value_enum, default_value_t = CliTarget::All)]
         target: CliTarget,
         #[arg(long)]
@@ -191,7 +195,7 @@ struct SessiongraphArgs {
     /// Workspace path filter
     #[arg(long)]
     workspace: Option<String>,
-    /// Source filter (dsh, antigravity, flock_rooms)
+    /// Source filter (dsh, antigravity, chatgpt, flock_rooms)
     #[arg(long)]
     source: Option<String>,
     /// Maximum results to return
@@ -207,7 +211,7 @@ struct SessiongraphArgs {
 
 #[derive(Args)]
 struct SendArgs {
-    /// Target peer ID (repeatable, e.g. antigravity, dsh)
+    /// Target peer ID (repeatable, e.g. antigravity, dsh, chatgpt)
     #[arg(long = "to", required = true)]
     targets: Vec<String>,
     /// Sender peer ID (defaults to "human")
@@ -558,6 +562,7 @@ fn build_installer_registry() -> InstallerAdapterRegistry {
     let mut registry = InstallerAdapterRegistry::with_builtins();
     registry.register(Box::new(AntigravityInstallerAdapter::new()));
     registry.register(Box::new(DshInstallerAdapter::new()));
+    registry.register(Box::new(CodexInstallerAdapter::new()));
     registry
 }
 
@@ -1970,6 +1975,8 @@ mod tests {
             ("dsh", HarnessTarget::DshDesktop),
             ("dsh-desktop", HarnessTarget::DshDesktop),
             ("dsh_desktop", HarnessTarget::DshDesktop),
+            ("chatgpt", HarnessTarget::ChatGpt),
+            ("codex", HarnessTarget::ChatGpt),
         ];
 
         for (arg, expected) in cases {
@@ -2416,10 +2423,11 @@ mod tests {
     }
 
     #[test]
-    fn installer_registry_uses_antigravity_and_dsh_adapters() {
+    fn installer_registry_uses_antigravity_dsh_and_chatgpt_adapters() {
         let reg = build_installer_registry();
         assert!(reg.get_by_id("antigravity").is_some());
         assert!(reg.get_by_id("dsh_desktop").is_some());
-        assert_eq!(reg.all().len(), flock_installer::HARNESS_REGISTRY.len());
+        assert!(reg.get_by_id("chatgpt").is_some());
+        assert_eq!(reg.all().len(), flock_installer::HARNESS_REGISTRY.len() + 1);
     }
 }
