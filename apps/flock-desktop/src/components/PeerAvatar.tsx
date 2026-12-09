@@ -16,6 +16,7 @@ const HARNESS_MONOGRAM: Record<HarnessKind, string> = {
   dsh_desktop: "DS",
   chatgpt: "CG",
   claude: "CL",
+  grok: "GB",
   remote: "RM",
 };
 

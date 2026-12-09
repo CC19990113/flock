@@ -41,6 +41,9 @@ const SOURCE_COLOR: Record<string, string> = {
   codex: "var(--blue)",
   claude: "var(--amber)",
   claude_code: "var(--amber)",
+  grok: "var(--teal)",
+  grok_build: "var(--teal)",
+  cursor: "var(--teal)",
   flock_rooms: "var(--text-secondary)",
 };
 
@@ -51,15 +54,19 @@ const SOURCE_SHORT: Record<string, string> = {
   codex: "ChatGPT",
   claude: "Claude",
   claude_code: "Claude",
+  grok: "Grok Build",
+  grok_build: "Grok Build",
+  cursor: "Grok Build",
   flock_rooms: "Rooms",
 };
 
 const ORBIT_COORDS: Array<{ x: number; y: number }> = [
-  { x: 260, y: 26 },
-  { x: 88, y: 84 },
-  { x: 432, y: 84 },
-  { x: 108, y: 196 },
-  { x: 412, y: 196 },
+  { x: 260, y: 24 },
+  { x: 88, y: 74 },
+  { x: 432, y: 74 },
+  { x: 88, y: 174 },
+  { x: 432, y: 174 },
+  { x: 260, y: 218 },
 ];
 
 interface FeedEntry {

@@ -268,6 +268,62 @@ fn resolve_custom_avatar(flock_home: &std::path::Path, key: &str) -> Option<Stri
     resolve_peers_toml_avatar(flock_home, key)
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn resolve_macos_app_icns_path(app: &std::path::Path) -> Option<PathBuf> {
+    let contents_dir = app.join("Contents");
+    let res_dir = contents_dir.join("Resources");
+    if !res_dir.is_dir() {
+        return None;
+    }
+
+    if let Ok(plist) = std::fs::read_to_string(contents_dir.join("Info.plist")) {
+        if let Some(idx) = plist.find("<key>CFBundleIconFile</key>") {
+            let after_key = &plist[idx + "<key>CFBundleIconFile</key>".len()..];
+            if let Some(start) = after_key.find("<string>") {
+                let after_start = &after_key[start + "<string>".len()..];
+                if let Some(end) = after_start.find("</string>") {
+                    let raw_name = after_start[..end].trim();
+                    if !raw_name.is_empty() {
+                        let file_name = if raw_name.to_ascii_lowercase().ends_with(".icns") {
+                            raw_name.to_string()
+                        } else {
+                            format!("{raw_name}.icns")
+                        };
+                        let p = res_dir.join(file_name);
+                        if p.is_file() {
+                            return Some(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for name in [
+        "Grok Build.icns",
+        "Cursor.icns",
+        "icon.icns",
+        "AppIcon.icns",
+        "electron.icns",
+    ] {
+        let p = res_dir.join(name);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+
+    if let Ok(entries) = std::fs::read_dir(&res_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("icns") && p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+
+    None
+}
+
 #[cfg(target_os = "macos")]
 fn resolve_macos_app_icon(flock_home: &std::path::Path, key: &str) -> Option<String> {
     let app_names: &[&str] = match key {
@@ -275,6 +331,8 @@ fn resolve_macos_app_icon(flock_home: &std::path::Path, key: &str) -> Option<Str
         "dsh" => &["DeepSeek Harness.app"],
         "chatgpt" | "codex" => &["ChatGPT.app", "Codex.app"],
         "claude" | "claude_code" | "claude_desktop" => &["Claude.app"],
+        "grok" | "grok_build" | "grok-build" | "grokbuild" | "cursor" | "cursor_agent"
+        | "cursor-agent" => &["Grok Build.app", "Cursor.app"],
         _ => &[],
     };
 
@@ -287,36 +345,9 @@ fn resolve_macos_app_icon(flock_home: &std::path::Path, key: &str) -> Option<Str
         }
     }
 
-    let mut icns_path: Option<PathBuf> = None;
-    for app in &candidate_apps {
-        let res_dir = app.join("Contents").join("Resources");
-        if !res_dir.is_dir() {
-            continue;
-        }
-        for name in ["icon.icns", "AppIcon.icns", "electron.icns"] {
-            let p = res_dir.join(name);
-            if p.is_file() {
-                icns_path = Some(p);
-                break;
-            }
-        }
-        if icns_path.is_none() {
-            if let Ok(entries) = std::fs::read_dir(&res_dir) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    if p.extension().and_then(|e| e.to_str()) == Some("icns") && p.is_file() {
-                        icns_path = Some(p);
-                        break;
-                    }
-                }
-            }
-        }
-        if icns_path.is_some() {
-            break;
-        }
-    }
-
-    let icns = icns_path?;
+    let icns = candidate_apps
+        .iter()
+        .find_map(|app| resolve_macos_app_icns_path(app))?;
     let cache_dir = flock_home.join("cache").join("avatars");
     let _ = std::fs::create_dir_all(&cache_dir);
     let cache_png = cache_dir.join(format!("{key}.png"));
@@ -558,6 +589,21 @@ function Resolve-Source([string]$key) {
         }
       }
     }
+    '^grok$|^grok_build$|^grok-build$|^grokbuild$|^cursor$|^cursor_agent$|^cursor-agent$' {
+      $reg = Find-RegIcon 'Grok Build|Cursor' @('Grok Build.exe', 'Cursor.exe')
+      if ($reg) { return $reg }
+      foreach ($p in @(
+        "$env:LOCALAPPDATA\Programs\Grok Build\Grok Build.exe",
+        "$env:LOCALAPPDATA\Grok Build\Grok Build.exe",
+        "$env:ProgramFiles\Grok Build\Grok Build.exe",
+        "$env:LOCALAPPDATA\Programs\cursor\Cursor.exe",
+        "$env:LOCALAPPDATA\Programs\Cursor\Cursor.exe",
+        "$env:LOCALAPPDATA\Cursor\Cursor.exe",
+        "$env:ProgramFiles\Cursor\Cursor.exe"
+      )) {
+        if ($p -and (Test-Path -LiteralPath $p -PathType Leaf)) { return @{ Path = $p; Index = 0 } }
+      }
+    }
   }
   return $null
 }
@@ -642,7 +688,7 @@ async fn get_peer_avatars() -> std::collections::HashMap<String, String> {
         let mut map = std::collections::HashMap::new();
         let mut missing_apps = Vec::new();
 
-        for key in ["antigravity", "dsh", "chatgpt", "claude", "human"] {
+        for key in ["antigravity", "dsh", "chatgpt", "claude", "grok", "human"] {
             if let Some(url) = resolve_custom_avatar(&home, key) {
                 map.insert(key.to_string(), url);
             } else if key != "human" {
@@ -725,6 +771,8 @@ fn normalize_open_kind(raw: &str) -> &str {
         "dsh" | "dsh_desktop" => "dsh_desktop",
         "chatgpt" | "codex" => "chatgpt",
         "claude" | "claude_code" | "claude-code" | "claude_desktop" | "claude-desktop" => "claude",
+        "grok" | "grok_build" | "grok-build" | "grokbuild" | "cursor" | "cursor_agent"
+        | "cursor-agent" | "agent" => "grok",
         _ => "",
     }
 }
@@ -765,6 +813,26 @@ fn build_cli_resume_command_with_bin(
             match sid {
                 Some(id) => format!("{bin} --resume {}", shell_single_quote(id)),
                 None => bin,
+            }
+        }
+        "grok" => {
+            let is_ide_wrapper = cli_bin
+                .and_then(|p| p.file_stem())
+                .and_then(|s| s.to_str())
+                .map(|s| {
+                    let lower = s.to_ascii_lowercase();
+                    lower == "grok-build" || lower == "cursor"
+                })
+                .unwrap_or(false);
+            let bin = bin_cmd("agent");
+            let base = if is_ide_wrapper {
+                format!("{bin} agent")
+            } else {
+                bin
+            };
+            match sid {
+                Some(id) => format!("{base} --resume {}", shell_single_quote(id)),
+                None => base,
             }
         }
         _ => return None,
@@ -903,6 +971,19 @@ fn windows_app_exe_candidates(
                 candidates.push(pf.join("Claude").join("Claude.exe"));
             }
         }
+        "grok" => {
+            if let Some(la) = local_appdata {
+                candidates.push(la.join("Programs").join("Grok Build").join("Grok Build.exe"));
+                candidates.push(la.join("Grok Build").join("Grok Build.exe"));
+                candidates.push(la.join("Programs").join("cursor").join("Cursor.exe"));
+                candidates.push(la.join("Programs").join("Cursor").join("Cursor.exe"));
+                candidates.push(la.join("Cursor").join("Cursor.exe"));
+            }
+            if let Some(pf) = program_files {
+                candidates.push(pf.join("Grok Build").join("Grok Build.exe"));
+                candidates.push(pf.join("Cursor").join("Cursor.exe"));
+            }
+        }
         _ => {}
     }
     candidates
@@ -951,6 +1032,7 @@ fn cli_binary_search_dirs(
     if windows_mode {
         if let Some(h) = home {
             dirs.push(h.join(".local").join("bin"));
+            dirs.push(h.join(".cursor").join("bin"));
             dirs.push(h.join(".antigravity").join("antigravity").join("bin"));
             dirs.push(h.join(".claude").join("local"));
         }
@@ -961,11 +1043,26 @@ fn cli_binary_search_dirs(
             dirs.push(la.join("Programs").join("ChatGPT"));
             dirs.push(la.join("Programs").join("claude-code"));
             dirs.push(la.join("AnthropicClaude"));
+            dirs.push(
+                la.join("Programs")
+                    .join("Grok Build")
+                    .join("resources")
+                    .join("app")
+                    .join("bin"),
+            );
+            dirs.push(
+                la.join("Programs")
+                    .join("cursor")
+                    .join("resources")
+                    .join("app")
+                    .join("bin"),
+            );
             dirs.push(la.join("Microsoft").join("WindowsApps"));
         }
     } else {
         if let Some(h) = home {
             dirs.push(h.join(".local").join("bin"));
+            dirs.push(h.join(".cursor").join("bin"));
             dirs.push(h.join(".antigravity").join("antigravity").join("bin"));
             dirs.push(h.join(".claude").join("local"));
             dirs.push(h.join(".cargo").join("bin"));
@@ -973,6 +1070,32 @@ fn cli_binary_search_dirs(
         }
         dirs.push(PathBuf::from("/opt/homebrew/bin"));
         dirs.push(PathBuf::from("/usr/local/bin"));
+        dirs.push(PathBuf::from(
+            "/Applications/Grok Build.app/Contents/Resources/app/bin",
+        ));
+        if let Some(h) = home {
+            dirs.push(
+                h.join("Applications")
+                    .join("Grok Build.app")
+                    .join("Contents")
+                    .join("Resources")
+                    .join("app")
+                    .join("bin"),
+            );
+        }
+        dirs.push(PathBuf::from(
+            "/Applications/Cursor.app/Contents/Resources/app/bin",
+        ));
+        if let Some(h) = home {
+            dirs.push(
+                h.join("Applications")
+                    .join("Cursor.app")
+                    .join("Contents")
+                    .join("Resources")
+                    .join("app")
+                    .join("bin"),
+            );
+        }
     }
     dirs
 }
@@ -1023,6 +1146,9 @@ fn resolve_cli_binary_for_kind(kind: &str) -> Option<PathBuf> {
         "antigravity" => find_cli_binary("agy"),
         "chatgpt" => find_cli_binary("codex").or_else(|| find_cli_binary("chatgpt")),
         "claude" => find_cli_binary("claude"),
+        "grok" => find_cli_binary("agent")
+            .or_else(|| find_cli_binary("cursor-agent"))
+            .or_else(|| find_cli_binary("grok-build")),
         _ => None,
     }
 }
@@ -1339,6 +1465,35 @@ where
     )
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn open_grok_macos_with<F, G>(
+    app_candidates: &[PathBuf],
+    cli_bin: Option<PathBuf>,
+    dispatch_preference: Option<&str>,
+    session_id: Option<String>,
+    workspace_path: Option<String>,
+    try_open: F,
+    open_cli: G,
+) -> Result<OpenInHarnessResult, String>
+where
+    F: FnMut(&[&std::ffi::OsStr]) -> Result<(), String>,
+    G: FnMut(Option<PathBuf>, Option<String>, Option<String>) -> Result<OpenInHarnessResult, String>,
+{
+    open_dual_mode_macos_with(
+        "grok",
+        "Grok Build",
+        "Opened session in Grok Build.",
+        "Grok Build.app (Cursor.app) and agent CLI were not found; resume command ready to copy.",
+        app_candidates,
+        cli_bin,
+        dispatch_preference,
+        session_id,
+        workspace_path,
+        try_open,
+        open_cli,
+    )
+}
+
 #[cfg(target_os = "macos")]
 #[tauri::command]
 fn open_in_harness(
@@ -1417,6 +1572,20 @@ fn open_in_harness(
                 session_id,
                 workspace_path,
                 |args| run_macos_open("Claude", args),
+                |bin, sid, ws| open_cli_in_macos_terminal(kind, bin, sid, ws),
+            )
+        }
+        "grok" => {
+            let mut app_candidates = macos_app_bundle_candidates("Grok Build.app", home.as_deref());
+            app_candidates.extend(macos_app_bundle_candidates("Cursor.app", home.as_deref()));
+            let cli_bin = resolve_cli_binary_for_kind("grok");
+            open_grok_macos_with(
+                &app_candidates,
+                cli_bin,
+                dispatch_preference.as_deref(),
+                session_id,
+                workspace_path,
+                |args| run_macos_open("Grok Build", args),
                 |bin, sid, ws| open_cli_in_macos_terminal(kind, bin, sid, ws),
             )
         }
@@ -1605,6 +1774,10 @@ fn resolve_windows_app_exe(kind: &str) -> Option<PathBuf> {
                     &[r"app\Claude.exe", "Claude.exe"],
                 )
             }),
+        "grok" => find_windows_uninstall_registry_exe(
+            "Grok Build|Cursor",
+            &["Grok Build.exe", "Cursor.exe"],
+        ),
         _ => None,
     }
 }
@@ -1629,11 +1802,12 @@ fn open_in_harness(
     let _ = resolve_deep_link_url(kind, session_id.as_deref());
 
     match kind {
-        "antigravity" | "dsh_desktop" | "chatgpt" | "claude" => {
+        "antigravity" | "dsh_desktop" | "chatgpt" | "claude" | "grok" => {
             let target = match kind {
                 "antigravity" => "Antigravity",
                 "chatgpt" => "ChatGPT",
                 "claude" => "Claude",
+                "grok" => "Grok Build",
                 _ => "DeepSeek Harness",
             };
             if !force_cli {
@@ -1668,6 +1842,8 @@ fn open_in_harness(
                 "Codex CLI resume command ready to copy.".to_string()
             } else if kind == "claude" && cli_bin.is_some() {
                 "Claude CLI resume command ready to copy.".to_string()
+            } else if kind == "grok" && cli_bin.is_some() {
+                "Grok Build (Cursor) CLI resume command ready to copy.".to_string()
             } else {
                 format!("{target} was not found; command or session ID ready to copy.")
             };
@@ -2911,7 +3087,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dir");
 
-        let icons = resolve_windows_app_icons(&dir, &["antigravity", "dsh", "chatgpt", "claude"]);
+        let icons =
+            resolve_windows_app_icons(&dir, &["antigravity", "dsh", "chatgpt", "claude", "grok"]);
         for url in icons.values() {
             assert!(
                 url.starts_with("data:image/png;base64,"),
@@ -3249,6 +3426,313 @@ mod tests {
             find_cli_binary_in_dirs("claude", &unix_dirs, false),
             Some(claude_bin)
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn grok_normalize_and_resume_command_builds_agent_and_fallback_commands() {
+        for alias in [
+            "grok",
+            "grok_build",
+            "grok-build",
+            "grokbuild",
+            "cursor",
+            "cursor_agent",
+            "cursor-agent",
+            "agent",
+        ] {
+            assert_eq!(normalize_open_kind(alias), "grok", "alias={alias}");
+        }
+
+        assert_eq!(
+            build_cli_resume_command_with_bin("grok", None, Some("sess-123"), None).as_deref(),
+            Some("agent --resume 'sess-123'")
+        );
+        assert_eq!(
+            build_cli_resume_command_with_bin("cursor", None, None, None).as_deref(),
+            Some("agent")
+        );
+
+        let tmp = std::env::temp_dir().join(format!(
+            "flock_grok_resume_cmd_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create temp workspace");
+
+        let agent_bin = tmp.join("agent");
+        let cursor_agent_bin = tmp.join("cursor-agent");
+        let wrapper_bin = tmp.join("grok-build");
+
+        assert_eq!(
+            build_cli_resume_command_with_bin(
+                "grok",
+                Some(&agent_bin),
+                Some("sess-123"),
+                Some(&tmp.to_string_lossy()),
+            )
+            .as_deref(),
+            Some(
+                format!(
+                    "cd '{}' && '{}' --resume 'sess-123'",
+                    tmp.to_string_lossy(),
+                    agent_bin.to_string_lossy()
+                )
+                .as_str()
+            )
+        );
+        assert_eq!(
+            build_cli_resume_command_with_bin(
+                "grok",
+                Some(&cursor_agent_bin),
+                Some("sess-123"),
+                None,
+            )
+            .as_deref(),
+            Some(format!("'{}' --resume 'sess-123'", cursor_agent_bin.to_string_lossy()).as_str())
+        );
+        assert_eq!(
+            build_cli_resume_command_with_bin("grok", Some(&wrapper_bin), Some("sess-123"), None)
+                .as_deref(),
+            Some(
+                format!(
+                    "'{}' agent --resume 'sess-123'",
+                    wrapper_bin.to_string_lossy()
+                )
+                .as_str()
+            )
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn grok_macos_open_supports_app_bundle_cli_override_and_fallback() {
+        let tmp = std::env::temp_dir().join(format!(
+            "flock_grok_open_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let grok_app = tmp.join("Applications").join("Grok Build.app");
+        let cursor_app = tmp.join("Applications").join("Cursor.app");
+        let missing_app = tmp.join("Applications").join("MissingGrok.app");
+        std::fs::create_dir_all(&grok_app).expect("create fake Grok Build.app");
+        std::fs::create_dir_all(&cursor_app).expect("create fake Cursor.app");
+        let fake_cli = tmp.join("agent");
+        std::fs::write(&fake_cli, b"#!/bin/sh\n").expect("create fake agent cli");
+
+        // 1. app_first + Grok Build.app => opens `open -a <Grok Build.app>`
+        let mut seen_grok_open: Vec<Vec<String>> = Vec::new();
+        let res_grok = open_grok_macos_with(
+            &[grok_app.clone(), cursor_app.clone()],
+            Some(fake_cli.clone()),
+            Some("app_first"),
+            Some("sess-123".to_string()),
+            None,
+            |args| {
+                seen_grok_open.push(args.iter().map(|a| a.to_string_lossy().into_owned()).collect());
+                Ok(())
+            },
+            |_, _, _| unreachable!("should not invoke terminal when Grok Build.app succeeds"),
+        )
+        .expect("Grok Build.app launch should succeed");
+        assert_eq!(res_grok.mode, "app_activated");
+        assert_eq!(res_grok.target, "Grok Build");
+        assert_eq!(res_grok.session_id.as_deref(), Some("sess-123"));
+        assert_eq!(
+            seen_grok_open,
+            vec![vec!["-a".to_string(), grok_app.to_string_lossy().into_owned()]]
+        );
+
+        // 2. app_only + missing Grok Build.app + Cursor.app => falls back to `open -a <Cursor.app>`
+        let mut seen_cursor_open: Vec<Vec<String>> = Vec::new();
+        let res_cursor = open_grok_macos_with(
+            &[missing_app.clone(), cursor_app.clone()],
+            Some(fake_cli.clone()),
+            Some("app_only"),
+            Some("sess-123".to_string()),
+            None,
+            |args| {
+                seen_cursor_open.push(args.iter().map(|a| a.to_string_lossy().into_owned()).collect());
+                Ok(())
+            },
+            |_, _, _| unreachable!("app_only must not invoke terminal"),
+        )
+        .expect("Cursor.app fallback should succeed");
+        assert_eq!(res_cursor.mode, "app_activated");
+        assert_eq!(
+            seen_cursor_open,
+            vec![vec!["-a".to_string(), cursor_app.to_string_lossy().into_owned()]]
+        );
+
+        // 3. cli_only bypasses Grok Build.app and opens Terminal with resolved agent bin
+        let res_cli = open_grok_macos_with(
+            std::slice::from_ref(&grok_app),
+            Some(fake_cli.clone()),
+            Some("cli_only"),
+            Some("sess-123".to_string()),
+            None,
+            |_| unreachable!("cli_only must not open GUI app"),
+            |bin, sid, _| {
+                Ok(OpenInHarnessResult {
+                    mode: "terminal_session".to_string(),
+                    target: "Terminal".to_string(),
+                    session_id: sid,
+                    command: bin.map(|p| p.to_string_lossy().into_owned()),
+                    message: "ok".to_string(),
+                })
+            },
+        )
+        .expect("cli_only should launch terminal");
+        assert_eq!(res_cli.mode, "terminal_session");
+        assert_eq!(
+            res_cli.command.as_deref(),
+            Some(fake_cli.to_string_lossy().as_ref())
+        );
+
+        // 4. app_first + missing app => falls back to terminal
+        let res_no_app = open_grok_macos_with(
+            std::slice::from_ref(&missing_app),
+            Some(fake_cli),
+            Some("app_first"),
+            Some("sess-123".to_string()),
+            None,
+            |_| unreachable!("missing app should not call open"),
+            |bin, sid, _| {
+                Ok(OpenInHarnessResult {
+                    mode: "terminal_session".to_string(),
+                    target: "Terminal".to_string(),
+                    session_id: sid,
+                    command: bin.map(|p| p.to_string_lossy().into_owned()),
+                    message: "ok".to_string(),
+                })
+            },
+        )
+        .expect("missing app should fall back to terminal");
+        assert_eq!(res_no_app.mode, "terminal_session");
+
+        // 5. app_only + missing app => copied_fallback (does NOT fall back to terminal)
+        let res_app_only = open_grok_macos_with(
+            &[missing_app],
+            Some(tmp.join("agent")),
+            Some("app_only"),
+            Some("sess-123".to_string()),
+            None,
+            |_| unreachable!("missing app should not call open"),
+            |_, _, _| unreachable!("app_only must not fall back to terminal"),
+        )
+        .expect("app_only missing app should return copied_fallback");
+        assert_eq!(res_app_only.mode, "copied_fallback");
+        assert_eq!(
+            res_app_only.command.as_deref(),
+            Some("agent --resume 'sess-123'")
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn grok_windows_exe_and_cli_dirs_include_expected_paths() {
+        let local = PathBuf::from(r"C:\Users\alice\AppData\Local");
+        let pf = PathBuf::from(r"C:\Program Files");
+        let cands = windows_app_exe_candidates("grok", Some(&local), Some(&pf));
+        assert_eq!(
+            cands,
+            vec![
+                local.join("Programs").join("Grok Build").join("Grok Build.exe"),
+                local.join("Grok Build").join("Grok Build.exe"),
+                local.join("Programs").join("cursor").join("Cursor.exe"),
+                local.join("Programs").join("Cursor").join("Cursor.exe"),
+                local.join("Cursor").join("Cursor.exe"),
+                pf.join("Grok Build").join("Grok Build.exe"),
+                pf.join("Cursor").join("Cursor.exe"),
+            ]
+        );
+
+        let tmp = std::env::temp_dir().join(format!(
+            "flock_grok_cli_dirs_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let local_bin_dir = tmp.join(".local").join("bin");
+        let cursor_bin_dir = tmp.join(".cursor").join("bin");
+        let app_bin_dir = tmp
+            .join("Applications")
+            .join("Grok Build.app")
+            .join("Contents")
+            .join("Resources")
+            .join("app")
+            .join("bin");
+        std::fs::create_dir_all(&local_bin_dir).expect("create fake ~/.local/bin");
+        std::fs::create_dir_all(&cursor_bin_dir).expect("create fake ~/.cursor/bin");
+        std::fs::create_dir_all(&app_bin_dir).expect("create fake Grok Build.app/bin");
+
+        let agent_bin = local_bin_dir.join("agent");
+        let cursor_agent_bin = cursor_bin_dir.join("cursor-agent");
+        let grok_build_bin = app_bin_dir.join("grok-build");
+        std::fs::write(&agent_bin, b"#!/bin/sh\n").expect("write fake agent");
+        std::fs::write(&cursor_agent_bin, b"#!/bin/sh\n").expect("write fake cursor-agent");
+        std::fs::write(&grok_build_bin, b"#!/bin/sh\n").expect("write fake grok-build");
+
+        let unix_dirs = cli_binary_search_dirs(false, None, Some(&tmp), None);
+        assert!(unix_dirs.contains(&local_bin_dir));
+        assert!(unix_dirs.contains(&cursor_bin_dir));
+        assert!(unix_dirs.contains(&app_bin_dir));
+
+        let scoped_dirs: Vec<PathBuf> = unix_dirs
+            .into_iter()
+            .filter(|d| d.starts_with(&tmp))
+            .collect();
+        assert_eq!(
+            find_cli_binary_in_dirs("agent", &scoped_dirs, false),
+            Some(agent_bin)
+        );
+        assert_eq!(
+            find_cli_binary_in_dirs("cursor-agent", &scoped_dirs, false),
+            Some(cursor_agent_bin)
+        );
+        assert_eq!(
+            find_cli_binary_in_dirs("grok-build", &scoped_dirs, false),
+            Some(grok_build_bin)
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn macos_app_icns_resolution_prefers_bundle_icon_over_document_icons() {
+        let tmp = std::env::temp_dir().join(format!(
+            "flock_grok_icns_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let app = tmp.join("Grok Build.app");
+        let contents = app.join("Contents");
+        let res = contents.join("Resources");
+        std::fs::create_dir_all(&res).expect("create fake Grok Build.app/Contents/Resources");
+
+        let bat_icns = res.join("bat.icns");
+        let cursor_icns = res.join("Cursor.icns");
+        let custom_icns = res.join("BrandIcon.icns");
+        std::fs::write(&bat_icns, b"icns-bat").expect("write bat.icns");
+        std::fs::write(&cursor_icns, b"icns-cursor").expect("write Cursor.icns");
+        std::fs::write(&custom_icns, b"icns-brand").expect("write BrandIcon.icns");
+
+        // Without Info.plist, prefers Cursor.icns over document-type bat.icns
+        assert_eq!(resolve_macos_app_icns_path(&app), Some(cursor_icns));
+
+        // With Info.plist CFBundleIconFile, prefers the declared bundle icon
+        std::fs::write(
+            contents.join("Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIconFile</key>
+  <string>BrandIcon</string>
+</dict></plist>"#,
+        )
+        .expect("write Info.plist");
+        assert_eq!(resolve_macos_app_icns_path(&app), Some(custom_icns));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

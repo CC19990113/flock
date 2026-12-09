@@ -47,6 +47,13 @@ const HARNESS_META: Record<HarnessKind, HarnessVisualMeta> = {
     tone: "amber",
     colorVar: "var(--amber)",
   },
+  grok: {
+    kind: "grok",
+    target: "grok",
+    defaultPeerId: "grok",
+    tone: "teal",
+    colorVar: "var(--teal)",
+  },
   remote: {
     kind: "remote",
     target: "all",
@@ -61,6 +68,7 @@ export const LOCAL_HARNESS_KINDS: HarnessKind[] = [
   "dsh_desktop",
   "chatgpt",
   "claude",
+  "grok",
 ];
 
 /**
@@ -87,6 +95,18 @@ export function normalizeHarnessKind(raw?: string | null): HarnessKind {
     norm.includes("claude")
   ) {
     return "claude";
+  }
+  if (
+    norm === "grok" ||
+    norm === "grok_build" ||
+    norm === "grokbuild" ||
+    norm === "cursor" ||
+    norm === "cursor_agent" ||
+    norm === "agent" ||
+    norm.includes("grok") ||
+    norm.includes("cursor")
+  ) {
+    return "grok";
   }
   return "remote";
 }

@@ -1,4 +1,10 @@
-import type { DeliveryStatus, HarnessKind, HarnessTarget, RunState } from "./types";
+import type {
+  DeliveryStatus,
+  HarnessKind,
+  HarnessTarget,
+  RunState,
+  SessionGraphSource,
+} from "./types";
 import type {
   FontFamilyId,
   FontSizeId,
@@ -269,7 +275,7 @@ export interface Messages {
     searching: string;
     sourceLabel: string;
     sourceAll: string;
-    sources: Record<"dsh" | "antigravity" | "chatgpt" | "claude" | "flock_rooms", string>;
+    sources: Record<SessionGraphSource, string>;
     workspacePlaceholder: string;
     reindexBtn: string;
     reindexing: string;
@@ -603,7 +609,7 @@ const EN_MESSAGES: Messages = {
       sessiongraph: {
         nav: "Session History",
         title: "Cross-Harness History",
-        subtitle: "Chinese bigram & BM25 search across DSH, Antigravity, ChatGPT, Claude & Flock Rooms",
+        subtitle: "Chinese bigram & BM25 search across DSH, Antigravity, ChatGPT, Claude, Grok Build & Flock Rooms",
       },
       roster: {
         nav: "Roster & Profiles",
@@ -750,7 +756,7 @@ const EN_MESSAGES: Messages = {
     savingBtn: "Saving...",
     savedFeedback: "Saved profile for @{id}.",
     peerIdLabel: "Peer ID",
-    peerIdPlaceholder: "e.g. antigravity, dsh, chatgpt, claude, or remote-worker",
+    peerIdPlaceholder: "e.g. antigravity, dsh, chatgpt, claude, grok, or remote-worker",
     harnessKindLabel: "Harness Type",
     displayNameLabel: "Display Name",
     displayNamePlaceholder: "Human-readable name",
@@ -798,6 +804,8 @@ const EN_MESSAGES: Messages = {
         "ChatGPT (Codex CLI) MCP configuration updated (~/.codex/config.toml). Start a new `codex` session or reopen ChatGPT to load the Flock MCP server.",
       claude:
         "Claude MCP configuration updated (~/.claude.json & Claude Desktop config). Start a new `claude` CLI session or restart Claude.app to load the Flock MCP server.",
+      grok:
+        "Grok Build (Cursor) MCP configuration updated (~/.cursor/mcp.json). Start a new `agent` CLI session or restart Grok Build (Cursor) to load the Flock MCP server.",
     },
     allTargetsLabel: "All Harnesses",
     labels: {
@@ -805,6 +813,7 @@ const EN_MESSAGES: Messages = {
       dsh_desktop: "DSH Desktop",
       chatgpt: "ChatGPT",
       claude: "Claude",
+      grok: "Grok Build (Cursor)",
       remote: "Remote Peer",
     },
     shortLabels: {
@@ -812,6 +821,7 @@ const EN_MESSAGES: Messages = {
       dsh_desktop: "DSH",
       chatgpt: "ChatGPT",
       claude: "Claude",
+      grok: "Grok Build",
       remote: "Remote",
     },
     dismiss: "Dismiss",
@@ -860,7 +870,7 @@ const EN_MESSAGES: Messages = {
     confirmRollback: "Confirm Uninstall",
     emptyTitle: "No installed harnesses detected",
     emptyDesc:
-      "Install a supported harness (Antigravity, DSH Desktop, ChatGPT, or Claude) and click Refresh.",
+      "Install a supported harness (Antigravity, DSH Desktop, ChatGPT, Claude, or Grok Build) and click Refresh.",
     showUndetectedCount: "Show undetected ({count})",
     hideUndetected: "Hide undetected",
     filterAll: "All ({count})",
@@ -938,6 +948,7 @@ const EN_MESSAGES: Messages = {
       antigravity: "Antigravity",
       chatgpt: "ChatGPT",
       claude: "Claude",
+      grok: "Grok Build",
       flock_rooms: "Flock Rooms",
     },
     workspacePlaceholder: "Filter workspace path...",
@@ -950,7 +961,7 @@ const EN_MESSAGES: Messages = {
     truncatedNote: "Showing top matches",
     emptyPromptTitle: "Search across all your AI harness histories",
     emptyPromptDesc:
-      "Find past discussions, tool calls, and decisions across DSH, Antigravity, ChatGPT, Claude, and Flock Rooms.",
+      "Find past discussions, tool calls, and decisions across DSH, Antigravity, ChatGPT, Claude, Grok Build, and Flock Rooms.",
     noResults: "No matching entries found for \"{query}\".",
     untitledSession: "Untitled session",
     setupSourcesBtn: "Setup & Sync Sources",
@@ -962,7 +973,7 @@ const EN_MESSAGES: Messages = {
     subtitle: "Index local AI harness histories into Flock's isolated search graph",
     discoveringTitle: "Scanning Local AI Harnesses...",
     discoveringDesc:
-      "Inspecting DSH, Antigravity, ChatGPT, Claude, and Flock Rooms read-only without modifying any source files.",
+      "Inspecting DSH, Antigravity, ChatGPT, Claude, Grok Build, and Flock Rooms read-only without modifying any source files.",
     selectTitle: "Choose History Sources to Index",
     selectDesc:
       "Checked sources will be indexed into ~/.config/flock/sessiongraph.db. You can reconfigure anytime.",
@@ -1379,7 +1390,7 @@ const ZH_MESSAGES: Messages = {
       sessiongraph: {
         nav: "跨端历史检索",
         title: "跨端历史检索",
-        subtitle: "支持中文二元组与 BM25 排序的 DSH、Antigravity、ChatGPT、Claude 与 Flock 房间检索",
+        subtitle: "支持中文二元组与 BM25 排序的 DSH、Antigravity、ChatGPT、Claude、Grok Build 与 Flock 房间检索",
       },
       roster: {
         nav: "节点名录",
@@ -1523,7 +1534,7 @@ const ZH_MESSAGES: Messages = {
     savingBtn: "保存中...",
     savedFeedback: "已保存 @{id} 的通信配置。",
     peerIdLabel: "Peer ID",
-    peerIdPlaceholder: "例如 antigravity、dsh、chatgpt、claude 或 remote-worker",
+    peerIdPlaceholder: "例如 antigravity、dsh、chatgpt、claude、grok 或 remote-worker",
     harnessKindLabel: "Harness 类型",
     displayNameLabel: "显示名称",
     displayNamePlaceholder: "便于识别的名称",
@@ -1571,6 +1582,8 @@ const ZH_MESSAGES: Messages = {
         "ChatGPT (Codex CLI) MCP 配置已更新（~/.codex/config.toml）。请启动新的 `codex` 会话或重新打开 ChatGPT 以加载 Flock MCP 服务。",
       claude:
         "Claude MCP 配置已更新（~/.claude.json 与 Claude Desktop 配置）。请启动新的 `claude` CLI 会话或重启 Claude.app 以加载 Flock MCP 服务。",
+      grok:
+        "Grok Build (Cursor) MCP 配置已更新（~/.cursor/mcp.json）。请启动新的 `agent` CLI 会话或重启 Grok Build (Cursor) 以加载 Flock MCP 服务。",
     },
     allTargetsLabel: "全部 Harness",
     labels: {
@@ -1578,6 +1591,7 @@ const ZH_MESSAGES: Messages = {
       dsh_desktop: "DSH Desktop",
       chatgpt: "ChatGPT",
       claude: "Claude",
+      grok: "Grok Build (Cursor)",
       remote: "远程节点",
     },
     shortLabels: {
@@ -1585,6 +1599,7 @@ const ZH_MESSAGES: Messages = {
       dsh_desktop: "DSH",
       chatgpt: "ChatGPT",
       claude: "Claude",
+      grok: "Grok Build",
       remote: "远程",
     },
     dismiss: "知道了",
@@ -1632,7 +1647,7 @@ const ZH_MESSAGES: Messages = {
     confirmRollback: "确认卸载",
     emptyTitle: "未检测到本机已安装的接入端",
     emptyDesc:
-      "安装任意支持的终端应用（Antigravity、DSH Desktop、ChatGPT 或 Claude）后点击刷新即可显示。",
+      "安装任意支持的终端应用（Antigravity、DSH Desktop、ChatGPT、Claude 或 Grok Build）后点击刷新即可显示。",
     showUndetectedCount: "显示未检测到 ({count})",
     hideUndetected: "隐藏未检测到",
     filterAll: "全部 ({count})",
@@ -1710,6 +1725,7 @@ const ZH_MESSAGES: Messages = {
       antigravity: "Antigravity",
       chatgpt: "ChatGPT",
       claude: "Claude",
+      grok: "Grok Build",
       flock_rooms: "Flock 房间",
     },
     workspacePlaceholder: "按工作区路径过滤...",
@@ -1722,7 +1738,7 @@ const ZH_MESSAGES: Messages = {
     truncatedNote: "仅显示前排匹配结果",
     emptyPromptTitle: "统一检索跨端 AI 协作历史",
     emptyPromptDesc:
-      "在 DSH、Antigravity、ChatGPT、Claude 与 Flock 房间历史中检索过往讨论、工具调用与决策。",
+      "在 DSH、Antigravity、ChatGPT、Claude、Grok Build 与 Flock 房间历史中检索过往讨论、工具调用与决策。",
     noResults: "未找到与「{query}」匹配的记录。",
     untitledSession: "未命名会话",
     setupSourcesBtn: "配置同步源",
@@ -1734,7 +1750,7 @@ const ZH_MESSAGES: Messages = {
     subtitle: "将本机多端 AI 协作历史只读索引至 Flock 独立检索图谱",
     discoveringTitle: "正在扫描本机 AI 协作历史...",
     discoveringDesc:
-      "正在只读扫描 DSH、Antigravity、ChatGPT、Claude 与 Flock 房间目录，绝不修改任何源端文件。",
+      "正在只读扫描 DSH、Antigravity、ChatGPT、Claude、Grok Build 与 Flock 房间目录，绝不修改任何源端文件。",
     selectTitle: "选择要索引的历史来源",
     selectDesc:
       "选中的来源将被索引至 ~/.config/flock/sessiongraph.db，之后可随时重新配置。",

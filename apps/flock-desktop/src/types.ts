@@ -3,6 +3,7 @@ export type HarnessKind =
   | "dsh_desktop"
   | "chatgpt"
   | "claude"
+  | "grok"
   | "remote";
 
 export type PeerEndpoint =
@@ -170,7 +171,8 @@ export type HarnessTarget =
   | "antigravity"
   | "dsh_desktop"
   | "chatgpt"
-  | "claude";
+  | "claude"
+  | "grok";
 
 export interface HarnessDetection {
   id: string;
@@ -310,6 +312,7 @@ export type SessionGraphSource =
   | "antigravity"
   | "chatgpt"
   | "claude"
+  | "grok"
   | "flock_rooms";
 
 export type SessionGraphOperation =
@@ -478,6 +481,7 @@ export const ASSET_PEERS = [
   "dsh",
   "chatgpt",
   "claude",
+  "grok",
 ] as const;
 
 export type AssetPeerId = (typeof ASSET_PEERS)[number];
