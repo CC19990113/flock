@@ -97,12 +97,11 @@ fn agy_cli_args_are_strictly_zero_interference() {
     assert_eq!(
         args_new,
         vec![
-            "-p",
+            "-p=Review PR",
             "--output-format",
             "stream-json",
             "--add-dir",
             "/Users/dev/flock",
-            "Review PR"
         ]
     );
 
@@ -116,25 +115,53 @@ fn agy_cli_args_are_strictly_zero_interference() {
     assert_eq!(
         args_resume,
         vec![
-            "-p",
+            "-p=-leading-dash-prompt",
             "--output-format",
             "stream-json",
             "--resume",
             "conv-abc",
-            "--",
-            "-leading-dash-prompt"
         ]
     );
 
-    for forbidden in [
-        "--model",
-        "--settings",
-        "--mode",
-        "--profile",
-        "--dangerously-skip-permissions",
-    ] {
-        assert!(!args_new.iter().any(|a| a == forbidden));
-        assert!(!args_resume.iter().any(|a| a == forbidden));
+    let args_resume_with_cwd = build_agy_args(
+        &AgyCliMode::Resume {
+            session_id: " conv-xyz ".to_string(),
+            cwd: Some(" /tmp/ws ".to_string()),
+        },
+        "Line 1\nLine 2",
+    );
+    assert_eq!(
+        args_resume_with_cwd,
+        vec![
+            "-p=Line 1\nLine 2",
+            "--output-format",
+            "stream-json",
+            "--add-dir",
+            "/tmp/ws",
+            "--resume",
+            "conv-xyz",
+        ]
+    );
+
+    for args in [&args_new, &args_resume, &args_resume_with_cwd] {
+        // `-p` must always have `=<prompt>` attached so it never swallows `--output-format`.
+        assert!(!args.iter().any(|a| a == "-p"));
+        assert!(args[0].starts_with("-p="));
+        assert_eq!(&args[1..=2], &["--output-format", "stream-json"]);
+
+        for forbidden in [
+            "--model",
+            "--settings",
+            "--mode",
+            "--profile",
+            "--dangerously-skip-permissions",
+        ] {
+            assert!(
+                !args
+                    .iter()
+                    .any(|a| a == forbidden || a.starts_with(&format!("{forbidden}=")))
+            );
+        }
     }
 }
 
@@ -472,10 +499,13 @@ async fn dispatch_falls_back_to_agy_cli_when_app_first_and_unlistened() {
 
     let tmp = TempDir::new().unwrap();
     let mock_agy = tmp.path().join("agy");
+    let captured_args_path = tmp.path().join("captured_args.txt");
     fs::write(
         &mock_agy,
-        r#"#!/bin/sh
-echo '{"type":"init","conversation_id":"conv-cli-77"}'
+        format!(
+            "#!/bin/sh\nprintf '%s\\000' \"$@\" > \"{}\"\n",
+            captured_args_path.display()
+        ) + r#"echo '{"type":"init","conversation_id":"conv-cli-77"}'
 echo '{"type":"step_update","step_type":"agent_response","thinking_delta":"thinking...","text_delta":"CLI reply OK"}'
 echo '{"type":"result","conversation_id":"conv-cli-77","status":"success","response":"CLI reply OK"}'
 "#,
@@ -511,6 +541,31 @@ echo '{"type":"result","conversation_id":"conv-cli-77","status":"success","respo
     assert_eq!(res.channel, "cli");
     assert_eq!(res.actual_session_id, "conv-cli-77");
     assert_eq!(res.direct_reply.as_deref(), Some("CLI reply OK"));
+
+    let captured_raw = fs::read_to_string(&captured_args_path).unwrap();
+    let captured_args: Vec<&str> = captured_raw
+        .strip_suffix('\0')
+        .unwrap_or(&captured_raw)
+        .split('\0')
+        .collect();
+    assert!(
+        captured_args
+            .first()
+            .is_some_and(|arg| arg.starts_with("-p=") && arg.contains("Ping CLI")),
+        "expected attached -p=<prompt>, got {captured_args:?}"
+    );
+    assert!(!captured_args.contains(&"-p"));
+    assert_eq!(&captured_args[1..=2], &["--output-format", "stream-json"]);
+    assert!(
+        captured_args
+            .windows(2)
+            .any(|w| w == ["--add-dir", tmp.path().to_str().unwrap()])
+    );
+    assert!(
+        captured_args
+            .windows(2)
+            .any(|w| w == ["--resume", "conv-existing-cli"])
+    );
 
     let mut saw_thinking = false;
     let mut saw_text = false;

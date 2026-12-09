@@ -43,13 +43,17 @@ impl AgyCliMode {
     }
 }
 
-/// Builds argv for `agy -p --output-format stream-json [--add-dir <cwd>] [--resume <id>] <prompt>`.
+/// Builds argv for `agy -p=<prompt> --output-format stream-json [--add-dir <cwd>] [--resume <id>]`.
+///
+/// Attaching the prompt directly to `-p=<prompt>` prevents `agy` from consuming
+/// a following flag (such as `--output-format`) as the `-p` value and handles
+/// prompts starting with `-` without needing a `--` separator.
 ///
 /// Zero-Interference Invariant: never emits `--model`, `--settings`, `--mode`,
 /// `--profile`, or `--dangerously-skip-permissions`.
 pub fn build_agy_args(mode: &AgyCliMode, prompt: &str) -> Vec<String> {
     let mut args = vec![
-        "-p".to_string(),
+        format!("-p={prompt}"),
         "--output-format".to_string(),
         "stream-json".to_string(),
     ];
@@ -67,10 +71,6 @@ pub fn build_agy_args(mode: &AgyCliMode, prompt: &str) -> Vec<String> {
         }
     }
 
-    if prompt.starts_with('-') {
-        args.push("--".to_string());
-    }
-    args.push(prompt.to_string());
     args
 }
 
