@@ -11,7 +11,7 @@ English | [简体中文](./README.zh-CN.md)
 
 Instead of pulling agents into yet another chat aggregator shell, Flock lets coding agents discover peer workspaces and past sessions through a unified index, then **autonomously invoke and collaborate with another agent** (`Existing` session resume or `New { cwd }` session) through a busy-aware delivery queue.
 
-**`v0.2.0`** introduces Flock's **decoupled standalone adapter architecture**: core crates are completely harness-agnostic, while each harness lives in an isolated `crates/flock-adapter-*` crate (`flock-adapter-antigravity` and `flock-adapter-dsh` today, with additional harnesses added cleanly one by one).
+**`v0.2.0`** introduces Flock's **decoupled standalone adapter architecture**: core crates are completely harness-agnostic, while each harness lives in an isolated `crates/flock-adapter-*` crate (`flock-adapter-antigravity`, `flock-adapter-dsh`, and `flock-adapter-codex` for ChatGPT / Codex CLI, with additional harnesses added cleanly one by one).
 
 ---
 
@@ -51,8 +51,8 @@ Flock manages **communication routing, read-only session indexing, and opt-in MC
   - **Per-Server `keep_alive` Policy**: Defaults to `false` (reaps idle connections after `idle_timeout_secs`, default `600s`). Primarily useful for `stdio` servers to avoid cold-start subprocess spawns and preserve in-process state (e.g., browser debugging sessions); `HTTP`/`SSE` upstreams run externally, so reconnecting after idle is near-instant.
   - **Reversible External Asset Takeover**: Discover and adopt MCP servers and Skills from external tools (Cursor, Windsurf, Claude Desktop, VS Code, Magpie, `~/.agents/skills`, linked skill libraries, and custom `asset-sources.json`) with dry-run diffs, conflict comparison, and exact one-click rollback.
   - **Host-Bound Non-Portable Filtering**: Automatically filters host-locked OAuth MCP entries, host-internal binaries/relative paths, hidden `.system` entries, and directories without `SKILL.md` so only portable assets are synced across harnesses.
-- **3-Source SessionGraph & On-Demand Work Records**:
-  - Pure-Rust incremental indexing across `dsh`, `antigravity`, and pointer-only `flock_rooms` with Chinese bigram + BM25 search and the 9-operation `flock_sessiongraph` tool (`search`, `session`, `event`, `trace`, `timeline`, `workspaces`, `status`, `touched`, `index`).
+- **4-Source SessionGraph & On-Demand Work Records**:
+  - Pure-Rust incremental indexing across `dsh`, `antigravity`, `chatgpt`, and pointer-only `flock_rooms` with Chinese bigram + BM25 search and the 9-operation `flock_sessiongraph` tool (`search`, `session`, `event`, `trace`, `timeline`, `workspaces`, `status`, `touched`, `index`).
   - On-demand work-record inspection (`GET /api/v1/rooms/{id}/messages/{message_id}/work-record`) reads thinking traces and tool calls directly from source session logs without bloating `flock.db`.
 - **Flock Desktop Overhaul**:
   - **3 UI Styles × Light/Dark (6 full themes)** + System mode: `Instrument`, `Graphite` (default), and `Ledger`.
@@ -67,8 +67,16 @@ Flock manages **communication routing, read-only session indexing, and opt-in MC
 | --- | --- | --- | --- | --- |
 | **Antigravity** | [`flock-adapter-antigravity`](./crates/flock-adapter-antigravity) | Official plugin (`~/.gemini/config/plugins/flock/`), `hooks.json` (`SessionStart` / `PreInvocation` / `Stop`) lifecycle sync, native MCP background tool `flock_wait_inbox` | **Dual-mode**: Desktop App + `agy` CLI (`app_first` / `app_only` / `cli_only`); activates App or resumes via `agy --resume` | Yes (`antigravity`), read-only `conversation_summaries.db` & transcripts across all 3 data dirs (`antigravity`, `antigravity-cli`, `antigravity-ide`) |
 | **DeepSeek Harness Desktop (DSH)** | [`flock-adapter-dsh`](./crates/flock-adapter-dsh) | Hardened Cordis plugin (`~/.dsh/profiles/desktop/`, fenced `cordis.patch.yml`) + generic `WsAdapterBus` | **GUI App**: activates DeepSeek Harness (`dsh://open` / App focus) + copies `session_id` | Yes (`dsh`), read-only multi-frame zstd (`session.v<N>.jsonl.zstd` & legacy `session.jsonl.zstd`) |
+| **ChatGPT (Codex CLI)** | [`flock-adapter-codex`](./crates/flock-adapter-codex) | `toml_edit` zero-interference `[mcp_servers.flock]` + `default_tools_approval_mode = "approve"` in `~/.codex/config.toml` (auto-discovers `ChatGPT.app`'s bundled `codex-cli`, `Codex.app`, `$PATH`, & Windows MSIX) | **Dual-mode detection (`ChatGPT.app` + `codex` CLI)**: outbound calls work inside `ChatGPT.app`; **Open in App** opens `codex://threads/<id>` or `codex resume` in Terminal; inbound calls dispatch via `codex exec` / `resume` sharing `~/.codex/sessions/` | Yes (`chatgpt`), read-only incremental rollout logs (`sessions/` & `archived_sessions/` `.jsonl`/`.jsonl.zst`, plus WSL on Windows), `session_index.jsonl`, and work-record extraction |
 
-> **Roadmap for Additional Harnesses**: In `v0.2.0`, legacy tightly coupled CLI integrations were intentionally removed from core. Additional harnesses (such as Claude Code, Codex, OpenCode, Gemini CLI, Cursor, etc.) will be added cleanly one by one as standalone `crates/flock-adapter-*` crates implementing the decoupled trait boundaries.
+> **Note on ChatGPT (Codex CLI) Capabilities**:
+> - **Naming & Paths**: OpenAI rebranded the desktop app to `ChatGPT.app` (`CFBundleIdentifier = com.openai.codex`), while its bundled CLI (`codex`), config (`~/.codex/config.toml`), sessions (`~/.codex/sessions/`), and skills (`~/.codex/skills/`) remain under `codex` paths. Flock aligns user-facing names, `peer_id` (`chatgpt`), and SessionGraph source (`chatgpt`) to **ChatGPT** while retaining `codex` aliases.
+> - **Outbound vs. Inbound Boundary**: `ChatGPT.app` communicates with its internal `app-server` over a private anonymous stdio pipe and does not expose an external GUI prompt-injection socket. Therefore:
+>   - **Outbound (ChatGPT.app → Others)**: works directly inside `ChatGPT.app` without approval prompts (`default_tools_approval_mode = "approve"`).
+>   - **Open in App**: jumps into `ChatGPT.app` via `codex://threads/<session_id>` (in `app_first` / `app_only`) or launches `codex resume` in Terminal (`cli_only`).
+>   - **Inbound (Others → ChatGPT)**: dispatches via the bundled `codex` CLI (`codex exec` / `resume`), sharing `~/.codex/sessions/` and `config.toml` (`app_only` returns a clear unsupported notice rather than hijacking the GUI).
+
+> **Roadmap for Additional Harnesses**: Legacy tightly coupled CLI integrations were intentionally removed from core in `v0.2.0`. Additional harnesses (such as Claude Code, OpenCode, Gemini CLI, Cursor, etc.) are added cleanly one by one as standalone `crates/flock-adapter-*` crates implementing the decoupled trait boundaries.
 
 > **Pointer-only `flock_rooms` Graph**: Flock rooms index ONLY room titles and participating `(peer_id, session_id)` links (`session_link`) into `sessiongraph.db`—never duplicating message body content already stored by native harnesses. Full room messages stay in `flock.db` with FTS5 search.
 
@@ -99,11 +107,13 @@ flowchart LR
   subgraph Harnesses["Local AI Harnesses"]
     AG["Antigravity\n(App + agy CLI / hooks.json)"]
     DSH["DSH Desktop\n(Hardened Cordis WS Plugin)"]
+    GPT["ChatGPT\n(ChatGPT.app + codex CLI)"]
   end
 
   subgraph Adapters["Standalone Adapter Crates"]
     AGA["flock-adapter-antigravity"]
     DSHA["flock-adapter-dsh"]
+    GPTA["flock-adapter-codex"]
     NEXT["Future flock-adapter-*"]
   end
 
@@ -112,15 +122,17 @@ flowchart LR
     Q["Busy-Aware Idle\nDebounce Queue"]
     GW["Unified MCP Gateway\n& Skills Engine"]
     Store[("flock.db\nSQLite WAL + FTS5")]
-    SG[("sessiongraph.db\n3-Source Bigram + BM25")]
+    SG[("sessiongraph.db\n4-Source Bigram + BM25")]
   end
 
   UI["Flock Desktop\n(Tauri v2 · 3 Styles × 6 Themes)"]
 
   AG <--> AGA
   DSH <--> DSHA
+  GPT <--> GPTA
   AGA <--> MCP
   DSHA <--> MCP
+  GPTA <--> MCP
   NEXT -.-> MCP
   MCP --> Q
   Q <--> Store
@@ -131,14 +143,15 @@ flowchart LR
 
 ### Workspace Layout
 
-- [`crates/flock-core`](./crates/flock-core) — Harness-agnostic domain DTOs, `HarnessRuntimeAdapter` & `WsAdapterTransport` traits, atomic filesystem utilities, Zero-Interference path guards, and cross-platform path helpers (`FLOCK_HOME`, `FLOCK_ADDR`, `DSH_HOME`, `GEMINI_HOME`, `USERPROFILE`).
+- [`crates/flock-core`](./crates/flock-core) — Harness-agnostic domain DTOs, `HarnessRuntimeAdapter` & `WsAdapterTransport` traits, atomic filesystem utilities, Zero-Interference path guards, and cross-platform path helpers (`FLOCK_HOME`, `FLOCK_ADDR`, `DSH_HOME`, `GEMINI_HOME`, `CODEX_HOME`, `USERPROFILE`).
 - [`crates/flock-store`](./crates/flock-store) — SQLite WAL + FTS5 persistence (`flock.db`), `peers.toml` sync, startup migrations, and recovery.
-- [`crates/flock-sessiongraph`](./crates/flock-sessiongraph) — Pure-Rust pluggable `SessionSourceScanner` engine (`dsh`, `antigravity`, `flock_rooms`), Chinese bigram + BM25 search, 9-operation query engine, and on-demand source-log work-record extraction.
+- [`crates/flock-sessiongraph`](./crates/flock-sessiongraph) — Pure-Rust pluggable `SessionSourceScanner` engine (`dsh`, `antigravity`, `chatgpt`, `flock_rooms`), Chinese bigram + BM25 search, 9-operation query engine, and on-demand source-log work-record extraction.
 - [`crates/flock-installer`](./crates/flock-installer) — Pluggable `HarnessInstallerAdapter` registry, `detect`, `apply` / `rollback` with Zero-Interference guards, `stash.json`, and `doctor`.
 - [`crates/flock-assets`](./crates/flock-assets) — Pluggable `HarnessAssetProvider` registry, unified MCP library & cross-harness Skills manager, reversible external asset takeover, host-bound non-portable filtering, and `assets-stash.json` rollback.
 - [`crates/flock-hub`](./crates/flock-hub) — Axum HTTP/WS server, generic `WsAdapterBus`, Streamable HTTP `/mcp` server (`flock_roster`, `flock_list_sessions`, `flock_sessiongraph`, `flock_send`, `flock_room_history`, `flock_report_status`, `flock_wait_inbox`, `flock_mcp_list`, `flock_mcp_schema`, `flock_mcp_call`), `McpHubRuntime` proxy gateway, and Busy-Aware Queue.
 - [`crates/flock-adapter-antigravity`](./crates/flock-adapter-antigravity) — Standalone Antigravity adapter (Desktop App + `agy` CLI dual-mode, `hooks.json` lifecycle sync, `flock_wait_inbox`, read-only `conversation_summaries.db` across all 3 data dirs, transcripts, installer, and asset provider).
 - [`crates/flock-adapter-dsh`](./crates/flock-adapter-dsh) — Standalone DeepSeek Harness Desktop adapter (generic `WsAdapterBus` runtime, multi-frame zstd session log scanner, fenced `cordis.patch.yml` installer, and asset provider).
+- [`crates/flock-adapter-codex`](./crates/flock-adapter-codex) — Standalone ChatGPT / Codex CLI adapter (`ChatGPT.app` bundled `codex-cli` & Windows MSIX discovery, `toml_edit` zero-interference `[mcp_servers.flock]` + `default_tools_approval_mode = "approve"`, rollout/WSL SessionGraph scanner, `TomlMcpServers` & `~/.codex/skills/` asset provider, and NDJSON streaming CLI runtime with mid-flight busy guard).
 - [`crates/flock-cli`](./crates/flock-cli) — `flock` CLI & `flockd` daemon runner (`service` LaunchAgent management on macOS, `mcp` / `skill` / `sessiongraph` / `agy` subcommands).
 - [`adapters/`](./adapters) — Native runtime plugins: `antigravity-flock` (`hooks.json`, `mcp_config.json`, `SKILL.md`) & `dsh-plugin-flock` (hardened Cordis WebSocket plugin).
 - [`apps/flock-desktop`](./apps/flock-desktop) — Tauri v2 + React + TypeScript desktop console (Live Rooms, Cross-Harness SessionGraph, MCP Gateway, Skills, Roster, Harnesses, Activity, Settings; 3 UI styles × Light/Dark 6 themes; EN / 简体中文).
