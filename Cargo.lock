@@ -588,6 +588,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "flock-adapter-claude"
+version = "0.2.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "flock-assets",
+ "flock-core",
+ "flock-installer",
+ "flock-sessiongraph",
+ "flock-store",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "flock-adapter-codex"
 version = "0.2.0"
 dependencies = [
