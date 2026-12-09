@@ -1191,9 +1191,14 @@ test('supports target strategies (Auto / Existing / New { cwd }) and preserves z
     const listTool = host.registeredTools.get('flock_list_sessions')!.def
     const sendTool = host.registeredTools.get('flock_send')!.def
 
-    for (const peerName of ['antigravity', 'dsh']) {
-      assert.match(rosterTool.description, new RegExp(peerName, 'i'))
-      assert.match(listTool.description, new RegExp(peerName, 'i'))
+    for (const peerName of ['antigravity', 'dsh', 'chatgpt', 'claude']) {
+      assert.match(rosterTool.description, new RegExp(`\\b${peerName}\\b`, 'i'))
+      assert.match(listTool.description, new RegExp(`\\b${peerName}\\b`, 'i'))
+      assert.match(sendTool.description, new RegExp(`\\b${peerName}\\b`, 'i'))
+    }
+    const peerIdProp = listTool.parameters.properties.peer_id as { description: string }
+    for (const peerName of ['antigravity', 'dsh', 'chatgpt', 'claude']) {
+      assert.match(peerIdProp.description, new RegExp(`\\b${peerName}\\b`, 'i'))
     }
     for (const tool of [rosterTool, listTool, sendTool]) {
       const schemaText = JSON.stringify(tool.parameters)
@@ -1921,12 +1926,12 @@ test('resolves FLOCK_ADDR fallback and custom peerId WS path with proper precede
   }
 })
 
-test('flock_sessiongraph tool description and source schema list all 4 sources', () => {
+test('flock_sessiongraph tool description and source schema list all 5 sources', () => {
   const tools = createFlockToolDefinitions({ httpUrl: 'http://127.0.0.1:47200' })
   const sgTool = tools.find((t) => t.name === 'flock_sessiongraph')!
   assert.ok(sgTool)
 
-  const expectedSources = ['dsh', 'antigravity', 'chatgpt', 'flock_rooms']
+  const expectedSources = ['dsh', 'antigravity', 'chatgpt', 'claude', 'flock_rooms']
   const sourceProp = sgTool.parameters.properties.source as {
     description: string
     enum?: string[]

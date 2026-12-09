@@ -155,7 +155,7 @@ export function createFlockToolDefinitions(options = {}) {
     const fetchJson = (url, init) => requestJson(fetchImpl, url, init, authTokenOverride, requestTimeoutMs);
     const rosterTool = {
         name: 'flock_roster',
-        description: 'List all peer harnesses registered in Flock (antigravity, dsh, chatgpt, and any custom peers), their online state, capabilities, permissions, and whether Flock global pause is active.',
+        description: 'List all peer harnesses registered in Flock (antigravity, dsh, chatgpt, claude, and any custom peers), their online state, capabilities, permissions, and whether Flock global pause is active.',
         parameters: {
             type: 'object',
             properties: {},
@@ -185,13 +185,13 @@ export function createFlockToolDefinitions(options = {}) {
     };
     const listSessionsTool = {
         name: 'flock_list_sessions',
-        description: 'List live and recent historical sessions and workspaces for any Flock peer (antigravity, dsh, chatgpt) to decide between Existing vs New session strategies, with optional workspace_path, query, run_state, and limit filters.',
+        description: 'List live and recent historical sessions and workspaces for any Flock peer (antigravity, dsh, chatgpt, claude) to decide between Existing vs New session strategies, with optional workspace_path, query, run_state, and limit filters.',
         parameters: {
             type: 'object',
             properties: {
                 peer_id: {
                     type: 'string',
-                    description: 'Target peer identifier (e.g. "antigravity", "dsh", or "chatgpt").',
+                    description: 'Target peer identifier (e.g. "antigravity", "dsh", "chatgpt", or "claude").',
                 },
                 workspace_path: {
                     type: 'string',
@@ -258,7 +258,7 @@ export function createFlockToolDefinitions(options = {}) {
     };
     const sendTool = {
         name: 'flock_send',
-        description: 'Send a non-blocking message to one or more Flock peer targets (antigravity, dsh, chatgpt, or "human" when replying directly in a Flock room) using Auto, Existing { session_id }, or New { title, cwd } session strategies. Automatically attaches this DSH session ID so replies route back to this window. Note: calling flock_send suppresses automatic turn_completed fallback text for that turn to prevent closing-chatter echo; call flock_send again if you have additional updates in the same turn. Subagent sessions are isolated and excluded from Flock room streaming.',
+        description: 'Send a non-blocking message to one or more Flock peer targets (antigravity, dsh, chatgpt, claude, or "human" when replying directly in a Flock room) using Auto, Existing { session_id }, or New { title, cwd } session strategies. Automatically attaches this DSH session ID so replies route back to this window. Note: calling flock_send suppresses automatic turn_completed fallback text for that turn to prevent closing-chatter echo; call flock_send again if you have additional updates in the same turn. Subagent sessions are isolated and excluded from Flock room streaming.',
         parameters: {
             type: 'object',
             properties: {
@@ -420,7 +420,7 @@ export function createFlockToolDefinitions(options = {}) {
     };
     const sessionGraphTool = {
         name: 'flock_sessiongraph',
-        description: 'Search and inspect cross-harness session history (dsh, antigravity, chatgpt, flock_rooms) with Chinese bigram + BM25 search. Supports 9 operations: search, session, event, trace, timeline, workspaces, status, touched, index.',
+        description: 'Search and inspect cross-harness session history (dsh, antigravity, chatgpt, claude, flock_rooms) with Chinese bigram + BM25 search. Supports 9 operations: search, session, event, trace, timeline, workspaces, status, touched, index.',
         parameters: {
             type: 'object',
             properties: {
@@ -442,8 +442,8 @@ export function createFlockToolDefinitions(options = {}) {
                 },
                 source: {
                     type: 'string',
-                    enum: ['dsh', 'antigravity', 'chatgpt', 'flock_rooms'],
-                    description: 'Filter by source harness: dsh, antigravity, chatgpt, or flock_rooms.',
+                    enum: ['dsh', 'antigravity', 'chatgpt', 'claude', 'flock_rooms'],
+                    description: 'Filter by source harness: dsh, antigravity, chatgpt, claude, or flock_rooms.',
                 },
                 since: {
                     type: 'number',
