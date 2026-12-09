@@ -1,17 +1,24 @@
 //! [`GrokInstallerAdapter`] implementing [`flock_installer::HarnessInstallerAdapter`].
 //!
 //! Features:
-//! - Hard Zero-Interference Redline guard: manages ONLY `mcpServers.flock` in
-//!   `<cursor_dir>/mcp.json` via `build_patched_json_bytes`, `build_unpatched_json_bytes`,
-//!   and `verify_json_zero_interference`, leaving all sibling MCP servers, key order, auth,
-//!   CLI state, managed TOMLs, and VS Code `state.vscdb*` untouched.
+//! - Hard Zero-Interference Redline guard:
+//!   1. `<cursor_dir>/mcp.json` (`mcpServers.flock`): manages ONLY `mcpServers.flock` via
+//!      `build_patched_json_bytes`, `build_unpatched_json_bytes`, and
+//!      `verify_json_zero_interference`, leaving all sibling MCP servers, key order, auth,
+//!      CLI state, managed TOMLs, and VS Code `state.vscdb*` untouched.
+//!   2. `<cursor_dir>/cli-config.json` (`permissions.allow`): appends ONLY `"Mcp(flock:*)"`
+//!      via `build_patched_cli_config_allowlist_bytes` and
+//!      `verify_cli_config_allowlist_zero_interference`, leaving `authInfo`, `model`,
+//!      `selectedModel`, `approvalMode`, `network`, `privacyCache`, `permissions.deny`, and
+//!      existing `permissions.allow` entries 100% untouched.
 //! - Writes `{"type": "http", "url": "http://127.0.0.1:PORT/mcp?peer=grok&token=..."}`
 //!   (explicitly using `url`, NEVER `httpUrl`).
 //! - Accurate `detect` (no false positives on absent directories; reports `token_stale=true`,
-//!   `url_drift=true`, `type_drift=true`, and GUI/CLI process states).
-//! - Lossless `apply` & `rollback` via `StashState.adapters["grok"]`.
+//!   `url_drift=true`, `type_drift=true`, `permissions_drift=true`, and GUI/CLI process states).
+//! - Lossless `apply` & `rollback` via `StashState.adapters["grok"]` across both files.
 //! - Comprehensive `doctor` diagnostics covering CLI/App install, JSON syntax & zero-interference
-//!   round-trip check, `mcpServers.flock` registration/drift, and stash consistency.
+//!   round-trip checks, `mcpServers.flock` registration/drift, `cli-config.json` permissions,
+//!   and stash consistency.
 
 use crate::layout::{
     GROK_CLI_BINARY, GROK_DISPLAY_NAME, GROK_HARNESS_ID, GROK_PEER_ID, GrokLayout,
@@ -23,7 +30,7 @@ use flock_core::{
 };
 use flock_installer::guard::{
     build_patched_json_bytes, build_unpatched_json_bytes, format_diff_preview, json_get_key_path,
-    json_has_key_path, verify_json_zero_interference,
+    json_has_key_path, json_strict_eq_preserving_order, verify_json_zero_interference,
 };
 use flock_installer::stash::{allocate_backup_dir, load_stash, save_stash};
 use flock_installer::{
@@ -32,9 +39,34 @@ use flock_installer::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as JsonValue};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const GROK_MCP_KEY_PATH: [&str; 2] = ["mcpServers", "flock"];
+const GROK_PERMISSIONS_ARRAY_PATH: [&str; 2] = ["permissions", "allow"];
+
+/// Canonical Flock MCP permission entry registered in Grok Build / Cursor CLI's
+/// `<cursor_dir>/cli-config.json` (`permissions.allow`).
+pub const GROK_FLOCK_MCP_PERMISSION_ENTRY: &str = "Mcp(flock:*)";
+
+/// Canonical Flock MCP permission entries managed in `<cursor_dir>/cli-config.json`.
+pub const GROK_FLOCK_MCP_PERMISSION_ENTRIES: &[&str] = &[GROK_FLOCK_MCP_PERMISSION_ENTRY];
+
+/// Lossless stash metadata for `<cursor_dir>/cli-config.json` (`permissions.allow`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GrokCliConfigStash {
+    pub path: String,
+    pub created: bool,
+    pub existed_before: bool,
+    pub parent_existed_before: bool,
+    #[serde(default)]
+    pub container_existed_before: bool,
+    #[serde(default)]
+    pub leaf_container_existed_before: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added_entries: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_file: Option<String>,
+}
 
 /// Structured adapter stash payload persisted under `StashState.adapters["grok"]`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -47,6 +79,8 @@ pub struct GrokAdapterStash {
     pub container_existed_before: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_config: Option<GrokCliConfigStash>,
 }
 
 /// Self-contained Grok Build (formerly Cursor) JSON MCP installer adapter.
@@ -99,10 +133,13 @@ impl HarnessInstallerAdapter for GrokInstallerAdapter {
         let installed = data_exists || bin_path.is_some() || app_exists;
 
         let mcp_json_path = layout.mcp_json_path();
+        let cli_config_path = layout.cli_config_path();
         let current_token = read_auth_token(&paths.flock_home);
         let inspect = inspect_grok_mcp_config(&mcp_json_path, current_token.as_deref());
-        let applied =
+        let mcp_applied =
             inspect.has_entry && inspect.type_valid && inspect.url_valid && inspect.token_synced;
+        let perms_ok = inspect_grok_cli_permissions(&cli_config_path);
+        let applied = mcp_applied && perms_ok;
 
         let (proc_gui, proc_cli) = if paths.probe_processes {
             classify_grok_processes(&snapshot_processes())
@@ -113,11 +150,13 @@ impl HarnessInstallerAdapter for GrokInstallerAdapter {
         let running_cli = desc.supports_cli && (bin_path.is_some() || proc_cli);
 
         let mut details = format!(
-            "cursor_dir={} (exists={}), mcp_json={} (applied={}), app_bundle={}",
+            "cursor_dir={} (exists={}), mcp_json={} (applied={}), cli_config={} (perms={}), app_bundle={}",
             layout.cursor_dir.display(),
             data_exists,
             mcp_json_path.display(),
-            applied,
+            mcp_applied,
+            cli_config_path.display(),
+            perms_ok,
             app_exists
         );
         if inspect.has_entry && !inspect.type_valid {
@@ -128,6 +167,9 @@ impl HarnessInstallerAdapter for GrokInstallerAdapter {
         }
         if inspect.has_entry && !inspect.token_synced {
             details.push_str(", token_stale=true");
+        }
+        if (cli_config_path.is_file() || inspect.has_entry) && !perms_ok {
+            details.push_str(", permissions_drift=true");
         }
         if let Some(ref bin) = bin_path {
             details.push_str(&format!(", bin={}", bin.display()));
@@ -157,6 +199,7 @@ impl HarnessInstallerAdapter for GrokInstallerAdapter {
         let layout = GrokLayout::from_installer_paths(paths);
         let desc = Self::harness_descriptor();
         let mcp_json_path = layout.mcp_json_path();
+        let cli_config_path = layout.cli_config_path();
 
         if layout.is_forbidden_path(&mcp_json_path) {
             return Err(FlockError::PermissionDenied(format!(
@@ -164,16 +207,20 @@ impl HarnessInstallerAdapter for GrokInstallerAdapter {
                 mcp_json_path.display()
             )));
         }
+        if is_core_redline_path(&layout, &cli_config_path) {
+            return Err(FlockError::PermissionDenied(format!(
+                "Refusing to modify forbidden path: {}",
+                cli_config_path.display()
+            )));
+        }
 
-        let existed_before = mcp_json_path.is_file();
-        let parent_existed_before = mcp_json_path.parent().is_some_and(|p| p.is_dir());
-        let original_bytes = if existed_before {
-            fs::read(&mcp_json_path)?
-        } else {
-            Vec::new()
-        };
-        let container_existed_before =
-            existed_before && json_has_key_path(&original_bytes, &[GROK_MCP_KEY_PATH[0]]);
+        // Validate/plan cli-config.json before generating auth.token or touching disk.
+        let cli_plan = prepare_cli_config_allowlist_patch(
+            &cli_config_path,
+            "cli-config.json",
+            &GROK_PERMISSIONS_ARRAY_PATH,
+            GROK_FLOCK_MCP_PERMISSION_ENTRIES,
+        )?;
 
         let token = if dry_run {
             read_auth_token(&paths.flock_home).unwrap_or_else(|| "<generated-on-apply>".to_string())
@@ -181,10 +228,14 @@ impl HarnessInstallerAdapter for GrokInstallerAdapter {
             load_or_create_auth_token(&paths.flock_home)?
         };
         let entry = build_grok_mcp_entry(&desc.mcp_url(&token));
-        let proposed_bytes =
-            build_patched_json_bytes(&original_bytes, &GROK_MCP_KEY_PATH, entry)?;
+        let mcp_plan = prepare_json_object_patch(
+            &mcp_json_path,
+            "mcp.json",
+            &GROK_MCP_KEY_PATH,
+            entry,
+        )?;
 
-        if existed_before && proposed_bytes == original_bytes {
+        if !mcp_plan.changed && !cli_plan.changed {
             return Ok(ApplyResult {
                 target: HarnessTarget::Grok,
                 dry_run,
@@ -192,11 +243,15 @@ impl HarnessInstallerAdapter for GrokInstallerAdapter {
                 diff_preview: String::new(),
                 backup_path: None,
                 needs_restart: false,
-                message: "Grok Build Flock MCP config is already up to date.".to_string(),
+                message: "Grok Build Flock MCP config and CLI permissions are already up to date."
+                    .to_string(),
             });
         }
 
-        let diff_preview = format_diff_preview("mcp.json", &original_bytes, &proposed_bytes);
+        let diff_preview = join_non_empty_diffs(&[
+            mcp_plan.diff_preview.clone(),
+            cli_plan.diff_preview.clone(),
+        ]);
         if dry_run {
             return Ok(ApplyResult {
                 target: HarnessTarget::Grok,
@@ -206,14 +261,30 @@ impl HarnessInstallerAdapter for GrokInstallerAdapter {
                 backup_path: None,
                 needs_restart: false,
                 message: format!(
-                    "Dry-run: would register mcpServers.flock in {}",
-                    mcp_json_path.display()
+                    "Dry-run: would register mcpServers.flock in {} and pre-authorize {} in {}",
+                    mcp_json_path.display(),
+                    GROK_FLOCK_MCP_PERMISSION_ENTRY,
+                    cli_config_path.display()
                 ),
             });
         }
 
         // Re-verify Zero-Interference immediately before mutating disk.
-        verify_json_zero_interference(&original_bytes, &proposed_bytes, &GROK_MCP_KEY_PATH)?;
+        if mcp_plan.changed {
+            verify_json_zero_interference(
+                &mcp_plan.original_bytes,
+                &mcp_plan.proposed_bytes,
+                &GROK_MCP_KEY_PATH,
+            )?;
+        }
+        if cli_plan.changed {
+            verify_cli_config_allowlist_zero_interference(
+                &cli_plan.original_bytes,
+                &cli_plan.proposed_bytes,
+                &GROK_PERMISSIONS_ARRAY_PATH,
+                GROK_FLOCK_MCP_PERMISSION_ENTRIES,
+            )?;
+        }
 
         let mut stash = load_stash(paths)?;
         let prior_stash = read_adapter_stash(&stash);
@@ -222,24 +293,24 @@ impl HarnessInstallerAdapter for GrokInstallerAdapter {
             None => allocate_backup_dir(paths)?,
         };
 
-        let mut this_apply_backup: Option<String> = None;
-        if existed_before {
-            let backup_file = backup_root.join("grok-mcp.json");
-            atomic_write_bytes(
-                &backup_file,
-                &original_bytes,
-                Some(&mcp_json_path),
-                false,
-            )?;
-            this_apply_backup = Some(backup_file.display().to_string());
-        }
-
-        atomic_write_bytes(
-            &mcp_json_path,
-            &proposed_bytes,
-            existed_before.then_some(mcp_json_path.as_path()),
-            false,
+        let mut first_backup: Option<String> = None;
+        let mcp_backup = commit_json_plan(
+            &mcp_plan,
+            &backup_root,
+            "grok-mcp.json",
+            &mut first_backup,
         )?;
+        let cli_backup = commit_json_plan(
+            &cli_plan,
+            &backup_root,
+            "grok-cli-config.json",
+            &mut first_backup,
+        )?;
+
+        let new_cli_stash = match prior_stash.as_ref().and_then(|s| s.cli_config.clone()) {
+            Some(prev) => merge_cli_config_stash(prev, &cli_plan, cli_backup),
+            None => new_cli_config_stash(&cli_plan, cli_backup),
+        };
 
         let new_stash = match prior_stash {
             Some(prev) => GrokAdapterStash {
@@ -248,15 +319,17 @@ impl HarnessInstallerAdapter for GrokInstallerAdapter {
                 existed_before: prev.existed_before,
                 parent_existed_before: prev.parent_existed_before,
                 container_existed_before: prev.container_existed_before,
-                backup_file: prev.backup_file.or_else(|| this_apply_backup.clone()),
+                backup_file: prev.backup_file.or(mcp_backup),
+                cli_config: Some(new_cli_stash),
             },
             None => GrokAdapterStash {
                 applied_at: now_unix_secs(),
                 config_path: mcp_json_path.display().to_string(),
-                existed_before,
-                parent_existed_before,
-                container_existed_before,
-                backup_file: this_apply_backup.clone(),
+                existed_before: mcp_plan.existed_before,
+                parent_existed_before: mcp_plan.parent_existed_before,
+                container_existed_before: mcp_plan.container_existed_before,
+                backup_file: mcp_backup,
+                cli_config: Some(new_cli_stash),
             },
         };
         write_adapter_stash(&mut stash, Some(new_stash))?;
@@ -268,11 +341,13 @@ impl HarnessInstallerAdapter for GrokInstallerAdapter {
             dry_run: false,
             changed: true,
             diff_preview,
-            backup_path: this_apply_backup,
+            backup_path: first_backup,
             needs_restart: false,
             message: format!(
-                "Registered mcpServers.flock in {} (sibling MCP servers & auth/state untouched).",
-                mcp_json_path.display()
+                "Registered mcpServers.flock in {} and pre-authorized {} in {} (sibling MCP servers, authInfo, model, approvalMode & permissions.deny untouched).",
+                mcp_json_path.display(),
+                GROK_FLOCK_MCP_PERMISSION_ENTRY,
+                cli_config_path.display()
             ),
         })
     }
@@ -285,6 +360,7 @@ impl HarnessInstallerAdapter for GrokInstallerAdapter {
     ) -> Result<ApplyResult> {
         let layout = GrokLayout::from_installer_paths(paths);
         let mcp_json_path = layout.mcp_json_path();
+        let cli_config_path = layout.cli_config_path();
 
         if layout.is_forbidden_path(&mcp_json_path) {
             return Err(FlockError::PermissionDenied(format!(
@@ -292,15 +368,32 @@ impl HarnessInstallerAdapter for GrokInstallerAdapter {
                 mcp_json_path.display()
             )));
         }
+        if is_core_redline_path(&layout, &cli_config_path) {
+            return Err(FlockError::PermissionDenied(format!(
+                "Refusing to modify forbidden path: {}",
+                cli_config_path.display()
+            )));
+        }
 
         let mut stash = load_stash(paths)?;
         let prior_stash = read_adapter_stash(&stash);
 
-        if !mcp_json_path.is_file() {
-            if !dry_run && prior_stash.is_some() {
-                write_adapter_stash(&mut stash, None)?;
-                save_stash(paths, &stash)?;
-            }
+        let mcp_rb = prepare_mcp_json_rollback(
+            &mcp_json_path,
+            "mcp.json",
+            &GROK_MCP_KEY_PATH,
+            prior_stash.as_ref(),
+        )?;
+        let cli_rb = prepare_cli_config_allowlist_rollback(
+            &cli_config_path,
+            "cli-config.json",
+            &GROK_PERMISSIONS_ARRAY_PATH,
+            GROK_FLOCK_MCP_PERMISSION_ENTRIES,
+            prior_stash.as_ref().and_then(|s| s.cli_config.as_ref()),
+        )?;
+
+        let any_changed = mcp_rb.changed || cli_rb.changed;
+        if !any_changed && prior_stash.is_none() {
             return Ok(ApplyResult {
                 target: HarnessTarget::Grok,
                 dry_run,
@@ -313,103 +406,45 @@ impl HarnessInstallerAdapter for GrokInstallerAdapter {
             });
         }
 
-        let current_bytes = fs::read(&mcp_json_path)?;
-        let has_flock = json_has_key_path(&current_bytes, &GROK_MCP_KEY_PATH);
-        if !has_flock && prior_stash.is_none() {
-            return Ok(ApplyResult {
-                target: HarnessTarget::Grok,
-                dry_run,
-                changed: false,
-                diff_preview: String::new(),
-                backup_path: None,
-                needs_restart: false,
-                message: "Grok Build Flock MCP config is not applied; nothing to roll back."
-                    .to_string(),
-            });
-        }
-
-        let prune_parent = prior_stash
-            .as_ref()
-            .is_none_or(|s| !s.container_existed_before);
-        let (stripped_bytes, is_empty_doc) =
-            build_unpatched_json_bytes(&current_bytes, &GROK_MCP_KEY_PATH, prune_parent)?;
-
-        let remove_created_file = prior_stash
-            .as_ref()
-            .is_some_and(|s| !s.existed_before)
-            && is_empty_doc;
-        let remove_empty_parent = prior_stash
-            .as_ref()
-            .is_some_and(|s| !s.parent_existed_before);
-
-        let restored_bytes = if remove_created_file {
-            Vec::new()
-        } else if let Some(backup_bytes) = prior_stash
-            .as_ref()
-            .filter(|s| s.existed_before)
-            .and_then(|s| s.backup_file.as_deref())
-            .and_then(|p| fs::read(p).ok())
-            && verify_json_zero_interference(&backup_bytes, &current_bytes, &GROK_MCP_KEY_PATH)
-                .is_ok()
-        {
-            backup_bytes
-        } else {
-            stripped_bytes
-        };
-
-        let changed = remove_created_file || restored_bytes != current_bytes;
-        let diff_preview = if changed {
-            format_diff_preview("mcp.json", &current_bytes, &restored_bytes)
-        } else {
-            String::new()
-        };
+        let diff_preview = join_non_empty_diffs(&[
+            mcp_rb.diff_preview.clone(),
+            cli_rb.diff_preview.clone(),
+        ]);
 
         if dry_run {
-            let msg = if remove_created_file {
-                format!(
-                    "Dry-run: would remove Flock-created {}",
-                    mcp_json_path.display()
-                )
-            } else {
-                format!(
-                    "Dry-run: would remove mcpServers.flock from {}",
-                    mcp_json_path.display()
-                )
-            };
             return Ok(ApplyResult {
                 target: HarnessTarget::Grok,
                 dry_run: true,
-                changed: changed || prior_stash.is_some(),
+                changed: any_changed || prior_stash.is_some(),
                 diff_preview,
                 backup_path: None,
                 needs_restart: false,
-                message: msg,
+                message: format!(
+                    "Dry-run: would roll back Flock entries from {} and {}",
+                    mcp_json_path.display(),
+                    cli_config_path.display()
+                ),
             });
         }
 
         let mut rollback_backup: Option<String> = None;
-        if changed {
+        if any_changed {
             let backup_root = match shared_backup {
                 Some(dir) => dir.to_path_buf(),
                 None => allocate_backup_dir(paths)?,
             };
-            let pre_rb = backup_root.join("grok-mcp.json.pre-rollback");
-            atomic_write_bytes(&pre_rb, &current_bytes, Some(&mcp_json_path), false)?;
-            rollback_backup = Some(pre_rb.display().to_string());
-
-            if remove_created_file {
-                fs::remove_file(&mcp_json_path)?;
-                if remove_empty_parent && let Some(parent) = mcp_json_path.parent() {
-                    cleanup_empty_dir(parent);
-                }
-            } else {
-                atomic_write_bytes(
-                    &mcp_json_path,
-                    &restored_bytes,
-                    Some(&mcp_json_path),
-                    false,
-                )?;
-            }
+            commit_json_rollback(
+                &mcp_rb,
+                &backup_root,
+                "grok-mcp.json.pre-rollback",
+                &mut rollback_backup,
+            )?;
+            commit_json_rollback(
+                &cli_rb,
+                &backup_root,
+                "grok-cli-config.json.pre-rollback",
+                &mut rollback_backup,
+            )?;
             cleanup_empty_dir(&backup_root);
         }
 
@@ -421,13 +456,15 @@ impl HarnessInstallerAdapter for GrokInstallerAdapter {
         Ok(ApplyResult {
             target: HarnessTarget::Grok,
             dry_run: false,
-            changed: changed || prior_stash.is_some(),
+            changed: any_changed || prior_stash.is_some(),
             diff_preview,
             backup_path: rollback_backup,
             needs_restart: false,
             message: format!(
-                "Rolled back mcpServers.flock from {}.",
-                mcp_json_path.display()
+                "Rolled back mcpServers.flock from {} and {} from {}.",
+                mcp_json_path.display(),
+                GROK_FLOCK_MCP_PERMISSION_ENTRY,
+                cli_config_path.display()
             ),
         })
     }
@@ -476,7 +513,7 @@ impl HarnessInstallerAdapter for GrokInstallerAdapter {
         });
 
         let mcp_json_path = layout.mcp_json_path();
-        if !mcp_json_path.is_file() {
+        let mcp_has_entry = if !mcp_json_path.is_file() {
             checks.push(DoctorCheck {
                 name: "grok_mcp_json".to_string(),
                 ok: !installed,
@@ -486,78 +523,90 @@ impl HarnessInstallerAdapter for GrokInstallerAdapter {
                 ),
                 target: Some(GROK_HARNESS_ID.to_string()),
             });
-            return Ok(checks);
-        }
+            false
+        } else {
+            let bytes = fs::read(&mcp_json_path)?;
+            let zi_ok = build_unpatched_json_bytes(&bytes, &GROK_MCP_KEY_PATH, false).is_ok();
+            checks.push(DoctorCheck {
+                name: "grok_mcp_json_syntax".to_string(),
+                ok: zi_ok,
+                message: if zi_ok {
+                    format!(
+                        "Valid JSON and zero-interference clean at {}",
+                        mcp_json_path.display()
+                    )
+                } else {
+                    format!(
+                        "Invalid JSON or zero-interference round-trip check failed for {}",
+                        mcp_json_path.display()
+                    )
+                },
+                target: Some(GROK_HARNESS_ID.to_string()),
+            });
 
-        let bytes = fs::read(&mcp_json_path)?;
-        let zi_ok = build_unpatched_json_bytes(&bytes, &GROK_MCP_KEY_PATH, false).is_ok();
-        checks.push(DoctorCheck {
-            name: "grok_mcp_json_syntax".to_string(),
-            ok: zi_ok,
-            message: if zi_ok {
+            let current_token = read_auth_token(&paths.flock_home);
+            let inspect = inspect_grok_mcp_bytes(&bytes, current_token.as_deref());
+            let reg_ok = zi_ok
+                && inspect.has_entry
+                && inspect.type_valid
+                && inspect.url_valid
+                && inspect.token_synced;
+            let reg_msg = if reg_ok {
                 format!(
-                    "Valid JSON and zero-interference clean at {}",
+                    "mcpServers.flock registered with type=\"http\", valid peer=grok URL, and synced auth token in {}",
+                    mcp_json_path.display()
+                )
+            } else if !inspect.has_entry {
+                format!(
+                    "Missing mcpServers.flock in {} (run `flock apply --target grok`)",
+                    mcp_json_path.display()
+                )
+            } else if !inspect.type_valid {
+                format!(
+                    "mcpServers.flock type_drift=true (expected type=\"http\") in {} (re-run `flock apply --target grok`)",
+                    mcp_json_path.display()
+                )
+            } else if !inspect.url_valid {
+                format!(
+                    "mcpServers.flock url_drift=true (expected HTTP `url` with peer=grok) in {} (re-run `flock apply --target grok`)",
                     mcp_json_path.display()
                 )
             } else {
                 format!(
-                    "Invalid JSON or zero-interference round-trip check failed for {}",
+                    "mcpServers.flock token_stale=true vs auth.token in {} (re-run `flock apply --target grok`)",
                     mcp_json_path.display()
                 )
-            },
-            target: Some(GROK_HARNESS_ID.to_string()),
-        });
-
-        let current_token = read_auth_token(&paths.flock_home);
-        let inspect = inspect_grok_mcp_bytes(&bytes, current_token.as_deref());
-        let reg_ok = zi_ok
-            && inspect.has_entry
-            && inspect.type_valid
-            && inspect.url_valid
-            && inspect.token_synced;
-        let reg_msg = if reg_ok {
-            format!(
-                "mcpServers.flock registered with type=\"http\", valid peer=grok URL, and synced auth token in {}",
-                mcp_json_path.display()
-            )
-        } else if !inspect.has_entry {
-            format!(
-                "Missing mcpServers.flock in {} (run `flock apply --target grok`)",
-                mcp_json_path.display()
-            )
-        } else if !inspect.type_valid {
-            format!(
-                "mcpServers.flock type_drift=true (expected type=\"http\") in {} (re-run `flock apply --target grok`)",
-                mcp_json_path.display()
-            )
-        } else if !inspect.url_valid {
-            format!(
-                "mcpServers.flock url_drift=true (expected HTTP `url` with peer=grok) in {} (re-run `flock apply --target grok`)",
-                mcp_json_path.display()
-            )
-        } else {
-            format!(
-                "mcpServers.flock token_stale=true vs auth.token in {} (re-run `flock apply --target grok`)",
-                mcp_json_path.display()
-            )
+            };
+            checks.push(DoctorCheck {
+                name: "grok_mcp_registration".to_string(),
+                ok: reg_ok,
+                message: reg_msg,
+                target: Some(GROK_HARNESS_ID.to_string()),
+            });
+            inspect.has_entry
         };
-        checks.push(DoctorCheck {
-            name: "grok_mcp_registration".to_string(),
-            ok: reg_ok,
-            message: reg_msg,
-            target: Some(GROK_HARNESS_ID.to_string()),
-        });
+
+        let cli_config_path = layout.cli_config_path();
+        let (cli_perms_check, cli_has_entries) =
+            check_grok_cli_permissions_doctor(&cli_config_path, installed);
+        checks.push(cli_perms_check);
 
         let stash = load_stash(paths)?;
-        let stashed = read_adapter_stash(&stash).is_some();
-        let stash_consistent = !stashed || inspect.has_entry;
+        let prior_stash = read_adapter_stash(&stash);
+        let stashed = prior_stash.is_some();
+        let cli_perms_stashed = prior_stash
+            .as_ref()
+            .and_then(|s| s.cli_config.as_ref())
+            .is_some_and(|c| !c.added_entries.is_empty() || c.created);
+        let stash_consistent =
+            !stashed || (mcp_has_entry && (!cli_perms_stashed || cli_has_entries));
         checks.push(DoctorCheck {
             name: "grok_stash_consistency".to_string(),
             ok: stash_consistent,
             message: if stash_consistent {
-                "Grok Build stash state matches mcp.json".to_string()
+                "Grok Build stash state matches mcp.json and cli-config.json".to_string()
             } else {
-                "Stash records Grok Build as applied, but mcpServers.flock was removed from mcp.json"
+                "Stash records Grok Build as applied, but Flock entries were removed from mcp.json or cli-config.json"
                     .to_string()
             },
             target: Some(GROK_HARNESS_ID.to_string()),
@@ -650,6 +699,764 @@ fn extract_query_param<'a>(url: &'a str, key: &str) -> Option<&'a str> {
         }
     }
     None
+}
+
+fn is_core_redline_path(layout: &GrokLayout, path: &Path) -> bool {
+    // `is_forbidden_path` intentionally blocks `cli-config.json` for generic/asset writes,
+    // so validate `cursor_dir` against core redlines via a sibling path and ensure `path` is
+    // strictly `<cursor_dir>/cli-config.json`.
+    path != layout.cli_config_path() || layout.is_forbidden_path(&layout.mcp_json_path())
+}
+
+fn inspect_grok_cli_permissions(path: &Path) -> bool {
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    json_array_contains_all(
+        &bytes,
+        &GROK_PERMISSIONS_ARRAY_PATH,
+        GROK_FLOCK_MCP_PERMISSION_ENTRIES,
+    )
+}
+
+fn check_grok_cli_permissions_doctor(path: &Path, installed: bool) -> (DoctorCheck, bool) {
+    if !path.is_file() {
+        let message = if installed {
+            format!(
+                "permissions_drift=true: Grok Build cli-config.json not found at {} (run `flock apply --target grok`)",
+                path.display()
+            )
+        } else {
+            format!(
+                "Grok Build cli-config.json not found at {} (run `flock apply --target grok`)",
+                path.display()
+            )
+        };
+        return (
+            DoctorCheck {
+                name: "grok_cli_permissions".to_string(),
+                ok: !installed,
+                message,
+                target: Some(GROK_HARNESS_ID.to_string()),
+            },
+            false,
+        );
+    }
+
+    let Ok(bytes) = fs::read(path) else {
+        return (
+            DoctorCheck {
+                name: "grok_cli_permissions".to_string(),
+                ok: false,
+                message: format!("Failed to read {}", path.display()),
+                target: Some(GROK_HARNESS_ID.to_string()),
+            },
+            false,
+        );
+    };
+
+    let zi_ok = build_unpatched_cli_config_allowlist_bytes(
+        &bytes,
+        &GROK_PERMISSIONS_ARRAY_PATH,
+        GROK_FLOCK_MCP_PERMISSION_ENTRIES,
+        false,
+        false,
+    )
+    .is_ok();
+    let has_all = json_array_contains_all(
+        &bytes,
+        &GROK_PERMISSIONS_ARRAY_PATH,
+        GROK_FLOCK_MCP_PERMISSION_ENTRIES,
+    );
+    let has_any = json_array_contains_any(
+        &bytes,
+        &GROK_PERMISSIONS_ARRAY_PATH,
+        GROK_FLOCK_MCP_PERMISSION_ENTRIES,
+    );
+    let ok = zi_ok && has_all;
+
+    let msg = if ok {
+        format!(
+            "permissions_allowed=true ({} pre-authorized, authInfo/model/approvalMode untouched) in {}",
+            GROK_FLOCK_MCP_PERMISSION_ENTRY,
+            path.display()
+        )
+    } else if !zi_ok {
+        format!(
+            "Invalid JSON or allowlist zero-interference check failed in {}",
+            path.display()
+        )
+    } else {
+        format!(
+            "permissions_drift=true (missing {} in permissions.allow) in {} (run `flock apply --target grok`)",
+            GROK_FLOCK_MCP_PERMISSION_ENTRY,
+            path.display()
+        )
+    };
+
+    (
+        DoctorCheck {
+            name: "grok_cli_permissions".to_string(),
+            ok,
+            message: msg,
+            target: Some(GROK_HARNESS_ID.to_string()),
+        },
+        has_any,
+    )
+}
+
+// ============================================================================
+// Apply / Rollback Plan Execution
+// ============================================================================
+
+struct JsonPatchPlan {
+    path: PathBuf,
+    existed_before: bool,
+    parent_existed_before: bool,
+    container_existed_before: bool,
+    leaf_container_existed_before: bool,
+    original_bytes: Vec<u8>,
+    proposed_bytes: Vec<u8>,
+    changed: bool,
+    diff_preview: String,
+}
+
+fn prepare_json_object_patch(
+    path: &Path,
+    label: &str,
+    key_path: &[&str],
+    entry: JsonValue,
+) -> Result<JsonPatchPlan> {
+    let existed_before = path.is_file();
+    let parent_existed_before = path.parent().is_some_and(|p| p.is_dir());
+    let original_bytes = if existed_before {
+        fs::read(path)?
+    } else {
+        Vec::new()
+    };
+    let container_existed_before =
+        existed_before && key_path.len() >= 2 && json_has_key_path(&original_bytes, &[key_path[0]]);
+    let leaf_container_existed_before = container_existed_before;
+
+    let proposed_bytes = build_patched_json_bytes(&original_bytes, key_path, entry)?;
+    let changed = !(existed_before && proposed_bytes == original_bytes);
+    let diff_preview = if changed {
+        format_diff_preview(label, &original_bytes, &proposed_bytes)
+    } else {
+        String::new()
+    };
+
+    Ok(JsonPatchPlan {
+        path: path.to_path_buf(),
+        existed_before,
+        parent_existed_before,
+        container_existed_before,
+        leaf_container_existed_before,
+        original_bytes,
+        proposed_bytes,
+        changed,
+        diff_preview,
+    })
+}
+
+fn prepare_cli_config_allowlist_patch(
+    path: &Path,
+    label: &str,
+    array_path: &[&str],
+    managed_entries: &[&str],
+) -> Result<JsonPatchPlan> {
+    let existed_before = path.is_file();
+    let parent_existed_before = path.parent().is_some_and(|p| p.is_dir());
+    let original_bytes = if existed_before {
+        fs::read(path)?
+    } else {
+        Vec::new()
+    };
+    let container_existed_before =
+        existed_before && json_has_key_path(&original_bytes, &[array_path[0]]);
+    let leaf_container_existed_before =
+        existed_before && json_has_key_path(&original_bytes, array_path);
+
+    let proposed_bytes =
+        build_patched_cli_config_allowlist_bytes(&original_bytes, array_path, managed_entries)?;
+    let changed = !(existed_before && proposed_bytes == original_bytes);
+    let diff_preview = if changed {
+        format_diff_preview(label, &original_bytes, &proposed_bytes)
+    } else {
+        String::new()
+    };
+
+    Ok(JsonPatchPlan {
+        path: path.to_path_buf(),
+        existed_before,
+        parent_existed_before,
+        container_existed_before,
+        leaf_container_existed_before,
+        original_bytes,
+        proposed_bytes,
+        changed,
+        diff_preview,
+    })
+}
+
+fn commit_json_plan(
+    plan: &JsonPatchPlan,
+    backup_root: &Path,
+    backup_name: &str,
+    first_backup: &mut Option<String>,
+) -> Result<Option<String>> {
+    if !plan.changed {
+        return Ok(None);
+    }
+    let mut backup_path_str = None;
+    if plan.existed_before {
+        let backup_file = backup_root.join(backup_name);
+        atomic_write_bytes(&backup_file, &plan.original_bytes, Some(&plan.path), false)?;
+        let s = backup_file.display().to_string();
+        if first_backup.is_none() {
+            *first_backup = Some(s.clone());
+        }
+        backup_path_str = Some(s);
+    }
+    atomic_write_bytes(
+        &plan.path,
+        &plan.proposed_bytes,
+        plan.existed_before.then_some(plan.path.as_path()),
+        false,
+    )?;
+    Ok(backup_path_str)
+}
+
+fn new_cli_config_stash(plan: &JsonPatchPlan, backup_file: Option<String>) -> GrokCliConfigStash {
+    let added_entries = if plan.changed {
+        vec![GROK_FLOCK_MCP_PERMISSION_ENTRY.to_string()]
+    } else {
+        Vec::new()
+    };
+    GrokCliConfigStash {
+        path: plan.path.display().to_string(),
+        created: !plan.existed_before && plan.changed,
+        existed_before: plan.existed_before,
+        parent_existed_before: plan.parent_existed_before,
+        container_existed_before: plan.container_existed_before,
+        leaf_container_existed_before: plan.leaf_container_existed_before,
+        added_entries,
+        backup_file,
+    }
+}
+
+fn merge_cli_config_stash(
+    mut prev: GrokCliConfigStash,
+    plan: &JsonPatchPlan,
+    new_backup: Option<String>,
+) -> GrokCliConfigStash {
+    if plan.changed
+        && !prev
+            .added_entries
+            .iter()
+            .any(|e| e == GROK_FLOCK_MCP_PERMISSION_ENTRY)
+    {
+        prev.added_entries
+            .push(GROK_FLOCK_MCP_PERMISSION_ENTRY.to_string());
+    }
+    GrokCliConfigStash {
+        path: plan.path.display().to_string(),
+        created: prev.created,
+        existed_before: prev.existed_before,
+        parent_existed_before: prev.parent_existed_before,
+        container_existed_before: prev.container_existed_before,
+        leaf_container_existed_before: prev.leaf_container_existed_before,
+        added_entries: prev.added_entries,
+        backup_file: prev.backup_file.or(new_backup),
+    }
+}
+
+struct JsonRollbackPlan {
+    path: PathBuf,
+    current_bytes: Vec<u8>,
+    restored_bytes: Vec<u8>,
+    remove_created_file: bool,
+    remove_empty_parent: bool,
+    changed: bool,
+    diff_preview: String,
+}
+
+fn empty_rollback_plan(path: &Path) -> JsonRollbackPlan {
+    JsonRollbackPlan {
+        path: path.to_path_buf(),
+        current_bytes: Vec::new(),
+        restored_bytes: Vec::new(),
+        remove_created_file: false,
+        remove_empty_parent: false,
+        changed: false,
+        diff_preview: String::new(),
+    }
+}
+
+fn prepare_mcp_json_rollback(
+    path: &Path,
+    label: &str,
+    key_path: &[&str],
+    stash: Option<&GrokAdapterStash>,
+) -> Result<JsonRollbackPlan> {
+    if !path.is_file() {
+        return Ok(empty_rollback_plan(path));
+    }
+
+    let current_bytes = fs::read(path)?;
+    let has_entry = json_has_key_path(&current_bytes, key_path);
+    if !has_entry && stash.is_none() {
+        return Ok(empty_rollback_plan(path));
+    }
+
+    let prune_parent = stash.is_none_or(|s| !s.container_existed_before);
+    let (stripped_bytes, is_empty_doc) =
+        build_unpatched_json_bytes(&current_bytes, key_path, prune_parent)?;
+
+    let remove_created_file = stash.is_some_and(|s| !s.existed_before) && is_empty_doc;
+    let remove_empty_parent = stash.is_some_and(|s| !s.parent_existed_before);
+
+    let restored_bytes = if remove_created_file {
+        Vec::new()
+    } else if let Some(backup_bytes) = stash
+        .filter(|s| s.existed_before)
+        .and_then(|s| s.backup_file.as_deref())
+        .and_then(|p| fs::read(p).ok())
+        && verify_json_zero_interference(&backup_bytes, &current_bytes, key_path).is_ok()
+    {
+        backup_bytes
+    } else {
+        stripped_bytes
+    };
+
+    let changed = remove_created_file || restored_bytes != current_bytes;
+    let diff_preview = if changed {
+        format_diff_preview(label, &current_bytes, &restored_bytes)
+    } else {
+        String::new()
+    };
+
+    Ok(JsonRollbackPlan {
+        path: path.to_path_buf(),
+        current_bytes,
+        restored_bytes,
+        remove_created_file,
+        remove_empty_parent,
+        changed,
+        diff_preview,
+    })
+}
+
+fn prepare_cli_config_allowlist_rollback(
+    path: &Path,
+    label: &str,
+    array_path: &[&str],
+    default_managed_entries: &[&str],
+    stash: Option<&GrokCliConfigStash>,
+) -> Result<JsonRollbackPlan> {
+    if !path.is_file() {
+        return Ok(empty_rollback_plan(path));
+    }
+
+    // If stash explicitly records that Flock neither created cli-config.json nor added entries,
+    // preserve any pre-existing user entries untouched.
+    if let Some(s) = stash
+        && !s.created
+        && s.added_entries.is_empty()
+    {
+        return Ok(empty_rollback_plan(path));
+    }
+
+    let managed_owned: Vec<&str> = match stash {
+        Some(s) if !s.added_entries.is_empty() => {
+            s.added_entries.iter().map(String::as_str).collect()
+        }
+        Some(_) => Vec::new(),
+        None => default_managed_entries.to_vec(),
+    };
+    let managed_entries: &[&str] = &managed_owned;
+
+    let current_bytes = fs::read(path)?;
+    let has_managed = json_array_contains_any(&current_bytes, array_path, managed_entries);
+    if !has_managed && stash.is_none() {
+        return Ok(empty_rollback_plan(path));
+    }
+
+    let prune_array = stash.is_none_or(|s| !s.leaf_container_existed_before);
+    let prune_parent = stash.is_none_or(|s| !s.container_existed_before);
+    let (stripped_bytes, is_empty_doc) = build_unpatched_cli_config_allowlist_bytes(
+        &current_bytes,
+        array_path,
+        managed_entries,
+        prune_array,
+        prune_parent,
+    )?;
+
+    let remove_created_file =
+        stash.is_some_and(|s| s.created || !s.existed_before) && is_empty_doc;
+    let remove_empty_parent = stash.is_some_and(|s| !s.parent_existed_before);
+
+    let restored_bytes = if remove_created_file {
+        Vec::new()
+    } else if let Some(backup_bytes) = stash
+        .filter(|s| s.existed_before)
+        .and_then(|s| s.backup_file.as_deref())
+        .and_then(|p| fs::read(p).ok())
+        && verify_cli_config_allowlist_zero_interference(
+            &backup_bytes,
+            &current_bytes,
+            array_path,
+            managed_entries,
+        )
+        .is_ok()
+    {
+        backup_bytes
+    } else {
+        stripped_bytes
+    };
+
+    let changed = remove_created_file || restored_bytes != current_bytes;
+    let diff_preview = if changed {
+        format_diff_preview(label, &current_bytes, &restored_bytes)
+    } else {
+        String::new()
+    };
+
+    Ok(JsonRollbackPlan {
+        path: path.to_path_buf(),
+        current_bytes,
+        restored_bytes,
+        remove_created_file,
+        remove_empty_parent,
+        changed,
+        diff_preview,
+    })
+}
+
+fn commit_json_rollback(
+    plan: &JsonRollbackPlan,
+    backup_root: &Path,
+    backup_name: &str,
+    rollback_backup: &mut Option<String>,
+) -> Result<()> {
+    if !plan.changed {
+        return Ok(());
+    }
+    let pre_rb = backup_root.join(backup_name);
+    atomic_write_bytes(&pre_rb, &plan.current_bytes, Some(&plan.path), false)?;
+    if rollback_backup.is_none() {
+        *rollback_backup = Some(pre_rb.display().to_string());
+    }
+
+    if plan.remove_created_file {
+        fs::remove_file(&plan.path)?;
+        if plan.remove_empty_parent
+            && let Some(parent) = plan.path.parent()
+        {
+            cleanup_empty_dir(parent);
+        }
+    } else {
+        atomic_write_bytes(&plan.path, &plan.restored_bytes, Some(&plan.path), false)?;
+    }
+    Ok(())
+}
+
+fn join_non_empty_diffs(parts: &[String]) -> String {
+    parts
+        .iter()
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+// ============================================================================
+// CLI Config Allowlist Zero-Interference Engine (`serde_json` preserve_order)
+// ============================================================================
+
+fn parse_json_object(bytes: &[u8], label: &str) -> Result<JsonValue> {
+    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(JsonValue::Object(Map::new()));
+    }
+    let val: JsonValue = serde_json::from_slice(bytes)
+        .map_err(|e| FlockError::InvalidRequest(format!("invalid JSON in {label}: {e}")))?;
+    if !val.is_object() {
+        return Err(FlockError::InvalidRequest(format!(
+            "expected top-level JSON object in {label}"
+        )));
+    }
+    Ok(val)
+}
+
+/// Returns `true` if `bytes` parses as JSON and the array at `array_path` contains every string in `required`.
+pub fn json_array_contains_all(bytes: &[u8], array_path: &[&str], required: &[&str]) -> bool {
+    if array_path.is_empty() {
+        return false;
+    }
+    let Ok(val) = serde_json::from_slice::<JsonValue>(bytes) else {
+        return false;
+    };
+    let Some(arr) = json_get_key_path(&val, array_path).and_then(JsonValue::as_array) else {
+        return false;
+    };
+    required
+        .iter()
+        .all(|req| arr.iter().any(|item| item.as_str() == Some(*req)))
+}
+
+/// Returns `true` if `bytes` parses as JSON and the array at `array_path` contains any string in `entries`.
+pub fn json_array_contains_any(bytes: &[u8], array_path: &[&str], entries: &[&str]) -> bool {
+    if array_path.is_empty() {
+        return false;
+    }
+    let Ok(val) = serde_json::from_slice::<JsonValue>(bytes) else {
+        return false;
+    };
+    let Some(arr) = json_get_key_path(&val, array_path).and_then(JsonValue::as_array) else {
+        return false;
+    };
+    entries
+        .iter()
+        .any(|entry| arr.iter().any(|item| item.as_str() == Some(*entry)))
+}
+
+fn strip_managed_array_entries_with_prune(
+    val: &mut JsonValue,
+    array_path: &[&str],
+    managed_entries: &[&str],
+    prune_empty_array: bool,
+    prune_empty_parents: &[bool],
+) -> bool {
+    if array_path.is_empty() {
+        return false;
+    }
+    let Some(obj) = val.as_object_mut() else {
+        return false;
+    };
+    if array_path.len() == 1 {
+        let key = array_path[0];
+        let Some(JsonValue::Array(arr)) = obj.get_mut(key) else {
+            return false;
+        };
+        let before = arr.len();
+        arr.retain(|item| item.as_str().is_none_or(|s| !managed_entries.contains(&s)));
+        let removed = arr.len() != before;
+        if prune_empty_array && arr.is_empty() {
+            obj.shift_remove(key);
+            return true;
+        }
+        return removed;
+    }
+
+    let Some(child) = obj.get_mut(array_path[0]) else {
+        return false;
+    };
+    let removed = strip_managed_array_entries_with_prune(
+        child,
+        &array_path[1..],
+        managed_entries,
+        prune_empty_array,
+        &prune_empty_parents[1..],
+    );
+    if removed
+        && prune_empty_parents.first().copied().unwrap_or(false)
+        && child.as_object().is_some_and(|m| m.is_empty())
+    {
+        obj.shift_remove(array_path[0]);
+    }
+    removed
+}
+
+/// HARD CLI-CONFIG ALLOWLIST ZERO-INTERFERENCE GUARD:
+/// Strips ONLY `managed_entries` strings (e.g. `"Mcp(flock:*)"`) from the JSON array at
+/// `array_path` (`permissions.allow`) in both `original_bytes` and `proposed_bytes` (pruning
+/// newly-created empty `allow`/`permissions` containers ONLY when absent in `original_bytes`),
+/// and asserts strict JSON tree + key-order equality on every other key (`authInfo`, `model`,
+/// `selectedModel`, `approvalMode`, `network`, `privacyCache`, `permissions.deny`, and existing
+/// `permissions.allow` entries).
+pub fn verify_cli_config_allowlist_zero_interference(
+    original_bytes: &[u8],
+    proposed_bytes: &[u8],
+    array_path: &[&str],
+    managed_entries: &[&str],
+) -> Result<()> {
+    if array_path.is_empty() {
+        return Err(FlockError::InvalidRequest(
+            "array_path must not be empty".to_string(),
+        ));
+    }
+
+    let mut orig_val = parse_json_object(original_bytes, "original cli-config.json")?;
+    let mut prop_val = parse_json_object(proposed_bytes, "proposed cli-config.json")?;
+
+    let prune_array_in_prop = json_get_key_path(&orig_val, array_path).is_none();
+    let mut prune_parents_in_prop = Vec::with_capacity(array_path.len());
+    for depth in 1..array_path.len() {
+        let existed = json_get_key_path(&orig_val, &array_path[..depth]).is_some();
+        prune_parents_in_prop.push(!existed);
+    }
+    prune_parents_in_prop.push(false);
+
+    let no_prune = vec![false; array_path.len()];
+    strip_managed_array_entries_with_prune(
+        &mut orig_val,
+        array_path,
+        managed_entries,
+        false,
+        &no_prune,
+    );
+    strip_managed_array_entries_with_prune(
+        &mut prop_val,
+        array_path,
+        managed_entries,
+        prune_array_in_prop,
+        &prune_parents_in_prop,
+    );
+
+    if !json_strict_eq_preserving_order(&orig_val, &prop_val) {
+        return Err(FlockError::InvalidRequest(format!(
+            "zero-interference guard rejected cli-config.json write: non-flock keys/values (authInfo/model/approvalMode/permissions.deny), user allowlist entries, or key order differ outside `{}`",
+            array_path.join(".")
+        )));
+    }
+
+    Ok(())
+}
+
+/// Produces the proposed `cli-config.json` bytes with `managed_entries` appended to the array at
+/// `array_path` (preserving `authInfo`, `model`, `selectedModel`, `approvalMode`, `network`,
+/// `privacyCache`, `permissions.deny`, user entries, and key order), and validates through
+/// [`verify_cli_config_allowlist_zero_interference`].
+pub fn build_patched_cli_config_allowlist_bytes(
+    original_bytes: &[u8],
+    array_path: &[&str],
+    managed_entries: &[&str],
+) -> Result<Vec<u8>> {
+    if array_path.is_empty() {
+        return Err(FlockError::InvalidRequest(
+            "array_path must not be empty".to_string(),
+        ));
+    }
+
+    let mut val = parse_json_object(original_bytes, "existing cli-config.json")?;
+
+    if let Some(existing_arr) = json_get_key_path(&val, array_path).and_then(JsonValue::as_array)
+        && managed_entries
+            .iter()
+            .all(|entry| existing_arr.iter().any(|item| item.as_str() == Some(*entry)))
+    {
+        return Ok(original_bytes.to_vec());
+    }
+
+    let mut cur = &mut val;
+    for &seg in &array_path[..array_path.len() - 1] {
+        let obj = cur.as_object_mut().ok_or_else(|| {
+            FlockError::InvalidRequest(format!("cli-config.json parent `{seg}` is not an object"))
+        })?;
+        if !obj.contains_key(seg) {
+            obj.insert(seg.to_string(), JsonValue::Object(Map::new()));
+        }
+        cur = obj.get_mut(seg).ok_or_else(|| {
+            FlockError::Internal(format!(
+                "failed to navigate cli-config.json segment `{seg}`"
+            ))
+        })?;
+        if !cur.is_object() {
+            return Err(FlockError::InvalidRequest(format!(
+                "cli-config.json key `{seg}` exists but is not an object; refusing to overwrite"
+            )));
+        }
+    }
+
+    let leaf = array_path[array_path.len() - 1];
+    let leaf_parent = cur.as_object_mut().ok_or_else(|| {
+        FlockError::InvalidRequest(format!(
+            "cli-config.json parent for `{leaf}` is not an object"
+        ))
+    })?;
+    if !leaf_parent.contains_key(leaf) {
+        leaf_parent.insert(leaf.to_string(), JsonValue::Array(Vec::new()));
+    }
+    let arr = leaf_parent
+        .get_mut(leaf)
+        .and_then(JsonValue::as_array_mut)
+        .ok_or_else(|| {
+            FlockError::InvalidRequest(format!(
+                "cli-config.json key `{leaf}` exists but is not an array; refusing to overwrite"
+            ))
+        })?;
+
+    for &entry in managed_entries {
+        if !arr.iter().any(|item| item.as_str() == Some(entry)) {
+            arr.push(JsonValue::String(entry.to_string()));
+        }
+    }
+
+    let mut proposed = serde_json::to_vec_pretty(&val)?;
+    proposed.push(b'\n');
+
+    verify_cli_config_allowlist_zero_interference(
+        original_bytes,
+        &proposed,
+        array_path,
+        managed_entries,
+    )?;
+    Ok(proposed)
+}
+
+/// Removes ONLY `managed_entries` from the JSON array at `array_path` in `current_bytes`,
+/// preserving all user entries, keys, and order, returning `(restored_bytes, is_empty_object)`.
+pub fn build_unpatched_cli_config_allowlist_bytes(
+    current_bytes: &[u8],
+    array_path: &[&str],
+    managed_entries: &[&str],
+    prune_empty_array: bool,
+    prune_empty_parent: bool,
+) -> Result<(Vec<u8>, bool)> {
+    if array_path.is_empty() {
+        return Err(FlockError::InvalidRequest(
+            "array_path must not be empty".to_string(),
+        ));
+    }
+
+    let mut val = parse_json_object(current_bytes, "current cli-config.json")?;
+    let Some(existing_arr) = json_get_key_path(&val, array_path).and_then(JsonValue::as_array)
+    else {
+        let is_empty = val.as_object().is_some_and(|m| m.is_empty());
+        return Ok((current_bytes.to_vec(), is_empty));
+    };
+
+    let has_managed = managed_entries
+        .iter()
+        .any(|entry| existing_arr.iter().any(|item| item.as_str() == Some(*entry)));
+    if !has_managed {
+        let is_empty = val.as_object().is_some_and(|m| m.is_empty());
+        return Ok((current_bytes.to_vec(), is_empty));
+    }
+
+    let mut prune_parents = vec![prune_empty_parent; array_path.len()];
+    if let Some(last) = prune_parents.last_mut() {
+        *last = false;
+    }
+    strip_managed_array_entries_with_prune(
+        &mut val,
+        array_path,
+        managed_entries,
+        prune_empty_array,
+        &prune_parents,
+    );
+
+    let is_empty = val.as_object().is_some_and(|m| m.is_empty());
+    let mut restored = serde_json::to_vec_pretty(&val)?;
+    restored.push(b'\n');
+
+    verify_cli_config_allowlist_zero_interference(
+        &restored,
+        current_bytes,
+        array_path,
+        managed_entries,
+    )?;
+    Ok((restored, is_empty))
 }
 
 fn read_adapter_stash(stash: &StashState) -> Option<GrokAdapterStash> {

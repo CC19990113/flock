@@ -141,6 +141,17 @@ impl GrokLayout {
         self.cursor_dir.join("mcp.json")
     }
 
+    /// Grok Build / Cursor CLI configuration (`<cursor_dir>/cli-config.json`).
+    ///
+    /// Zero-Interference Redline: [`Self::is_forbidden_path`] continues to block generic/asset
+    /// writes to `cli-config.json`. Only [`crate::GrokInstallerAdapter`] may surgically patch
+    /// `permissions.allow` via its strict allowlist Zero-Interference guard, leaving `authInfo`,
+    /// `model`, `selectedModel`, `approvalMode`, `network`, `privacyCache`, and `permissions.deny`
+    /// untouched.
+    pub fn cli_config_path(&self) -> PathBuf {
+        self.cursor_dir.join("cli-config.json")
+    }
+
     /// Canonical writable Grok Build / Cursor user skills directory (`<cursor_dir>/skills`).
     pub fn skills_dir(&self) -> PathBuf {
         self.cursor_dir.join("skills")
@@ -187,6 +198,7 @@ impl GrokLayout {
             || self.grok_home.is_dir()
             || self.user_data_dir.is_dir()
             || self.mcp_json_path().is_file()
+            || self.cli_config_path().is_file()
             || self.projects_dir().is_dir()
             || self.skills_dir().is_dir()
             || self.acp_sessions_dir().is_dir()

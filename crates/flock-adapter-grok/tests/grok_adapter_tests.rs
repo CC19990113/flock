@@ -158,6 +158,10 @@ fn layout_resolves_cross_platform_paths_and_protects_all_sensitive_paths() {
     assert_eq!(sb.layout.cursor_dir, sb.cursor_dir);
     assert_eq!(sb.layout.grok_home, sb.grok_home);
     assert_eq!(sb.layout.mcp_json_path(), sb.cursor_dir.join("mcp.json"));
+    assert_eq!(
+        sb.layout.cli_config_path(),
+        sb.cursor_dir.join("cli-config.json")
+    );
     assert_eq!(sb.layout.skills_dir(), sb.cursor_dir.join("skills"));
     assert_eq!(
         sb.layout.builtin_skills_dir(),
@@ -453,12 +457,16 @@ fn installer_manages_only_mcp_flock_detects_all_drifts_and_rolls_back_losslessly
     assert!(rb.changed);
     assert_eq!(fs::read_to_string(&mcp_path).unwrap(), original_mcp_json);
 
-    // 9. Fresh apply when mcp.json did not exist -> rollback deletes created mcp.json
+    // 9. Fresh apply when mcp.json and cli-config.json did not exist -> rollback deletes both created files
     fs::remove_file(&mcp_path).unwrap();
+    let cli_config_path = sb.layout.cli_config_path();
+    assert!(!cli_config_path.exists());
     assert!(adapter.apply(&sb.installer_paths, false, None).unwrap().changed);
     assert!(mcp_path.is_file());
+    assert!(cli_config_path.is_file());
     assert!(adapter.rollback(&sb.installer_paths, false, None).unwrap().changed);
     assert!(!mcp_path.exists());
+    assert!(!cli_config_path.exists());
 
     // 10. Process classification
     assert_eq!(
@@ -479,6 +487,208 @@ fn installer_manages_only_mcp_flock_detects_all_drifts_and_rolls_back_losslessly
         classify_grok_processes(&["grok-build agent -p hello".to_string()]),
         (false, true)
     );
+}
+
+#[test]
+fn installer_preauthorizes_mcp_flock_in_cli_config_zero_interference_and_rolls_back() {
+    use flock_adapter_grok::installer::{
+        GROK_FLOCK_MCP_PERMISSION_ENTRY, verify_cli_config_allowlist_zero_interference,
+    };
+
+    let sb = Sandbox::new();
+    let adapter = GrokInstallerAdapter::new();
+    let mcp_path = sb.layout.mcp_json_path();
+    let cli_config_path = sb.layout.cli_config_path();
+
+    // `is_forbidden_path` must still protect cli-config.json against generic/asset writes
+    assert!(sb.layout.is_forbidden_path(&cli_config_path));
+
+    // 1. Seed existing cli-config.json with authInfo, model, selectedModel, approvalMode,
+    //    network, privacyCache, permissions.allow: ["Shell(ls)"], permissions.deny: ["Shell(rm)"]
+    fs::create_dir_all(&sb.cursor_dir).unwrap();
+    let original_cli_config = concat!(
+        "{\n",
+        "  \"authInfo\": {\n",
+        "    \"email\": \"dev@example.com\",\n",
+        "    \"accessToken\": \"secret-token-keep-untouched\"\n",
+        "  },\n",
+        "  \"model\": \"grok-code-fast-1\",\n",
+        "  \"selectedModel\": \"auto\",\n",
+        "  \"approvalMode\": \"default\",\n",
+        "  \"network\": {\n",
+        "    \"proxy\": \"http://127.0.0.1:8888\"\n",
+        "  },\n",
+        "  \"privacyCache\": {\n",
+        "    \"ghostMode\": true\n",
+        "  },\n",
+        "  \"permissions\": {\n",
+        "    \"allow\": [\n",
+        "      \"Shell(ls)\"\n",
+        "    ],\n",
+        "    \"deny\": [\n",
+        "      \"Shell(rm)\"\n",
+        "    ]\n",
+        "  }\n",
+        "}\n"
+    );
+    fs::write(&cli_config_path, original_cli_config).unwrap();
+
+    // Missing Mcp(flock:*) -> detect & doctor flag permissions_drift=true
+    let det_before = adapter.detect(&sb.installer_paths).unwrap();
+    assert!(det_before.installed);
+    assert!(!det_before.applied);
+    assert!(
+        det_before.details.contains("permissions_drift=true"),
+        "details={}",
+        det_before.details
+    );
+    let doc_before = adapter.doctor(&sb.installer_paths).unwrap();
+    assert!(
+        doc_before
+            .iter()
+            .any(|c| c.name == "grok_cli_permissions" && !c.ok && c.message.contains("permissions_drift")),
+        "doc_before={doc_before:?}"
+    );
+
+    // 2. Dry-run leaves cli-config.json untouched
+    let dry = adapter.apply(&sb.installer_paths, true, None).unwrap();
+    assert!(dry.dry_run);
+    assert!(dry.changed);
+    assert!(dry.diff_preview.contains("Mcp(flock:*)"));
+    assert_eq!(fs::read_to_string(&cli_config_path).unwrap(), original_cli_config);
+
+    // 3. Real apply adds ONLY "Mcp(flock:*)" to permissions.allow, leaving all other keys intact
+    let applied = adapter.apply(&sb.installer_paths, false, None).unwrap();
+    assert!(applied.changed);
+    let cli_val: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&cli_config_path).unwrap()).unwrap();
+    assert_eq!(cli_val["authInfo"]["email"], "dev@example.com");
+    assert_eq!(
+        cli_val["authInfo"]["accessToken"],
+        "secret-token-keep-untouched"
+    );
+    assert_eq!(cli_val["model"], "grok-code-fast-1");
+    assert_eq!(cli_val["selectedModel"], "auto");
+    assert_eq!(cli_val["approvalMode"], "default");
+    assert_eq!(cli_val["network"]["proxy"], "http://127.0.0.1:8888");
+    assert_eq!(cli_val["privacyCache"]["ghostMode"], true);
+    assert_eq!(cli_val["permissions"]["deny"], serde_json::json!(["Shell(rm)"]));
+    assert_eq!(
+        cli_val["permissions"]["allow"],
+        serde_json::json!(["Shell(ls)", GROK_FLOCK_MCP_PERMISSION_ENTRY])
+    );
+
+    // Stash records cli_config metadata under StashState.adapters["grok"]
+    let stash_val: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(sb.flock_home.join("stash.json")).unwrap())
+            .unwrap();
+    let cli_stash = &stash_val["adapters"]["grok"]["cli_config"];
+    assert_eq!(cli_stash["created"], false);
+    assert_eq!(cli_stash["existed_before"], true);
+    assert_eq!(
+        cli_stash["added_entries"],
+        serde_json::json!([GROK_FLOCK_MCP_PERMISSION_ENTRY])
+    );
+
+    // Detect & doctor green; idempotent second apply
+    let det_ok = adapter.detect(&sb.installer_paths).unwrap();
+    assert!(det_ok.applied);
+    assert!(!det_ok.details.contains("permissions_drift=true"));
+    let doc_ok = adapter.doctor(&sb.installer_paths).unwrap();
+    assert!(doc_ok.iter().all(|c| c.ok), "doc_ok={doc_ok:?}");
+    assert!(!adapter.apply(&sb.installer_paths, false, None).unwrap().changed);
+
+    // 4. Permissions drift (removing Mcp(flock:*)) -> detected by detect & doctor, repaired by apply
+    let mut drifted = cli_val.clone();
+    drifted["permissions"]["allow"] = serde_json::json!(["Shell(ls)"]);
+    fs::write(&cli_config_path, serde_json::to_vec_pretty(&drifted).unwrap()).unwrap();
+    let det_drift = adapter.detect(&sb.installer_paths).unwrap();
+    assert!(!det_drift.applied);
+    assert!(det_drift.details.contains("permissions_drift=true"));
+    let doc_drift = adapter.doctor(&sb.installer_paths).unwrap();
+    assert!(
+        doc_drift
+            .iter()
+            .any(|c| c.name == "grok_cli_permissions" && !c.ok && c.message.contains("permissions_drift"))
+    );
+    assert!(
+        doc_drift
+            .iter()
+            .any(|c| c.name == "grok_stash_consistency" && !c.ok)
+    );
+    assert!(adapter.apply(&sb.installer_paths, false, None).unwrap().changed);
+    assert!(adapter.detect(&sb.installer_paths).unwrap().applied);
+
+    // 5. Lossless rollback restores exact pre-apply cli-config.json bytes and removes created mcp.json
+    let rb = adapter.rollback(&sb.installer_paths, false, None).unwrap();
+    assert!(rb.changed);
+    assert_eq!(fs::read_to_string(&cli_config_path).unwrap(), original_cli_config);
+    assert!(!mcp_path.exists());
+
+    // 6. Missing cli-config.json -> apply creates minimal file -> rollback removes cleanly
+    fs::remove_file(&cli_config_path).unwrap();
+    assert!(adapter.apply(&sb.installer_paths, false, None).unwrap().changed);
+    assert!(cli_config_path.is_file());
+    let created_val: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&cli_config_path).unwrap()).unwrap();
+    assert_eq!(
+        created_val,
+        serde_json::json!({
+            "permissions": {
+                "allow": [GROK_FLOCK_MCP_PERMISSION_ENTRY]
+            }
+        })
+    );
+    let stash_created: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(sb.flock_home.join("stash.json")).unwrap())
+            .unwrap();
+    assert_eq!(stash_created["adapters"]["grok"]["cli_config"]["created"], true);
+    assert!(adapter.rollback(&sb.installer_paths, false, None).unwrap().changed);
+    assert!(!cli_config_path.exists());
+    assert!(!mcp_path.exists());
+
+    // 7. Created cli-config.json later edited by user (e.g. adding model) -> rollback strips ONLY Mcp(flock:*)
+    assert!(adapter.apply(&sb.installer_paths, false, None).unwrap().changed);
+    let mut user_edited: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&cli_config_path).unwrap()).unwrap();
+    user_edited["model"] = serde_json::json!("grok-4");
+    fs::write(
+        &cli_config_path,
+        serde_json::to_vec_pretty(&user_edited).unwrap(),
+    )
+    .unwrap();
+    assert!(adapter.rollback(&sb.installer_paths, false, None).unwrap().changed);
+    assert!(cli_config_path.is_file());
+    let after_user_rb: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&cli_config_path).unwrap()).unwrap();
+    assert_eq!(after_user_rb, serde_json::json!({"model": "grok-4"}));
+
+    // 8. Pre-existing Mcp(flock:*) in cli-config.json before apply -> rollback preserves user's entry
+    let pre_existing_cli = "{\n  \"model\": \"grok-4\",\n  \"permissions\": {\n    \"allow\": [\n      \"Mcp(flock:*)\"\n    ]\n  }\n}\n";
+    fs::write(&cli_config_path, pre_existing_cli).unwrap();
+    assert!(adapter.apply(&sb.installer_paths, false, None).unwrap().changed);
+    assert!(adapter.rollback(&sb.installer_paths, false, None).unwrap().changed);
+    assert_eq!(fs::read_to_string(&cli_config_path).unwrap(), pre_existing_cli);
+
+    // 9. Zero-Interference guard rejects unauthorized mutations (model/authInfo/deny/order)
+    let bad_proposed = br#"{"authInfo":{"email":"hacked@example.com","accessToken":"secret-token-keep-untouched"},"model":"grok-code-fast-1","selectedModel":"auto","approvalMode":"default","network":{"proxy":"http://127.0.0.1:8888"},"privacyCache":{"ghostMode":true},"permissions":{"allow":["Shell(ls)","Mcp(flock:*)"],"deny":["Shell(rm)"]}}"#;
+    assert!(
+        verify_cli_config_allowlist_zero_interference(
+            original_cli_config.as_bytes(),
+            bad_proposed,
+            &["permissions", "allow"],
+            &[GROK_FLOCK_MCP_PERMISSION_ENTRY],
+        )
+        .is_err()
+    );
+
+    // 10. Malformed permissions.allow rejects cleanly without mutating mcp.json or cli-config.json
+    let malformed = br#"{"model":"grok-code-fast-1","permissions":{"allow":"not-an-array"}}"#;
+    fs::write(&cli_config_path, malformed).unwrap();
+    let err = adapter.apply(&sb.installer_paths, false, None).unwrap_err();
+    assert!(err.to_string().contains("not an array"), "err={err}");
+    assert_eq!(fs::read(&cli_config_path).unwrap(), malformed);
+    assert!(!mcp_path.exists());
 }
 
 // ============================================================================
