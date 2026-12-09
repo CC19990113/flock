@@ -91,6 +91,7 @@ pub struct HubState {
     pub sessiongraph_config_path: PathBuf,
     pub sg_sync_state: Arc<RwLock<Option<SessionGraphProgressPayload>>>,
     pub sg_syncing: Arc<AtomicBool>,
+    pub sg_bg_scheduled: Arc<AtomicBool>,
     pub asset_paths: AssetPaths,
     pub mcp_hub: Arc<McpHubRuntime>,
 }
@@ -338,6 +339,7 @@ impl HubState {
             sessiongraph_config_path,
             sg_sync_state: Arc::new(RwLock::new(None)),
             sg_syncing: Arc::new(AtomicBool::new(false)),
+            sg_bg_scheduled: Arc::new(AtomicBool::new(false)),
             asset_paths,
             mcp_hub,
         })
@@ -389,6 +391,37 @@ impl HubState {
         std::fs::write(&tmp, &bytes)?;
         std::fs::rename(&tmp, &self.sessiongraph_config_path)?;
         Ok(())
+    }
+
+    /// Schedules a debounced (3s) single-flight incremental SessionGraph index run if initialized.
+    pub fn schedule_background_index(self: &Arc<Self>) {
+        self.schedule_background_index_with_delay(std::time::Duration::from_secs(3));
+    }
+
+    /// Schedules a debounced single-flight incremental SessionGraph index run with an explicit delay.
+    pub fn schedule_background_index_with_delay(self: &Arc<Self>, delay: std::time::Duration) {
+        let cfg = self.load_sessiongraph_user_config();
+        if !cfg.initialized || cfg.enabled_sources.is_empty() {
+            return;
+        }
+        if self
+            .sg_bg_scheduled
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let state = Arc::clone(self);
+        tokio::spawn(async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            state.sg_bg_scheduled.store(false, Ordering::SeqCst);
+            if state.sg_syncing.load(Ordering::SeqCst) {
+                return;
+            }
+            state.spawn_background_index();
+        });
     }
 
     /// Triggers a non-blocking incremental SessionGraph index run in the background ONLY if

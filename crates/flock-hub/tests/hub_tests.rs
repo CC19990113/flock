@@ -1865,6 +1865,81 @@ async fn test_sessiongraph_first_run_gate_discover_and_streaming_sync() {
 }
 
 #[tokio::test]
+async fn test_schedule_background_index_debounces_and_respects_initialization() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = FlockStore::open(dir.path()).unwrap();
+    let sg_db_path = dir.path().join("sessiongraph.db");
+    let sg_cfg_path = dir.path().join("sessiongraph.json");
+
+    let mut cfg = flock_sessiongraph::SessionGraphConfig::isolated(sg_db_path.clone());
+    cfg.flock_db_path = Some(dir.path().join("flock.db"));
+    let engine = flock_hub::new_sessiongraph_engine(cfg);
+
+    let state = HubState::with_options(
+        store.clone(),
+        None,
+        Arc::clone(&engine),
+        sg_cfg_path.clone(),
+        Arc::new(flock_hub::LiveHarnessManager),
+    );
+
+    // 1. Uninitialized: schedule_background_index_with_delay must do nothing
+    state.schedule_background_index_with_delay(Duration::from_millis(10));
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(!sg_db_path.exists());
+
+    // 2. Initialize config and create a room in flock.db
+    std::fs::write(
+        &sg_cfg_path,
+        serde_json::to_string_pretty(&json!({
+            "initialized": true,
+            "enabled_sources": ["flock_rooms"],
+            "updated_at": 1
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let room = store
+        .ensure_room(Some("room-auto-idx"), Some("Auto Index Room"))
+        .unwrap();
+    store
+        .insert_message(&flock_core::ChatMessage {
+            id: "msg-auto-1".to_string(),
+            room_id: room.id.clone(),
+            from_peer: "human".to_string(),
+            from_session: None,
+            content: "hello".to_string(),
+            reply_to: None,
+            hop_count: 0,
+            attachments: Vec::new(),
+            created_at: 1000,
+        })
+        .unwrap();
+
+    // Multiple rapid calls coalesce into a single scheduled run
+    state.schedule_background_index_with_delay(Duration::from_millis(30));
+    state.schedule_background_index_with_delay(Duration::from_millis(30));
+
+    let mut found = false;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        if sg_db_path.is_file() {
+            if let Ok(res) = engine.query(flock_sessiongraph::SessionGraphQuery {
+                operation: Some("session".to_string()),
+                session_id: Some("room-auto-idx".to_string()),
+                ..Default::default()
+            }) {
+                if res["session"]["sessionId"] == "room-auto-idx" {
+                    found = true;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(found, "schedule_background_index must index new room automatically");
+}
+
+#[tokio::test]
 async fn test_peer_can_reply_directly_to_human_in_room() {
     let dir = tempfile::tempdir().unwrap();
     let store = FlockStore::open(dir.path()).unwrap();

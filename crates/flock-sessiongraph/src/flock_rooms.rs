@@ -15,8 +15,8 @@ use crate::SessionGraphConfig;
 /// Synthetic source path prefix for Flock room entries in the sessiongraph index.
 pub const FLOCK_ROOM_SOURCE_PREFIX: &str = "flock-room://";
 
-/// Versioned size offset so existing `flock_rooms` rows incrementally reindex into pointer-only form.
-const FLOCK_ROOM_LINK_SCHEMA_TAG: i64 = 2_000_000_000;
+/// Versioned size offset so existing `flock_rooms` rows incrementally reindex with resolved workspaces.
+const FLOCK_ROOM_LINK_SCHEMA_TAG: i64 = 3_000_000_000;
 
 /// Built-in read-only scanner for `$FLOCK_HOME/flock.db` `rooms` and `messages`.
 #[derive(Debug, Default, Clone, Copy)]
@@ -128,6 +128,7 @@ pub fn scan_flock_rooms(flock_db_path: &Path) -> Vec<DiscoveredSession> {
         ) = row;
         let (distinct_target_sessions, max_deliv_at) =
             deliv_stats.get(&room_id).copied().unwrap_or((0, 0));
+        let resolved_workspace = resolve_room_workspace(&conn, &room_id);
         let mtime = updated_at.max(max_msg_at).max(max_deliv_at);
         let size = FLOCK_ROOM_LINK_SCHEMA_TAG
             .saturating_add(msg_count.saturating_mul(10_000))
@@ -136,7 +137,8 @@ pub fn scan_flock_rooms(flock_db_path: &Path) -> Vec<DiscoveredSession> {
                     .saturating_add(distinct_target_sessions)
                     .saturating_mul(100),
             )
-            .saturating_add(title.len() as i64);
+            .saturating_add(title.len() as i64)
+            .saturating_add(resolved_workspace.len() as i64);
         found.push(DiscoveredSession {
             source: "flock_rooms",
             source_path: format!("{FLOCK_ROOM_SOURCE_PREFIX}{room_id}"),
@@ -145,7 +147,7 @@ pub fn scan_flock_rooms(flock_db_path: &Path) -> Vec<DiscoveredSession> {
                 .unwrap_or_else(|| Path::new("."))
                 .to_path_buf(),
             file_path: flock_db_path.to_path_buf(),
-            workspace_fallback: "flock".to_owned(),
+            workspace_fallback: resolved_workspace,
             id_fallback: room_id.clone(),
             mtime,
             size,
@@ -275,9 +277,11 @@ pub fn parse_flock_room(
         );
     }
 
+    let workspace = resolve_room_workspace(&conn, room_id);
+
     Ok(ParsedSession {
         id: room_id.to_owned(),
-        cwd: "flock".to_owned(),
+        cwd: workspace,
         created_at,
         last_at,
         title,
@@ -338,6 +342,85 @@ pub(crate) fn read_flock_room_raw_events(
         out.push((seq, created_at, "room/message".to_owned(), record));
     }
     Ok(out)
+}
+
+/// Resolves the primary workspace path for a Flock room from participating sessions
+/// (`sessions.workspace_path`) or `New { cwd }` delivery strategies, falling back to `"flock"`.
+fn resolve_room_workspace(conn: &Connection, room_id: &str) -> String {
+    let has_sessions = has_table(conn, "sessions");
+    let has_deliveries = has_table(conn, "deliveries");
+
+    if has_sessions {
+        if let Ok(Some(ws)) = conn
+            .query_row(
+                "SELECT s.workspace_path
+                   FROM messages m
+                   JOIN sessions s
+                     ON s.peer_id = m.from_peer AND s.session_id = m.from_session
+                  WHERE m.room_id = ?1
+                    AND NULLIF(TRIM(s.workspace_path), '') IS NOT NULL
+                  ORDER BY m.created_at DESC, m.rowid DESC
+                  LIMIT 1",
+                params![room_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+        {
+            let trimmed = ws.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+
+        if has_deliveries {
+            if let Ok(Some(ws)) = conn
+                .query_row(
+                    "SELECT s.workspace_path
+                       FROM deliveries d
+                       JOIN sessions s
+                         ON s.peer_id = d.target_peer AND s.session_id = d.target_session
+                      WHERE d.room_id = ?1
+                        AND NULLIF(TRIM(s.workspace_path), '') IS NOT NULL
+                      ORDER BY d.updated_at DESC, d.rowid DESC
+                      LIMIT 1",
+                    params![room_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+            {
+                let trimmed = ws.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_owned();
+                }
+            }
+        }
+    }
+
+    if has_deliveries {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT session_strategy_json
+               FROM deliveries
+              WHERE room_id = ?1
+              ORDER BY created_at DESC, rowid DESC",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![room_id], |row| row.get::<_, String>(0)) {
+                for raw in rows.flatten() {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        if let Some(cwd) = val
+                            .get("cwd")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            return cwd.to_owned();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    "flock".to_owned()
 }
 
 fn has_table(conn: &Connection, table_name: &str) -> bool {

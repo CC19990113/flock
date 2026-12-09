@@ -1909,4 +1909,106 @@ mod tests {
             Some(PathBuf::from("/Users/mac"))
         );
     }
+
+    #[test]
+    fn flock_rooms_resolves_workspace_from_sessions_and_deliveries_with_fallback() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let flock_db = root.join("flock.db");
+        {
+            let conn = Connection::open(&flock_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sessions (peer_id TEXT NOT NULL, session_id TEXT NOT NULL, title TEXT, workspace_path TEXT, run_state TEXT NOT NULL, updated_at INTEGER NOT NULL, summary TEXT, PRIMARY KEY (peer_id, session_id));
+                 CREATE TABLE rooms (id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+                 CREATE TABLE messages (id TEXT PRIMARY KEY, room_id TEXT NOT NULL, from_peer TEXT NOT NULL, from_session TEXT, content TEXT NOT NULL, reply_to TEXT, hop_count INTEGER NOT NULL DEFAULT 0, attachments_json TEXT NOT NULL DEFAULT '[]', created_at INTEGER NOT NULL);
+                 CREATE TABLE deliveries (id TEXT PRIMARY KEY, message_id TEXT NOT NULL, room_id TEXT NOT NULL, from_peer TEXT NOT NULL, target_peer TEXT NOT NULL, target_session TEXT, session_strategy_json TEXT NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, debounce_until INTEGER, next_retry_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, delivered_at INTEGER);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO sessions (peer_id, session_id, workspace_path, run_state, updated_at) VALUES ('antigravity', 'sess-ag-ws', '/Users/admin/www/flock', 'idle', 500)",
+                [],
+            )
+            .unwrap();
+            // Room 1: resolves workspace from participating session
+            conn.execute(
+                "INSERT INTO rooms (id, title, created_at, updated_at) VALUES ('room-ws', 'Workspace Room', 100, 200)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages (id, room_id, from_peer, from_session, content, created_at) VALUES ('m1', 'room-ws', 'antigravity', 'sess-ag-ws', 'hi', 200)",
+                [],
+            )
+            .unwrap();
+            // Room 2: resolves workspace from New { cwd } delivery strategy
+            conn.execute(
+                "INSERT INTO rooms (id, title, created_at, updated_at) VALUES ('room-deliv', 'New Cwd Room', 300, 400)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages (id, room_id, from_peer, content, created_at) VALUES ('m2', 'room-deliv', 'human', 'start', 400)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO deliveries (id, message_id, room_id, from_peer, target_peer, session_strategy_json, status, created_at, updated_at) VALUES ('d2', 'm2', 'room-deliv', 'human', 'dsh', '{\"kind\":\"new\",\"cwd\":\"/Users/admin/www/other\"}', 'queued', 400, 400)",
+                [],
+            )
+            .unwrap();
+            // Room 3: no workspace metadata -> falls back to "flock"
+            conn.execute(
+                "INSERT INTO rooms (id, title, created_at, updated_at) VALUES ('room-fallback', 'Fallback Room', 500, 600)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages (id, room_id, from_peer, content, created_at) VALUES ('m3', 'room-fallback', 'human', 'hello', 600)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let mut cfg = SessionGraphConfig::isolated(root.join("sg.db"));
+        cfg.flock_db_path = Some(flock_db);
+        let engine = SessionGraphEngine::new(cfg);
+        let report = engine
+            .index(IndexRequest {
+                sources: Some(vec!["flock_rooms".to_owned()]),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(report.sessions, 3);
+
+        let ws_search = engine
+            .query(SessionGraphQuery {
+                operation: Some("search".to_owned()),
+                query: Some("Workspace".to_owned()),
+                workspace: Some("/Users/admin/www/flock".to_owned()),
+                source: Some("flock_rooms".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(ws_search["total"], 1);
+        assert_eq!(ws_search["hits"][0]["sessionId"], "room-ws");
+        assert_eq!(ws_search["hits"][0]["workspace"], "/Users/admin/www/flock");
+
+        let deliv_sess = engine
+            .query(SessionGraphQuery {
+                operation: Some("session".to_owned()),
+                session_id: Some("room-deliv".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(deliv_sess["session"]["workspace"], "/Users/admin/www/other");
+
+        let fb_sess = engine
+            .query(SessionGraphQuery {
+                operation: Some("session".to_owned()),
+                session_id: Some("room-fallback".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(fb_sess["session"]["workspace"], "flock");
+    }
 }

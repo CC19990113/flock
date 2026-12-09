@@ -352,6 +352,7 @@ pub async fn validate_and_enqueue(
     if has_queued {
         state.queue_notify.notify_one();
     }
+    state.schedule_background_index();
 
     Ok(SendMessageResponse {
         message_id: message.id,
@@ -853,6 +854,7 @@ async fn dispatch_batch(
                 }
             }
             state.broadcast_peer_update(&peer.id).await;
+            state.schedule_background_index();
         }
         Err(e) => {
             handle_batch_failure(&state, &peer, &batch, &e.to_string()).await;
