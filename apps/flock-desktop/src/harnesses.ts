@@ -33,6 +33,13 @@ const HARNESS_META: Record<HarnessKind, HarnessVisualMeta> = {
     tone: "accent",
     colorVar: "var(--accent)",
   },
+  chatgpt: {
+    kind: "chatgpt",
+    target: "chatgpt",
+    defaultPeerId: "chatgpt",
+    tone: "blue",
+    colorVar: "var(--blue)",
+  },
   remote: {
     kind: "remote",
     target: "all",
@@ -45,6 +52,7 @@ const HARNESS_META: Record<HarnessKind, HarnessVisualMeta> = {
 export const LOCAL_HARNESS_KINDS: HarnessKind[] = [
   "antigravity",
   "dsh_desktop",
+  "chatgpt",
 ];
 
 /**
@@ -56,6 +64,14 @@ export function normalizeHarnessKind(raw?: string | null): HarnessKind {
   const norm = raw.trim().toLowerCase().replace(/-/g, "_");
   if (norm === "antigravity" || norm.includes("antigravity")) return "antigravity";
   if (norm === "dsh" || norm === "dsh_desktop" || norm.includes("dsh")) return "dsh_desktop";
+  if (
+    norm === "chatgpt" ||
+    norm === "codex" ||
+    norm.includes("chatgpt") ||
+    norm.includes("codex")
+  ) {
+    return "chatgpt";
+  }
   return "remote";
 }
 

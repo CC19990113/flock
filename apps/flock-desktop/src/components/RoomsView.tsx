@@ -248,7 +248,9 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
   };
 
   const handleOpenInApp = async (peerId: string, sessionId?: string | null) => {
-    const kind = resolvePeerHarnessKind(peerId, peers);
+    const matchedPeer = peers.find((p) => p.id === peerId);
+    const kind = matchedPeer?.harness_kind ?? resolvePeerHarnessKind(peerId, peers);
+    const dispatchPreference = matchedPeer?.permissions.dispatch_preference ?? null;
     const workspacePath =
       sessions.find(
         (s) => s.peer_id === peerId && (!sessionId || s.session_id === sessionId)
@@ -270,6 +272,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
         harnessKind: kind === "remote" ? peerId : kind,
         sessionId: sessionId ?? null,
         workspacePath,
+        dispatchPreference,
       });
       if (res.mode === "terminal_session") {
         showToast(fmt(t.rooms.openedTerminalToast, { target: res.target }));
@@ -779,9 +782,14 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
               {roomMessages.map((msg) => {
                 const msgDeliveries = deliveriesByMessage.get(msg.id) ?? [];
                 const isHuman = msg.from_peer === "human";
+                const senderPeer = isHuman
+                  ? undefined
+                  : peers.find((p) => p.id === msg.from_peer);
                 const senderKind = isHuman
                   ? null
-                  : resolvePeerHarnessKind(msg.from_peer, peers);
+                  : senderPeer?.harness_kind ?? resolvePeerHarnessKind(msg.from_peer, peers);
+                const senderCliOnly =
+                  senderPeer?.permissions.dispatch_preference === "cli_only";
                 const senderMeta = senderKind ? getHarnessMeta(senderKind) : null;
                 return (
                   <article
@@ -826,7 +834,11 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
                               <button
                                 type="button"
                                 className="msg-open-btn"
-                                title={t.rooms.openGuiAppTitle}
+                                title={
+                                  senderCliOnly
+                                    ? t.rooms.openInTerminalTitle
+                                    : t.rooms.openGuiAppTitle
+                                }
                                 onClick={() =>
                                   void handleOpenInApp(msg.from_peer, msg.from_session)
                                 }
@@ -884,7 +896,11 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
               })}
 
               {activeStreams.map((stream) => {
-                const streamKind = resolvePeerHarnessKind(stream.peer_id, peers);
+                const streamPeer = peers.find((p) => p.id === stream.peer_id);
+                const streamKind =
+                  streamPeer?.harness_kind ?? resolvePeerHarnessKind(stream.peer_id, peers);
+                const streamCliOnly =
+                  streamPeer?.permissions.dispatch_preference === "cli_only";
                 return (
                   <article
                     key={stream.key}
@@ -915,7 +931,11 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
                             <button
                               type="button"
                               className="msg-open-btn"
-                              title={t.rooms.openGuiAppTitle}
+                              title={
+                                streamCliOnly
+                                  ? t.rooms.openInTerminalTitle
+                                  : t.rooms.openGuiAppTitle
+                              }
                               onClick={() =>
                                 void handleOpenInApp(stream.peer_id, stream.session_id)
                               }

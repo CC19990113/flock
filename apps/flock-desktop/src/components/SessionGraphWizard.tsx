@@ -37,19 +37,24 @@ type WizardStage = "discovering" | "select" | "syncing" | "done";
 const SOURCE_COLOR: Record<string, string> = {
   dsh: "var(--accent)",
   antigravity: "var(--green)",
+  chatgpt: "var(--blue)",
+  codex: "var(--blue)",
   flock_rooms: "var(--text-secondary)",
 };
 
 const SOURCE_SHORT: Record<string, string> = {
   dsh: "DSH",
   antigravity: "Antigravity",
+  chatgpt: "ChatGPT",
+  codex: "ChatGPT",
   flock_rooms: "Rooms",
 };
 
 const ORBIT_COORDS: Array<{ x: number; y: number }> = [
-  { x: 260, y: 28 },
-  { x: 102, y: 196 },
-  { x: 418, y: 196 },
+  { x: 102, y: 44 },
+  { x: 418, y: 44 },
+  { x: 102, y: 204 },
+  { x: 418, y: 204 },
 ];
 
 interface FeedEntry {

@@ -273,6 +273,7 @@ fn resolve_macos_app_icon(flock_home: &std::path::Path, key: &str) -> Option<Str
     let app_names: &[&str] = match key {
         "antigravity" => &["Antigravity.app"],
         "dsh" => &["DeepSeek Harness.app"],
+        "chatgpt" | "codex" => &["ChatGPT.app", "Codex.app"],
         _ => &[],
     };
 
@@ -462,8 +463,8 @@ function Find-RegIcon([string]$pattern, [string[]]$exeNames) {
 }
 
 function Resolve-Source([string]$key) {
-  switch ($key) {
-    'antigravity' {
+  switch -Regex ($key) {
+    '^antigravity$' {
       $reg = Find-RegIcon 'Antigravity' @('Antigravity.exe')
       if ($reg) { return $reg }
       foreach ($p in @(
@@ -475,7 +476,7 @@ function Resolve-Source([string]$key) {
         if ($p -and (Test-Path -LiteralPath $p -PathType Leaf)) { return @{ Path = $p; Index = 0 } }
       }
     }
-    'dsh' {
+    '^dsh$' {
       $reg = Find-RegIcon 'DeepSeek Harness' @('DeepSeek Harness.exe')
       if ($reg) { return $reg }
       foreach ($p in @(
@@ -484,6 +485,36 @@ function Resolve-Source([string]$key) {
         "$env:ProgramFiles\DeepSeek Harness\DeepSeek Harness.exe"
       )) {
         if ($p -and (Test-Path -LiteralPath $p -PathType Leaf)) { return @{ Path = $p; Index = 0 } }
+      }
+    }
+    '^chatgpt$|^codex$' {
+      $reg = Find-RegIcon 'ChatGPT|Codex' @('ChatGPT.exe', 'Codex.exe', 'codex.exe')
+      if ($reg) { return $reg }
+      foreach ($p in @(
+        "$env:LOCALAPPDATA\Programs\ChatGPT\ChatGPT.exe",
+        "$env:ProgramFiles\ChatGPT\ChatGPT.exe",
+        "$env:LOCALAPPDATA\Microsoft\WindowsApps\codex.exe"
+      )) {
+        if ($p -and (Test-Path -LiteralPath $p -PathType Leaf)) { return @{ Path = $p; Index = 0 } }
+      }
+      $pkgReg = 'Registry::HKEY_CURRENT_USER\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages'
+      if (Test-Path -LiteralPath $pkgReg) {
+        $pkgs = Get-ChildItem -LiteralPath $pkgReg -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -like 'OpenAI.ChatGPT*' -or $_.PSChildName -like 'OpenAI.Codex_*' } | Sort-Object -Descending -Property @{ Expression = {
+          if ($_.PSChildName -match '^OpenAI\.(?:ChatGPT|Codex)_(\d+(?:\.\d+)+)_') {
+            try { [version]$Matches[1] } catch { [version]'0.0' }
+          } else {
+            [version]'0.0'
+          }
+        } }, @{ Expression = { $_.PSChildName } }
+        foreach ($pkg in $pkgs) {
+          $root = (Get-ItemProperty -LiteralPath $pkg.PSPath -Name 'PackageRootFolder' -ErrorAction SilentlyContinue).PackageRootFolder
+          if ($root) {
+            foreach ($rel in @('app\ChatGPT.exe', 'app\Codex.exe', 'app\resources\codex.exe')) {
+              $cand = Join-Path $root $rel
+              if (Test-Path -LiteralPath $cand -PathType Leaf) { return @{ Path = $cand; Index = 0 } }
+            }
+          }
+        }
       }
     }
   }
@@ -570,7 +601,7 @@ async fn get_peer_avatars() -> std::collections::HashMap<String, String> {
         let mut map = std::collections::HashMap::new();
         let mut missing_apps = Vec::new();
 
-        for key in ["antigravity", "dsh", "human"] {
+        for key in ["antigravity", "dsh", "chatgpt", "human"] {
             if let Some(url) = resolve_custom_avatar(&home, key) {
                 map.insert(key.to_string(), url);
             } else if key != "human" {
@@ -651,23 +682,42 @@ fn normalize_open_kind(raw: &str) -> &str {
     match raw.trim().to_ascii_lowercase().as_str() {
         "antigravity" => "antigravity",
         "dsh" | "dsh_desktop" => "dsh_desktop",
+        "chatgpt" | "codex" => "chatgpt",
         _ => "",
     }
 }
 
-fn build_cli_resume_command(
+fn build_cli_resume_command_with_bin(
     kind: &str,
+    cli_bin: Option<&std::path::Path>,
     session_id: Option<&str>,
     workspace_path: Option<&str>,
 ) -> Option<String> {
     let normalized = normalize_open_kind(kind);
     let sid = session_id.map(str::trim).filter(|s| !s.is_empty());
 
+    let bin_cmd = |default_bin: &str| -> String {
+        match cli_bin {
+            Some(p) => shell_single_quote(&p.to_string_lossy()),
+            None => default_bin.to_string(),
+        }
+    };
+
     let cmd = match normalized {
-        "antigravity" => match sid {
-            Some(id) => format!("agy --resume {}", shell_single_quote(id)),
-            None => "agy".to_string(),
-        },
+        "antigravity" => {
+            let bin = bin_cmd("agy");
+            match sid {
+                Some(id) => format!("{bin} --resume {}", shell_single_quote(id)),
+                None => bin,
+            }
+        }
+        "chatgpt" => {
+            let bin = bin_cmd("codex");
+            match sid {
+                Some(id) => format!("{bin} resume {}", shell_single_quote(id)),
+                None => bin,
+            }
+        }
         _ => return None,
     };
 
@@ -680,6 +730,15 @@ fn build_cli_resume_command(
         Some(dir) => Some(format!("cd {} && {cmd}", shell_single_quote(dir))),
         None => Some(cmd),
     }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn build_cli_resume_command(
+    kind: &str,
+    session_id: Option<&str>,
+    workspace_path: Option<&str>,
+) -> Option<String> {
+    build_cli_resume_command_with_bin(kind, None, session_id, workspace_path)
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -776,6 +835,15 @@ fn windows_app_exe_candidates(
                 candidates.push(pf.join("DeepSeek Harness").join("DeepSeek Harness.exe"));
             }
         }
+        "chatgpt" => {
+            if let Some(la) = local_appdata {
+                candidates.push(la.join("Programs").join("ChatGPT").join("ChatGPT.exe"));
+                candidates.push(la.join("ChatGPT").join("ChatGPT.exe"));
+            }
+            if let Some(pf) = program_files {
+                candidates.push(pf.join("ChatGPT").join("ChatGPT.exe"));
+            }
+        }
         _ => {}
     }
     candidates
@@ -794,6 +862,30 @@ fn cli_binary_search_dirs(
     local_appdata: Option<&std::path::Path>,
 ) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
+    if !windows_mode {
+        dirs.push(PathBuf::from(
+            "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin",
+        ));
+        if let Some(h) = home {
+            dirs.push(
+                h.join("Applications")
+                    .join("ChatGPT.app")
+                    .join("Contents")
+                    .join("Resources")
+                    .join("codex-cli")
+                    .join("bin"),
+            );
+        }
+        dirs.push(PathBuf::from("/Applications/Codex.app/Contents/Resources"));
+        if let Some(h) = home {
+            dirs.push(
+                h.join("Applications")
+                    .join("Codex.app")
+                    .join("Contents")
+                    .join("Resources"),
+            );
+        }
+    }
     if let Some(p) = path_var {
         dirs.extend(std::env::split_paths(p).filter(|d| !d.as_os_str().is_empty()));
     }
@@ -806,6 +898,8 @@ fn cli_binary_search_dirs(
             dirs.push(la.join("Programs").join("Antigravity").join("bin"));
             dirs.push(la.join("Programs").join("antigravity").join("bin"));
             dirs.push(la.join("Antigravity").join("bin"));
+            dirs.push(la.join("Programs").join("ChatGPT"));
+            dirs.push(la.join("Microsoft").join("WindowsApps"));
         }
     } else {
         if let Some(h) = home {
@@ -847,7 +941,7 @@ fn find_cli_binary_in_dirs(
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-fn is_cli_binary_available(bin_name: &str) -> bool {
+fn find_cli_binary(bin_name: &str) -> Option<PathBuf> {
     let home = user_home_dir_fallback();
     let local_appdata = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     let path_var = std::env::var_os("PATH");
@@ -857,21 +951,51 @@ fn is_cli_binary_available(bin_name: &str) -> bool {
         home.as_deref(),
         local_appdata.as_deref(),
     );
-    find_cli_binary_in_dirs(bin_name, &dirs, cfg!(windows)).is_some()
+    find_cli_binary_in_dirs(bin_name, &dirs, cfg!(windows))
 }
 
-fn resolve_deep_link_url(_kind: &str, _session_id: Option<&str>) -> Option<String> {
-    None
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn resolve_cli_binary_for_kind(kind: &str) -> Option<PathBuf> {
+    match normalize_open_kind(kind) {
+        "antigravity" => find_cli_binary("agy"),
+        "chatgpt" => find_cli_binary("codex").or_else(|| find_cli_binary("chatgpt")),
+        _ => None,
+    }
+}
+
+fn normalize_dispatch_preference(raw: Option<&str>) -> &str {
+    match raw.map(str::trim).unwrap_or("") {
+        "cli_only" => "cli_only",
+        "app_only" => "app_only",
+        _ => "app_first",
+    }
+}
+
+fn resolve_deep_link_url(kind: &str, session_id: Option<&str>) -> Option<String> {
+    let sid = session_id.map(str::trim).filter(|s| !s.is_empty())?;
+    if normalize_open_kind(kind) == "chatgpt"
+        && !sid.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        Some(format!("codex://threads/{sid}"))
+    } else {
+        None
+    }
 }
 
 #[cfg(target_os = "macos")]
 fn open_cli_in_macos_terminal(
     kind: &str,
+    cli_bin: Option<PathBuf>,
     session_id: Option<String>,
     workspace_path: Option<String>,
 ) -> Result<OpenInHarnessResult, String> {
-    let cmd = build_cli_resume_command(kind, session_id.as_deref(), workspace_path.as_deref())
-        .ok_or_else(|| format!("Failed to build resume command for {kind}"))?;
+    let cmd = build_cli_resume_command_with_bin(
+        kind,
+        cli_bin.as_deref(),
+        session_id.as_deref(),
+        workspace_path.as_deref(),
+    )
+    .ok_or_else(|| format!("Failed to build resume command for {kind}"))?;
 
     let use_iterm = Command::new("/usr/bin/pgrep")
         .args(["-xq", "iTerm2"])
@@ -966,11 +1090,112 @@ fn open_cli_in_macos_terminal(
 }
 
 #[cfg(target_os = "macos")]
+fn try_open_macos_app_bundle(
+    target: &str,
+    app_name: &str,
+    home: Option<&std::path::Path>,
+    session_id: &Option<String>,
+) -> Result<Option<OpenInHarnessResult>, String> {
+    let candidates = macos_app_bundle_candidates(app_name, home);
+    let Some(app_path) = find_first_existing_dir(&candidates) else {
+        return Ok(None);
+    };
+    let output = Command::new("/usr/bin/open")
+        .arg("-a")
+        .arg(&app_path)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("Failed to launch {target}: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let detail = if stderr.is_empty() {
+            format!("exit status {}", output.status)
+        } else {
+            stderr
+        };
+        return Err(format!("Failed to open {target}: {detail}"));
+    }
+    Ok(Some(OpenInHarnessResult {
+        mode: "app_activated".to_string(),
+        target: target.to_string(),
+        session_id: session_id.clone(),
+        command: None,
+        message: format!("Activated {target}."),
+    }))
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn open_chatgpt_macos_with<F, G>(
+    app_candidates: &[PathBuf],
+    cli_bin: Option<PathBuf>,
+    dispatch_preference: Option<&str>,
+    session_id: Option<String>,
+    workspace_path: Option<String>,
+    mut try_open: F,
+    mut open_cli: G,
+) -> Result<OpenInHarnessResult, String>
+where
+    F: FnMut(&[&std::ffi::OsStr]) -> Result<(), String>,
+    G: FnMut(Option<PathBuf>, Option<String>, Option<String>) -> Result<OpenInHarnessResult, String>,
+{
+    let target = "ChatGPT";
+    let pref = normalize_dispatch_preference(dispatch_preference);
+    let force_cli = pref == "cli_only";
+    let force_app = pref == "app_only";
+
+    if !force_cli {
+        if let Some(app_path) = find_first_existing_dir(app_candidates) {
+            if let Some(deep_link) = resolve_deep_link_url("chatgpt", session_id.as_deref()) {
+                if try_open(&[std::ffi::OsStr::new(&deep_link)]).is_ok() {
+                    return Ok(OpenInHarnessResult {
+                        mode: "app_activated".to_string(),
+                        target: target.to_string(),
+                        session_id,
+                        command: None,
+                        message: "Opened thread in ChatGPT.".to_string(),
+                    });
+                }
+            }
+            try_open(&[std::ffi::OsStr::new("-a"), app_path.as_os_str()])?;
+            return Ok(OpenInHarnessResult {
+                mode: "app_activated".to_string(),
+                target: target.to_string(),
+                session_id,
+                command: None,
+                message: format!("Activated {target}."),
+            });
+        }
+    }
+
+    if !force_app {
+        if let Some(bin) = cli_bin {
+            return open_cli(Some(bin), session_id, workspace_path);
+        }
+    }
+
+    let command = build_cli_resume_command_with_bin(
+        "chatgpt",
+        None,
+        session_id.as_deref(),
+        workspace_path.as_deref(),
+    );
+    Ok(OpenInHarnessResult {
+        mode: "copied_fallback".to_string(),
+        target: target.to_string(),
+        session_id,
+        command,
+        message: "ChatGPT.app and codex CLI were not found; resume command ready to copy."
+            .to_string(),
+    })
+}
+
+#[cfg(target_os = "macos")]
 #[tauri::command]
 fn open_in_harness(
     harness_kind: String,
     session_id: Option<String>,
     workspace_path: Option<String>,
+    dispatch_preference: Option<String>,
 ) -> Result<OpenInHarnessResult, String> {
     let session_id = session_id
         .map(|s| s.trim().to_string())
@@ -979,64 +1204,26 @@ fn open_in_harness(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     let kind = normalize_open_kind(&harness_kind);
-
-    if let Some(url) = resolve_deep_link_url(kind, session_id.as_deref()) {
-        let output = Command::new("/usr/bin/open")
-            .arg(&url)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| format!("Failed to launch /usr/bin/open: {e}"))?;
-        if output.status.success() {
-            return Ok(OpenInHarnessResult {
-                mode: "app_activated".to_string(),
-                target: kind.to_string(),
-                session_id,
-                command: None,
-                message: format!("Opened deep link for {kind}."),
-            });
-        }
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let detail = if stderr.is_empty() {
-            format!("exit status {}", output.status)
-        } else {
-            stderr
-        };
-        return Err(format!("Failed to open deep link for {kind}: {detail}"));
-    }
-
+    let pref = normalize_dispatch_preference(dispatch_preference.as_deref());
+    let force_cli = pref == "cli_only";
+    let force_app = pref == "app_only";
     let home = user_home_dir_fallback();
 
     match kind {
         "antigravity" => {
             let target = "Antigravity";
-            let candidates = macos_app_bundle_candidates("Antigravity.app", home.as_deref());
-            if let Some(app_path) = find_first_existing_dir(&candidates) {
-                let output = Command::new("/usr/bin/open")
-                    .arg("-a")
-                    .arg(&app_path)
-                    .stdin(Stdio::null())
-                    .output()
-                    .map_err(|e| format!("Failed to launch {target}: {e}"))?;
-                if !output.status.success() {
-                    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                    let detail = if stderr.is_empty() {
-                        format!("exit status {}", output.status)
-                    } else {
-                        stderr
-                    };
-                    return Err(format!("Failed to open {target}: {detail}"));
+            if !force_cli {
+                if let Some(res) =
+                    try_open_macos_app_bundle(target, "Antigravity.app", home.as_deref(), &session_id)?
+                {
+                    return Ok(res);
                 }
-                return Ok(OpenInHarnessResult {
-                    mode: "app_activated".to_string(),
-                    target: target.to_string(),
-                    session_id,
-                    command: None,
-                    message: format!("Activated {target}."),
-                });
             }
 
-            if is_cli_binary_available("agy") {
-                return open_cli_in_macos_terminal(kind, session_id, workspace_path);
+            if !force_app {
+                if let Some(bin) = resolve_cli_binary_for_kind("antigravity") {
+                    return open_cli_in_macos_terminal(kind, Some(bin), session_id, workspace_path);
+                }
             }
 
             let command =
@@ -1071,6 +1258,36 @@ fn open_in_harness(
                 }
                 Ok(())
             })
+        }
+        "chatgpt" => {
+            let mut app_candidates = macos_app_bundle_candidates("ChatGPT.app", home.as_deref());
+            app_candidates.extend(macos_app_bundle_candidates("Codex.app", home.as_deref()));
+            let cli_bin = resolve_cli_binary_for_kind("chatgpt");
+            open_chatgpt_macos_with(
+                &app_candidates,
+                cli_bin,
+                dispatch_preference.as_deref(),
+                session_id,
+                workspace_path,
+                |args| {
+                    let output = Command::new("/usr/bin/open")
+                        .args(args)
+                        .stdin(Stdio::null())
+                        .output()
+                        .map_err(|e| format!("Failed to launch ChatGPT: {e}"))?;
+                    if !output.status.success() {
+                        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                        let detail = if stderr.is_empty() {
+                            format!("exit status {}", output.status)
+                        } else {
+                            stderr
+                        };
+                        return Err(format!("Failed to open ChatGPT: {detail}"));
+                    }
+                    Ok(())
+                },
+                |bin, sid, ws| open_cli_in_macos_terminal(kind, bin, sid, ws),
+            )
         }
         _ => Ok(OpenInHarnessResult {
             mode: "copied_fallback".to_string(),
@@ -1176,6 +1393,9 @@ fn resolve_windows_app_exe(kind: &str) -> Option<PathBuf> {
         "dsh_desktop" => {
             find_windows_uninstall_registry_exe("DeepSeek Harness", &["DeepSeek Harness.exe"])
         }
+        "chatgpt" => {
+            find_windows_uninstall_registry_exe("ChatGPT|Codex", &["ChatGPT.exe", "Codex.exe"])
+        }
         _ => None,
     }
 }
@@ -1186,6 +1406,7 @@ fn open_in_harness(
     harness_kind: String,
     session_id: Option<String>,
     workspace_path: Option<String>,
+    dispatch_preference: Option<String>,
 ) -> Result<OpenInHarnessResult, String> {
     let session_id = session_id
         .map(|s| s.trim().to_string())
@@ -1194,36 +1415,47 @@ fn open_in_harness(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     let kind = normalize_open_kind(&harness_kind);
+    let pref = normalize_dispatch_preference(dispatch_preference.as_deref());
+    let force_cli = pref == "cli_only";
     let _ = resolve_deep_link_url(kind, session_id.as_deref());
 
     match kind {
-        "antigravity" | "dsh_desktop" => {
-            let target = if kind == "antigravity" {
-                "Antigravity"
-            } else {
-                "DeepSeek Harness"
+        "antigravity" | "dsh_desktop" | "chatgpt" => {
+            let target = match kind {
+                "antigravity" => "Antigravity",
+                "chatgpt" => "ChatGPT",
+                _ => "DeepSeek Harness",
             };
-            if let Some(exe_path) = resolve_windows_app_exe(kind) {
-                Command::new(&exe_path)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .map_err(|e| format!("Failed to launch {target}: {e}"))?;
-                return Ok(OpenInHarnessResult {
-                    mode: "app_activated".to_string(),
-                    target: target.to_string(),
-                    session_id,
-                    command: None,
-                    message: format!("Activated {target}."),
-                });
+            if !force_cli {
+                if let Some(exe_path) = resolve_windows_app_exe(kind) {
+                    Command::new(&exe_path)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                        .map_err(|e| format!("Failed to launch {target}: {e}"))?;
+                    return Ok(OpenInHarnessResult {
+                        mode: "app_activated".to_string(),
+                        target: target.to_string(),
+                        session_id,
+                        command: None,
+                        message: format!("Activated {target}."),
+                    });
+                }
             }
 
-            let command =
-                build_cli_resume_command(kind, session_id.as_deref(), workspace_path.as_deref());
-            let message = if kind == "antigravity" && is_cli_binary_available("agy") {
+            let cli_bin = resolve_cli_binary_for_kind(kind);
+            let command = build_cli_resume_command_with_bin(
+                kind,
+                cli_bin.as_deref(),
+                session_id.as_deref(),
+                workspace_path.as_deref(),
+            );
+            let message = if kind == "antigravity" && cli_bin.is_some() {
                 "Antigravity desktop app was not found; agy CLI resume command ready to copy."
                     .to_string()
+            } else if kind == "chatgpt" && cli_bin.is_some() {
+                "Codex CLI resume command ready to copy.".to_string()
             } else {
                 format!("{target} was not found; command or session ID ready to copy.")
             };
@@ -1236,8 +1468,6 @@ fn open_in_harness(
             })
         }
         _ => {
-            let command =
-                build_cli_resume_command(kind, session_id.as_deref(), workspace_path.as_deref());
             let target = if kind.is_empty() {
                 harness_kind.trim().to_string()
             } else {
@@ -1247,7 +1477,7 @@ fn open_in_harness(
                 mode: "copied_fallback".to_string(),
                 target,
                 session_id,
-                command,
+                command: None,
                 message: "CLI resume command or session ID ready to copy.".to_string(),
             })
         }
@@ -1260,6 +1490,7 @@ fn open_in_harness(
     harness_kind: String,
     session_id: Option<String>,
     workspace_path: Option<String>,
+    _dispatch_preference: Option<String>,
 ) -> Result<OpenInHarnessResult, String> {
     let session_id = session_id
         .map(|s| s.trim().to_string())
@@ -1882,6 +2113,10 @@ mod tests {
         assert_eq!(normalize_open_kind("antigravity"), "antigravity");
         assert_eq!(normalize_open_kind(" DSH "), "dsh_desktop");
         assert_eq!(normalize_open_kind("dsh_desktop"), "dsh_desktop");
+        assert_eq!(normalize_open_kind("chatgpt"), "chatgpt");
+        assert_eq!(normalize_open_kind(" ChatGPT "), "chatgpt");
+        assert_eq!(normalize_open_kind("codex"), "chatgpt");
+        assert_eq!(normalize_open_kind(" Codex "), "chatgpt");
         assert_eq!(normalize_open_kind("remote-peer"), "");
         assert_eq!(normalize_open_kind("unknown"), "");
     }
@@ -1903,6 +2138,36 @@ mod tests {
         assert_eq!(
             build_cli_resume_command("antigravity", Some("   "), None),
             Some("agy".to_string())
+        );
+        assert_eq!(
+            build_cli_resume_command("chatgpt", Some("c'id"), None),
+            Some("codex resume 'c'\\''id'".to_string())
+        );
+        assert_eq!(
+            build_cli_resume_command("codex", Some("c'id"), None),
+            Some("codex resume 'c'\\''id'".to_string())
+        );
+        assert_eq!(
+            build_cli_resume_command("chatgpt", Some(""), None),
+            Some("codex".to_string())
+        );
+        assert_eq!(
+            build_cli_resume_command("chatgpt", None, None),
+            Some("codex".to_string())
+        );
+        assert_eq!(
+            build_cli_resume_command_with_bin(
+                "chatgpt",
+                Some(std::path::Path::new(
+                    "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"
+                )),
+                Some("thread-99"),
+                None,
+            ),
+            Some(
+                "'/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex' resume 'thread-99'"
+                    .to_string()
+            )
         );
         assert_eq!(build_cli_resume_command("dsh_desktop", Some("a"), None), None);
         assert_eq!(build_cli_resume_command("dsh_desktop", None, None), None);
@@ -1931,10 +2196,31 @@ mod tests {
         assert!(!agy_str.contains("--model"));
         assert!(!agy_str.contains("--provider"));
 
+        let codex_cmd = build_cli_resume_command_with_bin(
+            "chatgpt",
+            Some(std::path::Path::new(
+                "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
+            )),
+            Some("abc"),
+            Some(dir_str),
+        );
+        assert_eq!(
+            codex_cmd,
+            Some(format!(
+                "cd {} && '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex' resume 'abc'",
+                shell_single_quote(dir_str)
+            ))
+        );
+        let codex_str = codex_cmd.as_deref().unwrap_or("");
+        assert!(!codex_str.contains("--model"));
+        assert!(!codex_str.contains("--provider"));
+
         let missing = dir.join("does_not_exist");
         let agy_missing =
             build_cli_resume_command("antigravity", Some("conv-42"), missing.to_str());
         assert_eq!(agy_missing, Some("agy --resume 'conv-42'".to_string()));
+        let codex_missing = build_cli_resume_command("chatgpt", Some("abc"), missing.to_str());
+        assert_eq!(codex_missing, Some("codex resume 'abc'".to_string()));
         assert_eq!(
             build_cli_resume_command("dsh_desktop", Some("sess-42"), Some(dir_str)),
             None
@@ -2203,6 +2489,62 @@ mod tests {
     }
 
     #[test]
+    fn cli_binary_search_dirs_prioritizes_chatgpt_app_codex_cli() {
+        let tmp = std::env::temp_dir().join(format!(
+            "flock_chatgpt_cli_dirs_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let path_bin = tmp.join("custom-path-bin");
+        let user_codex_bin_dir = tmp
+            .join("Applications")
+            .join("ChatGPT.app")
+            .join("Contents")
+            .join("Resources")
+            .join("codex-cli")
+            .join("bin");
+        std::fs::create_dir_all(&path_bin).expect("create fake PATH bin");
+        std::fs::create_dir_all(&user_codex_bin_dir).expect("create fake ChatGPT.app codex-cli bin");
+
+        let dirs = cli_binary_search_dirs(
+            false,
+            Some(path_bin.as_os_str()),
+            Some(&tmp),
+            None,
+        );
+        let sys_idx = dirs
+            .iter()
+            .position(|d| {
+                d == std::path::Path::new(
+                    "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin",
+                )
+            })
+            .expect("system ChatGPT.app codex-cli bin should be present");
+        let user_idx = dirs
+            .iter()
+            .position(|d| d == &user_codex_bin_dir)
+            .expect("user ChatGPT.app codex-cli bin should be present");
+        let path_idx = dirs
+            .iter()
+            .position(|d| d == &path_bin)
+            .expect("PATH bin should be present");
+        assert!(sys_idx < user_idx);
+        assert!(user_idx < path_idx);
+
+        let user_codex = user_codex_bin_dir.join("codex");
+        let path_codex = path_bin.join("codex");
+        std::fs::write(&user_codex, b"#!/bin/sh\n").expect("write fake user ChatGPT codex");
+        std::fs::write(&path_codex, b"#!/bin/sh\n").expect("write fake PATH codex");
+        let user_only_dirs = vec![user_codex_bin_dir.clone(), path_bin.clone()];
+        assert_eq!(
+            find_cli_binary_in_dirs("codex", &user_only_dirs, false),
+            Some(user_codex)
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn resolve_home_and_expand_tilde_support_windows_and_unix() {
         assert_eq!(
             resolve_home_dir(
@@ -2307,7 +2649,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dir");
 
-        let icons = resolve_windows_app_icons(&dir, &["antigravity", "dsh"]);
+        let icons = resolve_windows_app_icons(&dir, &["antigravity", "dsh", "chatgpt"]);
         for url in icons.values() {
             assert!(
                 url.starts_with("data:image/png;base64,"),
@@ -2321,5 +2663,151 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chatgpt_macos_open_supports_deep_link_app_fallback_and_cli_override() {
+        let tmp = std::env::temp_dir().join(format!(
+            "flock_chatgpt_open_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let chatgpt_app = tmp.join("Applications").join("ChatGPT.app");
+        let missing_app = tmp.join("Applications").join("MissingChatGPT.app");
+        std::fs::create_dir_all(&chatgpt_app).expect("create fake ChatGPT.app");
+        let fake_cli = tmp.join("codex");
+        std::fs::write(&fake_cli, b"#!/bin/sh\n").expect("create fake codex cli");
+
+        assert_eq!(
+            resolve_deep_link_url("chatgpt", Some("thread-123")),
+            Some("codex://threads/thread-123".to_string())
+        );
+        assert_eq!(
+            resolve_deep_link_url("codex", Some("thread-123")),
+            Some("codex://threads/thread-123".to_string())
+        );
+        assert_eq!(resolve_deep_link_url("chatgpt", None), None);
+        assert_eq!(resolve_deep_link_url("antigravity", Some("conv-1")), None);
+
+        // 1. app_first + ChatGPT.app + session_id => opens codex://threads/<id>
+        let mut seen_open: Vec<Vec<String>> = Vec::new();
+        let res_dl = open_chatgpt_macos_with(
+            std::slice::from_ref(&chatgpt_app),
+            Some(fake_cli.clone()),
+            Some("app_first"),
+            Some("thread-123".to_string()),
+            None,
+            |args| {
+                seen_open.push(args.iter().map(|a| a.to_string_lossy().into_owned()).collect());
+                Ok(())
+            },
+            |_, _, _| unreachable!("should not invoke terminal when deep link succeeds"),
+        )
+        .expect("deep link launch should succeed");
+        assert_eq!(res_dl.mode, "app_activated");
+        assert_eq!(res_dl.target, "ChatGPT");
+        assert_eq!(
+            seen_open,
+            vec![vec!["codex://threads/thread-123".to_string()]]
+        );
+
+        // 2. app_first + ChatGPT.app + deep link fails => falls back to `open -a <ChatGPT.app>`
+        let mut seen_fallback_app: Vec<Vec<String>> = Vec::new();
+        let res_app = open_chatgpt_macos_with(
+            std::slice::from_ref(&chatgpt_app),
+            Some(fake_cli.clone()),
+            None,
+            Some("thread-123".to_string()),
+            None,
+            |args| {
+                let row: Vec<String> =
+                    args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+                let is_dl = row.first().map(|s| s.starts_with("codex://")).unwrap_or(false);
+                seen_fallback_app.push(row);
+                if is_dl {
+                    Err("no handler".to_string())
+                } else {
+                    Ok(())
+                }
+            },
+            |_, _, _| unreachable!("should not invoke terminal when app bundle succeeds"),
+        )
+        .expect("app bundle fallback should succeed");
+        assert_eq!(res_app.mode, "app_activated");
+        assert_eq!(
+            seen_fallback_app,
+            vec![
+                vec!["codex://threads/thread-123".to_string()],
+                vec![
+                    "-a".to_string(),
+                    chatgpt_app.to_string_lossy().into_owned()
+                ],
+            ]
+        );
+
+        // 3. cli_only bypasses ChatGPT.app and opens Terminal with resolved codex bin
+        let res_cli = open_chatgpt_macos_with(
+            std::slice::from_ref(&chatgpt_app),
+            Some(fake_cli.clone()),
+            Some("cli_only"),
+            Some("thread-123".to_string()),
+            None,
+            |_| unreachable!("cli_only must not open GUI app"),
+            |bin, sid, _| {
+                Ok(OpenInHarnessResult {
+                    mode: "terminal_session".to_string(),
+                    target: "Terminal".to_string(),
+                    session_id: sid,
+                    command: bin.map(|p| p.to_string_lossy().into_owned()),
+                    message: "ok".to_string(),
+                })
+            },
+        )
+        .expect("cli_only should launch terminal");
+        assert_eq!(res_cli.mode, "terminal_session");
+        assert_eq!(
+            res_cli.command.as_deref(),
+            Some(fake_cli.to_string_lossy().as_ref())
+        );
+
+        // 4. app_first + missing ChatGPT.app => falls back to terminal
+        let res_no_app = open_chatgpt_macos_with(
+            std::slice::from_ref(&missing_app),
+            Some(fake_cli),
+            Some("app_first"),
+            Some("thread-123".to_string()),
+            None,
+            |_| unreachable!("missing app should not call open"),
+            |bin, sid, _| {
+                Ok(OpenInHarnessResult {
+                    mode: "terminal_session".to_string(),
+                    target: "Terminal".to_string(),
+                    session_id: sid,
+                    command: bin.map(|p| p.to_string_lossy().into_owned()),
+                    message: "ok".to_string(),
+                })
+            },
+        )
+        .expect("missing app should fall back to terminal");
+        assert_eq!(res_no_app.mode, "terminal_session");
+
+        // 5. app_only + missing ChatGPT.app => copied_fallback (does NOT fall back to terminal)
+        let res_app_only = open_chatgpt_macos_with(
+            &[missing_app],
+            Some(tmp.join("codex")),
+            Some("app_only"),
+            Some("thread-123".to_string()),
+            None,
+            |_| unreachable!("missing app should not call open"),
+            |_, _, _| unreachable!("app_only must not fall back to terminal"),
+        )
+        .expect("app_only missing app should return copied_fallback");
+        assert_eq!(res_app_only.mode, "copied_fallback");
+        assert_eq!(
+            res_app_only.command.as_deref(),
+            Some("codex resume 'thread-123'")
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
