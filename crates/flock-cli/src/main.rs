@@ -1132,7 +1132,7 @@ async fn run_service(
     let plist_path = launchd_plist_path();
     match action {
         ServiceAction::Install => {
-            let exe = std::env::current_exe()?.canonicalize()?;
+            let exe = resolve_launchd_executable()?;
             let log_dir = logs_dir();
             std::fs::create_dir_all(&log_dir)?;
             let launchd_log = log_dir.join("launchd.log");
@@ -1308,6 +1308,20 @@ fn xml_escape(s: &str) -> String {
         .replace('\'', "&apos;")
 }
 
+const LAUNCHD_ASSOC_BUNDLE_ID: &str = "ai.flock.desktop";
+
+fn resolve_launchd_executable() -> Result<PathBuf> {
+    let current = std::env::current_exe()?.canonicalize()?;
+    let app_bundled = Path::new("/Applications/Flock.app/Contents/MacOS/flock");
+    if app_bundled.is_file() {
+        if let Ok(canon) = app_bundled.canonicalize() {
+            return Ok(canon);
+        }
+        return Ok(app_bundled.to_path_buf());
+    }
+    Ok(current)
+}
+
 fn build_launchd_plist(
     exe_path: &Path,
     launchd_log_path: &Path,
@@ -1336,6 +1350,10 @@ fn build_launchd_plist(
 <dict>
     <key>Label</key>
     <string>{LAUNCHD_LABEL}</string>
+    <key>AssociatedBundleIdentifiers</key>
+    <array>
+        <string>{LAUNCHD_ASSOC_BUNDLE_ID}</string>
+    </array>
     <key>ProgramArguments</key>
     <array>
         <string>{exe_str}</string>
@@ -1943,6 +1961,8 @@ mod tests {
             Some(Path::new("/Users/dev/.config/flock")),
         );
         assert!(plist.contains("<string>ai.flock.daemon</string>"));
+        assert!(plist.contains("<key>AssociatedBundleIdentifiers</key>"));
+        assert!(plist.contains("<string>ai.flock.desktop</string>"));
         assert!(plist.contains("<key>KeepAlive</key>\n    <true/>"));
         assert!(plist.contains("<key>RunAtLoad</key>\n    <true/>"));
         assert!(plist.contains("/Applications/Flock.app/Contents/MacOS/flock"));
