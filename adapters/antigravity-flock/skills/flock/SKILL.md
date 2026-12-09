@@ -1,15 +1,15 @@
 ---
 name: flock
 description: >-
-  Coordinate with peer AI harnesses (DSH Desktop and Antigravity) through
-  Flock: discover peers, workspaces, and sessions via MCP, invoke peers with
-  Existing or New session strategies, and wait asynchronously for replies using
-  Flock's native background MCP tool.
+  Coordinate with peer AI harnesses (DSH Desktop, ChatGPT / Codex CLI, and Antigravity)
+  through Flock: discover peers, workspaces, and sessions via MCP, invoke peers
+  with Existing or New session strategies, and wait asynchronously for replies
+  using Flock's native background MCP tool.
 ---
 
 # Flock Cross-Harness Protocol
 
-Use this workflow whenever discovering peer workspaces/sessions, sending a message to another harness (`dsh`, or any registered peer) via Flock, or waiting for replies back in the current Antigravity conversation.
+Use this workflow whenever discovering peer workspaces/sessions, sending a message to another harness (`dsh`, `chatgpt`, or any registered peer) via Flock, or waiting for replies back in the current Antigravity conversation.
 
 > **Zero-Interference Rule**: Flock manages communication only. Never request or pass model, provider, preset, proxy, or API key overrides when calling peer harnesses — each harness runs with its own configured defaults.
 
@@ -21,10 +21,10 @@ You do **not** need to register your conversation manually before collaborating.
 
 ## Step 1: Discover Peers, Workspaces, and Target Sessions
 
-1. Call `flock_roster` to verify `global_paused` is `false` and check which peer harnesses (`dsh`, `antigravity`, or custom peers) are `online` along with their permissions (`can_be_called`, `allow_new_session`, `allow_reuse_session`).
-2. Call `flock_list_sessions` with the target `peer_id` (`"dsh"` or `"antigravity"`), optionally filtering by `workspace_path`, `query`, `run_state`, and `limit` (default 25, max 200).
-   - Desktop peers (`dsh`, `antigravity`) return live sessions and their workspaces.
-3. Use `flock_sessiongraph` for deeper cross-harness history across all 3 sources: `dsh`, `antigravity`, and `flock_rooms` (Chinese bigram + BM25 search). Supported `operation` values: `search` (default), `session`, `event`, `trace`, `timeline`, `workspaces`, `status`, `touched`, `index`.
+1. Call `flock_roster` to verify `global_paused` is `false` and check which peer harnesses (`dsh`, `chatgpt`, `antigravity`, or custom peers) are `online` along with their permissions (`can_be_called`, `allow_new_session`, `allow_reuse_session`).
+2. Call `flock_list_sessions` with the target `peer_id` (`"dsh"`, `"chatgpt"`, or `"antigravity"`), optionally filtering by `workspace_path`, `query`, `run_state`, and `limit` (default 25, max 200).
+   - Desktop and CLI peers (`dsh`, `chatgpt`, `antigravity`) return live and recent historical sessions and their workspaces.
+3. Use `flock_sessiongraph` for deeper cross-harness history across all 4 sources: `dsh`, `antigravity`, `chatgpt`, and `flock_rooms` (Chinese bigram + BM25 search). Supported `operation` values: `search` (default), `session`, `event`, `trace`, `timeline`, `workspaces`, `status`, `touched`, `index`.
 4. Choose `session_strategy` for each target in `targets`:
    - `{"kind": "existing", "session_id": "<id>"}` — continue an existing session matching the workspace/topic.
    - `{"kind": "new", "title": "...", "cwd": "/abs/workspace/path"}` — start a fresh session in the target workspace when starting an unrelated task or when no matching session exists.
@@ -36,7 +36,7 @@ Call `flock_send`:
 
 - `from_peer`: `"antigravity"`
 - `from_session`: current conversation ID (from `$ANTIGRAVITY_CONVERSATION_ID` or hook context; omit to let `flockd` auto-detect)
-- `targets`: array of `{ "peer_id": "dsh" | "antigravity" | "human", "session_strategy": ... }`
+- `targets`: array of `{ "peer_id": "dsh" | "chatgpt" | "antigravity" | "human", "session_strategy": ... }`
 - `content`: clear, self-contained request or response
 - `room_id` / `reply_to`: preserve when continuing an existing room thread
 - `room_title`: concise, descriptive title when creating a new room or replacing a placeholder `Room ...` title

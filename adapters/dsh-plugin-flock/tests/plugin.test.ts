@@ -1921,12 +1921,12 @@ test('resolves FLOCK_ADDR fallback and custom peerId WS path with proper precede
   }
 })
 
-test('flock_sessiongraph tool description and source schema list all 3 sources', () => {
+test('flock_sessiongraph tool description and source schema list all 4 sources', () => {
   const tools = createFlockToolDefinitions({ httpUrl: 'http://127.0.0.1:47200' })
   const sgTool = tools.find((t) => t.name === 'flock_sessiongraph')!
   assert.ok(sgTool)
 
-  const expectedSources = ['dsh', 'antigravity', 'flock_rooms']
+  const expectedSources = ['dsh', 'antigravity', 'chatgpt', 'flock_rooms']
   const sourceProp = sgTool.parameters.properties.source as {
     description: string
     enum?: string[]

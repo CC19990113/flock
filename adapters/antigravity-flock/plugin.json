@@ -6,8 +6,8 @@
   "description": "Connect Antigravity to peer AI coding harnesses via Flock for autonomous multi-harness collaboration.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "Check the Flock roster and see whether @dsh and its sessions are online",
-    "Discover recent sessions in this workspace and ask @dsh to review the changes and reply back here",
-    "Search cross-harness history via Flock SessionGraph and coordinate a follow-up task with @dsh"
+    "Check the Flock roster and see whether @dsh, @chatgpt, and their sessions are online",
+    "Discover recent sessions in this workspace and ask @dsh or @chatgpt to review the changes and reply back here",
+    "Search cross-harness history via Flock SessionGraph and coordinate a follow-up task with @dsh or @chatgpt"
   ]
 }
