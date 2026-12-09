@@ -105,7 +105,7 @@ export class FlockWsClient {
     constructor(options = {}) {
         this.#peerId = options.peerId?.trim() || DEFAULT_PEER_ID;
         this.#url = resolveFlockWsUrl(options.url, this.#peerId);
-        this.#adapterVersion = options.adapterVersion ?? '0.2.0';
+        this.#adapterVersion = options.adapterVersion ?? '0.2.1';
         this.#capabilities = options.capabilities ?? ['coding', 'workspace', 'sessions', 'tools'];
         this.#authTokenOverride = options.authToken;
         this.#initialBackoffMs = Math.max(50, options.initialBackoffMs ?? 500);
