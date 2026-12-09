@@ -49,6 +49,19 @@ fn detect_descriptor_with_processes(
     match desc.integration {
         HarnessIntegrationKind::AntigravityPlugin => detect_antigravity(paths, desc, processes),
         HarnessIntegrationKind::DshDesktopCordis => detect_dsh_desktop(paths, desc, processes),
+        HarnessIntegrationKind::ExternalAdapter => HarnessDetection {
+            id: desc.id.to_string(),
+            name: desc.name.to_string(),
+            installed: false,
+            applied: false,
+            running: false,
+            running_gui: false,
+            running_cli: false,
+            supports_gui: desc.supports_gui,
+            supports_cli: desc.supports_cli,
+            details: "external adapter not registered".to_string(),
+            phase2: false,
+        },
     }
 }
 
@@ -392,7 +405,7 @@ fn classify_running_modes(processes: &[ProcessEntry], target: HarnessTarget) -> 
                     gui = true;
                 }
             }
-            HarnessTarget::All => {}
+            HarnessTarget::All | HarnessTarget::ChatGpt => {}
         }
 
         // macOS / Unix CLI terminal process matching.
@@ -401,7 +414,7 @@ fn classify_running_modes(processes: &[ProcessEntry], target: HarnessTarget) -> 
             HarnessTarget::DshDesktop => {
                 matches_cli_process(args, &["dsh"], &["/dsh/cli.js", "/dsh-cli/cli.js"])
             }
-            HarnessTarget::All => false,
+            HarnessTarget::All | HarnessTarget::ChatGpt => false,
         };
         if is_cli {
             cli = true;

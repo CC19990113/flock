@@ -59,6 +59,10 @@ pub(crate) fn apply_descriptor(
         HarnessIntegrationKind::DshDesktopCordis => {
             apply_dsh_desktop(paths, dry_run, shared_backup)
         }
+        HarnessIntegrationKind::ExternalAdapter => Err(FlockError::InvalidRequest(format!(
+            "harness `{}` requires its external installer adapter to be registered",
+            desc.id
+        ))),
     }
 }
 
@@ -75,6 +79,10 @@ pub(crate) fn rollback_descriptor(
         HarnessIntegrationKind::DshDesktopCordis => {
             rollback_dsh_desktop(paths, dry_run, shared_backup)
         }
+        HarnessIntegrationKind::ExternalAdapter => Err(FlockError::InvalidRequest(format!(
+            "harness `{}` requires its external installer adapter to be registered",
+            desc.id
+        ))),
     }
 }
 

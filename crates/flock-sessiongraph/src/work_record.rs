@@ -283,19 +283,31 @@ fn locate_source_log_with_scanners(
         return None;
     }
 
-    // 1. Check SessionGraph SQLite index first.
+    // 1. Check SessionGraph SQLite index first (any file-backed source, respecting source_hint).
     if let Ok(conn) = open_index(&config.index_path) {
-        let row: Option<(String, String)> = conn
-            .query_row(
+        let row: Option<(String, String)> = if let Some(hint) = source_hint {
+            conn.query_row(
                 "SELECT source, source_path FROM session
-                 WHERE id = ?1 AND source IN ('dsh', 'antigravity')
+                 WHERE id = ?1 AND source = ?2
+                 LIMIT 1",
+                params![session_id, hint],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .ok()
+            .flatten()
+        } else {
+            conn.query_row(
+                "SELECT source, source_path FROM session
+                 WHERE id = ?1 AND source != 'flock_rooms'
                  LIMIT 1",
                 params![session_id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
             .ok()
-            .flatten();
+            .flatten()
+        };
         if let Some((source, source_path)) = row {
             if !source_path.starts_with(write::LIVE_SOURCE_PREFIX) {
                 let p = PathBuf::from(&source_path);
@@ -991,6 +1003,101 @@ mod tests {
         assert_eq!(
             res.steps[0].text.as_deref(),
             Some("from custom antigravity scanner")
+        );
+
+        // Also verify indexed non-builtin pluggable source (e.g. "chatgpt") resolves via SQLite index
+        let chatgpt_log = tmp.path().join("codex-rollout.jsonl");
+        fs::write(&chatgpt_log, "codex payload").unwrap();
+
+        struct IndexedChatGptScanner {
+            log_path: PathBuf,
+        }
+
+        impl SessionSourceScanner for IndexedChatGptScanner {
+            fn source_id(&self) -> &'static str {
+                "chatgpt"
+            }
+
+            fn scan(&self, _config: &SessionGraphConfig) -> Vec<crate::DiscoveredSession> {
+                vec![crate::DiscoveredSession {
+                    source: "chatgpt",
+                    source_path: self.log_path.display().to_string(),
+                    session_dir: self.log_path.parent().unwrap().to_path_buf(),
+                    file_path: self.log_path.clone(),
+                    workspace_fallback: "/tmp/ws".to_owned(),
+                    id_fallback: "chatgpt-sess-1".to_owned(),
+                    mtime: 100,
+                    size: 13,
+                    payload: crate::DiscoveredPayload::Preparsed(crate::ParsedSession {
+                        id: "chatgpt-sess-1".to_owned(),
+                        cwd: "/tmp/ws".to_owned(),
+                        title: Some("ChatGPT session".to_owned()),
+                        created_at: 100,
+                        last_at: 100,
+                        parent_session: None,
+                        origin: Some("chatgpt".to_owned()),
+                        agent_preset: None,
+                        turns: 1,
+                        entries: Vec::new(),
+                    }),
+                }]
+            }
+
+            fn parse(
+                &self,
+                _discovered: &crate::DiscoveredSession,
+                _limits: &crate::ParseLimits,
+            ) -> Result<crate::ParsedSession, String> {
+                Err("unused".to_owned())
+            }
+
+            fn extract_work_record(
+                &self,
+                source_path: &Path,
+                req: &WorkRecordRequest,
+            ) -> crate::Result<Option<WorkRecordResult>> {
+                assert_eq!(source_path, self.log_path);
+                Ok(Some(WorkRecordResult {
+                    available: true,
+                    source: Some("chatgpt".to_owned()),
+                    session_id: Some(req.session_id.clone()),
+                    turn: Some(1),
+                    steps: vec![WorkRecordStep {
+                        seq: 1,
+                        time: 100,
+                        kind: WorkStepKind::Thinking,
+                        text: Some("from indexed chatgpt scanner".to_owned()),
+                        call_id: None,
+                        tool_name: None,
+                        tool_input: None,
+                        tool_output: None,
+                        is_error: None,
+                    }],
+                    note: None,
+                }))
+            }
+        }
+
+        let chatgpt_cfg = SessionGraphConfig::isolated(tmp.path().join("sg-chatgpt.db"));
+        let chatgpt_engine = SessionGraphEngine::with_scanners(
+            chatgpt_cfg,
+            vec![Box::new(IndexedChatGptScanner {
+                log_path: chatgpt_log,
+            })],
+        );
+        chatgpt_engine.index(crate::IndexRequest::default()).unwrap();
+        let chatgpt_res = chatgpt_engine.read_work_record(&WorkRecordRequest {
+            source: None,
+            session_id: "chatgpt-sess-1".to_owned(),
+            target_time_ms: None,
+            message_content: None,
+            max_steps: None,
+        });
+        assert!(chatgpt_res.available);
+        assert_eq!(chatgpt_res.source.as_deref(), Some("chatgpt"));
+        assert_eq!(
+            chatgpt_res.steps[0].text.as_deref(),
+            Some("from indexed chatgpt scanner")
         );
     }
 }

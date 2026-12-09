@@ -74,14 +74,21 @@ pub(crate) fn doctor_global_suffix_checks(
     let mut checks = Vec::new();
     match load_stash(paths) {
         Ok(stash) => {
+            let adapter_keys: Vec<&str> = stash.adapters.keys().map(String::as_str).collect();
+            let adapters_summary = if adapter_keys.is_empty() {
+                "none".to_string()
+            } else {
+                adapter_keys.join(",")
+            };
             checks.push(DoctorCheck {
                 name: "stash_state".to_string(),
                 ok: true,
                 message: format!(
-                    "stash.json v{} valid (antigravity={}, dsh_desktop={})",
+                    "stash.json v{} valid (antigravity={}, dsh_desktop={}, adapters=[{}])",
                     stash.version,
                     stash.antigravity.is_some(),
-                    stash.dsh_desktop.is_some()
+                    stash.dsh_desktop.is_some(),
+                    adapters_summary
                 ),
                 target: None,
             });
@@ -304,5 +311,6 @@ pub(crate) fn doctor_descriptor(
             }
             (checks, false)
         }
+        HarnessIntegrationKind::ExternalAdapter => (Vec::new(), false),
     }
 }

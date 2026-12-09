@@ -32,6 +32,14 @@ pub enum HarnessKind {
     Antigravity,
     #[serde(alias = "DshDesktop", alias = "dsh")]
     DshDesktop,
+    #[serde(
+        rename = "chatgpt",
+        alias = "ChatGpt",
+        alias = "ChatGPT",
+        alias = "codex",
+        alias = "Codex"
+    )]
+    ChatGpt,
     #[serde(alias = "Remote")]
     Remote,
 }
@@ -41,6 +49,7 @@ impl fmt::Display for HarnessKind {
         let s = match self {
             Self::Antigravity => "antigravity",
             Self::DshDesktop => "dsh_desktop",
+            Self::ChatGpt => "chatgpt",
             Self::Remote => "remote",
         };
         f.write_str(s)
@@ -159,6 +168,20 @@ pub fn default_peers() -> Vec<PeerProfile> {
                 "tools".to_string(),
             ],
             description: "DeepSeek Harness Desktop agent peer".to_string(),
+            endpoint: PeerEndpoint::Local,
+            permissions: PeerPermissions::default(),
+        },
+        PeerProfile {
+            id: "chatgpt".to_string(),
+            display_name: "ChatGPT".to_string(),
+            harness_kind: HarnessKind::ChatGpt,
+            capabilities: vec![
+                "coding".to_string(),
+                "terminal".to_string(),
+                "workspace".to_string(),
+                "sessions".to_string(),
+            ],
+            description: "ChatGPT (Codex CLI) agent peer".to_string(),
             endpoint: PeerEndpoint::Local,
             permissions: PeerPermissions::default(),
         },
@@ -455,6 +478,14 @@ pub enum HarnessTarget {
     Antigravity,
     #[serde(alias = "DshDesktop", alias = "dsh")]
     DshDesktop,
+    #[serde(
+        rename = "chatgpt",
+        alias = "ChatGpt",
+        alias = "ChatGPT",
+        alias = "codex",
+        alias = "Codex"
+    )]
+    ChatGpt,
 }
 
 impl fmt::Display for HarnessTarget {
@@ -463,6 +494,7 @@ impl fmt::Display for HarnessTarget {
             Self::All => f.write_str("all"),
             Self::Antigravity => f.write_str("antigravity"),
             Self::DshDesktop => f.write_str("dsh_desktop"),
+            Self::ChatGpt => f.write_str("chatgpt"),
         }
     }
 }
@@ -652,6 +684,23 @@ mod tests {
             serde_json::from_str::<HarnessTarget>("\"dsh_desktop\"").unwrap(),
             HarnessTarget::DshDesktop
         );
-        assert_eq!(default_peers().len(), 2);
+        for alias in ["\"chatgpt\"", "\"ChatGPT\"", "\"codex\"", "\"Codex\""] {
+            assert_eq!(
+                serde_json::from_str::<HarnessTarget>(alias).unwrap(),
+                HarnessTarget::ChatGpt
+            );
+            assert_eq!(
+                serde_json::from_str::<HarnessKind>(alias).unwrap(),
+                HarnessKind::ChatGpt
+            );
+        }
+        assert_eq!(serde_json::to_string(&HarnessTarget::ChatGpt).unwrap(), "\"chatgpt\"");
+        assert_eq!(serde_json::to_string(&HarnessKind::ChatGpt).unwrap(), "\"chatgpt\"");
+        let peers = default_peers();
+        assert_eq!(peers.len(), 3);
+        let chatgpt = peers.iter().find(|p| p.id == "chatgpt").unwrap();
+        assert_eq!(chatgpt.display_name, "ChatGPT");
+        assert_eq!(chatgpt.harness_kind, HarnessKind::ChatGpt);
+        assert_eq!(chatgpt.permissions.dispatch_preference, DispatchPreference::AppFirst);
     }
 }

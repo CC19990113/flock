@@ -173,6 +173,14 @@ pub fn gemini_home() -> PathBuf {
     user_home_dir().join(".gemini")
 }
 
+/// Returns `$CODEX_HOME` or `~/.codex`.
+pub fn codex_home() -> PathBuf {
+    if let Some(val) = std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(val);
+    }
+    user_home_dir().join(".codex")
+}
+
 fn lexical_normalize_path(path: &Path) -> PathBuf {
     use std::path::Component;
     let mut out = PathBuf::new();

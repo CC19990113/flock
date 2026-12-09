@@ -8,6 +8,8 @@ pub enum HarnessIntegrationKind {
     AntigravityPlugin,
     /// DeepSeek Harness Desktop symlink + fenced `cordis.patch.yml` block.
     DshDesktopCordis,
+    /// External/pluggable adapter crate integration (e.g. `flock-adapter-codex`).
+    ExternalAdapter,
 }
 
 /// Static declarative metadata for a supported Flock harness.

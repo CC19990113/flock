@@ -1382,7 +1382,7 @@ fn peer_validation_enforces_supported_asset_peers_strictly() {
     let updated_mcp = set_mcp_peers(
         &sb.paths,
         "demo-mcp",
-        ["antigravity", "dsh"]
+        ["antigravity", "dsh", "chatgpt"]
             .into_iter()
             .map(str::to_string)
             .collect(),
@@ -1390,7 +1390,7 @@ fn peer_validation_enforces_supported_asset_peers_strictly() {
     .unwrap();
     assert_eq!(
         updated_mcp.enabled_peers,
-        ["antigravity".to_string(), "dsh".to_string()]
+        ["antigravity".to_string(), "chatgpt".to_string(), "dsh".to_string()]
             .into_iter()
             .collect()
     );
@@ -1398,12 +1398,17 @@ fn peer_validation_enforces_supported_asset_peers_strictly() {
     let updated_skill = set_skill_peers(
         &sb.paths,
         "demo-skill",
-        ["antigravity"].into_iter().map(str::to_string).collect(),
+        ["antigravity", "chatgpt"]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
     )
     .unwrap();
     assert_eq!(
         updated_skill.enabled_peers,
-        ["antigravity".to_string()].into_iter().collect()
+        ["antigravity".to_string(), "chatgpt".to_string()]
+            .into_iter()
+            .collect()
     );
 
     // Unsupported peers fail validation cleanly
