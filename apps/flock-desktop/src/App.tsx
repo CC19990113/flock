@@ -1472,6 +1472,7 @@ export const App: React.FC = () => {
                 peerAvatars={peerAvatars}
                 onHarnessesUpdated={setHarnesses}
                 onSavePeer={handleSavePeer}
+                onOpenWizard={handleOpenWizard}
               />
             )}
 
@@ -1494,9 +1495,7 @@ export const App: React.FC = () => {
               />
             )}
 
-            {activeTab === "settings" && (
-              <SettingsView online={online} onOpenWizard={handleOpenWizard} />
-            )}
+            {activeTab === "settings" && <SettingsView />}
           </div>
         </main>
       </div>

@@ -1,12 +1,10 @@
 import React from "react";
 import {
   Check,
-  Database,
   Globe,
   Palette,
   RotateCcw,
   ShieldCheck,
-  SlidersHorizontal,
   Type,
 } from "lucide-react";
 import { usePreferences } from "../PreferencesContext";
@@ -169,15 +167,7 @@ const ThemePreviewThumbnail: React.FC<{ mode: ThemeMode }> = ({ mode }) => {
   );
 };
 
-interface SettingsViewProps {
-  onOpenWizard?: () => void;
-  online?: boolean;
-}
-
-export const SettingsView: React.FC<SettingsViewProps> = ({
-  onOpenWizard,
-  online = true,
-}) => {
+export const SettingsView: React.FC = () => {
   const {
     preferences,
     resolvedTheme,
@@ -467,30 +457,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             })}
           </div>
         </section>
-
-        {/* Section 4: SessionGraph Sync Sources */}
-        {onOpenWizard && (
-          <section className="card settings-footer-bar">
-            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-              <Database size={17} style={{ color: "var(--accent)", flexShrink: 0 }} />
-              <div>
-                <div style={{ fontWeight: 600 }}>{t.settings.sessiongraphTitle}</div>
-                <div style={{ fontSize: "var(--text-sm)", color: "var(--text-muted)" }}>
-                  {t.settings.sessiongraphDesc}
-                </div>
-              </div>
-            </div>
-            <button
-              type="button"
-              className="btn btn-sm"
-              disabled={!online}
-              onClick={onOpenWizard}
-            >
-              <SlidersHorizontal size={13} />
-              {t.settings.setupSourcesBtn}
-            </button>
-          </section>
-        )}
 
         {/* Footer: Zero-Interference & Reset */}
         <section className="card settings-footer-bar">

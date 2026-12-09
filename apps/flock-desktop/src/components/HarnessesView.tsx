@@ -3,10 +3,12 @@ import {
   AlertCircle,
   AppWindow,
   CheckCircle2,
+  Database,
   Eye,
   Play,
   RefreshCw,
   RotateCcw,
+  SlidersHorizontal,
   Stethoscope,
   Terminal,
 } from "lucide-react";
@@ -40,6 +42,7 @@ interface HarnessesViewProps {
   peerAvatars?: Record<string, string>;
   onHarnessesUpdated?: (list: HarnessDetection[]) => void;
   onSavePeer?: (peer: PeerProfile) => Promise<void>;
+  onOpenWizard?: () => void;
 }
 
 function parseHarnessDetails(
@@ -103,6 +106,7 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
   peerAvatars,
   onHarnessesUpdated,
   onSavePeer,
+  onOpenWizard,
 }) => {
   const { preferences, t } = usePreferences();
   const uiStyle = preferences.uiStyle;
@@ -670,6 +674,30 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
             );
           })}
         </div>
+      )}
+
+      {/* SessionGraph Sync Sources */}
+      {onOpenWizard && (
+        <section className="card settings-footer-bar">
+          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+            <Database size={17} style={{ color: "var(--accent)", flexShrink: 0 }} />
+            <div>
+              <div style={{ fontWeight: 600 }}>{t.settings.sessiongraphTitle}</div>
+              <div style={{ fontSize: "var(--text-sm)", color: "var(--text-muted)" }}>
+                {t.settings.sessiongraphDesc}
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={!online}
+            onClick={onOpenWizard}
+          >
+            <SlidersHorizontal size={13} />
+            {t.settings.setupSourcesBtn}
+          </button>
+        </section>
       )}
 
       {/* Doctor Report */}
