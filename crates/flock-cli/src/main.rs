@@ -4,6 +4,7 @@ use flock_adapter_antigravity::{
     AntigravityHookLsEnv, AntigravityHookPayload, AntigravityHookRequest, AntigravityHookResponse,
     AntigravityInstallerAdapter, RegisterAntigravityEnvRequest, WaitInboxResponse,
 };
+use flock_adapter_claude::ClaudeInstallerAdapter;
 use flock_adapter_codex::CodexInstallerAdapter;
 use flock_adapter_dsh::DshInstallerAdapter;
 use flock_core::{
@@ -50,6 +51,14 @@ enum CliTarget {
     DshDesktop,
     #[value(name = "chatgpt", alias = "codex")]
     ChatGpt,
+    #[value(
+        name = "claude",
+        alias = "claude-code",
+        alias = "claude_code",
+        alias = "claude-desktop",
+        alias = "claude_desktop"
+    )]
+    Claude,
 }
 
 impl From<CliTarget> for HarnessTarget {
@@ -59,6 +68,7 @@ impl From<CliTarget> for HarnessTarget {
             CliTarget::Antigravity => HarnessTarget::Antigravity,
             CliTarget::DshDesktop => HarnessTarget::DshDesktop,
             CliTarget::ChatGpt => HarnessTarget::ChatGpt,
+            CliTarget::Claude => HarnessTarget::Claude,
         }
     }
 }
@@ -82,7 +92,7 @@ enum Commands {
     Detect,
     /// Install/apply Flock adapter wiring for harnesses (Zero-Interference guarded)
     Apply {
-        /// Target harness (all, antigravity, dsh/dsh-desktop, chatgpt/codex)
+        /// Target harness (all, antigravity, dsh/dsh-desktop, chatgpt/codex, claude)
         #[arg(value_enum, default_value_t = CliTarget::All)]
         target: CliTarget,
         #[arg(long)]
@@ -90,7 +100,7 @@ enum Commands {
     },
     /// Roll back Flock adapter wiring from backups
     Rollback {
-        /// Target harness (all, antigravity, dsh/dsh-desktop, chatgpt/codex)
+        /// Target harness (all, antigravity, dsh/dsh-desktop, chatgpt/codex, claude)
         #[arg(value_enum, default_value_t = CliTarget::All)]
         target: CliTarget,
         #[arg(long)]
@@ -195,7 +205,7 @@ struct SessiongraphArgs {
     /// Workspace path filter
     #[arg(long)]
     workspace: Option<String>,
-    /// Source filter (dsh, antigravity, chatgpt, flock_rooms)
+    /// Source filter (dsh, antigravity, chatgpt, claude, flock_rooms)
     #[arg(long)]
     source: Option<String>,
     /// Maximum results to return
@@ -211,7 +221,7 @@ struct SessiongraphArgs {
 
 #[derive(Args)]
 struct SendArgs {
-    /// Target peer ID (repeatable, e.g. antigravity, dsh, chatgpt)
+    /// Target peer ID (repeatable, e.g. antigravity, dsh, chatgpt, claude)
     #[arg(long = "to", required = true)]
     targets: Vec<String>,
     /// Sender peer ID (defaults to "human")
@@ -563,6 +573,7 @@ fn build_installer_registry() -> InstallerAdapterRegistry {
     registry.register(Box::new(AntigravityInstallerAdapter::new()));
     registry.register(Box::new(DshInstallerAdapter::new()));
     registry.register(Box::new(CodexInstallerAdapter::new()));
+    registry.register(Box::new(ClaudeInstallerAdapter::new()));
     registry
 }
 
@@ -1977,6 +1988,11 @@ mod tests {
             ("dsh_desktop", HarnessTarget::DshDesktop),
             ("chatgpt", HarnessTarget::ChatGpt),
             ("codex", HarnessTarget::ChatGpt),
+            ("claude", HarnessTarget::Claude),
+            ("claude-code", HarnessTarget::Claude),
+            ("claude_code", HarnessTarget::Claude),
+            ("claude-desktop", HarnessTarget::Claude),
+            ("claude_desktop", HarnessTarget::Claude),
         ];
 
         for (arg, expected) in cases {
@@ -2423,11 +2439,13 @@ mod tests {
     }
 
     #[test]
-    fn installer_registry_uses_antigravity_dsh_and_chatgpt_adapters() {
+    fn installer_registry_uses_antigravity_dsh_chatgpt_and_claude_adapters() {
         let reg = build_installer_registry();
         assert!(reg.get_by_id("antigravity").is_some());
         assert!(reg.get_by_id("dsh_desktop").is_some());
         assert!(reg.get_by_id("chatgpt").is_some());
+        let claude = reg.get_by_id("claude").expect("claude adapter registered");
+        assert!(!claude.is_external_placeholder());
         assert_eq!(reg.all().len(), flock_installer::HARNESS_REGISTRY.len() + 1);
     }
 }

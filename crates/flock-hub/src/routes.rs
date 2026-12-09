@@ -233,7 +233,9 @@ pub async fn get_message_work_record(
         sessiongraph_source_for_harness(peer.harness_kind).map(str::to_string)
     } else {
         match msg.from_peer.as_str() {
-            "dsh" | "antigravity" | "chatgpt" | "flock_rooms" => Some(msg.from_peer.clone()),
+            "dsh" | "antigravity" | "chatgpt" | "claude" | "flock_rooms" => {
+                Some(msg.from_peer.clone())
+            }
             _ => None,
         }
     };

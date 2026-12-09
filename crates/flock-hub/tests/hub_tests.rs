@@ -4587,3 +4587,148 @@ async fn hub_wires_chatgpt_across_installer_sessiongraph_assets_and_runtime() {
     assert!(state.asset_paths.provider_for("chatgpt").is_some());
     assert!(state.asset_paths.canonical_skill_dir("chatgpt").is_some());
 }
+
+#[tokio::test]
+async fn hub_wires_claude_across_installer_sessiongraph_assets_and_runtime() {
+    let store = FlockStore::open_in_memory().unwrap();
+    let state = HubState::new(store);
+
+    // 1. Default peer seeded
+    let claude_peer = state.store.get_peer("claude").unwrap().unwrap();
+    assert_eq!(claude_peer.display_name, "Claude");
+    assert_eq!(claude_peer.harness_kind, flock_core::HarnessKind::Claude);
+    assert_eq!(
+        claude_peer.permissions.dispatch_preference,
+        flock_core::DispatchPreference::AppFirst
+    );
+
+    // 2. Runtime adapter registered
+    let adapter = state.runtime_adapter(flock_core::HarnessKind::Claude).unwrap();
+    assert_eq!(adapter.kind(), flock_core::HarnessKind::Claude);
+    assert!(adapter.capabilities().supports_cli);
+    assert!(adapter.capabilities().supports_gui);
+    assert!(adapter.capabilities().supports_live_stream);
+
+    // 3. Installer adapter registered (replaces ExternalAdapter placeholder in HARNESS_REGISTRY)
+    let installer_reg = flock_hub::default_installer_registry();
+    let claude_installer = installer_reg.get_by_id("claude").unwrap();
+    assert_eq!(
+        claude_installer.descriptor().target,
+        flock_core::HarnessTarget::Claude
+    );
+    assert!(!claude_installer.is_external_placeholder());
+
+    // 4. SessionGraph scanner registered
+    let scanner_ids: Vec<&str> = state
+        .sessiongraph
+        .scanners()
+        .iter()
+        .map(|s| s.source_id())
+        .collect();
+    assert!(
+        scanner_ids.contains(&"claude"),
+        "scanners={scanner_ids:?}"
+    );
+    assert_eq!(
+        flock_hub::sessiongraph_source_for_harness(flock_core::HarnessKind::Claude),
+        Some("claude")
+    );
+
+    // 5. Asset provider registered
+    assert!(state.asset_paths.provider_for("claude").is_some());
+    assert!(state.asset_paths.canonical_skill_dir("claude").is_some());
+}
+
+#[tokio::test]
+async fn test_claude_work_record_and_session_enrichment_use_claude_session_scanner() {
+    use flock_sessiongraph::SessionGraphConfig;
+
+    let dir = tempfile::tempdir().unwrap();
+    let sg_db_path = dir.path().join("sessiongraph.db");
+    let projects_dir = dir
+        .path()
+        .join(".claude")
+        .join("projects")
+        .join("-Users-dev-flock");
+    std::fs::create_dir_all(&projects_dir).unwrap();
+
+    let jsonl = [
+        r#"{"type":"user","uuid":"u1","sessionId":"claude-sess-1","cwd":"/Users/dev/flock","timestamp":"2026-12-09T10:00:00Z","message":{"role":"user","content":"check claude session logs"}}"#,
+        r#"{"type":"assistant","uuid":"a1","sessionId":"claude-sess-1","cwd":"/Users/dev/flock","timestamp":"2026-12-09T10:00:02Z","message":{"role":"assistant","content":[{"type":"thinking","thinking":"Inspecting Claude JSONL"},{"type":"tool_use","id":"toolu_1","name":"Read","input":{"file_path":"Cargo.toml"}}]}}"#,
+        r#"{"type":"user","uuid":"u2","sessionId":"claude-sess-1","cwd":"/Users/dev/flock","timestamp":"2026-12-09T10:00:03Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"ok","is_error":false}]}}"#,
+        r#"{"type":"assistant","uuid":"a2","sessionId":"claude-sess-1","cwd":"/Users/dev/flock","timestamp":"2026-12-09T10:00:05Z","message":{"role":"assistant","content":[{"type":"text","text":"Claude log verified"}]}}"#,
+    ]
+    .join("\n");
+    std::fs::write(projects_dir.join("claude-sess-1.jsonl"), jsonl).unwrap();
+
+    let sg = flock_hub::new_sessiongraph_engine(SessionGraphConfig::isolated(sg_db_path));
+    let report = sg
+        .index(flock_sessiongraph::IndexRequest {
+            force: true,
+            sources: Some(vec!["claude".to_string()]),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(report.sessions, 1, "ClaudeSessionScanner must index Claude JSONL log");
+
+    let store = FlockStore::open(dir.path()).unwrap();
+    let state = HubState::with_sessiongraph(store, sg);
+    let addr = start_hub_with_state(Arc::clone(&state)).await;
+    let http = reqwest::Client::new();
+
+    // 1. /api/v1/peers/claude/sessions enriches with SessionGraph (`source="claude"`)
+    let sessions_resp: Value = http
+        .get(format!("http://{addr}/api/v1/peers/claude/sessions"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sessions = sessions_resp["sessions"].as_array().unwrap();
+    assert!(
+        sessions
+            .iter()
+            .any(|s| s["session_id"] == "claude-sess-1"),
+        "Claude sessions endpoint must include SessionGraph-enriched session, got: {sessions:?}"
+    );
+
+    // 2. Work-record endpoint reads the Claude JSONL log via ClaudeSessionScanner
+    state.store.ensure_room(Some("room-claude-wr"), None).unwrap();
+    let msg = ChatMessage {
+        id: "msg-claude-wr-1".to_string(),
+        room_id: "room-claude-wr".to_string(),
+        from_peer: "claude".to_string(),
+        from_session: Some("claude-sess-1".to_string()),
+        content: "Claude log verified".to_string(),
+        reply_to: None,
+        hop_count: 1,
+        attachments: Vec::new(),
+        created_at: 1_765_274_405_000,
+    };
+    state.store.insert_message(&msg).unwrap();
+
+    let wr: MessageWorkRecordResponse = http
+        .get(format!(
+            "http://{addr}/api/v1/rooms/room-claude-wr/messages/msg-claude-wr-1/work-record"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(wr.available, "work record should be available for Claude JSONL log: {wr:?}");
+    assert_eq!(wr.source.as_deref(), Some("claude"));
+    assert_eq!(wr.session_id.as_deref(), Some("claude-sess-1"));
+    assert!(
+        wr.steps.iter().any(|s| s.kind == WorkStepKind::Thinking),
+        "expected Thinking step in Claude work record, got: {:?}",
+        wr.steps
+    );
+    assert!(
+        wr.steps.iter().any(|s| s.kind == WorkStepKind::ToolCall),
+        "expected ToolCall step in Claude work record, got: {:?}",
+        wr.steps
+    );
+}
