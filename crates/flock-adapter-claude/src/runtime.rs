@@ -148,7 +148,6 @@ pub struct ClaudeRuntimeAdapter {
     binary_override: Option<PathBuf>,
     search_system_path: bool,
     path_env: Option<String>,
-    extra_bin_dirs: Vec<PathBuf>,
     cli_timeout: Duration,
     active_sessions: Arc<StdMutex<HashSet<(String, String)>>>,
     /// `(room_id, peer_id) -> latest outbound message timestamp_ms` recorded via `on_outbound_message`.
@@ -159,7 +158,6 @@ impl ClaudeRuntimeAdapter {
     /// Creates a production [`ClaudeRuntimeAdapter`] resolving `$CLAUDE_CONFIG_DIR` and `PATH` from env.
     pub fn new() -> Self {
         let layout = ClaudeLayout::from_env();
-        let extra_bin_dirs = layout.claude_bin_search_dirs();
         Self {
             layout,
             store: None,
@@ -168,7 +166,6 @@ impl ClaudeRuntimeAdapter {
             binary_override: None,
             search_system_path: true,
             path_env: std::env::var("PATH").ok(),
-            extra_bin_dirs,
             cli_timeout: DEFAULT_CLAUDE_CLI_TIMEOUT,
             active_sessions: Arc::new(StdMutex::new(HashSet::new())),
             sent_via_flock_send: StdMutex::new(HashMap::new()),
@@ -205,7 +202,6 @@ impl ClaudeRuntimeAdapter {
         self.search_system_path = search_system_path;
         if !search_system_path {
             self.path_env = None;
-            self.extra_bin_dirs.clear();
         }
         self
     }
@@ -219,6 +215,14 @@ impl ClaudeRuntimeAdapter {
         &self.layout
     }
 
+    fn effective_extra_bin_dirs(&self) -> Vec<PathBuf> {
+        if !self.search_system_path {
+            return Vec::new();
+        }
+        // Recompute dynamically so binaries/extensions installed after daemon start are found immediately.
+        self.layout.claude_bin_search_dirs()
+    }
+
     /// Resolves the `claude` executable path, honoring `binary_override` first.
     pub fn resolve_claude_binary(&self) -> Option<PathBuf> {
         if let Some(ref bin) = self.binary_override {
@@ -227,9 +231,10 @@ impl ClaudeRuntimeAdapter {
         if !self.search_system_path {
             return None;
         }
+        let extra_bin_dirs = self.effective_extra_bin_dirs();
         self.layout.find_claude_binary(
             self.path_env.as_deref(),
-            &self.extra_bin_dirs,
+            &extra_bin_dirs,
             true,
         )
     }
@@ -239,7 +244,7 @@ impl ClaudeRuntimeAdapter {
         if let Some(ref p) = self.path_env {
             dirs.extend(std::env::split_paths(p));
         }
-        dirs.extend(self.extra_bin_dirs.iter().cloned());
+        dirs.extend(self.effective_extra_bin_dirs());
         dirs
     }
 
@@ -847,5 +852,28 @@ fn apply_session_filter(sessions: &mut Vec<SessionRef>, filter: &SessionFilter) 
     }
     if let Some(limit) = filter.limit {
         sessions.truncate(limit);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effective_extra_bin_dirs_reflects_layout_dynamically_and_respects_override_isolation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let claude_home = home.join(".claude");
+        let layout = ClaudeLayout::from_roots(home.clone(), claude_home);
+
+        let runtime = ClaudeRuntimeAdapter::new().with_layout(layout);
+        let dirs = runtime.effective_extra_bin_dirs();
+        assert!(dirs.iter().any(|p| p == &home.join(".local").join("bin")));
+
+        let isolated = ClaudeRuntimeAdapter::new()
+            .with_layout(ClaudeLayout::from_roots(home.clone(), home.join(".claude")))
+            .with_binary_override(None, false);
+        assert!(isolated.effective_extra_bin_dirs().is_empty());
+        assert!(isolated.resolve_claude_binary().is_none());
     }
 }
