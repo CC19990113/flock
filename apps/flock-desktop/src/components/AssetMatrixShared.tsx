@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { Check, FolderSearch, Info, Plus, Trash2 } from "lucide-react";
+import { FolderSearch, Info, Plus, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "../api";
 import { getHarnessMeta, getHarnessShortLabel } from "../harnesses";
@@ -107,7 +107,6 @@ export const PeerToggleMatrix: React.FC<PeerToggleMatrixProps> = ({
               size={15}
             />
             <span className="asset-peer-pill-label">{label}</span>
-            {active && <Check size={11} className="asset-peer-pill-check" />}
             {advisory && (
               <span className="asset-peer-advisory-dot" aria-label={advisory}>
                 <Info size={11} />

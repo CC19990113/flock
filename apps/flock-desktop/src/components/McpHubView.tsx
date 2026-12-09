@@ -881,7 +881,6 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
             <span className="asset-peer-pill-label">
               {formatSourceHarnessLabel(t, harnessId)}
             </span>
-            <Check size={11} className="asset-peer-pill-check" />
           </span>
         );
       })}

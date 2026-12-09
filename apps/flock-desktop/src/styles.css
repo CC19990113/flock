@@ -4214,21 +4214,23 @@ tr:last-child td {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 4px 8px;
+  padding: 4px 9px;
   border-radius: 999px;
   border: 1px solid var(--border-subtle);
-  background: var(--bg-elevated);
+  background: transparent;
   color: var(--text-muted);
   font-size: var(--text-xs);
   font-weight: 500;
+  opacity: 0.78;
   cursor: pointer;
-  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease, opacity 120ms ease, box-shadow 120ms ease;
 }
 
 .asset-peer-pill:hover:not(:disabled) {
   border-color: var(--border-strong);
   color: var(--text-primary);
   background: var(--bg-hover);
+  opacity: 1;
 }
 
 .asset-peer-pill.active {
@@ -4236,12 +4238,15 @@ tr:last-child td {
   border-color: var(--accent);
   color: var(--text-primary);
   font-weight: 600;
+  opacity: 1;
+  box-shadow: var(--shadow-sm);
 }
 
 .asset-peer-pill.has-advisory:not(.active) {
   border-color: var(--amber);
   background: var(--amber-soft);
   color: var(--text-primary);
+  opacity: 1;
 }
 
 .asset-peer-pill:disabled {
@@ -4251,11 +4256,6 @@ tr:last-child td {
 
 .asset-peer-pill-label {
   white-space: nowrap;
-}
-
-.asset-peer-pill-check {
-  color: var(--accent);
-  flex-shrink: 0;
 }
 
 .asset-peer-advisory-dot {
