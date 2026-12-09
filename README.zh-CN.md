@@ -11,7 +11,7 @@
 
 Flock 的核心定位**不是把别的 Agent 接进来做成又一个聊天聚合壳**，而是让编码 Agent 通过统一索引发现彼此的工作区与历史会话，并**自主调用和驱动另一个 Agent 协作**（自动判断复用已有 `Existing` 会话或新建 `New { cwd }` 会话），由空闲防抖队列安全投递。
 
-**`v0.2.0`** 是 Flock 的**核心与适配器彻底解耦里程碑**：所有核心 crate 完全与具体 Harness 解耦，每个接入端均作为独立 `crates/flock-adapter-*` crate 维护（已内置 `flock-adapter-antigravity`、`flock-adapter-dsh` 与 `flock-adapter-codex`［ChatGPT / Codex CLI］，其余 Harness 将按此标准逐个干净接入）。
+**`v0.2.0`** 是 Flock 的**核心与适配器彻底解耦里程碑**：所有核心 crate 完全与具体 Harness 解耦，每个接入端均作为独立 `crates/flock-adapter-*` crate 维护（已内置 `flock-adapter-antigravity`、`flock-adapter-dsh`、`flock-adapter-codex`［ChatGPT / Codex CLI］与 `flock-adapter-claude`［Claude.app + Claude Code CLI］，其余 Harness 将按此标准逐个干净接入）。
 
 ---
 
@@ -50,8 +50,8 @@ Flock **仅管理通信路由、只读历史索引与用户主动启用的 MCP/S
   - 提供 3 个扁平代理网关工具（`flock_mcp_list`、`flock_mcp_schema`、`flock_mcp_call`），支持 `stdio`、Streamable HTTP 与 SSE 下游服务按需拉起、Schema 缓存与按端权限门控。
   - **外部资产可逆统一接管**：自动发现并可逆接管来自外部工具（Cursor、Windsurf、Claude Desktop、VS Code、Magpie、`~/.agents/skills`、软链技能库及自定义 `asset-sources.json`）的 MCP 与 Skills，支持 Dry-Run Diff 预览、冲突多端对比与一键精确回滚。
   - **宿主独占不可移植资产过滤**：自动跳过强依赖宿主 OAuth 的 MCP、宿主内部二进制/相对路径、`.` 开头隐藏系统项（如 `.system`）及不含 `SKILL.md` 的目录，确保跨端同步干净可靠。
-- **4 源 SessionGraph 与按需工作记录回看**：
-  - 纯 Rust 增量扫描 `dsh`、`antigravity`、`chatgpt` 与纯指针 `flock_rooms` 四大数据源，支持中文二元组分词 + BM25 检索与 9 合 1 `flock_sessiongraph` 工具（`search`、`session`、`event`、`trace`、`timeline`、`workspaces`、`status`、`touched`、`index`）。
+- **5 源 SessionGraph 与按需工作记录回看**：
+  - 纯 Rust 增量扫描 `dsh`、`antigravity`、`chatgpt`、`claude` 与纯指针 `flock_rooms` 五大数据源，支持中文二元组分词 + BM25 检索与 9 合 1 `flock_sessiongraph` 工具（`search`、`session`、`event`、`trace`、`timeline`、`workspaces`、`status`、`touched`、`index`）。
   - 按需源日志工作记录接口（`GET /api/v1/rooms/{id}/messages/{message_id}/work-record`）直接按回合提取思考过程与工具调用轨迹，不冗余膨胀 `flock.db`。
 - **Flock Desktop 全面焕新**：
   - **3 套 UI 风格 × 浅/深色 6 套完整主题**（支持跟随系统）：`Instrument`（黑曜仪表）、`Graphite`（原生石墨默认）、`Ledger`（建筑台账）。
@@ -67,6 +67,7 @@ Flock **仅管理通信路由、只读历史索引与用户主动启用的 MCP/S
 | **Antigravity** | [`flock-adapter-antigravity`](./crates/flock-adapter-antigravity) | 官方插件包（`~/.gemini/config/plugins/flock/`）、`hooks.json`（`SessionStart` / `PreInvocation` / `Stop`）生命周期同步、原生 MCP 后台工具 `flock_wait_inbox` | **双模支持**：Desktop App + `agy` CLI（`app_first` / `app_only` / `cli_only`）；可唤起 App 或回退 `agy --resume` 终端 | 支持（`antigravity`），跨全部 3 个数据目录（`antigravity`、`antigravity-cli`、`antigravity-ide`）只读索引 `conversation_summaries.db` 与转录日志 |
 | **DeepSeek Harness Desktop (DSH)** | [`flock-adapter-dsh`](./crates/flock-adapter-dsh) | 加固版 Cordis 插件（`~/.dsh/profiles/desktop/`，围栏 `cordis.patch.yml`）+ 泛型 `WsAdapterBus` | **GUI 应用**：唤起 DeepSeek Harness（`dsh://open` / 应用聚焦）+ 复制 `session_id` | 支持（`dsh`），只读多帧 zstd 日志（兼容 `session.v<N>.jsonl.zstd` 与旧版 `session.jsonl.zstd`） |
 | **ChatGPT (Codex CLI)** | [`flock-adapter-codex`](./crates/flock-adapter-codex) | 基于 `toml_edit` 零侵入在 `~/.codex/config.toml` 写入 `[mcp_servers.flock]` 与 `default_tools_approval_mode = "approve"`（自动探测 `ChatGPT.app` 内置 `codex-cli`、`Codex.app`、`$PATH` 及 Windows MSIX） | **双模检测（`ChatGPT.app` + `codex` CLI）**：`ChatGPT.app` 窗口内可直接外呼其它端；**打开原端**支持 `codex://threads/<id>` 深链或终端 `codex resume`；入站调度经 `codex exec` / `resume` 执行并共享 `~/.codex/sessions/` | 支持（`chatgpt`），只读增量扫描 `sessions/` 与 `archived_sessions/`（`.jsonl`/`.jsonl.zst` 及 Windows WSL）、`session_index.jsonl` 与按需工作记录提取 |
+| **Claude (App + Code CLI)** | [`flock-adapter-claude`](./crates/flock-adapter-claude) | 零侵入同时注册 `~/.claude.json`（HTTP）、`claude_desktop_config.json`（stdio 桥接 `<flock_home>/bin/flock-mcp-bridge.mjs --peer claude`）与 `~/.claude/settings.json`（`permissions.allow` 预授权 9 个 `mcp__flock__*` 工具；严守不改 `env`/模型/provider/密钥） | **双模支持（`Claude.app` + `claude` CLI，`app_first`）**：`Claude.app` 与 `claude` CLI 均可直接外呼；**打开原端**支持 `claude://resume?session=<id>` / `open -a Claude.app` 或终端 `claude --resume`；入站调度经无头 `claude -p --output-format stream-json --verbose --include-partial-messages` 执行并共享 `~/.claude/projects/` | 支持（`claude`），只读增量扫描 `~/.claude/projects/**/*.jsonl`（及 Windows WSL `.claude/projects`）与按需工作记录提取 |
 
 > **关于 ChatGPT (Codex CLI) 接入形态与能力边界说明**：
 > - **命名与底层路径**：OpenAI 已将桌面客户端统一更名为 `ChatGPT.app`（`CFBundleIdentifier = com.openai.codex`），但其内置 CLI（`codex`）、配置文件（`~/.codex/config.toml`）、会话目录（`~/.codex/sessions/`）与技能目录（`~/.codex/skills/`）仍沿用 `codex`。Flock 对外统一展示为 **ChatGPT**（`peer_id = "chatgpt"`、`SessionGraph` 源 `"chatgpt"`），并全程兼容 `codex` 别名。
@@ -75,7 +76,14 @@ Flock **仅管理通信路由、只读历史索引与用户主动启用的 MCP/S
 >   - **从 Flock 打开原对话**：在 `App 优先` / `仅 App` 模式下点击「打开原端」，通过 `codex://threads/<session_id>` 深链唤起 `ChatGPT.app` 跳转原会话；`仅终端` 模式则拉起终端执行 `codex resume`。
 >   - **别人呼 ChatGPT（其他端 → `ChatGPT`）**：不能直接往前台 `ChatGPT.app` 窗口注入消息，统一由 `ChatGPT.app` 内置的 `codex` CLI（`codex exec` / `resume`）在后台自动完成执行与续聊，并与桌面端共享同一份 `~/.codex/sessions/`（若手动设为 `仅 App`，会明确提示不支持直接窗口注入）。
 
-> **其他 Harness 后续规划**：`v0.2.0` 已将早期强耦合在核心里的旧端实现彻底剥离。后续其他 Harness（如 Claude Code、OpenCode、Gemini CLI、Cursor 等）将严格遵循解耦 Trait 边界，以独立 `crates/flock-adapter-*` crate 形式逐个干净接入。
+> **关于 Claude (Claude.app + Claude Code CLI) 接入形态与能力边界说明**：
+> - **双配置接入与零侵入边界**：`Claude.app` 读取 `claude_desktop_config.json` 中的 `mcpServers.flock`（通过自备 stdio 桥接脚本 `<flock_home>/bin/flock-mcp-bridge.mjs --peer claude`），而 `claude` CLI 使用 `~/.claude.json`（Streamable HTTP）及 `~/.claude/settings.json`（`permissions.allow` 仅追加 9 个 `mcp__flock__*` 工具）。用户既有 `env`（自定义 provider/API Key）、`model`、`theme`、`enabledPlugins` 以及敏感目录（`~/.claude/security`、`.credentials.json`、Claude Desktop 存储）全程原封不动。
+> - **外呼 / 跳回 / 入站分工**：`Claude.app` 未开放外部窗口提示词注入协议（`仅 App` 模式明确提示不支持而不劫持 GUI），因此：
+>   - **从里面呼别人（`Claude.app` / `claude` CLI → 其他端）**：均可直接免审批通过 MCP 调用 `flock_*` 呼叫其他端。
+>   - **从 Flock 打开原对话**：在 `App 优先` / `仅 App` 模式下点击「打开原端」，优先通过 `claude://resume?session=<id>` 或 `open -a Claude.app` 唤起桌面端；`仅终端` 或回退模式拉起终端执行 `claude --resume`。
+>   - **别人呼 Claude（其他端 → `Claude`）**：统一由无头 `claude -p --allowedTools <9 个 mcp__flock__* + Read,Glob,Grep> --output-format stream-json --verbose --include-partial-messages`（绝不传 model/provider/key 参数）执行，并与 `Claude.app` 共享 `~/.claude/projects/` 会话目录。
+
+> **其他 Harness 后续规划**：`v0.2.0` 已将早期强耦合在核心里的旧端实现彻底剥离。后续其他 Harness（如 OpenCode、Gemini CLI、Cursor 等）将严格遵循解耦 Trait 边界，以独立 `crates/flock-adapter-*` crate 形式逐个干净接入。
 
 > **纯指针 `flock_rooms` 图谱**：`sessiongraph.db` 中 `flock_rooms` 仅记录房间标题与参与过的 `(peer_id, session_id)` 指针边（`session_link`），不重复索引消息正文，彻底避免与原生端检索结果重复；完整房间正文保留在 `flock.db`（带 FTS5 全文搜索）。
 
@@ -107,12 +115,14 @@ flowchart LR
     AG["Antigravity\n(App + agy CLI / hooks.json)"]
     DSH["DSH Desktop\n(加固版 Cordis WS 插件)"]
     GPT["ChatGPT\n(ChatGPT.app + codex CLI)"]
+    CL["Claude\n(Claude.app + claude CLI)"]
   end
 
   subgraph Adapters["独立适配器 Crates"]
     AGA["flock-adapter-antigravity"]
     DSHA["flock-adapter-dsh"]
     GPTA["flock-adapter-codex"]
+    CLA["flock-adapter-claude"]
     NEXT["后续 flock-adapter-*"]
   end
 
@@ -121,7 +131,7 @@ flowchart LR
     Q["Busy-Aware 空闲\n防抖投递队列"]
     GW["统一 MCP 网关\n与 Skills 引擎"]
     Store[("flock.db\nSQLite WAL + FTS5")]
-    SG[("sessiongraph.db\n4 源中文二元组 + BM25")]
+    SG[("sessiongraph.db\n5 源中文二元组 + BM25")]
   end
 
   UI["Flock Desktop\n(Tauri v2 · 3 风格 × 6 主题)"]
@@ -129,9 +139,11 @@ flowchart LR
   AG <--> AGA
   DSH <--> DSHA
   GPT <--> GPTA
+  CL <--> CLA
   AGA <--> MCP
   DSHA <--> MCP
   GPTA <--> MCP
+  CLA <--> MCP
   NEXT -.-> MCP
   MCP --> Q
   Q <--> Store
@@ -144,13 +156,14 @@ flowchart LR
 
 - [`crates/flock-core`](./crates/flock-core) — 与 Harness 解耦的领域模型、`HarnessRuntimeAdapter` 与 `WsAdapterTransport` Trait、原子文件工具、零侵入路径红线守卫与跨平台路径解析（`FLOCK_HOME`、`FLOCK_ADDR`、`DSH_HOME`、`GEMINI_HOME`、`CODEX_HOME`、`USERPROFILE`）。
 - [`crates/flock-store`](./crates/flock-store) — SQLite WAL + FTS5 持久化（`flock.db`）、`peers.toml` 同步、启动迁移与崩溃恢复。
-- [`crates/flock-sessiongraph`](./crates/flock-sessiongraph) — 纯 Rust 可插拔 `SessionSourceScanner` 引擎（`dsh` / `antigravity` / `chatgpt` / `flock_rooms`）、中文二元组分词 + BM25、9 合 1 查询引擎与按需源日志工作记录提取。
+- [`crates/flock-sessiongraph`](./crates/flock-sessiongraph) — 纯 Rust 可插拔 `SessionSourceScanner` 引擎（`dsh` / `antigravity` / `chatgpt` / `claude` / `flock_rooms`）、中文二元组分词 + BM25、9 合 1 查询引擎与按需源日志工作记录提取。
 - [`crates/flock-installer`](./crates/flock-installer) — 可插拔 `HarnessInstallerAdapter` 注册表、零侵入 `detect` / `apply` / `rollback`、`stash.json` 状态管理与 `doctor` 体检。
 - [`crates/flock-assets`](./crates/flock-assets) — 可插拔 `HarnessAssetProvider` 注册表、统一 MCP 资产库与跨端 Skills 管理、外部资产可逆接管、宿主独占过滤与 `assets-stash.json` 回滚引擎。
 - [`crates/flock-hub`](./crates/flock-hub) — Axum HTTP/WS 服务端、泛型 `WsAdapterBus`、Streamable HTTP `/mcp` 工具集（`flock_roster`、`flock_list_sessions`、`flock_sessiongraph`、`flock_send`、`flock_room_history`、`flock_report_status`、`flock_wait_inbox`、`flock_mcp_list`、`flock_mcp_schema`、`flock_mcp_call`）、`McpHubRuntime` 代理网关与空闲防抖队列。
 - [`crates/flock-adapter-antigravity`](./crates/flock-adapter-antigravity) — 独立 Antigravity 适配器（Desktop App + `agy` CLI 双模、`hooks.json` 生命周期同步、`flock_wait_inbox`、3 目录只读 `conversation_summaries.db` 与转录解析、安装器及资产提供器）。
 - [`crates/flock-adapter-dsh`](./crates/flock-adapter-dsh) — 独立 DeepSeek Harness Desktop 适配器（基于泛型 `WsAdapterBus` 运行时、多帧 zstd 会话扫描、围栏 `cordis.patch.yml` 安装器及资产提供器）。
 - [`crates/flock-adapter-codex`](./crates/flock-adapter-codex) — 独立 ChatGPT / Codex CLI 适配器（自动探测 `ChatGPT.app` 内置 `codex-cli` 与 Windows MSIX、`toml_edit` 零侵入 `[mcp_servers.flock]` + `default_tools_approval_mode = "approve"`、rollout/WSL SessionGraph 扫描、`TomlMcpServers` & `~/.codex/skills/` 资产提供器，以及含运行时早绑忙锁的 NDJSON 流式 CLI 调度器）。
+- [`crates/flock-adapter-claude`](./crates/flock-adapter-claude) — 独立 Claude（Claude.app + Claude Code CLI）适配器（探测 `Claude.app`、CLI、VS Code 原生二进制与 Windows MSIX；双配置 `~/.claude.json` HTTP + `claude_desktop_config.json` stdio 桥接 + 9 工具 `permissions.allow` 零侵入安装器；`~/.claude/projects/**/*.jsonl` + WSL SessionGraph 扫描；`ClaudeAssetProvider` 与含 `init` 早绑忙锁及 `AppOnly` 边界的 `claude -p --output-format stream-json` 流式运行时）。
 - [`crates/flock-cli`](./crates/flock-cli) — `flock` CLI 与 `flockd` 守护进程（macOS 下含 `service` LaunchAgent 管理，以及 `mcp` / `skill` / `sessiongraph` / `agy` 等子命令）。
 - [`adapters/`](./adapters) — 原生端插件包：`antigravity-flock`（`hooks.json`、`mcp_config.json`、`SKILL.md`）与 `dsh-plugin-flock`（加固版 Cordis WebSocket 插件）。
 - [`apps/flock-desktop`](./apps/flock-desktop) — Tauri v2 + React + TypeScript 桌面控制台（实时房间、跨端历史图谱、MCP 网关、Skills 管理、节点名录、接入管理、状态与队列、设置页；3 套风格 × 浅/深色 6 主题；中英双语）。
