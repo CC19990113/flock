@@ -204,8 +204,41 @@ fn apply_antigravity(
         } else {
             load_or_create_auth_token(&paths.flock_home)?
         };
-        let tokenized = inject_token_into_mcp_config(&raw_mcp, &token)?;
-        src_files.insert(mcp_rel, tokenized);
+        let is_stdio = serde_json::from_slice::<serde_json::Value>(&raw_mcp)
+            .ok()
+            .and_then(|v| {
+                v.pointer("/mcpServers/flock/command")
+                    .and_then(|c| c.as_str())
+                    .map(|s| !s.trim().is_empty())
+            })
+            .unwrap_or(false);
+        let prepared = if is_stdio {
+            let mut val: serde_json::Value = serde_json::from_slice(&raw_mcp)?;
+            if let Some(args) = val
+                .pointer_mut("/mcpServers/flock/args")
+                .and_then(|a| a.as_array_mut())
+            {
+                if let Some(first) = args.first_mut() {
+                    if first
+                        .as_str()
+                        .is_some_and(|s| s.trim().ends_with("flock-mcp-bridge.mjs"))
+                    {
+                        *first = serde_json::Value::String(
+                            dest.join("scripts")
+                                .join("flock-mcp-bridge.mjs")
+                                .to_string_lossy()
+                                .into_owned(),
+                        );
+                    }
+                }
+            }
+            let mut out = serde_json::to_vec_pretty(&val)?;
+            out.push(b'\n');
+            out
+        } else {
+            inject_token_into_mcp_config(&raw_mcp, &token)?
+        };
+        src_files.insert(mcp_rel, prepared);
     }
     let dest_files = if dest.exists() {
         collect_dir_files(&dest)?

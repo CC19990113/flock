@@ -175,6 +175,19 @@ fn detect_dsh_desktop(
 }
 
 fn config_has_current_token(paths: &InstallerPaths, bytes: &[u8]) -> bool {
+    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(bytes) {
+        let is_stdio = val
+            .pointer("/mcpServers/flock/command")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty());
+        if is_stdio {
+            return paths
+                .antigravity_plugin_dest()
+                .join("scripts")
+                .join("flock-mcp-bridge.mjs")
+                .is_file();
+        }
+    }
     match read_auth_token(&paths.flock_home) {
         Some(token) => String::from_utf8_lossy(bytes).contains(&format!("token={token}")),
         None => true,

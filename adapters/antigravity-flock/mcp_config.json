@@ -1,7 +1,10 @@
 {
   "mcpServers": {
     "flock": {
-      "url": "http://127.0.0.1:47200/mcp?peer=antigravity",
+      "command": "node",
+      "args": [
+        "./scripts/flock-mcp-bridge.mjs"
+      ],
       "timeoutSeconds": -1,
       "tools": {
         "flock_wait_inbox": {

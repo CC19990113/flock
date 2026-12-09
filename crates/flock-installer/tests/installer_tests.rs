@@ -271,7 +271,7 @@ fn antigravity_apply_never_touches_config_or_user_mcp_config() {
     assert!(paths.antigravity_plugin_dest().join("skills/flock/SKILL.md").is_file());
     assert!(paths.antigravity_plugin_dest().join("assets/logo.svg").is_file());
 
-    // Token must be generated in flock_home/auth.token and wired into installed mcp_config.json
+    // Token must be generated in flock_home/auth.token and stdio bridge script wired in installed mcp_config.json
     let token_path = paths.flock_home.join("auth.token");
     assert!(token_path.is_file());
     let token = fs::read_to_string(&token_path).unwrap().trim().to_string();
@@ -280,10 +280,20 @@ fn antigravity_apply_never_touches_config_or_user_mcp_config() {
         &fs::read_to_string(paths.antigravity_plugin_dest().join("mcp_config.json")).unwrap(),
     )
     .unwrap();
+    let expected_bridge = paths
+        .antigravity_plugin_dest()
+        .join("scripts")
+        .join("flock-mcp-bridge.mjs");
+    assert!(expected_bridge.is_file());
     assert_eq!(
-        installed_mcp["mcpServers"]["flock"]["url"].as_str(),
-        Some(format!("http://127.0.0.1:47200/mcp?peer=antigravity&token={token}").as_str())
+        installed_mcp["mcpServers"]["flock"]["command"].as_str(),
+        Some("node")
     );
+    assert_eq!(
+        installed_mcp["mcpServers"]["flock"]["args"][0].as_str(),
+        Some(expected_bridge.to_string_lossy().as_ref())
+    );
+    assert!(installed_mcp["mcpServers"]["flock"]["url"].is_null());
 
     // User config files must remain byte-for-byte untouched
     assert_eq!(fs::read(config_dir.join("config.json")).unwrap(), user_config);
@@ -404,9 +414,14 @@ fn antigravity_adapter_conforms_strictly_to_plugin_spec() {
     let mcp_raw = fs::read_to_string(adapter.join("mcp_config.json")).unwrap();
     let mcp_json: serde_json::Value = serde_json::from_str(&mcp_raw).unwrap();
     assert_eq!(
-        mcp_json["mcpServers"]["flock"]["url"].as_str(),
-        Some("http://127.0.0.1:47200/mcp?peer=antigravity")
+        mcp_json["mcpServers"]["flock"]["command"].as_str(),
+        Some("node")
     );
+    assert_eq!(
+        mcp_json["mcpServers"]["flock"]["args"][0].as_str(),
+        Some("./scripts/flock-mcp-bridge.mjs")
+    );
+    assert!(adapter.join("scripts").join("flock-mcp-bridge.mjs").is_file());
 
     let agents_md = fs::read_to_string(adapter.join("rules").join("AGENTS.md")).unwrap();
     assert!(
@@ -620,11 +635,17 @@ fn all_harnesses_apply_token_wiring_and_rollback() {
         assert!(!d.phase2, "expected {} phase2=false", d.id);
     }
 
-    // Verify known_token was wired into Antigravity plugin MCP config
+    // Verify Antigravity plugin stdio bridge is wired and auth.token remains intact
+    assert_eq!(
+        fs::read_to_string(paths.flock_home.join("auth.token"))
+            .unwrap()
+            .trim(),
+        known_token
+    );
     assert!(
         fs::read_to_string(paths.antigravity_plugin_dest().join("mcp_config.json"))
             .unwrap()
-            .contains(&format!("peer=antigravity&token={known_token}"))
+            .contains("flock-mcp-bridge.mjs")
     );
 
     // Doctor must pass across all supported harnesses
@@ -686,7 +707,27 @@ fn detect_flags_stale_auth_token_and_reapply_resyncs() {
     let dets_v1 = detect_with_paths(&paths).unwrap();
     assert!(dets_v1.iter().find(|d| d.id == "antigravity").unwrap().applied);
 
-    // Rotate auth.token without re-applying yet -> detect must report applied=false + token_stale=true
+    // Stdio bridge reads auth.token dynamically -> rotating token keeps applied=true!
+    fs::write(flock_home.join("auth.token"), format!("{tok2}\n")).unwrap();
+    let dets_stdio_rotated = detect_with_paths(&paths).unwrap();
+    let agy_stdio = dets_stdio_rotated.iter().find(|d| d.id == "antigravity").unwrap();
+    assert!(agy_stdio.applied);
+    assert!(!agy_stdio.details.contains("token_stale=true"));
+
+    // Legacy HTTP url mcp_config.json still flags token_stale=true on rotation and resyncs on re-apply
+    fs::write(
+        paths
+            .repo_root
+            .as_deref()
+            .unwrap()
+            .join("adapters")
+            .join("antigravity-flock")
+            .join("mcp_config.json"),
+        r#"{"mcpServers":{"flock":{"url":"http://127.0.0.1:47200/mcp?peer=antigravity"}}}"#,
+    )
+    .unwrap();
+    fs::write(flock_home.join("auth.token"), format!("{tok1}\n")).unwrap();
+    apply_with_paths(&paths, HarnessTarget::Antigravity, false).unwrap();
     fs::write(flock_home.join("auth.token"), format!("{tok2}\n")).unwrap();
     let dets_stale = detect_with_paths(&paths).unwrap();
     let agy_stale = dets_stale.iter().find(|d| d.id == "antigravity").unwrap();
@@ -774,7 +815,7 @@ fn applied_dry_run_preview_shows_written_flock_config_for_all_harnesses() {
 
     let agy_dry = apply_with_paths(&paths, HarnessTarget::Antigravity, true).unwrap();
     assert!(agy_dry.diff_preview.contains("mcp_config.json"));
-    assert!(agy_dry.diff_preview.contains("peer=antigravity"));
+    assert!(agy_dry.diff_preview.contains("flock-mcp-bridge.mjs"));
 
     let dsh_dry = apply_with_paths(&paths, HarnessTarget::DshDesktop, true).unwrap();
     assert!(dsh_dry.diff_preview.contains(FLOCK_BLOCK_START));

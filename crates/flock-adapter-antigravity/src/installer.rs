@@ -107,14 +107,15 @@ impl HarnessInstallerAdapter for AntigravityInstallerAdapter {
         let files_present = plugin_json_path.is_file() && mcp_json_path.is_file();
 
         let current_token = read_auth_token(&paths.flock_home);
-        let token_synced = if !files_present {
-            false
+        let mcp_inspect = if !files_present {
+            McpConfigInspect::default()
         } else {
             fs::read(&mcp_json_path)
                 .ok()
-                .is_some_and(|bytes| mcp_config_matches_token(&bytes, current_token.as_deref()))
+                .map(|bytes| inspect_flock_mcp_config(&bytes, &plugin_dir, current_token.as_deref()))
+                .unwrap_or_default()
         };
-        let applied = files_present && token_synced;
+        let applied = files_present && mcp_inspect.valid && mcp_inspect.token_synced;
 
         let (proc_gui, proc_cli) = if paths.probe_processes {
             classify_antigravity_processes(&snapshot_processes())
@@ -132,7 +133,7 @@ impl HarnessInstallerAdapter for AntigravityInstallerAdapter {
             applied,
             app_exists
         );
-        if files_present && !token_synced {
+        if files_present && !mcp_inspect.token_synced {
             details.push_str(", token_stale=true");
         }
         if let Some(ref bin) = bin_path {
@@ -182,7 +183,7 @@ impl HarnessInstallerAdapter for AntigravityInstallerAdapter {
         } else {
             load_or_create_auth_token(&paths.flock_home)?
         };
-        let src_files = collect_prepared_source_files(&src, &token)?;
+        let src_files = collect_prepared_source_files(&src, &dest, &token)?;
         let dest_files = if dest.exists() {
             collect_dir_files(&dest)?
         } else {
@@ -448,31 +449,38 @@ impl HarnessInstallerAdapter for AntigravityInstallerAdapter {
             .is_some_and(|v| v.get("name").and_then(Value::as_str) == Some("flock"));
 
         let mcp_bytes = fs::read(&mcp_json_path).unwrap_or_default();
-        let mcp_url = extract_flock_mcp_url(&mcp_bytes);
         let auth_token = read_auth_token(&paths.flock_home);
-        let token_ok = mcp_config_matches_token(&mcp_bytes, auth_token.as_deref());
+        let mcp_inspect = inspect_flock_mcp_config(&mcp_bytes, &dest, auth_token.as_deref());
 
-        let plugin_ok = plugin_valid && mcp_url.is_some() && token_ok;
+        let plugin_ok = plugin_valid && mcp_inspect.valid && mcp_inspect.token_synced;
         let plugin_msg = if !plugin_valid {
             format!(
                 "Invalid plugin.json at {} (expected JSON with name=\"flock\")",
                 plugin_json_path.display()
             )
-        } else if mcp_url.is_none() {
-            format!(
-                "Invalid mcp_config.json at {} (missing /mcpServers/flock/url)",
-                mcp_json_path.display()
-            )
-        } else if !token_ok {
+        } else if !mcp_inspect.valid {
+            mcp_inspect.error_message.unwrap_or_else(|| {
+                format!(
+                    "Invalid mcp_config.json at {} (missing stdio bridge or /mcpServers/flock/url)",
+                    mcp_json_path.display()
+                )
+            })
+        } else if !mcp_inspect.token_synced {
             format!(
                 "Antigravity plugin at {} has stale or missing auth token; run `flock apply antigravity`",
                 dest.display()
+            )
+        } else if let Some(ref bridge_path) = mcp_inspect.stdio_bridge_arg {
+            format!(
+                "Antigravity Flock plugin valid at {} (transport=stdio-bridge, bridge_script={})",
+                dest.display(),
+                bridge_path
             )
         } else {
             format!(
                 "Antigravity Flock plugin valid at {} (mcp_url={})",
                 dest.display(),
-                mcp_url.as_deref().unwrap_or("")
+                mcp_inspect.legacy_url.as_deref().unwrap_or("")
             )
         };
         checks.push(DoctorCheck {
@@ -533,7 +541,7 @@ impl HarnessInstallerAdapter for AntigravityInstallerAdapter {
             if src.is_dir() && src.join("plugin.json").is_file() {
                 if let Some(ref tok) = auth_token {
                     if let (Ok(expected), Ok(actual)) = (
-                        collect_prepared_source_files(&src, tok),
+                        collect_prepared_source_files(&src, &dest, tok),
                         collect_dir_files(&dest),
                     ) {
                         let synced = files_equal_content(&expected, &actual);
@@ -574,6 +582,41 @@ pub fn inject_token_into_mcp_config(raw: &[u8], token: &str) -> Result<Vec<u8>> 
     let mut out = serde_json::to_vec_pretty(&val)?;
     out.push(b'\n');
     Ok(out)
+}
+
+/// Prepares `mcp_config.json` for installation at `dest`:
+/// - For stdio bridge configs (`/mcpServers/flock/command`), resolves `./scripts/flock-mcp-bridge.mjs`
+///   to `<dest>/scripts/flock-mcp-bridge.mjs` so Antigravity LS can launch it from any workspace.
+/// - For legacy HTTP URL configs (`/mcpServers/flock/url`), injects `?token=<token>`.
+pub fn prepare_mcp_config_for_dest(raw: &[u8], dest: &Path, token: &str) -> Result<Vec<u8>> {
+    let mut val: Value = serde_json::from_slice(raw)?;
+    let has_stdio_cmd = val
+        .pointer("/mcpServers/flock/command")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+
+    if has_stdio_cmd {
+        if let Some(args) = val.pointer_mut("/mcpServers/flock/args").and_then(Value::as_array_mut) {
+            if let Some(first) = args.first_mut() {
+                if first
+                    .as_str()
+                    .is_some_and(|s| s.trim().ends_with("flock-mcp-bridge.mjs"))
+                {
+                    let resolved = dest
+                        .join("scripts")
+                        .join("flock-mcp-bridge.mjs")
+                        .to_string_lossy()
+                        .into_owned();
+                    *first = Value::String(resolved);
+                }
+            }
+        }
+        let mut out = serde_json::to_vec_pretty(&val)?;
+        out.push(b'\n');
+        return Ok(out);
+    }
+
+    inject_token_into_mcp_config(raw, token)
 }
 
 /// Replaces an existing query parameter `key=...` in `url`, or appends it if absent.
@@ -659,11 +702,85 @@ fn read_adapter_stash(stash: &StashState) -> Option<AntigravityAdapterStash> {
     })
 }
 
-fn collect_prepared_source_files(src: &Path, token: &str) -> Result<BTreeMap<PathBuf, FileEntry>> {
+#[derive(Debug, Default)]
+struct McpConfigInspect {
+    valid: bool,
+    token_synced: bool,
+    stdio_bridge_arg: Option<String>,
+    legacy_url: Option<String>,
+    error_message: Option<String>,
+}
+
+fn inspect_flock_mcp_config(raw: &[u8], dest: &Path, expected_token: Option<&str>) -> McpConfigInspect {
+    let Ok(val) = serde_json::from_slice::<Value>(raw) else {
+        return McpConfigInspect {
+            error_message: Some(format!(
+                "Invalid mcp_config.json at {} (malformed JSON)",
+                dest.join("mcp_config.json").display()
+            )),
+            ..Default::default()
+        };
+    };
+
+    let has_stdio_cmd = val
+        .pointer("/mcpServers/flock/command")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+
+    if has_stdio_cmd {
+        let arg0 = val
+            .pointer("/mcpServers/flock/args/0")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let bridge_file = dest.join("scripts").join("flock-mcp-bridge.mjs");
+        let points_to_bridge = arg0
+            .as_deref()
+            .is_some_and(|a| a.ends_with("flock-mcp-bridge.mjs"));
+        let script_exists = bridge_file.is_file();
+        if !points_to_bridge || !script_exists {
+            return McpConfigInspect {
+                valid: false,
+                token_synced: false,
+                stdio_bridge_arg: arg0,
+                error_message: Some(format!(
+                    "Antigravity stdio bridge script missing or misconfigured under {}",
+                    dest.display()
+                )),
+                ..Default::default()
+            };
+        }
+        return McpConfigInspect {
+            valid: true,
+            // Stdio bridge reads auth.token dynamically per request, so token rotation never stales mcp_config.json.
+            token_synced: true,
+            stdio_bridge_arg: arg0,
+            legacy_url: None,
+            error_message: None,
+        };
+    }
+
+    let legacy_url = extract_flock_mcp_url(raw);
+    let token_synced = mcp_config_matches_token(raw, expected_token);
+    McpConfigInspect {
+        valid: legacy_url.is_some(),
+        token_synced,
+        stdio_bridge_arg: None,
+        legacy_url,
+        error_message: None,
+    }
+}
+
+fn collect_prepared_source_files(
+    src: &Path,
+    dest: &Path,
+    token: &str,
+) -> Result<BTreeMap<PathBuf, FileEntry>> {
     let mut files = collect_dir_files(src)?;
     let mcp_rel = PathBuf::from("mcp_config.json");
     if let Some(entry) = files.get_mut(&mcp_rel) {
-        entry.bytes = inject_token_into_mcp_config(&entry.bytes, token)?;
+        entry.bytes = prepare_mcp_config_for_dest(&entry.bytes, dest, token)?;
     }
     Ok(files)
 }

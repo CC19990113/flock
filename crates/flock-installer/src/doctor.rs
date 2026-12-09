@@ -144,22 +144,34 @@ pub(crate) fn doctor_descriptor(
                     .ok()
                     .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
                     .is_some_and(|v| v.get("name").and_then(|n| n.as_str()) == Some("flock"));
-                let mcp_url = fs::read_to_string(&mcp_json_path)
+                let mcp_json = fs::read_to_string(&mcp_json_path)
                     .ok()
-                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-                    .and_then(|v| {
-                        v.get("mcpServers")
-                            .and_then(|m| m.get("flock"))
-                            .and_then(|f| f.get("url"))
-                            .and_then(|u| u.as_str())
-                            .map(str::to_string)
-                    });
-                let mcp_has_url = mcp_url.is_some();
-                let mcp_token_ok = match (auth_token, &mcp_url) {
-                    (Some(tok), Some(url)) => url.contains(&format!("token={tok}")),
-                    _ => mcp_has_url,
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+                let is_stdio = mcp_json
+                    .as_ref()
+                    .and_then(|v| v.pointer("/mcpServers/flock/command"))
+                    .and_then(|u| u.as_str())
+                    .is_some_and(|s| !s.trim().is_empty());
+                let bridge_ok = is_stdio
+                    && agy_dest
+                        .join("scripts")
+                        .join("flock-mcp-bridge.mjs")
+                        .is_file();
+                let mcp_url = mcp_json
+                    .as_ref()
+                    .and_then(|v| v.pointer("/mcpServers/flock/url"))
+                    .and_then(|u| u.as_str())
+                    .map(str::to_string);
+                let mcp_has_transport = bridge_ok || mcp_url.is_some();
+                let mcp_token_ok = if bridge_ok {
+                    true
+                } else {
+                    match (auth_token, &mcp_url) {
+                        (Some(tok), Some(url)) => url.contains(&format!("token={tok}")),
+                        _ => mcp_url.is_some(),
+                    }
                 };
-                let mcp_valid = mcp_has_url && mcp_token_ok;
+                let mcp_valid = mcp_has_transport && mcp_token_ok;
                 (
                     vec![DoctorCheck {
                         name: "antigravity_plugin".to_string(),
@@ -168,7 +180,7 @@ pub(crate) fn doctor_descriptor(
                             "installed at {} (plugin.json={}, mcp_config.json={}, token_wired={})",
                             agy_dest.display(),
                             plugin_valid,
-                            mcp_has_url,
+                            mcp_has_transport,
                             mcp_token_ok
                         ),
                         target: Some("antigravity".to_string()),

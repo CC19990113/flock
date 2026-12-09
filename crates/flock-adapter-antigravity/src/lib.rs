@@ -29,7 +29,7 @@ pub use cli_stream::{
 };
 pub use installer::{
     AntigravityAdapterStash, AntigravityInstallerAdapter, classify_antigravity_processes,
-    inject_token_into_mcp_config, upsert_query_param,
+    inject_token_into_mcp_config, prepare_mcp_config_for_dest, upsert_query_param,
 };
 pub use layout::{
     AGY_CLI_BINARY, ANTIGRAVITY_PEER_ID, APP_DATA_DIR_NAMES, AntigravityLayout, is_forbidden_path,

@@ -925,3 +925,69 @@ fn sessiongraph_falls_back_to_task_md_and_git_root_when_summaries_absent() {
     assert_eq!(parsed.cwd, repo_dir.display().to_string());
     assert!(parsed.created_at > 0 && parsed.last_at > 0);
 }
+
+#[test]
+fn installer_stdio_bridge_resolves_script_path_and_ignores_token_rotation() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let flock_home = tmp.path().join("flock");
+    let dsh_home = tmp.path().join("dsh");
+    let gemini_home = home.join(".gemini");
+    let repo_root = tmp.path().join("repo");
+    fs::create_dir_all(gemini_home.join("antigravity-cli")).unwrap();
+    let src = create_mock_adapter_source(&repo_root);
+    fs::write(
+        src.join("mcp_config.json"),
+        serde_json::to_string_pretty(&json!({
+            "mcpServers": {
+                "flock": {
+                    "command": "node",
+                    "args": ["./scripts/flock-mcp-bridge.mjs"],
+                    "timeoutSeconds": -1,
+                    "tools": {
+                        "flock_wait_inbox": { "background": "always", "eager": true }
+                    }
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let bridge_script = src.join("scripts").join("flock-mcp-bridge.mjs");
+    fs::write(&bridge_script, "#!/usr/bin/env node\n").unwrap();
+
+    let paths = InstallerPaths::for_sandbox(
+        home,
+        flock_home.clone(),
+        dsh_home,
+        gemini_home.clone(),
+        repo_root,
+    );
+    let adapter = AntigravityInstallerAdapter::new();
+    let res = adapter.apply(&paths, false, None).unwrap();
+    assert!(res.changed);
+
+    let dest = gemini_home.join("config").join("plugins").join("flock");
+    let installed_mcp: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(dest.join("mcp_config.json")).unwrap()).unwrap();
+    let expected_bridge = dest.join("scripts").join("flock-mcp-bridge.mjs");
+    assert_eq!(
+        installed_mcp.pointer("/mcpServers/flock/args/0").and_then(|v| v.as_str()),
+        Some(expected_bridge.to_string_lossy().as_ref())
+    );
+    assert!(installed_mcp.pointer("/mcpServers/flock/url").is_none());
+
+    // Idempotent second apply
+    let res2 = adapter.apply(&paths, false, None).unwrap();
+    assert!(!res2.changed);
+
+    // Rotating auth.token does NOT mark stdio bridge plugin stale!
+    fs::write(flock_home.join("auth.token"), "rotated-token-xyz\n").unwrap();
+    let det = adapter.detect(&paths).unwrap();
+    assert!(det.applied);
+    assert!(!det.details.contains("token_stale=true"));
+    let checks = adapter.doctor(&paths).unwrap();
+    assert!(checks.iter().all(|c| c.ok), "unexpected doctor failure: {checks:?}");
+    let doc_msg = &checks.iter().find(|c| c.name == "antigravity_plugin").unwrap().message;
+    assert!(doc_msg.contains("transport=stdio-bridge"), "got: {doc_msg}");
+}
