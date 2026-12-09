@@ -8,7 +8,7 @@ pub enum HarnessIntegrationKind {
     AntigravityPlugin,
     /// DeepSeek Harness Desktop symlink + fenced `cordis.patch.yml` block.
     DshDesktopCordis,
-    /// External/pluggable adapter crate integration (e.g. `flock-adapter-codex`).
+    /// External/pluggable adapter crate integration (e.g. `flock-adapter-claude`, `flock-adapter-codex`).
     ExternalAdapter,
 }
 
@@ -50,6 +50,17 @@ pub const HARNESS_REGISTRY: &[HarnessDescriptor] = &[
         supports_cli: false,
         integration: HarnessIntegrationKind::DshDesktopCordis,
     },
+    HarnessDescriptor {
+        id: "claude",
+        peer_id: "claude",
+        name: "Claude",
+        target: HarnessTarget::Claude,
+        cli_binary: Some("claude"),
+        cli_binary_aliases: &["claude"],
+        supports_gui: true,
+        supports_cli: true,
+        integration: HarnessIntegrationKind::ExternalAdapter,
+    },
 ];
 
 impl HarnessDescriptor {
@@ -58,7 +69,7 @@ impl HarnessDescriptor {
         HARNESS_REGISTRY.iter().find(|d| d.target == target)
     }
 
-    /// Looks up a harness descriptor by canonical harness ID (`antigravity`, `dsh_desktop`).
+    /// Looks up a harness descriptor by canonical harness ID (`antigravity`, `dsh_desktop`, `claude`).
     pub fn find_by_id(id: &str) -> Option<&'static Self> {
         HARNESS_REGISTRY.iter().find(|d| d.id == id)
     }

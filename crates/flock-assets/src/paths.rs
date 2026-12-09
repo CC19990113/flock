@@ -171,14 +171,16 @@ impl AssetPaths {
 
         #[cfg(target_os = "macos")]
         {
-            probes.push((
-                "external:claude-desktop",
-                "Claude Desktop",
-                home.join("Library")
-                    .join("Application Support")
-                    .join("Claude")
-                    .join("claude_desktop_config.json"),
-            ));
+            if self.provider_for("claude").is_none() {
+                probes.push((
+                    "external:claude-desktop",
+                    "Claude Desktop",
+                    home.join("Library")
+                        .join("Application Support")
+                        .join("Claude")
+                        .join("claude_desktop_config.json"),
+                ));
+            }
             probes.push((
                 "external:vscode",
                 "VS Code",
@@ -194,13 +196,15 @@ impl AssetPaths {
         {
             if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
                 let appdata_dir = PathBuf::from(appdata);
-                probes.push((
-                    "external:claude-desktop",
-                    "Claude Desktop",
-                    appdata_dir
-                        .join("Claude")
-                        .join("claude_desktop_config.json"),
-                ));
+                if self.provider_for("claude").is_none() {
+                    probes.push((
+                        "external:claude-desktop",
+                        "Claude Desktop",
+                        appdata_dir
+                            .join("Claude")
+                            .join("claude_desktop_config.json"),
+                    ));
+                }
                 probes.push((
                     "external:vscode",
                     "VS Code",
@@ -744,8 +748,19 @@ pub fn remove_custom_source(paths: &AssetPaths, kind: &str, id: &str) -> Result<
 
 pub fn list_external_sources(paths: &AssetPaths) -> Result<Vec<ExternalSourceInfo>> {
     let mut out = Vec::new();
+    let native_mcp_paths: BTreeSet<PathBuf> = paths
+        .mcp_scan_targets()
+        .into_iter()
+        .filter(|t| !t.harness.starts_with("external:") && !t.harness.starts_with("custom:"))
+        .map(|t| fs::canonicalize(&t.config_path).unwrap_or(t.config_path))
+        .collect();
+
     for (id, label, path) in paths.builtin_external_mcp_probes() {
         if path.is_file() {
+            let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if native_mcp_paths.contains(&canon) {
+                continue;
+            }
             out.push(ExternalSourceInfo {
                 id: id.to_string(),
                 label: label.to_string(),

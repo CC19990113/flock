@@ -338,12 +338,14 @@ fn detect_all_and_doctor_in_sandbox() {
     );
 
     let initial = detect_with_paths(&paths).unwrap();
-    assert_eq!(initial.len(), 2);
+    assert_eq!(initial.len(), 3);
     assert!(initial.iter().all(|d| !d.phase2), "all harnesses must have phase2=false");
     let agy = initial.iter().find(|d| d.id == "antigravity").unwrap();
     assert!(agy.installed && !agy.applied);
     let dsh = initial.iter().find(|d| d.id == "dsh_desktop").unwrap();
     assert!(dsh.installed && !dsh.applied);
+    let claude = initial.iter().find(|d| d.id == "claude").unwrap();
+    assert!(!claude.installed && !claude.applied && claude.supports_gui && claude.supports_cli);
 
     let res = apply_with_paths(&paths, HarnessTarget::All, false).unwrap();
     assert!(res.changed);
@@ -621,19 +623,23 @@ fn all_harnesses_apply_token_wiring_and_rollback() {
         repo,
     );
 
-    assert_eq!(HARNESS_REGISTRY.len(), 2);
+    assert_eq!(HARNESS_REGISTRY.len(), 3);
 
     // Apply all detected harnesses at once
     let res = apply_with_paths(&paths, HarnessTarget::All, false).unwrap();
     assert!(res.changed);
 
     let dets = detect_with_paths(&paths).unwrap();
-    assert_eq!(dets.len(), 2);
-    for d in &dets {
+    assert_eq!(dets.len(), 3);
+    for id in ["antigravity", "dsh_desktop"] {
+        let d = dets.iter().find(|d| d.id == id).unwrap();
         assert!(d.installed, "expected {} installed", d.id);
         assert!(d.applied, "expected {} applied", d.id);
         assert!(!d.phase2, "expected {} phase2=false", d.id);
     }
+    let claude = dets.iter().find(|d| d.id == "claude").unwrap();
+    assert!(!claude.installed && !claude.applied && !claude.phase2);
+    assert!(claude.supports_gui && claude.supports_cli);
 
     // Verify Antigravity plugin stdio bridge is wired and auth.token remains intact
     assert_eq!(

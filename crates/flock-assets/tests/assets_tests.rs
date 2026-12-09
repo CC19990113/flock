@@ -1382,7 +1382,7 @@ fn peer_validation_enforces_supported_asset_peers_strictly() {
     let updated_mcp = set_mcp_peers(
         &sb.paths,
         "demo-mcp",
-        ["antigravity", "dsh", "chatgpt"]
+        ["antigravity", "dsh", "chatgpt", "claude"]
             .into_iter()
             .map(str::to_string)
             .collect(),
@@ -1390,15 +1390,20 @@ fn peer_validation_enforces_supported_asset_peers_strictly() {
     .unwrap();
     assert_eq!(
         updated_mcp.enabled_peers,
-        ["antigravity".to_string(), "chatgpt".to_string(), "dsh".to_string()]
-            .into_iter()
-            .collect()
+        [
+            "antigravity".to_string(),
+            "chatgpt".to_string(),
+            "claude".to_string(),
+            "dsh".to_string()
+        ]
+        .into_iter()
+        .collect()
     );
 
     let updated_skill = set_skill_peers(
         &sb.paths,
         "demo-skill",
-        ["antigravity", "chatgpt"]
+        ["antigravity", "chatgpt", "claude"]
             .into_iter()
             .map(str::to_string)
             .collect(),
@@ -1406,13 +1411,17 @@ fn peer_validation_enforces_supported_asset_peers_strictly() {
     .unwrap();
     assert_eq!(
         updated_skill.enabled_peers,
-        ["antigravity".to_string(), "chatgpt".to_string()]
-            .into_iter()
-            .collect()
+        [
+            "antigravity".to_string(),
+            "chatgpt".to_string(),
+            "claude".to_string()
+        ]
+        .into_iter()
+        .collect()
     );
 
     // Unsupported peers fail validation cleanly
-    for bad_peer in ["claude", "codex", "opencode", "gemini", "totally-unknown"] {
+    for bad_peer in ["codex", "opencode", "gemini", "totally-unknown"] {
         assert!(
             set_mcp_peers(
                 &sb.paths,
@@ -1617,4 +1626,98 @@ fn delete_managed_mcp_auto_rolls_back_stashed_configs_and_reappears_in_scan() {
     .unwrap();
     assert!(delete_managed_mcp(&sb.paths, "manual-mcp").unwrap());
     assert!(!delete_managed_mcp(&sb.paths, "manual-mcp").unwrap());
+}
+
+#[test]
+fn claude_provider_suppresses_duplicate_external_claude_desktop_source() {
+    let sb = Sandbox::new();
+    let desktop_cfg = sb
+        .paths
+        .installer
+        .home_dir
+        .join("Library")
+        .join("Application Support")
+        .join("Claude")
+        .join("claude_desktop_config.json");
+    fs::create_dir_all(desktop_cfg.parent().unwrap()).unwrap();
+    fs::write(
+        &desktop_cfg,
+        r#"{"mcpServers":{"claude-srv":{"command":"npx","args":["-y","demo"]}}}"#,
+    )
+    .unwrap();
+
+    #[cfg(target_os = "macos")]
+    {
+        let external_before = list_external_sources(&sb.paths).unwrap();
+        assert!(
+            external_before
+                .iter()
+                .any(|s| s.id == "external:claude-desktop")
+        );
+    }
+
+    struct MockClaudeProvider {
+        desktop_cfg: PathBuf,
+        skills_dir: PathBuf,
+    }
+
+    impl HarnessAssetProvider for MockClaudeProvider {
+        fn peer_id(&self) -> &'static str {
+            "claude"
+        }
+
+        fn mcp_targets(&self, _paths: &AssetPaths) -> Vec<McpScanTarget> {
+            vec![McpScanTarget {
+                harness: "claude".to_string(),
+                config_path: self.desktop_cfg.clone(),
+                format: flock_assets::paths::McpConfigFormat::JsonMcpServers,
+                root_key: "mcpServers".to_string(),
+                takeover_supported: true,
+                source_note: Some("Claude Desktop".to_string()),
+            }]
+        }
+
+        fn skill_targets(&self, _paths: &AssetPaths) -> Vec<SkillScanTarget> {
+            vec![SkillScanTarget {
+                harness: "claude".to_string(),
+                skills_dir: self.skills_dir.clone(),
+                takeover_supported: true,
+                source_note: None,
+            }]
+        }
+
+        fn canonical_skill_dir(&self, _paths: &AssetPaths) -> Option<PathBuf> {
+            Some(self.skills_dir.clone())
+        }
+    }
+
+    let claude_skills = sb.paths.installer.home_dir.join(".claude").join("skills");
+    let paths_with_claude = sb.paths.with_provider(Arc::new(MockClaudeProvider {
+        desktop_cfg,
+        skills_dir: claude_skills.clone(),
+    }));
+
+    assert_eq!(
+        paths_with_claude.canonical_skill_dir("claude"),
+        Some(claude_skills)
+    );
+    let scan_targets = paths_with_claude.mcp_scan_targets();
+    assert_eq!(
+        scan_targets
+            .iter()
+            .filter(|t| t.harness == "claude")
+            .count(),
+        1
+    );
+    assert!(
+        !scan_targets
+            .iter()
+            .any(|t| t.harness == "external:claude-desktop")
+    );
+    let external_after = list_external_sources(&paths_with_claude).unwrap();
+    assert!(
+        !external_after
+            .iter()
+            .any(|s| s.id == "external:claude-desktop")
+    );
 }

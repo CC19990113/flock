@@ -181,6 +181,66 @@ pub fn codex_home() -> PathBuf {
     user_home_dir().join(".codex")
 }
 
+/// Returns `$CLAUDE_CONFIG_DIR` or `~/.claude`.
+pub fn claude_home() -> PathBuf {
+    if let Some(val) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(val);
+    }
+    user_home_dir().join(".claude")
+}
+
+/// Returns `~/.claude.json` (Claude Code CLI user config file).
+pub fn claude_json_path() -> PathBuf {
+    user_home_dir().join(".claude.json")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DesktopConfigPlatform {
+    MacOs,
+    Windows,
+    Linux,
+}
+
+fn resolve_claude_desktop_config_path(
+    platform: DesktopConfigPlatform,
+    home: &Path,
+    appdata: Option<&Path>,
+) -> PathBuf {
+    match platform {
+        DesktopConfigPlatform::MacOs => home
+            .join("Library")
+            .join("Application Support")
+            .join("Claude")
+            .join("claude_desktop_config.json"),
+        DesktopConfigPlatform::Windows => appdata
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| home.join("AppData").join("Roaming"))
+            .join("Claude")
+            .join("claude_desktop_config.json"),
+        DesktopConfigPlatform::Linux => home
+            .join(".config")
+            .join("Claude")
+            .join("claude_desktop_config.json"),
+    }
+}
+
+/// Returns the platform-specific Claude Desktop configuration path:
+/// - macOS: `~/Library/Application Support/Claude/claude_desktop_config.json`
+/// - Windows: `%APPDATA%/Claude/claude_desktop_config.json`
+/// - Linux: `~/.config/Claude/claude_desktop_config.json`
+pub fn claude_desktop_config_path() -> PathBuf {
+    let platform = if cfg!(target_os = "macos") {
+        DesktopConfigPlatform::MacOs
+    } else if cfg!(windows) {
+        DesktopConfigPlatform::Windows
+    } else {
+        DesktopConfigPlatform::Linux
+    };
+    let home = user_home_dir();
+    let appdata = non_empty_env_path("APPDATA");
+    resolve_claude_desktop_config_path(platform, &home, appdata.as_deref())
+}
+
 fn lexical_normalize_path(path: &Path) -> PathBuf {
     use std::path::Component;
     let mut out = PathBuf::new();
@@ -568,6 +628,42 @@ mod tests {
         assert_eq!(
             launchd_plist_path(),
             user_home_dir().join("Library/LaunchAgents/ai.flock.daemon.plist")
+        );
+        assert_eq!(claude_json_path(), user_home_dir().join(".claude.json"));
+        let fake_home = PathBuf::from("/tmp/claude-home-test");
+        let fake_appdata = PathBuf::from(r"C:\Users\alice\AppData\Roaming");
+        assert_eq!(
+            resolve_claude_desktop_config_path(DesktopConfigPlatform::MacOs, &fake_home, None),
+            fake_home
+                .join("Library")
+                .join("Application Support")
+                .join("Claude")
+                .join("claude_desktop_config.json")
+        );
+        assert_eq!(
+            resolve_claude_desktop_config_path(
+                DesktopConfigPlatform::Windows,
+                &fake_home,
+                Some(&fake_appdata),
+            ),
+            fake_appdata
+                .join("Claude")
+                .join("claude_desktop_config.json")
+        );
+        assert_eq!(
+            resolve_claude_desktop_config_path(DesktopConfigPlatform::Windows, &fake_home, None),
+            fake_home
+                .join("AppData")
+                .join("Roaming")
+                .join("Claude")
+                .join("claude_desktop_config.json")
+        );
+        assert_eq!(
+            resolve_claude_desktop_config_path(DesktopConfigPlatform::Linux, &fake_home, None),
+            fake_home
+                .join(".config")
+                .join("Claude")
+                .join("claude_desktop_config.json")
         );
     }
 

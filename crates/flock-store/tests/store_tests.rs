@@ -1,6 +1,7 @@
 use flock_core::{
-    now_unix_ms, ChatMessage, DeliveryRecord, DeliveryStatus, HarnessKind, PeerEndpoint,
-    PeerPermissions, PeerProfile, RunState, SessionFilter, SessionRef, SessionStrategy,
+    now_unix_ms, ChatMessage, DeliveryRecord, DeliveryStatus, DispatchPreference, HarnessKind,
+    PeerEndpoint, PeerPermissions, PeerProfile, RunState, SessionFilter, SessionRef,
+    SessionStrategy,
 };
 use flock_store::FlockStore;
 use rusqlite::Connection;
@@ -12,7 +13,7 @@ fn test_peers_sessions_rooms_fts_and_recovery() {
 
     // Default peers seeded + peers.toml written
     let peers = store.list_peers().unwrap();
-    assert_eq!(peers.len(), 3);
+    assert_eq!(peers.len(), 4);
     assert!(dir.path().join("peers.toml").exists());
 
     // Custom peer upsert & delete
@@ -421,7 +422,7 @@ retry_backoff_ms = 1000
 
     let store = FlockStore::open(dir.path()).unwrap();
     let peers = store.list_peers().unwrap();
-    assert_eq!(peers.len(), 3);
+    assert_eq!(peers.len(), 4);
 
     // Existing user-configured peer must remain intact
     let agy = store.get_peer("antigravity").unwrap().unwrap();
@@ -440,11 +441,20 @@ retry_backoff_ms = 1000
         store.get_peer("chatgpt").unwrap().is_some(),
         "expected missing default peer chatgpt to be seeded"
     );
+    let claude = store
+        .get_peer("claude")
+        .unwrap()
+        .expect("expected missing default peer claude to be seeded");
+    assert_eq!(claude.harness_kind, HarnessKind::Claude);
+    assert_eq!(
+        claude.permissions.dispatch_preference,
+        DispatchPreference::AppFirst
+    );
 
     // Re-opening must preserve both custom peer and seeded defaults
     drop(store);
     let reopened = FlockStore::open(dir.path()).unwrap();
-    assert_eq!(reopened.list_peers().unwrap().len(), 3);
+    assert_eq!(reopened.list_peers().unwrap().len(), 4);
     assert_eq!(
         reopened.get_peer("antigravity").unwrap().unwrap().display_name,
         "My Custom Antigravity"
@@ -480,7 +490,10 @@ url = "http://10.0.0.2:47200"
     let store = FlockStore::open(dir.path()).unwrap();
     let mut peer_ids: Vec<String> = store.list_peers().unwrap().into_iter().map(|p| p.id).collect();
     peer_ids.sort();
-    assert_eq!(peer_ids, vec!["antigravity", "chatgpt", "dsh", "partner-remote"]);
+    assert_eq!(
+        peer_ids,
+        vec!["antigravity", "chatgpt", "claude", "dsh", "partner-remote"]
+    );
 
     assert_eq!(
         store.get_peer("antigravity").unwrap().unwrap().display_name,
@@ -494,5 +507,5 @@ url = "http://10.0.0.2:47200"
     // Second boot is idempotent
     drop(store);
     let reopened = FlockStore::open(dir.path()).unwrap();
-    assert_eq!(reopened.list_peers().unwrap().len(), 4);
+    assert_eq!(reopened.list_peers().unwrap().len(), 5);
 }

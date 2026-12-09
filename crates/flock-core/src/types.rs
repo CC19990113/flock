@@ -40,6 +40,17 @@ pub enum HarnessKind {
         alias = "Codex"
     )]
     ChatGpt,
+    #[serde(
+        rename = "claude",
+        alias = "Claude",
+        alias = "claude_code",
+        alias = "claude-code",
+        alias = "ClaudeCode",
+        alias = "claude_desktop",
+        alias = "claude-desktop",
+        alias = "ClaudeDesktop"
+    )]
+    Claude,
     #[serde(alias = "Remote")]
     Remote,
 }
@@ -50,6 +61,7 @@ impl fmt::Display for HarnessKind {
             Self::Antigravity => "antigravity",
             Self::DshDesktop => "dsh_desktop",
             Self::ChatGpt => "chatgpt",
+            Self::Claude => "claude",
             Self::Remote => "remote",
         };
         f.write_str(s)
@@ -182,6 +194,20 @@ pub fn default_peers() -> Vec<PeerProfile> {
                 "sessions".to_string(),
             ],
             description: "ChatGPT (Codex CLI) agent peer".to_string(),
+            endpoint: PeerEndpoint::Local,
+            permissions: PeerPermissions::default(),
+        },
+        PeerProfile {
+            id: "claude".to_string(),
+            display_name: "Claude".to_string(),
+            harness_kind: HarnessKind::Claude,
+            capabilities: vec![
+                "coding".to_string(),
+                "terminal".to_string(),
+                "workspace".to_string(),
+                "sessions".to_string(),
+            ],
+            description: "Claude (Claude.app & Claude Code CLI) agent peer".to_string(),
             endpoint: PeerEndpoint::Local,
             permissions: PeerPermissions::default(),
         },
@@ -486,6 +512,17 @@ pub enum HarnessTarget {
         alias = "Codex"
     )]
     ChatGpt,
+    #[serde(
+        rename = "claude",
+        alias = "Claude",
+        alias = "claude_code",
+        alias = "claude-code",
+        alias = "ClaudeCode",
+        alias = "claude_desktop",
+        alias = "claude-desktop",
+        alias = "ClaudeDesktop"
+    )]
+    Claude,
 }
 
 impl fmt::Display for HarnessTarget {
@@ -495,6 +532,7 @@ impl fmt::Display for HarnessTarget {
             Self::Antigravity => f.write_str("antigravity"),
             Self::DshDesktop => f.write_str("dsh_desktop"),
             Self::ChatGpt => f.write_str("chatgpt"),
+            Self::Claude => f.write_str("claude"),
         }
     }
 }
@@ -696,11 +734,36 @@ mod tests {
         }
         assert_eq!(serde_json::to_string(&HarnessTarget::ChatGpt).unwrap(), "\"chatgpt\"");
         assert_eq!(serde_json::to_string(&HarnessKind::ChatGpt).unwrap(), "\"chatgpt\"");
+        for alias in [
+            "\"claude\"",
+            "\"Claude\"",
+            "\"claude_code\"",
+            "\"claude-code\"",
+            "\"ClaudeCode\"",
+            "\"claude_desktop\"",
+            "\"claude-desktop\"",
+            "\"ClaudeDesktop\"",
+        ] {
+            assert_eq!(
+                serde_json::from_str::<HarnessTarget>(alias).unwrap(),
+                HarnessTarget::Claude
+            );
+            assert_eq!(
+                serde_json::from_str::<HarnessKind>(alias).unwrap(),
+                HarnessKind::Claude
+            );
+        }
+        assert_eq!(serde_json::to_string(&HarnessTarget::Claude).unwrap(), "\"claude\"");
+        assert_eq!(serde_json::to_string(&HarnessKind::Claude).unwrap(), "\"claude\"");
         let peers = default_peers();
-        assert_eq!(peers.len(), 3);
+        assert_eq!(peers.len(), 4);
         let chatgpt = peers.iter().find(|p| p.id == "chatgpt").unwrap();
         assert_eq!(chatgpt.display_name, "ChatGPT");
         assert_eq!(chatgpt.harness_kind, HarnessKind::ChatGpt);
         assert_eq!(chatgpt.permissions.dispatch_preference, DispatchPreference::AppFirst);
+        let claude = peers.iter().find(|p| p.id == "claude").unwrap();
+        assert_eq!(claude.display_name, "Claude");
+        assert_eq!(claude.harness_kind, HarnessKind::Claude);
+        assert_eq!(claude.permissions.dispatch_preference, DispatchPreference::AppFirst);
     }
 }

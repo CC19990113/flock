@@ -134,6 +134,10 @@ fn rollback_all(paths: &InstallerPaths, dry_run: bool) -> Result<ApplyResult> {
         Vec::with_capacity(HARNESS_REGISTRY.len());
 
     for desc in HARNESS_REGISTRY {
+        if desc.integration == HarnessIntegrationKind::ExternalAdapter {
+            per_harness.push((desc.id, None));
+            continue;
+        }
         let res = rollback_descriptor(paths, desc, dry_run, shared_backup.as_deref())?;
         per_harness.push((desc.id, Some(res)));
     }

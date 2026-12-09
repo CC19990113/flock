@@ -405,7 +405,7 @@ fn classify_running_modes(processes: &[ProcessEntry], target: HarnessTarget) -> 
                     gui = true;
                 }
             }
-            HarnessTarget::All | HarnessTarget::ChatGpt => {}
+            HarnessTarget::All | HarnessTarget::ChatGpt | HarnessTarget::Claude => {}
         }
 
         // macOS / Unix CLI terminal process matching.
@@ -414,7 +414,7 @@ fn classify_running_modes(processes: &[ProcessEntry], target: HarnessTarget) -> 
             HarnessTarget::DshDesktop => {
                 matches_cli_process(args, &["dsh"], &["/dsh/cli.js", "/dsh-cli/cli.js"])
             }
-            HarnessTarget::All | HarnessTarget::ChatGpt => false,
+            HarnessTarget::All | HarnessTarget::ChatGpt | HarnessTarget::Claude => false,
         };
         if is_cli {
             cli = true;
@@ -580,7 +580,7 @@ mod tests {
         paths.probe_processes = false;
 
         let detected = detect_with_paths(&paths).unwrap();
-        assert_eq!(detected.len(), 2);
+        assert_eq!(detected.len(), 3);
         let by_id = |id: &str| detected.iter().find(|d| d.id == id).unwrap().clone();
 
         let agy = by_id("antigravity");
@@ -590,5 +590,9 @@ mod tests {
         let dsh = by_id("dsh_desktop");
         assert_eq!((dsh.supports_gui, dsh.supports_cli), (true, false));
         assert!(!dsh.running_cli);
+
+        let claude = by_id("claude");
+        assert_eq!((claude.supports_gui, claude.supports_cli), (true, true));
+        assert!(!claude.phase2);
     }
 }

@@ -1099,5 +1099,132 @@ mod tests {
             chatgpt_res.steps[0].text.as_deref(),
             Some("from indexed chatgpt scanner")
         );
+
+        // Also verify pluggable "claude" scanner resolves both via SQLite index and unindexed locate_session_log
+        let claude_indexed_log = tmp.path().join("claude-indexed.jsonl");
+        let claude_live_log = tmp.path().join("claude-live.jsonl");
+        fs::write(&claude_indexed_log, "claude indexed payload").unwrap();
+        fs::write(&claude_live_log, "claude live payload").unwrap();
+
+        struct PluggableClaudeScanner {
+            indexed_log: PathBuf,
+            live_log: PathBuf,
+        }
+
+        impl SessionSourceScanner for PluggableClaudeScanner {
+            fn source_id(&self) -> &'static str {
+                "claude"
+            }
+
+            fn scan(&self, _config: &SessionGraphConfig) -> Vec<crate::DiscoveredSession> {
+                vec![crate::DiscoveredSession {
+                    source: "claude",
+                    source_path: self.indexed_log.display().to_string(),
+                    session_dir: self.indexed_log.parent().unwrap().to_path_buf(),
+                    file_path: self.indexed_log.clone(),
+                    workspace_fallback: "/tmp/ws-claude".to_owned(),
+                    id_fallback: "claude-sess-indexed".to_owned(),
+                    mtime: 200,
+                    size: 22,
+                    payload: crate::DiscoveredPayload::Preparsed(crate::ParsedSession {
+                        id: "claude-sess-indexed".to_owned(),
+                        cwd: "/tmp/ws-claude".to_owned(),
+                        title: Some("Claude session".to_owned()),
+                        created_at: 200,
+                        last_at: 200,
+                        parent_session: None,
+                        origin: Some("claude".to_owned()),
+                        agent_preset: None,
+                        turns: 1,
+                        entries: Vec::new(),
+                    }),
+                }]
+            }
+
+            fn parse(
+                &self,
+                _discovered: &crate::DiscoveredSession,
+                _limits: &crate::ParseLimits,
+            ) -> Result<crate::ParsedSession, String> {
+                Err("unused".to_owned())
+            }
+
+            fn locate_session_log(
+                &self,
+                _config: &SessionGraphConfig,
+                session_id: &str,
+            ) -> Option<PathBuf> {
+                (session_id == "claude-sess-live").then(|| self.live_log.clone())
+            }
+
+            fn extract_work_record(
+                &self,
+                source_path: &Path,
+                req: &WorkRecordRequest,
+            ) -> crate::Result<Option<WorkRecordResult>> {
+                let label = if source_path == self.indexed_log {
+                    "from indexed claude scanner"
+                } else {
+                    assert_eq!(source_path, self.live_log);
+                    "from live claude locate_session_log"
+                };
+                Ok(Some(WorkRecordResult {
+                    available: true,
+                    source: Some("claude".to_owned()),
+                    session_id: Some(req.session_id.clone()),
+                    turn: Some(1),
+                    steps: vec![WorkRecordStep {
+                        seq: 1,
+                        time: 200,
+                        kind: WorkStepKind::Thinking,
+                        text: Some(label.to_owned()),
+                        call_id: None,
+                        tool_name: None,
+                        tool_input: None,
+                        tool_output: None,
+                        is_error: None,
+                    }],
+                    note: None,
+                }))
+            }
+        }
+
+        let claude_cfg = SessionGraphConfig::isolated(tmp.path().join("sg-claude.db"));
+        let claude_engine = SessionGraphEngine::with_scanners(
+            claude_cfg,
+            vec![Box::new(PluggableClaudeScanner {
+                indexed_log: claude_indexed_log,
+                live_log: claude_live_log,
+            })],
+        );
+        claude_engine.index(crate::IndexRequest::default()).unwrap();
+
+        let claude_indexed_res = claude_engine.read_work_record(&WorkRecordRequest {
+            source: None,
+            session_id: "claude-sess-indexed".to_owned(),
+            target_time_ms: None,
+            message_content: None,
+            max_steps: None,
+        });
+        assert!(claude_indexed_res.available);
+        assert_eq!(claude_indexed_res.source.as_deref(), Some("claude"));
+        assert_eq!(
+            claude_indexed_res.steps[0].text.as_deref(),
+            Some("from indexed claude scanner")
+        );
+
+        let claude_live_res = claude_engine.read_work_record(&WorkRecordRequest {
+            source: Some("claude".to_owned()),
+            session_id: "claude-sess-live".to_owned(),
+            target_time_ms: None,
+            message_content: None,
+            max_steps: None,
+        });
+        assert!(claude_live_res.available);
+        assert_eq!(claude_live_res.source.as_deref(), Some("claude"));
+        assert_eq!(
+            claude_live_res.steps[0].text.as_deref(),
+            Some("from live claude locate_session_log")
+        );
     }
 }
