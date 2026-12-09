@@ -61,6 +61,17 @@ pub const HARNESS_REGISTRY: &[HarnessDescriptor] = &[
         supports_cli: true,
         integration: HarnessIntegrationKind::ExternalAdapter,
     },
+    HarnessDescriptor {
+        id: "grok",
+        peer_id: "grok",
+        name: "Grok Build",
+        target: HarnessTarget::Grok,
+        cli_binary: Some("agent"),
+        cli_binary_aliases: &["agent", "cursor-agent", "grok-build"],
+        supports_gui: true,
+        supports_cli: true,
+        integration: HarnessIntegrationKind::ExternalAdapter,
+    },
 ];
 
 impl HarnessDescriptor {
@@ -69,7 +80,7 @@ impl HarnessDescriptor {
         HARNESS_REGISTRY.iter().find(|d| d.target == target)
     }
 
-    /// Looks up a harness descriptor by canonical harness ID (`antigravity`, `dsh_desktop`, `claude`).
+    /// Looks up a harness descriptor by canonical harness ID (`antigravity`, `dsh_desktop`, `claude`, `grok`).
     pub fn find_by_id(id: &str) -> Option<&'static Self> {
         HARNESS_REGISTRY.iter().find(|d| d.id == id)
     }

@@ -13,7 +13,7 @@ fn test_peers_sessions_rooms_fts_and_recovery() {
 
     // Default peers seeded + peers.toml written
     let peers = store.list_peers().unwrap();
-    assert_eq!(peers.len(), 4);
+    assert_eq!(peers.len(), 5);
     assert!(dir.path().join("peers.toml").exists());
 
     // Custom peer upsert & delete
@@ -422,7 +422,7 @@ retry_backoff_ms = 1000
 
     let store = FlockStore::open(dir.path()).unwrap();
     let peers = store.list_peers().unwrap();
-    assert_eq!(peers.len(), 4);
+    assert_eq!(peers.len(), 5);
 
     // Existing user-configured peer must remain intact
     let agy = store.get_peer("antigravity").unwrap().unwrap();
@@ -450,11 +450,21 @@ retry_backoff_ms = 1000
         claude.permissions.dispatch_preference,
         DispatchPreference::AppFirst
     );
+    let grok = store
+        .get_peer("grok")
+        .unwrap()
+        .expect("expected missing default peer grok to be seeded");
+    assert_eq!(grok.display_name, "Grok Build");
+    assert_eq!(grok.harness_kind, HarnessKind::Grok);
+    assert_eq!(
+        grok.permissions.dispatch_preference,
+        DispatchPreference::AppFirst
+    );
 
     // Re-opening must preserve both custom peer and seeded defaults
     drop(store);
     let reopened = FlockStore::open(dir.path()).unwrap();
-    assert_eq!(reopened.list_peers().unwrap().len(), 4);
+    assert_eq!(reopened.list_peers().unwrap().len(), 5);
     assert_eq!(
         reopened.get_peer("antigravity").unwrap().unwrap().display_name,
         "My Custom Antigravity"
@@ -492,7 +502,7 @@ url = "http://10.0.0.2:47200"
     peer_ids.sort();
     assert_eq!(
         peer_ids,
-        vec!["antigravity", "chatgpt", "claude", "dsh", "partner-remote"]
+        vec!["antigravity", "chatgpt", "claude", "dsh", "grok", "partner-remote"]
     );
 
     assert_eq!(
@@ -507,5 +517,5 @@ url = "http://10.0.0.2:47200"
     // Second boot is idempotent
     drop(store);
     let reopened = FlockStore::open(dir.path()).unwrap();
-    assert_eq!(reopened.list_peers().unwrap().len(), 5);
+    assert_eq!(reopened.list_peers().unwrap().len(), 6);
 }

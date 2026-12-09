@@ -902,6 +902,10 @@ args = []
 [mcp_servers.node_repl.env]
 SKY_CUA_SERVICE_PATH = "/tmp/Codex Computer Use.app"
 
+[mcp_servers.grok_bundle_helper]
+command = "/Applications/Grok Build.app/Contents/Resources/app/bin/grok-build"
+args = ["agent"]
+
 [mcp_servers.codegraph]
 command = "codegraph"
 args = ["serve", "--mcp"]
@@ -922,6 +926,7 @@ args = ["serve", "--mcp"]
     assert!(!groups.iter().any(|g| g.id == "developer-knowledge"));
     assert!(!groups.iter().any(|g| g.id == "computer-use"));
     assert!(!groups.iter().any(|g| g.id == "node_repl"));
+    assert!(!groups.iter().any(|g| g.id == "grok_bundle_helper"));
 }
 
 #[test]
@@ -1382,7 +1387,7 @@ fn peer_validation_enforces_supported_asset_peers_strictly() {
     let updated_mcp = set_mcp_peers(
         &sb.paths,
         "demo-mcp",
-        ["antigravity", "dsh", "chatgpt", "claude"]
+        ["antigravity", "dsh", "chatgpt", "claude", "grok"]
             .into_iter()
             .map(str::to_string)
             .collect(),
@@ -1394,7 +1399,8 @@ fn peer_validation_enforces_supported_asset_peers_strictly() {
             "antigravity".to_string(),
             "chatgpt".to_string(),
             "claude".to_string(),
-            "dsh".to_string()
+            "dsh".to_string(),
+            "grok".to_string()
         ]
         .into_iter()
         .collect()
@@ -1403,7 +1409,7 @@ fn peer_validation_enforces_supported_asset_peers_strictly() {
     let updated_skill = set_skill_peers(
         &sb.paths,
         "demo-skill",
-        ["antigravity", "chatgpt", "claude"]
+        ["antigravity", "chatgpt", "claude", "grok"]
             .into_iter()
             .map(str::to_string)
             .collect(),
@@ -1414,14 +1420,15 @@ fn peer_validation_enforces_supported_asset_peers_strictly() {
         [
             "antigravity".to_string(),
             "chatgpt".to_string(),
-            "claude".to_string()
+            "claude".to_string(),
+            "grok".to_string()
         ]
         .into_iter()
         .collect()
     );
 
     // Unsupported peers fail validation cleanly
-    for bad_peer in ["codex", "opencode", "gemini", "totally-unknown"] {
+    for bad_peer in ["codex", "cursor", "opencode", "gemini", "totally-unknown"] {
         assert!(
             set_mcp_peers(
                 &sb.paths,
@@ -1720,4 +1727,144 @@ fn claude_provider_suppresses_duplicate_external_claude_desktop_source() {
             .iter()
             .any(|s| s.id == "external:claude-desktop")
     );
+}
+
+#[test]
+fn grok_provider_suppresses_duplicate_external_cursor_mcp_and_skill_sources() {
+    let sb = Sandbox::new();
+    let home = &sb.paths.installer.home_dir;
+    let cursor_mcp = home.join(".cursor").join("mcp.json");
+    let cursor_skills = home.join(".cursor").join("skills");
+    fs::create_dir_all(cursor_mcp.parent().unwrap()).unwrap();
+    fs::write(
+        &cursor_mcp,
+        r#"{"mcpServers":{"cursor-srv":{"command":"npx","args":["-y","demo"]}}}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(cursor_skills.join("cursor-skill")).unwrap();
+    fs::write(
+        cursor_skills.join("cursor-skill").join("SKILL.md"),
+        "---\nname: cursor-skill\ndescription: Cursor skill\n---\n",
+    )
+    .unwrap();
+
+    // Without a grok provider (Sandbox::new()), both MCP and skill external:cursor probes remain active
+    let external_before = list_external_sources(&sb.paths).unwrap();
+    assert!(
+        external_before
+            .iter()
+            .any(|s| s.id == "external:cursor" && s.kind == "mcp")
+    );
+    assert!(
+        external_before
+            .iter()
+            .any(|s| s.id == "external:cursor" && s.kind == "skill")
+    );
+
+    struct MockGrokProvider {
+        mcp_path: PathBuf,
+        skills_dir: PathBuf,
+    }
+
+    impl HarnessAssetProvider for MockGrokProvider {
+        fn peer_id(&self) -> &'static str {
+            "grok"
+        }
+
+        fn mcp_targets(&self, _paths: &AssetPaths) -> Vec<McpScanTarget> {
+            vec![McpScanTarget {
+                harness: "grok".to_string(),
+                config_path: self.mcp_path.clone(),
+                format: flock_assets::paths::McpConfigFormat::JsonMcpServers,
+                root_key: "mcpServers".to_string(),
+                takeover_supported: true,
+                source_note: Some("Grok Build".to_string()),
+            }]
+        }
+
+        fn skill_targets(&self, _paths: &AssetPaths) -> Vec<SkillScanTarget> {
+            vec![SkillScanTarget {
+                harness: "grok".to_string(),
+                skills_dir: self.skills_dir.clone(),
+                takeover_supported: true,
+                source_note: None,
+            }]
+        }
+
+        fn canonical_skill_dir(&self, _paths: &AssetPaths) -> Option<PathBuf> {
+            Some(self.skills_dir.clone())
+        }
+    }
+
+    // Even when the provider uses custom paths (e.g. $CURSOR_CONFIG_DIR), external:cursor is suppressed
+    let alt_mcp = sb._tmp.path().join("alt-cursor").join("mcp.json");
+    let alt_skills = sb._tmp.path().join("alt-cursor").join("skills");
+    fs::create_dir_all(&alt_skills).unwrap();
+    fs::write(&alt_mcp, r#"{"mcpServers":{}}"#).unwrap();
+
+    let paths_with_grok = sb.paths.with_provider(Arc::new(MockGrokProvider {
+        mcp_path: alt_mcp,
+        skills_dir: alt_skills.clone(),
+    }));
+
+    assert_eq!(
+        paths_with_grok.canonical_skill_dir("grok"),
+        Some(alt_skills)
+    );
+    let mcp_targets = paths_with_grok.mcp_scan_targets();
+    assert_eq!(
+        mcp_targets.iter().filter(|t| t.harness == "grok").count(),
+        1
+    );
+    assert!(!mcp_targets.iter().any(|t| t.harness == "external:cursor"));
+
+    let skill_targets = paths_with_grok.skill_scan_targets();
+    assert_eq!(
+        skill_targets.iter().filter(|t| t.harness == "grok").count(),
+        1
+    );
+    assert!(!skill_targets.iter().any(|t| t.harness == "external:cursor"));
+
+    let external_after = list_external_sources(&paths_with_grok).unwrap();
+    assert!(!external_after.iter().any(|s| s.id == "external:cursor"));
+}
+
+#[test]
+fn list_external_sources_dedups_native_skill_targets() {
+    let sb = Sandbox::new();
+    let windsurf_skills = sb.paths.installer.home_dir.join(".windsurf").join("skills");
+    fs::create_dir_all(&windsurf_skills).unwrap();
+
+    struct NativeOverlapProvider {
+        skills_dir: PathBuf,
+    }
+
+    impl HarnessAssetProvider for NativeOverlapProvider {
+        fn peer_id(&self) -> &'static str {
+            "antigravity"
+        }
+
+        fn mcp_targets(&self, _paths: &AssetPaths) -> Vec<McpScanTarget> {
+            Vec::new()
+        }
+
+        fn skill_targets(&self, _paths: &AssetPaths) -> Vec<SkillScanTarget> {
+            vec![SkillScanTarget {
+                harness: "antigravity".to_string(),
+                skills_dir: self.skills_dir.clone(),
+                takeover_supported: true,
+                source_note: None,
+            }]
+        }
+
+        fn canonical_skill_dir(&self, _paths: &AssetPaths) -> Option<PathBuf> {
+            Some(self.skills_dir.clone())
+        }
+    }
+
+    let paths_with_overlap = sb.paths.with_provider(Arc::new(NativeOverlapProvider {
+        skills_dir: windsurf_skills,
+    }));
+    let external = list_external_sources(&paths_with_overlap).unwrap();
+    assert!(!external.iter().any(|s| s.id == "external:windsurf"));
 }

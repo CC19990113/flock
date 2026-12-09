@@ -1227,4 +1227,134 @@ mod tests {
             Some("from live claude locate_session_log")
         );
     }
+
+    #[test]
+    fn pluggable_grok_scanner_resolves_indexed_and_live_work_records() {
+        let tmp = tempfile::tempdir().unwrap();
+        let indexed_log = tmp.path().join("grok-indexed.jsonl");
+        let live_log = tmp.path().join("grok-live.jsonl");
+        fs::write(&indexed_log, "grok indexed payload").unwrap();
+        fs::write(&live_log, "grok live payload").unwrap();
+
+        struct PluggableGrokScanner {
+            indexed_log: PathBuf,
+            live_log: PathBuf,
+        }
+
+        impl SessionSourceScanner for PluggableGrokScanner {
+            fn source_id(&self) -> &'static str {
+                "grok"
+            }
+
+            fn scan(&self, _config: &SessionGraphConfig) -> Vec<crate::DiscoveredSession> {
+                vec![crate::DiscoveredSession {
+                    source: "grok",
+                    source_path: self.indexed_log.display().to_string(),
+                    session_dir: self.indexed_log.parent().unwrap().to_path_buf(),
+                    file_path: self.indexed_log.clone(),
+                    workspace_fallback: "/tmp/ws-grok".to_owned(),
+                    id_fallback: "grok-sess-indexed".to_owned(),
+                    mtime: 300,
+                    size: 20,
+                    payload: crate::DiscoveredPayload::Preparsed(crate::ParsedSession {
+                        id: "grok-sess-indexed".to_owned(),
+                        cwd: "/tmp/ws-grok".to_owned(),
+                        title: Some("Grok Build session".to_owned()),
+                        created_at: 300,
+                        last_at: 300,
+                        parent_session: None,
+                        origin: Some("grok".to_owned()),
+                        agent_preset: None,
+                        turns: 1,
+                        entries: Vec::new(),
+                    }),
+                }]
+            }
+
+            fn parse(
+                &self,
+                _discovered: &crate::DiscoveredSession,
+                _limits: &crate::ParseLimits,
+            ) -> Result<crate::ParsedSession, String> {
+                Err("unused".to_owned())
+            }
+
+            fn locate_session_log(
+                &self,
+                _config: &SessionGraphConfig,
+                session_id: &str,
+            ) -> Option<PathBuf> {
+                (session_id == "grok-sess-live").then(|| self.live_log.clone())
+            }
+
+            fn extract_work_record(
+                &self,
+                source_path: &Path,
+                req: &WorkRecordRequest,
+            ) -> crate::Result<Option<WorkRecordResult>> {
+                let label = if source_path == self.indexed_log {
+                    "from indexed grok scanner"
+                } else {
+                    assert_eq!(source_path, self.live_log);
+                    "from live grok locate_session_log"
+                };
+                Ok(Some(WorkRecordResult {
+                    available: true,
+                    source: Some("grok".to_owned()),
+                    session_id: Some(req.session_id.clone()),
+                    turn: Some(1),
+                    steps: vec![WorkRecordStep {
+                        seq: 1,
+                        time: 300,
+                        kind: WorkStepKind::Thinking,
+                        text: Some(label.to_owned()),
+                        call_id: None,
+                        tool_name: None,
+                        tool_input: None,
+                        tool_output: None,
+                        is_error: None,
+                    }],
+                    note: None,
+                }))
+            }
+        }
+
+        let cfg = SessionGraphConfig::isolated(tmp.path().join("sg-grok.db"));
+        let engine = SessionGraphEngine::with_scanners(
+            cfg,
+            vec![Box::new(PluggableGrokScanner {
+                indexed_log,
+                live_log,
+            })],
+        );
+        engine.index(crate::IndexRequest::default()).unwrap();
+
+        let indexed_res = engine.read_work_record(&WorkRecordRequest {
+            source: None,
+            session_id: "grok-sess-indexed".to_owned(),
+            target_time_ms: None,
+            message_content: None,
+            max_steps: None,
+        });
+        assert!(indexed_res.available);
+        assert_eq!(indexed_res.source.as_deref(), Some("grok"));
+        assert_eq!(
+            indexed_res.steps[0].text.as_deref(),
+            Some("from indexed grok scanner")
+        );
+
+        let live_res = engine.read_work_record(&WorkRecordRequest {
+            source: Some("grok".to_owned()),
+            session_id: "grok-sess-live".to_owned(),
+            target_time_ms: None,
+            message_content: None,
+            max_steps: None,
+        });
+        assert!(live_res.available);
+        assert_eq!(live_res.source.as_deref(), Some("grok"));
+        assert_eq!(
+            live_res.steps[0].text.as_deref(),
+            Some("from live grok locate_session_log")
+        );
+    }
 }

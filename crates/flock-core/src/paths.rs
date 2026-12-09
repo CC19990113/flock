@@ -189,6 +189,25 @@ pub fn claude_home() -> PathBuf {
     user_home_dir().join(".claude")
 }
 
+/// Returns `$CURSOR_CONFIG_DIR`, `$XDG_CONFIG_HOME/cursor` (when set), or `~/.cursor`.
+pub fn cursor_home() -> PathBuf {
+    if let Some(val) = std::env::var_os("CURSOR_CONFIG_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(val);
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(xdg).join("cursor");
+    }
+    user_home_dir().join(".cursor")
+}
+
+/// Returns `$GROK_HOME` or `~/.grok`.
+pub fn grok_home() -> PathBuf {
+    if let Some(val) = std::env::var_os("GROK_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(val);
+    }
+    user_home_dir().join(".grok")
+}
+
 /// Returns `~/.claude.json` (Claude Code CLI user config file).
 pub fn claude_json_path() -> PathBuf {
     user_home_dir().join(".claude.json")
@@ -239,6 +258,41 @@ pub fn claude_desktop_config_path() -> PathBuf {
     let home = user_home_dir();
     let appdata = non_empty_env_path("APPDATA");
     resolve_claude_desktop_config_path(platform, &home, appdata.as_deref())
+}
+
+fn resolve_cursor_user_data_dir(
+    platform: DesktopConfigPlatform,
+    home: &Path,
+    appdata: Option<&Path>,
+) -> PathBuf {
+    match platform {
+        DesktopConfigPlatform::MacOs => home
+            .join("Library")
+            .join("Application Support")
+            .join("Cursor"),
+        DesktopConfigPlatform::Windows => appdata
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| home.join("AppData").join("Roaming"))
+            .join("Cursor"),
+        DesktopConfigPlatform::Linux => home.join(".config").join("Cursor"),
+    }
+}
+
+/// Returns the platform-specific Grok Build / Cursor desktop user-data directory:
+/// - macOS: `~/Library/Application Support/Cursor`
+/// - Windows: `%APPDATA%/Cursor`
+/// - Linux: `~/.config/Cursor`
+pub fn cursor_user_data_dir() -> PathBuf {
+    let platform = if cfg!(target_os = "macos") {
+        DesktopConfigPlatform::MacOs
+    } else if cfg!(windows) {
+        DesktopConfigPlatform::Windows
+    } else {
+        DesktopConfigPlatform::Linux
+    };
+    let home = user_home_dir();
+    let appdata = non_empty_env_path("APPDATA");
+    resolve_cursor_user_data_dir(platform, &home, appdata.as_deref())
 }
 
 fn lexical_normalize_path(path: &Path) -> PathBuf {
@@ -391,6 +445,210 @@ fn candidate_matches_profile_cordis_yml(candidate_key: &str, profiles_key: &str)
     !profile.is_empty() && !file.contains('/') && file.eq_ignore_ascii_case("cordis.yml")
 }
 
+fn candidate_matches_exact(
+    candidate_lex: &str,
+    candidate_canon: &str,
+    target: &Path,
+    case_insensitive: bool,
+) -> bool {
+    let target_lex = normalized_cmp_key(target, case_insensitive);
+    if candidate_lex == target_lex || candidate_canon == target_lex {
+        return true;
+    }
+    let target_canon = normalized_cmp_key(&canonicalize_best_effort(target), case_insensitive);
+    candidate_lex == target_canon || candidate_canon == target_canon
+}
+
+fn key_is_at_or_under_dir(candidate_key: &str, dir_key: &str) -> bool {
+    candidate_key == dir_key
+        || candidate_key
+            .strip_prefix(dir_key)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn candidate_is_at_or_under_dir(
+    candidate_lex: &str,
+    candidate_canon: &str,
+    dir: &Path,
+    case_insensitive: bool,
+) -> bool {
+    let dir_lex = normalized_cmp_key(dir, case_insensitive);
+    if key_is_at_or_under_dir(candidate_lex, &dir_lex)
+        || key_is_at_or_under_dir(candidate_canon, &dir_lex)
+    {
+        return true;
+    }
+    let dir_canon = normalized_cmp_key(&canonicalize_best_effort(dir), case_insensitive);
+    key_is_at_or_under_dir(candidate_lex, &dir_canon)
+        || key_is_at_or_under_dir(candidate_canon, &dir_canon)
+}
+
+fn key_matches_cursor_project_secret(candidate_key: &str, projects_key: &str) -> bool {
+    let Some(rest) = candidate_key.strip_prefix(projects_key) else {
+        return false;
+    };
+    let Some(rest) = rest.strip_prefix('/') else {
+        return false;
+    };
+    let Some((slug, file)) = rest.split_once('/') else {
+        return false;
+    };
+    !slug.is_empty()
+        && !file.contains('/')
+        && (file.eq_ignore_ascii_case("mcp-auth.json")
+            || file.eq_ignore_ascii_case("mcp-approvals.json")
+            || file.eq_ignore_ascii_case("mcp-disabled.json"))
+}
+
+fn key_matches_cursor_user_data_secret(candidate_key: &str, user_data_key: &str) -> bool {
+    let Some(rest) = candidate_key
+        .strip_prefix(user_data_key)
+        .and_then(|r| r.strip_prefix('/'))
+    else {
+        return false;
+    };
+    let lower = rest.to_ascii_lowercase();
+    if lower.starts_with("cookies")
+        || lower.starts_with("trust tokens")
+        || lower == "network persistent state"
+    {
+        return !lower.contains('/');
+    }
+    if let Some(gs_file) = lower.strip_prefix("user/globalstorage/") {
+        return !gs_file.contains('/') && gs_file.starts_with("state.vscdb");
+    }
+    if let Some(ws_rest) = lower.strip_prefix("user/workspacestorage/")
+        && let Some((hash, file)) = ws_rest.split_once('/')
+    {
+        return !hash.is_empty() && !file.contains('/') && file.starts_with("state.vscdb");
+    }
+    false
+}
+
+fn is_grok_forbidden_write_path_impl(
+    candidate_lex: &str,
+    candidate_canon: &str,
+    home_dir: &Path,
+    cursor_home_dir: &Path,
+    grok_home_dir: &Path,
+    extra_user_data_dir: Option<&Path>,
+    case_insensitive: bool,
+) -> bool {
+    let cursor_roots = [home_dir.join(".cursor"), cursor_home_dir.to_path_buf()];
+    for cursor_root in &cursor_roots {
+        for file_name in [
+            "auth.json",
+            "cli-config.json",
+            "argv.json",
+            "agent-cli-state.json",
+            "statsig-cache.json",
+        ] {
+            if candidate_matches_exact(
+                candidate_lex,
+                candidate_canon,
+                &cursor_root.join(file_name),
+                case_insensitive,
+            ) {
+                return true;
+            }
+        }
+        for dir_name in ["acp-sessions", "chats", "ai-tracking"] {
+            if candidate_is_at_or_under_dir(
+                candidate_lex,
+                candidate_canon,
+                &cursor_root.join(dir_name),
+                case_insensitive,
+            ) {
+                return true;
+            }
+        }
+        let projects_dir = cursor_root.join("projects");
+        let projects_lex = normalized_cmp_key(&projects_dir, case_insensitive);
+        if key_matches_cursor_project_secret(candidate_lex, &projects_lex)
+            || key_matches_cursor_project_secret(candidate_canon, &projects_lex)
+        {
+            return true;
+        }
+        let projects_canon =
+            normalized_cmp_key(&canonicalize_best_effort(&projects_dir), case_insensitive);
+        if key_matches_cursor_project_secret(candidate_lex, &projects_canon)
+            || key_matches_cursor_project_secret(candidate_canon, &projects_canon)
+        {
+            return true;
+        }
+    }
+
+    let grok_roots = [home_dir.join(".grok"), grok_home_dir.to_path_buf()];
+    for grok_root in &grok_roots {
+        for file_name in [
+            "managed_config.toml",
+            "requirements.toml",
+            "trace-credentials.json",
+        ] {
+            if candidate_matches_exact(
+                candidate_lex,
+                candidate_canon,
+                &grok_root.join(file_name),
+                case_insensitive,
+            ) {
+                return true;
+            }
+        }
+    }
+
+    let mut user_data_dirs = vec![
+        resolve_cursor_user_data_dir(DesktopConfigPlatform::MacOs, home_dir, None),
+        resolve_cursor_user_data_dir(DesktopConfigPlatform::Windows, home_dir, None),
+        resolve_cursor_user_data_dir(DesktopConfigPlatform::Linux, home_dir, None),
+    ];
+    if let Some(extra) = extra_user_data_dir {
+        user_data_dirs.push(extra.to_path_buf());
+    }
+    for ud_dir in &user_data_dirs {
+        let ud_lex = normalized_cmp_key(ud_dir, case_insensitive);
+        if key_matches_cursor_user_data_secret(candidate_lex, &ud_lex)
+            || key_matches_cursor_user_data_secret(candidate_canon, &ud_lex)
+        {
+            return true;
+        }
+        let ud_canon = normalized_cmp_key(&canonicalize_best_effort(ud_dir), case_insensitive);
+        if key_matches_cursor_user_data_secret(candidate_lex, &ud_canon)
+            || key_matches_cursor_user_data_secret(candidate_canon, &ud_canon)
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Hard Zero-Interference Redline write-path check for Grok Build / Cursor sensitive files
+/// against explicit `(home_dir, cursor_home_dir, grok_home_dir)` roots.
+pub fn is_grok_forbidden_write_path_with_roots(
+    path: &Path,
+    home_dir: &Path,
+    cursor_home_dir: &Path,
+    grok_home_dir: &Path,
+) -> bool {
+    let case_insensitive = cfg!(any(windows, target_os = "macos"));
+    let candidate_lex = normalized_cmp_key(path, case_insensitive);
+    let candidate_canon = normalized_cmp_key(&canonicalize_best_effort(path), case_insensitive);
+    if path_touches_macos_app_bundle(&candidate_lex)
+        || path_touches_macos_app_bundle(&candidate_canon)
+    {
+        return true;
+    }
+    is_grok_forbidden_write_path_impl(
+        &candidate_lex,
+        &candidate_canon,
+        home_dir,
+        cursor_home_dir,
+        grok_home_dir,
+        None,
+        case_insensitive,
+    )
+}
+
 fn is_forbidden_write_path_impl(
     path: &Path,
     home_dir: &Path,
@@ -456,6 +714,19 @@ fn is_forbidden_write_path_impl(
         }
     }
 
+    // 5. Grok Build / Cursor auth, state, session DB, and managed config files
+    if is_grok_forbidden_write_path_impl(
+        &candidate_lex,
+        &candidate_canon,
+        home_dir,
+        &home_dir.join(".cursor"),
+        &home_dir.join(".grok"),
+        None,
+        case_insensitive,
+    ) {
+        return true;
+    }
+
     false
 }
 
@@ -467,6 +738,7 @@ fn is_forbidden_write_path_impl(
 /// - Any path inside a macOS `.app/` bundle (e.g. `*.app/Contents/...`)
 /// - `$DSH_HOME/sessiongraph/index.db` (plus `-wal`, `-shm`, `-journal` sidecars)
 /// - `$DSH_HOME/profiles/*/cordis.yml` (user root Cordis file; does not match `cordis.patch.yml`)
+/// - Grok Build / Cursor auth, CLI state, session DBs, managed TOMLs, and VS Code `state.vscdb*`
 pub fn is_forbidden_write_path_with_roots(
     path: &Path,
     home_dir: &Path,
@@ -483,9 +755,25 @@ pub fn is_forbidden_write_path_with_roots(
 }
 
 /// Hard Zero-Interference Redline write-path check using environment-derived roots
-/// (`user_home_dir()`, `gemini_home()`, `dsh_home()`).
+/// (`user_home_dir()`, `gemini_home()`, `dsh_home()`, `cursor_home()`, `grok_home()`).
 pub fn is_forbidden_write_path(path: &Path) -> bool {
-    is_forbidden_write_path_with_roots(path, &user_home_dir(), &gemini_home(), &dsh_home())
+    let home = user_home_dir();
+    if is_forbidden_write_path_with_roots(path, &home, &gemini_home(), &dsh_home()) {
+        return true;
+    }
+    let case_insensitive = cfg!(any(windows, target_os = "macos"));
+    let candidate_lex = normalized_cmp_key(path, case_insensitive);
+    let candidate_canon = normalized_cmp_key(&canonicalize_best_effort(path), case_insensitive);
+    let ud_dir = cursor_user_data_dir();
+    is_grok_forbidden_write_path_impl(
+        &candidate_lex,
+        &candidate_canon,
+        &home,
+        &cursor_home(),
+        &grok_home(),
+        Some(&ud_dir),
+        case_insensitive,
+    )
 }
 
 /// Returns `$FLOCK_ADDR` or `127.0.0.1:47200`.
@@ -664,6 +952,25 @@ mod tests {
                 .join(".config")
                 .join("Claude")
                 .join("claude_desktop_config.json")
+        );
+        assert_eq!(
+            resolve_cursor_user_data_dir(DesktopConfigPlatform::MacOs, &fake_home, None),
+            fake_home
+                .join("Library")
+                .join("Application Support")
+                .join("Cursor")
+        );
+        assert_eq!(
+            resolve_cursor_user_data_dir(
+                DesktopConfigPlatform::Windows,
+                &fake_home,
+                Some(&fake_appdata),
+            ),
+            fake_appdata.join("Cursor")
+        );
+        assert_eq!(
+            resolve_cursor_user_data_dir(DesktopConfigPlatform::Linux, &fake_home, None),
+            fake_home.join(".config").join("Cursor")
         );
     }
 
@@ -1061,5 +1368,98 @@ mod tests {
         assert!(is_forbidden_write_path(Path::new(
             "/Applications/DeepSeek Harness.app/Contents/Resources/app.asar"
         )));
+
+        // 5. Grok Build / Cursor sensitive files and allowed siblings
+        let custom_cursor = tmp.path().join("custom-cursor");
+        let custom_grok = tmp.path().join("custom-grok");
+        for p in [
+            home.join(".cursor").join("auth.json"),
+            home.join(".cursor").join("cli-config.json"),
+            home.join(".cursor").join("argv.json"),
+            home.join(".cursor").join("agent-cli-state.json"),
+            home.join(".cursor").join("statsig-cache.json"),
+            home.join(".cursor").join("acp-sessions").join("s1").join("store.db"),
+            home.join(".cursor").join("chats").join("abc").join("store.db"),
+            home.join(".cursor").join("ai-tracking").join("events.db"),
+            home.join(".cursor")
+                .join("projects")
+                .join("Users-admin-proj")
+                .join("mcp-auth.json"),
+            home.join(".cursor")
+                .join("projects")
+                .join("Users-admin-proj")
+                .join("mcp-approvals.json"),
+            home.join(".cursor")
+                .join("projects")
+                .join("Users-admin-proj")
+                .join("mcp-disabled.json"),
+            home.join(".grok").join("managed_config.toml"),
+            home.join(".grok").join("requirements.toml"),
+            home.join(".grok").join("trace-credentials.json"),
+            home.join("Library")
+                .join("Application Support")
+                .join("Cursor")
+                .join("User")
+                .join("globalStorage")
+                .join("state.vscdb"),
+            home.join("Library")
+                .join("Application Support")
+                .join("Cursor")
+                .join("User")
+                .join("globalStorage")
+                .join("state.vscdb.backup"),
+            home.join("Library")
+                .join("Application Support")
+                .join("Cursor")
+                .join("User")
+                .join("workspaceStorage")
+                .join("ws123")
+                .join("state.vscdb"),
+            home.join("Library")
+                .join("Application Support")
+                .join("Cursor")
+                .join("Cookies"),
+            home.join("Library")
+                .join("Application Support")
+                .join("Cursor")
+                .join("Trust Tokens-journal"),
+            home.join("Library")
+                .join("Application Support")
+                .join("Cursor")
+                .join("Network Persistent State"),
+            PathBuf::from("/Applications/Grok Build.app/Contents/MacOS/Cursor"),
+            PathBuf::from("/Applications/Cursor.app/Contents/Resources/app/product.json"),
+        ] {
+            assert!(
+                is_forbidden_write_path_with_roots(&p, &home, &custom_gemini, &custom_dsh),
+                "expected {} to be forbidden",
+                p.display()
+            );
+        }
+        assert!(is_grok_forbidden_write_path_with_roots(
+            &custom_cursor.join("auth.json"),
+            &home,
+            &custom_cursor,
+            &custom_grok,
+        ));
+        assert!(is_grok_forbidden_write_path_with_roots(
+            &custom_grok.join("managed_config.toml"),
+            &home,
+            &custom_cursor,
+            &custom_grok,
+        ));
+        // Allowed Cursor/Grok paths (MCP config & skills)
+        assert!(!is_forbidden_write_path_with_roots(
+            &home.join(".cursor").join("mcp.json"),
+            &home,
+            &custom_gemini,
+            &custom_dsh,
+        ));
+        assert!(!is_forbidden_write_path_with_roots(
+            &home.join(".cursor").join("skills").join("demo"),
+            &home,
+            &custom_gemini,
+            &custom_dsh,
+        ));
     }
 }

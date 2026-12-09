@@ -51,6 +51,22 @@ pub enum HarnessKind {
         alias = "ClaudeDesktop"
     )]
     Claude,
+    #[serde(
+        rename = "grok",
+        alias = "Grok",
+        alias = "grok_build",
+        alias = "grok-build",
+        alias = "grokbuild",
+        alias = "GrokBuild",
+        alias = "cursor",
+        alias = "Cursor",
+        alias = "cursor_agent",
+        alias = "cursor-agent",
+        alias = "CursorAgent",
+        alias = "agent",
+        alias = "Agent"
+    )]
+    Grok,
     #[serde(alias = "Remote")]
     Remote,
 }
@@ -62,6 +78,7 @@ impl fmt::Display for HarnessKind {
             Self::DshDesktop => "dsh_desktop",
             Self::ChatGpt => "chatgpt",
             Self::Claude => "claude",
+            Self::Grok => "grok",
             Self::Remote => "remote",
         };
         f.write_str(s)
@@ -208,6 +225,21 @@ pub fn default_peers() -> Vec<PeerProfile> {
                 "sessions".to_string(),
             ],
             description: "Claude (Claude.app & Claude Code CLI) agent peer".to_string(),
+            endpoint: PeerEndpoint::Local,
+            permissions: PeerPermissions::default(),
+        },
+        PeerProfile {
+            id: "grok".to_string(),
+            display_name: "Grok Build".to_string(),
+            harness_kind: HarnessKind::Grok,
+            capabilities: vec![
+                "coding".to_string(),
+                "ide".to_string(),
+                "terminal".to_string(),
+                "workspace".to_string(),
+                "sessions".to_string(),
+            ],
+            description: "Grok Build (Cursor IDE & Agent CLI) agent peer".to_string(),
             endpoint: PeerEndpoint::Local,
             permissions: PeerPermissions::default(),
         },
@@ -523,6 +555,22 @@ pub enum HarnessTarget {
         alias = "ClaudeDesktop"
     )]
     Claude,
+    #[serde(
+        rename = "grok",
+        alias = "Grok",
+        alias = "grok_build",
+        alias = "grok-build",
+        alias = "grokbuild",
+        alias = "GrokBuild",
+        alias = "cursor",
+        alias = "Cursor",
+        alias = "cursor_agent",
+        alias = "cursor-agent",
+        alias = "CursorAgent",
+        alias = "agent",
+        alias = "Agent"
+    )]
+    Grok,
 }
 
 impl fmt::Display for HarnessTarget {
@@ -533,6 +581,7 @@ impl fmt::Display for HarnessTarget {
             Self::DshDesktop => f.write_str("dsh_desktop"),
             Self::ChatGpt => f.write_str("chatgpt"),
             Self::Claude => f.write_str("claude"),
+            Self::Grok => f.write_str("grok"),
         }
     }
 }
@@ -755,8 +804,38 @@ mod tests {
         }
         assert_eq!(serde_json::to_string(&HarnessTarget::Claude).unwrap(), "\"claude\"");
         assert_eq!(serde_json::to_string(&HarnessKind::Claude).unwrap(), "\"claude\"");
+        for alias in [
+            "\"grok\"",
+            "\"Grok\"",
+            "\"grok_build\"",
+            "\"grok-build\"",
+            "\"grokbuild\"",
+            "\"GrokBuild\"",
+            "\"cursor\"",
+            "\"Cursor\"",
+            "\"cursor_agent\"",
+            "\"cursor-agent\"",
+            "\"CursorAgent\"",
+            "\"agent\"",
+            "\"Agent\"",
+        ] {
+            assert_eq!(
+                serde_json::from_str::<HarnessTarget>(alias).unwrap(),
+                HarnessTarget::Grok
+            );
+            assert_eq!(
+                serde_json::from_str::<HarnessKind>(alias).unwrap(),
+                HarnessKind::Grok
+            );
+        }
+        assert_eq!(serde_json::to_string(&HarnessTarget::Grok).unwrap(), "\"grok\"");
+        assert_eq!(serde_json::to_string(&HarnessKind::Grok).unwrap(), "\"grok\"");
         let peers = default_peers();
-        assert_eq!(peers.len(), 4);
+        assert_eq!(peers.len(), 5);
+        assert_eq!(
+            peers.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            vec!["antigravity", "dsh", "chatgpt", "claude", "grok"]
+        );
         let chatgpt = peers.iter().find(|p| p.id == "chatgpt").unwrap();
         assert_eq!(chatgpt.display_name, "ChatGPT");
         assert_eq!(chatgpt.harness_kind, HarnessKind::ChatGpt);
@@ -765,5 +844,13 @@ mod tests {
         assert_eq!(claude.display_name, "Claude");
         assert_eq!(claude.harness_kind, HarnessKind::Claude);
         assert_eq!(claude.permissions.dispatch_preference, DispatchPreference::AppFirst);
+        let grok = peers.iter().find(|p| p.id == "grok").unwrap();
+        assert_eq!(grok.display_name, "Grok Build");
+        assert_eq!(grok.harness_kind, HarnessKind::Grok);
+        assert_eq!(grok.permissions.dispatch_preference, DispatchPreference::AppFirst);
+        assert_eq!(
+            grok.capabilities,
+            vec!["coding", "ide", "terminal", "workspace", "sessions"]
+        );
     }
 }

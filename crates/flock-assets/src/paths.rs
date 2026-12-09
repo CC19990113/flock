@@ -151,23 +151,24 @@ impl AssetPaths {
 
     fn builtin_external_mcp_probes(&self) -> Vec<(&'static str, &'static str, PathBuf)> {
         let home = &self.installer.home_dir;
-        let mut probes = vec![
-            (
+        let mut probes = Vec::new();
+        if self.provider_for("grok").is_none() {
+            probes.push((
                 "external:cursor",
                 "Cursor",
                 home.join(".cursor").join("mcp.json"),
-            ),
-            (
-                "external:windsurf",
-                "Windsurf",
-                home.join(".codeium").join("windsurf").join("mcp_config.json"),
-            ),
-            (
-                "external:magpie",
-                "Magpie",
-                home.join(".config").join("magpie").join("library.json"),
-            ),
-        ];
+            ));
+        }
+        probes.push((
+            "external:windsurf",
+            "Windsurf",
+            home.join(".codeium").join("windsurf").join("mcp_config.json"),
+        ));
+        probes.push((
+            "external:magpie",
+            "Magpie",
+            home.join(".config").join("magpie").join("library.json"),
+        ));
 
         #[cfg(target_os = "macos")]
         {
@@ -218,7 +219,7 @@ impl AssetPaths {
 
     fn builtin_external_skill_probes(&self) -> Vec<(&'static str, &'static str, PathBuf)> {
         let home = &self.installer.home_dir;
-        vec![
+        let mut probes = vec![
             (
                 "external:agents",
                 "~/.agents/skills",
@@ -229,17 +230,20 @@ impl AssetPaths {
                 "~/.config/agents/skills",
                 home.join(".config").join("agents").join("skills"),
             ),
-            (
+        ];
+        if self.provider_for("grok").is_none() {
+            probes.push((
                 "external:cursor",
                 "Cursor",
                 home.join(".cursor").join("skills"),
-            ),
-            (
-                "external:windsurf",
-                "Windsurf",
-                home.join(".windsurf").join("skills"),
-            ),
-        ]
+            ));
+        }
+        probes.push((
+            "external:windsurf",
+            "Windsurf",
+            home.join(".windsurf").join("skills"),
+        ));
+        probes
     }
 
     /// Returns all MCP config files to scan across supported harnesses and external tools.
@@ -771,8 +775,19 @@ pub fn list_external_sources(paths: &AssetPaths) -> Result<Vec<ExternalSourceInf
             });
         }
     }
+    let skill_targets = paths.skill_scan_targets();
+    let native_skill_paths: BTreeSet<PathBuf> = skill_targets
+        .iter()
+        .filter(|t| !t.harness.starts_with("external:") && !t.harness.starts_with("custom:"))
+        .map(|t| fs::canonicalize(&t.skills_dir).unwrap_or_else(|_| t.skills_dir.clone()))
+        .collect();
+
     for (id, label, path) in paths.builtin_external_skill_probes() {
         if path.is_dir() {
+            let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if native_skill_paths.contains(&canon) {
+                continue;
+            }
             out.push(ExternalSourceInfo {
                 id: id.to_string(),
                 label: label.to_string(),
@@ -784,7 +799,7 @@ pub fn list_external_sources(paths: &AssetPaths) -> Result<Vec<ExternalSourceInf
         }
     }
     // Include auto-inferred linked libraries
-    for target in paths.skill_scan_targets() {
+    for target in skill_targets {
         if target.harness == "external:linked-lib" {
             out.push(ExternalSourceInfo {
                 id: "external:linked-lib".to_string(),

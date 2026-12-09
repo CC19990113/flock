@@ -2,7 +2,7 @@ use flock_core::{FlockError, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const ALL_ASSET_PEERS: [&str; 4] = ["antigravity", "dsh", "chatgpt", "claude"];
+pub const ALL_ASSET_PEERS: [&str; 5] = ["antigravity", "dsh", "chatgpt", "claude", "grok"];
 
 pub const MASKED_SECRET: &str = "••••••••";
 
