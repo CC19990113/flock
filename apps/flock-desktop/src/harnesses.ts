@@ -40,6 +40,13 @@ const HARNESS_META: Record<HarnessKind, HarnessVisualMeta> = {
     tone: "blue",
     colorVar: "var(--blue)",
   },
+  claude: {
+    kind: "claude",
+    target: "claude",
+    defaultPeerId: "claude",
+    tone: "amber",
+    colorVar: "var(--amber)",
+  },
   remote: {
     kind: "remote",
     target: "all",
@@ -53,6 +60,7 @@ export const LOCAL_HARNESS_KINDS: HarnessKind[] = [
   "antigravity",
   "dsh_desktop",
   "chatgpt",
+  "claude",
 ];
 
 /**
@@ -71,6 +79,14 @@ export function normalizeHarnessKind(raw?: string | null): HarnessKind {
     norm.includes("codex")
   ) {
     return "chatgpt";
+  }
+  if (
+    norm === "claude" ||
+    norm === "claude_code" ||
+    norm === "claude_desktop" ||
+    norm.includes("claude")
+  ) {
+    return "claude";
   }
   return "remote";
 }

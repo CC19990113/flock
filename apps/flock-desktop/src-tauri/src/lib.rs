@@ -274,6 +274,7 @@ fn resolve_macos_app_icon(flock_home: &std::path::Path, key: &str) -> Option<Str
         "antigravity" => &["Antigravity.app"],
         "dsh" => &["DeepSeek Harness.app"],
         "chatgpt" | "codex" => &["ChatGPT.app", "Codex.app"],
+        "claude" | "claude_code" | "claude_desktop" => &["Claude.app"],
         _ => &[],
     };
 
@@ -517,6 +518,46 @@ function Resolve-Source([string]$key) {
         }
       }
     }
+    '^claude$|^claude_code$|^claude_desktop$' {
+      $reg = Find-RegIcon '^Claude' @('Claude.exe', 'claude.exe')
+      if ($reg) { return $reg }
+      $cands = @(
+        "$env:LOCALAPPDATA\AnthropicClaude\Claude.exe",
+        "$env:LOCALAPPDATA\Programs\Claude\Claude.exe",
+        "$env:ProgramFiles\Claude\Claude.exe",
+        "$env:LOCALAPPDATA\Programs\claude-code\claude.exe",
+        "$env:APPDATA\npm\node_modules\@anthropic-ai\claude-code\bin\claude.exe"
+      )
+      $extRoot = "$env:USERPROFILE\.vscode\extensions"
+      if (Test-Path -LiteralPath $extRoot -PathType Container) {
+        $exts = Get-ChildItem -LiteralPath $extRoot -Directory -Filter 'anthropic.claude-code-*' | Sort-Object Name -Descending
+        foreach ($ext in $exts) {
+          $cands += (Join-Path $ext.FullName 'resources\native-binary\claude.exe')
+        }
+      }
+      foreach ($p in $cands) {
+        if ($p -and (Test-Path -LiteralPath $p -PathType Leaf)) { return @{ Path = $p; Index = 0 } }
+      }
+      $pkgReg = 'Registry::HKEY_CURRENT_USER\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages'
+      if (Test-Path -LiteralPath $pkgReg) {
+        $pkgs = Get-ChildItem -LiteralPath $pkgReg -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -like 'Claude_*' -or $_.PSChildName -like 'Anthropic*Claude*' } | Sort-Object -Descending -Property @{ Expression = {
+          if ($_.PSChildName -match '_(\d+(?:\.\d+)+)_') {
+            try { [version]$Matches[1] } catch { [version]'0.0' }
+          } else {
+            [version]'0.0'
+          }
+        } }, @{ Expression = { $_.PSChildName } }
+        foreach ($pkg in $pkgs) {
+          $root = (Get-ItemProperty -LiteralPath $pkg.PSPath -Name 'PackageRootFolder' -ErrorAction SilentlyContinue).PackageRootFolder
+          if ($root) {
+            foreach ($rel in @('app\Claude.exe', 'Claude.exe')) {
+              $cand = Join-Path $root $rel
+              if (Test-Path -LiteralPath $cand -PathType Leaf) { return @{ Path = $cand; Index = 0 } }
+            }
+          }
+        }
+      }
+    }
   }
   return $null
 }
@@ -601,7 +642,7 @@ async fn get_peer_avatars() -> std::collections::HashMap<String, String> {
         let mut map = std::collections::HashMap::new();
         let mut missing_apps = Vec::new();
 
-        for key in ["antigravity", "dsh", "chatgpt", "human"] {
+        for key in ["antigravity", "dsh", "chatgpt", "claude", "human"] {
             if let Some(url) = resolve_custom_avatar(&home, key) {
                 map.insert(key.to_string(), url);
             } else if key != "human" {
@@ -683,6 +724,7 @@ fn normalize_open_kind(raw: &str) -> &str {
         "antigravity" => "antigravity",
         "dsh" | "dsh_desktop" => "dsh_desktop",
         "chatgpt" | "codex" => "chatgpt",
+        "claude" | "claude_code" | "claude-code" | "claude_desktop" | "claude-desktop" => "claude",
         _ => "",
     }
 }
@@ -715,6 +757,13 @@ fn build_cli_resume_command_with_bin(
             let bin = bin_cmd("codex");
             match sid {
                 Some(id) => format!("{bin} resume {}", shell_single_quote(id)),
+                None => bin,
+            }
+        }
+        "claude" => {
+            let bin = bin_cmd("claude");
+            match sid {
+                Some(id) => format!("{bin} --resume {}", shell_single_quote(id)),
                 None => bin,
             }
         }
@@ -844,6 +893,16 @@ fn windows_app_exe_candidates(
                 candidates.push(pf.join("ChatGPT").join("ChatGPT.exe"));
             }
         }
+        "claude" => {
+            if let Some(la) = local_appdata {
+                candidates.push(la.join("AnthropicClaude").join("Claude.exe"));
+                candidates.push(la.join("Programs").join("Claude").join("Claude.exe"));
+                candidates.push(la.join("Claude").join("Claude.exe"));
+            }
+            if let Some(pf) = program_files {
+                candidates.push(pf.join("Claude").join("Claude.exe"));
+            }
+        }
         _ => {}
     }
     candidates
@@ -893,18 +952,22 @@ fn cli_binary_search_dirs(
         if let Some(h) = home {
             dirs.push(h.join(".local").join("bin"));
             dirs.push(h.join(".antigravity").join("antigravity").join("bin"));
+            dirs.push(h.join(".claude").join("local"));
         }
         if let Some(la) = local_appdata {
             dirs.push(la.join("Programs").join("Antigravity").join("bin"));
             dirs.push(la.join("Programs").join("antigravity").join("bin"));
             dirs.push(la.join("Antigravity").join("bin"));
             dirs.push(la.join("Programs").join("ChatGPT"));
+            dirs.push(la.join("Programs").join("claude-code"));
+            dirs.push(la.join("AnthropicClaude"));
             dirs.push(la.join("Microsoft").join("WindowsApps"));
         }
     } else {
         if let Some(h) = home {
             dirs.push(h.join(".local").join("bin"));
             dirs.push(h.join(".antigravity").join("antigravity").join("bin"));
+            dirs.push(h.join(".claude").join("local"));
             dirs.push(h.join(".cargo").join("bin"));
             dirs.push(h.join(".bun").join("bin"));
         }
@@ -959,6 +1022,7 @@ fn resolve_cli_binary_for_kind(kind: &str) -> Option<PathBuf> {
     match normalize_open_kind(kind) {
         "antigravity" => find_cli_binary("agy"),
         "chatgpt" => find_cli_binary("codex").or_else(|| find_cli_binary("chatgpt")),
+        "claude" => find_cli_binary("claude"),
         _ => None,
     }
 }
@@ -973,12 +1037,18 @@ fn normalize_dispatch_preference(raw: Option<&str>) -> &str {
 
 fn resolve_deep_link_url(kind: &str, session_id: Option<&str>) -> Option<String> {
     let sid = session_id.map(str::trim).filter(|s| !s.is_empty())?;
-    if normalize_open_kind(kind) == "chatgpt"
-        && !sid.chars().any(|c| c.is_whitespace() || c.is_control())
-    {
-        Some(format!("codex://threads/{sid}"))
-    } else {
-        None
+    match normalize_open_kind(kind) {
+        "chatgpt" if !sid.chars().any(|c| c.is_whitespace() || c.is_control()) => {
+            Some(format!("codex://threads/{sid}"))
+        }
+        "claude"
+            if !sid
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '&' | '?' | '#')) =>
+        {
+            Some(format!("claude://resume?session={sid}"))
+        }
+        _ => None,
     }
 }
 
@@ -1124,8 +1194,32 @@ fn try_open_macos_app_bundle(
     }))
 }
 
+#[cfg(target_os = "macos")]
+fn run_macos_open(target: &str, args: &[&std::ffi::OsStr]) -> Result<(), String> {
+    let output = Command::new("/usr/bin/open")
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("Failed to launch {target}: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let detail = if stderr.is_empty() {
+            format!("exit status {}", output.status)
+        } else {
+            stderr
+        };
+        return Err(format!("Failed to open {target}: {detail}"));
+    }
+    Ok(())
+}
+
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn open_chatgpt_macos_with<F, G>(
+#[allow(clippy::too_many_arguments)]
+fn open_dual_mode_macos_with<F, G>(
+    kind: &str,
+    target: &str,
+    deep_link_message: &str,
+    not_found_message: &str,
     app_candidates: &[PathBuf],
     cli_bin: Option<PathBuf>,
     dispatch_preference: Option<&str>,
@@ -1138,21 +1232,20 @@ where
     F: FnMut(&[&std::ffi::OsStr]) -> Result<(), String>,
     G: FnMut(Option<PathBuf>, Option<String>, Option<String>) -> Result<OpenInHarnessResult, String>,
 {
-    let target = "ChatGPT";
     let pref = normalize_dispatch_preference(dispatch_preference);
     let force_cli = pref == "cli_only";
     let force_app = pref == "app_only";
 
     if !force_cli {
         if let Some(app_path) = find_first_existing_dir(app_candidates) {
-            if let Some(deep_link) = resolve_deep_link_url("chatgpt", session_id.as_deref()) {
+            if let Some(deep_link) = resolve_deep_link_url(kind, session_id.as_deref()) {
                 if try_open(&[std::ffi::OsStr::new(&deep_link)]).is_ok() {
                     return Ok(OpenInHarnessResult {
                         mode: "app_activated".to_string(),
                         target: target.to_string(),
                         session_id,
                         command: None,
-                        message: "Opened thread in ChatGPT.".to_string(),
+                        message: deep_link_message.to_string(),
                     });
                 }
             }
@@ -1174,7 +1267,7 @@ where
     }
 
     let command = build_cli_resume_command_with_bin(
-        "chatgpt",
+        kind,
         None,
         session_id.as_deref(),
         workspace_path.as_deref(),
@@ -1184,9 +1277,66 @@ where
         target: target.to_string(),
         session_id,
         command,
-        message: "ChatGPT.app and codex CLI were not found; resume command ready to copy."
-            .to_string(),
+        message: not_found_message.to_string(),
     })
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn open_chatgpt_macos_with<F, G>(
+    app_candidates: &[PathBuf],
+    cli_bin: Option<PathBuf>,
+    dispatch_preference: Option<&str>,
+    session_id: Option<String>,
+    workspace_path: Option<String>,
+    try_open: F,
+    open_cli: G,
+) -> Result<OpenInHarnessResult, String>
+where
+    F: FnMut(&[&std::ffi::OsStr]) -> Result<(), String>,
+    G: FnMut(Option<PathBuf>, Option<String>, Option<String>) -> Result<OpenInHarnessResult, String>,
+{
+    open_dual_mode_macos_with(
+        "chatgpt",
+        "ChatGPT",
+        "Opened thread in ChatGPT.",
+        "ChatGPT.app and codex CLI were not found; resume command ready to copy.",
+        app_candidates,
+        cli_bin,
+        dispatch_preference,
+        session_id,
+        workspace_path,
+        try_open,
+        open_cli,
+    )
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn open_claude_macos_with<F, G>(
+    app_candidates: &[PathBuf],
+    cli_bin: Option<PathBuf>,
+    dispatch_preference: Option<&str>,
+    session_id: Option<String>,
+    workspace_path: Option<String>,
+    try_open: F,
+    open_cli: G,
+) -> Result<OpenInHarnessResult, String>
+where
+    F: FnMut(&[&std::ffi::OsStr]) -> Result<(), String>,
+    G: FnMut(Option<PathBuf>, Option<String>, Option<String>) -> Result<OpenInHarnessResult, String>,
+{
+    open_dual_mode_macos_with(
+        "claude",
+        "Claude",
+        "Opened session in Claude.",
+        "Claude.app and claude CLI were not found; resume command ready to copy.",
+        app_candidates,
+        cli_bin,
+        dispatch_preference,
+        session_id,
+        workspace_path,
+        try_open,
+        open_cli,
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -1241,23 +1391,7 @@ fn open_in_harness(
             let target = "DeepSeek Harness";
             let candidates =
                 macos_app_bundle_candidates("DeepSeek Harness.app", home.as_deref());
-            open_dsh_macos_with(&candidates, session_id, |args| {
-                let output = Command::new("/usr/bin/open")
-                    .args(args)
-                    .stdin(Stdio::null())
-                    .output()
-                    .map_err(|e| format!("Failed to launch {target}: {e}"))?;
-                if !output.status.success() {
-                    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                    let detail = if stderr.is_empty() {
-                        format!("exit status {}", output.status)
-                    } else {
-                        stderr
-                    };
-                    return Err(format!("Failed to open {target}: {detail}"));
-                }
-                Ok(())
-            })
+            open_dsh_macos_with(&candidates, session_id, |args| run_macos_open(target, args))
         }
         "chatgpt" => {
             let mut app_candidates = macos_app_bundle_candidates("ChatGPT.app", home.as_deref());
@@ -1269,23 +1403,20 @@ fn open_in_harness(
                 dispatch_preference.as_deref(),
                 session_id,
                 workspace_path,
-                |args| {
-                    let output = Command::new("/usr/bin/open")
-                        .args(args)
-                        .stdin(Stdio::null())
-                        .output()
-                        .map_err(|e| format!("Failed to launch ChatGPT: {e}"))?;
-                    if !output.status.success() {
-                        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                        let detail = if stderr.is_empty() {
-                            format!("exit status {}", output.status)
-                        } else {
-                            stderr
-                        };
-                        return Err(format!("Failed to open ChatGPT: {detail}"));
-                    }
-                    Ok(())
-                },
+                |args| run_macos_open("ChatGPT", args),
+                |bin, sid, ws| open_cli_in_macos_terminal(kind, bin, sid, ws),
+            )
+        }
+        "claude" => {
+            let app_candidates = macos_app_bundle_candidates("Claude.app", home.as_deref());
+            let cli_bin = resolve_cli_binary_for_kind("claude");
+            open_claude_macos_with(
+                &app_candidates,
+                cli_bin,
+                dispatch_preference.as_deref(),
+                session_id,
+                workspace_path,
+                |args| run_macos_open("Claude", args),
                 |bin, sid, ws| open_cli_in_macos_terminal(kind, bin, sid, ws),
             )
         }
@@ -1380,6 +1511,77 @@ foreach ($rp in @(
 }
 
 #[cfg(target_os = "windows")]
+fn find_windows_msix_app_exe(pkg_patterns: &[&str], rel_exes: &[&str]) -> Option<PathBuf> {
+    use std::os::windows::process::CommandExt;
+
+    let patterns_joined = pkg_patterns.join(",");
+    let rels_joined = rel_exes.join(",");
+    let script = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$patterns = ($env:FLOCK_MSIX_PATTERNS -split ',') | Where-Object { $_ }
+$rels = ($env:FLOCK_MSIX_RELS -split ',') | Where-Object { $_ }
+if (-not $patterns -or -not $rels) { exit 0 }
+
+$pkgReg = 'Registry::HKEY_CURRENT_USER\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages'
+if (-not (Test-Path -LiteralPath $pkgReg)) { exit 0 }
+
+$pkgs = Get-ChildItem -LiteralPath $pkgReg -ErrorAction SilentlyContinue | Where-Object {
+  $name = $_.PSChildName
+  foreach ($pat in $patterns) {
+    if ($name -like $pat) { return $true }
+  }
+  return $false
+} | Sort-Object -Descending -Property @{ Expression = {
+  if ($_.PSChildName -match '_(\d+(?:\.\d+)+)_') {
+    try { [version]$Matches[1] } catch { [version]'0.0' }
+  } else {
+    [version]'0.0'
+  }
+} }, @{ Expression = { $_.PSChildName } }
+
+foreach ($pkg in $pkgs) {
+  $root = (Get-ItemProperty -LiteralPath $pkg.PSPath -Name 'PackageRootFolder' -ErrorAction SilentlyContinue).PackageRootFolder
+  if (-not $root) { continue }
+  foreach ($rel in $rels) {
+    $cand = Join-Path $root $rel
+    if (Test-Path -LiteralPath $cand -PathType Leaf) {
+      Write-Output $cand
+      exit 0
+    }
+  }
+}
+"#;
+
+    let output = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            script,
+        ])
+        .env("FLOCK_MSIX_PATTERNS", &patterns_joined)
+        .env("FLOCK_MSIX_RELS", &rels_joined)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(0x0800_0000)
+        .output()
+        .ok()?;
+
+    if !output.status.success() {
+        return None;
+    }
+    let found = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(PathBuf::from)?;
+    found.is_file().then_some(found)
+}
+
+#[cfg(target_os = "windows")]
 fn resolve_windows_app_exe(kind: &str) -> Option<PathBuf> {
     let local_appdata = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     let program_files = std::env::var_os("ProgramFiles").map(PathBuf::from);
@@ -1396,6 +1598,13 @@ fn resolve_windows_app_exe(kind: &str) -> Option<PathBuf> {
         "chatgpt" => {
             find_windows_uninstall_registry_exe("ChatGPT|Codex", &["ChatGPT.exe", "Codex.exe"])
         }
+        "claude" => find_windows_uninstall_registry_exe("^Claude", &["Claude.exe"])
+            .or_else(|| {
+                find_windows_msix_app_exe(
+                    &["Claude_*", "Anthropic*Claude*"],
+                    &[r"app\Claude.exe", "Claude.exe"],
+                )
+            }),
         _ => None,
     }
 }
@@ -1420,10 +1629,11 @@ fn open_in_harness(
     let _ = resolve_deep_link_url(kind, session_id.as_deref());
 
     match kind {
-        "antigravity" | "dsh_desktop" | "chatgpt" => {
+        "antigravity" | "dsh_desktop" | "chatgpt" | "claude" => {
             let target = match kind {
                 "antigravity" => "Antigravity",
                 "chatgpt" => "ChatGPT",
+                "claude" => "Claude",
                 _ => "DeepSeek Harness",
             };
             if !force_cli {
@@ -1456,6 +1666,8 @@ fn open_in_harness(
                     .to_string()
             } else if kind == "chatgpt" && cli_bin.is_some() {
                 "Codex CLI resume command ready to copy.".to_string()
+            } else if kind == "claude" && cli_bin.is_some() {
+                "Claude CLI resume command ready to copy.".to_string()
             } else {
                 format!("{target} was not found; command or session ID ready to copy.")
             };
@@ -2117,6 +2329,12 @@ mod tests {
         assert_eq!(normalize_open_kind(" ChatGPT "), "chatgpt");
         assert_eq!(normalize_open_kind("codex"), "chatgpt");
         assert_eq!(normalize_open_kind(" Codex "), "chatgpt");
+        assert_eq!(normalize_open_kind("claude"), "claude");
+        assert_eq!(normalize_open_kind(" Claude "), "claude");
+        assert_eq!(normalize_open_kind("claude_code"), "claude");
+        assert_eq!(normalize_open_kind("claude-code"), "claude");
+        assert_eq!(normalize_open_kind("claude_desktop"), "claude");
+        assert_eq!(normalize_open_kind("claude-desktop"), "claude");
         assert_eq!(normalize_open_kind("remote-peer"), "");
         assert_eq!(normalize_open_kind("unknown"), "");
     }
@@ -2169,6 +2387,31 @@ mod tests {
                     .to_string()
             )
         );
+        assert_eq!(
+            build_cli_resume_command("claude", Some("sess-123"), None),
+            Some("claude --resume 'sess-123'".to_string())
+        );
+        assert_eq!(
+            build_cli_resume_command("claude_code", Some("s'id"), None),
+            Some("claude --resume 's'\\''id'".to_string())
+        );
+        assert_eq!(
+            build_cli_resume_command("claude", None, None),
+            Some("claude".to_string())
+        );
+        assert_eq!(
+            build_cli_resume_command("claude", Some("   "), None),
+            Some("claude".to_string())
+        );
+        assert_eq!(
+            build_cli_resume_command_with_bin(
+                "claude",
+                Some(std::path::Path::new("/usr/local/bin/claude")),
+                Some("sess-99"),
+                None,
+            ),
+            Some("'/usr/local/bin/claude' --resume 'sess-99'".to_string())
+        );
         assert_eq!(build_cli_resume_command("dsh_desktop", Some("a"), None), None);
         assert_eq!(build_cli_resume_command("dsh_desktop", None, None), None);
         assert_eq!(build_cli_resume_command("dsh", Some("sess-1"), None), None);
@@ -2215,12 +2458,31 @@ mod tests {
         assert!(!codex_str.contains("--model"));
         assert!(!codex_str.contains("--provider"));
 
+        let claude_cmd = build_cli_resume_command_with_bin(
+            "claude",
+            Some(std::path::Path::new("/usr/local/bin/claude")),
+            Some("sess-77"),
+            Some(dir_str),
+        );
+        assert_eq!(
+            claude_cmd,
+            Some(format!(
+                "cd {} && '/usr/local/bin/claude' --resume 'sess-77'",
+                shell_single_quote(dir_str)
+            ))
+        );
+        let claude_str = claude_cmd.as_deref().unwrap_or("");
+        assert!(!claude_str.contains("--model"));
+        assert!(!claude_str.contains("--provider"));
+
         let missing = dir.join("does_not_exist");
         let agy_missing =
             build_cli_resume_command("antigravity", Some("conv-42"), missing.to_str());
         assert_eq!(agy_missing, Some("agy --resume 'conv-42'".to_string()));
         let codex_missing = build_cli_resume_command("chatgpt", Some("abc"), missing.to_str());
         assert_eq!(codex_missing, Some("codex resume 'abc'".to_string()));
+        let claude_missing = build_cli_resume_command("claude", Some("sess-77"), missing.to_str());
+        assert_eq!(claude_missing, Some("claude --resume 'sess-77'".to_string()));
         assert_eq!(
             build_cli_resume_command("dsh_desktop", Some("sess-42"), Some(dir_str)),
             None
@@ -2649,7 +2911,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dir");
 
-        let icons = resolve_windows_app_icons(&dir, &["antigravity", "dsh", "chatgpt"]);
+        let icons = resolve_windows_app_icons(&dir, &["antigravity", "dsh", "chatgpt", "claude"]);
         for url in icons.values() {
             assert!(
                 url.starts_with("data:image/png;base64,"),
@@ -2806,6 +3068,186 @@ mod tests {
         assert_eq!(
             res_app_only.command.as_deref(),
             Some("codex resume 'thread-123'")
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn claude_macos_open_supports_deep_link_app_fallback_and_cli_override() {
+        let tmp = std::env::temp_dir().join(format!(
+            "flock_claude_open_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let claude_app = tmp.join("Applications").join("Claude.app");
+        let missing_app = tmp.join("Applications").join("MissingClaude.app");
+        std::fs::create_dir_all(&claude_app).expect("create fake Claude.app");
+        let fake_cli = tmp.join("claude");
+        std::fs::write(&fake_cli, b"#!/bin/sh\n").expect("create fake claude cli");
+
+        assert_eq!(
+            resolve_deep_link_url("claude", Some("sess-123")),
+            Some("claude://resume?session=sess-123".to_string())
+        );
+        assert_eq!(
+            resolve_deep_link_url("claude_code", Some("sess-123")),
+            Some("claude://resume?session=sess-123".to_string())
+        );
+        assert_eq!(resolve_deep_link_url("claude", None), None);
+        assert_eq!(resolve_deep_link_url("claude", Some("bad&param")), None);
+
+        // 1. app_first + Claude.app + session_id => opens claude://resume?session=<id>
+        let mut seen_open: Vec<Vec<String>> = Vec::new();
+        let res_dl = open_claude_macos_with(
+            std::slice::from_ref(&claude_app),
+            Some(fake_cli.clone()),
+            Some("app_first"),
+            Some("sess-123".to_string()),
+            None,
+            |args| {
+                seen_open.push(args.iter().map(|a| a.to_string_lossy().into_owned()).collect());
+                Ok(())
+            },
+            |_, _, _| unreachable!("should not invoke terminal when deep link succeeds"),
+        )
+        .expect("deep link launch should succeed");
+        assert_eq!(res_dl.mode, "app_activated");
+        assert_eq!(res_dl.target, "Claude");
+        assert_eq!(
+            seen_open,
+            vec![vec!["claude://resume?session=sess-123".to_string()]]
+        );
+
+        // 2. app_first + Claude.app + deep link fails => falls back to `open -a <Claude.app>`
+        let mut seen_fallback_app: Vec<Vec<String>> = Vec::new();
+        let res_app = open_claude_macos_with(
+            std::slice::from_ref(&claude_app),
+            Some(fake_cli.clone()),
+            None,
+            Some("sess-123".to_string()),
+            None,
+            |args| {
+                let row: Vec<String> =
+                    args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+                let is_dl = row.first().map(|s| s.starts_with("claude://")).unwrap_or(false);
+                seen_fallback_app.push(row);
+                if is_dl {
+                    Err("no handler".to_string())
+                } else {
+                    Ok(())
+                }
+            },
+            |_, _, _| unreachable!("should not invoke terminal when app bundle succeeds"),
+        )
+        .expect("app bundle fallback should succeed");
+        assert_eq!(res_app.mode, "app_activated");
+        assert_eq!(
+            seen_fallback_app,
+            vec![
+                vec!["claude://resume?session=sess-123".to_string()],
+                vec![
+                    "-a".to_string(),
+                    claude_app.to_string_lossy().into_owned()
+                ],
+            ]
+        );
+
+        // 3. cli_only bypasses Claude.app and opens Terminal with resolved claude bin
+        let res_cli = open_claude_macos_with(
+            std::slice::from_ref(&claude_app),
+            Some(fake_cli.clone()),
+            Some("cli_only"),
+            Some("sess-123".to_string()),
+            None,
+            |_| unreachable!("cli_only must not open GUI app"),
+            |bin, sid, _| {
+                Ok(OpenInHarnessResult {
+                    mode: "terminal_session".to_string(),
+                    target: "Terminal".to_string(),
+                    session_id: sid,
+                    command: bin.map(|p| p.to_string_lossy().into_owned()),
+                    message: "ok".to_string(),
+                })
+            },
+        )
+        .expect("cli_only should launch terminal");
+        assert_eq!(res_cli.mode, "terminal_session");
+        assert_eq!(
+            res_cli.command.as_deref(),
+            Some(fake_cli.to_string_lossy().as_ref())
+        );
+
+        // 4. app_first + missing Claude.app => falls back to terminal
+        let res_no_app = open_claude_macos_with(
+            std::slice::from_ref(&missing_app),
+            Some(fake_cli),
+            Some("app_first"),
+            Some("sess-123".to_string()),
+            None,
+            |_| unreachable!("missing app should not call open"),
+            |bin, sid, _| {
+                Ok(OpenInHarnessResult {
+                    mode: "terminal_session".to_string(),
+                    target: "Terminal".to_string(),
+                    session_id: sid,
+                    command: bin.map(|p| p.to_string_lossy().into_owned()),
+                    message: "ok".to_string(),
+                })
+            },
+        )
+        .expect("missing app should fall back to terminal");
+        assert_eq!(res_no_app.mode, "terminal_session");
+
+        // 5. app_only + missing Claude.app => copied_fallback (does NOT fall back to terminal)
+        let res_app_only = open_claude_macos_with(
+            &[missing_app],
+            Some(tmp.join("claude")),
+            Some("app_only"),
+            Some("sess-123".to_string()),
+            None,
+            |_| unreachable!("missing app should not call open"),
+            |_, _, _| unreachable!("app_only must not fall back to terminal"),
+        )
+        .expect("app_only missing app should return copied_fallback");
+        assert_eq!(res_app_only.mode, "copied_fallback");
+        assert_eq!(
+            res_app_only.command.as_deref(),
+            Some("claude --resume 'sess-123'")
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn claude_windows_exe_and_cli_dirs_include_expected_paths() {
+        let local = PathBuf::from(r"C:\Users\alice\AppData\Local");
+        let pf = PathBuf::from(r"C:\Program Files");
+        let cands = windows_app_exe_candidates("claude", Some(&local), Some(&pf));
+        assert_eq!(
+            cands,
+            vec![
+                local.join("AnthropicClaude").join("Claude.exe"),
+                local.join("Programs").join("Claude").join("Claude.exe"),
+                local.join("Claude").join("Claude.exe"),
+                pf.join("Claude").join("Claude.exe"),
+            ]
+        );
+
+        let tmp = std::env::temp_dir().join(format!(
+            "flock_claude_cli_dirs_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let claude_local = tmp.join(".claude").join("local");
+        std::fs::create_dir_all(&claude_local).expect("create fake ~/.claude/local");
+        let claude_bin = claude_local.join("claude");
+        std::fs::write(&claude_bin, b"#!/bin/sh\n").expect("write fake claude bin");
+
+        let unix_dirs = cli_binary_search_dirs(false, None, Some(&tmp), None);
+        assert_eq!(
+            find_cli_binary_in_dirs("claude", &unix_dirs, false),
+            Some(claude_bin)
         );
 
         let _ = std::fs::remove_dir_all(&tmp);

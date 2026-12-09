@@ -15,6 +15,7 @@ const HARNESS_MONOGRAM: Record<HarnessKind, string> = {
   antigravity: "AG",
   dsh_desktop: "DS",
   chatgpt: "CG",
+  claude: "CL",
   remote: "RM",
 };
 

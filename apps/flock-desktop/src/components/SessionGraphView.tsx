@@ -36,6 +36,8 @@ const SOURCE_TONE: Record<string, string> = {
   antigravity: "green",
   chatgpt: "blue",
   codex: "blue",
+  claude: "amber",
+  claude_code: "amber",
   flock_rooms: "slate",
 };
 
@@ -43,6 +45,7 @@ const SOURCES: SessionGraphSource[] = [
   "dsh",
   "antigravity",
   "chatgpt",
+  "claude",
   "flock_rooms",
 ];
 

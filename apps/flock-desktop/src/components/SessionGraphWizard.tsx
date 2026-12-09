@@ -39,6 +39,8 @@ const SOURCE_COLOR: Record<string, string> = {
   antigravity: "var(--green)",
   chatgpt: "var(--blue)",
   codex: "var(--blue)",
+  claude: "var(--amber)",
+  claude_code: "var(--amber)",
   flock_rooms: "var(--text-secondary)",
 };
 
@@ -47,14 +49,17 @@ const SOURCE_SHORT: Record<string, string> = {
   antigravity: "Antigravity",
   chatgpt: "ChatGPT",
   codex: "ChatGPT",
+  claude: "Claude",
+  claude_code: "Claude",
   flock_rooms: "Rooms",
 };
 
 const ORBIT_COORDS: Array<{ x: number; y: number }> = [
-  { x: 102, y: 44 },
-  { x: 418, y: 44 },
-  { x: 102, y: 204 },
-  { x: 418, y: 204 },
+  { x: 260, y: 26 },
+  { x: 88, y: 84 },
+  { x: 432, y: 84 },
+  { x: 108, y: 196 },
+  { x: 412, y: 196 },
 ];
 
 interface FeedEntry {
