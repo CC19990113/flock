@@ -1,0 +1,833 @@
+//! [`CodexRuntimeAdapter`] implementing [`flock_core::HarnessRuntimeAdapter`].
+//!
+//! Features:
+//! - CLI-native (`supports_cli: true`, `supports_gui: false`, `supports_live_stream: true`);
+//!   respects `DispatchPreference::AppOnly` by reporting offline / deferring cleanly.
+//! - Merges `FlockStore` sessions with fast local Codex rollout & `session_index.jsonl` metadata.
+//! - Workspace-aligned `resolve_auto_session` routing (never hijacks another workspace's session).
+//! - Cancel-safe RAII [`BusySessionGuard`] tracking in-flight dispatches and restoring `RunState::Idle`
+//!   even on error or future cancellation/drop.
+//! - Anti-echo (`sentViaFlockSend` tracking via both `on_outbound_message` and `FlockStore` room history)
+//!   to suppress duplicate stdout `direct_reply` when `flock_send` already posted during the turn.
+
+use crate::cli_stream::{CodexCliMode, DEFAULT_CODEX_CLI_TIMEOUT, run_codex_cli};
+use crate::layout::{CHATGPT_PEER_ID, CodexLayout};
+use crate::session_log::{codex_fallback_id, parse_codex_log_file, read_codex_titles};
+use crate::sessiongraph::{locate_codex_session_log, scan_codex_sessions};
+use async_trait::async_trait;
+use flock_core::paths::user_home_dir;
+use flock_core::{
+    AdapterCapabilities, AdapterDispatchOutcome, AdapterDispatchRequest, AdapterRoutingContext,
+    ChatMessage, DispatchPreference, HarnessKind, HarnessRuntimeAdapter, PeerProfile, Result,
+    RunState, SessionFilter, SessionRef, SessionStrategy, WsUiEvent, now_unix_ms, now_unix_secs,
+};
+use flock_store::FlockStore;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+use tokio::sync::{Notify, broadcast};
+
+/// Cancel-safe RAII guard holding active `(peer_id, session_key)` busy slot(s) (both the
+/// initial dispatch key and any mid-flight discovered `thread_id`) and restoring `RunState::Idle`
+/// when dropped (including on cancellation or error).
+pub struct BusySessionGuard {
+    active_sessions: Arc<StdMutex<HashSet<(String, String)>>>,
+    key: (String, String),
+    peer_id: String,
+    workspace_path: Option<String>,
+    discovered_sid: Arc<StdMutex<Option<String>>>,
+    actual_session_id: Option<String>,
+    store: Option<FlockStore>,
+    ui_tx: Option<broadcast::Sender<WsUiEvent>>,
+    queue_notify: Option<Arc<Notify>>,
+    is_new_placeholder: bool,
+}
+
+impl BusySessionGuard {
+    fn set_actual_session_id(&mut self, sid: String) {
+        if !sid.trim().is_empty() {
+            self.actual_session_id = Some(sid);
+        }
+    }
+
+    fn discovered_sid_handle(&self) -> Arc<StdMutex<Option<String>>> {
+        Arc::clone(&self.discovered_sid)
+    }
+}
+
+impl CodexRuntimeAdapter {
+    fn try_acquire_busy_guard(
+        &self,
+        peer_id: &str,
+        session_key: &str,
+        workspace_path: Option<String>,
+        is_new_placeholder: bool,
+    ) -> Option<BusySessionGuard> {
+        let key = (peer_id.to_string(), session_key.to_string());
+        {
+            let mut set = self
+                .active_sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !set.insert(key.clone()) {
+                return None;
+            }
+        }
+        Some(BusySessionGuard {
+            active_sessions: Arc::clone(&self.active_sessions),
+            key,
+            peer_id: peer_id.to_string(),
+            workspace_path,
+            discovered_sid: Arc::new(StdMutex::new(None)),
+            actual_session_id: None,
+            store: self.store.clone(),
+            ui_tx: self.ui_tx.clone(),
+            queue_notify: self.queue_notify.clone(),
+            is_new_placeholder,
+        })
+    }
+}
+
+impl Drop for BusySessionGuard {
+    fn drop(&mut self) {
+        let disc = self
+            .discovered_sid
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+
+        {
+            let mut set = self
+                .active_sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            set.remove(&self.key);
+            if let Some(ref sid) = disc {
+                set.remove(&(self.peer_id.clone(), sid.clone()));
+            }
+            if let Some(ref sid) = self.actual_session_id {
+                set.remove(&(self.peer_id.clone(), sid.clone()));
+            }
+        }
+
+        let target_sid = self
+            .actual_session_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| disc.as_deref().filter(|s| !s.trim().is_empty()))
+            .or_else(|| (!self.is_new_placeholder).then_some(self.key.1.as_str()));
+
+        if let Some(sid) = target_sid {
+            emit_session_state_with(
+                self.store.as_ref(),
+                self.ui_tx.as_ref(),
+                &self.peer_id,
+                sid,
+                self.workspace_path.as_deref(),
+                RunState::Idle,
+            );
+        }
+
+        if let Some(ref notify) = self.queue_notify {
+            notify.notify_one();
+        }
+    }
+}
+
+/// Runtime adapter for OpenAI Codex CLI (`codex exec` / `codex exec resume`).
+pub struct CodexRuntimeAdapter {
+    layout: CodexLayout,
+    store: Option<FlockStore>,
+    ui_tx: Option<broadcast::Sender<WsUiEvent>>,
+    queue_notify: Option<Arc<Notify>>,
+    binary_override: Option<PathBuf>,
+    search_system_path: bool,
+    path_env: Option<String>,
+    extra_bin_dirs: Vec<PathBuf>,
+    cli_timeout: Duration,
+    active_sessions: Arc<StdMutex<HashSet<(String, String)>>>,
+    /// `(room_id, peer_id) -> latest outbound message timestamp_ms` recorded via `on_outbound_message`.
+    sent_via_flock_send: StdMutex<HashMap<(String, String), i64>>,
+}
+
+impl CodexRuntimeAdapter {
+    /// Creates a production [`CodexRuntimeAdapter`] resolving `$CODEX_HOME` and `PATH` from env.
+    pub fn new() -> Self {
+        let layout = CodexLayout::from_env();
+        let extra_bin_dirs = layout.codex_bin_search_dirs();
+        Self {
+            layout,
+            store: None,
+            ui_tx: None,
+            queue_notify: None,
+            binary_override: None,
+            search_system_path: true,
+            path_env: std::env::var("PATH").ok(),
+            extra_bin_dirs,
+            cli_timeout: DEFAULT_CODEX_CLI_TIMEOUT,
+            active_sessions: Arc::new(StdMutex::new(HashSet::new())),
+            sent_via_flock_send: StdMutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn with_layout(mut self, layout: CodexLayout) -> Self {
+        self.layout = layout;
+        self
+    }
+
+    pub fn with_store(mut self, store: FlockStore) -> Self {
+        self.store = Some(store);
+        self
+    }
+
+    pub fn with_ui_tx(mut self, ui_tx: broadcast::Sender<WsUiEvent>) -> Self {
+        self.ui_tx = Some(ui_tx);
+        self
+    }
+
+    pub fn with_queue_notify(mut self, queue_notify: Arc<Notify>) -> Self {
+        self.queue_notify = Some(queue_notify);
+        self
+    }
+
+    /// Overrides the `codex` binary path (and disables system PATH lookup when `search_system_path` is false).
+    pub fn with_binary_override(
+        mut self,
+        binary: Option<PathBuf>,
+        search_system_path: bool,
+    ) -> Self {
+        self.binary_override = binary;
+        self.search_system_path = search_system_path;
+        if !search_system_path {
+            self.path_env = None;
+            self.extra_bin_dirs.clear();
+        }
+        self
+    }
+
+    pub fn with_cli_timeout(mut self, timeout: Duration) -> Self {
+        self.cli_timeout = timeout;
+        self
+    }
+
+    pub fn layout(&self) -> &CodexLayout {
+        &self.layout
+    }
+
+    /// Resolves the `codex` executable path, honoring `binary_override` first.
+    pub fn resolve_codex_binary(&self) -> Option<PathBuf> {
+        if let Some(ref bin) = self.binary_override {
+            return crate::layout::is_executable_file(bin).then(|| bin.clone());
+        }
+        if !self.search_system_path {
+            return None;
+        }
+        self.layout.find_codex_binary(
+            self.path_env.as_deref(),
+            &self.extra_bin_dirs,
+            true,
+        )
+    }
+
+    fn search_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        if let Some(ref p) = self.path_env {
+            dirs.extend(std::env::split_paths(p));
+        }
+        dirs.extend(self.extra_bin_dirs.iter().cloned());
+        dirs
+    }
+
+    /// Returns `true` if `(peer_id, session_key)` currently has an in-flight dispatch.
+    pub fn is_session_busy(&self, peer_id: &str, session_key: &str) -> bool {
+        self.active_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&(peer_id.to_string(), session_key.to_string()))
+    }
+
+    fn was_sent_via_flock_send(&self, room_id: &str, peer_id: &str, since_ms: i64) -> bool {
+        let in_memory = self
+            .sent_via_flock_send
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(room_id.to_string(), peer_id.to_string()))
+            .is_some_and(|&ts| ts >= since_ms);
+        if in_memory {
+            return true;
+        }
+        if let Some(ref store) = self.store
+            && let Ok(msgs) = store.list_room_messages(room_id, 50)
+        {
+            return msgs
+                .iter()
+                .any(|m| m.from_peer == peer_id && m.created_at >= since_ms);
+        }
+        false
+    }
+
+    fn scan_local_sessions(&self, peer_id: &str) -> Vec<SessionRef> {
+        let discovered = scan_codex_sessions(&self.layout.codex_home);
+        if discovered.is_empty() {
+            return Vec::new();
+        }
+        let titles = read_codex_titles(&self.layout.codex_home);
+        let mut out = Vec::with_capacity(discovered.len());
+        for d in discovered {
+            let Ok(parsed) = parse_codex_log_file(&d.file_path) else {
+                continue;
+            };
+            let sid = parsed
+                .session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| codex_fallback_id(&d.file_path));
+
+            let title = titles
+                .get(&sid)
+                .cloned()
+                .or_else(|| {
+                    parsed
+                        .first_user_text
+                        .as_deref()
+                        .and_then(crate::session_log::fallback_title_from_text)
+                });
+            let workspace_path = (!parsed.cwd.trim().is_empty()).then_some(parsed.cwd);
+            let updated_ms = parsed.last_at.max(d.mtime);
+            let updated_at = if updated_ms > 100_000_000_000 {
+                updated_ms / 1_000
+            } else {
+                updated_ms
+            };
+            let summary = parsed
+                .last_assistant_text
+                .or(parsed.first_user_text)
+                .map(|s| s.chars().take(160).collect());
+
+            out.push(SessionRef {
+                peer_id: peer_id.to_string(),
+                session_id: sid,
+                title,
+                workspace_path,
+                run_state: RunState::Idle,
+                updated_at,
+                summary,
+            });
+        }
+        out
+    }
+
+    fn emit_session_state(
+        &self,
+        peer_id: &str,
+        session_id: &str,
+        workspace_path: Option<&str>,
+        run_state: RunState,
+    ) {
+        emit_session_state_with(
+            self.store.as_ref(),
+            self.ui_tx.as_ref(),
+            peer_id,
+            session_id,
+            workspace_path,
+            run_state,
+        );
+    }
+}
+
+impl Default for CodexRuntimeAdapter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl HarnessRuntimeAdapter for CodexRuntimeAdapter {
+    fn kind(&self) -> HarnessKind {
+        HarnessKind::ChatGpt
+    }
+
+    fn capabilities(&self) -> AdapterCapabilities {
+        AdapterCapabilities {
+            supports_gui: true,
+            supports_cli: true,
+            supports_live_stream: true,
+            supports_hooks: false,
+            supports_native_wait_inbox: false,
+        }
+    }
+
+    async fn is_online(&self, peer: &PeerProfile) -> bool {
+        if peer.permissions.dispatch_preference == DispatchPreference::AppOnly {
+            return false;
+        }
+        self.resolve_codex_binary().is_some()
+    }
+
+    async fn list_sessions(
+        &self,
+        peer: &PeerProfile,
+        filter: &SessionFilter,
+    ) -> Result<Vec<SessionRef>> {
+        let mut by_id: HashMap<String, SessionRef> = HashMap::new();
+
+        // 1. Seed from FlockStore (lowest priority)
+        if let Some(ref store) = self.store
+            && let Ok(stored) = store.list_sessions(Some(&peer.id))
+        {
+            for mut s in stored {
+                s.peer_id = peer.id.clone();
+                by_id.insert(s.session_id.clone(), s);
+            }
+        }
+
+        // 2. Merge local Codex rollout logs + session_index.jsonl metadata
+        for local in self.scan_local_sessions(&peer.id) {
+            merge_session_entry(&mut by_id, local);
+        }
+
+        // 3. Overlay live busy state
+        for s in by_id.values_mut() {
+            if self.is_session_busy(&peer.id, &s.session_id) {
+                s.run_state = RunState::Busy;
+            }
+        }
+
+        let mut sessions: Vec<SessionRef> = by_id.into_values().collect();
+        apply_session_filter(&mut sessions, filter);
+        Ok(sessions)
+    }
+
+    async fn resolve_auto_session(
+        &self,
+        peer: &PeerProfile,
+        ctx: &AdapterRoutingContext,
+    ) -> Result<Option<String>> {
+        let sessions = self.list_sessions(peer, &SessionFilter::default()).await?;
+        let target_ws = ctx
+            .caller_workspace
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if let Some(ws) = target_ws {
+            // Strictly align with caller workspace: never hijack a session from another repo.
+            if let Some(idle_match) = sessions.iter().find(|s| {
+                s.run_state == RunState::Idle
+                    && s.workspace_path
+                        .as_deref()
+                        .is_some_and(|w| workspace_matches(w, ws))
+            }) {
+                return Ok(Some(idle_match.session_id.clone()));
+            }
+            if !peer.permissions.allow_new_session
+                && let Some(any_match) = sessions.iter().find(|s| {
+                    s.run_state != RunState::Offline
+                        && s.workspace_path
+                            .as_deref()
+                            .is_some_and(|w| workspace_matches(w, ws))
+                })
+            {
+                return Ok(Some(any_match.session_id.clone()));
+            }
+            return Ok(None);
+        }
+
+        if let Some(idle) = sessions.iter().find(|s| s.run_state == RunState::Idle) {
+            return Ok(Some(idle.session_id.clone()));
+        }
+        if !peer.permissions.allow_new_session
+            && let Some(active) = sessions.iter().find(|s| s.run_state != RunState::Offline)
+        {
+            return Ok(Some(active.session_id.clone()));
+        }
+        Ok(None)
+    }
+
+    async fn refresh_session_states(
+        &self,
+        peer: &PeerProfile,
+        session_ids: &[String],
+    ) -> Result<Vec<SessionRef>> {
+        let titles = read_codex_titles(&self.layout.codex_home);
+        let mut refreshed = Vec::new();
+        for sid in session_ids {
+            let busy = self.is_session_busy(&peer.id, sid);
+            if let Some(ref store) = self.store
+                && let Ok(Some(mut stored)) = store.get_session(&peer.id, sid)
+            {
+                if busy {
+                    stored.run_state = RunState::Busy;
+                }
+                if stored.title.is_none() {
+                    stored.title = titles.get(sid).cloned();
+                }
+                refreshed.push(stored);
+                continue;
+            }
+            if let Some(path) = locate_codex_session_log(&self.layout.codex_home, sid)
+                && let Ok(parsed) = parse_codex_log_file(&path)
+            {
+                let updated_at = if parsed.last_at > 100_000_000_000 {
+                    parsed.last_at / 1_000
+                } else {
+                    parsed.last_at
+                };
+                refreshed.push(SessionRef {
+                    peer_id: peer.id.clone(),
+                    session_id: sid.clone(),
+                    title: titles.get(sid).cloned(),
+                    workspace_path: (!parsed.cwd.trim().is_empty()).then_some(parsed.cwd),
+                    run_state: if busy { RunState::Busy } else { RunState::Idle },
+                    updated_at,
+                    summary: parsed.last_assistant_text,
+                });
+            }
+        }
+        Ok(refreshed)
+    }
+
+    async fn is_session_idle(&self, peer: &PeerProfile, session_key: &str) -> Result<bool> {
+        if self.is_session_busy(&peer.id, session_key) {
+            return Ok(false);
+        }
+        if let Some(ref store) = self.store
+            && let Ok(Some(stored)) = store.get_session(&peer.id, session_key)
+        {
+            return Ok(stored.run_state == RunState::Idle);
+        }
+        Ok(true)
+    }
+
+    async fn dispatch(&self, req: AdapterDispatchRequest) -> Result<AdapterDispatchOutcome> {
+        if req.peer.permissions.dispatch_preference == DispatchPreference::AppOnly {
+            return Ok(AdapterDispatchOutcome {
+                actual_session_id: req.session_key,
+                channel: "app".to_string(),
+                delivered: false,
+                defer_reason: Some(
+                    "ChatGPT Desktop GUI does not support direct prompt injection yet; switch dispatch_preference to app_first or cli_only"
+                        .to_string(),
+                ),
+                direct_reply: None,
+            });
+        }
+
+        let Some(codex_bin) = self.resolve_codex_binary() else {
+            return Ok(AdapterDispatchOutcome {
+                actual_session_id: req.session_key,
+                channel: "cli".to_string(),
+                delivered: false,
+                defer_reason: Some("Codex CLI (`codex`) binary not found".to_string()),
+                direct_reply: None,
+            });
+        };
+
+        let cwd = resolve_dispatch_cwd(&req, &self.layout.codex_home);
+        let Some(mut guard) = self.try_acquire_busy_guard(
+            &req.peer.id,
+            &req.session_key,
+            cwd.clone(),
+            req.is_new_session,
+        ) else {
+            return Ok(AdapterDispatchOutcome {
+                actual_session_id: req.session_key.clone(),
+                channel: "cli".to_string(),
+                delivered: false,
+                defer_reason: Some(format!(
+                    "Codex session '{}' is currently busy",
+                    req.session_key
+                )),
+                direct_reply: None,
+            });
+        };
+
+        let dispatch_started_at = now_unix_ms();
+        if !req.is_new_session {
+            self.emit_session_state(
+                &req.peer.id,
+                &req.session_key,
+                cwd.as_deref(),
+                RunState::Busy,
+            );
+        }
+
+        let prompt = format_dispatch_prompt(&req);
+        let mode = if req.is_new_session {
+            CodexCliMode::New { cwd: cwd.clone() }
+        } else {
+            CodexCliMode::Resume {
+                session_id: req.session_key.clone(),
+                cwd: cwd.clone(),
+            }
+        };
+
+        let first_msg = req.messages.first();
+        let search_dirs = self.search_dirs();
+        let discovered_handle = guard.discovered_sid_handle();
+        let active_sessions_ref = Arc::clone(&self.active_sessions);
+        let peer_id_cb = req.peer.id.clone();
+        let cwd_cb = cwd.clone();
+        let store_cb = self.store.clone();
+        let ui_tx_cb = self.ui_tx.clone();
+        let on_session_discovered = move |sid: &str| {
+            let trimmed = sid.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            {
+                let mut disc = discovered_handle.lock().unwrap_or_else(|e| e.into_inner());
+                *disc = Some(trimmed.to_string());
+            }
+            {
+                let mut set = active_sessions_ref
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                set.insert((peer_id_cb.clone(), trimmed.to_string()));
+            }
+            emit_session_state_with(
+                store_cb.as_ref(),
+                ui_tx_cb.as_ref(),
+                &peer_id_cb,
+                trimmed,
+                cwd_cb.as_deref(),
+                RunState::Busy,
+            );
+        };
+
+        let outcome = run_codex_cli(
+            &codex_bin,
+            &search_dirs,
+            &mode,
+            &prompt,
+            &req.peer.id,
+            &req.session_key,
+            Some(req.room_id.clone()),
+            first_msg.map(|m| m.id.clone()),
+            self.ui_tx.as_ref(),
+            Some(&on_session_discovered),
+            self.cli_timeout,
+        )
+        .await?;
+
+        let actual_session_id = outcome
+            .session_id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                if req.is_new_session {
+                    format!("{CHATGPT_PEER_ID}-{}", uuid::Uuid::new_v4())
+                } else {
+                    req.session_key.clone()
+                }
+            });
+        guard.set_actual_session_id(actual_session_id.clone());
+
+        // Anti-echo: if Codex already posted into the room via `flock_send` during this turn,
+        // suppress duplicate stdout `direct_reply`.
+        let direct_reply = if outcome.used_queue_fallback
+            || self.was_sent_via_flock_send(&req.room_id, &req.peer.id, dispatch_started_at)
+        {
+            None
+        } else {
+            outcome.reply_text
+        };
+
+        drop(guard);
+
+        Ok(AdapterDispatchOutcome {
+            actual_session_id,
+            channel: "cli".to_string(),
+            delivered: true,
+            defer_reason: None,
+            direct_reply,
+        })
+    }
+
+    async fn on_outbound_message(&self, peer_id: &str, message: &ChatMessage) {
+        let key = (message.room_id.clone(), peer_id.to_string());
+        let mut map = self
+            .sent_via_flock_send
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(key).or_insert(message.created_at);
+        if message.created_at > *entry {
+            *entry = message.created_at;
+        }
+    }
+}
+
+fn emit_session_state_with(
+    store: Option<&FlockStore>,
+    ui_tx: Option<&broadcast::Sender<WsUiEvent>>,
+    peer_id: &str,
+    session_id: &str,
+    workspace_path: Option<&str>,
+    run_state: RunState,
+) {
+    let mut session = SessionRef {
+        peer_id: peer_id.to_string(),
+        session_id: session_id.to_string(),
+        title: None,
+        workspace_path: workspace_path.map(str::to_string),
+        run_state,
+        updated_at: now_unix_secs(),
+        summary: None,
+    };
+    if let Some(store) = store {
+        if let Ok(Some(mut stored)) = store.get_session(peer_id, session_id) {
+            stored.run_state = run_state;
+            stored.updated_at = now_unix_secs();
+            if stored.workspace_path.is_none() {
+                stored.workspace_path = workspace_path.map(str::to_string);
+            }
+            let _ = store.upsert_session(&stored);
+            session = stored;
+        } else {
+            let _ = store.upsert_session(&session);
+        }
+    }
+    if let Some(tx) = ui_tx {
+        let _ = tx.send(WsUiEvent::SessionUpdated(session));
+    }
+}
+
+fn resolve_dispatch_cwd(req: &AdapterDispatchRequest, codex_home: &Path) -> Option<String> {
+    match &req.strategy {
+        SessionStrategy::New { cwd, .. } => cwd
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        _ => None,
+    }
+    .or_else(|| {
+        req.caller_workspace
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    })
+    .or_else(|| {
+        if !req.is_new_session {
+            locate_codex_session_log(codex_home, &req.session_key)
+                .and_then(|p| parse_codex_log_file(&p).ok())
+                .map(|parsed| parsed.cwd)
+                .filter(|s| !s.trim().is_empty())
+        } else {
+            None
+        }
+    })
+    .or_else(|| Some(user_home_dir().to_string_lossy().into_owned()))
+}
+
+fn format_dispatch_prompt(req: &AdapterDispatchRequest) -> String {
+    let mut out = format!("[Flock room={}]", req.room_id);
+    if let Some(ref ws) = req.caller_workspace {
+        out.push_str(&format!(" [caller_workspace={ws}]"));
+    }
+    for m in &req.messages {
+        out.push_str(&format!(
+            "\n\nFrom {} (msg_id={}):\n{}",
+            m.from_peer, m.id, m.content
+        ));
+        if !m.attachments.is_empty() {
+            out.push_str("\nAttachments:");
+            for att in &m.attachments {
+                out.push_str(&format!("\n- {}", att.name));
+                if let Some(ref uri) = att.uri {
+                    out.push_str(&format!(" ({uri})"));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn merge_session_entry(by_id: &mut HashMap<String, SessionRef>, incoming: SessionRef) {
+    by_id
+        .entry(incoming.session_id.clone())
+        .and_modify(|existing| {
+            if incoming.updated_at >= existing.updated_at {
+                existing.updated_at = incoming.updated_at;
+                existing.run_state = incoming.run_state;
+            }
+            if incoming.title.is_some() {
+                existing.title = incoming.title.clone();
+            }
+            if incoming.workspace_path.is_some() {
+                existing.workspace_path = incoming.workspace_path.clone();
+            }
+            if incoming.summary.is_some() {
+                existing.summary = incoming.summary.clone();
+            }
+        })
+        .or_insert(incoming);
+}
+
+fn normalize_ws_cmp(path: &str) -> String {
+    let mut norm = path.trim().replace('\\', "/");
+    while norm.len() > 1 && norm.ends_with('/') {
+        norm.pop();
+    }
+    if cfg!(any(windows, target_os = "macos")) {
+        norm.to_ascii_lowercase()
+    } else {
+        norm
+    }
+}
+
+fn workspace_matches(a: &str, b: &str) -> bool {
+    let na = normalize_ws_cmp(a);
+    let nb = normalize_ws_cmp(b);
+    !na.is_empty() && na == nb
+}
+
+fn apply_session_filter(sessions: &mut Vec<SessionRef>, filter: &SessionFilter) {
+    if let Some(ref ws) = filter.workspace_path
+        && !ws.trim().is_empty()
+    {
+        sessions.retain(|s| {
+            s.workspace_path
+                .as_deref()
+                .is_some_and(|w| workspace_matches(w, ws))
+        });
+    }
+    if let Some(ref q) = filter.query
+        && !q.trim().is_empty()
+    {
+        let q_lower = q.trim().to_ascii_lowercase();
+        sessions.retain(|s| {
+            s.session_id.to_ascii_lowercase().contains(&q_lower)
+                || s.title
+                    .as_deref()
+                    .is_some_and(|t| t.to_ascii_lowercase().contains(&q_lower))
+                || s.workspace_path
+                    .as_deref()
+                    .is_some_and(|w| w.to_ascii_lowercase().contains(&q_lower))
+                || s.summary
+                    .as_deref()
+                    .is_some_and(|sum| sum.to_ascii_lowercase().contains(&q_lower))
+        });
+    }
+    if let Some(state) = filter.run_state {
+        sessions.retain(|s| s.run_state == state);
+    }
+    sessions.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| a.session_id.cmp(&b.session_id))
+    });
+    if let Some(offset) = filter.offset {
+        if offset >= sessions.len() {
+            sessions.clear();
+        } else {
+            sessions.drain(..offset);
+        }
+    }
+    if let Some(limit) = filter.limit {
+        sessions.truncate(limit);
+    }
+}

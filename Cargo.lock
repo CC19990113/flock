@@ -588,6 +588,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "flock-adapter-codex"
+version = "0.2.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "flock-assets",
+ "flock-core",
+ "flock-installer",
+ "flock-sessiongraph",
+ "flock-store",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml_edit",
+ "tracing",
+ "uuid",
+ "zstd",
+]
+
+[[package]]
 name = "flock-adapter-dsh"
 version = "0.2.0"
 dependencies = [
@@ -627,6 +648,7 @@ dependencies = [
  "anyhow",
  "clap",
  "flock-adapter-antigravity",
+ "flock-adapter-codex",
  "flock-adapter-dsh",
  "flock-core",
  "flock-hub",
@@ -663,6 +685,7 @@ dependencies = [
  "axum",
  "chrono",
  "flock-adapter-antigravity",
+ "flock-adapter-codex",
  "flock-adapter-dsh",
  "flock-assets",
  "flock-core",
