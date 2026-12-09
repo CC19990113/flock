@@ -1559,7 +1559,11 @@ export const App: React.FC = () => {
             )}
 
             {activeTab === "mcp" && (
-              <McpHubView online={online} peerAvatars={peerAvatars} />
+              <McpHubView
+                online={online}
+                harnesses={harnesses}
+                peerAvatars={peerAvatars}
+              />
             )}
 
             {activeTab === "skills" && (

@@ -24,6 +24,7 @@ import {
   ASSET_PEERS,
   type AssetMutationResult,
   type DiscoveredMcpGroup,
+  type HarnessDetection,
   type ManagedMcpServer,
   type McpListedTool,
   type McpServerView,
@@ -49,6 +50,7 @@ import { UiTooltip } from "./ui/Tooltip";
 
 interface McpHubViewProps {
   online: boolean;
+  harnesses?: HarnessDetection[];
   peerAvatars?: Record<string, string>;
 }
 
@@ -286,6 +288,7 @@ function transportPillTone(kind: McpTransport["type"]): string {
 
 export const McpHubView: React.FC<McpHubViewProps> = ({
   online,
+  harnesses,
   peerAvatars,
 }) => {
   const { preferences, resolvedLocale: locale, t } = usePreferences();
@@ -357,17 +360,32 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
   );
 
   const builtinGatewayPeers = useMemo(() => {
-    if (!builtinGatewayGroup) return [] as string[];
     const seen = new Set<string>();
     const list: string[] = [];
-    for (const inst of builtinGatewayGroup.instances) {
-      if (!seen.has(inst.harness)) {
-        seen.add(inst.harness);
-        list.push(inst.harness);
+    const pushHarness = (raw: string) => {
+      const meta = getHarnessMeta(raw);
+      const canonical = meta.kind !== "remote" ? meta.defaultPeerId : raw;
+      if (!seen.has(canonical)) {
+        seen.add(canonical);
+        list.push(canonical);
+      }
+    };
+    for (const h of harnesses ?? []) {
+      if (h.applied) {
+        pushHarness(h.id);
+      }
+    }
+    if (builtinGatewayGroup) {
+      for (const inst of builtinGatewayGroup.instances) {
+        pushHarness(inst.harness);
       }
     }
     return list;
-  }, [builtinGatewayGroup]);
+  }, [harnesses, builtinGatewayGroup]);
+
+  const hasBuiltinGateway = Boolean(
+    builtinGatewayGroup || builtinGatewayPeers.length > 0
+  );
 
   const builtinGatewayEndpoint = useMemo(() => {
     if (!builtinGatewayGroup) return "http://127.0.0.1:47200/mcp";
@@ -383,10 +401,10 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
   const queryNorm = query.trim().toLowerCase();
 
   const showBuiltinGateway = useMemo(() => {
-    if (!builtinGatewayGroup) return false;
+    if (!hasBuiltinGateway) return false;
     if (!queryNorm) return true;
     const hay = [
-      builtinGatewayGroup.id,
+      builtinGatewayGroup?.id ?? "flock",
       t.mcp.builtinGatewayBadge,
       t.mcp.builtinGatewayDesc,
       builtinGatewayEndpoint,
@@ -395,7 +413,14 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
       .join(" ")
       .toLowerCase();
     return hay.includes(queryNorm);
-  }, [builtinGatewayGroup, queryNorm, t, builtinGatewayEndpoint, builtinGatewayPeers]);
+  }, [
+    hasBuiltinGateway,
+    builtinGatewayGroup,
+    queryNorm,
+    t,
+    builtinGatewayEndpoint,
+    builtinGatewayPeers,
+  ]);
 
   const filteredManaged = useMemo(() => {
     if (!queryNorm) return managed;
@@ -425,7 +450,7 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
     });
   }, [unmanagedDiscovered, queryNorm]);
 
-  const managedTotalCount = managed.length + (builtinGatewayGroup ? 1 : 0);
+  const managedTotalCount = managed.length + (hasBuiltinGateway ? 1 : 0);
   const filteredManagedCount = filteredManaged.length + (showBuiltinGateway ? 1 : 0);
 
   const showManagedSection =
@@ -438,8 +463,8 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
       managed.filter((m) => {
         const s = m.runtime_status.toLowerCase();
         return s === "running" || s === "connected" || s === "cached";
-      }).length + (builtinGatewayGroup && online ? 1 : 0),
-    [managed, builtinGatewayGroup, online]
+      }).length + (hasBuiltinGateway && online ? 1 : 0),
+    [managed, hasBuiltinGateway, online]
   );
 
   const totalToolsCount = useMemo(
@@ -1056,11 +1081,11 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
                 <span>{t.mcp.colPeersMatrix}</span>
                 <span style={{ textAlign: "right" }}>{t.mcp.colActions}</span>
               </div>
-              {showBuiltinGateway && builtinGatewayGroup && (
+              {showBuiltinGateway && (
                 <div key="__builtin-flock__" className="asset-ledger-row">
                   <div style={{ minWidth: 0 }}>
                     <div style={{ fontWeight: 650, fontSize: "var(--text-md)" }}>
-                      {builtinGatewayGroup.id}
+                      {builtinGatewayGroup?.id ?? "flock"}
                     </div>
                     <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)", marginTop: 2 }}>
                       {t.mcp.builtinGatewayDesc}
@@ -1124,12 +1149,12 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
             </div>
           ) : uiStyle === "instrument" ? (
             <div className="harness-matrix-instrument">
-              {showBuiltinGateway && builtinGatewayGroup && (
+              {showBuiltinGateway && (
                 <article key="__builtin-flock__" className="inst-card">
                   <div className="inst-head">
                     <div style={{ minWidth: 0 }}>
                       <div style={{ fontWeight: 650, fontSize: "var(--text-md)" }}>
-                        {builtinGatewayGroup.id}
+                        {builtinGatewayGroup?.id ?? "flock"}
                       </div>
                       <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)", marginTop: 2 }}>
                         {t.mcp.builtinGatewayDesc}
@@ -1215,12 +1240,12 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
             </div>
           ) : (
             <div className="harness-matrix-graphite">
-              {showBuiltinGateway && builtinGatewayGroup && (
+              {showBuiltinGateway && (
                 <article key="__builtin-flock__" className="card graphite-card">
                   <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 10 }}>
                     <div style={{ minWidth: 0 }}>
                       <div style={{ fontWeight: 650, fontSize: "var(--text-md)" }}>
-                        {builtinGatewayGroup.id}
+                        {builtinGatewayGroup?.id ?? "flock"}
                       </div>
                       <div style={{ fontSize: "var(--text-sm)", color: "var(--text-muted)", marginTop: 2 }}>
                         {t.mcp.builtinGatewayDesc}
