@@ -4254,6 +4254,15 @@ tr:last-child td {
   cursor: not-allowed;
 }
 
+.asset-peer-pill.is-locked:disabled {
+  opacity: 0.92;
+  cursor: not-allowed;
+}
+
+.asset-peer-pill.is-locked:disabled:hover {
+  opacity: 0.58;
+}
+
 .asset-peer-pill-label {
   white-space: nowrap;
 }

@@ -867,10 +867,13 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
         const avatarUrl =
           peerAvatars?.[harnessId] ?? peerAvatars?.[meta.target];
         return (
-          <span
+          <button
             key={harnessId}
-            className="asset-peer-pill active"
-            style={{ cursor: "default" }}
+            type="button"
+            disabled
+            aria-disabled="true"
+            title={t.mcp.builtinGatewayManagedBy}
+            className="asset-peer-pill active is-locked"
           >
             <PeerAvatar
               peerId={harnessId}
@@ -881,7 +884,7 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
             <span className="asset-peer-pill-label">
               {formatSourceHarnessLabel(t, harnessId)}
             </span>
-          </span>
+          </button>
         );
       })}
     </div>
