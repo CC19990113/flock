@@ -23,7 +23,7 @@ import {
   Users,
   WifiOff,
 } from "lucide-react";
-import { Toaster } from "sonner";
+import { Toaster, toast } from "sonner";
 import {
   api,
   formatUptime,
@@ -731,6 +731,9 @@ export const App: React.FC = () => {
             case "stream_delta": {
               const delta = parsed.payload;
               if (!delta.room_id?.trim()) break;
+              if (delta.kind === "status" && delta.is_error === true && delta.delta.trim()) {
+                toast.error(`${delta.peer_id}: ${delta.delta.trim()}`);
+              }
               setLiveStreams((prev) => mergeStreamDelta(prev, delta));
               break;
             }
