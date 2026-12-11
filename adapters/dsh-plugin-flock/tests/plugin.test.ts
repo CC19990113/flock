@@ -1198,14 +1198,12 @@ test('supports target strategies (Auto / Existing / New { cwd }) and preserves z
       'claude',
       'grok',
       'workbuddy',
-      'workbuddy_cli',
       'workbuddy_ai',
-      'workbuddy_ai_cli',
       'codebuddy_cn',
-      'codebuddy_cn_cli',
       'codebuddy',
-      'codebuddy_cli',
     ]
+    const obsoleteCliPeers =
+      /\b(?:workbuddy_cli|workbuddy_ai_cli|codebuddy_cn_cli|codebuddy_cli)\b/i
     for (const peerName of allPeers) {
       assert.match(rosterTool.description, new RegExp(`\\b${peerName}\\b`, 'i'))
       assert.match(listTool.description, new RegExp(`\\b${peerName}\\b`, 'i'))
@@ -1214,6 +1212,14 @@ test('supports target strategies (Auto / Existing / New { cwd }) and preserves z
     const peerIdProp = listTool.parameters.properties.peer_id as { description: string }
     for (const peerName of allPeers) {
       assert.match(peerIdProp.description, new RegExp(`\\b${peerName}\\b`, 'i'))
+    }
+    for (const text of [
+      rosterTool.description,
+      listTool.description,
+      sendTool.description,
+      peerIdProp.description,
+    ]) {
+      assert.doesNotMatch(text, obsoleteCliPeers)
     }
     for (const tool of [rosterTool, listTool, sendTool]) {
       const schemaText = JSON.stringify(tool.parameters)
