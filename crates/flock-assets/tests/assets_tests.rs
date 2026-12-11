@@ -1383,42 +1383,60 @@ fn peer_validation_enforces_supported_asset_peers_strictly() {
     )
     .unwrap();
 
-    // Supported peers succeed (all 13 canonical peers)
-    let all_13 = [
+    // Supported peers succeed (all 9 canonical peers)
+    let all_9 = [
         "antigravity",
         "dsh",
         "chatgpt",
         "claude",
         "grok",
         "workbuddy",
-        "workbuddy_cli",
         "workbuddy_ai",
-        "workbuddy_ai_cli",
         "codebuddy_cn",
-        "codebuddy_cn_cli",
         "codebuddy",
-        "codebuddy_cli",
     ];
     let updated_mcp = set_mcp_peers(
         &sb.paths,
         "demo-mcp",
-        all_13.iter().map(|s| s.to_string()).collect(),
+        all_9.iter().map(|s| s.to_string()).collect(),
     )
     .unwrap();
     assert_eq!(
         updated_mcp.enabled_peers,
-        all_13.iter().map(|s| s.to_string()).collect()
+        all_9.iter().map(|s| s.to_string()).collect()
     );
 
     let updated_skill = set_skill_peers(
         &sb.paths,
         "demo-skill",
-        all_13.iter().map(|s| s.to_string()).collect(),
+        all_9.iter().map(|s| s.to_string()).collect(),
     )
     .unwrap();
     assert_eq!(
         updated_skill.enabled_peers,
-        all_13.iter().map(|s| s.to_string()).collect()
+        all_9.iter().map(|s| s.to_string()).collect()
+    );
+
+    // Obsolete *_cli peers are ignored cleanly without failing validation
+    let with_legacy_cli: BTreeSet<String> = [
+        "workbuddy",
+        "workbuddy_cli",
+        "workbuddy_ai_cli",
+        "codebuddy_cn_cli",
+        "codebuddy_cli",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    let updated_legacy_mcp = set_mcp_peers(&sb.paths, "demo-mcp", with_legacy_cli.clone()).unwrap();
+    assert_eq!(
+        updated_legacy_mcp.enabled_peers,
+        ["workbuddy".to_string()].into_iter().collect()
+    );
+    let updated_legacy_skill = set_skill_peers(&sb.paths, "demo-skill", with_legacy_cli).unwrap();
+    assert_eq!(
+        updated_legacy_skill.enabled_peers,
+        ["workbuddy".to_string()].into_iter().collect()
     );
 
     // Unsupported peers fail validation cleanly
@@ -1941,15 +1959,15 @@ fn buddy_providers_suppress_external_probes_and_dedup_canonical_paths() {
         }
     }
 
-    // Register co-located pairs: workbuddy + workbuddy_cli (symlinked path) and codebuddy + codebuddy_cn_cli
+    // Register providers: workbuddy + co-located pair codebuddy + codebuddy_cn (with symlinked alias)
     #[cfg(unix)]
-    let wb_skills_alias = {
-        let alias_dir = sb._tmp.path().join("wb-alias");
-        std::os::unix::fs::symlink(home.join(".workbuddy"), &alias_dir).unwrap();
+    let cb_skills_alias = {
+        let alias_dir = sb._tmp.path().join("cb-alias");
+        std::os::unix::fs::symlink(home.join(".codebuddy"), &alias_dir).unwrap();
         alias_dir.join("skills")
     };
     #[cfg(not(unix))]
-    let wb_skills_alias = wb_skills.clone();
+    let cb_skills_alias = cb_skills.clone();
 
     let paths_with_providers = sb
         .paths
@@ -1959,19 +1977,14 @@ fn buddy_providers_suppress_external_probes_and_dedup_canonical_paths() {
             skills_dir: wb_skills.clone(),
         }))
         .with_provider(Arc::new(MockBuddyProvider {
-            peer_id: "workbuddy_cli",
-            mcp_path: wb_mcp.clone(),
-            skills_dir: wb_skills_alias,
-        }))
-        .with_provider(Arc::new(MockBuddyProvider {
             peer_id: "codebuddy",
             mcp_path: cb_mcp.clone(),
             skills_dir: cb_skills.clone(),
         }))
         .with_provider(Arc::new(MockBuddyProvider {
-            peer_id: "codebuddy_cn_cli",
+            peer_id: "codebuddy_cn",
             mcp_path: cb_mcp,
-            skills_dir: cb_skills.clone(),
+            skills_dir: cb_skills_alias,
         }));
 
     // External probes for workbuddy and codebuddy must be suppressed
@@ -1985,18 +1998,18 @@ fn buddy_providers_suppress_external_probes_and_dedup_canonical_paths() {
             .iter()
             .any(|t| t.harness == "external:workbuddy" || t.harness == "external:codebuddy")
     );
+    assert_eq!(
+        mcp_targets
+            .iter()
+            .filter(|t| t.harness == "workbuddy")
+            .count(),
+        1
+    );
     // Co-located canonical paths are deduplicated to one scan target per file
     assert_eq!(
         mcp_targets
             .iter()
-            .filter(|t| t.harness == "workbuddy" || t.harness == "workbuddy_cli")
-            .count(),
-        1
-    );
-    assert_eq!(
-        mcp_targets
-            .iter()
-            .filter(|t| t.harness == "codebuddy" || t.harness == "codebuddy_cn_cli")
+            .filter(|t| t.harness == "codebuddy" || t.harness == "codebuddy_cn")
             .count(),
         1
     );
@@ -2010,27 +2023,70 @@ fn buddy_providers_suppress_external_probes_and_dedup_canonical_paths() {
     assert_eq!(
         skill_targets
             .iter()
-            .filter(|t| t.harness == "workbuddy" || t.harness == "workbuddy_cli")
+            .filter(|t| t.harness == "workbuddy")
             .count(),
         1
     );
     assert_eq!(
         skill_targets
             .iter()
-            .filter(|t| t.harness == "codebuddy" || t.harness == "codebuddy_cn_cli")
+            .filter(|t| t.harness == "codebuddy" || t.harness == "codebuddy_cn")
             .count(),
         1
     );
 
-    // Co-located skill symlinks remain linked when one peer (workbuddy) is enabled and the sibling
-    // (workbuddy_cli) sharing the same canonical skill dir is disabled.
+    // Co-located skill symlinks remain linked when one peer (codebuddy) is enabled and the sibling
+    // (codebuddy_cn) sharing the same canonical skill dir is disabled.
     create_or_update_skill(
         &paths_with_providers,
-        "shared-wb-skill",
-        "---\nname: shared-wb-skill\ndescription: Shared\n---\n# Shared\n",
-        ["workbuddy".to_string()].into_iter().collect(),
+        "shared-cb-skill",
+        "---\nname: shared-cb-skill\ndescription: Shared\n---\n# Shared\n",
+        ["codebuddy".to_string()].into_iter().collect(),
     )
     .unwrap();
-    assert!(wb_skills.join("shared-wb-skill").exists());
-    assert!(cb_skills.join("shared-wb-skill").is_dir() == false);
+    assert!(cb_skills.join("shared-cb-skill").exists());
+    assert!(!wb_skills.join("shared-wb-skill").is_dir());
+
+    // Legacy library files containing obsolete *_cli peer strings ignore them cleanly on load
+    fs::write(
+        paths_with_providers.mcp_library_path(),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "version": 1,
+            "servers": {
+                "legacy-mcp": {
+                    "id": "legacy-mcp",
+                    "transport": { "type": "http", "url": "http://127.0.0.1:9999/mcp" },
+                    "enabled_peers": ["workbuddy", "workbuddy_cli", "codebuddy_cn_cli"]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let loaded_mcp = load_mcp_library(&paths_with_providers).unwrap();
+    assert_eq!(
+        loaded_mcp.servers["legacy-mcp"].enabled_peers,
+        ["workbuddy".to_string()].into_iter().collect()
+    );
+
+    fs::write(
+        paths_with_providers.skill_library_path(),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "version": 1,
+            "skills": {
+                "legacy-skill": {
+                    "id": "legacy-skill",
+                    "name": "legacy-skill",
+                    "enabled_peers": ["codebuddy", "codebuddy_cli", "workbuddy_ai_cli"]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let loaded_skill = load_skill_library(&paths_with_providers).unwrap();
+    assert_eq!(
+        loaded_skill.skills["legacy-skill"].enabled_peers,
+        ["codebuddy".to_string()].into_iter().collect()
+    );
 }

@@ -6,7 +6,7 @@ use crate::types::{
     AdoptMcpRequest, AssetActionPreview, AssetMutationResult, AssetScope, AssetsStashFile,
     DiscoveredMcpGroup, DiscoveredMcpInstance, ManagedMcpServer, McpCacheFile, McpLibraryFile,
     McpStashEntry, McpTransport, RollbackMcpRequest, StashedMcpPayload, is_locked_asset_id,
-    normalize_peer_set, validate_asset_id,
+    is_obsolete_asset_peer, normalize_peer_set, validate_asset_id,
 };
 use chrono::Utc;
 use flock_core::{FlockError, Result};
@@ -67,7 +67,11 @@ pub(crate) fn save_json_atomic<T: Serialize>(
 }
 
 pub fn load_mcp_library(paths: &AssetPaths) -> Result<McpLibraryFile> {
-    load_json_or_default(&paths.mcp_library_path())
+    let mut lib: McpLibraryFile = load_json_or_default(&paths.mcp_library_path())?;
+    for server in lib.servers.values_mut() {
+        server.enabled_peers.retain(|p| !is_obsolete_asset_peer(p));
+    }
+    Ok(lib)
 }
 
 pub fn save_mcp_library(paths: &AssetPaths, lib: &McpLibraryFile) -> Result<()> {

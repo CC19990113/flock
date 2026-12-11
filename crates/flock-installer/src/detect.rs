@@ -410,13 +410,9 @@ fn classify_running_modes(processes: &[ProcessEntry], target: HarnessTarget) -> 
             | HarnessTarget::Claude
             | HarnessTarget::Grok
             | HarnessTarget::WorkBuddy
-            | HarnessTarget::WorkBuddyCli
             | HarnessTarget::WorkBuddyAi
-            | HarnessTarget::WorkBuddyAiCli
             | HarnessTarget::CodeBuddyCn
-            | HarnessTarget::CodeBuddyCnCli
-            | HarnessTarget::CodeBuddy
-            | HarnessTarget::CodeBuddyCli => {}
+            | HarnessTarget::CodeBuddy => {}
         }
 
         // macOS / Unix CLI terminal process matching.
@@ -430,13 +426,9 @@ fn classify_running_modes(processes: &[ProcessEntry], target: HarnessTarget) -> 
             | HarnessTarget::Claude
             | HarnessTarget::Grok
             | HarnessTarget::WorkBuddy
-            | HarnessTarget::WorkBuddyCli
             | HarnessTarget::WorkBuddyAi
-            | HarnessTarget::WorkBuddyAiCli
             | HarnessTarget::CodeBuddyCn
-            | HarnessTarget::CodeBuddyCnCli
-            | HarnessTarget::CodeBuddy
-            | HarnessTarget::CodeBuddyCli => false,
+            | HarnessTarget::CodeBuddy => false,
         };
         if is_cli {
             cli = true;
@@ -602,7 +594,7 @@ mod tests {
         paths.probe_processes = false;
 
         let detected = detect_with_paths(&paths).unwrap();
-        assert_eq!(detected.len(), 12);
+        assert_eq!(detected.len(), 8);
         let by_id = |id: &str| detected.iter().find(|d| d.id == id).unwrap().clone();
 
         let agy = by_id("antigravity");
@@ -622,14 +614,10 @@ mod tests {
         assert!(!grok.phase2);
 
         for (id, exp) in [
-            ("workbuddy", (true, false)),
-            ("workbuddy_cli", (false, true)),
-            ("workbuddy_ai", (true, false)),
-            ("workbuddy_ai_cli", (false, true)),
-            ("codebuddy_cn", (true, false)),
-            ("codebuddy_cn_cli", (false, true)),
-            ("codebuddy", (true, false)),
-            ("codebuddy_cli", (false, true)),
+            ("workbuddy", (true, true)),
+            ("workbuddy_ai", (true, true)),
+            ("codebuddy_cn", (true, true)),
+            ("codebuddy", (true, true)),
         ] {
             let det = by_id(id);
             assert_eq!((det.supports_gui, det.supports_cli), exp, "{id} modes");

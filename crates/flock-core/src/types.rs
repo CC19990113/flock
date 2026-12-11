@@ -74,11 +74,8 @@ pub enum HarnessKind {
         alias = "work_buddy",
         alias = "work-buddy",
         alias = "workbuddy_app",
-        alias = "workbuddy-app"
-    )]
-    WorkBuddy,
-    #[serde(
-        rename = "workbuddy_cli",
+        alias = "workbuddy-app",
+        alias = "workbuddy_cli",
         alias = "WorkBuddyCli",
         alias = "WorkbuddyCli",
         alias = "work_buddy_cli",
@@ -87,7 +84,7 @@ pub enum HarnessKind {
         alias = "wb_cli",
         alias = "wb-cli"
     )]
-    WorkBuddyCli,
+    WorkBuddy,
     #[serde(
         rename = "workbuddy_ai",
         alias = "WorkBuddyAi",
@@ -98,11 +95,8 @@ pub enum HarnessKind {
         alias = "workbuddy-ai",
         alias = "work-buddy-ai",
         alias = "workbuddy_ai_app",
-        alias = "workbuddy-ai-app"
-    )]
-    WorkBuddyAi,
-    #[serde(
-        rename = "workbuddy_ai_cli",
+        alias = "workbuddy-ai-app",
+        alias = "workbuddy_ai_cli",
         alias = "WorkBuddyAiCli",
         alias = "WorkBuddyAICli",
         alias = "WorkBuddyAICLI",
@@ -112,7 +106,7 @@ pub enum HarnessKind {
         alias = "wb_ai_cli",
         alias = "wb-ai-cli"
     )]
-    WorkBuddyAiCli,
+    WorkBuddyAi,
     #[serde(
         rename = "codebuddy_cn",
         alias = "CodeBuddyCn",
@@ -125,11 +119,8 @@ pub enum HarnessKind {
         alias = "codebuddycn",
         alias = "CodeBuddyCNApp",
         alias = "codebuddy_cn_app",
-        alias = "codebuddy-cn-app"
-    )]
-    CodeBuddyCn,
-    #[serde(
-        rename = "codebuddy_cn_cli",
+        alias = "codebuddy-cn-app",
+        alias = "codebuddy_cn_cli",
         alias = "CodeBuddyCnCli",
         alias = "CodeBuddyCNCli",
         alias = "CodeBuddyCNCLI",
@@ -144,7 +135,7 @@ pub enum HarnessKind {
         alias = "buddy_cn",
         alias = "buddy-cn"
     )]
-    CodeBuddyCnCli,
+    CodeBuddyCn,
     #[serde(
         rename = "codebuddy",
         alias = "CodeBuddy",
@@ -152,11 +143,8 @@ pub enum HarnessKind {
         alias = "code_buddy",
         alias = "code-buddy",
         alias = "codebuddy_app",
-        alias = "codebuddy-app"
-    )]
-    CodeBuddy,
-    #[serde(
-        rename = "codebuddy_cli",
+        alias = "codebuddy-app",
+        alias = "codebuddy_cli",
         alias = "CodeBuddyCli",
         alias = "CodebuddyCli",
         alias = "CodeBuddyCLI",
@@ -168,7 +156,7 @@ pub enum HarnessKind {
         alias = "cbc",
         alias = "CBC"
     )]
-    CodeBuddyCli,
+    CodeBuddy,
     #[serde(alias = "Remote")]
     Remote,
 }
@@ -182,13 +170,9 @@ impl fmt::Display for HarnessKind {
             Self::Claude => "claude",
             Self::Grok => "grok",
             Self::WorkBuddy => "workbuddy",
-            Self::WorkBuddyCli => "workbuddy_cli",
             Self::WorkBuddyAi => "workbuddy_ai",
-            Self::WorkBuddyAiCli => "workbuddy_ai_cli",
             Self::CodeBuddyCn => "codebuddy_cn",
-            Self::CodeBuddyCnCli => "codebuddy_cn_cli",
             Self::CodeBuddy => "codebuddy",
-            Self::CodeBuddyCli => "codebuddy_cli",
             Self::Remote => "remote",
         };
         f.write_str(s)
@@ -359,25 +343,12 @@ pub fn default_peers() -> Vec<PeerProfile> {
             harness_kind: HarnessKind::WorkBuddy,
             capabilities: vec![
                 "coding".to_string(),
-                "workspace".to_string(),
-                "sessions".to_string(),
-                "tools".to_string(),
-            ],
-            description: "WorkBuddy Desktop agent peer".to_string(),
-            endpoint: PeerEndpoint::Local,
-            permissions: PeerPermissions::default(),
-        },
-        PeerProfile {
-            id: "workbuddy_cli".to_string(),
-            display_name: "WorkBuddy CLI".to_string(),
-            harness_kind: HarnessKind::WorkBuddyCli,
-            capabilities: vec![
-                "coding".to_string(),
+                "ide".to_string(),
                 "terminal".to_string(),
                 "workspace".to_string(),
                 "sessions".to_string(),
             ],
-            description: "WorkBuddy CLI agent peer".to_string(),
+            description: "WorkBuddy (Desktop & CLI) agent peer".to_string(),
             endpoint: PeerEndpoint::Local,
             permissions: PeerPermissions::default(),
         },
@@ -387,25 +358,12 @@ pub fn default_peers() -> Vec<PeerProfile> {
             harness_kind: HarnessKind::WorkBuddyAi,
             capabilities: vec![
                 "coding".to_string(),
-                "workspace".to_string(),
-                "sessions".to_string(),
-                "tools".to_string(),
-            ],
-            description: "WorkBuddy AI Desktop agent peer".to_string(),
-            endpoint: PeerEndpoint::Local,
-            permissions: PeerPermissions::default(),
-        },
-        PeerProfile {
-            id: "workbuddy_ai_cli".to_string(),
-            display_name: "WorkBuddy AI CLI".to_string(),
-            harness_kind: HarnessKind::WorkBuddyAiCli,
-            capabilities: vec![
-                "coding".to_string(),
+                "ide".to_string(),
                 "terminal".to_string(),
                 "workspace".to_string(),
                 "sessions".to_string(),
             ],
-            description: "WorkBuddy AI CLI agent peer".to_string(),
+            description: "WorkBuddy AI (Desktop & CLI) agent peer".to_string(),
             endpoint: PeerEndpoint::Local,
             permissions: PeerPermissions::default(),
         },
@@ -416,24 +374,11 @@ pub fn default_peers() -> Vec<PeerProfile> {
             capabilities: vec![
                 "coding".to_string(),
                 "ide".to_string(),
-                "workspace".to_string(),
-                "sessions".to_string(),
-            ],
-            description: "CodeBuddy CN Desktop IDE agent peer".to_string(),
-            endpoint: PeerEndpoint::Local,
-            permissions: PeerPermissions::default(),
-        },
-        PeerProfile {
-            id: "codebuddy_cn_cli".to_string(),
-            display_name: "CodeBuddy CN CLI".to_string(),
-            harness_kind: HarnessKind::CodeBuddyCnCli,
-            capabilities: vec![
-                "coding".to_string(),
                 "terminal".to_string(),
                 "workspace".to_string(),
                 "sessions".to_string(),
             ],
-            description: "CodeBuddy CN CLI (buddycn) agent peer".to_string(),
+            description: "CodeBuddy CN (Desktop IDE & buddycn CLI) agent peer".to_string(),
             endpoint: PeerEndpoint::Local,
             permissions: PeerPermissions::default(),
         },
@@ -444,24 +389,11 @@ pub fn default_peers() -> Vec<PeerProfile> {
             capabilities: vec![
                 "coding".to_string(),
                 "ide".to_string(),
-                "workspace".to_string(),
-                "sessions".to_string(),
-            ],
-            description: "CodeBuddy Desktop IDE agent peer".to_string(),
-            endpoint: PeerEndpoint::Local,
-            permissions: PeerPermissions::default(),
-        },
-        PeerProfile {
-            id: "codebuddy_cli".to_string(),
-            display_name: "CodeBuddy CLI".to_string(),
-            harness_kind: HarnessKind::CodeBuddyCli,
-            capabilities: vec![
-                "coding".to_string(),
                 "terminal".to_string(),
                 "workspace".to_string(),
                 "sessions".to_string(),
             ],
-            description: "CodeBuddy CLI (buddy) agent peer".to_string(),
+            description: "CodeBuddy (Desktop IDE & buddy CLI) agent peer".to_string(),
             endpoint: PeerEndpoint::Local,
             permissions: PeerPermissions::default(),
         },
@@ -800,11 +732,8 @@ pub enum HarnessTarget {
         alias = "work_buddy",
         alias = "work-buddy",
         alias = "workbuddy_app",
-        alias = "workbuddy-app"
-    )]
-    WorkBuddy,
-    #[serde(
-        rename = "workbuddy_cli",
+        alias = "workbuddy-app",
+        alias = "workbuddy_cli",
         alias = "WorkBuddyCli",
         alias = "WorkbuddyCli",
         alias = "work_buddy_cli",
@@ -813,7 +742,7 @@ pub enum HarnessTarget {
         alias = "wb_cli",
         alias = "wb-cli"
     )]
-    WorkBuddyCli,
+    WorkBuddy,
     #[serde(
         rename = "workbuddy_ai",
         alias = "WorkBuddyAi",
@@ -824,11 +753,8 @@ pub enum HarnessTarget {
         alias = "workbuddy-ai",
         alias = "work-buddy-ai",
         alias = "workbuddy_ai_app",
-        alias = "workbuddy-ai-app"
-    )]
-    WorkBuddyAi,
-    #[serde(
-        rename = "workbuddy_ai_cli",
+        alias = "workbuddy-ai-app",
+        alias = "workbuddy_ai_cli",
         alias = "WorkBuddyAiCli",
         alias = "WorkBuddyAICli",
         alias = "WorkBuddyAICLI",
@@ -838,7 +764,7 @@ pub enum HarnessTarget {
         alias = "wb_ai_cli",
         alias = "wb-ai-cli"
     )]
-    WorkBuddyAiCli,
+    WorkBuddyAi,
     #[serde(
         rename = "codebuddy_cn",
         alias = "CodeBuddyCn",
@@ -851,11 +777,8 @@ pub enum HarnessTarget {
         alias = "codebuddycn",
         alias = "CodeBuddyCNApp",
         alias = "codebuddy_cn_app",
-        alias = "codebuddy-cn-app"
-    )]
-    CodeBuddyCn,
-    #[serde(
-        rename = "codebuddy_cn_cli",
+        alias = "codebuddy-cn-app",
+        alias = "codebuddy_cn_cli",
         alias = "CodeBuddyCnCli",
         alias = "CodeBuddyCNCli",
         alias = "CodeBuddyCNCLI",
@@ -870,7 +793,7 @@ pub enum HarnessTarget {
         alias = "buddy_cn",
         alias = "buddy-cn"
     )]
-    CodeBuddyCnCli,
+    CodeBuddyCn,
     #[serde(
         rename = "codebuddy",
         alias = "CodeBuddy",
@@ -878,11 +801,8 @@ pub enum HarnessTarget {
         alias = "code_buddy",
         alias = "code-buddy",
         alias = "codebuddy_app",
-        alias = "codebuddy-app"
-    )]
-    CodeBuddy,
-    #[serde(
-        rename = "codebuddy_cli",
+        alias = "codebuddy-app",
+        alias = "codebuddy_cli",
         alias = "CodeBuddyCli",
         alias = "CodebuddyCli",
         alias = "CodeBuddyCLI",
@@ -894,7 +814,7 @@ pub enum HarnessTarget {
         alias = "cbc",
         alias = "CBC"
     )]
-    CodeBuddyCli,
+    CodeBuddy,
 }
 
 impl fmt::Display for HarnessTarget {
@@ -907,13 +827,9 @@ impl fmt::Display for HarnessTarget {
             Self::Claude => f.write_str("claude"),
             Self::Grok => f.write_str("grok"),
             Self::WorkBuddy => f.write_str("workbuddy"),
-            Self::WorkBuddyCli => f.write_str("workbuddy_cli"),
             Self::WorkBuddyAi => f.write_str("workbuddy_ai"),
-            Self::WorkBuddyAiCli => f.write_str("workbuddy_ai_cli"),
             Self::CodeBuddyCn => f.write_str("codebuddy_cn"),
-            Self::CodeBuddyCnCli => f.write_str("codebuddy_cn_cli"),
             Self::CodeBuddy => f.write_str("codebuddy"),
-            Self::CodeBuddyCli => f.write_str("codebuddy_cli"),
         }
     }
 }
@@ -1163,55 +1079,69 @@ mod tests {
         assert_eq!(serde_json::to_string(&HarnessTarget::Grok).unwrap(), "\"grok\"");
         assert_eq!(serde_json::to_string(&HarnessKind::Grok).unwrap(), "\"grok\"");
 
-        // WorkBuddy / WorkBuddy AI / CodeBuddy CN / CodeBuddy aliases & serialization
+        // WorkBuddy / WorkBuddy AI / CodeBuddy CN / CodeBuddy unified dual-mode aliases & serialization
         let buddy_cases: &[(&[&str], HarnessTarget, HarnessKind, &str)] = &[
             (
-                &["\"workbuddy\"", "\"WorkBuddy\"", "\"work_buddy\"", "\"work-buddy\""],
+                &[
+                    "\"workbuddy\"",
+                    "\"WorkBuddy\"",
+                    "\"work_buddy\"",
+                    "\"work-buddy\"",
+                    "\"workbuddy_cli\"",
+                    "\"WorkBuddyCli\"",
+                    "\"workbuddy-cli\"",
+                    "\"wb-cli\"",
+                ],
                 HarnessTarget::WorkBuddy,
                 HarnessKind::WorkBuddy,
                 "workbuddy",
             ),
             (
-                &["\"workbuddy_cli\"", "\"WorkBuddyCli\"", "\"workbuddy-cli\"", "\"wb-cli\""],
-                HarnessTarget::WorkBuddyCli,
-                HarnessKind::WorkBuddyCli,
-                "workbuddy_cli",
-            ),
-            (
-                &["\"workbuddy_ai\"", "\"WorkBuddyAi\"", "\"WorkBuddyAI\"", "\"workbuddy-ai\""],
+                &[
+                    "\"workbuddy_ai\"",
+                    "\"WorkBuddyAi\"",
+                    "\"WorkBuddyAI\"",
+                    "\"workbuddy-ai\"",
+                    "\"workbuddy_ai_cli\"",
+                    "\"WorkBuddyAICli\"",
+                    "\"workbuddy-ai-cli\"",
+                    "\"wb-ai-cli\"",
+                ],
                 HarnessTarget::WorkBuddyAi,
                 HarnessKind::WorkBuddyAi,
                 "workbuddy_ai",
             ),
             (
-                &["\"workbuddy_ai_cli\"", "\"WorkBuddyAICli\"", "\"workbuddy-ai-cli\"", "\"wb-ai-cli\""],
-                HarnessTarget::WorkBuddyAiCli,
-                HarnessKind::WorkBuddyAiCli,
-                "workbuddy_ai_cli",
-            ),
-            (
-                &["\"codebuddy_cn\"", "\"CodeBuddyCN\"", "\"codebuddy-cn\"", "\"codebuddycn\""],
+                &[
+                    "\"codebuddy_cn\"",
+                    "\"CodeBuddyCN\"",
+                    "\"codebuddy-cn\"",
+                    "\"codebuddycn\"",
+                    "\"codebuddy_cn_cli\"",
+                    "\"CodeBuddyCNCli\"",
+                    "\"codebuddy-cn-cli\"",
+                    "\"buddycn\"",
+                    "\"BuddyCN\"",
+                ],
                 HarnessTarget::CodeBuddyCn,
                 HarnessKind::CodeBuddyCn,
                 "codebuddy_cn",
             ),
             (
-                &["\"codebuddy_cn_cli\"", "\"CodeBuddyCNCli\"", "\"codebuddy-cn-cli\"", "\"buddycn\"", "\"BuddyCN\""],
-                HarnessTarget::CodeBuddyCnCli,
-                HarnessKind::CodeBuddyCnCli,
-                "codebuddy_cn_cli",
-            ),
-            (
-                &["\"codebuddy\"", "\"CodeBuddy\"", "\"code_buddy\"", "\"code-buddy\""],
+                &[
+                    "\"codebuddy\"",
+                    "\"CodeBuddy\"",
+                    "\"code_buddy\"",
+                    "\"code-buddy\"",
+                    "\"codebuddy_cli\"",
+                    "\"CodeBuddyCli\"",
+                    "\"codebuddy-cli\"",
+                    "\"buddy\"",
+                    "\"cbc\"",
+                ],
                 HarnessTarget::CodeBuddy,
                 HarnessKind::CodeBuddy,
                 "codebuddy",
-            ),
-            (
-                &["\"codebuddy_cli\"", "\"CodeBuddyCli\"", "\"codebuddy-cli\"", "\"buddy\"", "\"cbc\""],
-                HarnessTarget::CodeBuddyCli,
-                HarnessKind::CodeBuddyCli,
-                "codebuddy_cli",
             ),
         ];
         for (aliases, expected_target, expected_kind, canonical) in buddy_cases {
@@ -1240,7 +1170,7 @@ mod tests {
         }
 
         let peers = default_peers();
-        assert_eq!(peers.len(), 13);
+        assert_eq!(peers.len(), 9);
         assert_eq!(
             peers.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
             vec![
@@ -1250,13 +1180,9 @@ mod tests {
                 "claude",
                 "grok",
                 "workbuddy",
-                "workbuddy_cli",
                 "workbuddy_ai",
-                "workbuddy_ai_cli",
                 "codebuddy_cn",
-                "codebuddy_cn_cli",
                 "codebuddy",
-                "codebuddy_cli",
             ]
         );
         let chatgpt = peers.iter().find(|p| p.id == "chatgpt").unwrap();
@@ -1277,18 +1203,18 @@ mod tests {
         );
         for (id, display, kind) in [
             ("workbuddy", "WorkBuddy", HarnessKind::WorkBuddy),
-            ("workbuddy_cli", "WorkBuddy CLI", HarnessKind::WorkBuddyCli),
             ("workbuddy_ai", "WorkBuddy AI", HarnessKind::WorkBuddyAi),
-            ("workbuddy_ai_cli", "WorkBuddy AI CLI", HarnessKind::WorkBuddyAiCli),
             ("codebuddy_cn", "CodeBuddy CN", HarnessKind::CodeBuddyCn),
-            ("codebuddy_cn_cli", "CodeBuddy CN CLI", HarnessKind::CodeBuddyCnCli),
             ("codebuddy", "CodeBuddy", HarnessKind::CodeBuddy),
-            ("codebuddy_cli", "CodeBuddy CLI", HarnessKind::CodeBuddyCli),
         ] {
             let peer = peers.iter().find(|p| p.id == id).unwrap();
             assert_eq!(peer.display_name, display);
             assert_eq!(peer.harness_kind, kind);
             assert_eq!(peer.permissions.dispatch_preference, DispatchPreference::AppFirst);
+            assert_eq!(
+                peer.capabilities,
+                vec!["coding", "ide", "terminal", "workspace", "sessions"]
+            );
         }
     }
 }

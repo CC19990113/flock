@@ -2,21 +2,29 @@ use flock_core::{FlockError, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const ALL_ASSET_PEERS: [&str; 13] = [
+pub const ALL_ASSET_PEERS: [&str; 9] = [
     "antigravity",
     "dsh",
     "chatgpt",
     "claude",
     "grok",
     "workbuddy",
-    "workbuddy_cli",
     "workbuddy_ai",
-    "workbuddy_ai_cli",
     "codebuddy_cn",
-    "codebuddy_cn_cli",
     "codebuddy",
+];
+
+pub const OBSOLETE_ASSET_PEERS: [&str; 4] = [
+    "workbuddy_cli",
+    "workbuddy_ai_cli",
+    "codebuddy_cn_cli",
     "codebuddy_cli",
 ];
+
+pub fn is_obsolete_asset_peer(peer: &str) -> bool {
+    let lower = peer.trim().to_ascii_lowercase();
+    OBSOLETE_ASSET_PEERS.contains(&lower.as_str())
+}
 
 pub const MASKED_SECRET: &str = "••••••••";
 
@@ -588,6 +596,9 @@ pub fn normalize_peer_set(peers: &BTreeSet<String>) -> Result<BTreeSet<String>> 
     let mut out = BTreeSet::new();
     for p in peers {
         let lower = p.trim().to_ascii_lowercase();
+        if OBSOLETE_ASSET_PEERS.contains(&lower.as_str()) {
+            continue;
+        }
         if !ALL_ASSET_PEERS.contains(&lower.as_str()) {
             return Err(FlockError::InvalidRequest(format!(
                 "unsupported peer `{p}`; expected one of {}",
@@ -649,8 +660,8 @@ mod tests {
     }
 
     #[test]
-    fn normalize_peer_set_accepts_all_13_canonical_peers() {
-        assert_eq!(ALL_ASSET_PEERS.len(), 13);
+    fn normalize_peer_set_accepts_all_9_canonical_peers_and_ignores_obsolete_cli() {
+        assert_eq!(ALL_ASSET_PEERS.len(), 9);
         let input: BTreeSet<String> = [
             " Antigravity ",
             "DSH",
@@ -670,9 +681,12 @@ mod tests {
         .map(str::to_string)
         .collect();
         let norm = normalize_peer_set(&input).unwrap();
-        assert_eq!(norm.len(), 13);
+        assert_eq!(norm.len(), 9);
         for peer in ALL_ASSET_PEERS {
             assert!(norm.contains(peer), "missing peer {peer}");
+        }
+        for obsolete in OBSOLETE_ASSET_PEERS {
+            assert!(!norm.contains(obsolete), "obsolete peer {obsolete} should be ignored");
         }
 
         let bad: BTreeSet<String> = ["buddycn".to_string()].into_iter().collect();

@@ -185,28 +185,21 @@ impl AssetPaths {
                 home.join(".cursor").join("mcp.json"),
             ));
         }
-        if self.provider_for("workbuddy").is_none() && self.provider_for("workbuddy_cli").is_none()
-        {
+        if self.provider_for("workbuddy").is_none() {
             probes.push((
                 "external:workbuddy",
                 "WorkBuddy",
                 home.join(".workbuddy").join("mcp.json"),
             ));
         }
-        if self.provider_for("workbuddy_ai").is_none()
-            && self.provider_for("workbuddy_ai_cli").is_none()
-        {
+        if self.provider_for("workbuddy_ai").is_none() {
             probes.push((
                 "external:workbuddy-ai",
                 "WorkBuddy AI",
                 home.join(".workbuddy-ai").join("mcp.json"),
             ));
         }
-        if self.provider_for("codebuddy").is_none()
-            && self.provider_for("codebuddy_cli").is_none()
-            && self.provider_for("codebuddy_cn").is_none()
-            && self.provider_for("codebuddy_cn_cli").is_none()
-        {
+        if self.provider_for("codebuddy").is_none() && self.provider_for("codebuddy_cn").is_none() {
             probes.push((
                 "external:codebuddy",
                 "CodeBuddy",
@@ -292,28 +285,21 @@ impl AssetPaths {
                 home.join(".cursor").join("skills"),
             ));
         }
-        if self.provider_for("workbuddy").is_none() && self.provider_for("workbuddy_cli").is_none()
-        {
+        if self.provider_for("workbuddy").is_none() {
             probes.push((
                 "external:workbuddy",
                 "WorkBuddy",
                 home.join(".workbuddy").join("skills"),
             ));
         }
-        if self.provider_for("workbuddy_ai").is_none()
-            && self.provider_for("workbuddy_ai_cli").is_none()
-        {
+        if self.provider_for("workbuddy_ai").is_none() {
             probes.push((
                 "external:workbuddy-ai",
                 "WorkBuddy AI",
                 home.join(".workbuddy-ai").join("skills"),
             ));
         }
-        if self.provider_for("codebuddy").is_none()
-            && self.provider_for("codebuddy_cli").is_none()
-            && self.provider_for("codebuddy_cn").is_none()
-            && self.provider_for("codebuddy_cn_cli").is_none()
-        {
+        if self.provider_for("codebuddy").is_none() && self.provider_for("codebuddy_cn").is_none() {
             probes.push((
                 "external:codebuddy",
                 "CodeBuddy",

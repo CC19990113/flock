@@ -11,6 +11,17 @@ use uuid::Uuid;
 
 const ROOM_COLUMNS: &str = "id, title, archived, created_at, updated_at";
 const DELIVERY_COLUMNS: &str = "id, message_id, room_id, from_peer, target_peer, target_session, session_strategy_json, status, attempts, last_error, debounce_until, created_at, updated_at, delivered_at, next_retry_at";
+const DEPRECATED_PEER_IDS: [&str; 4] = [
+    "workbuddy_cli",
+    "workbuddy_ai_cli",
+    "codebuddy_cn_cli",
+    "codebuddy_cli",
+];
+
+fn is_deprecated_peer_id(id: &str) -> bool {
+    let norm = id.trim().to_ascii_lowercase();
+    DEPRECATED_PEER_IDS.contains(&norm.as_str())
+}
 
 #[derive(Clone)]
 pub struct FlockStore {
@@ -190,22 +201,57 @@ impl FlockStore {
 
     fn sync_peers_on_boot(&self) -> Result<()> {
         let mut toml_existed = false;
+        let mut pruned = false;
         if let Some(ref toml_path) = self.peers_toml_path {
             if toml_path.exists() {
                 toml_existed = true;
                 let raw = std::fs::read_to_string(toml_path)?;
-                let cfg: PeersConfig = toml::from_str(&raw)
+                let mut root: toml::Value = toml::from_str(&raw)
+                    .map_err(|e| FlockError::Storage(format!("invalid peers.toml: {e}")))?;
+                if let Some(peers_val) = root.get_mut("peers").and_then(toml::Value::as_array_mut) {
+                    let before_len = peers_val.len();
+                    peers_val.retain(|entry| {
+                        let id_deprecated = entry
+                            .get("id")
+                            .and_then(toml::Value::as_str)
+                            .is_some_and(is_deprecated_peer_id);
+                        !id_deprecated
+                    });
+                    if peers_val.len() != before_len {
+                        pruned = true;
+                    }
+                }
+                let cfg: PeersConfig = root
+                    .try_into()
                     .map_err(|e| FlockError::Storage(format!("invalid peers.toml: {e}")))?;
                 for peer in cfg.peers {
+                    if is_deprecated_peer_id(&peer.id) {
+                        pruned = true;
+                        continue;
+                    }
                     self.upsert_peer_db_only(&peer)?;
                 }
             }
         }
+        if self.prune_deprecated_peers_db_only()? > 0 {
+            pruned = true;
+        }
         let inserted = self.seed_missing_default_peers()?;
-        if !toml_existed || inserted > 0 {
+        if !toml_existed || inserted > 0 || pruned {
             self.write_peers_toml()?;
         }
         Ok(())
+    }
+
+    fn prune_deprecated_peers_db_only(&self) -> Result<usize> {
+        let conn = self.lock_conn()?;
+        let deleted = conn
+            .execute(
+                "DELETE FROM peers WHERE id IN ('workbuddy_cli', 'workbuddy_ai_cli', 'codebuddy_cn_cli', 'codebuddy_cli')",
+                [],
+            )
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(deleted)
     }
 
     fn seed_missing_default_peers(&self) -> Result<usize> {
