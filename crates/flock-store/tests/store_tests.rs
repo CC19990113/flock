@@ -13,7 +13,7 @@ fn test_peers_sessions_rooms_fts_and_recovery() {
 
     // Default peers seeded + peers.toml written
     let peers = store.list_peers().unwrap();
-    assert_eq!(peers.len(), 5);
+    assert_eq!(peers.len(), 13);
     assert!(dir.path().join("peers.toml").exists());
 
     // Custom peer upsert & delete
@@ -422,7 +422,7 @@ retry_backoff_ms = 1000
 
     let store = FlockStore::open(dir.path()).unwrap();
     let peers = store.list_peers().unwrap();
-    assert_eq!(peers.len(), 5);
+    assert_eq!(peers.len(), 13);
 
     // Existing user-configured peer must remain intact
     let agy = store.get_peer("antigravity").unwrap().unwrap();
@@ -464,7 +464,7 @@ retry_backoff_ms = 1000
     // Re-opening must preserve both custom peer and seeded defaults
     drop(store);
     let reopened = FlockStore::open(dir.path()).unwrap();
-    assert_eq!(reopened.list_peers().unwrap().len(), 5);
+    assert_eq!(reopened.list_peers().unwrap().len(), 13);
     assert_eq!(
         reopened.get_peer("antigravity").unwrap().unwrap().display_name,
         "My Custom Antigravity"
@@ -502,7 +502,22 @@ url = "http://10.0.0.2:47200"
     peer_ids.sort();
     assert_eq!(
         peer_ids,
-        vec!["antigravity", "chatgpt", "claude", "dsh", "grok", "partner-remote"]
+        vec![
+            "antigravity",
+            "chatgpt",
+            "claude",
+            "codebuddy",
+            "codebuddy_cli",
+            "codebuddy_cn",
+            "codebuddy_cn_cli",
+            "dsh",
+            "grok",
+            "partner-remote",
+            "workbuddy",
+            "workbuddy_ai",
+            "workbuddy_ai_cli",
+            "workbuddy_cli",
+        ]
     );
 
     assert_eq!(
@@ -517,5 +532,5 @@ url = "http://10.0.0.2:47200"
     // Second boot is idempotent
     drop(store);
     let reopened = FlockStore::open(dir.path()).unwrap();
-    assert_eq!(reopened.list_peers().unwrap().len(), 6);
+    assert_eq!(reopened.list_peers().unwrap().len(), 14);
 }

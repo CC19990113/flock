@@ -8,6 +8,10 @@ use flock_adapter_claude::{
     ClaudeAssetProvider, ClaudeInstallerAdapter, ClaudeLayout, ClaudeRuntimeAdapter,
     ClaudeSessionScanner,
 };
+use flock_adapter_codebuddy::{
+    CodeBuddyAssetProvider, CodeBuddyInstallerAdapter, CodeBuddyLayout, CodeBuddyPeer,
+    CodeBuddyRuntimeAdapter, CodeBuddySessionScanner,
+};
 use flock_adapter_codex::{
     CodexAssetProvider, CodexInstallerAdapter, CodexLayout, CodexRuntimeAdapter,
     CodexSessionScanner,
@@ -17,6 +21,10 @@ use flock_adapter_dsh::{
 };
 use flock_adapter_grok::{
     GrokAssetProvider, GrokInstallerAdapter, GrokLayout, GrokRuntimeAdapter, GrokSessionScanner,
+};
+use flock_adapter_workbuddy::{
+    WorkBuddyAssetProvider, WorkBuddyInstallerAdapter, WorkBuddyLayout, WorkBuddyPeer,
+    WorkBuddyRuntimeAdapter, WorkBuddySessionScanner, WorkBuddyVariant,
 };
 use flock_assets::AssetPaths;
 use flock_core::{
@@ -48,6 +56,12 @@ pub fn sessiongraph_source_for_harness(kind: HarnessKind) -> Option<&'static str
         HarnessKind::ChatGpt => Some("chatgpt"),
         HarnessKind::Claude => Some("claude"),
         HarnessKind::Grok => Some("grok"),
+        HarnessKind::WorkBuddy | HarnessKind::WorkBuddyCli => Some("workbuddy"),
+        HarnessKind::WorkBuddyAi | HarnessKind::WorkBuddyAiCli => Some("workbuddy_ai"),
+        HarnessKind::CodeBuddyCn
+        | HarnessKind::CodeBuddyCnCli
+        | HarnessKind::CodeBuddy
+        | HarnessKind::CodeBuddyCli => Some("codebuddy"),
         HarnessKind::Remote => None,
     }
 }
@@ -61,7 +75,8 @@ pub trait HarnessManager: Send + Sync {
 }
 
 /// Builds the default [`InstallerAdapterRegistry`] with built-in adapters plus the
-/// first-class Antigravity, DSH, Codex, Claude, and Grok Build installer adapters.
+/// first-class Antigravity, DSH, Codex, Claude, Grok Build, WorkBuddy, and CodeBuddy
+/// installer adapters.
 pub fn default_installer_registry() -> InstallerAdapterRegistry {
     let mut registry = InstallerAdapterRegistry::with_builtins();
     registry.register(Box::new(AntigravityInstallerAdapter::new()));
@@ -69,6 +84,12 @@ pub fn default_installer_registry() -> InstallerAdapterRegistry {
     registry.register(Box::new(CodexInstallerAdapter::new()));
     registry.register(Box::new(ClaudeInstallerAdapter::new()));
     registry.register(Box::new(GrokInstallerAdapter::new()));
+    for adapter in WorkBuddyInstallerAdapter::all() {
+        registry.register(Box::new(adapter));
+    }
+    for adapter in CodeBuddyInstallerAdapter::all() {
+        registry.register(Box::new(adapter));
+    }
     registry
 }
 
@@ -104,6 +125,8 @@ pub struct HubState {
     codex_adapter: Arc<CodexRuntimeAdapter>,
     claude_adapter: Arc<ClaudeRuntimeAdapter>,
     grok_adapter: Arc<GrokRuntimeAdapter>,
+    workbuddy_adapters: HashMap<WorkBuddyPeer, Arc<WorkBuddyRuntimeAdapter>>,
+    codebuddy_adapters: HashMap<CodeBuddyPeer, Arc<CodeBuddyRuntimeAdapter>>,
     pub queue_notify: Arc<Notify>,
     pub harness_manager: Arc<dyn HarnessManager>,
     pub auth_token: Option<String>,
@@ -116,21 +139,32 @@ pub struct HubState {
     pub mcp_hub: Arc<McpHubRuntime>,
 }
 
-/// Builds a [`SessionGraphEngine`] with first-class Antigravity, DSH, Codex, Claude, and Grok Build scanners registered.
+/// Builds a [`SessionGraphEngine`] with first-class Antigravity, DSH, Codex, Claude, Grok Build,
+/// WorkBuddy, WorkBuddy AI, and CodeBuddy scanners registered.
 ///
 /// When `cfg` has any built-in source disabled (e.g. `SessionGraphConfig::isolated`), `CodexSessionScanner`,
-/// `ClaudeSessionScanner`, and `GrokSessionScanner` are sandboxed to `<index_dir>/.codex`,
-/// `<index_dir>/.claude`, and `<index_dir>/.cursor` so hermetic tests never scan the host's real
-/// `~/.codex`, `~/.claude`, or `~/.cursor`.
+/// `ClaudeSessionScanner`, `GrokSessionScanner`, `WorkBuddySessionScanner`, and `CodeBuddySessionScanner`
+/// are sandboxed to `<index_dir>/.{codex,claude,cursor,workbuddy,workbuddy-ai,codebuddy}` so hermetic tests
+/// never scan the host's real home directories.
 pub fn new_sessiongraph_engine(cfg: SessionGraphConfig) -> Arc<SessionGraphEngine> {
     let is_full_env_cfg = cfg.dsh_sessions_root.is_some()
         && cfg.antigravity_root.is_some()
         && cfg.flock_db_path.is_some();
-    let (codex_scanner, claude_scanner, grok_scanner) = if is_full_env_cfg {
+    let (
+        codex_scanner,
+        claude_scanner,
+        grok_scanner,
+        workbuddy_scanner,
+        workbuddy_ai_scanner,
+        codebuddy_scanner,
+    ) = if is_full_env_cfg {
         (
             CodexSessionScanner::new(),
             ClaudeSessionScanner::new(),
             GrokSessionScanner::new(),
+            WorkBuddySessionScanner::domestic(),
+            WorkBuddySessionScanner::international(),
+            CodeBuddySessionScanner::new(),
         )
     } else {
         let sandbox_root = cfg
@@ -152,6 +186,21 @@ pub fn new_sessiongraph_engine(cfg: SessionGraphConfig) -> Arc<SessionGraphEngin
                 sandbox_root.clone(),
                 sandbox_root.join(".cursor"),
             )),
+            WorkBuddySessionScanner::with_layout(WorkBuddyLayout::from_roots(
+                WorkBuddyVariant::Domestic,
+                sandbox_root.clone(),
+                sandbox_root.join(".workbuddy"),
+            )),
+            WorkBuddySessionScanner::with_layout(WorkBuddyLayout::from_roots(
+                WorkBuddyVariant::International,
+                sandbox_root.clone(),
+                sandbox_root.join(".workbuddy-ai"),
+            )),
+            CodeBuddySessionScanner::with_layout(CodeBuddyLayout::from_roots(
+                sandbox_root.clone(),
+                sandbox_root.join(".codebuddy"),
+                sandbox_root.join(".codebuddycn"),
+            )),
         )
     };
     let mut engine = SessionGraphEngine::new(cfg);
@@ -160,15 +209,22 @@ pub fn new_sessiongraph_engine(cfg: SessionGraphConfig) -> Arc<SessionGraphEngin
     engine.replace_scanner(Box::new(codex_scanner));
     engine.replace_scanner(Box::new(claude_scanner));
     engine.replace_scanner(Box::new(grok_scanner));
+    engine.replace_scanner(Box::new(workbuddy_scanner));
+    engine.replace_scanner(Box::new(workbuddy_ai_scanner));
+    engine.replace_scanner(Box::new(codebuddy_scanner));
     Arc::new(engine)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn new_sessiongraph_engine_with_layouts(
     cfg: SessionGraphConfig,
     dsh_layout: DshLayout,
     codex_layout: CodexLayout,
     claude_layout: ClaudeLayout,
     grok_layout: GrokLayout,
+    workbuddy_layout: WorkBuddyLayout,
+    workbuddy_ai_layout: WorkBuddyLayout,
+    codebuddy_layout: CodeBuddyLayout,
 ) -> Arc<SessionGraphEngine> {
     let mut engine = SessionGraphEngine::new(cfg);
     engine.replace_scanner(Box::new(AntigravitySessionScanner::new()));
@@ -176,6 +232,15 @@ fn new_sessiongraph_engine_with_layouts(
     engine.replace_scanner(Box::new(CodexSessionScanner::with_layout(codex_layout)));
     engine.replace_scanner(Box::new(ClaudeSessionScanner::with_layout(claude_layout)));
     engine.replace_scanner(Box::new(GrokSessionScanner::with_layout(grok_layout)));
+    engine.replace_scanner(Box::new(WorkBuddySessionScanner::with_layout(
+        workbuddy_layout,
+    )));
+    engine.replace_scanner(Box::new(WorkBuddySessionScanner::with_layout(
+        workbuddy_ai_layout,
+    )));
+    engine.replace_scanner(Box::new(CodeBuddySessionScanner::with_layout(
+        codebuddy_layout,
+    )));
     Arc::new(engine)
 }
 
@@ -187,12 +252,30 @@ fn isolated_test_sessiongraph() -> Arc<SessionGraphEngine> {
     let codex_layout = CodexLayout::from_roots(sandbox_home.clone(), sandbox_home.join(".codex"));
     let claude_layout = ClaudeLayout::from_roots(sandbox_home.clone(), sandbox_home.join(".claude"));
     let grok_layout = GrokLayout::from_roots(sandbox_home.clone(), sandbox_home.join(".cursor"));
+    let workbuddy_layout = WorkBuddyLayout::from_roots(
+        WorkBuddyVariant::Domestic,
+        sandbox_home.clone(),
+        sandbox_home.join(".workbuddy"),
+    );
+    let workbuddy_ai_layout = WorkBuddyLayout::from_roots(
+        WorkBuddyVariant::International,
+        sandbox_home.clone(),
+        sandbox_home.join(".workbuddy-ai"),
+    );
+    let codebuddy_layout = CodeBuddyLayout::from_roots(
+        sandbox_home.clone(),
+        sandbox_home.join(".codebuddy"),
+        sandbox_home.join(".codebuddycn"),
+    );
     new_sessiongraph_engine_with_layouts(
         SessionGraphConfig::isolated(path),
         dsh_layout,
         codex_layout,
         claude_layout,
         grok_layout,
+        workbuddy_layout,
+        workbuddy_ai_layout,
+        codebuddy_layout,
     )
 }
 
@@ -203,7 +286,7 @@ fn isolated_test_sg_config_path() -> PathBuf {
 fn isolated_test_asset_paths() -> AssetPaths {
     let root = std::env::temp_dir().join(format!("flock-assets-test-{}", Uuid::new_v4()));
     let home = root.join("home");
-    AssetPaths::for_sandbox(
+    let mut paths = AssetPaths::for_sandbox(
         home.clone(),
         home.join(".config").join("flock"),
         home.join(".dsh"),
@@ -214,7 +297,14 @@ fn isolated_test_asset_paths() -> AssetPaths {
     .with_provider(Arc::new(DshAssetProvider::new()))
     .with_provider(Arc::new(CodexAssetProvider::new()))
     .with_provider(Arc::new(ClaudeAssetProvider::new()))
-    .with_provider(Arc::new(GrokAssetProvider::new()))
+    .with_provider(Arc::new(GrokAssetProvider::new()));
+    for provider in WorkBuddyAssetProvider::all() {
+        paths.register_provider(Arc::new(provider));
+    }
+    for provider in CodeBuddyAssetProvider::all() {
+        paths.register_provider(Arc::new(provider));
+    }
+    paths
 }
 
 struct SyncingGuard(Arc<AtomicBool>);
@@ -300,6 +390,21 @@ impl HubState {
         let codex_layout = CodexLayout::from_env();
         let claude_layout = ClaudeLayout::from_env();
         let grok_layout = GrokLayout::from_env();
+        let workbuddy_layout = WorkBuddyLayout::from_env(WorkBuddyVariant::Domestic);
+        let workbuddy_ai_layout = WorkBuddyLayout::from_env(WorkBuddyVariant::International);
+        let codebuddy_layout = CodeBuddyLayout::from_env();
+        let mut asset_paths = AssetPaths::from_env()
+            .with_provider(Arc::new(AntigravityAssetProvider::new()))
+            .with_provider(Arc::new(DshAssetProvider::new()))
+            .with_provider(Arc::new(CodexAssetProvider::new()))
+            .with_provider(Arc::new(ClaudeAssetProvider::new()))
+            .with_provider(Arc::new(GrokAssetProvider::new()));
+        for provider in WorkBuddyAssetProvider::all() {
+            asset_paths.register_provider(Arc::new(provider));
+        }
+        for provider in CodeBuddyAssetProvider::all() {
+            asset_paths.register_provider(Arc::new(provider));
+        }
         Self::with_all_options_and_adapter(
             store,
             auth_token,
@@ -309,15 +414,13 @@ impl HubState {
                 codex_layout,
                 claude_layout,
                 grok_layout,
+                workbuddy_layout,
+                workbuddy_ai_layout,
+                codebuddy_layout,
             ),
             sessiongraph_config_path(),
             Arc::new(LiveHarnessManager),
-            AssetPaths::from_env()
-                .with_provider(Arc::new(AntigravityAssetProvider::new()))
-                .with_provider(Arc::new(DshAssetProvider::new()))
-                .with_provider(Arc::new(CodexAssetProvider::new()))
-                .with_provider(Arc::new(ClaudeAssetProvider::new()))
-                .with_provider(Arc::new(GrokAssetProvider::new())),
+            asset_paths,
             AntigravityRuntimeAdapter::new(),
         )
     }
@@ -385,6 +488,16 @@ impl HubState {
         }
         if asset_paths.provider_for("grok").is_none() {
             asset_paths.register_provider(Arc::new(GrokAssetProvider::new()));
+        }
+        for peer in WorkBuddyPeer::ALL {
+            if asset_paths.provider_for(peer.peer_id()).is_none() {
+                asset_paths.register_provider(Arc::new(WorkBuddyAssetProvider::new(peer)));
+            }
+        }
+        for peer in CodeBuddyPeer::ALL {
+            if asset_paths.provider_for(peer.peer_id()).is_none() {
+                asset_paths.register_provider(Arc::new(CodeBuddyAssetProvider::new(peer)));
+            }
         }
         let (ui_tx, _) = broadcast::channel(512);
         let http_client = reqwest::Client::new();
@@ -462,6 +575,47 @@ impl HubState {
             grok_adapter.kind(),
             Arc::clone(&grok_adapter) as Arc<dyn HarnessRuntimeAdapter>,
         );
+        let mut workbuddy_adapters: HashMap<WorkBuddyPeer, Arc<WorkBuddyRuntimeAdapter>> =
+            HashMap::new();
+        for peer in WorkBuddyPeer::ALL {
+            let wb_layout =
+                WorkBuddyLayout::from_installer_paths(peer.variant(), &asset_paths.installer);
+            let mut wb_builder = WorkBuddyRuntimeAdapter::new(peer)
+                .with_layout(wb_layout)
+                .with_flock_home(asset_paths.installer.flock_home.clone())
+                .with_store(store.clone())
+                .with_ui_tx(ui_tx.clone())
+                .with_queue_notify(Arc::clone(&queue_notify));
+            if asset_paths.installer.path_env.is_none() {
+                wb_builder = wb_builder.with_binary_override(None, false);
+            }
+            let wb_adapter = Arc::new(wb_builder);
+            runtime_adapters.insert(
+                wb_adapter.kind(),
+                Arc::clone(&wb_adapter) as Arc<dyn HarnessRuntimeAdapter>,
+            );
+            workbuddy_adapters.insert(peer, wb_adapter);
+        }
+        let mut codebuddy_adapters: HashMap<CodeBuddyPeer, Arc<CodeBuddyRuntimeAdapter>> =
+            HashMap::new();
+        for peer in CodeBuddyPeer::ALL {
+            let cb_layout = CodeBuddyLayout::from_installer_paths(&asset_paths.installer);
+            let mut cb_builder = CodeBuddyRuntimeAdapter::new(peer)
+                .with_layout(cb_layout)
+                .with_flock_home(asset_paths.installer.flock_home.clone())
+                .with_store(store.clone())
+                .with_ui_tx(ui_tx.clone())
+                .with_queue_notify(Arc::clone(&queue_notify));
+            if asset_paths.installer.path_env.is_none() {
+                cb_builder = cb_builder.with_binary_override(None, false);
+            }
+            let cb_adapter = Arc::new(cb_builder);
+            runtime_adapters.insert(
+                cb_adapter.kind(),
+                Arc::clone(&cb_adapter) as Arc<dyn HarnessRuntimeAdapter>,
+            );
+            codebuddy_adapters.insert(peer, cb_adapter);
+        }
         let mcp_hub = McpHubRuntime::new(asset_paths.clone(), http_client.clone());
         Arc::new(Self {
             store,
@@ -475,6 +629,8 @@ impl HubState {
             codex_adapter,
             claude_adapter,
             grok_adapter,
+            workbuddy_adapters,
+            codebuddy_adapters,
             queue_notify,
             harness_manager,
             auth_token,
@@ -516,6 +672,16 @@ impl HubState {
     /// Direct accessor for the registered [`GrokRuntimeAdapter`].
     pub fn grok_adapter(&self) -> Arc<GrokRuntimeAdapter> {
         Arc::clone(&self.grok_adapter)
+    }
+
+    /// Direct accessor for a registered [`WorkBuddyRuntimeAdapter`] peer.
+    pub fn workbuddy_adapter(&self, peer: WorkBuddyPeer) -> Option<Arc<WorkBuddyRuntimeAdapter>> {
+        self.workbuddy_adapters.get(&peer).cloned()
+    }
+
+    /// Direct accessor for a registered [`CodeBuddyRuntimeAdapter`] peer.
+    pub fn codebuddy_adapter(&self, peer: CodeBuddyPeer) -> Option<Arc<CodeBuddyRuntimeAdapter>> {
+        self.codebuddy_adapters.get(&peer).cloned()
     }
 
     fn registered_sessiongraph_sources(&self) -> HashSet<&'static str> {

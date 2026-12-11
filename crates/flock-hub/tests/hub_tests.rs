@@ -4947,3 +4947,371 @@ async fn test_grok_work_record_and_session_enrichment_use_grok_session_scanner()
         wr.steps
     );
 }
+
+#[tokio::test]
+async fn hub_wires_all_13_peers_and_9_sessiongraph_sources() {
+    use flock_adapter_codebuddy::CodeBuddyPeer;
+    use flock_adapter_workbuddy::WorkBuddyPeer;
+
+    let store = FlockStore::open_in_memory().unwrap();
+    let state = HubState::new(store);
+
+    // 1. All 13 default peers seeded
+    let peers = state.store.list_peers().unwrap();
+    let mut peer_ids: Vec<&str> = peers.iter().map(|p| p.id.as_str()).collect();
+    peer_ids.sort_unstable();
+    let mut expected_peers = vec![
+        "antigravity",
+        "dsh",
+        "chatgpt",
+        "claude",
+        "grok",
+        "workbuddy",
+        "workbuddy_cli",
+        "workbuddy_ai",
+        "workbuddy_ai_cli",
+        "codebuddy_cn",
+        "codebuddy_cn_cli",
+        "codebuddy",
+        "codebuddy_cli",
+    ];
+    expected_peers.sort_unstable();
+    assert_eq!(peer_ids, expected_peers);
+
+    // 2. All 8 WorkBuddy & CodeBuddy runtime adapters registered with expected capabilities
+    for (peer_id, kind, is_cli) in [
+        ("workbuddy", flock_core::HarnessKind::WorkBuddy, false),
+        ("workbuddy_cli", flock_core::HarnessKind::WorkBuddyCli, true),
+        ("workbuddy_ai", flock_core::HarnessKind::WorkBuddyAi, false),
+        ("workbuddy_ai_cli", flock_core::HarnessKind::WorkBuddyAiCli, true),
+        ("codebuddy_cn", flock_core::HarnessKind::CodeBuddyCn, false),
+        ("codebuddy_cn_cli", flock_core::HarnessKind::CodeBuddyCnCli, true),
+        ("codebuddy", flock_core::HarnessKind::CodeBuddy, false),
+        ("codebuddy_cli", flock_core::HarnessKind::CodeBuddyCli, true),
+    ] {
+        let peer = state.store.get_peer(peer_id).unwrap().unwrap();
+        assert_eq!(peer.harness_kind, kind);
+        let adapter = state
+            .runtime_adapter(kind)
+            .unwrap_or_else(|| panic!("runtime adapter missing for {peer_id}"));
+        assert_eq!(adapter.kind(), kind);
+        assert_eq!(adapter.capabilities().supports_cli, is_cli);
+        assert_eq!(adapter.capabilities().supports_gui, !is_cli);
+        assert_eq!(adapter.capabilities().supports_live_stream, is_cli);
+    }
+    for wb_peer in WorkBuddyPeer::ALL {
+        assert!(state.workbuddy_adapter(wb_peer).is_some());
+    }
+    for cb_peer in CodeBuddyPeer::ALL {
+        assert!(state.codebuddy_adapter(cb_peer).is_some());
+    }
+
+    // 3. All 13 installer adapters registered (zero external placeholders)
+    let installer_reg = flock_hub::default_installer_registry();
+    assert_eq!(installer_reg.all().len(), 13);
+    for (id, target) in [
+        ("antigravity", flock_core::HarnessTarget::Antigravity),
+        ("dsh_desktop", flock_core::HarnessTarget::DshDesktop),
+        ("chatgpt", flock_core::HarnessTarget::ChatGpt),
+        ("claude", flock_core::HarnessTarget::Claude),
+        ("grok", flock_core::HarnessTarget::Grok),
+        ("workbuddy", flock_core::HarnessTarget::WorkBuddy),
+        ("workbuddy_cli", flock_core::HarnessTarget::WorkBuddyCli),
+        ("workbuddy_ai", flock_core::HarnessTarget::WorkBuddyAi),
+        ("workbuddy_ai_cli", flock_core::HarnessTarget::WorkBuddyAiCli),
+        ("codebuddy_cn", flock_core::HarnessTarget::CodeBuddyCn),
+        ("codebuddy_cn_cli", flock_core::HarnessTarget::CodeBuddyCnCli),
+        ("codebuddy", flock_core::HarnessTarget::CodeBuddy),
+        ("codebuddy_cli", flock_core::HarnessTarget::CodeBuddyCli),
+    ] {
+        let adapter = installer_reg
+            .get_by_id(id)
+            .unwrap_or_else(|| panic!("installer adapter missing for {id}"));
+        assert!(!adapter.is_external_placeholder(), "{id} must not be placeholder");
+        assert_eq!(adapter.descriptor().target, target);
+    }
+
+    // 4. All 9 SessionGraph scanners registered & harness source mapping complete
+    let mut scanner_ids: Vec<&str> = state
+        .sessiongraph
+        .scanners()
+        .iter()
+        .map(|s| s.source_id())
+        .collect();
+    scanner_ids.sort_unstable();
+    assert_eq!(
+        scanner_ids,
+        vec![
+            "antigravity",
+            "chatgpt",
+            "claude",
+            "codebuddy",
+            "dsh",
+            "flock_rooms",
+            "grok",
+            "workbuddy",
+            "workbuddy_ai",
+        ]
+    );
+    assert_eq!(
+        flock_hub::sessiongraph_source_for_harness(flock_core::HarnessKind::WorkBuddy),
+        Some("workbuddy")
+    );
+    assert_eq!(
+        flock_hub::sessiongraph_source_for_harness(flock_core::HarnessKind::WorkBuddyCli),
+        Some("workbuddy")
+    );
+    assert_eq!(
+        flock_hub::sessiongraph_source_for_harness(flock_core::HarnessKind::WorkBuddyAi),
+        Some("workbuddy_ai")
+    );
+    assert_eq!(
+        flock_hub::sessiongraph_source_for_harness(flock_core::HarnessKind::WorkBuddyAiCli),
+        Some("workbuddy_ai")
+    );
+    for kind in [
+        flock_core::HarnessKind::CodeBuddyCn,
+        flock_core::HarnessKind::CodeBuddyCnCli,
+        flock_core::HarnessKind::CodeBuddy,
+        flock_core::HarnessKind::CodeBuddyCli,
+    ] {
+        assert_eq!(
+            flock_hub::sessiongraph_source_for_harness(kind),
+            Some("codebuddy")
+        );
+    }
+    assert_eq!(
+        flock_hub::sessiongraph_source_for_harness(flock_core::HarnessKind::Remote),
+        None
+    );
+
+    // 5. All 8 WorkBuddy/CodeBuddy AssetProviders registered & suppress external probes cleanly
+    for peer_id in [
+        "workbuddy",
+        "workbuddy_cli",
+        "workbuddy_ai",
+        "workbuddy_ai_cli",
+        "codebuddy_cn",
+        "codebuddy_cn_cli",
+        "codebuddy",
+        "codebuddy_cli",
+    ] {
+        assert!(
+            state.asset_paths.provider_for(peer_id).is_some(),
+            "missing asset provider for {peer_id}"
+        );
+        assert!(
+            state.asset_paths.canonical_skill_dir(peer_id).is_some(),
+            "missing canonical skill dir for {peer_id}"
+        );
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    for dotdir in [".workbuddy", ".workbuddy-ai", ".codebuddy"] {
+        let root = home.join(dotdir);
+        let skill_dir = root.join("skills").join("buddy-demo-skill");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            root.join("mcp.json"),
+            r#"{"mcpServers":{"demo":{"command":"npx","args":["demo-mcp"]}}}"#,
+        )
+        .unwrap();
+        std::fs::write(skill_dir.join("SKILL.md"), "# Demo\n").unwrap();
+    }
+
+    let raw_assets = flock_assets::AssetPaths::for_sandbox(
+        home.clone(),
+        home.join(".config").join("flock"),
+        home.join(".dsh"),
+        home.join(".gemini"),
+        dir.path().join("repo"),
+    );
+    let external_before = flock_assets::list_external_sources(&raw_assets).unwrap();
+    for ext_id in ["external:workbuddy", "external:workbuddy-ai", "external:codebuddy"] {
+        assert!(
+            external_before.iter().any(|s| s.id == ext_id && s.kind == "mcp"),
+            "expected {ext_id} MCP probe before HubState registration: {external_before:?}"
+        );
+        assert!(
+            external_before.iter().any(|s| s.id == ext_id && s.kind == "skill"),
+            "expected {ext_id} skill probe before HubState registration: {external_before:?}"
+        );
+    }
+
+    let hub_with_assets = HubState::with_all_options_and_assets(
+        FlockStore::open_in_memory().unwrap(),
+        None,
+        flock_hub::new_sessiongraph_engine(flock_sessiongraph::SessionGraphConfig::isolated(
+            dir.path().join("sg.db"),
+        )),
+        dir.path().join("sg.json"),
+        Arc::new(flock_hub::LiveHarnessManager),
+        raw_assets,
+    );
+    let external_after =
+        flock_assets::list_external_sources(&hub_with_assets.asset_paths).unwrap();
+    for ext_id in ["external:workbuddy", "external:workbuddy-ai", "external:codebuddy"] {
+        assert!(
+            !external_after.iter().any(|s| s.id == ext_id),
+            "HubState AssetProviders must suppress {ext_id}: {external_after:?}"
+        );
+    }
+    let mcp_paths: Vec<_> = hub_with_assets
+        .asset_paths
+        .mcp_scan_targets()
+        .iter()
+        .filter(|t| {
+            let p = t.config_path.to_string_lossy();
+            p.contains(".workbuddy") || p.contains(".codebuddy")
+        })
+        .map(|t| t.config_path.clone())
+        .collect();
+    assert_eq!(
+        mcp_paths.len(),
+        3,
+        "expected 3 deduplicated MCP targets (.workbuddy, .workbuddy-ai, .codebuddy), got: {mcp_paths:?}"
+    );
+    let skill_paths: Vec<_> = hub_with_assets
+        .asset_paths
+        .skill_scan_targets()
+        .iter()
+        .filter(|t| {
+            let p = t.skills_dir.to_string_lossy();
+            p.contains(".workbuddy") || p.contains(".codebuddy")
+        })
+        .map(|t| t.skills_dir.clone())
+        .collect();
+    assert_eq!(
+        skill_paths.len(),
+        3,
+        "expected 3 deduplicated skill targets (.workbuddy, .workbuddy-ai, .codebuddy), got: {skill_paths:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_workbuddy_and_codebuddy_work_records_and_session_enrichment() {
+    use flock_sessiongraph::SessionGraphConfig;
+
+    let dir = tempfile::tempdir().unwrap();
+    let sg_db_path = dir.path().join("sessiongraph.db");
+
+    let write_tencent_log = |dotdir: &str, session_id: &str, reply_text: &str| {
+        let proj_dir = dir
+            .path()
+            .join(dotdir)
+            .join("projects")
+            .join("Users-dev-flock");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        let jsonl = [
+            format!(
+                r#"{{"type":"session-meta","timestamp":"2026-12-10T10:00:00Z","meta":{{"cwd":"/Users/dev/flock","title":"{session_id} title"}}}}"#
+            ),
+            r#"{"type":"message","role":"user","timestamp":"2026-12-10T10:00:01Z","content":[{"type":"input_text","text":"inspect buddy session logs"}]}"#.to_string(),
+            r#"{"type":"reasoning","timestamp":"2026-12-10T10:00:02Z","content":"Checking Tencent JSONL transcript"}"#.to_string(),
+            r#"{"type":"function_call","timestamp":"2026-12-10T10:00:03Z","callId":"call_1","name":"Read","arguments":{"file_path":"Cargo.toml"}}"#.to_string(),
+            r#"{"type":"function_call_result","timestamp":"2026-12-10T10:00:04Z","callId":"call_1","name":"Read","output":"ok","status":"completed"}"#.to_string(),
+            format!(
+                r#"{{"type":"message","role":"assistant","timestamp":"2026-12-10T10:00:05Z","content":[{{"type":"output_text","text":"{reply_text}"}}]}}"#
+            ),
+        ]
+        .join("\n");
+        std::fs::write(proj_dir.join(format!("{session_id}.jsonl")), jsonl).unwrap();
+    };
+
+    write_tencent_log(".workbuddy", "wb-sess-1", "WorkBuddy log verified");
+    write_tencent_log(".workbuddy-ai", "wbai-sess-1", "WorkBuddy AI log verified");
+    write_tencent_log(".codebuddy", "cb-sess-1", "CodeBuddy log verified");
+
+    let sg = flock_hub::new_sessiongraph_engine(SessionGraphConfig::isolated(sg_db_path));
+    let report = sg
+        .index(flock_sessiongraph::IndexRequest {
+            force: true,
+            sources: Some(vec![
+                "workbuddy".to_string(),
+                "workbuddy_ai".to_string(),
+                "codebuddy".to_string(),
+            ]),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        report.sessions, 3,
+        "WorkBuddy, WorkBuddy AI, and CodeBuddy scanners must each index 1 session"
+    );
+
+    let store = FlockStore::open(dir.path()).unwrap();
+    let state = HubState::with_sessiongraph(store, sg);
+    let addr = start_hub_with_state(Arc::clone(&state)).await;
+    let http = reqwest::Client::new();
+
+    state.store.ensure_room(Some("room-buddy-wr"), None).unwrap();
+
+    for (idx, (peer_id, expected_source, session_id, reply_text)) in [
+        ("workbuddy", "workbuddy", "wb-sess-1", "WorkBuddy log verified"),
+        ("workbuddy_cli", "workbuddy", "wb-sess-1", "WorkBuddy log verified"),
+        ("workbuddy_ai", "workbuddy_ai", "wbai-sess-1", "WorkBuddy AI log verified"),
+        ("workbuddy_ai_cli", "workbuddy_ai", "wbai-sess-1", "WorkBuddy AI log verified"),
+        ("codebuddy_cn", "codebuddy", "cb-sess-1", "CodeBuddy log verified"),
+        ("codebuddy_cn_cli", "codebuddy", "cb-sess-1", "CodeBuddy log verified"),
+        ("codebuddy", "codebuddy", "cb-sess-1", "CodeBuddy log verified"),
+        ("codebuddy_cli", "codebuddy", "cb-sess-1", "CodeBuddy log verified"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // 1. /api/v1/peers/<peer_id>/sessions enriches with SessionGraph
+        let sessions_resp: Value = http
+            .get(format!("http://{addr}/api/v1/peers/{peer_id}/sessions"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let sessions = sessions_resp["sessions"].as_array().unwrap();
+        assert!(
+            sessions.iter().any(|s| s["session_id"] == session_id),
+            "{peer_id} sessions endpoint must include {session_id}, got: {sessions:?}"
+        );
+
+        // 2. Work-record endpoint reads Tencent JSONL via the mapped scanner
+        let msg_id = format!("msg-buddy-wr-{idx}");
+        let msg = ChatMessage {
+            id: msg_id.clone(),
+            room_id: "room-buddy-wr".to_string(),
+            from_peer: peer_id.to_string(),
+            from_session: Some(session_id.to_string()),
+            content: reply_text.to_string(),
+            reply_to: None,
+            hop_count: 1,
+            attachments: Vec::new(),
+            created_at: 1_765_360_805_000,
+        };
+        state.store.insert_message(&msg).unwrap();
+
+        let wr: MessageWorkRecordResponse = http
+            .get(format!(
+                "http://{addr}/api/v1/rooms/room-buddy-wr/messages/{msg_id}/work-record"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(wr.available, "work record missing for {peer_id}: {wr:?}");
+        assert_eq!(wr.source.as_deref(), Some(expected_source));
+        assert_eq!(wr.session_id.as_deref(), Some(session_id));
+        assert!(
+            wr.steps.iter().any(|s| s.kind == WorkStepKind::Thinking),
+            "expected Thinking step for {peer_id}, got: {:?}",
+            wr.steps
+        );
+        assert!(
+            wr.steps.iter().any(|s| s.kind == WorkStepKind::ToolCall),
+            "expected ToolCall step for {peer_id}, got: {:?}",
+            wr.steps
+        );
+    }
+}

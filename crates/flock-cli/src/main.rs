@@ -5,9 +5,11 @@ use flock_adapter_antigravity::{
     AntigravityInstallerAdapter, RegisterAntigravityEnvRequest, WaitInboxResponse,
 };
 use flock_adapter_claude::ClaudeInstallerAdapter;
+use flock_adapter_codebuddy::CodeBuddyInstallerAdapter;
 use flock_adapter_codex::CodexInstallerAdapter;
 use flock_adapter_dsh::DshInstallerAdapter;
 use flock_adapter_grok::GrokInstallerAdapter;
+use flock_adapter_workbuddy::WorkBuddyInstallerAdapter;
 use flock_core::{
     flock_addr, flock_base_url, flock_home, launchd_plist_path, load_or_create_auth_token,
     lock_path, logs_dir, pid_path, read_auth_token, HarnessTarget, SendMessageRequest,
@@ -70,6 +72,80 @@ enum CliTarget {
         alias = "agent"
     )]
     Grok,
+    #[value(
+        name = "workbuddy",
+        alias = "work_buddy",
+        alias = "work-buddy",
+        alias = "workbuddy_app",
+        alias = "workbuddy-app"
+    )]
+    WorkBuddy,
+    #[value(
+        name = "workbuddy-cli",
+        alias = "workbuddy_cli",
+        alias = "work_buddy_cli",
+        alias = "work-buddy-cli",
+        alias = "wb-cli",
+        alias = "wb_cli"
+    )]
+    WorkBuddyCli,
+    #[value(
+        name = "workbuddy-ai",
+        alias = "workbuddy_ai",
+        alias = "work_buddy_ai",
+        alias = "work-buddy-ai",
+        alias = "workbuddy_ai_app",
+        alias = "workbuddy-ai-app"
+    )]
+    WorkBuddyAi,
+    #[value(
+        name = "workbuddy-ai-cli",
+        alias = "workbuddy_ai_cli",
+        alias = "work_buddy_ai_cli",
+        alias = "work-buddy-ai-cli",
+        alias = "wb-ai-cli",
+        alias = "wb_ai_cli"
+    )]
+    WorkBuddyAiCli,
+    #[value(
+        name = "codebuddy-cn",
+        alias = "codebuddy_cn",
+        alias = "code_buddy_cn",
+        alias = "code-buddy-cn",
+        alias = "codebuddycn",
+        alias = "codebuddy_cn_app",
+        alias = "codebuddy-cn-app"
+    )]
+    CodeBuddyCn,
+    #[value(
+        name = "codebuddy-cn-cli",
+        alias = "codebuddy_cn_cli",
+        alias = "code_buddy_cn_cli",
+        alias = "code-buddy-cn-cli",
+        alias = "codebuddycn_cli",
+        alias = "codebuddycn-cli",
+        alias = "buddycn",
+        alias = "buddy-cn",
+        alias = "buddy_cn"
+    )]
+    CodeBuddyCnCli,
+    #[value(
+        name = "codebuddy",
+        alias = "code_buddy",
+        alias = "code-buddy",
+        alias = "codebuddy_app",
+        alias = "codebuddy-app"
+    )]
+    CodeBuddy,
+    #[value(
+        name = "codebuddy-cli",
+        alias = "codebuddy_cli",
+        alias = "code_buddy_cli",
+        alias = "code-buddy-cli",
+        alias = "buddy",
+        alias = "cbc"
+    )]
+    CodeBuddyCli,
 }
 
 impl From<CliTarget> for HarnessTarget {
@@ -81,6 +157,14 @@ impl From<CliTarget> for HarnessTarget {
             CliTarget::ChatGpt => HarnessTarget::ChatGpt,
             CliTarget::Claude => HarnessTarget::Claude,
             CliTarget::Grok => HarnessTarget::Grok,
+            CliTarget::WorkBuddy => HarnessTarget::WorkBuddy,
+            CliTarget::WorkBuddyCli => HarnessTarget::WorkBuddyCli,
+            CliTarget::WorkBuddyAi => HarnessTarget::WorkBuddyAi,
+            CliTarget::WorkBuddyAiCli => HarnessTarget::WorkBuddyAiCli,
+            CliTarget::CodeBuddyCn => HarnessTarget::CodeBuddyCn,
+            CliTarget::CodeBuddyCnCli => HarnessTarget::CodeBuddyCnCli,
+            CliTarget::CodeBuddy => HarnessTarget::CodeBuddy,
+            CliTarget::CodeBuddyCli => HarnessTarget::CodeBuddyCli,
         }
     }
 }
@@ -104,7 +188,7 @@ enum Commands {
     Detect,
     /// Install/apply Flock adapter wiring for harnesses (Zero-Interference guarded)
     Apply {
-        /// Target harness (all, antigravity, dsh/dsh-desktop, chatgpt/codex, claude, grok/cursor)
+        /// Target harness (all, antigravity, dsh/dsh-desktop, chatgpt/codex, claude, grok/cursor, workbuddy, workbuddy-cli, workbuddy-ai, workbuddy-ai-cli, codebuddy-cn, codebuddy-cn-cli/buddycn, codebuddy, codebuddy-cli/buddy)
         #[arg(value_enum, default_value_t = CliTarget::All)]
         target: CliTarget,
         #[arg(long)]
@@ -112,7 +196,7 @@ enum Commands {
     },
     /// Roll back Flock adapter wiring from backups
     Rollback {
-        /// Target harness (all, antigravity, dsh/dsh-desktop, chatgpt/codex, claude, grok/cursor)
+        /// Target harness (all, antigravity, dsh/dsh-desktop, chatgpt/codex, claude, grok/cursor, workbuddy, workbuddy-cli, workbuddy-ai, workbuddy-ai-cli, codebuddy-cn, codebuddy-cn-cli/buddycn, codebuddy, codebuddy-cli/buddy)
         #[arg(value_enum, default_value_t = CliTarget::All)]
         target: CliTarget,
         #[arg(long)]
@@ -217,7 +301,7 @@ struct SessiongraphArgs {
     /// Workspace path filter
     #[arg(long)]
     workspace: Option<String>,
-    /// Source filter (dsh, antigravity, chatgpt, claude, grok, flock_rooms)
+    /// Source filter (dsh, antigravity, chatgpt, claude, grok, workbuddy, workbuddy_ai, codebuddy, flock_rooms)
     #[arg(long)]
     source: Option<String>,
     /// Maximum results to return
@@ -233,7 +317,7 @@ struct SessiongraphArgs {
 
 #[derive(Args)]
 struct SendArgs {
-    /// Target peer ID (repeatable, e.g. antigravity, dsh, chatgpt, claude, grok)
+    /// Target peer ID (repeatable, e.g. antigravity, dsh, chatgpt, claude, grok, workbuddy, workbuddy_cli, workbuddy_ai, workbuddy_ai_cli, codebuddy_cn, codebuddy_cn_cli, codebuddy, codebuddy_cli)
     #[arg(long = "to", required = true)]
     targets: Vec<String>,
     /// Sender peer ID (defaults to "human")
@@ -587,6 +671,12 @@ fn build_installer_registry() -> InstallerAdapterRegistry {
     registry.register(Box::new(CodexInstallerAdapter::new()));
     registry.register(Box::new(ClaudeInstallerAdapter::new()));
     registry.register(Box::new(GrokInstallerAdapter::new()));
+    for adapter in WorkBuddyInstallerAdapter::all() {
+        registry.register(Box::new(adapter));
+    }
+    for adapter in CodeBuddyInstallerAdapter::all() {
+        registry.register(Box::new(adapter));
+    }
     registry
 }
 
@@ -2033,6 +2123,56 @@ mod tests {
             ("cursor-agent", HarnessTarget::Grok),
             ("cursor_agent", HarnessTarget::Grok),
             ("agent", HarnessTarget::Grok),
+            ("workbuddy", HarnessTarget::WorkBuddy),
+            ("work_buddy", HarnessTarget::WorkBuddy),
+            ("work-buddy", HarnessTarget::WorkBuddy),
+            ("workbuddy_app", HarnessTarget::WorkBuddy),
+            ("workbuddy-app", HarnessTarget::WorkBuddy),
+            ("workbuddy-cli", HarnessTarget::WorkBuddyCli),
+            ("workbuddy_cli", HarnessTarget::WorkBuddyCli),
+            ("work_buddy_cli", HarnessTarget::WorkBuddyCli),
+            ("work-buddy-cli", HarnessTarget::WorkBuddyCli),
+            ("wb-cli", HarnessTarget::WorkBuddyCli),
+            ("wb_cli", HarnessTarget::WorkBuddyCli),
+            ("workbuddy-ai", HarnessTarget::WorkBuddyAi),
+            ("workbuddy_ai", HarnessTarget::WorkBuddyAi),
+            ("work_buddy_ai", HarnessTarget::WorkBuddyAi),
+            ("work-buddy-ai", HarnessTarget::WorkBuddyAi),
+            ("workbuddy_ai_app", HarnessTarget::WorkBuddyAi),
+            ("workbuddy-ai-app", HarnessTarget::WorkBuddyAi),
+            ("workbuddy-ai-cli", HarnessTarget::WorkBuddyAiCli),
+            ("workbuddy_ai_cli", HarnessTarget::WorkBuddyAiCli),
+            ("work_buddy_ai_cli", HarnessTarget::WorkBuddyAiCli),
+            ("work-buddy-ai-cli", HarnessTarget::WorkBuddyAiCli),
+            ("wb-ai-cli", HarnessTarget::WorkBuddyAiCli),
+            ("wb_ai_cli", HarnessTarget::WorkBuddyAiCli),
+            ("codebuddy-cn", HarnessTarget::CodeBuddyCn),
+            ("codebuddy_cn", HarnessTarget::CodeBuddyCn),
+            ("code_buddy_cn", HarnessTarget::CodeBuddyCn),
+            ("code-buddy-cn", HarnessTarget::CodeBuddyCn),
+            ("codebuddycn", HarnessTarget::CodeBuddyCn),
+            ("codebuddy_cn_app", HarnessTarget::CodeBuddyCn),
+            ("codebuddy-cn-app", HarnessTarget::CodeBuddyCn),
+            ("codebuddy-cn-cli", HarnessTarget::CodeBuddyCnCli),
+            ("codebuddy_cn_cli", HarnessTarget::CodeBuddyCnCli),
+            ("code_buddy_cn_cli", HarnessTarget::CodeBuddyCnCli),
+            ("code-buddy-cn-cli", HarnessTarget::CodeBuddyCnCli),
+            ("codebuddycn_cli", HarnessTarget::CodeBuddyCnCli),
+            ("codebuddycn-cli", HarnessTarget::CodeBuddyCnCli),
+            ("buddycn", HarnessTarget::CodeBuddyCnCli),
+            ("buddy-cn", HarnessTarget::CodeBuddyCnCli),
+            ("buddy_cn", HarnessTarget::CodeBuddyCnCli),
+            ("codebuddy", HarnessTarget::CodeBuddy),
+            ("code_buddy", HarnessTarget::CodeBuddy),
+            ("code-buddy", HarnessTarget::CodeBuddy),
+            ("codebuddy_app", HarnessTarget::CodeBuddy),
+            ("codebuddy-app", HarnessTarget::CodeBuddy),
+            ("codebuddy-cli", HarnessTarget::CodeBuddyCli),
+            ("codebuddy_cli", HarnessTarget::CodeBuddyCli),
+            ("code_buddy_cli", HarnessTarget::CodeBuddyCli),
+            ("code-buddy-cli", HarnessTarget::CodeBuddyCli),
+            ("buddy", HarnessTarget::CodeBuddyCli),
+            ("cbc", HarnessTarget::CodeBuddyCli),
         ];
 
         for (arg, expected) in cases {
@@ -2479,16 +2619,34 @@ mod tests {
     }
 
     #[test]
-    fn installer_registry_uses_antigravity_dsh_chatgpt_claude_and_grok_adapters() {
+    fn installer_registry_uses_all_13_first_class_adapters() {
         let reg = build_installer_registry();
-        assert!(reg.get_by_id("antigravity").is_some());
-        assert!(reg.get_by_id("dsh_desktop").is_some());
-        assert!(reg.get_by_id("chatgpt").is_some());
-        let claude = reg.get_by_id("claude").expect("claude adapter registered");
-        assert!(!claude.is_external_placeholder());
-        let grok = reg.get_by_id("grok").expect("grok adapter registered");
-        assert!(!grok.is_external_placeholder());
-        assert_eq!(grok.descriptor().target, HarnessTarget::Grok);
+        let expected = [
+            ("antigravity", HarnessTarget::Antigravity),
+            ("dsh_desktop", HarnessTarget::DshDesktop),
+            ("chatgpt", HarnessTarget::ChatGpt),
+            ("claude", HarnessTarget::Claude),
+            ("grok", HarnessTarget::Grok),
+            ("workbuddy", HarnessTarget::WorkBuddy),
+            ("workbuddy_cli", HarnessTarget::WorkBuddyCli),
+            ("workbuddy_ai", HarnessTarget::WorkBuddyAi),
+            ("workbuddy_ai_cli", HarnessTarget::WorkBuddyAiCli),
+            ("codebuddy_cn", HarnessTarget::CodeBuddyCn),
+            ("codebuddy_cn_cli", HarnessTarget::CodeBuddyCnCli),
+            ("codebuddy", HarnessTarget::CodeBuddy),
+            ("codebuddy_cli", HarnessTarget::CodeBuddyCli),
+        ];
+        for (id, target) in expected {
+            let adapter = reg
+                .get_by_id(id)
+                .unwrap_or_else(|| panic!("{id} adapter registered"));
+            assert!(
+                !adapter.is_external_placeholder(),
+                "{id} must not be an external placeholder"
+            );
+            assert_eq!(adapter.descriptor().target, target, "target mismatch for {id}");
+        }
+        assert_eq!(reg.all().len(), 13);
         assert_eq!(reg.all().len(), flock_installer::HARNESS_REGISTRY.len() + 1);
     }
 }

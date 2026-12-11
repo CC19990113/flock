@@ -11,9 +11,11 @@ path = "src/main.rs"
 [dependencies]
 flock-adapter-antigravity = { path = "../flock-adapter-antigravity" }
 flock-adapter-claude = { path = "../flock-adapter-claude" }
+flock-adapter-codebuddy = { path = "../flock-adapter-codebuddy" }
 flock-adapter-codex = { path = "../flock-adapter-codex" }
 flock-adapter-dsh = { path = "../flock-adapter-dsh" }
 flock-adapter-grok = { path = "../flock-adapter-grok" }
+flock-adapter-workbuddy = { path = "../flock-adapter-workbuddy" }
 flock-core = { path = "../flock-core" }
 flock-hub = { path = "../flock-hub" }
 flock-installer = { path = "../flock-installer" }
