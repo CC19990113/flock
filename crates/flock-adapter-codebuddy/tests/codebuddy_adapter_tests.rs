@@ -1,13 +1,13 @@
 use flock_adapter_codebuddy::{
     CODEBUDDY_FLOCK_MCP_PERMISSION_ENTRIES, CODEBUDDY_SESSIONGRAPH_SOURCE_ID,
     CodeBuddyAssetProvider, CodeBuddyCliCapability, CodeBuddyCliMode, CodeBuddyInstallerAdapter,
-    CodeBuddyLayout, CodeBuddyPeer, CodeBuddyRuntimeAdapter, CodeBuddySessionScanner,
-    CodeBuddyStreamParser, CodeBuddyVariant, TempMcpConfigGuard, build_codebuddy_args,
-    build_temp_mcp_config_json, classify_codebuddy_processes, decode_workspace_slug,
-    discover_valid_skill_dirs, expand_tilde_with_home, find_binary_in_dirs,
-    is_supported_codebuddy_mcp_transport, is_valid_codebuddy_mcp_server_id, is_windows_batch_file,
-    parse_file_uri, probe_cli_capability, resolve_home_dir_from_env, should_omit_temp_mcp_config,
-    unwrap_windows_cmd_shim, validate_codebuddy_mcp_server_id, validate_session_id,
+    CodeBuddyLayout, CodeBuddyRuntimeAdapter, CodeBuddySessionScanner, CodeBuddyStreamParser,
+    CodeBuddyVariant, TempMcpConfigGuard, build_codebuddy_args, build_temp_mcp_config_json,
+    classify_codebuddy_processes, decode_workspace_slug, discover_valid_skill_dirs,
+    expand_tilde_with_home, find_binary_in_dirs, is_supported_codebuddy_mcp_transport,
+    is_valid_codebuddy_mcp_server_id, is_windows_batch_file, parse_file_uri, probe_cli_capability,
+    resolve_home_dir_from_env, should_omit_temp_mcp_config, unwrap_windows_cmd_shim,
+    validate_codebuddy_mcp_server_id, validate_session_id,
     verify_json_allowlist_zero_interference, verify_json_zero_interference,
 };
 use flock_assets::{
@@ -90,13 +90,19 @@ impl Sandbox {
     }
 }
 
-fn peer_profile(peer: CodeBuddyPeer, pref: DispatchPreference) -> PeerProfile {
+fn peer_profile(variant: CodeBuddyVariant, pref: DispatchPreference) -> PeerProfile {
     PeerProfile {
-        id: peer.peer_id().to_string(),
-        display_name: peer.display_name().to_string(),
-        harness_kind: peer.harness_kind(),
-        capabilities: vec!["coding".to_string(), "workspace".to_string()],
-        description: format!("{} peer", peer.display_name()),
+        id: variant.peer_id().to_string(),
+        display_name: variant.display_name().to_string(),
+        harness_kind: variant.harness_kind(),
+        capabilities: vec![
+            "coding".to_string(),
+            "ide".to_string(),
+            "terminal".to_string(),
+            "workspace".to_string(),
+            "sessions".to_string(),
+        ],
+        description: format!("{} peer", variant.display_name()),
         endpoint: PeerEndpoint::Local,
         permissions: PeerPermissions {
             dispatch_preference: pref,
@@ -116,69 +122,54 @@ fn write_exec_script(path: &Path, body: &str) {
 }
 
 // ============================================================================
-// 1. Parameterized 4-Peer Engine, Layout & Zero-Interference Guards
+// 1. Parameterized 2-Peer Engine, Layout & Zero-Interference Guards
 // ============================================================================
 
 #[test]
-fn four_peer_parameterized_engine_contracts_match() {
-    assert_eq!(CodeBuddyPeer::ALL.len(), 4);
+fn two_peer_parameterized_engine_contracts_match() {
+    assert_eq!(CodeBuddyVariant::ALL.len(), 2);
     let expected = [
         (
-            CodeBuddyPeer::CodeBuddyCn,
+            CodeBuddyVariant::Cn,
             "codebuddy_cn",
             "CodeBuddy CN",
             HarnessKind::CodeBuddyCn,
             HarnessTarget::CodeBuddyCn,
-            CodeBuddyVariant::Cn,
+            Some("buddycn"),
             true,
-            false,
-        ),
-        (
-            CodeBuddyPeer::CodeBuddyCnCli,
-            "codebuddy_cn_cli",
-            "CodeBuddy CN CLI",
-            HarnessKind::CodeBuddyCnCli,
-            HarnessTarget::CodeBuddyCnCli,
-            CodeBuddyVariant::Cn,
-            false,
             true,
         ),
         (
-            CodeBuddyPeer::CodeBuddy,
+            CodeBuddyVariant::International,
             "codebuddy",
             "CodeBuddy",
             HarnessKind::CodeBuddy,
             HarnessTarget::CodeBuddy,
-            CodeBuddyVariant::International,
+            Some("buddy"),
             true,
-            false,
-        ),
-        (
-            CodeBuddyPeer::CodeBuddyCli,
-            "codebuddy_cli",
-            "CodeBuddy CLI",
-            HarnessKind::CodeBuddyCli,
-            HarnessTarget::CodeBuddyCli,
-            CodeBuddyVariant::International,
-            false,
             true,
         ),
     ];
 
-    for (peer, id, name, kind, target, variant, gui, cli) in expected {
-        assert_eq!(peer.peer_id(), id);
-        assert_eq!(peer.display_name(), name);
-        assert_eq!(peer.harness_kind(), kind);
-        assert_eq!(peer.harness_target(), target);
-        assert_eq!(peer.variant(), variant);
-        assert_eq!(peer.supports_gui(), gui);
-        assert_eq!(peer.supports_cli(), cli);
-        assert_eq!(CodeBuddyPeer::from_peer_id(id), Some(peer));
-        assert_eq!(CodeBuddyPeer::from_harness_kind(kind), Some(peer));
-        assert_eq!(CodeBuddyPeer::from_harness_target(target), Some(peer));
-        let desc = peer.harness_descriptor();
-        assert_eq!((desc.id, desc.supports_gui, desc.supports_cli), (id, gui, cli));
+    for (variant, id, name, kind, target, cli_bin, gui, cli) in expected {
+        assert_eq!(variant.peer_id(), id);
+        assert_eq!(variant.display_name(), name);
+        assert_eq!(variant.harness_kind(), kind);
+        assert_eq!(variant.harness_target(), target);
+        assert_eq!(variant.cli_binary(), cli_bin);
+        assert_eq!(variant.supports_gui(), gui);
+        assert_eq!(variant.supports_cli(), cli);
+        assert_eq!(CodeBuddyVariant::from_peer_id(id), Some(variant));
+        assert_eq!(CodeBuddyVariant::from_harness_kind(kind), Some(variant));
+        assert_eq!(CodeBuddyVariant::from_harness_target(target), Some(variant));
+        let desc = variant.harness_descriptor();
+        assert_eq!(
+            (desc.id, desc.cli_binary, desc.supports_gui, desc.supports_cli),
+            (id, cli_bin, gui, cli)
+        );
     }
+    assert_eq!(CodeBuddyVariant::from_peer_id("codebuddy_cn_cli"), None);
+    assert_eq!(CodeBuddyVariant::from_peer_id("codebuddy_cli"), None);
 }
 
 #[test]
@@ -362,7 +353,7 @@ fn dynamic_cli_capability_probe_handles_app_out_cli_js_and_help_output() {
 }
 
 // ============================================================================
-// 3. Shared 4-Peer Installer, Rollback Coordination & Zero-Interference
+// 3. Shared 2-Peer Installer, Rollback Coordination & Zero-Interference
 // ============================================================================
 
 #[test]
@@ -372,10 +363,10 @@ fn installer_detect_empty_sandbox_and_marks_legacy_buddy_installed() {
         let det = adapter.detect(&sb.installer_paths).unwrap();
         assert!(!det.installed, "{} should not be installed", det.id);
         assert!(!det.applied);
-        assert_eq!(
-            (det.supports_gui, det.supports_cli),
-            (adapter.peer().supports_gui(), adapter.peer().supports_cli())
-        );
+        assert!(!det.running);
+        assert!(!det.running_gui);
+        assert!(!det.running_cli);
+        assert_eq!((det.supports_gui, det.supports_cli), (true, true));
     }
 
     #[cfg(unix)]
@@ -387,18 +378,31 @@ fn installer_detect_empty_sandbox_and_marks_legacy_buddy_installed() {
             "#!/bin/sh\necho 'CodeBuddy 1.106.1'\necho 'Usage: buddy [options]'\necho 'Subcommands'\necho '  chat'\n",
         );
         let mut paths_with_bin = sb.installer_paths.clone();
-        paths_with_bin.extra_bin_dirs = vec![bin_dir];
+        paths_with_bin.extra_bin_dirs = vec![bin_dir.clone()];
 
-        let det = CodeBuddyInstallerAdapter::international_cli()
+        let det = CodeBuddyInstallerAdapter::international()
             .detect(&paths_with_bin)
             .unwrap();
         assert!(det.installed, "legacy buddy must still report installed=true");
         assert!(det.details.contains("cli_headless=false"));
+        assert!(!det.running_cli, "legacy buddy without --cli must not report running_cli=true");
+
+        let modern_buddycn = bin_dir.join("buddycn");
+        write_exec_script(
+            &modern_buddycn,
+            "#!/bin/sh\necho 'CodeBuddy CN 5.0.0'\necho 'Usage: buddycn --cli -- [options]'\necho '  -p, --print'\necho '  --output-format <format>'\n",
+        );
+        let det_cn = CodeBuddyInstallerAdapter::cn()
+            .detect(&paths_with_bin)
+            .unwrap();
+        assert!(det_cn.installed);
+        assert!(det_cn.details.contains("cli_headless=true"));
+        assert!(det_cn.running_cli, "headless buddycn should report running_cli=true");
     }
 }
 
 #[test]
-fn installer_shared_4_peer_apply_sibling_rollback_and_exact_restore_zero_interference() {
+fn installer_shared_2_peer_apply_sibling_rollback_and_exact_restore_zero_interference() {
     let sb = Sandbox::new();
     fs::create_dir_all(&sb.codebuddy_home).unwrap();
     fs::create_dir_all(&sb.codebuddy_cn_home).unwrap();
@@ -446,14 +450,14 @@ fn installer_shared_4_peer_apply_sibling_rollback_and_exact_restore_zero_interfe
     assert!(!sb.flock_home.join("auth.token").exists());
     assert_eq!(fs::read(sb.layout.mcp_json_path()).unwrap(), orig_mcp);
 
-    // 1. Apply codebuddy_cn (App)
+    // 1. Apply codebuddy_cn
     let res1 = CodeBuddyInstallerAdapter::cn()
         .apply(&sb.installer_paths, false, None)
         .unwrap();
     assert!(res1.changed);
 
-    // 2. Apply codebuddy_cn_cli (CLI)
-    let res2 = CodeBuddyInstallerAdapter::cn_cli()
+    // 2. Apply codebuddy
+    let res2 = CodeBuddyInstallerAdapter::international()
         .apply(&sb.installer_paths, false, None)
         .unwrap();
     assert!(res2.changed);
@@ -484,7 +488,7 @@ fn installer_shared_4_peer_apply_sibling_rollback_and_exact_restore_zero_interfe
         true
     );
 
-    // Both enrolled peers detect as applied; unenrolled sibling detects as not applied
+    // Both enrolled peers detect as applied
     assert!(
         CodeBuddyInstallerAdapter::cn()
             .detect(&sb.installer_paths)
@@ -499,23 +503,17 @@ fn installer_shared_4_peer_apply_sibling_rollback_and_exact_restore_zero_interfe
         "expected all doctor checks ok while applied: {checks_applied:?}"
     );
     assert!(
-        CodeBuddyInstallerAdapter::cn_cli()
-            .detect(&sb.installer_paths)
-            .unwrap()
-            .applied
-    );
-    assert!(
-        !CodeBuddyInstallerAdapter::international()
+        CodeBuddyInstallerAdapter::international()
             .detect(&sb.installer_paths)
             .unwrap()
             .applied
     );
 
-    // 3. Roll back codebuddy_cn_cli while codebuddy_cn remains applied -> shared files MUST stay intact!
-    let rb_cli = CodeBuddyInstallerAdapter::cn_cli()
+    // 3. Roll back codebuddy while codebuddy_cn remains applied -> shared files MUST stay intact!
+    let rb_intl = CodeBuddyInstallerAdapter::international()
         .rollback(&sb.installer_paths, false, None)
         .unwrap();
-    assert!(rb_cli.changed);
+    assert!(rb_intl.changed);
     let mid_mcp = fs::read(sb.layout.mcp_json_path()).unwrap();
     let mid_settings = fs::read(sb.layout.settings_path()).unwrap();
     let mid_mcp_val: serde_json::Value = serde_json::from_slice(&mid_mcp).unwrap();
@@ -533,7 +531,7 @@ fn installer_shared_4_peer_apply_sibling_rollback_and_exact_restore_zero_interfe
             .applied
     );
     assert!(
-        !CodeBuddyInstallerAdapter::cn_cli()
+        !CodeBuddyInstallerAdapter::international()
             .detect(&sb.installer_paths)
             .unwrap()
             .applied
@@ -580,24 +578,24 @@ fn installer_rollback_removes_newly_created_files_and_empty_dir() {
     let sb = Sandbox::new();
     assert!(!sb.codebuddy_home.exists());
 
-    CodeBuddyInstallerAdapter::international_cli()
+    CodeBuddyInstallerAdapter::international()
         .apply(&sb.installer_paths, false, None)
         .unwrap();
     assert!(sb.layout.mcp_json_path().is_file());
     assert!(sb.layout.settings_path().is_file());
 
-    let checks = CodeBuddyInstallerAdapter::international_cli()
+    let checks = CodeBuddyInstallerAdapter::international()
         .doctor(&sb.installer_paths)
         .unwrap();
     assert!(
         checks
             .iter()
-            .filter(|c| c.name != "codebuddy_cli_install")
+            .filter(|c| c.name != "codebuddy_install")
             .all(|c| c.ok),
         "expected mcp/settings/stash doctor checks ok: {checks:?}"
     );
 
-    CodeBuddyInstallerAdapter::international_cli()
+    CodeBuddyInstallerAdapter::international()
         .rollback(&sb.installer_paths, false, None)
         .unwrap();
     assert!(!sb.layout.mcp_json_path().exists());
@@ -612,6 +610,10 @@ fn process_classification_separates_cn_and_international_modes() {
             "??".to_string(),
             "/Applications/CodeBuddy CN.app/Contents/MacOS/Electron".to_string(),
         ),
+        (
+            "??".to_string(),
+            "/Applications/CodeBuddy CN.app/Contents/Frameworks/CodeBuddy CN Helper (Renderer).app/Contents/MacOS/CodeBuddy CN Helper (Renderer) --type=renderer".to_string(),
+        ),
         ("ttys001".to_string(), "buddycn --cli -- -p hi".to_string()),
         ("ttys002".to_string(), "cbc -p hi".to_string()),
     ];
@@ -622,6 +624,26 @@ fn process_classification_separates_cn_and_international_modes() {
     assert_eq!(
         classify_codebuddy_processes(&entries, CodeBuddyVariant::International),
         (false, true)
+    );
+
+    // Electron/extensionHost processes in CodeBuddy.app must classify as proc_gui=true, proc_cli=false
+    let gui_only_entries = vec![
+        (
+            "ttys001".to_string(),
+            "/Applications/CodeBuddy.app/Contents/Frameworks/CodeBuddy Helper (Plugin).app/Contents/MacOS/CodeBuddy Helper (Plugin) --type=extensionHost".to_string(),
+        ),
+        (
+            "ttys002".to_string(),
+            "buddy /tmp/my-workspace".to_string(),
+        ),
+    ];
+    assert_eq!(
+        classify_codebuddy_processes(&gui_only_entries, CodeBuddyVariant::International),
+        (true, false)
+    );
+    assert_eq!(
+        classify_codebuddy_processes(&gui_only_entries, CodeBuddyVariant::Cn),
+        (false, false)
     );
 }
 
@@ -873,7 +895,7 @@ fn assets_deduplicate_across_4_peers_and_filter_invalid_skills_and_host_mcps() {
         vec![skills_dir.join("valid-skill")]
     );
 
-    // Suppresses external:codebuddy and deduplicates to 1 target across all 4 peers!
+    // Suppresses external:codebuddy and deduplicates to 1 target across both peers!
     let external = list_external_sources(&sb.asset_paths).unwrap();
     assert!(!external.iter().any(|s| s.id == "external:codebuddy"));
 
@@ -881,7 +903,7 @@ fn assets_deduplicate_across_4_peers_and_filter_invalid_skills_and_host_mcps() {
     assert_eq!(
         mcp_targets
             .iter()
-            .filter(|t| CodeBuddyPeer::from_peer_id(&t.harness).is_some())
+            .filter(|t| CodeBuddyVariant::from_peer_id(&t.harness).is_some())
             .count(),
         1
     );
@@ -889,7 +911,7 @@ fn assets_deduplicate_across_4_peers_and_filter_invalid_skills_and_host_mcps() {
     assert_eq!(
         skill_targets
             .iter()
-            .filter(|t| CodeBuddyPeer::from_peer_id(&t.harness).is_some())
+            .filter(|t| CodeBuddyVariant::from_peer_id(&t.harness).is_some())
             .count(),
         1
     );
@@ -901,7 +923,7 @@ fn assets_deduplicate_across_4_peers_and_filter_invalid_skills_and_host_mcps() {
         .filter(|g| {
             g.instances
                 .iter()
-                .any(|i| CodeBuddyPeer::from_peer_id(&i.harness).is_some())
+                .any(|i| CodeBuddyVariant::from_peer_id(&i.harness).is_some())
         })
         .collect();
     assert_eq!(cb_mcps.len(), 1);
@@ -915,7 +937,7 @@ fn assets_deduplicate_across_4_peers_and_filter_invalid_skills_and_host_mcps() {
         .filter(|g| {
             g.instances
                 .iter()
-                .any(|i| CodeBuddyPeer::from_peer_id(&i.harness).is_some())
+                .any(|i| CodeBuddyVariant::from_peer_id(&i.harness).is_some())
         })
         .collect();
     assert_eq!(cb_skills.len(), 1);
@@ -934,7 +956,7 @@ fn assets_deduplicate_across_4_peers_and_filter_invalid_skills_and_host_mcps() {
         headers: BTreeMap::new(),
     }));
 
-    let provider = CodeBuddyAssetProvider::cn_cli();
+    let provider = CodeBuddyAssetProvider::cn();
     assert!(provider.is_host_bound_mcp(
         &McpTransport::Stdio {
             command: "/Applications/CodeBuddy.app/Contents/MacOS/CodeBuddy".to_string(),
@@ -952,7 +974,7 @@ fn assets_deduplicate_across_4_peers_and_filter_invalid_skills_and_host_mcps() {
 
 #[test]
 fn cli_stream_args_zero_interference_temp_mcp_config_and_ndjson_parser() {
-    let mcp_guard = TempMcpConfigGuard::create(CodeBuddyPeer::CodeBuddyCnCli, "tok-xyz").unwrap();
+    let mcp_guard = TempMcpConfigGuard::create(CodeBuddyVariant::Cn, "tok-xyz").unwrap();
     let mcp_path = mcp_guard.path().to_path_buf();
     assert!(mcp_path.is_file());
     let cfg_val: serde_json::Value =
@@ -960,7 +982,7 @@ fn cli_stream_args_zero_interference_temp_mcp_config_and_ndjson_parser() {
     assert_eq!(cfg_val["mcpServers"]["flock"]["type"], "http");
     assert_eq!(
         cfg_val["mcpServers"]["flock"]["url"],
-        "http://127.0.0.1:47200/mcp?peer=codebuddy_cn_cli&token=tok-xyz"
+        "http://127.0.0.1:47200/mcp?peer=codebuddy_cn&token=tok-xyz"
     );
 
     let args_cn = build_codebuddy_args(
@@ -1018,12 +1040,12 @@ fn cli_stream_args_zero_interference_temp_mcp_config_and_ndjson_parser() {
     assert!(!mcp_path.exists());
 
     assert_eq!(
-        build_temp_mcp_config_json(CodeBuddyPeer::CodeBuddyCli, "t1")["mcpServers"]["flock"]["url"],
-        "http://127.0.0.1:47200/mcp?peer=codebuddy_cli&token=t1"
+        build_temp_mcp_config_json(CodeBuddyVariant::International, "t1")["mcpServers"]["flock"]["url"],
+        "http://127.0.0.1:47200/mcp?peer=codebuddy&token=t1"
     );
 
     // NDJSON stream parser
-    let mut parser = CodeBuddyStreamParser::new("codebuddy_cn_cli", "pending", None, None);
+    let mut parser = CodeBuddyStreamParser::new("codebuddy_cn", "pending", None, None);
     assert!(
         parser
             .parse_line(r#"{"type":"system","subtype":"init","session_id":"cb-real-1"}"#)
@@ -1060,7 +1082,7 @@ fn cli_stream_args_zero_interference_temp_mcp_config_and_ndjson_parser() {
     assert_eq!(summary.final_response.as_deref(), Some("All set."));
 
     // Error stream handling
-    let mut err_parser = CodeBuddyStreamParser::new("codebuddy_cn_cli", "pending", None, None);
+    let mut err_parser = CodeBuddyStreamParser::new("codebuddy_cn", "pending", None, None);
     err_parser.parse_line(
         r#"{"type":"result","subtype":"error_during_execution","is_error":true,"result":"auth expired"}"#,
     );
@@ -1074,19 +1096,17 @@ async fn runtime_app_refusal_legacy_buddy_error_stream_busy_guard_and_anti_echo(
     let sb = Sandbox::new();
     let store = FlockStore::open(&sb.flock_home.join("flock.db")).unwrap();
 
-    // 1. App peers report supports_gui=true, supports_cli=false and refuse dispatch suggesting CLI
-    for (app_peer, expected_cli) in [
-        (CodeBuddyPeer::CodeBuddyCn, "codebuddy_cn_cli"),
-        (CodeBuddyPeer::CodeBuddy, "codebuddy_cli"),
-    ] {
-        let rt = CodeBuddyRuntimeAdapter::new(app_peer).with_layout(sb.layout.clone());
+    // 1. Both dual-mode peers declare supports_gui=true, supports_cli=true, supports_live_stream=true,
+    //    and refuse inbound dispatch cleanly when DispatchPreference::AppOnly is configured.
+    for variant in CodeBuddyVariant::ALL {
+        let rt = CodeBuddyRuntimeAdapter::new(variant).with_layout(sb.layout.clone());
         let caps = rt.capabilities();
-        assert!(caps.supports_gui && !caps.supports_cli);
-        let profile = peer_profile(app_peer, DispatchPreference::AppFirst);
-        assert!(!rt.is_online(&profile).await);
+        assert!(caps.supports_gui && caps.supports_cli && caps.supports_live_stream);
+        let app_only = peer_profile(variant, DispatchPreference::AppOnly);
+        assert!(!rt.is_online(&app_only).await);
         let out = rt
             .dispatch(AdapterDispatchRequest {
-                peer: profile,
+                peer: app_only,
                 room_id: "room-1".to_string(),
                 session_key: "new-1".to_string(),
                 strategy: SessionStrategy::New {
@@ -1100,11 +1120,14 @@ async fn runtime_app_refusal_legacy_buddy_error_stream_busy_guard_and_anti_echo(
             .await
             .unwrap();
         assert!(!out.delivered);
+        assert_eq!(out.channel, "app");
         assert!(
             out.defer_reason
                 .as_deref()
-                .is_some_and(|r| r.contains(expected_cli)),
-            "expected defer_reason to suggest {expected_cli}, got {:?}",
+                .is_some_and(|r| r.contains(
+                    "CodeBuddy IDE does not support external window prompt injection; use AppFirst or CliOnly"
+                )),
+            "unexpected AppOnly defer_reason: {:?}",
             out.defer_reason
         );
     }
@@ -1117,15 +1140,15 @@ async fn runtime_app_refusal_legacy_buddy_error_stream_busy_guard_and_anti_echo(
             &legacy_buddy,
             "#!/bin/sh\necho 'CodeBuddy 1.106.1'\necho 'Usage: buddy [options]'\necho 'Subcommands'\necho '  chat'\n",
         );
-        let legacy_rt = CodeBuddyRuntimeAdapter::international_cli()
+        let legacy_rt = CodeBuddyRuntimeAdapter::international()
             .with_layout(sb.layout.clone())
             .with_flock_home(&sb.flock_home)
             .with_binary_override(Some(legacy_buddy), false);
-        let intl_cli_peer = peer_profile(CodeBuddyPeer::CodeBuddyCli, DispatchPreference::CliOnly);
-        assert!(legacy_rt.is_online(&intl_cli_peer).await);
+        let intl_peer = peer_profile(CodeBuddyVariant::International, DispatchPreference::AppFirst);
+        assert!(legacy_rt.is_online(&intl_peer).await);
         let legacy_out = legacy_rt
             .dispatch(AdapterDispatchRequest {
-                peer: intl_cli_peer,
+                peer: intl_peer,
                 room_id: "room-1".to_string(),
                 session_key: "new-2".to_string(),
                 strategy: SessionStrategy::New {
@@ -1146,7 +1169,7 @@ async fn runtime_app_refusal_legacy_buddy_error_stream_busy_guard_and_anti_echo(
                 .is_some_and(|r| r.contains("--cli"))
         );
 
-        // 3. Modern `buddycn --cli` streams output, writes & cleans up --mcp-config, binds BusySessionGuard early
+        // 3. Modern `buddycn --cli` streams output under AppFirst & CliOnly, binds BusySessionGuard early
         fs::write(sb.flock_home.join("auth.token"), "secret-tok-1").unwrap();
         let captured_mcp_file = sb.home.join("captured-mcp.json");
         let mock_buddycn = sb.home.join("bin/buddycn");
@@ -1184,16 +1207,17 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
 
         let (ui_tx, mut ui_rx) = tokio::sync::broadcast::channel::<WsUiEvent>(32);
         let rt = Arc::new(
-            CodeBuddyRuntimeAdapter::cn_cli()
+            CodeBuddyRuntimeAdapter::cn()
                 .with_layout(sb.layout.clone())
                 .with_flock_home(&sb.flock_home)
                 .with_store(store.clone())
                 .with_ui_tx(ui_tx)
                 .with_binary_override(Some(mock_buddycn), false),
         );
-        let cn_cli_peer = peer_profile(CodeBuddyPeer::CodeBuddyCnCli, DispatchPreference::CliOnly);
+        let cn_peer = peer_profile(CodeBuddyVariant::Cn, DispatchPreference::AppFirst);
+        assert!(rt.is_online(&cn_peer).await);
         let req = AdapterDispatchRequest {
-            peer: cn_cli_peer.clone(),
+            peer: cn_peer.clone(),
             room_id: "room-live".to_string(),
             session_key: "new-placeholder".to_string(),
             strategy: SessionStrategy::New {
@@ -1220,17 +1244,17 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
 
         // Wait until `system:init` binds `cb-live-99` into active_sessions
         for _ in 0..50 {
-            if rt.is_session_busy("codebuddy_cn_cli", "cb-live-99") {
+            if rt.is_session_busy("codebuddy_cn", "cb-live-99") {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        assert!(rt.is_session_busy("codebuddy_cn_cli", "cb-live-99"));
+        assert!(rt.is_session_busy("codebuddy_cn", "cb-live-99"));
 
         // Concurrent dispatch against discovered `cb-live-99` must defer immediately
         let busy_out = rt
             .dispatch(AdapterDispatchRequest {
-                peer: cn_cli_peer.clone(),
+                peer: cn_peer.clone(),
                 room_id: "room-live".to_string(),
                 session_key: "cb-live-99".to_string(),
                 strategy: SessionStrategy::Existing {
@@ -1249,14 +1273,14 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
         assert!(outcome.delivered);
         assert_eq!(outcome.actual_session_id, "cb-live-99");
         assert_eq!(outcome.direct_reply.as_deref(), Some("Hello from CN CLI"));
-        assert!(!rt.is_session_busy("codebuddy_cn_cli", "cb-live-99"));
+        assert!(!rt.is_session_busy("codebuddy_cn", "cb-live-99"));
 
         // Captured --mcp-config had the right peer and token
         let captured: serde_json::Value =
             serde_json::from_slice(&fs::read(&captured_mcp_file).unwrap()).unwrap();
         assert_eq!(
             captured["mcpServers"]["flock"]["url"],
-            "http://127.0.0.1:47200/mcp?peer=codebuddy_cn_cli&token=secret-tok-1"
+            "http://127.0.0.1:47200/mcp?peer=codebuddy_cn&token=secret-tok-1"
         );
 
         // Streamed deltas were emitted
@@ -1272,18 +1296,18 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
         assert!(saw_text);
 
         // 4. Anti-echo (`sent_via_flock_send`) suppresses duplicate `direct_reply`
-        let rt_echo = CodeBuddyRuntimeAdapter::cn_cli()
+        let rt_echo = CodeBuddyRuntimeAdapter::cn()
             .with_layout(sb.layout.clone())
             .with_flock_home(&sb.flock_home)
             .with_binary_override(Some(sb.home.join("bin/buddycn")), false);
         rt_echo
             .on_outbound_message(
-                "codebuddy_cn_cli",
+                "codebuddy_cn",
                 &ChatMessage {
                     id: "out-1".to_string(),
                     room_id: "room-echo".to_string(),
                     hop_count: 1,
-                    from_peer: "codebuddy_cn_cli".to_string(),
+                    from_peer: "codebuddy_cn".to_string(),
                     from_session: None,
                     content: "Already sent via flock_send".to_string(),
                     attachments: vec![],
@@ -1292,9 +1316,10 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
                 },
             )
             .await;
+        let cn_cli_only = peer_profile(CodeBuddyVariant::Cn, DispatchPreference::CliOnly);
         let echo_out = rt_echo
             .dispatch(AdapterDispatchRequest {
-                peer: cn_cli_peer.clone(),
+                peer: cn_cli_only,
                 room_id: "room-echo".to_string(),
                 session_key: "cb-live-99".to_string(),
                 strategy: SessionStrategy::Existing {
@@ -1312,7 +1337,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
         // 5. Workspace-aligned resolve_auto_session never hijacks another repo's session
         store
             .upsert_session(&flock_core::SessionRef {
-                peer_id: "codebuddy_cn_cli".to_string(),
+                peer_id: "codebuddy_cn".to_string(),
                 session_id: "ws-a-session".to_string(),
                 title: Some("Repo A".to_string()),
                 workspace_path: Some("/tmp/repo-a".to_string()),
@@ -1323,7 +1348,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
             .unwrap();
         assert_eq!(
             rt.resolve_auto_session(
-                &cn_cli_peer,
+                &cn_peer,
                 &AdapterRoutingContext {
                     room_id: "r1".to_string(),
                     caller_workspace: Some("/tmp/repo-a".to_string()),
@@ -1337,7 +1362,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
         );
         assert_eq!(
             rt.resolve_auto_session(
-                &cn_cli_peer,
+                &cn_peer,
                 &AdapterRoutingContext {
                     room_id: "r1".to_string(),
                     caller_workspace: Some("/tmp/repo-b".to_string()),
@@ -1351,7 +1376,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
 
         let listed = rt
             .list_sessions(
-                &cn_cli_peer,
+                &cn_peer,
                 &SessionFilter {
                     workspace_path: Some("/tmp/repo-a".to_string()),
                     ..Default::default()
@@ -1365,7 +1390,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
 }
 
 #[test]
-fn installer_four_peer_full_apply_and_reverse_rollback_preserves_until_last() {
+fn installer_two_peer_full_apply_and_reverse_rollback_preserves_until_last() {
     let sb = Sandbox::new();
     fs::create_dir_all(&sb.codebuddy_home).unwrap();
     let orig_settings = b"{\n  \"language\": \"en-US\",\n  \"env\": {\"FOO\": \"BAR\"}\n}\n";
@@ -1383,25 +1408,21 @@ fn installer_four_peer_full_apply_and_reverse_rollback_preserves_until_last() {
         );
     }
 
-    // Roll back first 3 peers in any order -> shared files stay intact
-    for adapter in [
-        CodeBuddyInstallerAdapter::international(),
-        CodeBuddyInstallerAdapter::cn_cli(),
-        CodeBuddyInstallerAdapter::cn(),
-    ] {
-        let rb = adapter.rollback(&sb.installer_paths, false, None).unwrap();
-        assert!(rb.changed);
-        assert!(sb.layout.mcp_json_path().is_file());
-        assert!(
-            CodeBuddyInstallerAdapter::international_cli()
-                .detect(&sb.installer_paths)
-                .unwrap()
-                .applied
-        );
-    }
+    // Roll back CN first -> shared files stay intact for international `codebuddy`
+    let rb = CodeBuddyInstallerAdapter::cn()
+        .rollback(&sb.installer_paths, false, None)
+        .unwrap();
+    assert!(rb.changed);
+    assert!(sb.layout.mcp_json_path().is_file());
+    assert!(
+        CodeBuddyInstallerAdapter::international()
+            .detect(&sb.installer_paths)
+            .unwrap()
+            .applied
+    );
 
-    // Roll back last remaining peer (`codebuddy_cli`) -> restores exact original settings and removes newly created mcp.json
-    let rb_final = CodeBuddyInstallerAdapter::international_cli()
+    // Roll back last remaining peer (`codebuddy`) -> restores exact original settings and removes newly created mcp.json
+    let rb_final = CodeBuddyInstallerAdapter::international()
         .rollback(&sb.installer_paths, false, None)
         .unwrap();
     assert!(rb_final.changed);
@@ -1456,13 +1477,13 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"d
         assert_eq!(resolved, Some(cbc_bin.clone()));
 
         let rt = Arc::new(
-            CodeBuddyRuntimeAdapter::international_cli()
+            CodeBuddyRuntimeAdapter::international()
                 .with_layout(sb.layout.clone())
                 .with_flock_home(&sb.flock_home)
                 .with_store(store.clone())
                 .with_binary_override(Some(cbc_bin), false),
         );
-        let peer = peer_profile(CodeBuddyPeer::CodeBuddyCli, DispatchPreference::CliOnly);
+        let peer = peer_profile(CodeBuddyVariant::International, DispatchPreference::CliOnly);
         let req = AdapterDispatchRequest {
             peer: peer.clone(),
             room_id: "room-abort".to_string(),
@@ -1479,23 +1500,23 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"d
         let rt_bg = Arc::clone(&rt);
         let handle = tokio::spawn(async move { rt_bg.dispatch(req).await });
         for _ in 0..50 {
-            if rt.is_session_busy("codebuddy_cli", "cbc-sess-7") {
+            if rt.is_session_busy("codebuddy", "cbc-sess-7") {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        assert!(rt.is_session_busy("codebuddy_cli", "cbc-sess-7"));
+        assert!(rt.is_session_busy("codebuddy", "cbc-sess-7"));
 
         // Abort mid-flight -> BusySessionGuard::drop must clear busy state and restore Idle
         handle.abort();
         let _ = handle.await;
-        assert!(!rt.is_session_busy("codebuddy_cli", "cbc-sess-7"));
+        assert!(!rt.is_session_busy("codebuddy", "cbc-sess-7"));
         assert!(rt.is_session_idle(&peer, "cbc-sess-7").await.unwrap());
     }
 }
 
 #[test]
-fn installer_shared_mcp_peer_priority_prefers_cn_over_legacy_cli() {
+fn installer_shared_mcp_peer_priority_prefers_cn_over_international() {
     let sb = Sandbox::new();
     fs::create_dir_all(&sb.codebuddy_home).unwrap();
 
@@ -1508,43 +1529,33 @@ fn installer_shared_mcp_peer_priority_prefers_cn_over_legacy_cli() {
             .to_string()
     };
 
-    // 1. Applying all 4 peers in canonical order (`codebuddy_cli` last) MUST keep `peer=codebuddy_cn_cli`
+    // 1. Applying both peers in canonical order (`codebuddy` last) MUST keep `peer=codebuddy_cn`
     for adapter in CodeBuddyInstallerAdapter::all() {
         adapter.apply(&sb.installer_paths, false, None).unwrap();
     }
     assert!(
-        read_mcp_url().contains("peer=codebuddy_cn_cli&"),
-        "expected codebuddy_cn_cli priority after apply all, got {}",
-        read_mcp_url()
-    );
-
-    // 2. Rolling back `codebuddy_cn_cli` must fall back along `codebuddy_cn` > `codebuddy_cli` > `codebuddy`
-    CodeBuddyInstallerAdapter::cn_cli()
-        .rollback(&sb.installer_paths, false, None)
-        .unwrap();
-    assert!(
         read_mcp_url().contains("peer=codebuddy_cn&"),
-        "expected codebuddy_cn next after cn_cli rollback, got {}",
+        "expected codebuddy_cn priority after apply all, got {}",
         read_mcp_url()
     );
 
-    // 3. Rolling back `codebuddy_cn` falls back to `codebuddy_cli` (over `codebuddy`)
+    // 2. Rolling back `codebuddy_cn` falls back to `codebuddy`
     CodeBuddyInstallerAdapter::cn()
         .rollback(&sb.installer_paths, false, None)
         .unwrap();
     assert!(
-        read_mcp_url().contains("peer=codebuddy_cli&"),
-        "expected codebuddy_cli next after cn rollback, got {}",
+        read_mcp_url().contains("peer=codebuddy&"),
+        "expected codebuddy next after cn rollback, got {}",
         read_mcp_url()
     );
 
-    // 4. Re-applying `codebuddy_cn_cli` when `codebuddy_cli` was already applied upgrades to `codebuddy_cn_cli`
-    CodeBuddyInstallerAdapter::cn_cli()
+    // 3. Re-applying `codebuddy_cn` when `codebuddy` was already applied upgrades to `codebuddy_cn`
+    CodeBuddyInstallerAdapter::cn()
         .apply(&sb.installer_paths, false, None)
         .unwrap();
     assert!(
-        read_mcp_url().contains("peer=codebuddy_cn_cli&"),
-        "expected codebuddy_cn_cli upgrade over codebuddy_cli, got {}",
+        read_mcp_url().contains("peer=codebuddy_cn&"),
+        "expected codebuddy_cn upgrade over codebuddy, got {}",
         read_mcp_url()
     );
 }
@@ -1555,8 +1566,8 @@ async fn cli_stream_omits_mcp_config_when_shared_mcp_json_active_and_surfaces_js
     fs::create_dir_all(&sb.codebuddy_home).unwrap();
     let store = FlockStore::open(&sb.flock_home.join("flock.db")).unwrap();
 
-    // Apply `codebuddy_cn_cli` so `mcp.json` has an active, token-synced `mcpServers.flock`
-    CodeBuddyInstallerAdapter::cn_cli()
+    // Apply `codebuddy_cn` so `mcp.json` has an active, token-synced `mcpServers.flock`
+    CodeBuddyInstallerAdapter::cn()
         .apply(&sb.installer_paths, false, None)
         .unwrap();
     let token = fs::read_to_string(sb.flock_home.join("auth.token")).unwrap();
@@ -1588,7 +1599,7 @@ async fn cli_stream_omits_mcp_config_when_shared_mcp_json_active_and_surfaces_js
             "flock": {
                 "type": "http",
                 "disabled": true,
-                "url": format!("http://127.0.0.1:47200/mcp?peer=codebuddy_cn_cli&token={token}")
+                "url": format!("http://127.0.0.1:47200/mcp?peer=codebuddy_cn&token={token}")
             }
         }
     });
@@ -1618,19 +1629,19 @@ if [ "$1" = "--help" ]; then
 fi
 printf '%s\n' "$@" > "{}"
 printf '%s\n' '{{"type":"system","subtype":"init","session_id":"omit-sess-1"}}'
-printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"Total peers: 13.","session_id":"omit-sess-1"}}'
+printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"Total peers: 9.","session_id":"omit-sess-1"}}'
 "#,
                 argv_dump_cn.display()
             ),
         );
-        let rt_cn = CodeBuddyRuntimeAdapter::cn_cli()
+        let rt_cn = CodeBuddyRuntimeAdapter::cn()
             .with_layout(sb.layout.clone())
             .with_flock_home(&sb.flock_home)
             .with_store(store.clone())
             .with_binary_override(Some(mock_buddycn), false);
         let cn_out = rt_cn
             .dispatch(AdapterDispatchRequest {
-                peer: peer_profile(CodeBuddyPeer::CodeBuddyCnCli, DispatchPreference::CliOnly),
+                peer: peer_profile(CodeBuddyVariant::Cn, DispatchPreference::CliOnly),
                 room_id: "r-omit".to_string(),
                 session_key: "new-omit".to_string(),
                 strategy: SessionStrategy::New {
@@ -1644,7 +1655,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
             .await
             .unwrap();
         assert!(cn_out.delivered);
-        assert_eq!(cn_out.direct_reply.as_deref(), Some("Total peers: 13."));
+        assert_eq!(cn_out.direct_reply.as_deref(), Some("Total peers: 9."));
         let recorded_cn_args = fs::read_to_string(&argv_dump_cn).unwrap();
         assert!(
             !recorded_cn_args.lines().any(|l| l == "--mcp-config"),
@@ -1671,14 +1682,14 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
                 argv_dump_cbc.display()
             ),
         );
-        let rt_cbc = CodeBuddyRuntimeAdapter::international_cli()
+        let rt_cbc = CodeBuddyRuntimeAdapter::international()
             .with_layout(sb.layout.clone())
             .with_flock_home(&sb.flock_home)
             .with_store(store.clone())
             .with_binary_override(Some(mock_cbc), false);
         let cbc_out = rt_cbc
             .dispatch(AdapterDispatchRequest {
-                peer: peer_profile(CodeBuddyPeer::CodeBuddyCli, DispatchPreference::CliOnly),
+                peer: peer_profile(CodeBuddyVariant::International, DispatchPreference::CliOnly),
                 room_id: "r-cbc".to_string(),
                 session_key: "new-cbc".to_string(),
                 strategy: SessionStrategy::New {
@@ -1732,14 +1743,14 @@ printf '%s\n' '{{"type":"result","subtype":"error_during_execution","is_error":t
 "#,
             ),
         );
-        let rt_err = CodeBuddyRuntimeAdapter::cn_cli()
+        let rt_err = CodeBuddyRuntimeAdapter::cn()
             .with_layout(sb.layout.clone())
             .with_flock_home(&sb.flock_home)
             .with_store(store.clone())
             .with_binary_override(Some(mock_err_cli), false);
         let err = rt_err
             .dispatch(AdapterDispatchRequest {
-                peer: peer_profile(CodeBuddyPeer::CodeBuddyCnCli, DispatchPreference::CliOnly),
+                peer: peer_profile(CodeBuddyVariant::Cn, DispatchPreference::CliOnly),
                 room_id: "r-err".to_string(),
                 session_key: "new-err".to_string(),
                 strategy: SessionStrategy::New {
@@ -1775,14 +1786,14 @@ printf '%s\n' '{"type":"result","subtype":"error_during_execution","is_error":tr
 exit 1
 "#,
         );
-        let rt_stderr = CodeBuddyRuntimeAdapter::cn_cli()
+        let rt_stderr = CodeBuddyRuntimeAdapter::cn()
             .with_layout(sb.layout.clone())
             .with_flock_home(&sb.flock_home)
             .with_store(store)
             .with_binary_override(Some(mock_stderr_cli), false);
         let err2 = rt_stderr
             .dispatch(AdapterDispatchRequest {
-                peer: peer_profile(CodeBuddyPeer::CodeBuddyCnCli, DispatchPreference::CliOnly),
+                peer: peer_profile(CodeBuddyVariant::Cn, DispatchPreference::CliOnly),
                 room_id: "r-stderr".to_string(),
                 session_key: "new-stderr".to_string(),
                 strategy: SessionStrategy::New {
@@ -1801,4 +1812,31 @@ exit 1
             "expected stderr error detail, got: {err2_msg}"
         );
     }
+}
+
+#[test]
+fn installer_migrates_legacy_4_peer_stash_on_rollback() {
+    let sb = Sandbox::new();
+    fs::create_dir_all(&sb.codebuddy_home).unwrap();
+    let orig_settings = b"{\n  \"language\": \"zh-CN\"\n}\n";
+    fs::write(sb.layout.settings_path(), orig_settings).unwrap();
+
+    // Simulate legacy 4-peer apply stash (`codebuddy_cn` + `codebuddy_cn_cli`)
+    CodeBuddyInstallerAdapter::cn()
+        .apply(&sb.installer_paths, false, None)
+        .unwrap();
+    let stash_path = sb.flock_home.join("stash.json");
+    let mut stash_val: serde_json::Value =
+        serde_json::from_slice(&fs::read(&stash_path).unwrap()).unwrap();
+    stash_val["adapters"]["codebuddy"]["applied_peers"] =
+        json!(["codebuddy_cn", "codebuddy_cn_cli"]);
+    fs::write(&stash_path, serde_json::to_vec_pretty(&stash_val).unwrap()).unwrap();
+
+    // Rolling back `codebuddy_cn` must normalize away `codebuddy_cn_cli` and restore files cleanly
+    let rb = CodeBuddyInstallerAdapter::cn()
+        .rollback(&sb.installer_paths, false, None)
+        .unwrap();
+    assert!(rb.changed);
+    assert!(!sb.layout.mcp_json_path().exists());
+    assert_eq!(fs::read(sb.layout.settings_path()).unwrap(), orig_settings);
 }

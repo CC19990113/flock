@@ -17,7 +17,7 @@
 
 use crate::installer::{build_codebuddy_mcp_entry, codebuddy_mcp_url, is_shared_mcp_flock_active};
 use crate::layout::{
-    CodeBuddyCliCapability, CodeBuddyPeer, is_windows_batch_file, probe_cli_capability_with_dirs,
+    CodeBuddyCliCapability, CodeBuddyVariant, is_windows_batch_file, probe_cli_capability_with_dirs,
     unwrap_windows_cmd_shim,
 };
 use crate::sessiongraph::locate_codebuddy_session_log;
@@ -71,9 +71,9 @@ impl CodeBuddyCliMode {
 }
 
 /// Builds the JSON payload for the ephemeral `--mcp-config <temp_peer_mcp.json>` file:
-/// `{"mcpServers":{"flock":{"type":"http","url":"http://127.0.0.1:47200/mcp?peer=<cli_peer_id>&token=<token>"}}}`.
-pub fn build_temp_mcp_config_json(peer: CodeBuddyPeer, token: &str) -> Value {
-    let url = codebuddy_mcp_url(peer, token);
+/// `{"mcpServers":{"flock":{"type":"http","url":"http://127.0.0.1:47200/mcp?peer=<peer_id>&token=<token>"}}}`.
+pub fn build_temp_mcp_config_json(variant: CodeBuddyVariant, token: &str) -> Value {
+    let url = codebuddy_mcp_url(variant, token);
     let entry = build_codebuddy_mcp_entry(&url);
     let mut servers = Map::new();
     servers.insert("flock".to_string(), entry);
@@ -88,8 +88,8 @@ pub struct TempMcpConfigGuard {
 }
 
 impl TempMcpConfigGuard {
-    /// Creates a private temp `--mcp-config` file for `peer` and `token`.
-    pub fn create(peer: CodeBuddyPeer, token: &str) -> Result<Self> {
+    /// Creates a private temp `--mcp-config` file for `variant` and `token`.
+    pub fn create(variant: CodeBuddyVariant, token: &str) -> Result<Self> {
         let mut file = tempfile::Builder::new()
             .prefix("flock-codebuddy-mcp-")
             .suffix(".json")
@@ -97,7 +97,7 @@ impl TempMcpConfigGuard {
             .map_err(|e| {
                 FlockError::Internal(format!("failed to create temp CodeBuddy mcp-config: {e}"))
             })?;
-        let payload = serde_json::to_vec_pretty(&build_temp_mcp_config_json(peer, token))?;
+        let payload = serde_json::to_vec_pretty(&build_temp_mcp_config_json(variant, token))?;
         file.write_all(&payload)?;
         file.write_all(b"\n")?;
         file.flush()?;
@@ -593,7 +593,7 @@ pub async fn run_codebuddy_cli(
     cli_bin: &Path,
     search_dirs: &[PathBuf],
     codebuddy_home: Option<&Path>,
-    peer: CodeBuddyPeer,
+    variant: CodeBuddyVariant,
     mcp_token: &str,
     mode: &CodeBuddyCliMode,
     prompt: &str,
@@ -608,7 +608,7 @@ pub async fn run_codebuddy_cli(
     if !capability.supports_headless() {
         return Err(FlockError::InvalidRequest(format!(
             "{} binary `{}` lacks headless `--cli` / `-p` support (older IDE wrapper); upgrade CodeBuddy.app or install standalone `codebuddy` / `cbc` CLI",
-            peer.display_name(),
+            variant.display_name(),
             cli_bin.display()
         )));
     }
@@ -619,7 +619,7 @@ pub async fn run_codebuddy_cli(
     let mcp_config_guard = if omit_mcp_config {
         None
     } else {
-        Some(TempMcpConfigGuard::create(peer, mcp_token)?)
+        Some(TempMcpConfigGuard::create(variant, mcp_token)?)
     };
 
     let is_batch = is_windows_batch_file(cli_bin);
@@ -676,7 +676,7 @@ pub async fn run_codebuddy_cli(
     let mut child = cmd.spawn().map_err(|e| {
         FlockError::Internal(format!(
             "failed to spawn {} CLI ({}): {e}",
-            peer.display_name(),
+            variant.display_name(),
             program.display()
         ))
     })?;
@@ -691,7 +691,7 @@ pub async fn run_codebuddy_cli(
     }
 
     let stdout = child.stdout.take().ok_or_else(|| {
-        FlockError::Internal(format!("{} stdout pipe unavailable", peer.display_name()))
+        FlockError::Internal(format!("{} stdout pipe unavailable", variant.display_name()))
     })?;
     let stderr = child.stderr.take();
 
@@ -714,7 +714,7 @@ pub async fn run_codebuddy_cli(
     });
 
     let mut parser = CodeBuddyStreamParser::new(
-        peer.peer_id(),
+        variant.peer_id(),
         initial_session_id,
         room_id.clone(),
         message_id.clone(),
@@ -755,7 +755,7 @@ pub async fn run_codebuddy_cli(
             stderr_task.abort();
             return Err(FlockError::Internal(format!(
                 "{} process wait error: {e}",
-                peer.display_name()
+                variant.display_name()
             )));
         }
         Err(_) => {
@@ -763,7 +763,7 @@ pub async fn run_codebuddy_cli(
             stderr_task.abort();
             return Err(FlockError::Internal(format!(
                 "{} CLI timed out after {}s",
-                peer.display_name(),
+                variant.display_name(),
                 timeout.as_secs()
             )));
         }
@@ -795,7 +795,7 @@ pub async fn run_codebuddy_cli(
         .unwrap_or_else(|| format!("exit status {status}"));
         return Err(FlockError::Internal(format!(
             "{} CLI failed: {detail}",
-            peer.display_name()
+            variant.display_name()
         )));
     }
 
@@ -808,10 +808,10 @@ pub async fn run_codebuddy_cli(
             effective_sid,
             codebuddy_home,
         )
-        .unwrap_or_else(|| format!("{} CLI reported stream error", peer.display_name()));
+        .unwrap_or_else(|| format!("{} CLI reported stream error", variant.display_name()));
         return Err(FlockError::Internal(format!(
             "{} CLI failed: {detail}",
-            peer.display_name()
+            variant.display_name()
         )));
     }
 
@@ -822,7 +822,7 @@ pub async fn run_codebuddy_cli(
         } else {
             if !emitted_any_delta && let Some(tx) = ui_tx {
                 let _ = tx.send(WsUiEvent::StreamDelta(StreamDeltaPayload {
-                    peer_id: peer.peer_id().to_string(),
+                    peer_id: variant.peer_id().to_string(),
                     session_id: initial_session_id.to_string(),
                     room_id,
                     message_id,

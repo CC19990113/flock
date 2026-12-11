@@ -1,13 +1,13 @@
 //! [`CodeBuddyAssetProvider`] implementing [`flock_assets::HarnessAssetProvider`]
-//! across all 4 CodeBuddy peers (`codebuddy_cn`, `codebuddy_cn_cli`, `codebuddy`, `codebuddy_cli`).
+//! across both unified CodeBuddy peers (`codebuddy_cn`, `codebuddy`).
 //!
 //! Zero-Interference & Deduplication guarantees:
-//! - All 4 peers share `<codebuddy_home>/mcp.json` (`McpConfigFormat::JsonMcpServers`,
+//! - Both peers share `<codebuddy_home>/mcp.json` (`McpConfigFormat::JsonMcpServers`,
 //!   `root_key = "mcpServers"`, `takeover_supported: true`) and `<codebuddy_home>/skills`
 //!   (`takeover_supported: true`), validated against `layout.is_forbidden_path`.
 //! - `AssetPaths::mcp_scan_targets()` and `AssetPaths::skill_scan_targets()` deduplicate by
-//!   canonical path so registering all 4 peers suppresses `external:codebuddy` without producing
-//!   duplicate false conflicts across the 4 peers.
+//!   canonical path so registering both peers suppresses `external:codebuddy` without producing
+//!   duplicate false conflicts across the 2 peers.
 //! - `flock-assets` and [`discover_valid_skill_dirs`] skip hidden dot-prefixed dirs and dirs
 //!   lacking `SKILL.md`.
 //! - Host-bound / unsupported MCP filter excludes `codebuddy.app/contents/`,
@@ -15,7 +15,7 @@
 //!   path references (`./`, `../`, `.\`, `..\`), OAuth/auth-provider entries without explicit
 //!   `Authorization` headers, and non-`stdio`/non-`http` transports.
 
-use crate::layout::{CodeBuddyLayout, CodeBuddyPeer};
+use crate::layout::{CodeBuddyLayout, CodeBuddyVariant};
 use flock_assets::paths::McpConfigFormat;
 use flock_assets::{AssetPaths, HarnessAssetProvider, McpScanTarget, McpTransport, SkillScanTarget};
 use flock_core::{FlockError, Result};
@@ -26,38 +26,28 @@ use std::path::{Path, PathBuf};
 /// Parameterized CodeBuddy asset discovery & host-bound filtering provider for `flock-assets`.
 #[derive(Debug, Clone)]
 pub struct CodeBuddyAssetProvider {
-    peer: CodeBuddyPeer,
+    variant: CodeBuddyVariant,
     layout: Option<CodeBuddyLayout>,
 }
 
 impl CodeBuddyAssetProvider {
-    pub const fn new(peer: CodeBuddyPeer) -> Self {
-        Self { peer, layout: None }
+    pub const fn new(variant: CodeBuddyVariant) -> Self {
+        Self {
+            variant,
+            layout: None,
+        }
     }
 
     pub const fn cn() -> Self {
-        Self::new(CodeBuddyPeer::CodeBuddyCn)
-    }
-
-    pub const fn cn_cli() -> Self {
-        Self::new(CodeBuddyPeer::CodeBuddyCnCli)
+        Self::new(CodeBuddyVariant::Cn)
     }
 
     pub const fn international() -> Self {
-        Self::new(CodeBuddyPeer::CodeBuddy)
+        Self::new(CodeBuddyVariant::International)
     }
 
-    pub const fn international_cli() -> Self {
-        Self::new(CodeBuddyPeer::CodeBuddyCli)
-    }
-
-    pub const fn all() -> [Self; 4] {
-        [
-            Self::cn(),
-            Self::cn_cli(),
-            Self::international(),
-            Self::international_cli(),
-        ]
+    pub const fn all() -> [Self; 2] {
+        [Self::cn(), Self::international()]
     }
 
     pub fn with_layout(mut self, layout: CodeBuddyLayout) -> Self {
@@ -65,7 +55,7 @@ impl CodeBuddyAssetProvider {
         self
     }
 
-    /// Registers all 4 CodeBuddy peer providers on `paths` so `mcp scan` / `skill scan`
+    /// Registers both CodeBuddy peer providers on `paths` so `mcp scan` / `skill scan`
     /// suppress `external:codebuddy` and deduplicate shared `~/.codebuddy/` targets cleanly.
     pub fn register_all(mut paths: AssetPaths) -> AssetPaths {
         for provider in Self::all() {
@@ -74,8 +64,8 @@ impl CodeBuddyAssetProvider {
         paths
     }
 
-    pub const fn peer(&self) -> CodeBuddyPeer {
-        self.peer
+    pub const fn variant(&self) -> CodeBuddyVariant {
+        self.variant
     }
 
     fn resolve_layout(&self, paths: &AssetPaths) -> CodeBuddyLayout {
@@ -87,7 +77,7 @@ impl CodeBuddyAssetProvider {
 
 impl HarnessAssetProvider for CodeBuddyAssetProvider {
     fn peer_id(&self) -> &'static str {
-        self.peer.peer_id()
+        self.variant.peer_id()
     }
 
     fn mcp_targets(&self, paths: &AssetPaths) -> Vec<McpScanTarget> {
@@ -97,12 +87,15 @@ impl HarnessAssetProvider for CodeBuddyAssetProvider {
             return Vec::new();
         }
         vec![McpScanTarget {
-            harness: self.peer.peer_id().to_string(),
+            harness: self.variant.peer_id().to_string(),
             config_path: mcp_path,
             format: McpConfigFormat::JsonMcpServers,
             root_key: "mcpServers".to_string(),
             takeover_supported: true,
-            source_note: Some(format!("{} (~/.codebuddy/mcp.json)", self.peer.display_name())),
+            source_note: Some(format!(
+                "{} (~/.codebuddy/mcp.json)",
+                self.variant.display_name()
+            )),
         }]
     }
 
@@ -113,7 +106,7 @@ impl HarnessAssetProvider for CodeBuddyAssetProvider {
             return Vec::new();
         }
         vec![SkillScanTarget {
-            harness: self.peer.peer_id().to_string(),
+            harness: self.variant.peer_id().to_string(),
             skills_dir,
             takeover_supported: true,
             source_note: None,

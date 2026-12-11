@@ -1,21 +1,21 @@
 //! Self-contained, first-class CodeBuddy (`CodeBuddy CN` + `CodeBuddy` International,
-//! Desktop App + CLI) adapter crate for Flock.
+//! dual-mode Desktop App + CLI) adapter crate for Flock.
 //!
-//! Consolidates 100% of CodeBuddy-specific logic across all 4 peers (`codebuddy_cn`,
-//! `codebuddy_cn_cli`, `codebuddy`, `codebuddy_cli`) into one parameterized engine:
+//! Consolidates 100% of CodeBuddy-specific logic across both unified peers (`codebuddy_cn`,
+//! `codebuddy`) into one parameterized engine:
 //! - [`layout`]: single source of truth for shared `~/.codebuddy/` extension layer vs
 //!   `~/.codebuddycn/` / `Application Support/CodeBuddy{, CN}` IDE shells, app/CLI discovery,
 //!   dynamic `--cli` capability probe (`CodeBuddy.app` 1.106.1 vs CN 5.0.0 vs standalone `cbc`),
 //!   `.cmd` shim unwrapping, and Zero-Interference guards
 //! - [`installer`]: [`CodeBuddyInstallerAdapter`] implementing `flock_installer::HarnessInstallerAdapter`
-//!   with shared 4-peer stash coordination across `~/.codebuddy/mcp.json` (`mcpServers.flock`)
+//!   with shared 2-peer stash coordination across `~/.codebuddy/mcp.json` (`mcpServers.flock`)
 //!   and `~/.codebuddy/settings.json` (`permissions.allow` with 9 `mcp__flock__*` tools)
 //! - [`session_log`]: unified Tencent JSONL + strictly read-only `codebuddy.db` parser shared by
 //!   SessionGraph, WorkRecord extraction, and live runtime metadata
 //! - [`sessiongraph`]: [`CodeBuddySessionScanner`] implementing `flock_sessiongraph::SessionSourceScanner`
 //!   under unified `source_id = "codebuddy"`
 //! - [`assets`]: [`CodeBuddyAssetProvider`] implementing `flock_assets::HarnessAssetProvider`
-//!   with canonical-path deduplication across the 4 peers
+//!   with canonical-path deduplication across both peers
 //! - [`cli_stream`]: Zero-Interference `buddycn --cli -- -p --output-format stream-json` /
 //!   standalone `-p` command builder, RAII `--mcp-config` guard, and NDJSON stream parser
 //! - [`runtime`]: [`CodeBuddyRuntimeAdapter`] implementing `flock_core::HarnessRuntimeAdapter`
@@ -49,11 +49,10 @@ pub use installer::{
 pub use layout::{
     CODEBUDDY_CLI_BINARY, CODEBUDDY_CLI_BINARY_ALIASES, CODEBUDDY_CN_CLI_BINARY,
     CODEBUDDY_CN_MACOS_BUNDLE_ID, CODEBUDDY_MACOS_BUNDLE_ID, CODEBUDDY_SESSIONGRAPH_DISPLAY_NAME,
-    CODEBUDDY_SESSIONGRAPH_SOURCE_ID, CodeBuddyChannel, CodeBuddyCliCapability, CodeBuddyLayout,
-    CodeBuddyPeer, CodeBuddyVariant, expand_tilde_with_home, find_binary_in_dirs,
-    is_executable_file, is_forbidden_path, is_windows_batch_file, probe_cli_capability,
-    probe_cli_capability_with_dirs, resolve_home_dir_from_env, unwrap_windows_cmd_shim,
-    validate_session_id,
+    CODEBUDDY_SESSIONGRAPH_SOURCE_ID, CodeBuddyCliCapability, CodeBuddyLayout, CodeBuddyVariant,
+    expand_tilde_with_home, find_binary_in_dirs, is_executable_file, is_forbidden_path,
+    is_windows_batch_file, probe_cli_capability, probe_cli_capability_with_dirs,
+    resolve_home_dir_from_env, unwrap_windows_cmd_shim, validate_session_id,
 };
 pub use runtime::{BusySessionGuard, CodeBuddyRuntimeAdapter};
 pub use session_log::{
