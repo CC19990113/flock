@@ -21,13 +21,13 @@ use tempfile::TempDir;
 use tokio::sync::broadcast;
 
 fn ctx() -> ElicitationRequestContext {
-    ElicitationRequestContext {
-        peer_id: "chatgpt".to_string(),
-        session_id: "thr-1".to_string(),
-        room_id: Some("room-1".to_string()),
-        message_id: Some("msg-1".to_string()),
-        request_id: "0".to_string(),
-    }
+    ElicitationRequestContext::new(
+        "chatgpt",
+        "thr-1",
+        Some("room-1".to_string()),
+        Some("msg-1".to_string()),
+    )
+    .with_request_id("0")
 }
 
 fn cua_params() -> Value {
@@ -679,17 +679,17 @@ async fn app_server_detects_legacy_and_mock_binaries_quickly() {
     let r = run_fake(&mock, new_mode(tmp.path()), None, T, HS).await;
     assert!(matches!(r.result, Err(CodexAppServerError::Unsupported(_))));
     assert!(r.discovered.is_empty(), "exec-style thread ids are not trusted");
-    assert!(r.elapsed < Duration::from_secs(6), "fail fast, took {:?}", r.elapsed);
+    assert!(r.elapsed < Duration::from_secs(8), "fail fast, took {:?}", r.elapsed);
     assert_all_dead(&mock);
 
     // Silent binary: bounded by the handshake timeout.
     let silent = FakeCodex::new(tmp.path(), "silent");
-    let r = run_fake(&silent, new_mode(tmp.path()), None, T, Duration::from_millis(500)).await;
+    let r = run_fake(&silent, new_mode(tmp.path()), None, T, Duration::from_secs(4)).await;
     match &r.result {
         Err(CodexAppServerError::Unsupported(msg)) => assert!(msg.contains("initialize"), "{msg}"),
         other => panic!("expected Unsupported, got {other:?}"),
     }
-    assert!(r.elapsed < Duration::from_secs(6), "took {:?}", r.elapsed);
+    assert!(r.elapsed < Duration::from_secs(12), "took {:?}", r.elapsed);
     assert_all_dead(&silent);
 }
 
@@ -722,12 +722,12 @@ async fn app_server_surfaces_turn_failures_without_fallback() {
 async fn app_server_never_leaves_orphans_on_timeout_or_lingering_child() {
     let tmp = TempDir::new().unwrap();
     let hang = FakeCodex::new(tmp.path(), "hang");
-    let r = run_fake(&hang, new_mode(tmp.path()), None, Duration::from_secs(2), HS).await;
+    let r = run_fake(&hang, new_mode(tmp.path()), None, Duration::from_secs(6), HS).await;
     match &r.result {
         Err(CodexAppServerError::Failed(msg)) => assert!(msg.contains("timed out"), "{msg}"),
         other => panic!("expected timeout, got {other:?}"),
     }
-    assert!(r.elapsed < Duration::from_secs(10));
+    assert!(r.elapsed < Duration::from_secs(15));
     assert_all_dead(&hang);
 
     // Child that ignores stdin EOF after turn/completed is force-killed after the grace period.

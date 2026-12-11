@@ -13,11 +13,13 @@
 //!   active-writer `codex queue` fallback, and `--json` NDJSON stream parser
 //! - [`app_server`]: bidirectional stdio JSON-RPC `codex app-server` transport answering
 //!   server -> client requests (`mcpServer/elicitation/request` for Computer Use, approvals)
+//! - [`elicitation`]: MCP elicitation parser + Flock `ElicitationPolicy` evaluator
 //! - [`runtime`]: [`CodexRuntimeAdapter`] implementing `flock_core::HarnessRuntimeAdapter`
 
 pub mod app_server;
 pub mod assets;
 pub mod cli_stream;
+pub mod elicitation;
 pub mod installer;
 pub mod layout;
 pub mod runtime;
@@ -28,7 +30,8 @@ pub use app_server::{
     APP_SERVER_SHUTDOWN_GRACE, AppServerEventMapper, COMPUTER_USE_CONNECTOR_ID,
     CodexAppServerError, CodexAppServerRequest, DEFAULT_APP_SERVER_HANDSHAKE_TIMEOUT,
     DefaultElicitationHandler, ElicitationHandler, ElicitationRequestContext,
-    ElicitationResolution, METHOD_MCP_ELICITATION_REQUEST, ServerRequestReply,
+    ElicitationResolution, METHOD_MCP_ELICITATION_REQUEST, PolicyElicitationHandler,
+    ServerRequestReply,
     build_app_server_args, build_initialize_params, build_thread_request, build_turn_start_params,
     elicitation_accept_session_result, elicitation_connector_id, elicitation_decline_result,
     is_computer_use_elicitation, resolve_server_request, run_codex_app_server,
@@ -38,6 +41,10 @@ pub use cli_stream::{
     CodexCliMode, CodexCliRunOutcome, CodexStreamParser, CodexStreamSummary,
     DEFAULT_CODEX_CLI_TIMEOUT, DEFAULT_CODEX_QUEUE_TIMEOUT, build_codex_args,
     build_codex_queue_args, is_codex_active_writer_conflict, run_codex_cli,
+};
+pub use elicitation::{
+    ElicitationAction, ElicitationDecision, ParsedElicitationRequest, evaluate_elicitation,
+    evaluate_parsed_elicitation, parse_elicitation_request,
 };
 pub use installer::{CodexAdapterStash, CodexInstallerAdapter, classify_codex_processes};
 pub use layout::{

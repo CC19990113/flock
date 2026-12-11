@@ -286,6 +286,60 @@ async fn runtime_queues_when_app_server_resume_hits_active_writer() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn runtime_applies_peer_elicitation_policy_from_permissions() {
+    use flock_core::ElicitationPolicy;
+
+    // DenyAll: even Computer Use is declined and surfaced as ApprovalBlocked.
+    let e = env();
+    let fake = FakeCodex::new(&e.home, "elicit-cua");
+    let (tx, mut rx) = tokio::sync::broadcast::channel::<WsUiEvent>(256);
+    let rt = runtime(&e, &fake, tx);
+    let mut req = new_req("room-h", &e.home);
+    req.peer.permissions.elicitation_policy = ElicitationPolicy::DenyAll;
+    let out = rt.dispatch(req).await.unwrap();
+    assert!(out.delivered);
+    assert_eq!(
+        fake.entry("elicitation-response").unwrap()["result"],
+        serde_json::json!({ "action": "decline" })
+    );
+    let mut blocked = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        if let WsUiEvent::ApprovalBlocked(b) = ev {
+            blocked.push(b);
+        }
+    }
+    assert!(
+        blocked
+            .iter()
+            .any(|b| b.reason.contains("deny_all") && b.request_id.as_deref() == Some("0")),
+        "{blocked:?}"
+    );
+
+    // ApproveAll: a non-CUA connector is accepted for the session.
+    let fake2 = FakeCodex::new(&e.home, "elicit-other");
+    let (tx2, _rx2) = tokio::sync::broadcast::channel::<WsUiEvent>(256);
+    let rt2 = runtime(&e, &fake2, tx2);
+    let mut req2 = new_req("room-i", &e.home);
+    req2.peer.permissions.elicitation_policy = ElicitationPolicy::ApproveAll;
+    rt2.dispatch(req2).await.unwrap();
+    assert_eq!(
+        fake2.entry("elicitation-response").unwrap()["result"],
+        serde_json::json!({ "action": "accept", "content": {}, "_meta": { "persist": "session" } })
+    );
+
+    // Default (ApproveComputerUse): non-CUA connector declined.
+    let fake3 = FakeCodex::new(&e.home.join("default-policy"), "elicit-other");
+    let (tx3, _rx3) = tokio::sync::broadcast::channel::<WsUiEvent>(256);
+    let rt3 = runtime(&e, &fake3, tx3);
+    rt3.dispatch(new_req("room-j", &e.home)).await.unwrap();
+    assert_eq!(
+        fake3.entry("elicitation-response").unwrap()["result"]["action"],
+        "decline"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn runtime_uses_per_peer_elicitation_handler_factory() {
     let e = env();
     let fake = FakeCodex::new(&e.home, "elicit-cua");
@@ -303,7 +357,7 @@ async fn runtime_uses_per_peer_elicitation_handler_factory() {
                     session_id: c.session_id.clone(),
                     room_id: c.room_id.clone(),
                     reason: "deny_all policy".to_string(),
-                    request_id: Some(c.request_id.clone()),
+                    request_id: c.request_id.clone(),
                 }),
             });
         deny_all

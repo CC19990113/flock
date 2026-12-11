@@ -1,7 +1,4 @@
-#[path = "../src/elicitation.rs"]
-mod elicitation;
-
-use elicitation::{
+use flock_adapter_codex::elicitation::{
     COMPUTER_USE_CONNECTOR_ID, ElicitationAction, ElicitationRequestContext,
     MCP_ELICITATION_REQUEST_METHOD, evaluate_elicitation, evaluate_parsed_elicitation,
     is_computer_use_connector, is_computer_use_server_name, parse_elicitation_request,

@@ -21,9 +21,11 @@ use crate::cli_stream::{
     CodexCliMode, CodexCliRunOutcome, extract_any_text, first_non_empty_excerpt,
     is_codex_active_writer_conflict, is_nonfatal_codex_config_warning, spawn_bounded_stderr_drain,
 };
+use crate::elicitation::{ElicitationDecision, evaluate_elicitation, parse_elicitation_request};
 use crate::layout::{is_windows_batch_file, unwrap_windows_cmd_shim};
 use flock_core::{
-    ApprovalBlockedPayload, FlockError, StreamDeltaKind, StreamDeltaPayload, WsUiEvent,
+    ApprovalBlockedPayload, ElicitationPolicy, FlockError, StreamDeltaKind, StreamDeltaPayload,
+    WsUiEvent,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -43,11 +45,11 @@ pub const DEFAULT_APP_SERVER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2
 /// Grace period between closing the child's stdin and force-killing `codex app-server`.
 pub const APP_SERVER_SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 
-/// Canonical connector / MCP server identifier used by Codex Computer Use (`cua_repl`).
-pub const COMPUTER_USE_CONNECTOR_ID: &str = "computer-use";
+/// Canonical connector identifier used by Codex Computer Use (`_meta.connector_id`).
+pub use crate::elicitation::COMPUTER_USE_CONNECTOR_ID;
 
 /// JSON-RPC method of MCP elicitation server -> client requests.
-pub const METHOD_MCP_ELICITATION_REQUEST: &str = "mcpServer/elicitation/request";
+pub const METHOD_MCP_ELICITATION_REQUEST: &str = crate::elicitation::MCP_ELICITATION_REQUEST_METHOD;
 
 const INITIALIZE_ID: i64 = 1;
 const THREAD_ID: i64 = 2;
@@ -123,17 +125,8 @@ fn rpc_error(id: &Value, code: i64, message: String) -> Value {
 // Elicitation hook
 // ============================================================================
 
-/// Context for resolving one `mcpServer/elicitation/request`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ElicitationRequestContext {
-    pub peer_id: String,
-    /// Codex thread id (or the dispatch session key if not yet discovered).
-    pub session_id: String,
-    pub room_id: Option<String>,
-    pub message_id: Option<String>,
-    /// JSON-RPC request id rendered as a string.
-    pub request_id: String,
-}
+/// Context for resolving one `mcpServer/elicitation/request` (shared with [`crate::elicitation`]).
+pub use crate::elicitation::ElicitationRequestContext;
 
 /// Decision for one elicitation request.
 #[derive(Debug, Clone)]
@@ -147,9 +140,19 @@ pub struct ElicitationResolution {
     pub blocked: Option<ApprovalBlockedPayload>,
 }
 
-/// Pluggable policy for answering MCP elicitation requests (e.g. Flock's per-peer
-/// `elicitation_policy`). Closures `Fn(&Value, &ElicitationRequestContext) -> ElicitationResolution`
-/// implement this trait automatically.
+impl From<ElicitationDecision> for ElicitationResolution {
+    fn from(d: ElicitationDecision) -> Self {
+        Self {
+            result: d.rpc_result,
+            audit: Some(d.status_delta),
+            blocked: d.approval_blocked,
+        }
+    }
+}
+
+/// Pluggable policy for answering MCP elicitation requests. Closures
+/// `Fn(&Value, &ElicitationRequestContext) -> ElicitationResolution` implement this trait
+/// automatically; [`PolicyElicitationHandler`] applies a peer's [`ElicitationPolicy`].
 pub trait ElicitationHandler: Send + Sync {
     fn resolve(&self, params: &Value, ctx: &ElicitationRequestContext) -> ElicitationResolution;
 }
@@ -163,53 +166,33 @@ where
     }
 }
 
-/// Built-in default: auto-accept Computer Use (`computer-use`) elicitations for the session,
-/// decline everything else (emitting an `ApprovalBlocked` event).
+/// Applies Flock's per-peer [`ElicitationPolicy`] (`peer.permissions.elicitation_policy`) via
+/// [`crate::elicitation::evaluate_elicitation`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PolicyElicitationHandler {
+    pub policy: ElicitationPolicy,
+}
+
+impl PolicyElicitationHandler {
+    pub fn new(policy: ElicitationPolicy) -> Self {
+        Self { policy }
+    }
+}
+
+impl ElicitationHandler for PolicyElicitationHandler {
+    fn resolve(&self, params: &Value, ctx: &ElicitationRequestContext) -> ElicitationResolution {
+        evaluate_elicitation(self.policy, params, ctx).into()
+    }
+}
+
+/// Built-in default ([`ElicitationPolicy::ApproveComputerUse`]): auto-accept Computer Use
+/// (`computer-use` / `cua_repl`) for the session, decline everything else with `ApprovalBlocked`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DefaultElicitationHandler;
 
 impl ElicitationHandler for DefaultElicitationHandler {
     fn resolve(&self, params: &Value, ctx: &ElicitationRequestContext) -> ElicitationResolution {
-        let connector = elicitation_connector_id(params).unwrap_or_else(|| "unknown".to_string());
-        let message = params
-            .get("message")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("");
-        if is_computer_use_elicitation(params) {
-            let text = if message.is_empty() {
-                format!("Auto-approved MCP elicitation from `{connector}` for this session")
-            } else {
-                format!(
-                    "Auto-approved MCP elicitation from `{connector}` for this session: {message}"
-                )
-            };
-            ElicitationResolution {
-                result: elicitation_accept_session_result(),
-                audit: Some(status_delta(ctx, text, None)),
-                blocked: None,
-            }
-        } else {
-            let reason = if message.is_empty() {
-                format!("Declined MCP elicitation from `{connector}` (not an approved connector)")
-            } else {
-                format!(
-                    "Declined MCP elicitation from `{connector}` (not an approved connector): {message}"
-                )
-            };
-            ElicitationResolution {
-                result: elicitation_decline_result(),
-                audit: Some(status_delta(ctx, reason.clone(), Some(true))),
-                blocked: Some(ApprovalBlockedPayload {
-                    peer_id: ctx.peer_id.clone(),
-                    session_id: ctx.session_id.clone(),
-                    room_id: ctx.room_id.clone(),
-                    reason,
-                    request_id: Some(ctx.request_id.clone()),
-                }),
-            }
-        }
+        PolicyElicitationHandler::new(ElicitationPolicy::ApproveComputerUse).resolve(params, ctx)
     }
 }
 
@@ -223,52 +206,17 @@ pub fn elicitation_decline_result() -> Value {
     json!({ "action": "decline" })
 }
 
-/// Ordered connector-id candidates: `_meta.connector_id` family first (Codex Computer Use puts
-/// `"connector_id":"computer-use"` there), then top-level connector ids, then `serverName`
-/// (e.g. `cua_repl`).
-fn elicitation_connector_candidates(params: &Value) -> Vec<String> {
-    const CONNECTOR_KEYS: [&str; 4] =
-        ["connector_id", "connectorId", "app_connector_id", "appConnectorId"];
-    const SERVER_KEYS: [&str; 2] = ["serverName", "server_name"];
-    let mut out = Vec::new();
-    let mut scan = |obj: Option<&Value>, keys: &[&str]| {
-        let Some(obj) = obj else { return };
-        for key in keys {
-            if let Some(s) = obj.get(*key).and_then(Value::as_str) {
-                let t = s.trim();
-                if !t.is_empty() {
-                    out.push(t.to_string());
-                }
-            }
-        }
-    };
-    scan(params.get("_meta"), &CONNECTOR_KEYS);
-    scan(Some(params), &CONNECTOR_KEYS);
-    scan(Some(params), &SERVER_KEYS);
-    scan(params.get("_meta"), &SERVER_KEYS);
-    out
-}
-
-/// Best-effort connector / MCP server id of an elicitation request (`connector_id` in `_meta`
+/// Best-effort connector / MCP server id of an elicitation request (`_meta.connector_id`
 /// first, then `serverName`).
 pub fn elicitation_connector_id(params: &Value) -> Option<String> {
-    elicitation_connector_candidates(params).into_iter().next()
-}
-
-fn is_computer_use_alias(raw: &str) -> bool {
-    let norm = raw.trim().to_ascii_lowercase().replace(['_', ' '], "-");
-    matches!(
-        norm.as_str(),
-        "computer-use" | "unified-computer-use" | "cua-repl"
-    )
+    let parsed = parse_elicitation_request(params);
+    parsed.connector_id.or(parsed.server_name)
 }
 
 /// Returns `true` when the elicitation originates from Codex Computer Use (`_meta.connector_id`
 /// `computer-use` / `unified-computer-use`, or MCP server `cua_repl`).
 pub fn is_computer_use_elicitation(params: &Value) -> bool {
-    elicitation_connector_candidates(params)
-        .iter()
-        .any(|c| is_computer_use_alias(c))
+    parse_elicitation_request(params).is_computer_use()
 }
 
 fn status_delta(
@@ -324,7 +272,7 @@ pub fn resolve_server_request(
                 session_id: ctx.session_id.clone(),
                 room_id: ctx.room_id.clone(),
                 reason,
-                request_id: Some(ctx.request_id.clone()),
+                request_id: ctx.request_id.clone(),
             }),
         ]
     };
@@ -1048,8 +996,15 @@ pub async fn run_codex_app_server(
     )
     .await;
 
-    // Always reap the child: close stdin, grace period, then kill. Never leave an orphan.
-    shutdown_child(&mut child, stdin.take()).await;
+    // Always reap the child so it never lingers as an orphan: after a finished turn close stdin
+    // and allow a short grace period (lets Codex flush its rollout); on handshake failure,
+    // timeout, or protocol error kill immediately (no reason to wait for a broken child).
+    if drive.is_ok() {
+        shutdown_child(&mut child, stdin.take()).await;
+    } else {
+        drop(stdin.take());
+        let _ = child.kill().await;
+    }
     let stderr_text = match tokio::time::timeout(Duration::from_secs(2), stderr_task).await {
         Ok(Ok(s)) => s,
         _ => String::new(),
@@ -1217,19 +1172,20 @@ async fn drive_session(
 
         match msg {
             RpcMessage::Request { id, method, params } => {
-                let ctx = ElicitationRequestContext {
-                    peer_id: req.peer_id.to_string(),
-                    session_id: mapper.session_id().to_string(),
-                    room_id: req.room_id.clone(),
-                    message_id: req.message_id.clone(),
-                    request_id: id_to_string(&id),
-                };
+                let request_id = id_to_string(&id);
+                let ctx = ElicitationRequestContext::new(
+                    req.peer_id,
+                    mapper.session_id(),
+                    req.room_id.clone(),
+                    req.message_id.clone(),
+                )
+                .with_request_id(request_id.clone());
                 let reply =
                     resolve_server_request(&id, &method, &params, &ctx, req.elicitation_handler);
                 tracing::info!(
                     peer = %req.peer_id,
                     method = %method,
-                    request_id = %ctx.request_id,
+                    request_id = %request_id,
                     "answered codex app-server server->client request"
                 );
                 send!(reply.response);

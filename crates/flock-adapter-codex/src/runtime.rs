@@ -12,7 +12,7 @@
 
 use crate::app_server::{
     CodexAppServerError, CodexAppServerRequest, DEFAULT_APP_SERVER_HANDSHAKE_TIMEOUT,
-    DefaultElicitationHandler, ElicitationHandler, run_codex_app_server,
+    ElicitationHandler, PolicyElicitationHandler, run_codex_app_server,
 };
 use crate::cli_stream::{
     CodexCliMode, CodexCliRunOutcome, DEFAULT_CODEX_CLI_TIMEOUT, run_codex_cli,
@@ -155,8 +155,8 @@ pub enum CodexTransportMode {
     ExecOnly,
 }
 
-/// Builds the elicitation policy for a dispatch to `peer` (e.g. from
-/// `peer.permissions.elicitation_policy`). Defaults to [`DefaultElicitationHandler`].
+/// Builds the elicitation policy for a dispatch to `peer`. When unset, the adapter applies
+/// [`PolicyElicitationHandler`] with `peer.permissions.elicitation_policy`.
 pub type ElicitationHandlerFactory =
     Arc<dyn Fn(&PeerProfile) -> Arc<dyn ElicitationHandler> + Send + Sync>;
 
@@ -251,8 +251,8 @@ impl CodexRuntimeAdapter {
         self
     }
 
-    /// Installs a per-peer MCP elicitation policy factory (e.g. mapping
-    /// `peer.permissions.elicitation_policy` to a handler).
+    /// Installs a custom per-peer MCP elicitation handler factory, overriding the default
+    /// `peer.permissions.elicitation_policy` evaluation.
     pub fn with_elicitation_handler_factory(mut self, factory: ElicitationHandlerFactory) -> Self {
         self.elicitation_factory = Some(factory);
         self
@@ -760,7 +760,9 @@ impl HarnessRuntimeAdapter for CodexRuntimeAdapter {
 
         let elicitation_handler: Arc<dyn ElicitationHandler> = match self.elicitation_factory {
             Some(ref factory) => factory(&req.peer),
-            None => Arc::new(DefaultElicitationHandler),
+            None => Arc::new(PolicyElicitationHandler::new(
+                req.peer.permissions.elicitation_policy,
+            )),
         };
 
         let outcome = self
