@@ -4,6 +4,14 @@ export type HarnessKind =
   | "chatgpt"
   | "claude"
   | "grok"
+  | "workbuddy"
+  | "workbuddy_cli"
+  | "workbuddy_ai"
+  | "workbuddy_ai_cli"
+  | "codebuddy_cn"
+  | "codebuddy_cn_cli"
+  | "codebuddy"
+  | "codebuddy_cli"
   | "remote";
 
 export type PeerEndpoint =
@@ -172,7 +180,15 @@ export type HarnessTarget =
   | "dsh_desktop"
   | "chatgpt"
   | "claude"
-  | "grok";
+  | "grok"
+  | "workbuddy"
+  | "workbuddy_cli"
+  | "workbuddy_ai"
+  | "workbuddy_ai_cli"
+  | "codebuddy_cn"
+  | "codebuddy_cn_cli"
+  | "codebuddy"
+  | "codebuddy_cli";
 
 export interface HarnessDetection {
   id: string;
@@ -313,6 +329,9 @@ export type SessionGraphSource =
   | "chatgpt"
   | "claude"
   | "grok"
+  | "workbuddy"
+  | "workbuddy_ai"
+  | "codebuddy"
   | "flock_rooms";
 
 export type SessionGraphOperation =
@@ -482,6 +501,14 @@ export const ASSET_PEERS = [
   "chatgpt",
   "claude",
   "grok",
+  "workbuddy",
+  "workbuddy_cli",
+  "workbuddy_ai",
+  "workbuddy_ai_cli",
+  "codebuddy_cn",
+  "codebuddy_cn_cli",
+  "codebuddy",
+  "codebuddy_cli",
 ] as const;
 
 export type AssetPeerId = (typeof ASSET_PEERS)[number];

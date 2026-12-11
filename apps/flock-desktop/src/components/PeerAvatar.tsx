@@ -17,6 +17,14 @@ const HARNESS_MONOGRAM: Record<HarnessKind, string> = {
   chatgpt: "CG",
   claude: "CL",
   grok: "GB",
+  workbuddy: "WB",
+  workbuddy_cli: "WC",
+  workbuddy_ai: "WA",
+  workbuddy_ai_cli: "WI",
+  codebuddy_cn: "CN",
+  codebuddy_cn_cli: "CC",
+  codebuddy: "CB",
+  codebuddy_cli: "BC",
   remote: "RM",
 };
 

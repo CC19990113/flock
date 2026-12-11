@@ -41,6 +41,10 @@ const SOURCE_TONE: Record<string, string> = {
   grok: "teal",
   grok_build: "teal",
   cursor: "teal",
+  workbuddy: "purple",
+  workbuddy_ai: "blue",
+  codebuddy: "teal",
+  codebuddy_cn: "teal",
   flock_rooms: "slate",
 };
 
@@ -50,6 +54,9 @@ const SOURCES: SessionGraphSource[] = [
   "chatgpt",
   "claude",
   "grok",
+  "workbuddy",
+  "workbuddy_ai",
+  "codebuddy",
   "flock_rooms",
 ];
 
