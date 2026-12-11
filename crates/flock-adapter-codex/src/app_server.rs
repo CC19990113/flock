@@ -1074,7 +1074,9 @@ async fn drive_session(
     let mut lines = BufReader::new(stdout).lines();
 
     let fail = |phase: Phase, msg: String| -> DriveError {
-        if phase < Phase::Running {
+        // Once `turn/start` has been delivered the turn may already be running inside Codex, so
+        // anything that goes wrong from then on must never trigger a duplicate exec turn.
+        if phase < Phase::StartingTurn {
             DriveError::PreTurn(msg)
         } else {
             DriveError::MidTurn(msg)
@@ -1128,7 +1130,7 @@ async fn drive_session(
             Ok(Ok(None)) => {
                 return Err(fail(
                     phase,
-                    if phase < Phase::Running {
+                    if phase < Phase::StartingTurn {
                         String::new()
                     } else {
                         "codex app-server exited before the turn completed".to_string()

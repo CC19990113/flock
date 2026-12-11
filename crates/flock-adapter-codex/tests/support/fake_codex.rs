@@ -83,6 +83,9 @@ emit({"method": "thread/started", "params": {"thread": {"id": tid}}, "emittedAtM
 emit({"id": th["id"], "result": {"thread": {"id": tid, "sessionId": tid, "turns": []}, "model": "user-config-model", "modelProvider": "openai", "cwd": "/tmp", "approvalPolicy": "on-request", "approvalsReviewer": "user", "sandbox": {"type": "readOnly"}}})
 
 turn = recv()  # turn/start
+if SCENARIO == "crash-mid-turn":
+    sys.stderr.write("fatal: simulated crash after accepting turn/start\n")
+    sys.exit(3)
 if SCENARIO == "gate":
     while not os.path.exists(GATE):
         time.sleep(0.02)

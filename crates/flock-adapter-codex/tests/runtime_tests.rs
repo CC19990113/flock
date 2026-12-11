@@ -214,6 +214,23 @@ async fn runtime_falls_back_to_exec_for_legacy_binaries() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn runtime_never_duplicates_turn_when_app_server_dies_after_turn_start() {
+    let e = env();
+    let fake = FakeCodex::new(&e.home, "crash-mid-turn");
+    let (tx, _rx) = tokio::sync::broadcast::channel::<WsUiEvent>(64);
+    let rt = runtime(&e, &fake, tx);
+    let err = rt.dispatch(new_req("room-k", &e.home)).await.unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("exited before the turn completed"), "{msg}");
+    assert!(msg.contains("simulated crash"), "{msg}");
+    // AppServerFirst must NOT fall back to `codex exec` once turn/start was delivered.
+    assert_eq!(fake.argvs(), vec![vec!["app-server".to_string()]]);
+    assert!(rt.is_session_idle(&peer(), "thr-app-1").await.unwrap());
+    assert!(all_dead(&fake));
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn runtime_app_server_only_does_not_fall_back() {
     let e = env();
     let fake = FakeCodex::new(&e.home, "legacy");
