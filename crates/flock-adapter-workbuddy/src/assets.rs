@@ -1,21 +1,16 @@
 //! [`WorkBuddyAssetProvider`] implementing [`flock_assets::HarnessAssetProvider`]
-//! for all 4 WorkBuddy peers (`workbuddy`, `workbuddy_cli`, `workbuddy_ai`, `workbuddy_ai_cli`).
+//! for both unified dual-mode WorkBuddy peers (`workbuddy`, `workbuddy_ai`).
 //!
-//! Zero-Interference & Deduplication guarantees:
-//! - Domestic (`workbuddy`, `workbuddy_cli`) share `~/.workbuddy/{mcp.json, skills/}`;
-//!   International (`workbuddy_ai`, `workbuddy_ai_cli`) share `~/.workbuddy-ai/{mcp.json, skills/}`.
-//! - When both App and CLI providers are registered for a variant, `mcp_targets` and
-//!   `skill_targets` yield a single canonical target owned by the App peer so `mcp scan` /
-//!   `skill scan` never emit false duplicate conflicts for the same file/directory, while
-//!   `canonical_skill_dir` still returns the shared `skills/` directory for all 4 peers.
+//! Zero-Interference guarantees:
+//! - Domestic (`workbuddy`) uses `~/.workbuddy/{mcp.json, skills/}`;
+//!   International (`workbuddy_ai`) uses `~/.workbuddy-ai/{mcp.json, skills/}`.
 //! - Filters hidden dot-prefixed directories and directories lacking `SKILL.md`.
 //! - Host-bound MCP filter excludes `.app/Contents/` bundle paths, relative-path stdio
 //!   commands/args/cwd, internal `weixinpay` / `sheetagent` MCPs, and OAuth-bound entries
 //!   lacking an explicit `Authorization` header.
 
 use crate::layout::{
-    WORKBUDDY_AI_MACOS_BUNDLE_ID, WORKBUDDY_MACOS_BUNDLE_ID, WorkBuddyLayout, WorkBuddyMode,
-    WorkBuddyPeer,
+    WORKBUDDY_AI_MACOS_BUNDLE_ID, WORKBUDDY_MACOS_BUNDLE_ID, WorkBuddyLayout, WorkBuddyVariant,
 };
 use flock_assets::paths::McpConfigFormat;
 use flock_assets::{AssetPaths, HarnessAssetProvider, McpScanTarget, McpTransport, SkillScanTarget};
@@ -27,42 +22,32 @@ use std::sync::Arc;
 /// Parameterized WorkBuddy / WorkBuddy AI asset discovery & host-bound filtering provider.
 #[derive(Debug, Clone)]
 pub struct WorkBuddyAssetProvider {
-    peer: WorkBuddyPeer,
+    variant: WorkBuddyVariant,
     layout: Option<WorkBuddyLayout>,
 }
 
 impl WorkBuddyAssetProvider {
-    pub const fn new(peer: WorkBuddyPeer) -> Self {
-        Self { peer, layout: None }
+    pub const fn new(variant: WorkBuddyVariant) -> Self {
+        Self {
+            variant,
+            layout: None,
+        }
     }
 
-    pub const fn for_peer(peer: WorkBuddyPeer) -> Self {
-        Self::new(peer)
+    pub const fn for_variant(variant: WorkBuddyVariant) -> Self {
+        Self::new(variant)
     }
 
     pub const fn workbuddy() -> Self {
-        Self::new(WorkBuddyPeer::WorkBuddy)
-    }
-
-    pub const fn workbuddy_cli() -> Self {
-        Self::new(WorkBuddyPeer::WorkBuddyCli)
+        Self::new(WorkBuddyVariant::Domestic)
     }
 
     pub const fn workbuddy_ai() -> Self {
-        Self::new(WorkBuddyPeer::WorkBuddyAi)
+        Self::new(WorkBuddyVariant::International)
     }
 
-    pub const fn workbuddy_ai_cli() -> Self {
-        Self::new(WorkBuddyPeer::WorkBuddyAiCli)
-    }
-
-    pub fn all() -> [Self; 4] {
-        [
-            Self::workbuddy(),
-            Self::workbuddy_cli(),
-            Self::workbuddy_ai(),
-            Self::workbuddy_ai_cli(),
-        ]
+    pub fn all() -> [Self; 2] {
+        [Self::workbuddy(), Self::workbuddy_ai()]
     }
 
     pub fn all_arcs() -> Vec<Arc<dyn HarnessAssetProvider>> {
@@ -72,70 +57,57 @@ impl WorkBuddyAssetProvider {
             .collect()
     }
 
-    pub fn with_layout(peer: WorkBuddyPeer, layout: WorkBuddyLayout) -> Self {
+    pub fn with_layout(variant: WorkBuddyVariant, layout: WorkBuddyLayout) -> Self {
         Self {
-            peer,
+            variant,
             layout: Some(layout),
         }
     }
 
-    pub const fn peer(&self) -> WorkBuddyPeer {
-        self.peer
+    pub const fn variant(&self) -> WorkBuddyVariant {
+        self.variant
     }
 
     fn resolve_layout(&self, paths: &AssetPaths) -> WorkBuddyLayout {
         self.layout.clone().unwrap_or_else(|| {
-            WorkBuddyLayout::from_installer_paths(self.peer.variant(), &paths.installer)
+            WorkBuddyLayout::from_installer_paths(self.variant, &paths.installer)
         })
-    }
-
-    fn sibling_app_registered(&self, paths: &AssetPaths) -> bool {
-        self.peer.mode() == WorkBuddyMode::Cli
-            && paths
-                .provider_for(self.peer.sibling_app().peer_id())
-                .is_some()
     }
 }
 
 impl HarnessAssetProvider for WorkBuddyAssetProvider {
     fn peer_id(&self) -> &'static str {
-        self.peer.peer_id()
+        self.variant.peer_id()
     }
 
     fn mcp_targets(&self, paths: &AssetPaths) -> Vec<McpScanTarget> {
-        if self.sibling_app_registered(paths) {
-            return Vec::new();
-        }
         let layout = self.resolve_layout(paths);
         let mcp_path = layout.mcp_json_path();
         if layout.is_forbidden_path(&mcp_path) {
             return Vec::new();
         }
         vec![McpScanTarget {
-            harness: self.peer.peer_id().to_string(),
+            harness: self.variant.peer_id().to_string(),
             config_path: mcp_path,
             format: McpConfigFormat::JsonMcpServers,
             root_key: "mcpServers".to_string(),
             takeover_supported: true,
             source_note: Some(format!(
                 "{} (~/{}/mcp.json)",
-                self.peer.variant().display_name(),
-                self.peer.variant().home_dir_name()
+                self.variant.display_name(),
+                self.variant.home_dir_name()
             )),
         }]
     }
 
     fn skill_targets(&self, paths: &AssetPaths) -> Vec<SkillScanTarget> {
-        if self.sibling_app_registered(paths) {
-            return Vec::new();
-        }
         let layout = self.resolve_layout(paths);
         let skills_dir = layout.skills_dir();
         if layout.is_forbidden_path(&skills_dir) {
             return Vec::new();
         }
         vec![SkillScanTarget {
-            harness: self.peer.peer_id().to_string(),
+            harness: self.variant.peer_id().to_string(),
             skills_dir,
             takeover_supported: true,
             source_note: None,

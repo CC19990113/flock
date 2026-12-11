@@ -1,9 +1,9 @@
 use flock_adapter_workbuddy::{
-    TempPeerMcpConfig, WORKBUDDY_AUTH_REQUIRED_MARKER, WORKBUDDY_FLOCK_MCP_PERMISSION_ENTRIES,
+    WORKBUDDY_AUTH_REQUIRED_MARKER, WORKBUDDY_FLOCK_MCP_PERMISSION_ENTRIES,
     WorkBuddyAssetProvider, WorkBuddyCliMode, WorkBuddyInstallerAdapter, WorkBuddyLayout,
-    WorkBuddyPeer, WorkBuddyRuntimeAdapter, WorkBuddySessionScanner, WorkBuddyStreamParser,
-    WorkBuddyVariant, build_workbuddy_args, build_workbuddy_env, classify_workbuddy_processes,
-    parse_workbuddy_jsonl, scan_valid_skill_dirs, verify_json_allowlist_zero_interference,
+    WorkBuddyRuntimeAdapter, WorkBuddySessionScanner, WorkBuddyStreamParser, WorkBuddyVariant,
+    build_workbuddy_args, build_workbuddy_env, classify_workbuddy_processes, parse_workbuddy_jsonl,
+    scan_valid_skill_dirs, verify_json_allowlist_zero_interference,
 };
 use flock_assets::{
     AssetPaths, HarnessAssetProvider, McpTransport, create_or_update_skill, list_external_sources,
@@ -14,7 +14,10 @@ use flock_core::{
     HarnessKind, HarnessRuntimeAdapter, HarnessTarget, PeerPermissions, PeerProfile, RunState,
     SessionFilter, SessionStrategy, StreamDeltaKind, WsUiEvent,
 };
-use flock_installer::{HarnessInstallerAdapter, InstallerAdapterRegistry, InstallerPaths};
+use flock_installer::{
+    HarnessInstallerAdapter, InstallerAdapterRegistry, InstallerPaths,
+    stash::{load_stash, save_stash},
+};
 use flock_sessiongraph::{
     IndexRequest, SessionGraphConfig, SessionGraphEngine, SessionSourceScanner, WorkRecordRequest,
     WorkStepKind,
@@ -102,11 +105,11 @@ fn make_executable(path: &Path, content: &str) {
     }
 }
 
-fn peer_profile(peer: WorkBuddyPeer, pref: DispatchPreference) -> PeerProfile {
+fn peer_profile(variant: WorkBuddyVariant, pref: DispatchPreference) -> PeerProfile {
     PeerProfile {
-        id: peer.peer_id().to_string(),
-        display_name: peer.display_name().to_string(),
-        harness_kind: peer.harness_kind(),
+        id: variant.peer_id().to_string(),
+        display_name: variant.display_name().to_string(),
+        harness_kind: variant.harness_kind(),
         capabilities: Vec::new(),
         description: String::new(),
         endpoint: Default::default(),
@@ -120,6 +123,19 @@ fn peer_profile(peer: WorkBuddyPeer, pref: DispatchPreference) -> PeerProfile {
 
 #[test]
 fn layout_variants_launcher_snapshots_and_redlines() {
+    assert_eq!(WorkBuddyVariant::ALL.len(), 2);
+    assert_eq!(WorkBuddyVariant::Domestic.id(), "workbuddy");
+    assert_eq!(WorkBuddyVariant::Domestic.display_name(), "WorkBuddy");
+    assert_eq!(WorkBuddyVariant::Domestic.harness_kind(), HarnessKind::WorkBuddy);
+    assert_eq!(WorkBuddyVariant::International.id(), "workbuddy_ai");
+    assert_eq!(WorkBuddyVariant::International.display_name(), "WorkBuddy AI");
+    assert_eq!(WorkBuddyVariant::International.harness_kind(), HarnessKind::WorkBuddyAi);
+    for variant in WorkBuddyVariant::ALL {
+        assert!(variant.supports_gui());
+        assert!(variant.supports_cli());
+        assert_eq!(variant.cli_binary(), Some("codebuddy"));
+    }
+
     let sb = Sandbox::new();
     let dom = sb.layout(WorkBuddyVariant::Domestic);
     let intl = sb.layout(WorkBuddyVariant::International);
@@ -177,17 +193,23 @@ fn layout_variants_launcher_snapshots_and_redlines() {
 }
 
 #[test]
-fn installer_zero_interference_and_colocated_app_cli_rollback() {
+fn installer_zero_interference_legacy_stash_migration_and_rollback() {
     let sb = Sandbox::new();
 
-    for peer in WorkBuddyPeer::ALL {
-        let adapter = WorkBuddyInstallerAdapter::for_peer(peer);
-        assert_eq!(adapter.id(), peer.id());
+    let adapters = WorkBuddyInstallerAdapter::all();
+    assert_eq!(adapters.len(), 2);
+    for adapter in &adapters {
+        let desc = adapter.descriptor();
+        assert_eq!(adapter.id(), adapter.variant().id());
+        assert!(desc.supports_gui);
+        assert!(desc.supports_cli);
+        assert_eq!(desc.cli_binary, Some("codebuddy"));
         let det = adapter.detect(&sb.installer_paths).unwrap();
-        assert!(!det.installed, "must not false-positive when absent: {peer:?}");
+        assert!(!det.installed, "must not false-positive when absent: {}", desc.id);
         assert!(!det.applied);
-        assert_eq!(det.supports_gui, peer.supports_gui());
-        assert_eq!(det.supports_cli, peer.supports_cli());
+        assert!(det.supports_gui);
+        assert!(det.supports_cli);
+        assert!(!det.running_cli);
     }
 
     // Seed pre-existing Domestic mcp.json & settings.json with custom keys & order
@@ -206,20 +228,25 @@ fn installer_zero_interference_and_colocated_app_cli_rollback() {
         "// cli\n",
     );
 
-    let wb_app = WorkBuddyInstallerAdapter::workbuddy();
-    let wb_cli = WorkBuddyInstallerAdapter::workbuddy_cli();
+    let wb = WorkBuddyInstallerAdapter::workbuddy();
 
-    // Apply both co-located Domestic peers
-    let res_app = wb_app.apply(&sb.installer_paths, false, None).unwrap();
-    assert!(res_app.changed);
-    let res_cli = wb_cli.apply(&sb.installer_paths, false, None).unwrap();
-    assert!(!res_cli.changed);
+    // Apply unified Domestic peer
+    let res = wb.apply(&sb.installer_paths, false, None).unwrap();
+    assert!(res.changed);
+    let res_idem = wb.apply(&sb.installer_paths, false, None).unwrap();
+    assert!(!res_idem.changed);
 
-    // Both detect as installed + applied
-    let det_app = wb_app.detect(&sb.installer_paths).unwrap();
-    let det_cli = wb_cli.detect(&sb.installer_paths).unwrap();
-    assert!(det_app.installed && det_app.applied);
-    assert!(det_cli.installed && det_cli.applied && det_cli.running_cli);
+    // Detects as installed + applied + dual-mode running_cli
+    let det = wb.detect(&sb.installer_paths).unwrap();
+    assert!(det.installed && det.applied && det.running_cli);
+    assert!(det.supports_gui && det.supports_cli);
+
+    // mcp.json points directly to peer=workbuddy
+    let patched_mcp: serde_json::Value =
+        serde_json::from_slice(&fs::read(dom_home.join("mcp.json")).unwrap()).unwrap();
+    let flock_url = patched_mcp["mcpServers"]["flock"]["url"].as_str().unwrap();
+    assert!(flock_url.contains("peer=workbuddy"));
+    assert!(!flock_url.contains("peer=workbuddy_cli"));
 
     // Verify settings.json preserved all non-flock fields + user allowlist entry
     let patched_settings: serde_json::Value =
@@ -236,22 +263,71 @@ fn installer_zero_interference_and_colocated_app_cli_rollback() {
         assert!(allow.iter().any(|v| v.as_str() == Some(*entry)));
     }
 
-    // Doctor passes for both
-    assert!(wb_app.doctor(&sb.installer_paths).unwrap().iter().all(|c| c.ok));
-    assert!(wb_cli.doctor(&sb.installer_paths).unwrap().iter().all(|c| c.ok));
+    // Doctor passes
+    assert!(wb.doctor(&sb.installer_paths).unwrap().iter().all(|c| c.ok));
 
-    // Roll back ONLY `workbuddy` while `workbuddy_cli` remains applied -> config files stay intact!
-    let rb_app = wb_app.rollback(&sb.installer_paths, false, None).unwrap();
-    assert!(rb_app.changed);
-    assert!(rb_app.message.contains("workbuddy_cli"));
-    assert!(wb_cli.detect(&sb.installer_paths).unwrap().applied);
+    // Simulate legacy stash with `applied_peers: ["workbuddy", "workbuddy_cli"]` -> re-apply
+    // cleanly migrates it without `applied_peers`, and rollback restores exact pre-Flock bytes.
+    let mut stash = load_stash(&sb.installer_paths).unwrap();
+    let cur_entry = stash.adapters.get("workbuddy").unwrap().clone();
+    let mut legacy_obj = cur_entry.as_object().unwrap().clone();
+    legacy_obj.insert(
+        "applied_peers".to_string(),
+        json!(["workbuddy", "workbuddy_cli"]),
+    );
+    stash
+        .adapters
+        .insert("workbuddy".to_string(), serde_json::Value::Object(legacy_obj));
+    save_stash(&sb.installer_paths, &stash).unwrap();
 
-    // Roll back the LAST peer (`workbuddy_cli`) -> exact pre-Flock bytes restored!
-    let rb_cli = wb_cli.rollback(&sb.installer_paths, false, None).unwrap();
-    assert!(rb_cli.changed);
+    let res_mig = wb.apply(&sb.installer_paths, false, None).unwrap();
+    assert!(!res_mig.changed);
+    let migrated_stash = load_stash(&sb.installer_paths).unwrap();
+    assert!(
+        migrated_stash.adapters["workbuddy"]
+            .get("applied_peers")
+            .is_none(),
+        "re-apply must strip legacy applied_peers field"
+    );
+
+    let rb = wb.rollback(&sb.installer_paths, false, None).unwrap();
+    assert!(rb.changed);
     assert_eq!(fs::read(dom_home.join("mcp.json")).unwrap(), orig_mcp);
     assert_eq!(fs::read(dom_home.join("settings.json")).unwrap(), orig_settings);
-    assert!(!wb_cli.detect(&sb.installer_paths).unwrap().applied);
+    assert!(!wb.detect(&sb.installer_paths).unwrap().applied);
+
+    // Legacy `workbuddy_cli` stash key + stale `peer=workbuddy_cli` URL is flagged as url_drift
+    // and cleanly migrated on apply/rollback.
+    fs::write(
+        dom_home.join("mcp.json"),
+        serde_json::to_vec_pretty(&json!({
+            "mcpServers": {
+                "flock": { "type": "http", "url": "http://127.0.0.1:47200/mcp?peer=workbuddy_cli&token=old" }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut legacy_cli_stash = load_stash(&sb.installer_paths).unwrap();
+    legacy_cli_stash.adapters.insert(
+        "workbuddy_cli".to_string(),
+        json!({
+            "applied_at": 1,
+            "mcp_json": { "path": dom_home.join("mcp.json").display().to_string(), "existed_before": true, "parent_existed_before": true },
+            "settings_json": { "path": dom_home.join("settings.json").display().to_string(), "existed_before": true, "parent_existed_before": true }
+        }),
+    );
+    save_stash(&sb.installer_paths, &legacy_cli_stash).unwrap();
+
+    let det_legacy = wb.detect(&sb.installer_paths).unwrap();
+    assert!(!det_legacy.applied);
+    assert!(det_legacy.details.contains("url_drift=true"));
+
+    wb.apply(&sb.installer_paths, false, None).unwrap();
+    let after_mig = load_stash(&sb.installer_paths).unwrap();
+    assert!(!after_mig.adapters.contains_key("workbuddy_cli"));
+    assert!(after_mig.adapters.contains_key("workbuddy"));
+    assert!(wb.detect(&sb.installer_paths).unwrap().applied);
 }
 
 #[test]
@@ -288,20 +364,70 @@ fn registry_apply_all_and_rollback_all_international_from_scratch() {
 }
 
 #[test]
-fn process_classification_separates_domestic_and_international() {
-    let procs = vec![
+fn process_classification_separates_variants_helpers_sidecars_and_cli() {
+    // 1. Electron GUI main + helpers + --serve / --prewarm sidecars classify as (true, false)
+    let gui_sidecar_procs = vec![
         "/Applications/WorkBuddy.app/Contents/MacOS/Electron --flag".to_string(),
-        "/Applications/WorkBuddy.app/Contents/MacOS/Electron /Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/cli/bin/codebuddy -p".to_string(),
-        "/Applications/WorkBuddy AI.app/Contents/Frameworks/WorkBuddy AI Helper.app/Contents/MacOS/WorkBuddy AI Helper".to_string(),
+        "/Applications/WorkBuddy.app/Contents/Frameworks/WorkBuddy Helper.app/Contents/MacOS/WorkBuddy Helper --type=renderer".to_string(),
+        "/Applications/WorkBuddy.app/Contents/MacOS/Electron /Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/cli/bin/codebuddy --serve --port 9123".to_string(),
+        "/Applications/WorkBuddy.app/Contents/MacOS/Electron /Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/cli/bin/codebuddy --prewarm".to_string(),
     ];
-
     assert_eq!(
-        classify_workbuddy_processes(WorkBuddyVariant::Domestic, &procs),
-        (true, true)
+        classify_workbuddy_processes(WorkBuddyVariant::Domestic, &gui_sidecar_procs),
+        (true, false)
     );
     assert_eq!(
-        classify_workbuddy_processes(WorkBuddyVariant::International, &procs),
+        classify_workbuddy_processes(WorkBuddyVariant::International, &gui_sidecar_procs),
         (false, false)
+    );
+
+    // Helper / --serve / --prewarm alone still classify as GUI only, never CLI
+    for single in &gui_sidecar_procs[1..] {
+        assert_eq!(
+            classify_workbuddy_processes(WorkBuddyVariant::Domestic, std::slice::from_ref(single)),
+            (true, false),
+            "expected (true, false) for {single}"
+        );
+    }
+
+    // 2. Standalone -p (even if prompt mentions --serve) and interactive CLI classify as (false, true)
+    let cli_only_procs = vec![
+        "/Applications/WorkBuddy.app/Contents/MacOS/Electron /Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/cli/bin/codebuddy -p check --serve".to_string(),
+    ];
+    assert_eq!(
+        classify_workbuddy_processes(WorkBuddyVariant::Domestic, &cli_only_procs),
+        (false, true)
+    );
+    let interactive_cli = vec![
+        "/Applications/WorkBuddy.app/Contents/MacOS/Electron /Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/cli/bin/codebuddy".to_string(),
+    ];
+    assert_eq!(
+        classify_workbuddy_processes(WorkBuddyVariant::Domestic, &interactive_cli),
+        (false, true)
+    );
+
+    // 3. International helpers/sidecars stay isolated from Domestic
+    let intl_procs = vec![
+        "/Applications/WorkBuddy AI.app/Contents/Frameworks/WorkBuddy AI Helper.app/Contents/MacOS/WorkBuddy AI Helper".to_string(),
+        "/Applications/WorkBuddy AI.app/Contents/MacOS/Electron /Applications/WorkBuddy AI.app/Contents/Resources/app.asar.unpacked/cli/bin/codebuddy --serve".to_string(),
+    ];
+    assert_eq!(
+        classify_workbuddy_processes(WorkBuddyVariant::Domestic, &intl_procs),
+        (false, false)
+    );
+    assert_eq!(
+        classify_workbuddy_processes(WorkBuddyVariant::International, &intl_procs),
+        (true, false)
+    );
+
+    // 4. Simultaneous GUI + standalone CLI yields (true, true)
+    let both = vec![
+        gui_sidecar_procs[0].clone(),
+        cli_only_procs[0].clone(),
+    ];
+    assert_eq!(
+        classify_workbuddy_processes(WorkBuddyVariant::Domestic, &both),
+        (true, true)
     );
 }
 
@@ -517,11 +643,15 @@ fn assets_deduplication_skill_filters_and_host_bound_mcp() {
     );
 
     let mut paths = sb.asset_paths();
-    for provider in WorkBuddyAssetProvider::all_arcs() {
+    let providers = WorkBuddyAssetProvider::all_arcs();
+    assert_eq!(providers.len(), 2);
+    assert_eq!(providers[0].peer_id(), "workbuddy");
+    assert_eq!(providers[1].peer_id(), "workbuddy_ai");
+    for provider in providers {
         paths.register_provider(provider);
     }
 
-    // External probes suppressed and co-located peers deduplicated to 1 target per file
+    // External probes suppressed and 2 canonical targets yielded (workbuddy + workbuddy_ai)
     let ext = list_external_sources(&paths).unwrap();
     assert!(!ext.iter().any(|s| s.id == "external:workbuddy"));
     assert!(!ext.iter().any(|s| s.id == "external:workbuddy-ai"));
@@ -559,16 +689,16 @@ fn assets_deduplication_skill_filters_and_host_bound_mcp() {
     assert!(!scanned_skills[0].has_conflict);
     assert_eq!(scanned_skills[0].instances.len(), 1);
 
-    // Enabling workbuddy_cli (while workbuddy is disabled) still links into shared ~/.workbuddy/skills/
+    // Enabling `workbuddy` links into ~/.workbuddy/skills/ without touching ~/.workbuddy-ai/
     create_or_update_skill(
         &paths,
-        "shared-cli-skill",
-        "---\nname: shared-cli-skill\ndescription: Shared\n---\n# Shared\n",
-        BTreeSet::from(["workbuddy_cli".to_string()]),
+        "shared-wb-skill",
+        "---\nname: shared-wb-skill\ndescription: Shared\n---\n# Shared\n",
+        BTreeSet::from(["workbuddy".to_string()]),
     )
     .unwrap();
-    assert!(dom_home.join("skills/shared-cli-skill").exists());
-    assert!(!intl_home.join("skills/shared-cli-skill").exists());
+    assert!(dom_home.join("skills/shared-wb-skill").exists());
+    assert!(!intl_home.join("skills/shared-wb-skill").exists());
 
     // Direct provider host-bound checks
     let provider = WorkBuddyAssetProvider::workbuddy();
@@ -600,7 +730,7 @@ fn assets_deduplication_skill_filters_and_host_bound_mcp() {
 }
 
 #[test]
-fn cli_stream_args_env_raii_mcp_config_and_ndjson_parser() {
+fn cli_stream_args_env_and_ndjson_parser() {
     let sb = Sandbox::new();
     let dom = sb.layout(WorkBuddyVariant::Domestic);
     let snap_dir = dom.product_snapshots_dir();
@@ -626,39 +756,23 @@ fn cli_stream_args_env_raii_mcp_config_and_ndjson_parser() {
         Some(snap.to_string_lossy().as_ref())
     );
 
-    let temp_cfg_path: PathBuf;
-    {
-        let cfg = TempPeerMcpConfig::create("127.0.0.1:47200", "workbuddy_cli", Some("tok-123"))
-            .unwrap();
-        temp_cfg_path = cfg.path().to_path_buf();
-        assert!(temp_cfg_path.is_file());
-        let parsed: serde_json::Value =
-            serde_json::from_slice(&fs::read(&temp_cfg_path).unwrap()).unwrap();
-        assert_eq!(
-            parsed["mcpServers"]["flock"]["url"],
-            json!("http://127.0.0.1:47200/mcp?peer=workbuddy_cli&token=tok-123")
-        );
+    let args = build_workbuddy_args(
+        &WorkBuddyCliMode::Resume {
+            session_id: "wb-1".to_string(),
+            cwd: Some("/tmp/ws".to_string()),
+        },
+        "hello",
+    );
+    assert!(args.windows(2).any(|w| w == ["--output-format", "stream-json"]));
+    assert!(args.windows(2).any(|w| w == ["--resume", "wb-1"]));
+    assert!(args.windows(2).any(|w| w == ["--add-dir", "/tmp/ws"]));
+    assert!(
+        !args.iter().any(|a| a == "--mcp-config"),
+        "built-in CLI must share mcp.json directly via CODEBUDDY_CONFIG_DIR without --mcp-config"
+    );
+    assert!(!args.iter().any(|a| a == "--model" || a == "--provider"));
 
-        let args = build_workbuddy_args(
-            &WorkBuddyCliMode::Resume {
-                session_id: "wb-1".to_string(),
-                cwd: Some("/tmp/ws".to_string()),
-            },
-            cfg.path(),
-            "hello",
-        );
-        assert!(args.windows(2).any(|w| w == ["--output-format", "stream-json"]));
-        assert!(args.windows(2).any(|w| w == ["--resume", "wb-1"]));
-        assert!(args.windows(2).any(|w| w == ["--add-dir", "/tmp/ws"]));
-        assert!(
-            args.windows(2)
-                .any(|w| w[0] == "--mcp-config" && w[1] == temp_cfg_path.to_string_lossy())
-        );
-        assert!(!args.iter().any(|a| a == "--model" || a == "--provider"));
-    }
-    assert!(!temp_cfg_path.exists(), "RAII TempPeerMcpConfig must remove temp file on drop");
-
-    let mut parser = WorkBuddyStreamParser::new("workbuddy_cli", "pending", None, None);
+    let mut parser = WorkBuddyStreamParser::new("workbuddy", "pending", None, None);
     let d1 = parser.parse_line(r#"{"type":"system","subtype":"init","session_id":"wb-real-9"}"#);
     assert!(d1.is_empty());
     assert_eq!(parser.discovered_session_id(), Some("wb-real-9"));
@@ -678,30 +792,54 @@ fn cli_stream_args_env_raii_mcp_config_and_ndjson_parser() {
 }
 
 #[tokio::test]
-async fn runtime_app_refusal_cli_dispatch_anti_echo_and_auth_error() {
+async fn runtime_dispatch_preference_cli_dispatch_anti_echo_and_auth_error() {
     let sb = Sandbox::new();
     let dom = sb.layout(WorkBuddyVariant::Domestic);
     fs::create_dir_all(&dom.workbuddy_home).unwrap();
-    fs::write(sb.flock_home.join("auth.token"), "secret-tok\n").unwrap();
 
-    // 1. App peers refuse inbound dispatch cleanly suggesting sibling CLI peer
-    for (app_peer, expected_cli) in [
-        (WorkBuddyPeer::WorkBuddy, "workbuddy_cli"),
-        (WorkBuddyPeer::WorkBuddyAi, "workbuddy_ai_cli"),
-    ] {
-        let rt = WorkBuddyRuntimeAdapter::for_peer(app_peer)
-            .with_layout(sb.layout(app_peer.variant()))
-            .with_flock_home(sb.flock_home.clone());
-        let caps = rt.capabilities();
+    // 1. Setup mock Electron + cli/bin/codebuddy bundle
+    let app_bundle = sb.home.join("Applications").join("WorkBuddy.app");
+    let electron = app_bundle.join("Contents/MacOS/Electron");
+    let cli_script = app_bundle.join("Contents/Resources/app.asar.unpacked/cli/bin/codebuddy");
+    let fallback_prod = app_bundle.join("Contents/Resources/app.asar.unpacked/cli/product.json");
+    fs::create_dir_all(fallback_prod.parent().unwrap()).unwrap();
+    fs::write(&fallback_prod, "{}").unwrap();
+    make_executable(&cli_script, "// entry\n");
+
+    let captured_args_log = sb._tmp.path().join("captured-args.txt");
+    let captured_env_log = sb._tmp.path().join("captured-env.txt");
+    let script_body = format!(
+        r#"#!/bin/sh
+set -eu
+SCRIPT_ARG="$1"
+shift
+printf "%s\n" "$*" > "{args_log}"
+printf "%s|%s|%s|%s|%s\n" "$SCRIPT_ARG" "${{ELECTRON_RUN_AS_NODE:-}}" "${{CODEBUDDY_FORCE_LITE_WB_BUNDLE:-}}" "${{CODEBUDDY_CONFIG_DIR:-}}" "${{ACC_PRODUCT_CONFIG_PATH:-}}" > "{env_log}"
+printf '{{"type":"system","subtype":"init","session_id":"wb-live-42"}}\n'
+printf '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"Reply from WorkBuddy CLI"}}]}}}}\n'
+printf '{{"type":"result","subtype":"success","session_id":"wb-live-42","result":"Reply from WorkBuddy CLI"}}\n'
+"#,
+        args_log = captured_args_log.display(),
+        env_log = captured_env_log.display(),
+    );
+    make_executable(&electron, &script_body);
+
+    // AppOnly refuses inbound dispatch cleanly for both variants (even when CLI launcher exists)
+    for variant in WorkBuddyVariant::ALL {
+        let rt_app_only = WorkBuddyRuntimeAdapter::for_variant(variant)
+            .with_layout(sb.layout(variant))
+            .with_app_bundle_override(Some(app_bundle.clone()), false);
+        let caps = rt_app_only.capabilities();
         assert!(caps.supports_gui);
-        assert!(!caps.supports_cli);
-        assert_eq!(rt.kind(), app_peer.harness_kind());
+        assert!(caps.supports_cli);
+        assert!(caps.supports_live_stream);
+        assert_eq!(rt_app_only.kind(), variant.harness_kind());
 
-        let profile = peer_profile(app_peer, DispatchPreference::AppFirst);
-        assert!(!rt.is_online(&profile).await);
-        let outcome = rt
+        let profile_app_only = peer_profile(variant, DispatchPreference::AppOnly);
+        assert!(!rt_app_only.is_online(&profile_app_only).await);
+        let outcome = rt_app_only
             .dispatch(AdapterDispatchRequest {
-                peer: profile,
+                peer: profile_app_only,
                 room_id: "room-1".to_string(),
                 session_key: "new-1".to_string(),
                 strategy: SessionStrategy::New {
@@ -729,107 +867,60 @@ async fn runtime_app_refusal_cli_dispatch_anti_echo_and_auth_error() {
             outcome
                 .defer_reason
                 .as_deref()
-                .is_some_and(|r| r.contains(expected_cli))
+                .is_some_and(|r| r.contains("GUI does not support external window prompt injection; use AppFirst or CliOnly"))
         );
     }
 
-    // 2. CLI peer dispatch using mock Electron + cli/bin/codebuddy bundle
-    let app_bundle = sb.home.join("Applications").join("WorkBuddy.app");
-    let electron = app_bundle.join("Contents/MacOS/Electron");
-    let cli_script = app_bundle.join("Contents/Resources/app.asar.unpacked/cli/bin/codebuddy");
-    let fallback_prod = app_bundle.join("Contents/Resources/app.asar.unpacked/cli/product.json");
-    fs::create_dir_all(fallback_prod.parent().unwrap()).unwrap();
-    fs::write(&fallback_prod, "{}").unwrap();
-    make_executable(&cli_script, "// entry\n");
-
-    let captured_mcp_copy = sb._tmp.path().join("captured-mcp.json");
-    let captured_env_log = sb._tmp.path().join("captured-env.txt");
-    let script_body = format!(
-        r#"#!/bin/sh
-set -eu
-SCRIPT_ARG="$1"
-shift
-MCP_CFG=""
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --mcp-config)
-      MCP_CFG="$2"
-      shift 2
-      ;;
-    *)
-      shift
-      ;;
-  esac
-done
-cp "$MCP_CFG" "{mcp_copy}"
-printf "%s|%s|%s|%s|%s\n" "$SCRIPT_ARG" "${{ELECTRON_RUN_AS_NODE:-}}" "${{CODEBUDDY_FORCE_LITE_WB_BUNDLE:-}}" "${{CODEBUDDY_CONFIG_DIR:-}}" "${{ACC_PRODUCT_CONFIG_PATH:-}}" > "{env_log}"
-printf '{{"type":"system","subtype":"init","session_id":"wb-live-42"}}\n'
-printf '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"Reply from WorkBuddy CLI"}}]}}}}\n'
-printf '{{"type":"result","subtype":"success","session_id":"wb-live-42","result":"Reply from WorkBuddy CLI"}}\n'
-"#,
-        mcp_copy = captured_mcp_copy.display(),
-        env_log = captured_env_log.display(),
-    );
-    make_executable(&cli_script.with_extension("mock"), "");
-    make_executable(&electron, &script_body);
-
+    // 2. AppFirst and CliOnly both dispatch via headless built-in CLI without --mcp-config
     let (ui_tx, mut ui_rx) = broadcast::channel(32);
-    let rt_cli = WorkBuddyRuntimeAdapter::workbuddy_cli()
+    let rt = WorkBuddyRuntimeAdapter::workbuddy()
         .with_layout(dom.clone())
-        .with_flock_home(sb.flock_home.clone())
-        .with_flock_addr("127.0.0.1:47200")
         .with_app_bundle_override(Some(app_bundle.clone()), false)
         .with_ui_tx(ui_tx);
 
-    assert_eq!(rt_cli.kind(), HarnessKind::WorkBuddyCli);
-    assert!(rt_cli.capabilities().supports_cli);
-    assert!(!rt_cli.capabilities().supports_gui);
-    let cli_profile = peer_profile(WorkBuddyPeer::WorkBuddyCli, DispatchPreference::CliOnly);
-    assert!(rt_cli.is_online(&cli_profile).await);
-
-    let out = rt_cli
-        .dispatch(AdapterDispatchRequest {
-            peer: cli_profile.clone(),
-            room_id: "room-1".to_string(),
-            session_key: "new-key".to_string(),
-            strategy: SessionStrategy::New {
-                title: None,
-                cwd: Some(sb.home.to_string_lossy().into_owned()),
-            },
-            messages: vec![ChatMessage {
-                id: "m1".to_string(),
+    for pref in [DispatchPreference::AppFirst, DispatchPreference::CliOnly] {
+        let profile = peer_profile(WorkBuddyVariant::Domestic, pref);
+        assert!(rt.is_online(&profile).await);
+        let out = rt
+            .dispatch(AdapterDispatchRequest {
+                peer: profile,
                 room_id: "room-1".to_string(),
-                from_peer: "user".to_string(),
-                from_session: None,
-                content: "hello".to_string(),
-                reply_to: None,
-                hop_count: 0,
-                attachments: vec![Attachment {
-                    name: "note.txt".to_string(),
-                    uri: None,
-                    mime_type: None,
-                    text: None,
+                session_key: "new-key".to_string(),
+                strategy: SessionStrategy::New {
+                    title: None,
+                    cwd: Some(sb.home.to_string_lossy().into_owned()),
+                },
+                messages: vec![ChatMessage {
+                    id: "m1".to_string(),
+                    room_id: "room-1".to_string(),
+                    from_peer: "user".to_string(),
+                    from_session: None,
+                    content: "hello".to_string(),
+                    reply_to: None,
+                    hop_count: 0,
+                    attachments: vec![Attachment {
+                        name: "note.txt".to_string(),
+                        uri: None,
+                        mime_type: None,
+                        text: None,
+                    }],
+                    created_at: 2000,
                 }],
-                created_at: 2000,
-            }],
-            caller_workspace: Some(sb.home.to_string_lossy().into_owned()),
-            is_new_session: true,
-        })
-        .await
-        .unwrap();
+                caller_workspace: Some(sb.home.to_string_lossy().into_owned()),
+                is_new_session: true,
+            })
+            .await
+            .unwrap();
 
-    assert!(out.delivered);
-    assert_eq!(out.actual_session_id, "wb-live-42");
-    assert_eq!(out.direct_reply.as_deref(), Some("Reply from WorkBuddy CLI"));
-    assert!(!rt_cli.is_session_busy("workbuddy_cli", "wb-live-42"));
-    assert!(!dom.mcp_json_path().exists(), "mcp.json must not be clobbered");
+        assert!(out.delivered);
+        assert_eq!(out.actual_session_id, "wb-live-42");
+        assert_eq!(out.direct_reply.as_deref(), Some("Reply from WorkBuddy CLI"));
+        assert!(!rt.is_session_busy("workbuddy", "wb-live-42"));
+    }
 
-    let captured_mcp: serde_json::Value =
-        serde_json::from_slice(&fs::read(&captured_mcp_copy).unwrap()).unwrap();
-    assert_eq!(
-        captured_mcp["mcpServers"]["flock"]["url"],
-        json!("http://127.0.0.1:47200/mcp?peer=workbuddy_cli&token=secret-tok")
-    );
+    let captured_args = fs::read_to_string(&captured_args_log).unwrap();
+    assert!(!captured_args.contains("--mcp-config"));
+    assert!(captured_args.contains("--output-format stream-json"));
     let captured_env = fs::read_to_string(&captured_env_log).unwrap();
     assert!(captured_env.contains(&format!(
         "{}|1|1|{}|{}",
@@ -859,17 +950,16 @@ printf '{"type":"system","subtype":"init","session_id":"wb-live-42"}\n'
 printf '{"type":"result","subtype":"success","session_id":"wb-live-42","result":"duplicate"}\n'
 "#,
     );
-    let rt_echo = WorkBuddyRuntimeAdapter::workbuddy_cli()
+    let rt_echo = WorkBuddyRuntimeAdapter::workbuddy()
         .with_layout(dom.clone())
-        .with_flock_home(sb.flock_home.clone())
         .with_binary_override(Some(anti_echo_bin), false);
     rt_echo
         .on_outbound_message(
-            "workbuddy_cli",
+            "workbuddy",
             &ChatMessage {
                 id: "out-1".to_string(),
                 room_id: "room-2".to_string(),
-                from_peer: "workbuddy_cli".to_string(),
+                from_peer: "workbuddy".to_string(),
                 from_session: Some("wb-live-42".to_string()),
                 content: "already sent".to_string(),
                 reply_to: None,
@@ -879,9 +969,10 @@ printf '{"type":"result","subtype":"success","session_id":"wb-live-42","result":
             },
         )
         .await;
+    let app_first_profile = peer_profile(WorkBuddyVariant::Domestic, DispatchPreference::AppFirst);
     let echo_out = rt_echo
         .dispatch(AdapterDispatchRequest {
-            peer: cli_profile.clone(),
+            peer: app_first_profile.clone(),
             room_id: "room-2".to_string(),
             session_key: "wb-live-42".to_string(),
             strategy: SessionStrategy::Existing {
@@ -904,13 +995,12 @@ printf '{"type":"result","subtype":"success","session_id":"wb-live-42","result":
             "#!/bin/sh\necho '{WORKBUDDY_AUTH_REQUIRED_MARKER}' >&2\nexit 1\n"
         ),
     );
-    let rt_auth = WorkBuddyRuntimeAdapter::workbuddy_ai_cli()
+    let rt_auth = WorkBuddyRuntimeAdapter::workbuddy_ai()
         .with_layout(sb.layout(WorkBuddyVariant::International))
-        .with_flock_home(sb.flock_home.clone())
         .with_binary_override(Some(auth_fail_bin), false);
     let err = rt_auth
         .dispatch(AdapterDispatchRequest {
-            peer: peer_profile(WorkBuddyPeer::WorkBuddyAiCli, DispatchPreference::CliOnly),
+            peer: peer_profile(WorkBuddyVariant::International, DispatchPreference::CliOnly),
             room_id: "room-3".to_string(),
             session_key: "new-auth".to_string(),
             strategy: SessionStrategy::New {
@@ -939,16 +1029,16 @@ printf '{"type":"result","subtype":"success","session_id":"wb-live-42","result":
         ),
     )
     .unwrap();
-    let listed = rt_cli
-        .list_sessions(&cli_profile, &SessionFilter::default())
+    let listed = rt
+        .list_sessions(&app_first_profile, &SessionFilter::default())
         .await
         .unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].session_id, "wb-auto-1");
 
-    let matched = rt_cli
+    let matched = rt
         .resolve_auto_session(
-            &cli_profile,
+            &app_first_profile,
             &AdapterRoutingContext {
                 room_id: "r1".to_string(),
                 caller_workspace: Some("/tmp/ws-a".to_string()),
@@ -959,9 +1049,9 @@ printf '{"type":"result","subtype":"success","session_id":"wb-live-42","result":
         .unwrap();
     assert_eq!(matched.as_deref(), Some("wb-auto-1"));
 
-    let mismatched = rt_cli
+    let mismatched = rt
         .resolve_auto_session(
-            &cli_profile,
+            &app_first_profile,
             &AdapterRoutingContext {
                 room_id: "r1".to_string(),
                 caller_workspace: Some("/tmp/ws-other".to_string()),
@@ -1102,9 +1192,8 @@ async fn runtime_international_cli_routing_and_concurrent_busy_guard() {
     let sb = Sandbox::new();
     let intl = sb.layout(WorkBuddyVariant::International);
     fs::create_dir_all(&intl.workbuddy_home).unwrap();
-    fs::write(sb.flock_home.join("auth.token"), "intl-tok\n").unwrap();
 
-    let captured_mcp = sb._tmp.path().join("intl-mcp.json");
+    let captured_args = sb._tmp.path().join("intl-args.txt");
     let captured_cfg_dir = sb._tmp.path().join("intl-cfg.txt");
     let stub = sb._tmp.path().join("intl-cli-stub.sh");
     make_executable(
@@ -1112,37 +1201,23 @@ async fn runtime_international_cli_routing_and_concurrent_busy_guard() {
         &format!(
             r#"#!/bin/sh
 set -eu
-MCP_CFG=""
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --mcp-config)
-      MCP_CFG="$2"
-      shift 2
-      ;;
-    *)
-      shift
-      ;;
-  esac
-done
-cp "$MCP_CFG" "{mcp_out}"
+printf "%s" "$*" > "{args_out}"
 printf "%s" "${{CODEBUDDY_CONFIG_DIR:-}}" > "{cfg_out}"
 printf '{{"type":"system","subtype":"init","session_id":"wbai-busy-1"}}\n'
 sleep 0.35
 printf '{{"type":"result","subtype":"success","session_id":"wbai-busy-1","result":"Intl done"}}\n'
 "#,
-            mcp_out = captured_mcp.display(),
+            args_out = captured_args.display(),
             cfg_out = captured_cfg_dir.display(),
         ),
     );
 
     let rt = Arc::new(
-        WorkBuddyRuntimeAdapter::workbuddy_ai_cli()
+        WorkBuddyRuntimeAdapter::workbuddy_ai()
             .with_layout(intl.clone())
-            .with_flock_home(sb.flock_home.clone())
-            .with_flock_addr("127.0.0.1:47200")
             .with_binary_override(Some(stub), false),
     );
-    let profile = peer_profile(WorkBuddyPeer::WorkBuddyAiCli, DispatchPreference::CliOnly);
+    let profile = peer_profile(WorkBuddyVariant::International, DispatchPreference::AppFirst);
 
     let req1 = AdapterDispatchRequest {
         peer: profile.clone(),
@@ -1170,11 +1245,10 @@ printf '{{"type":"result","subtype":"success","session_id":"wbai-busy-1","result
     assert_eq!(out1.direct_reply.as_deref(), Some("Intl done"));
     assert!(rt.is_session_idle(&profile, "wbai-busy-1").await.unwrap());
 
-    let mcp_json: serde_json::Value =
-        serde_json::from_slice(&fs::read(&captured_mcp).unwrap()).unwrap();
-    assert_eq!(
-        mcp_json["mcpServers"]["flock"]["url"],
-        json!("http://127.0.0.1:47200/mcp?peer=workbuddy_ai_cli&token=intl-tok")
+    assert!(
+        !fs::read_to_string(&captured_args)
+            .unwrap()
+            .contains("--mcp-config")
     );
     assert_eq!(
         fs::read_to_string(&captured_cfg_dir).unwrap(),

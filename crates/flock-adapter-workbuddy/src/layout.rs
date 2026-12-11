@@ -13,11 +13,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-/// Canonical Flock harness & peer IDs for the 4 WorkBuddy peers.
+/// Canonical Flock harness & peer IDs for the 2 unified dual-mode WorkBuddy peers.
 pub const WORKBUDDY_HARNESS_ID: &str = "workbuddy";
-pub const WORKBUDDY_CLI_HARNESS_ID: &str = "workbuddy_cli";
 pub const WORKBUDDY_AI_HARNESS_ID: &str = "workbuddy_ai";
-pub const WORKBUDDY_AI_CLI_HARNESS_ID: &str = "workbuddy_ai_cli";
 
 /// Built-in CLI binary / script name inside the WorkBuddy app bundle.
 pub const WORKBUDDY_CLI_BINARY: &str = "codebuddy";
@@ -32,7 +30,7 @@ pub const WORKBUDDY_CLI_SCRIPT_REL: &str = "app.asar.unpacked/cli/bin/codebuddy"
 /// Relative path from `<AppResources>` to the fallback `product.json` config.
 pub const WORKBUDDY_PRODUCT_CONFIG_REL: &str = "app.asar.unpacked/cli/product.json";
 
-/// Product distribution variant (`~/.workbuddy` vs `~/.workbuddy-ai`).
+/// Parameterized dual-mode product variant (`workbuddy` Domestic vs `workbuddy_ai` International).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WorkBuddyVariant {
     Domestic,
@@ -40,6 +38,27 @@ pub enum WorkBuddyVariant {
 }
 
 impl WorkBuddyVariant {
+    pub const ALL: [Self; 2] = [Self::Domestic, Self::International];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Domestic => WORKBUDDY_HARNESS_ID,
+            Self::International => WORKBUDDY_AI_HARNESS_ID,
+        }
+    }
+
+    pub const fn peer_id(self) -> &'static str {
+        self.id()
+    }
+
+    /// Legacy split CLI peer ID retained only for migrating pre-unification stashes.
+    pub const fn legacy_cli_id(self) -> &'static str {
+        match self {
+            Self::Domestic => "workbuddy_cli",
+            Self::International => "workbuddy_ai_cli",
+        }
+    }
+
     pub const fn home_dir_name(self) -> &'static str {
         match self {
             Self::Domestic => ".workbuddy",
@@ -84,18 +103,12 @@ impl WorkBuddyVariant {
 
     /// SessionGraph `source_id` (`"workbuddy"` or `"workbuddy_ai"`).
     pub const fn source_id(self) -> &'static str {
-        match self {
-            Self::Domestic => WORKBUDDY_HARNESS_ID,
-            Self::International => WORKBUDDY_AI_HARNESS_ID,
-        }
+        self.id()
     }
 
-    /// Key in `StashState.adapters` used to coordinate co-located App+CLI apply/rollback.
-    pub const fn shared_stash_key(self) -> &'static str {
-        match self {
-            Self::Domestic => WORKBUDDY_HARNESS_ID,
-            Self::International => WORKBUDDY_AI_HARNESS_ID,
-        }
+    /// Key in `StashState.adapters` (`"workbuddy"` or `"workbuddy_ai"`).
+    pub const fn stash_key(self) -> &'static str {
+        self.id()
     }
 
     pub const fn display_name(self) -> &'static str {
@@ -105,145 +118,48 @@ impl WorkBuddyVariant {
         }
     }
 
-    pub const fn app_peer(self) -> WorkBuddyPeer {
-        match self {
-            Self::Domestic => WorkBuddyPeer::WorkBuddy,
-            Self::International => WorkBuddyPeer::WorkBuddyAi,
-        }
-    }
-
-    pub const fn cli_peer(self) -> WorkBuddyPeer {
-        match self {
-            Self::Domestic => WorkBuddyPeer::WorkBuddyCli,
-            Self::International => WorkBuddyPeer::WorkBuddyAiCli,
-        }
-    }
-}
-
-/// Execution mode for a WorkBuddy peer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum WorkBuddyMode {
-    App,
-    Cli,
-}
-
-/// Parameterized descriptor selector for all 4 WorkBuddy peers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum WorkBuddyPeer {
-    WorkBuddy,
-    WorkBuddyCli,
-    WorkBuddyAi,
-    WorkBuddyAiCli,
-}
-
-impl WorkBuddyPeer {
-    pub const ALL: [Self; 4] = [
-        Self::WorkBuddy,
-        Self::WorkBuddyCli,
-        Self::WorkBuddyAi,
-        Self::WorkBuddyAiCli,
-    ];
-
-    pub const fn variant(self) -> WorkBuddyVariant {
-        match self {
-            Self::WorkBuddy | Self::WorkBuddyCli => WorkBuddyVariant::Domestic,
-            Self::WorkBuddyAi | Self::WorkBuddyAiCli => WorkBuddyVariant::International,
-        }
-    }
-
-    pub const fn mode(self) -> WorkBuddyMode {
-        match self {
-            Self::WorkBuddy | Self::WorkBuddyAi => WorkBuddyMode::App,
-            Self::WorkBuddyCli | Self::WorkBuddyAiCli => WorkBuddyMode::Cli,
-        }
-    }
-
-    pub const fn id(self) -> &'static str {
-        match self {
-            Self::WorkBuddy => WORKBUDDY_HARNESS_ID,
-            Self::WorkBuddyCli => WORKBUDDY_CLI_HARNESS_ID,
-            Self::WorkBuddyAi => WORKBUDDY_AI_HARNESS_ID,
-            Self::WorkBuddyAiCli => WORKBUDDY_AI_CLI_HARNESS_ID,
-        }
-    }
-
-    pub const fn peer_id(self) -> &'static str {
-        self.id()
-    }
-
-    pub const fn display_name(self) -> &'static str {
-        match self {
-            Self::WorkBuddy => "WorkBuddy",
-            Self::WorkBuddyCli => "WorkBuddy CLI",
-            Self::WorkBuddyAi => "WorkBuddy AI",
-            Self::WorkBuddyAiCli => "WorkBuddy AI CLI",
-        }
-    }
-
     pub const fn harness_target(self) -> HarnessTarget {
         match self {
-            Self::WorkBuddy => HarnessTarget::WorkBuddy,
-            Self::WorkBuddyCli => HarnessTarget::WorkBuddyCli,
-            Self::WorkBuddyAi => HarnessTarget::WorkBuddyAi,
-            Self::WorkBuddyAiCli => HarnessTarget::WorkBuddyAiCli,
+            Self::Domestic => HarnessTarget::WorkBuddy,
+            Self::International => HarnessTarget::WorkBuddyAi,
         }
     }
 
     pub const fn harness_kind(self) -> HarnessKind {
         match self {
-            Self::WorkBuddy => HarnessKind::WorkBuddy,
-            Self::WorkBuddyCli => HarnessKind::WorkBuddyCli,
-            Self::WorkBuddyAi => HarnessKind::WorkBuddyAi,
-            Self::WorkBuddyAiCli => HarnessKind::WorkBuddyAiCli,
+            Self::Domestic => HarnessKind::WorkBuddy,
+            Self::International => HarnessKind::WorkBuddyAi,
         }
     }
 
     pub const fn supports_gui(self) -> bool {
-        matches!(self.mode(), WorkBuddyMode::App)
+        true
     }
 
     pub const fn supports_cli(self) -> bool {
-        matches!(self.mode(), WorkBuddyMode::Cli)
+        true
     }
 
     pub const fn cli_binary(self) -> Option<&'static str> {
-        match self.mode() {
-            WorkBuddyMode::App => None,
-            WorkBuddyMode::Cli => Some(WORKBUDDY_CLI_BINARY),
-        }
+        Some(WORKBUDDY_CLI_BINARY)
     }
 
     pub const fn cli_binary_aliases(self) -> &'static [&'static str] {
-        match self.mode() {
-            WorkBuddyMode::App => &[],
-            WorkBuddyMode::Cli => &[WORKBUDDY_CLI_BINARY],
-        }
-    }
-
-    pub const fn sibling_cli(self) -> Self {
-        self.variant().cli_peer()
-    }
-
-    pub const fn sibling_app(self) -> Self {
-        self.variant().app_peer()
+        &[WORKBUDDY_CLI_BINARY]
     }
 
     pub const fn from_target(target: HarnessTarget) -> Option<Self> {
         match target {
-            HarnessTarget::WorkBuddy => Some(Self::WorkBuddy),
-            HarnessTarget::WorkBuddyCli => Some(Self::WorkBuddyCli),
-            HarnessTarget::WorkBuddyAi => Some(Self::WorkBuddyAi),
-            HarnessTarget::WorkBuddyAiCli => Some(Self::WorkBuddyAiCli),
+            HarnessTarget::WorkBuddy => Some(Self::Domestic),
+            HarnessTarget::WorkBuddyAi => Some(Self::International),
             _ => None,
         }
     }
 
     pub fn from_id(id: &str) -> Option<Self> {
         match id {
-            WORKBUDDY_HARNESS_ID => Some(Self::WorkBuddy),
-            WORKBUDDY_CLI_HARNESS_ID => Some(Self::WorkBuddyCli),
-            WORKBUDDY_AI_HARNESS_ID => Some(Self::WorkBuddyAi),
-            WORKBUDDY_AI_CLI_HARNESS_ID => Some(Self::WorkBuddyAiCli),
+            WORKBUDDY_HARNESS_ID => Some(Self::Domestic),
+            WORKBUDDY_AI_HARNESS_ID => Some(Self::International),
             _ => None,
         }
     }

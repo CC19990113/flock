@@ -1,8 +1,8 @@
 //! [`WorkBuddyInstallerAdapter`] implementing [`flock_installer::HarnessInstallerAdapter`]
-//! for all 4 WorkBuddy peers (`workbuddy`, `workbuddy_cli`, `workbuddy_ai`, `workbuddy_ai_cli`).
+//! for both unified dual-mode WorkBuddy peers (`workbuddy`, `workbuddy_ai`).
 //!
 //! Features:
-//! - Hard Zero-Interference Redline guards across both shared files per variant:
+//! - Hard Zero-Interference Redline guards across both files per variant:
 //!   1. `~/.workbuddy/mcp.json` (Domestic) or `~/.workbuddy-ai/mcp.json` (International):
 //!      manages ONLY `mcpServers.flock` (`{"type":"http","url":...}`) via
 //!      `build_patched_json_bytes`, `build_unpatched_json_bytes`, and `verify_json_zero_interference`.
@@ -11,11 +11,11 @@
 //!      `build_patched_json_allowlist_bytes`, `build_unpatched_json_allowlist_bytes`, and
 //!      `verify_json_allowlist_zero_interference`, leaving `sandbox`, `claw`, `enabledPlugins`,
 //!      `skillOverrides`, `pluginConfigs`, and existing user keys untouched.
-//! - Co-located App+CLI stash coordination (`applied_peers` ref-set in `StashState.adapters`):
-//!   rolling back one peer while its sibling remains applied preserves `mcp.json` and
-//!   `settings.json` intact, and rolling back the last applied peer restores exact pre-Flock bytes.
+//! - Lossless `apply` & `rollback` via `StashState.adapters["workbuddy"]` /
+//!   `StashState.adapters["workbuddy_ai"]`, with automatic migration from legacy
+//!   split `workbuddy_cli` / `workbuddy_ai_cli` stashes.
 
-use crate::layout::{WorkBuddyLayout, WorkBuddyMode, WorkBuddyPeer, WorkBuddyVariant};
+use crate::layout::{WORKBUDDY_CLI_BINARY, WorkBuddyLayout, WorkBuddyVariant};
 use flock_core::fs_util::atomic_write_bytes;
 use flock_core::paths::{load_or_create_auth_token, read_auth_token};
 use flock_core::{
@@ -31,7 +31,6 @@ use flock_installer::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as JsonValue};
-use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -51,7 +50,7 @@ pub const WORKBUDDY_FLOCK_MCP_PERMISSION_ENTRIES: &[&str] = &[
     "mcp__flock__flock_mcp_call",
 ];
 
-/// Per-file lossless backup & existence metadata stored inside [`WorkBuddySharedStash`].
+/// Per-file lossless backup & existence metadata stored inside [`WorkBuddyAdapterStash`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FileStashRecord {
     pub path: String,
@@ -65,63 +64,48 @@ pub struct FileStashRecord {
     pub backup_file: Option<String>,
 }
 
-/// Shared per-variant stash payload persisted under `StashState.adapters["workbuddy"]` or
-/// `StashState.adapters["workbuddy_ai"]`, coordinating co-located App + CLI apply/rollback.
+/// Structured adapter stash payload persisted under `StashState.adapters["workbuddy"]` or
+/// `StashState.adapters["workbuddy_ai"]`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct WorkBuddySharedStash {
+pub struct WorkBuddyAdapterStash {
     pub applied_at: i64,
-    #[serde(default)]
-    pub applied_peers: BTreeSet<String>,
     pub mcp_json: FileStashRecord,
     pub settings_json: FileStashRecord,
 }
 
-/// Parameterized WorkBuddy / WorkBuddy AI installer adapter covering all 4 peers.
+/// Parameterized WorkBuddy / WorkBuddy AI dual-mode installer adapter.
 #[derive(Debug, Clone)]
 pub struct WorkBuddyInstallerAdapter {
-    peer: WorkBuddyPeer,
+    variant: WorkBuddyVariant,
     app_bundle_override: Option<PathBuf>,
 }
 
 impl WorkBuddyInstallerAdapter {
-    pub const fn new(peer: WorkBuddyPeer) -> Self {
+    pub const fn new(variant: WorkBuddyVariant) -> Self {
         Self {
-            peer,
+            variant,
             app_bundle_override: None,
         }
     }
 
-    pub const fn for_peer(peer: WorkBuddyPeer) -> Self {
-        Self::new(peer)
+    pub const fn for_variant(variant: WorkBuddyVariant) -> Self {
+        Self::new(variant)
     }
 
     pub fn for_target(target: HarnessTarget) -> Option<Self> {
-        WorkBuddyPeer::from_target(target).map(Self::new)
+        WorkBuddyVariant::from_target(target).map(Self::new)
     }
 
     pub const fn workbuddy() -> Self {
-        Self::new(WorkBuddyPeer::WorkBuddy)
-    }
-
-    pub const fn workbuddy_cli() -> Self {
-        Self::new(WorkBuddyPeer::WorkBuddyCli)
+        Self::new(WorkBuddyVariant::Domestic)
     }
 
     pub const fn workbuddy_ai() -> Self {
-        Self::new(WorkBuddyPeer::WorkBuddyAi)
+        Self::new(WorkBuddyVariant::International)
     }
 
-    pub const fn workbuddy_ai_cli() -> Self {
-        Self::new(WorkBuddyPeer::WorkBuddyAiCli)
-    }
-
-    pub fn all() -> [Self; 4] {
-        [
-            Self::workbuddy(),
-            Self::workbuddy_cli(),
-            Self::workbuddy_ai(),
-            Self::workbuddy_ai_cli(),
-        ]
+    pub fn all() -> [Self; 2] {
+        [Self::workbuddy(), Self::workbuddy_ai()]
     }
 
     pub fn all_boxed() -> Vec<Box<dyn HarnessInstallerAdapter>> {
@@ -136,53 +120,50 @@ impl WorkBuddyInstallerAdapter {
         self
     }
 
-    pub const fn peer(&self) -> WorkBuddyPeer {
-        self.peer
+    pub const fn variant(&self) -> WorkBuddyVariant {
+        self.variant
     }
 
-    pub const fn harness_descriptor(peer: WorkBuddyPeer) -> HarnessDescriptor {
+    pub const fn harness_descriptor(variant: WorkBuddyVariant) -> HarnessDescriptor {
         HarnessDescriptor {
-            id: peer.id(),
-            peer_id: peer.peer_id(),
-            name: peer.display_name(),
-            target: peer.harness_target(),
-            cli_binary: peer.cli_binary(),
-            cli_binary_aliases: peer.cli_binary_aliases(),
-            supports_gui: peer.supports_gui(),
-            supports_cli: peer.supports_cli(),
+            id: variant.id(),
+            peer_id: variant.peer_id(),
+            name: variant.display_name(),
+            target: variant.harness_target(),
+            cli_binary: Some(WORKBUDDY_CLI_BINARY),
+            cli_binary_aliases: &[WORKBUDDY_CLI_BINARY],
+            supports_gui: true,
+            supports_cli: true,
             integration: HarnessIntegrationKind::ExternalAdapter,
         }
     }
 
     fn resolve_layout(&self, paths: &InstallerPaths) -> WorkBuddyLayout {
-        WorkBuddyLayout::from_installer_paths(self.peer.variant(), paths)
+        WorkBuddyLayout::from_installer_paths(self.variant, paths)
             .with_app_bundle_override(self.app_bundle_override.clone())
     }
 }
 
 impl HarnessInstallerAdapter for WorkBuddyInstallerAdapter {
     fn id(&self) -> &'static str {
-        self.peer.id()
+        self.variant.id()
     }
 
     fn descriptor(&self) -> HarnessDescriptor {
-        Self::harness_descriptor(self.peer)
+        Self::harness_descriptor(self.variant)
     }
 
     fn detect(&self, paths: &InstallerPaths) -> Result<HarnessDetection> {
         let layout = self.resolve_layout(paths);
         let desc = self.descriptor();
-        let variant = self.peer.variant();
+        let variant = self.variant;
         let include_system_apps = paths.probe_processes;
 
         let app_bundle = layout.find_app_bundle(None, include_system_apps);
         let launcher = layout.resolve_cli_launcher(None, include_system_apps);
         let data_exists = layout.has_workbuddy_data_dir();
 
-        let installed = match self.peer.mode() {
-            WorkBuddyMode::App => data_exists || app_bundle.is_some(),
-            WorkBuddyMode::Cli => data_exists || launcher.is_some() || app_bundle.is_some(),
-        };
+        let installed = data_exists || launcher.is_some() || app_bundle.is_some();
 
         let current_token = read_auth_token(&paths.flock_home);
         let mcp_json_path = layout.mcp_json_path();
@@ -253,7 +234,8 @@ impl HarnessInstallerAdapter for WorkBuddyInstallerAdapter {
         shared_backup: Option<&Path>,
     ) -> Result<ApplyResult> {
         let layout = self.resolve_layout(paths);
-        let variant = self.peer.variant();
+        let variant = self.variant;
+        let desc = self.descriptor();
         let mcp_json_path = layout.mcp_json_path();
         let settings_path = layout.settings_path();
 
@@ -272,15 +254,11 @@ impl HarnessInstallerAdapter for WorkBuddyInstallerAdapter {
             load_or_create_auth_token(&paths.flock_home)?
         };
 
-        // Shared `mcp.json` uses the canonical App peer (`workbuddy` / `workbuddy_ai`) so
-        // headless CLI runs route their own true `peer_id` via `--mcp-config <temp_peer_mcp.json>`
-        // without clobbering `mcp.json`.
-        let shared_mcp_desc = Self::harness_descriptor(variant.app_peer());
         let mcp_plan = prepare_json_object_patch(
             &mcp_json_path,
             "mcp.json",
             &WORKBUDDY_MCP_KEY_PATH,
-            build_workbuddy_mcp_entry(&shared_mcp_desc.mcp_url(&token)),
+            build_workbuddy_mcp_entry(&desc.mcp_url(&token)),
         )?;
 
         let settings_plan = prepare_json_allowlist_patch(
@@ -294,27 +272,31 @@ impl HarnessInstallerAdapter for WorkBuddyInstallerAdapter {
         if !any_changed {
             if !dry_run {
                 let mut stash = load_stash(paths)?;
-                if let Some(mut prev) = read_shared_stash(&stash, variant) {
-                    if prev.applied_peers.insert(self.peer.id().to_string()) {
-                        prev.applied_at = now_unix_secs();
-                        write_shared_stash(&mut stash, variant, Some(prev))?;
-                        save_stash(paths, &stash)?;
-                    }
-                } else {
-                    let mut peers = BTreeSet::new();
-                    peers.insert(self.peer.id().to_string());
-                    let new_stash = WorkBuddySharedStash {
-                        applied_at: now_unix_secs(),
-                        applied_peers: peers,
-                        mcp_json: new_stash_record(&mcp_plan, None),
-                        settings_json: new_stash_record(&settings_plan, None),
+                let had_legacy = stash.adapters.contains_key(variant.legacy_cli_id())
+                    || stash
+                        .adapters
+                        .get(variant.stash_key())
+                        .and_then(|v| v.get("applied_peers"))
+                        .is_some();
+                let prev = read_adapter_stash(&stash, variant);
+                if prev.is_none() || had_legacy {
+                    let entry = match prev {
+                        Some(mut existing) => {
+                            existing.applied_at = now_unix_secs();
+                            existing
+                        }
+                        None => WorkBuddyAdapterStash {
+                            applied_at: now_unix_secs(),
+                            mcp_json: new_stash_record(&mcp_plan, None),
+                            settings_json: new_stash_record(&settings_plan, None),
+                        },
                     };
-                    write_shared_stash(&mut stash, variant, Some(new_stash))?;
+                    write_adapter_stash(&mut stash, variant, Some(entry))?;
                     save_stash(paths, &stash)?;
                 }
             }
             return Ok(ApplyResult {
-                target: self.peer.harness_target(),
+                target: variant.harness_target(),
                 dry_run,
                 changed: false,
                 diff_preview: String::new(),
@@ -322,7 +304,7 @@ impl HarnessInstallerAdapter for WorkBuddyInstallerAdapter {
                 needs_restart: false,
                 message: format!(
                     "{} Flock integration in {} is already up to date.",
-                    self.peer.display_name(),
+                    variant.display_name(),
                     layout.workbuddy_home.display()
                 ),
             });
@@ -335,7 +317,7 @@ impl HarnessInstallerAdapter for WorkBuddyInstallerAdapter {
 
         if dry_run {
             return Ok(ApplyResult {
-                target: self.peer.harness_target(),
+                target: variant.harness_target(),
                 dry_run: true,
                 changed: true,
                 diff_preview,
@@ -366,15 +348,15 @@ impl HarnessInstallerAdapter for WorkBuddyInstallerAdapter {
         }
 
         let mut stash = load_stash(paths)?;
-        let prior_stash = read_shared_stash(&stash, variant);
+        let prior_stash = read_adapter_stash(&stash, variant);
         let backup_root = match shared_backup {
             Some(dir) => dir.to_path_buf(),
             None => allocate_backup_dir(paths)?,
         };
 
         let mut first_backup: Option<String> = None;
-        let mcp_backup_name = format!("{}-mcp.json", variant.shared_stash_key());
-        let settings_backup_name = format!("{}-settings.json", variant.shared_stash_key());
+        let mcp_backup_name = format!("{}-mcp.json", variant.stash_key());
+        let settings_backup_name = format!("{}-settings.json", variant.stash_key());
         let mcp_backup = commit_json_plan(
             &mcp_plan,
             &backup_root,
@@ -389,36 +371,27 @@ impl HarnessInstallerAdapter for WorkBuddyInstallerAdapter {
         )?;
 
         let new_stash = match prior_stash {
-            Some(mut prev) => {
-                prev.applied_peers.insert(self.peer.id().to_string());
-                WorkBuddySharedStash {
-                    applied_at: now_unix_secs(),
-                    applied_peers: prev.applied_peers,
-                    mcp_json: merge_stash_record(prev.mcp_json, &mcp_plan, mcp_backup),
-                    settings_json: merge_stash_record(
-                        prev.settings_json,
-                        &settings_plan,
-                        settings_backup,
-                    ),
-                }
-            }
-            None => {
-                let mut peers = BTreeSet::new();
-                peers.insert(self.peer.id().to_string());
-                WorkBuddySharedStash {
-                    applied_at: now_unix_secs(),
-                    applied_peers: peers,
-                    mcp_json: new_stash_record(&mcp_plan, mcp_backup),
-                    settings_json: new_stash_record(&settings_plan, settings_backup),
-                }
-            }
+            Some(prev) => WorkBuddyAdapterStash {
+                applied_at: now_unix_secs(),
+                mcp_json: merge_stash_record(prev.mcp_json, &mcp_plan, mcp_backup),
+                settings_json: merge_stash_record(
+                    prev.settings_json,
+                    &settings_plan,
+                    settings_backup,
+                ),
+            },
+            None => WorkBuddyAdapterStash {
+                applied_at: now_unix_secs(),
+                mcp_json: new_stash_record(&mcp_plan, mcp_backup),
+                settings_json: new_stash_record(&settings_plan, settings_backup),
+            },
         };
-        write_shared_stash(&mut stash, variant, Some(new_stash))?;
+        write_adapter_stash(&mut stash, variant, Some(new_stash))?;
         save_stash(paths, &stash)?;
         cleanup_empty_dir(&backup_root);
 
         Ok(ApplyResult {
-            target: self.peer.harness_target(),
+            target: variant.harness_target(),
             dry_run: false,
             changed: true,
             diff_preview,
@@ -426,7 +399,7 @@ impl HarnessInstallerAdapter for WorkBuddyInstallerAdapter {
             needs_restart: false,
             message: format!(
                 "Configured {} MCP in {} and pre-authorized 9 mcp__flock__* tools in {} (sandbox/claw/plugins/skills untouched).",
-                self.peer.display_name(),
+                variant.display_name(),
                 mcp_json_path.display(),
                 settings_path.display()
             ),
@@ -440,7 +413,7 @@ impl HarnessInstallerAdapter for WorkBuddyInstallerAdapter {
         shared_backup: Option<&Path>,
     ) -> Result<ApplyResult> {
         let layout = self.resolve_layout(paths);
-        let variant = self.peer.variant();
+        let variant = self.variant;
         let mcp_json_path = layout.mcp_json_path();
         let settings_path = layout.settings_path();
 
@@ -454,64 +427,8 @@ impl HarnessInstallerAdapter for WorkBuddyInstallerAdapter {
         }
 
         let mut stash = load_stash(paths)?;
-        let prior_stash = read_shared_stash(&stash, variant);
-
-        let remaining_peers: BTreeSet<String> = prior_stash
-            .as_ref()
-            .map(|s| {
-                s.applied_peers
-                    .iter()
-                    .filter(|p| p.as_str() != self.peer.id())
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        // Co-located sibling awareness: if another peer in the same variant remains applied,
-        // only detach this peer from `applied_peers` and leave shared config files intact.
-        if !remaining_peers.is_empty() {
-            let siblings: Vec<String> = remaining_peers.iter().cloned().collect();
-            let siblings_str = siblings.join(", ");
-            if dry_run {
-                return Ok(ApplyResult {
-                    target: self.peer.harness_target(),
-                    dry_run: true,
-                    changed: false,
-                    diff_preview: String::new(),
-                    backup_path: None,
-                    needs_restart: false,
-                    message: format!(
-                        "Dry-run: would detach {} while keeping shared {} and {} intact for active sibling peer(s): {}",
-                        self.peer.id(),
-                        mcp_json_path.display(),
-                        settings_path.display(),
-                        siblings_str
-                    ),
-                });
-            }
-
-            if let Some(mut prev) = prior_stash {
-                let detached = prev.applied_peers.remove(self.peer.id());
-                prev.applied_at = now_unix_secs();
-                write_shared_stash(&mut stash, variant, Some(prev))?;
-                save_stash(paths, &stash)?;
-                return Ok(ApplyResult {
-                    target: self.peer.harness_target(),
-                    dry_run: false,
-                    changed: detached,
-                    diff_preview: String::new(),
-                    backup_path: None,
-                    needs_restart: false,
-                    message: format!(
-                        "Detached {}; kept shared {} and {} intact for active sibling peer(s): {}.",
-                        self.peer.id(),
-                        mcp_json_path.display(),
-                        settings_path.display(),
-                        siblings_str
-                    ),
-                });
-            }
-        }
+        let prior_stash = read_adapter_stash(&stash, variant);
+        let has_legacy_stash = stash.adapters.contains_key(variant.legacy_cli_id());
 
         let mcp_rb = prepare_json_object_rollback(
             &mcp_json_path,
@@ -528,9 +445,9 @@ impl HarnessInstallerAdapter for WorkBuddyInstallerAdapter {
         )?;
 
         let any_changed = mcp_rb.changed || settings_rb.changed;
-        if !any_changed && prior_stash.is_none() {
+        if !any_changed && prior_stash.is_none() && !has_legacy_stash {
             return Ok(ApplyResult {
-                target: self.peer.harness_target(),
+                target: variant.harness_target(),
                 dry_run,
                 changed: false,
                 diff_preview: String::new(),
@@ -538,7 +455,7 @@ impl HarnessInstallerAdapter for WorkBuddyInstallerAdapter {
                 needs_restart: false,
                 message: format!(
                     "{} Flock integration is not applied; nothing to roll back.",
-                    self.peer.display_name()
+                    variant.display_name()
                 ),
             });
         }
@@ -550,9 +467,9 @@ impl HarnessInstallerAdapter for WorkBuddyInstallerAdapter {
 
         if dry_run {
             return Ok(ApplyResult {
-                target: self.peer.harness_target(),
+                target: variant.harness_target(),
                 dry_run: true,
-                changed: any_changed || prior_stash.is_some(),
+                changed: any_changed || prior_stash.is_some() || has_legacy_stash,
                 diff_preview,
                 backup_path: None,
                 needs_restart: false,
@@ -570,9 +487,8 @@ impl HarnessInstallerAdapter for WorkBuddyInstallerAdapter {
                 Some(dir) => dir.to_path_buf(),
                 None => allocate_backup_dir(paths)?,
             };
-            let mcp_pre_rb = format!("{}-mcp.json.pre-rollback", variant.shared_stash_key());
-            let settings_pre_rb =
-                format!("{}-settings.json.pre-rollback", variant.shared_stash_key());
+            let mcp_pre_rb = format!("{}-mcp.json.pre-rollback", variant.stash_key());
+            let settings_pre_rb = format!("{}-settings.json.pre-rollback", variant.stash_key());
             commit_json_rollback(&mcp_rb, &backup_root, &mcp_pre_rb, &mut rollback_backup)?;
             commit_json_rollback(
                 &settings_rb,
@@ -583,21 +499,21 @@ impl HarnessInstallerAdapter for WorkBuddyInstallerAdapter {
             cleanup_empty_dir(&backup_root);
         }
 
-        if prior_stash.is_some() {
-            write_shared_stash(&mut stash, variant, None)?;
+        if prior_stash.is_some() || has_legacy_stash {
+            write_adapter_stash(&mut stash, variant, None)?;
             save_stash(paths, &stash)?;
         }
 
         Ok(ApplyResult {
-            target: self.peer.harness_target(),
+            target: variant.harness_target(),
             dry_run: false,
-            changed: any_changed || prior_stash.is_some(),
+            changed: any_changed || prior_stash.is_some() || has_legacy_stash,
             diff_preview,
             backup_path: rollback_backup,
             needs_restart: false,
             message: format!(
                 "Rolled back {} Flock integration from {} and {}.",
-                self.peer.display_name(),
+                variant.display_name(),
                 mcp_json_path.display(),
                 settings_path.display()
             ),
@@ -606,27 +522,23 @@ impl HarnessInstallerAdapter for WorkBuddyInstallerAdapter {
 
     fn doctor(&self, paths: &InstallerPaths) -> Result<Vec<DoctorCheck>> {
         let layout = self.resolve_layout(paths);
-        let variant = self.peer.variant();
-        let peer_id = self.peer.id();
+        let variant = self.variant;
+        let peer_id = variant.id();
         let include_system_apps = paths.probe_processes;
         let mut checks = Vec::new();
 
         let app_bundle = layout.find_app_bundle(None, include_system_apps);
         let launcher = layout.resolve_cli_launcher(None, include_system_apps);
         let data_exists = layout.has_workbuddy_data_dir();
-        let installed = match self.peer.mode() {
-            WorkBuddyMode::App => data_exists || app_bundle.is_some(),
-            WorkBuddyMode::Cli => data_exists || launcher.is_some() || app_bundle.is_some(),
-        };
+        let installed = data_exists || launcher.is_some() || app_bundle.is_some();
 
-        let launcher_ready = self.peer.supports_app_or_launcher(launcher.as_ref());
         checks.push(DoctorCheck {
             name: format!("{peer_id}_install"),
-            ok: installed && launcher_ready,
-            message: if installed && launcher_ready {
+            ok: installed,
+            message: if installed {
                 format!(
                     "{} detected (workbuddy_home={}, app={}, cli_script={})",
-                    self.peer.display_name(),
+                    variant.display_name(),
                     layout.workbuddy_home.display(),
                     app_bundle
                         .as_ref()
@@ -635,19 +547,12 @@ impl HarnessInstallerAdapter for WorkBuddyInstallerAdapter {
                     launcher
                         .as_ref()
                         .map(|l| l.cli_script.display().to_string())
-                        .unwrap_or_else(|| "n/a".to_string()),
-                )
-            } else if installed {
-                format!(
-                    "{} data directory exists at {}, but built-in CLI launcher (`{}`) was not found inside app bundle",
-                    self.peer.display_name(),
-                    layout.workbuddy_home.display(),
-                    crate::layout::WORKBUDDY_CLI_SCRIPT_REL
+                        .unwrap_or_else(|| "not-found".to_string()),
                 )
             } else {
                 format!(
                     "{} not detected (neither {} nor {} found)",
-                    self.peer.display_name(),
+                    variant.display_name(),
                     layout.workbuddy_home.display(),
                     variant.app_bundle_name()
                 )
@@ -672,18 +577,15 @@ impl HarnessInstallerAdapter for WorkBuddyInstallerAdapter {
         checks.push(settings_check);
 
         let stash = load_stash(paths)?;
-        let shared_stash = read_shared_stash(&stash, variant);
-        let peer_stashed = shared_stash
-            .as_ref()
-            .is_some_and(|s| s.applied_peers.contains(peer_id));
-        let stash_consistent = !peer_stashed || (mcp_has_entry && settings_has_entries);
+        let stashed = read_adapter_stash(&stash, variant).is_some();
+        let stash_consistent = !stashed || (mcp_has_entry && settings_has_entries);
         checks.push(DoctorCheck {
             name: format!("{peer_id}_stash_consistency"),
             ok: stash_consistent,
             message: if stash_consistent {
                 format!(
-                    "{} shared stash state matches {} and {}",
-                    self.peer.display_name(),
+                    "{} stash state matches {} and {}",
+                    variant.display_name(),
                     mcp_json_path.display(),
                     settings_path.display()
                 )
@@ -699,23 +601,6 @@ impl HarnessInstallerAdapter for WorkBuddyInstallerAdapter {
         });
 
         Ok(checks)
-    }
-}
-
-trait WorkBuddyPeerDoctorExt {
-    fn supports_app_or_launcher(self, launcher: Option<&crate::layout::WorkBuddyCliLauncher>)
-        -> bool;
-}
-
-impl WorkBuddyPeerDoctorExt for WorkBuddyPeer {
-    fn supports_app_or_launcher(
-        self,
-        launcher: Option<&crate::layout::WorkBuddyCliLauncher>,
-    ) -> bool {
-        match self.mode() {
-            WorkBuddyMode::App => true,
-            WorkBuddyMode::Cli => launcher.is_some(),
-        }
     }
 }
 
@@ -773,11 +658,10 @@ fn inspect_workbuddy_mcp_bytes(
         };
     };
 
-    let app_id = variant.app_peer().peer_id();
-    let cli_id = variant.cli_peer().peer_id();
+    let expected_peer_id = variant.peer_id();
     let url_valid = type_valid
         && url.contains("/mcp")
-        && extract_query_param(url, "peer").is_some_and(|p| p == app_id || p == cli_id);
+        && extract_query_param(url, "peer").is_some_and(|p| p == expected_peer_id);
     let token_synced = match expected_token {
         Some(expected) => extract_query_param(url, "token").is_some_and(|tok| tok == expected),
         None => false,
@@ -1616,19 +1500,24 @@ fn extract_query_param<'a>(url: &'a str, key: &str) -> Option<&'a str> {
     None
 }
 
-fn read_shared_stash(stash: &StashState, variant: WorkBuddyVariant) -> Option<WorkBuddySharedStash> {
+fn read_adapter_stash(
+    stash: &StashState,
+    variant: WorkBuddyVariant,
+) -> Option<WorkBuddyAdapterStash> {
     stash
         .adapters
-        .get(variant.shared_stash_key())
-        .and_then(|v| serde_json::from_value::<WorkBuddySharedStash>(v.clone()).ok())
+        .get(variant.stash_key())
+        .or_else(|| stash.adapters.get(variant.legacy_cli_id()))
+        .and_then(|v| serde_json::from_value::<WorkBuddyAdapterStash>(v.clone()).ok())
 }
 
-fn write_shared_stash(
+fn write_adapter_stash(
     stash: &mut StashState,
     variant: WorkBuddyVariant,
-    entry: Option<WorkBuddySharedStash>,
+    entry: Option<WorkBuddyAdapterStash>,
 ) -> Result<()> {
-    let key = variant.shared_stash_key();
+    let key = variant.stash_key();
+    stash.adapters.remove(variant.legacy_cli_id());
     match entry {
         Some(val) => {
             stash
@@ -1690,8 +1579,32 @@ fn snapshot_processes() -> Vec<String> {
     }
 }
 
+fn is_workbuddy_cli_sidecar(lower_args: &str) -> bool {
+    let Some((_, tail)) = lower_args.split_once("app.asar.unpacked/cli/bin/codebuddy") else {
+        return false;
+    };
+    for raw_tok in tail.split_whitespace() {
+        let tok = raw_tok.trim_matches(|c| c == '"' || c == '\'');
+        if tok == "--" || tok == "-p" || tok == "--print" {
+            return false;
+        }
+        if tok == "--serve"
+            || tok.starts_with("--serve=")
+            || tok == "--prewarm"
+            || tok.starts_with("--prewarm=")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Classifies running WorkBuddy / WorkBuddy AI GUI and CLI processes `(running_gui, running_cli)`
 /// from raw process command lines without cross-matching Domestic vs International.
+///
+/// Internal `WorkBuddy.app` / `WorkBuddy AI.app` Electron helpers and `--serve` / `--prewarm`
+/// sidecars classify as `(true, false)`; only standalone `-p` or interactive CLI invocations
+/// count as `proc_cli = true`.
 pub fn classify_workbuddy_processes(variant: WorkBuddyVariant, processes: &[String]) -> (bool, bool) {
     let mut gui = false;
     let mut cli = false;
@@ -1731,15 +1644,21 @@ pub fn classify_workbuddy_processes(variant: WorkBuddyVariant, processes: &[Stri
         }
 
         if is_cli_script {
-            cli = true;
+            if is_workbuddy_cli_sidecar(&lower) {
+                gui = true;
+            } else {
+                cli = true;
+            }
             continue;
         }
 
         let is_helper = lower.contains(" helper")
             || lower.contains("--type=renderer")
             || lower.contains("--type=gpu-process")
-            || lower.contains("--type=utility");
+            || lower.contains("--type=utility")
+            || lower.contains("--type=zygote");
         if is_helper {
+            gui = true;
             continue;
         }
 
