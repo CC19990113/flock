@@ -1369,10 +1369,37 @@ select {
   min-width: 0;
   overflow-y: auto;
   overflow-x: hidden;
+  overflow-anchor: none;
   padding: 16px 20px;
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+.timeline-scroll-bottom-btn {
+  position: absolute;
+  right: 24px;
+  bottom: 16px;
+  z-index: 6;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: var(--text-xs);
+  font-weight: 550;
+  box-shadow: var(--shadow-md);
+  cursor: pointer;
+  transition: transform 140ms var(--ease-out-expo), background 120ms ease, border-color 120ms ease;
+}
+
+.timeline-scroll-bottom-btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--accent);
+  transform: translateY(-1px);
 }
 
 .msg-card {
@@ -3343,9 +3370,32 @@ tr:last-child td {
   color: var(--text-secondary);
 }
 
+.work-step-thinking-icon {
+  flex-shrink: 0;
+  color: var(--text-secondary);
+}
+
+.work-step-thinking-label {
+  flex-shrink: 0;
+  font-weight: 550;
+  color: var(--text-secondary);
+}
+
+.work-step-thinking-preview {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
 .work-step-thinking-text {
   margin: 0;
-  padding: 0 8px 8px;
+  padding: 6px 8px 8px;
+  border-top: 1px solid var(--border-subtle);
   font-family: var(--font-mono);
   font-size: var(--text-xs);
   line-height: 1.45;

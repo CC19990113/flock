@@ -1,8 +1,9 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Archive,
   ArchiveRestore,
+  ArrowDown,
   Check,
   Copy,
   ExternalLink,
@@ -131,8 +132,13 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
   const [searchHits, setSearchHits] = useState<MessageSearchHit[] | null>(null);
   const [lastSearchedQuery, setLastSearchedQuery] = useState("");
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [showScrollToBottom, setShowScrollToBottom] = useState(false);
 
-  const timelineEndRef = useRef<HTMLDivElement | null>(null);
+  const timelineRef = useRef<HTMLDivElement | null>(null);
+  const stickyBottomRef = useRef(true);
+  const lastScrollTopRef = useRef(0);
+  const smoothScrollingRef = useRef(false);
+  const lastRoomIdRef = useRef(selectedRoomId);
   const toastTimerRef = useRef<number | null>(null);
   const copiedRoomTimerRef = useRef<number | null>(null);
 
@@ -166,7 +172,13 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
   useEffect(() => {
     setEditingRoomTitle(false);
     setDraftRoomTitle(currentRoom?.title || selectedRoomId);
-  }, [selectedRoomId, currentRoom?.title]);
+  }, [selectedRoomId]);
+
+  useEffect(() => {
+    if (!editingRoomTitle) {
+      setDraftRoomTitle(currentRoom?.title || selectedRoomId);
+    }
+  }, [currentRoom?.title, selectedRoomId, editingRoomTitle]);
 
   const archivedCount = useMemo(
     () => rooms.filter((r) => r.archived).length,
@@ -211,9 +223,84 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
     [approvalAlerts, selectedRoomId]
   );
 
-  useEffect(() => {
-    timelineEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [roomMessages.length, activeStreams.length, selectedRoomId]);
+  const streamScrollSignature = useMemo(
+    () =>
+      activeStreams
+        .map(
+          (s) =>
+            `${s.key}:${s.text.length}:${s.steps
+              .map(
+                (st) =>
+                  `${st.kind}:${st.text?.length ?? 0}:${st.tool_input?.length ?? 0}:${st.tool_output?.length ?? 0}`
+              )
+              .join(",")}`
+        )
+        .join("|"),
+    [activeStreams]
+  );
+
+  const scrollToBottom = useCallback((behavior: ScrollBehavior = "auto") => {
+    const el = timelineRef.current;
+    if (!el) return;
+    stickyBottomRef.current = true;
+    setShowScrollToBottom((prev) => (prev ? false : prev));
+    if (behavior === "smooth") {
+      smoothScrollingRef.current = true;
+      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    } else {
+      smoothScrollingRef.current = false;
+      el.scrollTop = el.scrollHeight;
+      lastScrollTopRef.current = el.scrollTop;
+    }
+  }, []);
+
+  const handleTimelineWheel = useCallback((e: React.WheelEvent<HTMLDivElement>) => {
+    if (e.deltaY < 0) {
+      const target = e.target as HTMLElement | null;
+      const innerPre = target?.closest(".work-step-thinking-text, .work-step-code") as HTMLElement | null;
+      if (innerPre && innerPre.scrollTop > 0 && innerPre.scrollHeight > innerPre.clientHeight) {
+        return;
+      }
+      smoothScrollingRef.current = false;
+      stickyBottomRef.current = false;
+      setShowScrollToBottom((prev) => (prev ? prev : true));
+    }
+  }, []);
+
+  const handleTimelineScroll = useCallback(() => {
+    const el = timelineRef.current;
+    if (!el) return;
+    const currentTop = el.scrollTop;
+    const distanceFromBottom = el.scrollHeight - currentTop - el.clientHeight;
+    const atBottom = distanceFromBottom <= 48;
+
+    if (atBottom) {
+      smoothScrollingRef.current = false;
+      stickyBottomRef.current = true;
+      setShowScrollToBottom((prev) => (prev ? false : prev));
+    } else if (!smoothScrollingRef.current && currentTop < lastScrollTopRef.current - 2) {
+      stickyBottomRef.current = false;
+      setShowScrollToBottom((prev) => (prev ? prev : true));
+    } else if (!stickyBottomRef.current) {
+      setShowScrollToBottom((prev) => (prev ? prev : true));
+    }
+    lastScrollTopRef.current = currentTop;
+  }, []);
+
+  useLayoutEffect(() => {
+    const roomChanged = lastRoomIdRef.current !== selectedRoomId;
+    if (roomChanged) {
+      lastRoomIdRef.current = selectedRoomId;
+      stickyBottomRef.current = true;
+      smoothScrollingRef.current = false;
+    }
+    if (!stickyBottomRef.current) return;
+    const el = timelineRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+    lastScrollTopRef.current = el.scrollTop;
+    setShowScrollToBottom((prev) => (prev ? false : prev));
+  }, [roomMessages.length, streamScrollSignature, selectedRoomId]);
 
   const resolveAvatarUrl = (peerId: string, kind?: ReturnType<typeof resolvePeerHarnessKind> | null) => {
     if (!peerAvatars) return undefined;
@@ -767,7 +854,12 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
           </div>
         )}
 
-        <div className="chat-timeline">
+        <div
+          ref={timelineRef}
+          className="chat-timeline"
+          onScroll={handleTimelineScroll}
+          onWheel={handleTimelineWheel}
+        >
           {!selectedRoomId || (roomMessages.length === 0 && activeStreams.length === 0) ? (
             <div key={selectedRoomId || "__empty__"} className="empty-state detail-stage">
               <Sparkles size={22} />
@@ -965,8 +1057,18 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
               })}
             </div>
           )}
-          <div ref={timelineEndRef} />
         </div>
+
+        {showScrollToBottom && (roomMessages.length > 0 || activeStreams.length > 0) && (
+          <button
+            type="button"
+            className="timeline-scroll-bottom-btn"
+            onClick={() => scrollToBottom("smooth")}
+          >
+            <ArrowDown size={13} />
+            <span>{t.rooms.scrollToBottom}</span>
+          </button>
+        )}
 
         {toastMessage && (
           <div className="rooms-toast" role="status">

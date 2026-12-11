@@ -102,6 +102,7 @@ export interface Messages {
     copiedFallbackToast: string;
     copiedSessionToast: string;
     openFailedToast: string;
+    scrollToBottom: string;
     workRecord: {
       toggle: string;
       liveLabel: string;
@@ -729,6 +730,7 @@ const EN_MESSAGES: Messages = {
     copiedFallbackToast: "Copied resume command to clipboard",
     copiedSessionToast: "Copied session ID to clipboard",
     openFailedToast: "Failed to open target app",
+    scrollToBottom: "Scroll to bottom",
     workRecord: {
       toggle: "Work log",
       liveLabel: "Working trace",
@@ -1544,6 +1546,7 @@ const ZH_MESSAGES: Messages = {
     copiedFallbackToast: "已复制恢复命令到剪贴板",
     copiedSessionToast: "已复制会话 ID 到剪贴板",
     openFailedToast: "打开原端失败",
+    scrollToBottom: "回到底部",
     workRecord: {
       toggle: "工作记录",
       liveLabel: "执行轨迹",

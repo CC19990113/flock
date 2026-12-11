@@ -175,20 +175,47 @@ export const WorkRecordPanel: React.FC<WorkRecordPanelProps> = ({
           {effectiveSteps.map((step, idx) => {
             if (step.kind === "thinking") {
               const isLast = streaming && idx === effectiveSteps.length - 1;
+              const trimmedText = step.text?.trim() ?? "";
+              const hasDetails = trimmedText.length > 0;
+              const detailOpen =
+                openDetails[idx] ?? (streaming && isLast);
+              const previewLine =
+                !detailOpen && hasDetails
+                  ? trimmedText.replace(/\s+/g, " ")
+                  : "";
+
               return (
                 <div
                   key={`think-${step.seq}-${idx}`}
                   className="work-step work-step-thinking"
                 >
-                  <div className="work-step-head">
-                    <Brain size={12} />
-                    <span>
+                  <button
+                    type="button"
+                    className="work-step-tool-head"
+                    onClick={() => hasDetails && toggleDetail(idx)}
+                    disabled={!hasDetails}
+                    aria-expanded={hasDetails ? detailOpen : undefined}
+                  >
+                    <Brain size={12} className="work-step-thinking-icon" />
+                    <span className="work-step-thinking-label">
                       {isLast
                         ? t.rooms.workRecord.streamingThinking
                         : t.rooms.workRecord.thinking}
                     </span>
-                  </div>
-                  {step.text && (
+                    <span className="work-step-thinking-preview">
+                      {previewLine}
+                    </span>
+                    {hasDetails && (
+                      <span className="work-step-chevron">
+                        {detailOpen ? (
+                          <ChevronDown size={12} />
+                        ) : (
+                          <ChevronRight size={12} />
+                        )}
+                      </span>
+                    )}
+                  </button>
+                  {detailOpen && step.text && (
                     <pre className="work-step-thinking-text">{step.text}</pre>
                   )}
                 </div>
