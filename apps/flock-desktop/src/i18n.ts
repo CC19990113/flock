@@ -1,5 +1,6 @@
 import type {
   DeliveryStatus,
+  ElicitationPolicy,
   HarnessKind,
   HarnessTarget,
   RunState,
@@ -152,6 +153,9 @@ export interface Messages {
     allowReuseSessionDesc: string;
     maxHopsLabel: string;
     debounceLabel: string;
+    elicitationPolicyLabel: string;
+    elicitationPolicyHint: string;
+    elicitationPolicies: Record<ElicitationPolicy, { label: string; desc: string }>;
     allowedCallersLabel: string;
     allowedCallersPlaceholder: string;
     allowedCallersEmpty: string;
@@ -777,6 +781,23 @@ const EN_MESSAGES: Messages = {
     allowReuseSessionDesc: "Permit injecting into existing idle sessions",
     maxHopsLabel: "Max Autonomous Hops",
     debounceLabel: "Idle Debounce (ms)",
+    elicitationPolicyLabel: "MCP Elicitation Approval Policy",
+    elicitationPolicyHint:
+      "Controls how Flock responds to live MCP elicitation requests (such as Computer Use app access) during autonomous dispatch.",
+    elicitationPolicies: {
+      approve_computer_use: {
+        label: "Auto-approve Computer Use only (Default)",
+        desc: "Approves computer-use session requests; declines unknown MCP elicitations with an audit alert",
+      },
+      approve_all: {
+        label: "Auto-approve all MCP elicitations",
+        desc: "Approves all MCP server elicitation requests for the active session",
+      },
+      deny_all: {
+        label: "Decline all MCP elicitations",
+        desc: "Declines every MCP elicitation request and emits an Approval Blocked notice",
+      },
+    },
     allowedCallersLabel: "Allowed Callers (leave empty for any)",
     allowedCallersPlaceholder: "Any peer (select peers to restrict callers)",
     allowedCallersEmpty: "No other peers available",
@@ -1574,6 +1595,23 @@ const ZH_MESSAGES: Messages = {
     allowReuseSessionDesc: "允许注入到空闲的现有会话中",
     maxHopsLabel: "最大自治跳数",
     debounceLabel: "空闲防抖时长 (ms)",
+    elicitationPolicyLabel: "MCP 交互授权策略（Elicitation）",
+    elicitationPolicyHint:
+      "控制自治投递期间收到 MCP 交互式授权请求（如 Computer Use 桌面应用访问）时的自动响应策略。",
+    elicitationPolicies: {
+      approve_computer_use: {
+        label: "仅自动批准 Computer Use（默认）",
+        desc: "自动批准 computer-use 会话请求，拒绝未知 MCP 授权并推送审批拦截通知",
+      },
+      approve_all: {
+        label: "自动批准全部 MCP 授权",
+        desc: "在当前会话内自动批准所有 MCP 服务的交互式授权请求",
+      },
+      deny_all: {
+        label: "拒绝全部 MCP 授权",
+        desc: "拒绝所有 MCP 交互式授权请求并在房间内推送审批拦截通知",
+      },
+    },
     allowedCallersLabel: "允许的调用方（留空表示不限）",
     allowedCallersPlaceholder: "不限（点击从节点中多选限制调用方）",
     allowedCallersEmpty: "暂无其他可选节点",

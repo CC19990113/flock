@@ -16,6 +16,11 @@ export type PeerEndpoint =
 
 export type DispatchPreference = "app_first" | "app_only" | "cli_only";
 
+export type ElicitationPolicy =
+  | "approve_computer_use"
+  | "approve_all"
+  | "deny_all";
+
 export type InboundMode = "push_gui" | "push_cli" | "pull_inbox";
 
 export interface PeerPermissions {
@@ -29,6 +34,7 @@ export interface PeerPermissions {
   max_retries?: number;
   retry_backoff_ms?: number;
   dispatch_preference?: DispatchPreference;
+  elicitation_policy?: ElicitationPolicy;
 }
 
 export interface PeerProfile {

@@ -200,6 +200,29 @@ pub enum DispatchPreference {
     CliOnly,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ElicitationPolicy {
+    #[default]
+    #[serde(alias = "ApproveComputerUse", alias = "approve-computer-use")]
+    ApproveComputerUse,
+    #[serde(alias = "ApproveAll", alias = "approve-all")]
+    ApproveAll,
+    #[serde(alias = "DenyAll", alias = "deny-all")]
+    DenyAll,
+}
+
+impl fmt::Display for ElicitationPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = match self {
+            Self::ApproveComputerUse => "approve_computer_use",
+            Self::ApproveAll => "approve_all",
+            Self::DenyAll => "deny_all",
+        };
+        f.write_str(s)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerPermissions {
     #[serde(default = "default_true")]
@@ -222,6 +245,8 @@ pub struct PeerPermissions {
     pub retry_backoff_ms: u64,
     #[serde(default)]
     pub dispatch_preference: DispatchPreference,
+    #[serde(default)]
+    pub elicitation_policy: ElicitationPolicy,
 }
 
 impl Default for PeerPermissions {
@@ -237,6 +262,7 @@ impl Default for PeerPermissions {
             max_retries: DEFAULT_MAX_RETRIES,
             retry_backoff_ms: DEFAULT_RETRY_BACKOFF_MS,
             dispatch_preference: DispatchPreference::AppFirst,
+            elicitation_policy: ElicitationPolicy::ApproveComputerUse,
         }
     }
 }
@@ -901,6 +927,55 @@ mod tests {
         let perms: PeerPermissions = serde_json::from_str("{}").unwrap();
         assert_eq!(perms.max_retries, 3);
         assert_eq!(perms.retry_backoff_ms, 3000);
+        assert_eq!(
+            perms.elicitation_policy,
+            ElicitationPolicy::ApproveComputerUse
+        );
+
+        for (policy, canonical) in [
+            (ElicitationPolicy::ApproveComputerUse, "approve_computer_use"),
+            (ElicitationPolicy::ApproveAll, "approve_all"),
+            (ElicitationPolicy::DenyAll, "deny_all"),
+        ] {
+            let encoded = serde_json::to_string(&policy).unwrap();
+            assert_eq!(encoded, format!("\"{canonical}\""));
+            assert_eq!(policy.to_string(), canonical);
+            let decoded: ElicitationPolicy = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, policy);
+        }
+
+        // Backward-compatible TOML deserialization when `elicitation_policy` is omitted
+        let legacy_toml = r#"
+[[peers]]
+id = "chatgpt"
+display_name = "ChatGPT"
+harness_kind = "chatgpt"
+
+[peers.permissions]
+can_be_called = true
+dispatch_preference = "app_first"
+"#;
+        let parsed_toml: PeersConfig = toml::from_str(legacy_toml).unwrap();
+        assert_eq!(parsed_toml.peers.len(), 1);
+        assert_eq!(
+            parsed_toml.peers[0].permissions.elicitation_policy,
+            ElicitationPolicy::ApproveComputerUse
+        );
+
+        let explicit_toml = r#"
+[[peers]]
+id = "chatgpt"
+display_name = "ChatGPT"
+harness_kind = "chatgpt"
+
+[peers.permissions]
+elicitation_policy = "deny_all"
+"#;
+        let parsed_explicit: PeersConfig = toml::from_str(explicit_toml).unwrap();
+        assert_eq!(
+            parsed_explicit.peers[0].permissions.elicitation_policy,
+            ElicitationPolicy::DenyAll
+        );
 
         let room: Room =
             serde_json::from_str(r#"{"id":"r1","title":"Main","created_at":1,"updated_at":2}"#)

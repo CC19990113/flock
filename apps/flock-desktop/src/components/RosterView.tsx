@@ -16,6 +16,7 @@ import { ConfirmDialog } from "./ui/AlertDialog";
 import { UiSwitch } from "./ui/Switch";
 import type {
   DispatchPreference,
+  ElicitationPolicy,
   HarnessDetection,
   HarnessKind,
   PeerProfile,
@@ -46,6 +47,7 @@ const DEFAULT_NEW_PEER: PeerProfile = {
     max_autonomous_hops: 8,
     debounce_ms: 2000,
     dispatch_preference: "app_first",
+    elicitation_policy: "approve_computer_use",
   },
 };
 
@@ -653,6 +655,43 @@ export const RosterView: React.FC<RosterViewProps> = ({
                     />
                   </div>
                 )}
+
+                <div className="field full">
+                  <span className="field-label">{t.roster.elicitationPolicyLabel}</span>
+                  <SelectDropdown
+                    value={draft.permissions.elicitation_policy ?? "approve_computer_use"}
+                    options={[
+                      {
+                        value: "approve_computer_use",
+                        label: t.roster.elicitationPolicies.approve_computer_use.label,
+                        description: t.roster.elicitationPolicies.approve_computer_use.desc,
+                      },
+                      {
+                        value: "approve_all",
+                        label: t.roster.elicitationPolicies.approve_all.label,
+                        description: t.roster.elicitationPolicies.approve_all.desc,
+                      },
+                      {
+                        value: "deny_all",
+                        label: t.roster.elicitationPolicies.deny_all.label,
+                        description: t.roster.elicitationPolicies.deny_all.desc,
+                      },
+                    ]}
+                    onChange={(val) =>
+                      setDraft({
+                        ...draft,
+                        permissions: {
+                          ...draft.permissions,
+                          elicitation_policy: val as ElicitationPolicy,
+                        },
+                      })
+                    }
+                    ariaLabel={t.roster.elicitationPolicyLabel}
+                  />
+                  <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                    {t.roster.elicitationPolicyHint}
+                  </span>
+                </div>
 
                 <div className="field full">
                   <span className="field-label">{t.roster.allowedCallersLabel}</span>
