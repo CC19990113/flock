@@ -478,25 +478,8 @@ pub async fn run_codex_cli(
         .stdout
         .take()
         .ok_or_else(|| FlockError::Internal("codex stdout pipe unavailable".to_string()))?;
-    let stderr = child.stderr.take();
-
     // Drain stderr concurrently (bounded to 256 KiB) so pipe buffers never deadlock.
-    let stderr_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(mut err) = stderr {
-            let mut chunk = [0u8; 4096];
-            while let Ok(n) = err.read(&mut chunk).await {
-                if n == 0 {
-                    break;
-                }
-                if buf.len() < 256 * 1024 {
-                    let remaining = (256usize * 1024).saturating_sub(buf.len());
-                    buf.extend_from_slice(&chunk[..n.min(remaining)]);
-                }
-            }
-        }
-        String::from_utf8_lossy(&buf).into_owned()
-    });
+    let stderr_task = spawn_bounded_stderr_drain(child.stderr.take());
 
     let mut parser = CodexStreamParser::new(
         peer_id,
@@ -633,7 +616,35 @@ pub async fn run_codex_cli(
     })
 }
 
-async fn run_codex_queue_fallback(
+/// Maximum number of stderr bytes retained from a `codex` child process.
+pub(crate) const STDERR_CAPTURE_LIMIT: usize = 256 * 1024;
+
+/// Drains a child's stderr concurrently (retaining at most [`STDERR_CAPTURE_LIMIT`] bytes) so the
+/// pipe buffer can never fill up and deadlock the child.
+pub(crate) fn spawn_bounded_stderr_drain(
+    stderr: Option<tokio::process::ChildStderr>,
+) -> tokio::task::JoinHandle<String> {
+    tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut err) = stderr {
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = err.read(&mut chunk).await {
+                if n == 0 {
+                    break;
+                }
+                if buf.len() < STDERR_CAPTURE_LIMIT {
+                    let remaining = STDERR_CAPTURE_LIMIT.saturating_sub(buf.len());
+                    buf.extend_from_slice(&chunk[..n.min(remaining)]);
+                }
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    })
+}
+
+/// `codex queue --thread <id> --message <prompt> --resume` fallback used when a resume target
+/// already has an active writer (e.g. the ChatGPT Desktop app holds the thread open).
+pub(crate) async fn run_codex_queue_fallback(
     codex_bin: &Path,
     search_dirs: &[PathBuf],
     session_id: &str,
@@ -755,7 +766,7 @@ fn extract_item_text(item: &Value) -> Option<String> {
     None
 }
 
-fn extract_any_text(val: &Value) -> String {
+pub(crate) fn extract_any_text(val: &Value) -> String {
     if val.is_null() {
         return String::new();
     }
@@ -797,11 +808,11 @@ fn extract_error_text(val: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
-fn is_nonfatal_codex_config_warning(msg: &str) -> bool {
+pub(crate) fn is_nonfatal_codex_config_warning(msg: &str) -> bool {
     msg.trim_start().starts_with("Codex is ignoring ") || msg.contains("Codex is ignoring ")
 }
 
-fn first_non_empty_excerpt(text: &str) -> Option<String> {
+pub(crate) fn first_non_empty_excerpt(text: &str) -> Option<String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return None;

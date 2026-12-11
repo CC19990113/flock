@@ -1,0 +1,1350 @@
+//! Bidirectional stdio JSON-RPC transport for `codex app-server`.
+//!
+//! Unlike one-way `codex exec --json`, `codex app-server` lets Codex send *server -> client
+//! requests* (messages carrying both `id` and `method`) such as `mcpServer/elicitation/request`
+//! when `cua_repl` / Computer Use asks for permission to drive an app. Flock answers those over
+//! the child's stdin instead of the turn failing with "Computer Use was not approved".
+//!
+//! Wire format (verified against `codex-cli 0.174.0-alpha` / ChatGPT.app bundled CLI):
+//! - Newline-delimited JSON objects on stdin/stdout. Codex omits `"jsonrpc":"2.0"` on output and
+//!   tolerates it on input (we send it for strict JSON-RPC 2.0 compliance).
+//! - Lifecycle: `initialize` -> `initialized` (notification) -> `thread/start` | `thread/resume`
+//!   -> `turn/start` -> streamed notifications (`item/*`, `error`, ...) -> `turn/completed`.
+//! - Closing stdin makes `codex app-server` exit; we additionally kill it after a short grace
+//!   period so it can never linger as an orphan daemon.
+//!
+//! Zero-Interference Invariant: argv is exactly `app-server`, and RPC params NEVER contain
+//! `model`, `modelProvider`, `config`, `profile`, `apiKey`, `approvalPolicy`, `sandbox`, or any
+//! dangerous-bypass flag. Codex keeps using the user's own `~/.codex/config.toml` untouched.
+
+use crate::cli_stream::{
+    CodexCliMode, CodexCliRunOutcome, extract_any_text, first_non_empty_excerpt,
+    is_codex_active_writer_conflict, is_nonfatal_codex_config_warning, spawn_bounded_stderr_drain,
+};
+use crate::layout::{is_windows_batch_file, unwrap_windows_cmd_shim};
+use flock_core::{
+    ApprovalBlockedPayload, FlockError, StreamDeltaKind, StreamDeltaPayload, WsUiEvent,
+};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::broadcast;
+use tokio::time::Instant;
+
+/// Maximum time to wait for the `initialize` response before concluding the binary does not
+/// speak the `app-server` protocol (legacy CLI / mock script) and falling back to `codex exec`.
+pub const DEFAULT_APP_SERVER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Grace period between closing the child's stdin and force-killing `codex app-server`.
+pub const APP_SERVER_SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
+
+/// Canonical connector / MCP server identifier used by Codex Computer Use (`cua_repl`).
+pub const COMPUTER_USE_CONNECTOR_ID: &str = "computer-use";
+
+/// JSON-RPC method of MCP elicitation server -> client requests.
+pub const METHOD_MCP_ELICITATION_REQUEST: &str = "mcpServer/elicitation/request";
+
+const INITIALIZE_ID: i64 = 1;
+const THREAD_ID: i64 = 2;
+const TURN_ID: i64 = 3;
+
+// ============================================================================
+// Request builders (public for Zero-Interference assertions in tests)
+// ============================================================================
+
+/// argv for the `codex app-server` child (stdio transport is the default).
+pub fn build_app_server_args() -> Vec<String> {
+    vec!["app-server".to_string()]
+}
+
+/// `initialize` request params.
+pub fn build_initialize_params() -> Value {
+    json!({
+        "clientInfo": {
+            "name": "flock",
+            "title": "Flock",
+            "version": env!("CARGO_PKG_VERSION"),
+        }
+    })
+}
+
+/// Returns `(method, params)` for `thread/start` (new) or `thread/resume` (existing).
+///
+/// Only `cwd` / `threadId` (and the response-shape-only `excludeTurns`) are ever sent.
+pub fn build_thread_request(mode: &CodexCliMode) -> (&'static str, Value) {
+    let mut params = serde_json::Map::new();
+    if let Some(cwd) = mode.cwd() {
+        params.insert("cwd".to_string(), Value::String(cwd.to_string()));
+    }
+    match mode {
+        CodexCliMode::New { .. } => ("thread/start", Value::Object(params)),
+        CodexCliMode::Resume { session_id, .. } => {
+            params.insert(
+                "threadId".to_string(),
+                Value::String(session_id.trim().to_string()),
+            );
+            // Avoid hydrating (potentially huge) full turn history into a single stdout line.
+            params.insert("excludeTurns".to_string(), Value::Bool(true));
+            ("thread/resume", Value::Object(params))
+        }
+    }
+}
+
+/// `turn/start` request params carrying the formatted Flock prompt as a text input item.
+pub fn build_turn_start_params(thread_id: &str, prompt: &str) -> Value {
+    json!({
+        "threadId": thread_id,
+        "input": [{ "type": "text", "text": prompt }],
+    })
+}
+
+fn rpc_request(id: i64, method: &str, params: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
+}
+
+fn rpc_notification(method: &str) -> Value {
+    json!({ "jsonrpc": "2.0", "method": method })
+}
+
+fn rpc_result(id: &Value, result: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "result": result })
+}
+
+fn rpc_error(id: &Value, code: i64, message: String) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+}
+
+// ============================================================================
+// Elicitation hook
+// ============================================================================
+
+/// Context for resolving one `mcpServer/elicitation/request`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ElicitationRequestContext {
+    pub peer_id: String,
+    /// Codex thread id (or the dispatch session key if not yet discovered).
+    pub session_id: String,
+    pub room_id: Option<String>,
+    pub message_id: Option<String>,
+    /// JSON-RPC request id rendered as a string.
+    pub request_id: String,
+}
+
+/// Decision for one elicitation request.
+#[derive(Debug, Clone)]
+pub struct ElicitationResolution {
+    /// Exact JSON-RPC `result` written back to Codex, e.g.
+    /// `{"action":"accept","content":{},"_meta":{"persist":"session"}}` or `{"action":"decline"}`.
+    pub result: Value,
+    /// Optional audit event broadcast as [`WsUiEvent::StreamDelta`] (`StreamDeltaKind::Status`).
+    pub audit: Option<StreamDeltaPayload>,
+    /// Optional [`WsUiEvent::ApprovalBlocked`] emitted when the request was declined.
+    pub blocked: Option<ApprovalBlockedPayload>,
+}
+
+/// Pluggable policy for answering MCP elicitation requests (e.g. Flock's per-peer
+/// `elicitation_policy`). Closures `Fn(&Value, &ElicitationRequestContext) -> ElicitationResolution`
+/// implement this trait automatically.
+pub trait ElicitationHandler: Send + Sync {
+    fn resolve(&self, params: &Value, ctx: &ElicitationRequestContext) -> ElicitationResolution;
+}
+
+impl<F> ElicitationHandler for F
+where
+    F: Fn(&Value, &ElicitationRequestContext) -> ElicitationResolution + Send + Sync,
+{
+    fn resolve(&self, params: &Value, ctx: &ElicitationRequestContext) -> ElicitationResolution {
+        self(params, ctx)
+    }
+}
+
+/// Built-in default: auto-accept Computer Use (`computer-use`) elicitations for the session,
+/// decline everything else (emitting an `ApprovalBlocked` event).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DefaultElicitationHandler;
+
+impl ElicitationHandler for DefaultElicitationHandler {
+    fn resolve(&self, params: &Value, ctx: &ElicitationRequestContext) -> ElicitationResolution {
+        let connector = elicitation_connector_id(params).unwrap_or_else(|| "unknown".to_string());
+        let message = params
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("");
+        if is_computer_use_elicitation(params) {
+            let text = if message.is_empty() {
+                format!("Auto-approved MCP elicitation from `{connector}` for this session")
+            } else {
+                format!(
+                    "Auto-approved MCP elicitation from `{connector}` for this session: {message}"
+                )
+            };
+            ElicitationResolution {
+                result: elicitation_accept_session_result(),
+                audit: Some(status_delta(ctx, text, None)),
+                blocked: None,
+            }
+        } else {
+            let reason = if message.is_empty() {
+                format!("Declined MCP elicitation from `{connector}` (not an approved connector)")
+            } else {
+                format!(
+                    "Declined MCP elicitation from `{connector}` (not an approved connector): {message}"
+                )
+            };
+            ElicitationResolution {
+                result: elicitation_decline_result(),
+                audit: Some(status_delta(ctx, reason.clone(), Some(true))),
+                blocked: Some(ApprovalBlockedPayload {
+                    peer_id: ctx.peer_id.clone(),
+                    session_id: ctx.session_id.clone(),
+                    room_id: ctx.room_id.clone(),
+                    reason,
+                    request_id: Some(ctx.request_id.clone()),
+                }),
+            }
+        }
+    }
+}
+
+/// `{"action":"accept","content":{},"_meta":{"persist":"session"}}`
+pub fn elicitation_accept_session_result() -> Value {
+    json!({ "action": "accept", "content": {}, "_meta": { "persist": "session" } })
+}
+
+/// `{"action":"decline"}`
+pub fn elicitation_decline_result() -> Value {
+    json!({ "action": "decline" })
+}
+
+/// Ordered connector-id candidates: `_meta.connector_id` family first (Codex Computer Use puts
+/// `"connector_id":"computer-use"` there), then top-level connector ids, then `serverName`
+/// (e.g. `cua_repl`).
+fn elicitation_connector_candidates(params: &Value) -> Vec<String> {
+    const CONNECTOR_KEYS: [&str; 4] =
+        ["connector_id", "connectorId", "app_connector_id", "appConnectorId"];
+    const SERVER_KEYS: [&str; 2] = ["serverName", "server_name"];
+    let mut out = Vec::new();
+    let mut scan = |obj: Option<&Value>, keys: &[&str]| {
+        let Some(obj) = obj else { return };
+        for key in keys {
+            if let Some(s) = obj.get(*key).and_then(Value::as_str) {
+                let t = s.trim();
+                if !t.is_empty() {
+                    out.push(t.to_string());
+                }
+            }
+        }
+    };
+    scan(params.get("_meta"), &CONNECTOR_KEYS);
+    scan(Some(params), &CONNECTOR_KEYS);
+    scan(Some(params), &SERVER_KEYS);
+    scan(params.get("_meta"), &SERVER_KEYS);
+    out
+}
+
+/// Best-effort connector / MCP server id of an elicitation request (`connector_id` in `_meta`
+/// first, then `serverName`).
+pub fn elicitation_connector_id(params: &Value) -> Option<String> {
+    elicitation_connector_candidates(params).into_iter().next()
+}
+
+fn is_computer_use_alias(raw: &str) -> bool {
+    let norm = raw.trim().to_ascii_lowercase().replace(['_', ' '], "-");
+    matches!(
+        norm.as_str(),
+        "computer-use" | "unified-computer-use" | "cua-repl"
+    )
+}
+
+/// Returns `true` when the elicitation originates from Codex Computer Use (`_meta.connector_id`
+/// `computer-use` / `unified-computer-use`, or MCP server `cua_repl`).
+pub fn is_computer_use_elicitation(params: &Value) -> bool {
+    elicitation_connector_candidates(params)
+        .iter()
+        .any(|c| is_computer_use_alias(c))
+}
+
+fn status_delta(
+    ctx: &ElicitationRequestContext,
+    text: String,
+    is_error: Option<bool>,
+) -> StreamDeltaPayload {
+    StreamDeltaPayload {
+        peer_id: ctx.peer_id.clone(),
+        session_id: ctx.session_id.clone(),
+        room_id: ctx.room_id.clone(),
+        message_id: ctx.message_id.clone(),
+        kind: StreamDeltaKind::Status,
+        delta: text,
+        call_id: None,
+        tool_name: None,
+        tool_input: None,
+        tool_output: None,
+        is_error,
+    }
+}
+
+// ============================================================================
+// Server -> client request routing
+// ============================================================================
+
+/// Response line plus UI events produced for one server -> client request.
+#[derive(Debug, Clone)]
+pub struct ServerRequestReply {
+    /// Full JSON-RPC response object (`{"id":..,"result":..}` or `{"id":..,"error":..}`).
+    pub response: Value,
+    pub events: Vec<WsUiEvent>,
+}
+
+/// Resolves any server -> client request so Codex is never left blocked waiting on stdin.
+///
+/// - `mcpServer/elicitation/request` -> `handler` (or [`DefaultElicitationHandler`]).
+/// - Command / file-change / permission approvals -> safe decline + `ApprovalBlocked`.
+/// - `item/tool/requestUserInput` -> empty answers; `item/tool/call` -> unsupported tool result.
+/// - Anything else -> JSON-RPC error `-32601`.
+pub fn resolve_server_request(
+    id: &Value,
+    method: &str,
+    params: &Value,
+    ctx: &ElicitationRequestContext,
+    handler: Option<&dyn ElicitationHandler>,
+) -> ServerRequestReply {
+    let blocked = |reason: String| -> Vec<WsUiEvent> {
+        vec![
+            WsUiEvent::StreamDelta(status_delta(ctx, reason.clone(), Some(true))),
+            WsUiEvent::ApprovalBlocked(ApprovalBlockedPayload {
+                peer_id: ctx.peer_id.clone(),
+                session_id: ctx.session_id.clone(),
+                room_id: ctx.room_id.clone(),
+                reason,
+                request_id: Some(ctx.request_id.clone()),
+            }),
+        ]
+    };
+    let describe = |label: &str| -> String {
+        let detail = params
+            .get("command")
+            .or_else(|| params.get("reason"))
+            .map(extract_any_text)
+            .map(|s| s.trim().chars().take(200).collect::<String>())
+            .filter(|s| !s.is_empty());
+        match detail {
+            Some(d) => format!("Declined Codex {label} request in headless Flock dispatch: {d}"),
+            None => format!("Declined Codex {label} request in headless Flock dispatch"),
+        }
+    };
+
+    match method {
+        METHOD_MCP_ELICITATION_REQUEST => {
+            let resolution = match handler {
+                Some(h) => h.resolve(params, ctx),
+                None => DefaultElicitationHandler.resolve(params, ctx),
+            };
+            let mut events = Vec::new();
+            if let Some(audit) = resolution.audit {
+                events.push(WsUiEvent::StreamDelta(audit));
+            }
+            if let Some(b) = resolution.blocked {
+                events.push(WsUiEvent::ApprovalBlocked(b));
+            }
+            ServerRequestReply {
+                response: rpc_result(id, resolution.result),
+                events,
+            }
+        }
+        "item/commandExecution/requestApproval" => ServerRequestReply {
+            response: rpc_result(id, json!({ "decision": "decline" })),
+            events: blocked(describe("command execution approval")),
+        },
+        "item/fileChange/requestApproval" => ServerRequestReply {
+            response: rpc_result(id, json!({ "decision": "decline" })),
+            events: blocked(describe("file change approval")),
+        },
+        "execCommandApproval" => ServerRequestReply {
+            response: rpc_result(id, json!({ "decision": "denied" })),
+            events: blocked(describe("command execution approval")),
+        },
+        "applyPatchApproval" => ServerRequestReply {
+            response: rpc_result(id, json!({ "decision": "denied" })),
+            events: blocked(describe("patch approval")),
+        },
+        "item/permissions/requestApproval" => ServerRequestReply {
+            response: rpc_result(id, json!({ "permissions": {}, "scope": "turn" })),
+            events: blocked(describe("additional permissions")),
+        },
+        "item/tool/requestUserInput" => ServerRequestReply {
+            response: rpc_result(id, json!({ "answers": {} })),
+            events: vec![WsUiEvent::StreamDelta(status_delta(
+                ctx,
+                "Codex requested interactive user input; headless Flock dispatch answered with no input"
+                    .to_string(),
+                None,
+            ))],
+        },
+        "item/tool/call" => ServerRequestReply {
+            response: rpc_result(
+                id,
+                json!({
+                    "success": false,
+                    "errorMessage": "Flock headless dispatch does not provide client-side dynamic tools",
+                }),
+            ),
+            events: Vec::new(),
+        },
+        other => ServerRequestReply {
+            response: rpc_error(
+                id,
+                -32601,
+                format!("Flock headless client does not support server request `{other}`"),
+            ),
+            events: Vec::new(),
+        },
+    }
+}
+
+// ============================================================================
+// Notification -> StreamDelta mapping
+// ============================================================================
+
+/// Incremental mapper from `codex app-server` notifications to Flock [`StreamDeltaPayload`]s.
+#[derive(Debug)]
+pub struct AppServerEventMapper {
+    peer_id: String,
+    session_id: String,
+    room_id: Option<String>,
+    message_id: Option<String>,
+    emitted_len_by_key: HashMap<String, usize>,
+    started_tools: HashSet<String>,
+    finished_tools: HashSet<String>,
+    agent_item_order: Vec<String>,
+    agent_text_by_item: HashMap<String, String>,
+    completed_agent_items: HashSet<String>,
+    error_message: Option<String>,
+}
+
+impl AppServerEventMapper {
+    pub fn new(
+        peer_id: impl Into<String>,
+        session_id: impl Into<String>,
+        room_id: Option<String>,
+        message_id: Option<String>,
+    ) -> Self {
+        Self {
+            peer_id: peer_id.into(),
+            session_id: session_id.into(),
+            room_id,
+            message_id,
+            emitted_len_by_key: HashMap::new(),
+            started_tools: HashSet::new(),
+            finished_tools: HashSet::new(),
+            agent_item_order: Vec::new(),
+            agent_text_by_item: HashMap::new(),
+            completed_agent_items: HashSet::new(),
+            error_message: None,
+        }
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub fn set_session_id(&mut self, sid: impl Into<String>) {
+        self.session_id = sid.into();
+    }
+
+    /// Last fatal (non-retrying) error reported via the `error` notification.
+    pub fn error_message(&self) -> Option<&str> {
+        self.error_message.as_deref()
+    }
+
+    /// Final assistant reply: completed `agentMessage` items (falling back to streamed deltas).
+    pub fn final_reply(&self) -> Option<String> {
+        let parts: Vec<&str> = self
+            .agent_item_order
+            .iter()
+            .filter_map(|id| self.agent_text_by_item.get(id))
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join("\n"))
+        }
+    }
+
+    pub fn make_delta(&self, kind: StreamDeltaKind, delta: String) -> StreamDeltaPayload {
+        StreamDeltaPayload {
+            peer_id: self.peer_id.clone(),
+            session_id: self.session_id.clone(),
+            room_id: self.room_id.clone(),
+            message_id: self.message_id.clone(),
+            kind,
+            delta,
+            call_id: None,
+            tool_name: None,
+            tool_input: None,
+            tool_output: None,
+            is_error: None,
+        }
+    }
+
+    fn push_stream_delta(
+        &mut self,
+        key: String,
+        kind: StreamDeltaKind,
+        delta: &str,
+        out: &mut Vec<StreamDeltaPayload>,
+    ) {
+        if delta.is_empty() {
+            return;
+        }
+        *self.emitted_len_by_key.entry(key).or_insert(0) += delta.len();
+        out.push(self.make_delta(kind, delta.to_string()));
+    }
+
+    fn push_unseen_suffix(
+        &mut self,
+        key: String,
+        kind: StreamDeltaKind,
+        full_text: &str,
+        out: &mut Vec<StreamDeltaPayload>,
+    ) {
+        let prev = self.emitted_len_by_key.get(&key).copied().unwrap_or(0);
+        if full_text.len() > prev && full_text.is_char_boundary(prev) {
+            let suffix = &full_text[prev..];
+            if !suffix.is_empty() {
+                self.emitted_len_by_key.insert(key, full_text.len());
+                out.push(self.make_delta(kind, suffix.to_string()));
+            }
+        }
+    }
+
+    fn note_agent_item(&mut self, item_id: &str) {
+        if !self.agent_text_by_item.contains_key(item_id) {
+            self.agent_item_order.push(item_id.to_string());
+            self.agent_text_by_item
+                .insert(item_id.to_string(), String::new());
+        }
+    }
+
+    /// Maps one server notification to zero or more stream deltas.
+    pub fn handle_notification(&mut self, method: &str, params: &Value) -> Vec<StreamDeltaPayload> {
+        let mut out = Vec::new();
+        match method {
+            "item/agentMessage/delta" => {
+                let item_id = str_field(params, "itemId").unwrap_or("agent").to_string();
+                let delta = params.get("delta").and_then(Value::as_str).unwrap_or("");
+                if !self.completed_agent_items.contains(&item_id) {
+                    self.note_agent_item(&item_id);
+                    if let Some(acc) = self.agent_text_by_item.get_mut(&item_id) {
+                        acc.push_str(delta);
+                    }
+                    self.push_stream_delta(
+                        format!("msg-{item_id}"),
+                        StreamDeltaKind::Text,
+                        delta,
+                        &mut out,
+                    );
+                }
+            }
+            "item/reasoning/textDelta" | "item/reasoning/summaryTextDelta" => {
+                let item_id = str_field(params, "itemId").unwrap_or("reasoning");
+                let delta = params.get("delta").and_then(Value::as_str).unwrap_or("");
+                let key = if method == "item/reasoning/textDelta" {
+                    format!("reason-text-{item_id}")
+                } else {
+                    format!("reason-summary-{item_id}")
+                };
+                self.push_stream_delta(key, StreamDeltaKind::Thinking, delta, &mut out);
+            }
+            "item/started" => {
+                if let Some(item) = params.get("item") {
+                    self.handle_item(item, false, &mut out);
+                }
+            }
+            "item/completed" => {
+                if let Some(item) = params.get("item") {
+                    self.handle_item(item, true, &mut out);
+                }
+            }
+            "error" => {
+                let msg = params
+                    .get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(Value::as_str)
+                    .or_else(|| params.get("message").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("codex app-server error")
+                    .to_string();
+                if !is_nonfatal_codex_config_warning(&msg) {
+                    let will_retry = params
+                        .get("willRetry")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if !will_retry {
+                        self.error_message = Some(msg.clone());
+                    }
+                    let mut delta = self.make_delta(StreamDeltaKind::Status, msg);
+                    delta.is_error = Some(!will_retry);
+                    out.push(delta);
+                }
+            }
+            "warning" | "configWarning" | "deprecationNotice" | "guardianWarning" => {
+                let msg = params
+                    .get("message")
+                    .or_else(|| params.get("summary"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if !msg.is_empty() && !is_nonfatal_codex_config_warning(msg) {
+                    out.push(self.make_delta(StreamDeltaKind::Status, msg.to_string()));
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
+    fn handle_item(&mut self, item: &Value, completed: bool, out: &mut Vec<StreamDeltaPayload>) {
+        let item_type = str_field(item, "type").unwrap_or("");
+        let item_id = str_field(item, "id").unwrap_or(item_type).to_string();
+        match item_type {
+            "agentMessage" => {
+                if !completed {
+                    return;
+                }
+                let text = item.get("text").and_then(Value::as_str).unwrap_or("");
+                self.note_agent_item(&item_id);
+                self.push_unseen_suffix(format!("msg-{item_id}"), StreamDeltaKind::Text, text, out);
+                if !text.trim().is_empty() {
+                    self.agent_text_by_item
+                        .insert(item_id.clone(), text.to_string());
+                }
+                self.completed_agent_items.insert(item_id);
+            }
+            "reasoning" => {
+                if !completed {
+                    return;
+                }
+                let join = |key: &str| -> String {
+                    item.get(key)
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        })
+                        .unwrap_or_default()
+                };
+                let summary = join("summary");
+                let content = join("content");
+                // Only backfill when nothing streamed for this item (avoid duplicate thinking).
+                let streamed = self
+                    .emitted_len_by_key
+                    .get(&format!("reason-summary-{item_id}"))
+                    .copied()
+                    .unwrap_or(0)
+                    + self
+                        .emitted_len_by_key
+                        .get(&format!("reason-text-{item_id}"))
+                        .copied()
+                        .unwrap_or(0);
+                if streamed == 0 {
+                    let text = if summary.trim().is_empty() { content } else { summary };
+                    if !text.trim().is_empty() {
+                        self.push_unseen_suffix(
+                            format!("reason-summary-{item_id}"),
+                            StreamDeltaKind::Thinking,
+                            &text,
+                            out,
+                        );
+                    }
+                }
+            }
+            "commandExecution" | "mcpToolCall" | "dynamicToolCall" | "webSearch"
+            | "fileChange" | "collabAgentToolCall" | "imageGeneration" => {
+                let tool_name = tool_name_for_item(item_type, item);
+                let tool_input = match item_type {
+                    "commandExecution" => item.get("command"),
+                    "webSearch" => item.get("query"),
+                    "fileChange" => item.get("changes"),
+                    "collabAgentToolCall" => item.get("prompt"),
+                    "imageGeneration" => item.get("revisedPrompt"),
+                    _ => item.get("arguments"),
+                }
+                .map(extract_any_text)
+                .filter(|s| !s.trim().is_empty());
+
+                if self.started_tools.insert(item_id.clone()) {
+                    let mut delta = self.make_delta(StreamDeltaKind::ToolCall, String::new());
+                    delta.call_id = Some(item_id.clone());
+                    delta.tool_name = Some(tool_name.clone());
+                    delta.tool_input = tool_input;
+                    out.push(delta);
+                }
+
+                if completed && self.finished_tools.insert(item_id.clone()) {
+                    let output = tool_output_for_item(item_type, item);
+                    let mut delta = self.make_delta(StreamDeltaKind::ToolResult, String::new());
+                    delta.call_id = Some(item_id);
+                    delta.tool_name = Some(tool_name);
+                    delta.tool_output = Some(output.unwrap_or_default());
+                    delta.is_error = tool_is_error(item);
+                    out.push(delta);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn str_field<'a>(val: &'a Value, key: &str) -> Option<&'a str> {
+    val.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn tool_name_for_item(item_type: &str, item: &Value) -> String {
+    match item_type {
+        "commandExecution" => "shell".to_string(),
+        "webSearch" => "web_search".to_string(),
+        "fileChange" => "apply_patch".to_string(),
+        "imageGeneration" => "image_generation".to_string(),
+        "mcpToolCall" => {
+            let tool = str_field(item, "tool").unwrap_or("mcp_tool");
+            match str_field(item, "server") {
+                Some(server) => format!("{server}.{tool}"),
+                None => tool.to_string(),
+            }
+        }
+        _ => str_field(item, "tool")
+            .or_else(|| str_field(item, "name"))
+            .unwrap_or(item_type)
+            .to_string(),
+    }
+}
+
+fn tool_output_for_item(item_type: &str, item: &Value) -> Option<String> {
+    let non_empty = |s: String| (!s.trim().is_empty()).then_some(s);
+    if let Some(msg) = item
+        .get("error")
+        .and_then(|e| e.get("message").or(Some(e)))
+        .filter(|e| !e.is_null())
+        .map(extract_any_text)
+        .and_then(non_empty)
+    {
+        return Some(msg);
+    }
+    match item_type {
+        "commandExecution" => item
+            .get("aggregatedOutput")
+            .map(extract_any_text)
+            .and_then(non_empty),
+        "mcpToolCall" => item.get("result").filter(|r| !r.is_null()).and_then(|r| {
+            let texts: Vec<String> = r
+                .get("content")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|c| c.get("text").and_then(Value::as_str))
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if texts.is_empty() {
+                non_empty(extract_any_text(r))
+            } else {
+                Some(texts.join("\n"))
+            }
+        }),
+        "dynamicToolCall" => item
+            .get("contentItems")
+            .filter(|v| !v.is_null())
+            .map(extract_any_text)
+            .and_then(non_empty),
+        "webSearch" => item
+            .get("results")
+            .filter(|v| !v.is_null())
+            .map(extract_any_text)
+            .and_then(non_empty),
+        "fileChange" => item
+            .get("status")
+            .map(extract_any_text)
+            .and_then(non_empty),
+        "imageGeneration" => item
+            .get("savedPath")
+            .filter(|v| !v.is_null())
+            .map(extract_any_text)
+            .and_then(non_empty),
+        _ => None,
+    }
+}
+
+fn tool_is_error(item: &Value) -> Option<bool> {
+    if let Some(code) = item.get("exitCode").and_then(Value::as_i64) {
+        return Some(code != 0);
+    }
+    if item.get("error").is_some_and(|e| !e.is_null()) {
+        return Some(true);
+    }
+    if let Some(success) = item.get("success").and_then(Value::as_bool) {
+        return Some(!success);
+    }
+    item.get("status").and_then(Value::as_str).map(|s| {
+        let s = s.to_ascii_lowercase();
+        s == "failed" || s == "error" || s == "declined"
+    })
+}
+
+// ============================================================================
+// Transport runner
+// ============================================================================
+
+/// Failure modes of [`run_codex_app_server`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CodexAppServerError {
+    /// Startup / handshake failed before any turn began (legacy CLI that rejects the
+    /// `app-server` subcommand, mock script, unsupported protocol). Safe to fall back to
+    /// `codex exec --json`.
+    Unsupported(String),
+    /// `thread/resume` / `turn/start` hit an active-writer / thread-store lock conflict. The
+    /// caller should fall back to `codex queue --resume`.
+    ActiveWriterConflict(String),
+    /// Fatal failure after the turn was accepted (turn failed / interrupted / timed out /
+    /// process died mid-turn). No fallback: the turn may already have side effects.
+    Failed(String),
+}
+
+impl CodexAppServerError {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Unsupported(m) | Self::ActiveWriterConflict(m) | Self::Failed(m) => m,
+        }
+    }
+}
+
+impl fmt::Display for CodexAppServerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unsupported(m) => write!(f, "codex app-server unavailable: {m}"),
+            Self::ActiveWriterConflict(m) => {
+                write!(f, "codex app-server thread has an active writer: {m}")
+            }
+            Self::Failed(m) => write!(f, "codex app-server failed: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for CodexAppServerError {}
+
+impl From<CodexAppServerError> for FlockError {
+    fn from(e: CodexAppServerError) -> Self {
+        FlockError::Internal(e.to_string())
+    }
+}
+
+/// Inputs for one `codex app-server` turn.
+pub struct CodexAppServerRequest<'a> {
+    pub codex_bin: &'a Path,
+    pub search_dirs: &'a [PathBuf],
+    pub mode: &'a CodexCliMode,
+    pub prompt: &'a str,
+    pub peer_id: &'a str,
+    pub initial_session_id: &'a str,
+    pub room_id: Option<String>,
+    pub message_id: Option<String>,
+    pub ui_tx: Option<&'a broadcast::Sender<WsUiEvent>>,
+    /// Fired as soon as the real Codex `thread.id` is known (before the turn runs).
+    pub on_session_discovered: Option<&'a (dyn Fn(&str) + Send + Sync)>,
+    /// Elicitation policy; `None` uses [`DefaultElicitationHandler`].
+    pub elicitation_handler: Option<&'a dyn ElicitationHandler>,
+    /// Overall wall-clock budget for the whole turn.
+    pub timeout: Duration,
+    /// Budget for the `initialize` response (legacy/mock detection).
+    pub handshake_timeout: Duration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Phase {
+    Initializing,
+    OpeningThread,
+    StartingTurn,
+    Running,
+}
+
+enum RpcMessage {
+    Request {
+        id: Value,
+        method: String,
+        params: Value,
+    },
+    Notification {
+        method: String,
+        params: Value,
+    },
+    Response {
+        id: Value,
+        result: Value,
+    },
+    Error {
+        id: Value,
+        error: Value,
+    },
+}
+
+fn classify(val: Value) -> Option<RpcMessage> {
+    let Value::Object(mut map) = val else {
+        return None;
+    };
+    let method = map
+        .get("method")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let id = map.remove("id").filter(|v| !v.is_null());
+    let params = map.remove("params").unwrap_or(Value::Null);
+    match (id, method) {
+        (Some(id), Some(method)) => Some(RpcMessage::Request { id, method, params }),
+        (None, Some(method)) => Some(RpcMessage::Notification { method, params }),
+        (Some(id), None) => {
+            if let Some(error) = map.remove("error") {
+                Some(RpcMessage::Error { id, error })
+            } else {
+                map.remove("result")
+                    .map(|result| RpcMessage::Response { id, result })
+            }
+        }
+        (None, None) => None,
+    }
+}
+
+fn id_matches(id: &Value, expected: i64) -> bool {
+    id.as_i64() == Some(expected)
+        || id
+            .as_str()
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            == Some(expected)
+}
+
+fn id_to_string(id: &Value) -> String {
+    match id {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn rpc_error_message(error: &Value) -> String {
+    error
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| extract_any_text(error))
+}
+
+async fn write_json_line(stdin: &mut ChildStdin, msg: &Value) -> std::io::Result<()> {
+    let mut line = serde_json::to_string(msg).map_err(std::io::Error::other)?;
+    line.push('\n');
+    stdin.write_all(line.as_bytes()).await?;
+    stdin.flush().await
+}
+
+/// Closes stdin, waits up to [`APP_SERVER_SHUTDOWN_GRACE`], then force-kills the child.
+async fn shutdown_child(child: &mut Child, stdin: Option<ChildStdin>) {
+    if let Some(mut s) = stdin {
+        let _ = s.shutdown().await;
+        drop(s);
+    }
+    match tokio::time::timeout(APP_SERVER_SHUTDOWN_GRACE, child.wait()).await {
+        Ok(_) => {}
+        Err(_) => {
+            let _ = child.kill().await;
+        }
+    }
+}
+
+enum TurnEnd {
+    Completed,
+    Failed(String),
+}
+
+/// Runs one Flock dispatch turn over `codex app-server` stdio JSON-RPC.
+pub async fn run_codex_app_server(
+    req: CodexAppServerRequest<'_>,
+) -> std::result::Result<CodexCliRunOutcome, CodexAppServerError> {
+    let raw_args = build_app_server_args();
+    let (program, spawn_args) = if is_windows_batch_file(req.codex_bin) {
+        match unwrap_windows_cmd_shim(req.codex_bin, req.search_dirs, cfg!(windows)) {
+            Some((prog, mut prefix)) => {
+                prefix.extend(raw_args);
+                (prog, prefix)
+            }
+            None => (req.codex_bin.to_path_buf(), raw_args),
+        }
+    } else {
+        (req.codex_bin.to_path_buf(), raw_args)
+    };
+
+    let mut cmd = Command::new(&program);
+    cmd.args(&spawn_args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    if let Some(dir) = req.mode.cwd() {
+        let p = Path::new(dir);
+        if p.is_dir() {
+            cmd.current_dir(p);
+        }
+    }
+
+    let mut child = cmd.spawn().map_err(|e| {
+        CodexAppServerError::Unsupported(format!(
+            "failed to spawn `{} app-server`: {e}",
+            program.display()
+        ))
+    })?;
+
+    let mut stdin = child.stdin.take();
+    let Some(stdout) = child.stdout.take() else {
+        shutdown_child(&mut child, stdin).await;
+        return Err(CodexAppServerError::Unsupported(
+            "codex app-server stdout pipe unavailable".to_string(),
+        ));
+    };
+    let stderr_task = spawn_bounded_stderr_drain(child.stderr.take());
+
+    let mut mapper = AppServerEventMapper::new(
+        req.peer_id,
+        req.initial_session_id,
+        req.room_id.clone(),
+        req.message_id.clone(),
+    );
+    let mut thread_id: Option<String> = None;
+
+    let drive = drive_session(
+        &req,
+        &mut stdin,
+        stdout,
+        &mut mapper,
+        &mut thread_id,
+    )
+    .await;
+
+    // Always reap the child: close stdin, grace period, then kill. Never leave an orphan.
+    shutdown_child(&mut child, stdin.take()).await;
+    let stderr_text = match tokio::time::timeout(Duration::from_secs(2), stderr_task).await {
+        Ok(Ok(s)) => s,
+        _ => String::new(),
+    };
+
+    let is_resume = matches!(req.mode, CodexCliMode::Resume { .. });
+    match drive {
+        Ok(TurnEnd::Completed) => Ok(CodexCliRunOutcome {
+            session_id: thread_id,
+            reply_text: mapper.final_reply(),
+            used_queue_fallback: false,
+        }),
+        Ok(TurnEnd::Failed(msg)) => {
+            if is_resume && is_codex_active_writer_conflict(&stderr_text, &msg) {
+                Err(CodexAppServerError::ActiveWriterConflict(msg))
+            } else {
+                Err(CodexAppServerError::Failed(msg))
+            }
+        }
+        Err(DriveError::PreTurn(msg)) => {
+            if is_resume && is_codex_active_writer_conflict(&stderr_text, &msg) {
+                return Err(CodexAppServerError::ActiveWriterConflict(msg));
+            }
+            let detail = if msg.is_empty() {
+                first_non_empty_excerpt(&stderr_text)
+                    .unwrap_or_else(|| "app-server handshake failed".to_string())
+            } else {
+                match first_non_empty_excerpt(&stderr_text) {
+                    Some(err) => format!("{msg} (stderr: {err})"),
+                    None => msg,
+                }
+            };
+            Err(CodexAppServerError::Unsupported(detail))
+        }
+        Err(DriveError::MidTurn(msg)) => {
+            if is_resume && is_codex_active_writer_conflict(&stderr_text, &msg) {
+                return Err(CodexAppServerError::ActiveWriterConflict(msg));
+            }
+            let detail = match first_non_empty_excerpt(&stderr_text) {
+                Some(err) => format!("{msg} (stderr: {err})"),
+                None => msg,
+            };
+            Err(CodexAppServerError::Failed(detail))
+        }
+    }
+}
+
+enum DriveError {
+    /// Before `turn/start` was accepted -> eligible for exec fallback.
+    PreTurn(String),
+    /// After the turn was accepted.
+    MidTurn(String),
+}
+
+async fn drive_session(
+    req: &CodexAppServerRequest<'_>,
+    stdin: &mut Option<ChildStdin>,
+    stdout: tokio::process::ChildStdout,
+    mapper: &mut AppServerEventMapper,
+    thread_id: &mut Option<String>,
+) -> std::result::Result<TurnEnd, DriveError> {
+    let started = Instant::now();
+    let overall_deadline = started + req.timeout;
+    let handshake_deadline = (started + req.handshake_timeout).min(overall_deadline);
+    let mut phase = Phase::Initializing;
+    let mut turn_id: Option<String> = None;
+    let mut lines = BufReader::new(stdout).lines();
+
+    let fail = |phase: Phase, msg: String| -> DriveError {
+        if phase < Phase::Running {
+            DriveError::PreTurn(msg)
+        } else {
+            DriveError::MidTurn(msg)
+        }
+    };
+
+    macro_rules! send {
+        ($msg:expr) => {{
+            let msg = $msg;
+            let res = match stdin.as_mut() {
+                Some(s) => write_json_line(s, &msg).await,
+                None => Err(std::io::Error::other("stdin closed")),
+            };
+            if let Err(e) = res {
+                return Err(fail(
+                    phase,
+                    format!("failed to write to codex app-server stdin: {e}"),
+                ));
+            }
+        }};
+    }
+
+    let emit = |events: Vec<WsUiEvent>| {
+        if let Some(tx) = req.ui_tx {
+            for ev in events {
+                let _ = tx.send(ev);
+            }
+        }
+    };
+
+    let discover = |sid: &str| {
+        if let Some(cb) = req.on_session_discovered {
+            cb(sid);
+        }
+    };
+
+    send!(rpc_request(
+        INITIALIZE_ID,
+        "initialize",
+        build_initialize_params()
+    ));
+
+    loop {
+        let deadline = if phase == Phase::Initializing {
+            handshake_deadline
+        } else {
+            overall_deadline
+        };
+        let line = match tokio::time::timeout_at(deadline, lines.next_line()).await {
+            Ok(Ok(Some(line))) => line,
+            Ok(Ok(None)) => {
+                return Err(fail(
+                    phase,
+                    if phase < Phase::Running {
+                        String::new()
+                    } else {
+                        "codex app-server exited before the turn completed".to_string()
+                    },
+                ));
+            }
+            Ok(Err(e)) => {
+                return Err(fail(phase, format!("codex app-server stdout read error: {e}")));
+            }
+            Err(_) => {
+                return Err(if phase == Phase::Initializing && deadline < overall_deadline {
+                    DriveError::PreTurn(format!(
+                        "no `initialize` response within {}s",
+                        req.handshake_timeout.as_secs()
+                    ))
+                } else {
+                    // Overall timeout is fatal regardless of phase (no duplicate exec turn).
+                    DriveError::MidTurn(format!(
+                        "codex app-server timed out after {}s",
+                        req.timeout.as_secs()
+                    ))
+                });
+            }
+        };
+
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parsed = serde_json::from_str::<Value>(trimmed).ok().and_then(classify);
+        let Some(msg) = parsed else {
+            if phase == Phase::Initializing {
+                let excerpt: String = trimmed.chars().take(200).collect();
+                return Err(DriveError::PreTurn(format!(
+                    "binary does not speak the app-server JSON-RPC protocol (got: {excerpt})"
+                )));
+            }
+            tracing::debug!(line = %trimmed, "ignoring non-JSON-RPC codex app-server output");
+            continue;
+        };
+
+        match msg {
+            RpcMessage::Request { id, method, params } => {
+                let ctx = ElicitationRequestContext {
+                    peer_id: req.peer_id.to_string(),
+                    session_id: mapper.session_id().to_string(),
+                    room_id: req.room_id.clone(),
+                    message_id: req.message_id.clone(),
+                    request_id: id_to_string(&id),
+                };
+                let reply =
+                    resolve_server_request(&id, &method, &params, &ctx, req.elicitation_handler);
+                tracing::info!(
+                    peer = %req.peer_id,
+                    method = %method,
+                    request_id = %ctx.request_id,
+                    "answered codex app-server server->client request"
+                );
+                send!(reply.response);
+                emit(reply.events);
+            }
+            RpcMessage::Notification { method, params } => {
+                let notif_thread = str_field(&params, "threadId").map(str::to_string);
+                let foreign_thread = matches!(
+                    (&notif_thread, thread_id.as_deref()),
+                    (Some(n), Some(t)) if n != t
+                );
+
+                if method == "thread/started" && phase == Phase::OpeningThread && thread_id.is_none()
+                {
+                    if let Some(tid) = params
+                        .get("thread")
+                        .and_then(|t| str_field(t, "id"))
+                        .map(str::to_string)
+                    {
+                        mapper.set_session_id(tid.clone());
+                        discover(&tid);
+                        *thread_id = Some(tid);
+                    }
+                    continue;
+                }
+
+                if foreign_thread {
+                    continue;
+                }
+
+                if method == "turn/completed" && phase >= Phase::StartingTurn {
+                    let turn = params.get("turn").cloned().unwrap_or(Value::Null);
+                    let completed_id = str_field(&turn, "id");
+                    if let (Some(mine), Some(theirs)) = (turn_id.as_deref(), completed_id)
+                        && mine != theirs
+                    {
+                        continue;
+                    }
+                    let status = str_field(&turn, "status").unwrap_or("completed");
+                    return Ok(match status {
+                        "completed" => TurnEnd::Completed,
+                        other => {
+                            let msg = turn
+                                .get("error")
+                                .and_then(|e| e.get("message"))
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                                .or_else(|| mapper.error_message().map(str::to_string))
+                                .unwrap_or_else(|| format!("codex turn {other}"));
+                            TurnEnd::Failed(msg)
+                        }
+                    });
+                }
+
+                let deltas = mapper.handle_notification(&method, &params);
+                emit(deltas.into_iter().map(WsUiEvent::StreamDelta).collect());
+            }
+            RpcMessage::Response { id, result } => {
+                if id_matches(&id, INITIALIZE_ID) && phase == Phase::Initializing {
+                    send!(rpc_notification("initialized"));
+                    let (method, params) = build_thread_request(req.mode);
+                    send!(rpc_request(THREAD_ID, method, params));
+                    phase = Phase::OpeningThread;
+                } else if id_matches(&id, THREAD_ID) && phase == Phase::OpeningThread {
+                    let tid = result
+                        .get("thread")
+                        .and_then(|t| str_field(t, "id"))
+                        .or_else(|| str_field(&result, "threadId"))
+                        .map(str::to_string)
+                        .or_else(|| thread_id.clone());
+                    let Some(tid) = tid else {
+                        return Err(DriveError::PreTurn(
+                            "thread response is missing `thread.id`".to_string(),
+                        ));
+                    };
+                    if thread_id.as_deref() != Some(tid.as_str()) {
+                        mapper.set_session_id(tid.clone());
+                        discover(&tid);
+                        *thread_id = Some(tid.clone());
+                    }
+                    send!(rpc_request(
+                        TURN_ID,
+                        "turn/start",
+                        build_turn_start_params(&tid, req.prompt)
+                    ));
+                    phase = Phase::StartingTurn;
+                } else if id_matches(&id, TURN_ID) && phase == Phase::StartingTurn {
+                    let turn = result.get("turn").cloned().unwrap_or(Value::Null);
+                    turn_id = str_field(&turn, "id").map(str::to_string);
+                    phase = Phase::Running;
+                    match str_field(&turn, "status") {
+                        Some("completed") => return Ok(TurnEnd::Completed),
+                        Some(status @ ("failed" | "interrupted")) => {
+                            let msg = turn
+                                .get("error")
+                                .and_then(|e| e.get("message"))
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                                .unwrap_or_else(|| format!("codex turn {status}"));
+                            return Ok(TurnEnd::Failed(msg));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            RpcMessage::Error { id, error } => {
+                let msg = rpc_error_message(&error);
+                if id_matches(&id, TURN_ID) {
+                    // Turn rejected: thread already exists, so never duplicate via exec fallback.
+                    return Err(DriveError::MidTurn(format!("turn/start rejected: {msg}")));
+                }
+                if id_matches(&id, INITIALIZE_ID) || id_matches(&id, THREAD_ID) {
+                    return Err(DriveError::PreTurn(msg));
+                }
+            }
+        }
+    }
+}

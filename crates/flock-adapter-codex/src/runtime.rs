@@ -10,7 +10,14 @@
 //! - Anti-echo (`sentViaFlockSend` tracking via both `on_outbound_message` and `FlockStore` room history)
 //!   to suppress duplicate stdout `direct_reply` when `flock_send` already posted during the turn.
 
-use crate::cli_stream::{CodexCliMode, DEFAULT_CODEX_CLI_TIMEOUT, run_codex_cli};
+use crate::app_server::{
+    CodexAppServerError, CodexAppServerRequest, DEFAULT_APP_SERVER_HANDSHAKE_TIMEOUT,
+    DefaultElicitationHandler, ElicitationHandler, run_codex_app_server,
+};
+use crate::cli_stream::{
+    CodexCliMode, CodexCliRunOutcome, DEFAULT_CODEX_CLI_TIMEOUT, run_codex_cli,
+    run_codex_queue_fallback,
+};
 use crate::layout::{CHATGPT_PEER_ID, CodexLayout};
 use crate::session_log::{codex_fallback_id, parse_codex_log_file, read_codex_titles};
 use crate::sessiongraph::{locate_codex_session_log, scan_codex_sessions};
@@ -135,7 +142,25 @@ impl Drop for BusySessionGuard {
     }
 }
 
-/// Runtime adapter for OpenAI Codex CLI (`codex exec` / `codex exec resume`).
+/// Transport used by [`CodexRuntimeAdapter`] to drive a headless Codex turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CodexTransportMode {
+    /// Bidirectional `codex app-server` (answers Computer Use elicitations); transparently falls
+    /// back to `codex exec --json` when the binary does not speak the app-server protocol.
+    #[default]
+    AppServerFirst,
+    /// `codex app-server` only (no `codex exec` fallback).
+    AppServerOnly,
+    /// Legacy one-way `codex exec --json` only.
+    ExecOnly,
+}
+
+/// Builds the elicitation policy for a dispatch to `peer` (e.g. from
+/// `peer.permissions.elicitation_policy`). Defaults to [`DefaultElicitationHandler`].
+pub type ElicitationHandlerFactory =
+    Arc<dyn Fn(&PeerProfile) -> Arc<dyn ElicitationHandler> + Send + Sync>;
+
+/// Runtime adapter for OpenAI Codex CLI (`codex app-server`, falling back to `codex exec`).
 pub struct CodexRuntimeAdapter {
     layout: CodexLayout,
     store: Option<FlockStore>,
@@ -145,6 +170,9 @@ pub struct CodexRuntimeAdapter {
     search_system_path: bool,
     path_env: Option<String>,
     cli_timeout: Duration,
+    transport_mode: CodexTransportMode,
+    app_server_handshake_timeout: Duration,
+    elicitation_factory: Option<ElicitationHandlerFactory>,
     active_sessions: Arc<StdMutex<HashSet<(String, String)>>>,
     /// `(room_id, peer_id) -> latest outbound message timestamp_ms` recorded via `on_outbound_message`.
     sent_via_flock_send: StdMutex<HashMap<(String, String), i64>>,
@@ -163,6 +191,9 @@ impl CodexRuntimeAdapter {
             search_system_path: true,
             path_env: std::env::var("PATH").ok(),
             cli_timeout: DEFAULT_CODEX_CLI_TIMEOUT,
+            transport_mode: CodexTransportMode::default(),
+            app_server_handshake_timeout: DEFAULT_APP_SERVER_HANDSHAKE_TIMEOUT,
+            elicitation_factory: None,
             active_sessions: Arc::new(StdMutex::new(HashSet::new())),
             sent_via_flock_send: StdMutex::new(HashMap::new()),
         }
@@ -205,6 +236,30 @@ impl CodexRuntimeAdapter {
     pub fn with_cli_timeout(mut self, timeout: Duration) -> Self {
         self.cli_timeout = timeout;
         self
+    }
+
+    /// Selects the headless transport (default [`CodexTransportMode::AppServerFirst`]).
+    pub fn with_transport_mode(mut self, mode: CodexTransportMode) -> Self {
+        self.transport_mode = mode;
+        self
+    }
+
+    /// Overrides how long to wait for the `codex app-server` `initialize` response before
+    /// treating the binary as legacy (and, in `AppServerFirst`, falling back to `codex exec`).
+    pub fn with_app_server_handshake_timeout(mut self, timeout: Duration) -> Self {
+        self.app_server_handshake_timeout = timeout;
+        self
+    }
+
+    /// Installs a per-peer MCP elicitation policy factory (e.g. mapping
+    /// `peer.permissions.elicitation_policy` to a handler).
+    pub fn with_elicitation_handler_factory(mut self, factory: ElicitationHandlerFactory) -> Self {
+        self.elicitation_factory = Some(factory);
+        self
+    }
+
+    pub fn transport_mode(&self) -> CodexTransportMode {
+        self.transport_mode
     }
 
     pub fn layout(&self) -> &CodexLayout {
@@ -340,6 +395,100 @@ impl CodexRuntimeAdapter {
             workspace_path,
             run_state,
         );
+    }
+}
+
+/// Borrowed per-dispatch inputs shared by all transports.
+struct TurnInputs<'a> {
+    codex_bin: &'a Path,
+    search_dirs: &'a [PathBuf],
+    mode: &'a CodexCliMode,
+    prompt: &'a str,
+    peer_id: &'a str,
+    initial_session_id: &'a str,
+    room_id: Option<String>,
+    message_id: Option<String>,
+    on_session_discovered: &'a (dyn Fn(&str) + Send + Sync),
+    elicitation_handler: &'a dyn ElicitationHandler,
+}
+
+impl CodexRuntimeAdapter {
+    async fn run_exec(&self, t: &TurnInputs<'_>) -> Result<CodexCliRunOutcome> {
+        run_codex_cli(
+            t.codex_bin,
+            t.search_dirs,
+            t.mode,
+            t.prompt,
+            t.peer_id,
+            t.initial_session_id,
+            t.room_id.clone(),
+            t.message_id.clone(),
+            self.ui_tx.as_ref(),
+            Some(t.on_session_discovered),
+            self.cli_timeout,
+        )
+        .await
+    }
+
+    /// Runs one turn over the configured transport, applying `codex exec` (legacy binary) and
+    /// `codex queue --resume` (active-writer lock) fallbacks.
+    async fn run_turn(&self, t: TurnInputs<'_>) -> Result<CodexCliRunOutcome> {
+        if self.transport_mode == CodexTransportMode::ExecOnly {
+            return self.run_exec(&t).await;
+        }
+
+        let result = run_codex_app_server(CodexAppServerRequest {
+            codex_bin: t.codex_bin,
+            search_dirs: t.search_dirs,
+            mode: t.mode,
+            prompt: t.prompt,
+            peer_id: t.peer_id,
+            initial_session_id: t.initial_session_id,
+            room_id: t.room_id.clone(),
+            message_id: t.message_id.clone(),
+            ui_tx: self.ui_tx.as_ref(),
+            on_session_discovered: Some(t.on_session_discovered),
+            elicitation_handler: Some(t.elicitation_handler),
+            timeout: self.cli_timeout,
+            handshake_timeout: self.app_server_handshake_timeout,
+        })
+        .await;
+
+        match result {
+            Ok(outcome) => Ok(outcome),
+            Err(CodexAppServerError::ActiveWriterConflict(detail)) => match t.mode {
+                CodexCliMode::Resume { session_id, cwd } => {
+                    tracing::info!(
+                        peer = %t.peer_id,
+                        session_id = %session_id,
+                        detail = %detail,
+                        "codex app-server resume hit active writer lock; falling back to `codex queue --resume`"
+                    );
+                    run_codex_queue_fallback(
+                        t.codex_bin,
+                        t.search_dirs,
+                        session_id,
+                        cwd.as_deref(),
+                        t.prompt,
+                    )
+                    .await
+                }
+                CodexCliMode::New { .. } => {
+                    Err(CodexAppServerError::ActiveWriterConflict(detail).into())
+                }
+            },
+            Err(CodexAppServerError::Unsupported(detail))
+                if self.transport_mode == CodexTransportMode::AppServerFirst =>
+            {
+                tracing::info!(
+                    peer = %t.peer_id,
+                    detail = %detail,
+                    "codex app-server unavailable before turn start; falling back to `codex exec --json`"
+                );
+                self.run_exec(&t).await
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 }
 
@@ -609,20 +758,25 @@ impl HarnessRuntimeAdapter for CodexRuntimeAdapter {
             );
         };
 
-        let outcome = run_codex_cli(
-            &codex_bin,
-            &search_dirs,
-            &mode,
-            &prompt,
-            &req.peer.id,
-            &req.session_key,
-            Some(req.room_id.clone()),
-            first_msg.map(|m| m.id.clone()),
-            self.ui_tx.as_ref(),
-            Some(&on_session_discovered),
-            self.cli_timeout,
-        )
-        .await?;
+        let elicitation_handler: Arc<dyn ElicitationHandler> = match self.elicitation_factory {
+            Some(ref factory) => factory(&req.peer),
+            None => Arc::new(DefaultElicitationHandler),
+        };
+
+        let outcome = self
+            .run_turn(TurnInputs {
+                codex_bin: &codex_bin,
+                search_dirs: &search_dirs,
+                mode: &mode,
+                prompt: &prompt,
+                peer_id: &req.peer.id,
+                initial_session_id: &req.session_key,
+                room_id: Some(req.room_id.clone()),
+                message_id: first_msg.map(|m| m.id.clone()),
+                on_session_discovered: &on_session_discovered,
+                elicitation_handler: elicitation_handler.as_ref(),
+            })
+            .await?;
 
         let actual_session_id = outcome
             .session_id

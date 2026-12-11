@@ -11,8 +11,11 @@
 //! - [`assets`]: [`CodexAssetProvider`] implementing `flock_assets::HarnessAssetProvider`
 //! - [`cli_stream`]: Zero-Interference `codex exec` / `codex exec resume` command builder,
 //!   active-writer `codex queue` fallback, and `--json` NDJSON stream parser
+//! - [`app_server`]: bidirectional stdio JSON-RPC `codex app-server` transport answering
+//!   server -> client requests (`mcpServer/elicitation/request` for Computer Use, approvals)
 //! - [`runtime`]: [`CodexRuntimeAdapter`] implementing `flock_core::HarnessRuntimeAdapter`
 
+pub mod app_server;
 pub mod assets;
 pub mod cli_stream;
 pub mod installer;
@@ -21,6 +24,15 @@ pub mod runtime;
 pub mod session_log;
 pub mod sessiongraph;
 
+pub use app_server::{
+    APP_SERVER_SHUTDOWN_GRACE, AppServerEventMapper, COMPUTER_USE_CONNECTOR_ID,
+    CodexAppServerError, CodexAppServerRequest, DEFAULT_APP_SERVER_HANDSHAKE_TIMEOUT,
+    DefaultElicitationHandler, ElicitationHandler, ElicitationRequestContext,
+    ElicitationResolution, METHOD_MCP_ELICITATION_REQUEST, ServerRequestReply,
+    build_app_server_args, build_initialize_params, build_thread_request, build_turn_start_params,
+    elicitation_accept_session_result, elicitation_connector_id, elicitation_decline_result,
+    is_computer_use_elicitation, resolve_server_request, run_codex_app_server,
+};
 pub use assets::CodexAssetProvider;
 pub use cli_stream::{
     CodexCliMode, CodexCliRunOutcome, CodexStreamParser, CodexStreamSummary,
@@ -36,7 +48,9 @@ pub use layout::{
     resolve_home_dir_from_env, running_wsl_codex_homes, should_probe_wsl, unwrap_windows_cmd_shim,
     validate_session_id,
 };
-pub use runtime::{BusySessionGuard, CodexRuntimeAdapter};
+pub use runtime::{
+    BusySessionGuard, CodexRuntimeAdapter, CodexTransportMode, ElicitationHandlerFactory,
+};
 pub use session_log::{
     CodexLogEntry, CodexLogEntryKind, CodexParsedTurn, ParsedCodexLog, codex_fallback_id,
     extract_work_record_from_codex_log, fallback_title_from_text, is_codex_rollout,
