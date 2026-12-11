@@ -10,6 +10,7 @@ members = [
     "crates/flock-assets",
     "crates/flock-adapter-antigravity",
     "crates/flock-adapter-claude",
+    "crates/flock-adapter-codebuddy",
     "crates/flock-adapter-codex",
     "crates/flock-adapter-dsh",
     "crates/flock-adapter-grok",
