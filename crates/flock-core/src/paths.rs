@@ -208,6 +208,38 @@ pub fn grok_home() -> PathBuf {
     user_home_dir().join(".grok")
 }
 
+/// Returns `$WORKBUDDY_HOME` or `~/.workbuddy`.
+pub fn workbuddy_home() -> PathBuf {
+    if let Some(val) = std::env::var_os("WORKBUDDY_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(val);
+    }
+    user_home_dir().join(".workbuddy")
+}
+
+/// Returns `$WORKBUDDY_AI_HOME` or `~/.workbuddy-ai`.
+pub fn workbuddy_ai_home() -> PathBuf {
+    if let Some(val) = std::env::var_os("WORKBUDDY_AI_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(val);
+    }
+    user_home_dir().join(".workbuddy-ai")
+}
+
+/// Returns `$CODEBUDDY_HOME` or `~/.codebuddy`.
+pub fn codebuddy_home() -> PathBuf {
+    if let Some(val) = std::env::var_os("CODEBUDDY_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(val);
+    }
+    user_home_dir().join(".codebuddy")
+}
+
+/// Returns `$CODEBUDDY_CN_HOME` or `~/.codebuddycn`.
+pub fn codebuddy_cn_home() -> PathBuf {
+    if let Some(val) = std::env::var_os("CODEBUDDY_CN_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(val);
+    }
+    user_home_dir().join(".codebuddycn")
+}
+
 /// Returns `~/.claude.json` (Claude Code CLI user config file).
 pub fn claude_json_path() -> PathBuf {
     user_home_dir().join(".claude.json")
@@ -293,6 +325,50 @@ pub fn cursor_user_data_dir() -> PathBuf {
     let home = user_home_dir();
     let appdata = non_empty_env_path("APPDATA");
     resolve_cursor_user_data_dir(platform, &home, appdata.as_deref())
+}
+
+fn resolve_app_data_dir(
+    platform: DesktopConfigPlatform,
+    home: &Path,
+    appdata: Option<&Path>,
+    app_name: &str,
+) -> PathBuf {
+    match platform {
+        DesktopConfigPlatform::MacOs => home
+            .join("Library")
+            .join("Application Support")
+            .join(app_name),
+        DesktopConfigPlatform::Windows => appdata
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| home.join("AppData").join("Roaming"))
+            .join(app_name),
+        DesktopConfigPlatform::Linux => home.join(".config").join(app_name),
+    }
+}
+
+fn resolve_codebuddy_extension_data_dir(
+    platform: DesktopConfigPlatform,
+    home: &Path,
+    appdata: Option<&Path>,
+) -> PathBuf {
+    resolve_app_data_dir(platform, home, appdata, "CodeBuddyExtension")
+}
+
+/// Returns the platform-specific `CodeBuddyExtension` user-data directory:
+/// - macOS: `~/Library/Application Support/CodeBuddyExtension`
+/// - Windows: `%APPDATA%/CodeBuddyExtension`
+/// - Linux: `~/.config/CodeBuddyExtension`
+pub fn codebuddy_extension_data_dir() -> PathBuf {
+    let platform = if cfg!(target_os = "macos") {
+        DesktopConfigPlatform::MacOs
+    } else if cfg!(windows) {
+        DesktopConfigPlatform::Windows
+    } else {
+        DesktopConfigPlatform::Linux
+    };
+    let home = user_home_dir();
+    let appdata = non_empty_env_path("APPDATA");
+    resolve_codebuddy_extension_data_dir(platform, &home, appdata.as_deref())
 }
 
 fn lexical_normalize_path(path: &Path) -> PathBuf {
@@ -483,6 +559,37 @@ fn candidate_is_at_or_under_dir(
         || key_is_at_or_under_dir(candidate_canon, &dir_canon)
 }
 
+fn key_matches_root_file_prefix(candidate_key: &str, root_key: &str, file_prefix: &str) -> bool {
+    let Some(rest) = candidate_key
+        .strip_prefix(root_key)
+        .and_then(|r| r.strip_prefix('/'))
+    else {
+        return false;
+    };
+    !rest.contains('/')
+        && rest
+            .to_ascii_lowercase()
+            .starts_with(&file_prefix.to_ascii_lowercase())
+}
+
+fn candidate_matches_root_file_prefix(
+    candidate_lex: &str,
+    candidate_canon: &str,
+    root: &Path,
+    file_prefix: &str,
+    case_insensitive: bool,
+) -> bool {
+    let root_lex = normalized_cmp_key(root, case_insensitive);
+    if key_matches_root_file_prefix(candidate_lex, &root_lex, file_prefix)
+        || key_matches_root_file_prefix(candidate_canon, &root_lex, file_prefix)
+    {
+        return true;
+    }
+    let root_canon = normalized_cmp_key(&canonicalize_best_effort(root), case_insensitive);
+    key_matches_root_file_prefix(candidate_lex, &root_canon, file_prefix)
+        || key_matches_root_file_prefix(candidate_canon, &root_canon, file_prefix)
+}
+
 fn key_matches_cursor_project_secret(candidate_key: &str, projects_key: &str) -> bool {
     let Some(rest) = candidate_key.strip_prefix(projects_key) else {
         return false;
@@ -649,6 +756,189 @@ pub fn is_grok_forbidden_write_path_with_roots(
     )
 }
 
+fn is_workbuddy_forbidden_write_path_impl(
+    candidate_lex: &str,
+    candidate_canon: &str,
+    home_dir: &Path,
+    workbuddy_home_dir: &Path,
+    workbuddy_ai_home_dir: &Path,
+    case_insensitive: bool,
+) -> bool {
+    let roots = [
+        home_dir.join(".workbuddy"),
+        workbuddy_home_dir.to_path_buf(),
+        home_dir.join(".workbuddy-ai"),
+        workbuddy_ai_home_dir.to_path_buf(),
+    ];
+    for root in &roots {
+        for file_name in [
+            "keyblob",
+            "device-id",
+            "device-id.machine",
+            "login-device-nonce",
+            "qimei-cache.json",
+            "models.json",
+        ] {
+            if candidate_matches_exact(
+                candidate_lex,
+                candidate_canon,
+                &root.join(file_name),
+                case_insensitive,
+            ) {
+                return true;
+            }
+        }
+        for dir_name in ["security", "local_storage", "storage", "wbipc"] {
+            if candidate_is_at_or_under_dir(
+                candidate_lex,
+                candidate_canon,
+                &root.join(dir_name),
+                case_insensitive,
+            ) {
+                return true;
+            }
+        }
+        if candidate_matches_root_file_prefix(
+            candidate_lex,
+            candidate_canon,
+            root,
+            "workbuddy.db",
+            case_insensitive,
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Hard Zero-Interference Redline write-path check for WorkBuddy / WorkBuddy AI sensitive files
+/// against explicit `(home_dir, workbuddy_home_dir, workbuddy_ai_home_dir)` roots.
+pub fn is_workbuddy_forbidden_write_path_with_roots(
+    path: &Path,
+    home_dir: &Path,
+    workbuddy_home_dir: &Path,
+    workbuddy_ai_home_dir: &Path,
+) -> bool {
+    let case_insensitive = cfg!(any(windows, target_os = "macos"));
+    let candidate_lex = normalized_cmp_key(path, case_insensitive);
+    let candidate_canon = normalized_cmp_key(&canonicalize_best_effort(path), case_insensitive);
+    if path_touches_macos_app_bundle(&candidate_lex)
+        || path_touches_macos_app_bundle(&candidate_canon)
+    {
+        return true;
+    }
+    is_workbuddy_forbidden_write_path_impl(
+        &candidate_lex,
+        &candidate_canon,
+        home_dir,
+        workbuddy_home_dir,
+        workbuddy_ai_home_dir,
+        case_insensitive,
+    )
+}
+
+fn is_codebuddy_forbidden_write_path_impl(
+    candidate_lex: &str,
+    candidate_canon: &str,
+    home_dir: &Path,
+    codebuddy_home_dir: &Path,
+    codebuddy_cn_home_dir: &Path,
+    extra_ext_data_dir: Option<&Path>,
+    case_insensitive: bool,
+) -> bool {
+    let roots = [
+        home_dir.join(".codebuddy"),
+        codebuddy_home_dir.to_path_buf(),
+        home_dir.join(".codebuddycn"),
+        codebuddy_cn_home_dir.to_path_buf(),
+    ];
+    for root in &roots {
+        for dir_name in ["ide-acp", "ide-runs", "CodeBuddyExtension"] {
+            if candidate_is_at_or_under_dir(
+                candidate_lex,
+                candidate_canon,
+                &root.join(dir_name),
+                case_insensitive,
+            ) {
+                return true;
+            }
+        }
+        if candidate_matches_root_file_prefix(
+            candidate_lex,
+            candidate_canon,
+            root,
+            "codebuddy.db",
+            case_insensitive,
+        ) {
+            return true;
+        }
+    }
+
+    let mut ext_data_dirs = vec![
+        resolve_codebuddy_extension_data_dir(DesktopConfigPlatform::MacOs, home_dir, None),
+        resolve_codebuddy_extension_data_dir(DesktopConfigPlatform::Windows, home_dir, None),
+        resolve_codebuddy_extension_data_dir(DesktopConfigPlatform::Linux, home_dir, None),
+    ];
+    if let Some(extra) = extra_ext_data_dir {
+        ext_data_dirs.push(extra.to_path_buf());
+    }
+    for ext_dir in &ext_data_dirs {
+        if candidate_is_at_or_under_dir(candidate_lex, candidate_canon, ext_dir, case_insensitive) {
+            return true;
+        }
+    }
+
+    for app_name in ["CodeBuddy", "CodeBuddy CN"] {
+        for platform in [
+            DesktopConfigPlatform::MacOs,
+            DesktopConfigPlatform::Windows,
+            DesktopConfigPlatform::Linux,
+        ] {
+            let auth_dir = resolve_app_data_dir(platform, home_dir, None, app_name)
+                .join("Data")
+                .join("Public")
+                .join("auth");
+            if candidate_is_at_or_under_dir(
+                candidate_lex,
+                candidate_canon,
+                &auth_dir,
+                case_insensitive,
+            ) {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+/// Hard Zero-Interference Redline write-path check for CodeBuddy / CodeBuddy CN sensitive files
+/// against explicit `(home_dir, codebuddy_home_dir, codebuddy_cn_home_dir)` roots.
+pub fn is_codebuddy_forbidden_write_path_with_roots(
+    path: &Path,
+    home_dir: &Path,
+    codebuddy_home_dir: &Path,
+    codebuddy_cn_home_dir: &Path,
+) -> bool {
+    let case_insensitive = cfg!(any(windows, target_os = "macos"));
+    let candidate_lex = normalized_cmp_key(path, case_insensitive);
+    let candidate_canon = normalized_cmp_key(&canonicalize_best_effort(path), case_insensitive);
+    if path_touches_macos_app_bundle(&candidate_lex)
+        || path_touches_macos_app_bundle(&candidate_canon)
+    {
+        return true;
+    }
+    is_codebuddy_forbidden_write_path_impl(
+        &candidate_lex,
+        &candidate_canon,
+        home_dir,
+        codebuddy_home_dir,
+        codebuddy_cn_home_dir,
+        None,
+        case_insensitive,
+    )
+}
+
 fn is_forbidden_write_path_impl(
     path: &Path,
     home_dir: &Path,
@@ -727,6 +1017,31 @@ fn is_forbidden_write_path_impl(
         return true;
     }
 
+    // 6. WorkBuddy / WorkBuddy AI auth, keyblob, device IDs, local storage, IPC, and session DBs
+    if is_workbuddy_forbidden_write_path_impl(
+        &candidate_lex,
+        &candidate_canon,
+        home_dir,
+        &home_dir.join(".workbuddy"),
+        &home_dir.join(".workbuddy-ai"),
+        case_insensitive,
+    ) {
+        return true;
+    }
+
+    // 7. CodeBuddy / CodeBuddy CN session DBs, IDE ACP/runs, and CodeBuddyExtension auth
+    if is_codebuddy_forbidden_write_path_impl(
+        &candidate_lex,
+        &candidate_canon,
+        home_dir,
+        &home_dir.join(".codebuddy"),
+        &home_dir.join(".codebuddycn"),
+        None,
+        case_insensitive,
+    ) {
+        return true;
+    }
+
     false
 }
 
@@ -739,6 +1054,8 @@ fn is_forbidden_write_path_impl(
 /// - `$DSH_HOME/sessiongraph/index.db` (plus `-wal`, `-shm`, `-journal` sidecars)
 /// - `$DSH_HOME/profiles/*/cordis.yml` (user root Cordis file; does not match `cordis.patch.yml`)
 /// - Grok Build / Cursor auth, CLI state, session DBs, managed TOMLs, and VS Code `state.vscdb*`
+/// - WorkBuddy / WorkBuddy AI keyblob, device IDs, security, storage, IPC, and `workbuddy.db*`
+/// - CodeBuddy / CodeBuddy CN `codebuddy.db*`, `ide-acp/`, `ide-runs/`, and `CodeBuddyExtension/Data/Public/auth`
 pub fn is_forbidden_write_path_with_roots(
     path: &Path,
     home_dir: &Path,
@@ -755,7 +1072,8 @@ pub fn is_forbidden_write_path_with_roots(
 }
 
 /// Hard Zero-Interference Redline write-path check using environment-derived roots
-/// (`user_home_dir()`, `gemini_home()`, `dsh_home()`, `cursor_home()`, `grok_home()`).
+/// (`user_home_dir()`, `gemini_home()`, `dsh_home()`, `cursor_home()`, `grok_home()`,
+/// `workbuddy_home()`, `workbuddy_ai_home()`, `codebuddy_home()`, `codebuddy_cn_home()`).
 pub fn is_forbidden_write_path(path: &Path) -> bool {
     let home = user_home_dir();
     if is_forbidden_write_path_with_roots(path, &home, &gemini_home(), &dsh_home()) {
@@ -765,13 +1083,35 @@ pub fn is_forbidden_write_path(path: &Path) -> bool {
     let candidate_lex = normalized_cmp_key(path, case_insensitive);
     let candidate_canon = normalized_cmp_key(&canonicalize_best_effort(path), case_insensitive);
     let ud_dir = cursor_user_data_dir();
-    is_grok_forbidden_write_path_impl(
+    if is_grok_forbidden_write_path_impl(
         &candidate_lex,
         &candidate_canon,
         &home,
         &cursor_home(),
         &grok_home(),
         Some(&ud_dir),
+        case_insensitive,
+    ) {
+        return true;
+    }
+    if is_workbuddy_forbidden_write_path_impl(
+        &candidate_lex,
+        &candidate_canon,
+        &home,
+        &workbuddy_home(),
+        &workbuddy_ai_home(),
+        case_insensitive,
+    ) {
+        return true;
+    }
+    let ext_data_dir = codebuddy_extension_data_dir();
+    is_codebuddy_forbidden_write_path_impl(
+        &candidate_lex,
+        &candidate_canon,
+        &home,
+        &codebuddy_home(),
+        &codebuddy_cn_home(),
+        Some(&ext_data_dir),
         case_insensitive,
     )
 }
@@ -972,6 +1312,29 @@ mod tests {
             resolve_cursor_user_data_dir(DesktopConfigPlatform::Linux, &fake_home, None),
             fake_home.join(".config").join("Cursor")
         );
+        assert_eq!(
+            resolve_codebuddy_extension_data_dir(DesktopConfigPlatform::MacOs, &fake_home, None),
+            fake_home
+                .join("Library")
+                .join("Application Support")
+                .join("CodeBuddyExtension")
+        );
+        assert_eq!(
+            resolve_codebuddy_extension_data_dir(
+                DesktopConfigPlatform::Windows,
+                &fake_home,
+                Some(&fake_appdata),
+            ),
+            fake_appdata.join("CodeBuddyExtension")
+        );
+        assert_eq!(
+            resolve_codebuddy_extension_data_dir(DesktopConfigPlatform::Linux, &fake_home, None),
+            fake_home.join(".config").join("CodeBuddyExtension")
+        );
+        assert!(workbuddy_home().ends_with(".workbuddy") || std::env::var_os("WORKBUDDY_HOME").is_some());
+        assert!(workbuddy_ai_home().ends_with(".workbuddy-ai") || std::env::var_os("WORKBUDDY_AI_HOME").is_some());
+        assert!(codebuddy_home().ends_with(".codebuddy") || std::env::var_os("CODEBUDDY_HOME").is_some());
+        assert!(codebuddy_cn_home().ends_with(".codebuddycn") || std::env::var_os("CODEBUDDY_CN_HOME").is_some());
     }
 
     #[test]
@@ -1460,6 +1823,150 @@ mod tests {
             &home,
             &custom_gemini,
             &custom_dsh,
+        ));
+
+        // 6. WorkBuddy / WorkBuddy AI sensitive files and allowed siblings
+        let custom_wb = tmp.path().join("custom-wb");
+        let custom_wb_ai = tmp.path().join("custom-wb-ai");
+        for root in [home.join(".workbuddy"), home.join(".workbuddy-ai")] {
+            for p in [
+                root.join("keyblob"),
+                root.join("device-id"),
+                root.join("device-id.machine"),
+                root.join("login-device-nonce"),
+                root.join("security").join("session.key"),
+                root.join("local_storage").join("leveldb"),
+                root.join("storage").join("global.json"),
+                root.join("qimei-cache.json"),
+                root.join("models.json"),
+                root.join("wbipc").join("sock"),
+                root.join("workbuddy.db"),
+                root.join("workbuddy.db-wal"),
+                root.join("workbuddy.db-shm"),
+                root.join("workbuddy.db-journal"),
+            ] {
+                assert!(
+                    is_forbidden_write_path_with_roots(&p, &home, &custom_gemini, &custom_dsh),
+                    "expected {} to be forbidden",
+                    p.display()
+                );
+            }
+            for allowed in [
+                root.join("mcp.json"),
+                root.join("settings.json"),
+                root.join("skills").join("demo"),
+            ] {
+                assert!(
+                    !is_forbidden_write_path_with_roots(
+                        &allowed,
+                        &home,
+                        &custom_gemini,
+                        &custom_dsh
+                    ),
+                    "expected {} to be allowed",
+                    allowed.display()
+                );
+            }
+        }
+        for app_path in [
+            PathBuf::from("/Applications/WorkBuddy.app/Contents/MacOS/WorkBuddy"),
+            PathBuf::from("/Applications/WorkBuddy AI.app/Contents/Resources/app.asar"),
+        ] {
+            assert!(is_forbidden_write_path_with_roots(
+                &app_path,
+                &home,
+                &custom_gemini,
+                &custom_dsh
+            ));
+        }
+        assert!(is_workbuddy_forbidden_write_path_with_roots(
+            &custom_wb.join("keyblob"),
+            &home,
+            &custom_wb,
+            &custom_wb_ai,
+        ));
+        assert!(is_workbuddy_forbidden_write_path_with_roots(
+            &custom_wb_ai.join("workbuddy.db-wal"),
+            &home,
+            &custom_wb,
+            &custom_wb_ai,
+        ));
+
+        // 7. CodeBuddy / CodeBuddy CN sensitive files and allowed siblings
+        let custom_cb = tmp.path().join("custom-cb");
+        let custom_cb_cn = tmp.path().join("custom-cb-cn");
+        for root in [home.join(".codebuddy"), home.join(".codebuddycn")] {
+            for p in [
+                root.join("codebuddy.db"),
+                root.join("codebuddy.db-wal"),
+                root.join("codebuddy.db-shm"),
+                root.join("codebuddy.db-journal"),
+                root.join("ide-acp").join("session.json"),
+                root.join("ide-runs").join("run1"),
+                root.join("CodeBuddyExtension").join("Data").join("Public").join("auth"),
+            ] {
+                assert!(
+                    is_forbidden_write_path_with_roots(&p, &home, &custom_gemini, &custom_dsh),
+                    "expected {} to be forbidden",
+                    p.display()
+                );
+            }
+            for allowed in [
+                root.join("mcp.json"),
+                root.join("settings.json"),
+                root.join("skills").join("demo"),
+            ] {
+                assert!(
+                    !is_forbidden_write_path_with_roots(
+                        &allowed,
+                        &home,
+                        &custom_gemini,
+                        &custom_dsh
+                    ),
+                    "expected {} to be allowed",
+                    allowed.display()
+                );
+            }
+        }
+        for p in [
+            home.join("Library")
+                .join("Application Support")
+                .join("CodeBuddyExtension")
+                .join("Data")
+                .join("Public")
+                .join("auth")
+                .join("session.json"),
+            home.join("AppData")
+                .join("Roaming")
+                .join("CodeBuddyExtension")
+                .join("Data")
+                .join("Public")
+                .join("auth"),
+            home.join(".config")
+                .join("CodeBuddyExtension")
+                .join("Data")
+                .join("Public")
+                .join("auth"),
+            PathBuf::from("/Applications/CodeBuddy.app/Contents/MacOS/CodeBuddy"),
+            PathBuf::from("/Applications/CodeBuddy CN.app/Contents/Resources/app/bin/code"),
+        ] {
+            assert!(
+                is_forbidden_write_path_with_roots(&p, &home, &custom_gemini, &custom_dsh),
+                "expected {} to be forbidden",
+                p.display()
+            );
+        }
+        assert!(is_codebuddy_forbidden_write_path_with_roots(
+            &custom_cb.join("codebuddy.db-wal"),
+            &home,
+            &custom_cb,
+            &custom_cb_cn,
+        ));
+        assert!(is_codebuddy_forbidden_write_path_with_roots(
+            &custom_cb_cn.join("ide-runs").join("r1"),
+            &home,
+            &custom_cb,
+            &custom_cb_cn,
         ));
     }
 }

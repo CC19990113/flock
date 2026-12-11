@@ -2,7 +2,21 @@ use flock_core::{FlockError, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const ALL_ASSET_PEERS: [&str; 5] = ["antigravity", "dsh", "chatgpt", "claude", "grok"];
+pub const ALL_ASSET_PEERS: [&str; 13] = [
+    "antigravity",
+    "dsh",
+    "chatgpt",
+    "claude",
+    "grok",
+    "workbuddy",
+    "workbuddy_cli",
+    "workbuddy_ai",
+    "workbuddy_ai_cli",
+    "codebuddy_cn",
+    "codebuddy_cn_cli",
+    "codebuddy",
+    "codebuddy_cli",
+];
 
 pub const MASKED_SECRET: &str = "••••••••";
 
@@ -632,5 +646,36 @@ mod tests {
         assert!(validate_asset_id("a/b").is_err());
         assert!(validate_asset_id("").is_err());
         assert_eq!(validate_asset_id("chrome-devtools").unwrap(), "chrome-devtools");
+    }
+
+    #[test]
+    fn normalize_peer_set_accepts_all_13_canonical_peers() {
+        assert_eq!(ALL_ASSET_PEERS.len(), 13);
+        let input: BTreeSet<String> = [
+            " Antigravity ",
+            "DSH",
+            "chatgpt",
+            "claude",
+            "grok",
+            "WorkBuddy",
+            "workbuddy_cli",
+            "workbuddy_ai",
+            "workbuddy_ai_cli",
+            "codebuddy_cn",
+            "codebuddy_cn_cli",
+            "codebuddy",
+            "codebuddy_cli",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let norm = normalize_peer_set(&input).unwrap();
+        assert_eq!(norm.len(), 13);
+        for peer in ALL_ASSET_PEERS {
+            assert!(norm.contains(peer), "missing peer {peer}");
+        }
+
+        let bad: BTreeSet<String> = ["buddycn".to_string()].into_iter().collect();
+        assert!(normalize_peer_set(&bad).is_err());
     }
 }

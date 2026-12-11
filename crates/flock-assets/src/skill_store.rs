@@ -321,13 +321,25 @@ fn reconcile_skill_links(
     }
     let flock_skills_root = paths.skills_dir();
 
+    // Group by canonical skill directory so co-located peers (e.g. GUI + CLI sharing one
+    // directory such as `~/.workbuddy/skills` or `~/.codebuddy/skills`) remain linked whenever
+    // at least one peer mapped to that directory is enabled.
+    let mut dir_groups: Vec<(PathBuf, PathBuf, String, bool)> = Vec::new();
     for harness in crate::types::ALL_ASSET_PEERS {
         let Some(skills_root) = paths.canonical_skill_dir(harness) else {
             continue;
         };
-        let link_path = skills_root.join(skill_id);
+        let canon_root = fs::canonicalize(&skills_root).unwrap_or_else(|_| skills_root.clone());
         let should_enable = enabled_peers.contains(harness);
+        if let Some(existing) = dir_groups.iter_mut().find(|(c, ..)| *c == canon_root) {
+            existing.3 |= should_enable;
+        } else {
+            dir_groups.push((canon_root, skills_root, harness.to_string(), should_enable));
+        }
+    }
 
+    for (_, skills_root, harness, should_enable) in dir_groups {
+        let link_path = skills_root.join(skill_id);
         if should_enable {
             if is_link_entry(&link_path) {
                 if points_into_dir(&link_path, &flock_skills_root) {

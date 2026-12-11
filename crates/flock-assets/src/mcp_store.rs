@@ -229,7 +229,7 @@ fn is_host_bound_non_portable_transport(transport: &McpTransport) -> bool {
         return true;
     }
     let norm = trimmed.replace('\\', "/").to_ascii_lowercase();
-    const HOST_BUNDLE_MARKERS: [&str; 8] = [
+    const HOST_BUNDLE_MARKERS: [&str; 12] = [
         "chatgpt.app/contents/resources/",
         "codex computer use.app",
         "skycomputeruseclient",
@@ -238,6 +238,10 @@ fn is_host_bound_non_portable_transport(transport: &McpTransport) -> bool {
         "grok build.app/contents/",
         "windsurf.app/contents/",
         "antigravity.app/contents/",
+        "workbuddy.app/contents/",
+        "workbuddy ai.app/contents/",
+        "codebuddy.app/contents/",
+        "codebuddy cn.app/contents/",
     ];
     if HOST_BUNDLE_MARKERS.iter().any(|m| norm.contains(m)) {
         return true;

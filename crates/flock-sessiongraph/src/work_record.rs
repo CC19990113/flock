@@ -1357,4 +1357,177 @@ mod tests {
             Some("from live grok locate_session_log")
         );
     }
+
+    #[test]
+    fn pluggable_buddy_scanners_dispatch_cleanly_for_workbuddy_workbuddy_ai_and_codebuddy() {
+        struct PluggableBuddyScanner {
+            source_id: &'static str,
+            indexed_log: PathBuf,
+            live_log: PathBuf,
+            indexed_sid: String,
+            live_sid: String,
+        }
+
+        impl SessionSourceScanner for PluggableBuddyScanner {
+            fn source_id(&self) -> &'static str {
+                self.source_id
+            }
+
+            fn scan(&self, _config: &SessionGraphConfig) -> Vec<crate::DiscoveredSession> {
+                vec![crate::DiscoveredSession {
+                    source: self.source_id,
+                    source_path: self.indexed_log.display().to_string(),
+                    session_dir: self.indexed_log.parent().unwrap().to_path_buf(),
+                    file_path: self.indexed_log.clone(),
+                    workspace_fallback: format!("/tmp/ws-{}", self.source_id),
+                    id_fallback: self.indexed_sid.clone(),
+                    mtime: 400,
+                    size: 24,
+                    payload: crate::DiscoveredPayload::Preparsed(crate::ParsedSession {
+                        id: self.indexed_sid.clone(),
+                        cwd: format!("/tmp/ws-{}", self.source_id),
+                        title: Some(format!("{} session", self.source_id)),
+                        created_at: 400,
+                        last_at: 400,
+                        parent_session: None,
+                        origin: Some(self.source_id.to_owned()),
+                        agent_preset: None,
+                        turns: 1,
+                        entries: vec![crate::ParsedEntry {
+                            seq: 1,
+                            time: 400,
+                            turn: Some(1),
+                            kind: "user",
+                            text: format!("dispatch token {}", self.source_id),
+                            clipped: false,
+                        }],
+                    }),
+                }]
+            }
+
+            fn parse(
+                &self,
+                _discovered: &crate::DiscoveredSession,
+                _limits: &crate::ParseLimits,
+            ) -> Result<crate::ParsedSession, String> {
+                Err("unused".to_owned())
+            }
+
+            fn locate_session_log(
+                &self,
+                _config: &SessionGraphConfig,
+                session_id: &str,
+            ) -> Option<PathBuf> {
+                (session_id == self.live_sid).then(|| self.live_log.clone())
+            }
+
+            fn extract_work_record(
+                &self,
+                source_path: &Path,
+                req: &WorkRecordRequest,
+            ) -> crate::Result<Option<WorkRecordResult>> {
+                let label = if source_path == self.indexed_log {
+                    format!("indexed {}", self.source_id)
+                } else {
+                    assert_eq!(source_path, self.live_log);
+                    format!("live {}", self.source_id)
+                };
+                Ok(Some(WorkRecordResult {
+                    available: true,
+                    source: Some(self.source_id.to_owned()),
+                    session_id: Some(req.session_id.clone()),
+                    turn: Some(1),
+                    steps: vec![WorkRecordStep {
+                        seq: 1,
+                        time: 400,
+                        kind: WorkStepKind::Thinking,
+                        text: Some(label),
+                        call_id: None,
+                        tool_name: None,
+                        tool_input: None,
+                        tool_output: None,
+                        is_error: None,
+                    }],
+                    note: None,
+                }))
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sources: [&'static str; 3] = ["workbuddy", "workbuddy_ai", "codebuddy"];
+        let mut scanners: Vec<Box<dyn SessionSourceScanner>> = Vec::new();
+        for src in sources {
+            let indexed_log = tmp.path().join(format!("{src}-indexed.jsonl"));
+            let live_log = tmp.path().join(format!("{src}-live.jsonl"));
+            fs::write(&indexed_log, "indexed").unwrap();
+            fs::write(&live_log, "live").unwrap();
+            scanners.push(Box::new(PluggableBuddyScanner {
+                source_id: src,
+                indexed_log,
+                live_log,
+                indexed_sid: format!("{src}-sess-indexed"),
+                live_sid: format!("{src}-sess-live"),
+            }));
+        }
+
+        let cfg = SessionGraphConfig::isolated(tmp.path().join("sg-buddy.db"));
+        let engine = SessionGraphEngine::with_scanners(cfg, scanners);
+        let report = engine.index(crate::IndexRequest::default()).unwrap();
+        assert_eq!(report.sessions, 3);
+
+        for src in sources {
+            let indexed_res = engine.read_work_record(&WorkRecordRequest {
+                source: None,
+                session_id: format!("{src}-sess-indexed"),
+                target_time_ms: None,
+                message_content: None,
+                max_steps: None,
+            });
+            assert!(indexed_res.available, "{src} indexed available");
+            assert_eq!(indexed_res.source.as_deref(), Some(src));
+            assert_eq!(
+                indexed_res.steps[0].text.as_deref(),
+                Some(format!("indexed {src}").as_str())
+            );
+
+            let live_res = engine.read_work_record(&WorkRecordRequest {
+                source: Some(src.to_owned()),
+                session_id: format!("{src}-sess-live"),
+                target_time_ms: None,
+                message_content: None,
+                max_steps: None,
+            });
+            assert!(live_res.available, "{src} live available");
+            assert_eq!(live_res.source.as_deref(), Some(src));
+            assert_eq!(
+                live_res.steps[0].text.as_deref(),
+                Some(format!("live {src}").as_str())
+            );
+
+            let search_res = engine
+                .query(crate::SessionGraphQuery {
+                    operation: Some("search".to_owned()),
+                    query: Some("dispatch".to_owned()),
+                    source: Some(src.to_owned()),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(search_res["total"], 1);
+            assert_eq!(search_res["hits"][0]["source"], src);
+            assert_eq!(
+                search_res["hits"][0]["sessionId"],
+                format!("{src}-sess-indexed")
+            );
+
+            let tl_res = engine
+                .query(crate::SessionGraphQuery {
+                    operation: Some("timeline".to_owned()),
+                    source: Some(src.to_owned()),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(tl_res["sessions"].as_array().unwrap().len(), 1);
+            assert_eq!(tl_res["sessions"][0]["source"], src);
+        }
+    }
 }

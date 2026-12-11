@@ -12,6 +12,32 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    let mut tail = Vec::new();
+    let mut cur = path;
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(canon_parent) = fs::canonicalize(parent) {
+            let mut out = canon_parent;
+            for seg in tail.into_iter().rev() {
+                out.push(seg);
+            }
+            return out;
+        }
+        cur = parent;
+    }
+    path.to_path_buf()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McpConfigFormat {
     JsonMcpServers,
@@ -159,6 +185,34 @@ impl AssetPaths {
                 home.join(".cursor").join("mcp.json"),
             ));
         }
+        if self.provider_for("workbuddy").is_none() && self.provider_for("workbuddy_cli").is_none()
+        {
+            probes.push((
+                "external:workbuddy",
+                "WorkBuddy",
+                home.join(".workbuddy").join("mcp.json"),
+            ));
+        }
+        if self.provider_for("workbuddy_ai").is_none()
+            && self.provider_for("workbuddy_ai_cli").is_none()
+        {
+            probes.push((
+                "external:workbuddy-ai",
+                "WorkBuddy AI",
+                home.join(".workbuddy-ai").join("mcp.json"),
+            ));
+        }
+        if self.provider_for("codebuddy").is_none()
+            && self.provider_for("codebuddy_cli").is_none()
+            && self.provider_for("codebuddy_cn").is_none()
+            && self.provider_for("codebuddy_cn_cli").is_none()
+        {
+            probes.push((
+                "external:codebuddy",
+                "CodeBuddy",
+                home.join(".codebuddy").join("mcp.json"),
+            ));
+        }
         probes.push((
             "external:windsurf",
             "Windsurf",
@@ -236,6 +290,34 @@ impl AssetPaths {
                 "external:cursor",
                 "Cursor",
                 home.join(".cursor").join("skills"),
+            ));
+        }
+        if self.provider_for("workbuddy").is_none() && self.provider_for("workbuddy_cli").is_none()
+        {
+            probes.push((
+                "external:workbuddy",
+                "WorkBuddy",
+                home.join(".workbuddy").join("skills"),
+            ));
+        }
+        if self.provider_for("workbuddy_ai").is_none()
+            && self.provider_for("workbuddy_ai_cli").is_none()
+        {
+            probes.push((
+                "external:workbuddy-ai",
+                "WorkBuddy AI",
+                home.join(".workbuddy-ai").join("skills"),
+            ));
+        }
+        if self.provider_for("codebuddy").is_none()
+            && self.provider_for("codebuddy_cli").is_none()
+            && self.provider_for("codebuddy_cn").is_none()
+            && self.provider_for("codebuddy_cn_cli").is_none()
+        {
+            probes.push((
+                "external:codebuddy",
+                "CodeBuddy",
+                home.join(".codebuddy").join("skills"),
             ));
         }
         probes.push((
@@ -336,17 +418,15 @@ impl AssetPaths {
             }
         }
 
-        let mut seen_paths: BTreeSet<PathBuf> = targets
-            .iter()
-            .map(|t| fs::canonicalize(&t.config_path).unwrap_or_else(|_| t.config_path.clone()))
-            .collect();
+        let mut seen_paths: BTreeSet<PathBuf> = BTreeSet::new();
+        targets.retain(|t| seen_paths.insert(canonicalize_best_effort(&t.config_path)));
 
         // External MCP config probes (reversible takeover & exact rollback)
         for (harness_id, label, path) in self.builtin_external_mcp_probes() {
             if !path.is_file() {
                 continue;
             }
-            let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            let canon = canonicalize_best_effort(&path);
             if !seen_paths.insert(canon) {
                 continue;
             }
@@ -452,12 +532,9 @@ impl AssetPaths {
             }
         }
 
-        let mut seen_dirs: BTreeSet<PathBuf> = targets
-            .iter()
-            .map(|t| fs::canonicalize(&t.skills_dir).unwrap_or_else(|_| t.skills_dir.clone()))
-            .collect();
-        let flock_skills_canon =
-            fs::canonicalize(self.skills_dir()).unwrap_or_else(|_| self.skills_dir());
+        let mut seen_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+        targets.retain(|t| seen_dirs.insert(canonicalize_best_effort(&t.skills_dir)));
+        let flock_skills_canon = canonicalize_best_effort(&self.skills_dir());
         seen_dirs.insert(flock_skills_canon.clone());
 
         // Built-in external skill locations (reversible takeover & exact rollback; Flock never writes symlinks into these dirs)
@@ -465,7 +542,7 @@ impl AssetPaths {
             if !dir.is_dir() {
                 continue;
             }
-            let canon = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+            let canon = canonicalize_best_effort(&dir);
             if !seen_dirs.insert(canon) {
                 continue;
             }
@@ -756,12 +833,12 @@ pub fn list_external_sources(paths: &AssetPaths) -> Result<Vec<ExternalSourceInf
         .mcp_scan_targets()
         .into_iter()
         .filter(|t| !t.harness.starts_with("external:") && !t.harness.starts_with("custom:"))
-        .map(|t| fs::canonicalize(&t.config_path).unwrap_or(t.config_path))
+        .map(|t| canonicalize_best_effort(&t.config_path))
         .collect();
 
     for (id, label, path) in paths.builtin_external_mcp_probes() {
         if path.is_file() {
-            let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            let canon = canonicalize_best_effort(&path);
             if native_mcp_paths.contains(&canon) {
                 continue;
             }
@@ -779,12 +856,12 @@ pub fn list_external_sources(paths: &AssetPaths) -> Result<Vec<ExternalSourceInf
     let native_skill_paths: BTreeSet<PathBuf> = skill_targets
         .iter()
         .filter(|t| !t.harness.starts_with("external:") && !t.harness.starts_with("custom:"))
-        .map(|t| fs::canonicalize(&t.skills_dir).unwrap_or_else(|_| t.skills_dir.clone()))
+        .map(|t| canonicalize_best_effort(&t.skills_dir))
         .collect();
 
     for (id, label, path) in paths.builtin_external_skill_probes() {
         if path.is_dir() {
-            let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            let canon = canonicalize_best_effort(&path);
             if native_skill_paths.contains(&canon) {
                 continue;
             }
