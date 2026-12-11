@@ -7,10 +7,10 @@ Flock connects Antigravity with peer AI harnesses over a local communication bus
 - `chatgpt` — ChatGPT (Codex CLI)
 - `claude` — Claude (Claude App & Claude Code CLI: Claude App can call out via MCP and deep-link via `claude://`; inbound Flock calls run via `claude` CLI sharing `~/.claude/projects/` sessions)
 - `grok` — Grok Build (formerly Cursor; Grok Build / Cursor App & `agent` / `cursor-agent` CLI sharing `~/.cursor/` MCP config and `~/.cursor/projects/` sessions)
-- `workbuddy` / `workbuddy_cli` — WorkBuddy (GUI App via `workbuddy://` & bundled CLI sharing `~/.workbuddy` sessions and MCP config)
-- `workbuddy_ai` / `workbuddy_ai_cli` — WorkBuddy AI (GUI App via `workbuddy-ai://` & bundled CLI sharing `~/.workbuddy-ai` sessions and MCP config)
-- `codebuddy_cn` / `codebuddy_cn_cli` — CodeBuddy CN (GUI App via `codebuddycn://` & `buddycn` CLI sharing `~/.codebuddy` sessions and MCP config)
-- `codebuddy` / `codebuddy_cli` — CodeBuddy (GUI App via `codebuddy://` & `buddy` / `codebuddy` / `cbc` CLI sharing `~/.codebuddy` sessions and MCP config)
+- `workbuddy` — WorkBuddy (GUI App via `workbuddy://` & bundled CLI sharing `~/.workbuddy` sessions and MCP config)
+- `workbuddy_ai` — WorkBuddy AI (GUI App via `workbuddy-ai://` & bundled CLI sharing `~/.workbuddy-ai` sessions and MCP config)
+- `codebuddy_cn` — CodeBuddy CN (GUI App via `codebuddycn://` & `buddycn` CLI sharing `~/.codebuddy` sessions and MCP config)
+- `codebuddy` — CodeBuddy (GUI App via `codebuddy://` & `buddy` / `codebuddy` / `cbc` CLI sharing `~/.codebuddy` sessions and MCP config)
 
 Flock manages **communication only** and never alters, overrides, or exposes any harness's models, providers, presets, proxies, or API keys.
 
@@ -20,10 +20,10 @@ Flock's Antigravity plugin ships native lifecycle hooks (`hooks.json`) that auto
 
 ## Available Flock MCP Tools
 
-- `flock_roster`: List all configured peers (`antigravity`, `dsh`, `chatgpt`, `claude`, `grok`, `workbuddy`, `workbuddy_cli`, `workbuddy_ai`, `workbuddy_ai_cli`, `codebuddy_cn`, `codebuddy_cn_cli`, `codebuddy`, `codebuddy_cli`, and custom peers), online state, capabilities, permissions (`can_be_called`, `can_initiate`, `allow_new_session`, `allow_reuse_session`, `max_autonomous_hops`), and `global_paused`.
-- `flock_list_sessions(peer_id, workspace_path?, query?, run_state?, limit?)`: Discover live and recent historical sessions and workspaces on any peer (`dsh`, `antigravity`, `chatgpt`, `claude`, `grok`, `workbuddy`, `workbuddy_cli`, `workbuddy_ai`, `workbuddy_ai_cli`, `codebuddy_cn`, `codebuddy_cn_cli`, `codebuddy`, `codebuddy_cli`), returning `session_id`, `title`, `workspace_path`, `run_state`, `summary`, and `updated_at` (default 25, max 200).
+- `flock_roster`: List all configured peers (`antigravity`, `dsh`, `chatgpt`, `claude`, `grok`, `workbuddy`, `workbuddy_ai`, `codebuddy_cn`, `codebuddy`, and custom peers), online state, capabilities, permissions (`can_be_called`, `can_initiate`, `allow_new_session`, `allow_reuse_session`, `max_autonomous_hops`), and `global_paused`.
+- `flock_list_sessions(peer_id, workspace_path?, query?, run_state?, limit?)`: Discover live and recent historical sessions and workspaces on any peer (`dsh`, `antigravity`, `chatgpt`, `claude`, `grok`, `workbuddy`, `workbuddy_ai`, `codebuddy_cn`, `codebuddy`), returning `session_id`, `title`, `workspace_path`, `run_state`, `summary`, and `updated_at` (default 25, max 200).
 - `flock_sessiongraph(operation?, query?, session_id?, workspace?, source?, ...)`: 9-operation cross-harness history search & inspection (`search` default with Chinese bigram + BM25 ranking, `session`, `event`, `trace`, `timeline`, `workspaces`, `status`, `touched`, `index`) across all 9 sources: `dsh`, `antigravity`, `chatgpt`, `claude`, `grok`, `workbuddy`, `workbuddy_ai`, `codebuddy`, and `flock_rooms`.
-- `flock_send(from_peer?, from_session?, room_id?, room_title?, targets, content, reply_to?, attachments?)`: Non-blocking send into a Flock room targeting one or more peers (`dsh`, `antigravity`, `chatgpt`, `claude`, `grok`, `workbuddy`, `workbuddy_cli`, `workbuddy_ai`, `workbuddy_ai_cli`, `codebuddy_cn`, `codebuddy_cn_cli`, `codebuddy`, `codebuddy_cli`, or `human` when replying to a human-initiated room). Always pass a concise, descriptive `room_title` when creating a new room or renaming a placeholder `Room ...` title.
+- `flock_send(from_peer?, from_session?, room_id?, room_title?, targets, content, reply_to?, attachments?)`: Non-blocking send into a Flock room targeting one or more peers (`dsh`, `antigravity`, `chatgpt`, `claude`, `grok`, `workbuddy`, `workbuddy_ai`, `codebuddy_cn`, `codebuddy`, or `human` when replying to a human-initiated room). Always pass a concise, descriptive `room_title` when creating a new room or renaming a placeholder `Room ...` title.
 - `flock_wait_inbox(session_id?, timeout_secs?)`: Native background MCP tool (`background: "always"`) that asynchronously waits for incoming Flock messages addressed to this Antigravity conversation and wakes the conversation automatically when a reply arrives.
 - `flock_room_history(room_id, limit?)`: Read prior messages in a Flock room for context.
 - `flock_report_status(peer_id, session_id, run_state, title?, workspace_path?, summary?)`: Manual fallback to report session status updates if lifecycle hooks are disabled.
@@ -33,7 +33,7 @@ Flock's Antigravity plugin ships native lifecycle hooks (`hooks.json`) that auto
 
 ## Autonomous Discovery & Session Strategy
 
-Before calling another harness (`dsh`, `chatgpt`, `claude`, `grok`, `workbuddy`, `workbuddy_cli`, `workbuddy_ai`, `workbuddy_ai_cli`, `codebuddy_cn`, `codebuddy_cn_cli`, `codebuddy`, `codebuddy_cli`, or any registered peer):
+Before calling another harness (`dsh`, `chatgpt`, `claude`, `grok`, `workbuddy`, `workbuddy_ai`, `codebuddy_cn`, `codebuddy`, or any registered peer):
 
 1. Check `flock_roster` first. Do not send if `global_paused` is `true` or if the target peer has `can_be_called: false` or `online: false`.
 2. Discover workspaces and sessions with `flock_list_sessions(peer_id, ...)` (and `flock_sessiongraph` for older cross-harness context) to choose the right `session_strategy`:
