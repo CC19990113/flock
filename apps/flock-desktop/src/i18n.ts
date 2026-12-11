@@ -807,21 +807,13 @@ const EN_MESSAGES: Messages = {
       grok:
         "Grok Build (Cursor) MCP configuration updated (~/.cursor/mcp.json). Start a new `agent` CLI session or restart Grok Build (Cursor) to load the Flock MCP server.",
       workbuddy:
-        "WorkBuddy MCP configuration updated (~/.workbuddy/mcp.json). Restart WorkBuddy to load the Flock MCP server.",
-      workbuddy_cli:
-        "WorkBuddy CLI MCP configuration updated (~/.workbuddy). Start a new WorkBuddy CLI session to load the Flock MCP server.",
+        "WorkBuddy MCP configuration updated (~/.workbuddy/mcp.json). Start a new WorkBuddy CLI session or restart WorkBuddy.app to load the Flock MCP server.",
       workbuddy_ai:
-        "WorkBuddy AI MCP configuration updated (~/.workbuddy-ai/mcp.json). Restart WorkBuddy AI to load the Flock MCP server.",
-      workbuddy_ai_cli:
-        "WorkBuddy AI CLI MCP configuration updated (~/.workbuddy-ai). Start a new WorkBuddy AI CLI session to load the Flock MCP server.",
+        "WorkBuddy AI MCP configuration updated (~/.workbuddy-ai/mcp.json). Start a new WorkBuddy AI CLI session or restart WorkBuddy AI.app to load the Flock MCP server.",
       codebuddy_cn:
-        "CodeBuddy CN MCP configuration updated (~/.codebuddy/mcp.json). Restart CodeBuddy CN to load the Flock MCP server.",
-      codebuddy_cn_cli:
-        "CodeBuddy CN CLI MCP configuration updated (~/.codebuddy). Start a new `buddycn --cli` session to load the Flock MCP server.",
+        "CodeBuddy CN MCP configuration updated (~/.codebuddy/mcp.json). Start a new `buddycn --cli` session or restart CodeBuddy CN.app to load the Flock MCP server.",
       codebuddy:
-        "CodeBuddy MCP configuration updated (~/.codebuddy/mcp.json). Restart CodeBuddy to load the Flock MCP server.",
-      codebuddy_cli:
-        "CodeBuddy CLI MCP configuration updated (~/.codebuddy). Start a new `buddy` / `codebuddy` CLI session to load the Flock MCP server.",
+        "CodeBuddy MCP configuration updated (~/.codebuddy/mcp.json). Start a new `buddy` / `codebuddy` CLI session or restart CodeBuddy.app to load the Flock MCP server.",
     },
     allTargetsLabel: "All Harnesses",
     labels: {
@@ -831,13 +823,9 @@ const EN_MESSAGES: Messages = {
       claude: "Claude",
       grok: "Grok Build (Cursor)",
       workbuddy: "WorkBuddy",
-      workbuddy_cli: "WorkBuddy CLI",
       workbuddy_ai: "WorkBuddy AI",
-      workbuddy_ai_cli: "WorkBuddy AI CLI",
       codebuddy_cn: "CodeBuddy CN",
-      codebuddy_cn_cli: "CodeBuddy CN CLI",
       codebuddy: "CodeBuddy",
-      codebuddy_cli: "CodeBuddy CLI",
       remote: "Remote Peer",
     },
     shortLabels: {
@@ -847,13 +835,9 @@ const EN_MESSAGES: Messages = {
       claude: "Claude",
       grok: "Grok Build",
       workbuddy: "WorkBuddy",
-      workbuddy_cli: "WorkBuddy CLI",
       workbuddy_ai: "WorkBuddy AI",
-      workbuddy_ai_cli: "WorkBuddy AI CLI",
       codebuddy_cn: "CodeBuddy CN",
-      codebuddy_cn_cli: "CodeBuddy CN CLI",
       codebuddy: "CodeBuddy",
-      codebuddy_cli: "CodeBuddy CLI",
       remote: "Remote",
     },
     dismiss: "Dismiss",
@@ -1620,21 +1604,13 @@ const ZH_MESSAGES: Messages = {
       grok:
         "Grok Build (Cursor) MCP 配置已更新（~/.cursor/mcp.json）。请启动新的 `agent` CLI 会话或重启 Grok Build (Cursor) 以加载 Flock MCP 服务。",
       workbuddy:
-        "WorkBuddy MCP 配置已更新（~/.workbuddy/mcp.json）。请重启 WorkBuddy 以加载 Flock MCP 服务。",
-      workbuddy_cli:
-        "WorkBuddy CLI MCP 配置已更新（~/.workbuddy）。请启动新的 WorkBuddy CLI 会话以加载 Flock MCP 服务。",
+        "WorkBuddy MCP 配置已更新（~/.workbuddy/mcp.json）。请启动新的 WorkBuddy CLI 会话或重启 WorkBuddy.app 以加载 Flock MCP 服务。",
       workbuddy_ai:
-        "WorkBuddy AI MCP 配置已更新（~/.workbuddy-ai/mcp.json）。请重启 WorkBuddy AI 以加载 Flock MCP 服务。",
-      workbuddy_ai_cli:
-        "WorkBuddy AI CLI MCP 配置已更新（~/.workbuddy-ai）。请启动新的 WorkBuddy AI CLI 会话以加载 Flock MCP 服务。",
+        "WorkBuddy AI MCP 配置已更新（~/.workbuddy-ai/mcp.json）。请启动新的 WorkBuddy AI CLI 会话或重启 WorkBuddy AI.app 以加载 Flock MCP 服务。",
       codebuddy_cn:
-        "CodeBuddy CN MCP 配置已更新（~/.codebuddy/mcp.json）。请重启 CodeBuddy CN 以加载 Flock MCP 服务。",
-      codebuddy_cn_cli:
-        "CodeBuddy CN CLI MCP 配置已更新（~/.codebuddy）。请启动新的 `buddycn --cli` 会话以加载 Flock MCP 服务。",
+        "CodeBuddy CN MCP 配置已更新（~/.codebuddy/mcp.json）。请启动新的 `buddycn --cli` 会话或重启 CodeBuddy CN.app 以加载 Flock MCP 服务。",
       codebuddy:
-        "CodeBuddy MCP 配置已更新（~/.codebuddy/mcp.json）。请重启 CodeBuddy 以加载 Flock MCP 服务。",
-      codebuddy_cli:
-        "CodeBuddy CLI MCP 配置已更新（~/.codebuddy）。请启动新的 `buddy` / `codebuddy` CLI 会话以加载 Flock MCP 服务。",
+        "CodeBuddy MCP 配置已更新（~/.codebuddy/mcp.json）。请启动新的 `buddy` / `codebuddy` CLI 会话或重启 CodeBuddy.app 以加载 Flock MCP 服务。",
     },
     allTargetsLabel: "全部 Harness",
     labels: {
@@ -1644,13 +1620,9 @@ const ZH_MESSAGES: Messages = {
       claude: "Claude",
       grok: "Grok Build (Cursor)",
       workbuddy: "WorkBuddy",
-      workbuddy_cli: "WorkBuddy CLI",
       workbuddy_ai: "WorkBuddy AI",
-      workbuddy_ai_cli: "WorkBuddy AI CLI",
       codebuddy_cn: "CodeBuddy CN",
-      codebuddy_cn_cli: "CodeBuddy CN CLI",
       codebuddy: "CodeBuddy",
-      codebuddy_cli: "CodeBuddy CLI",
       remote: "远程节点",
     },
     shortLabels: {
@@ -1660,13 +1632,9 @@ const ZH_MESSAGES: Messages = {
       claude: "Claude",
       grok: "Grok Build",
       workbuddy: "WorkBuddy",
-      workbuddy_cli: "WorkBuddy CLI",
       workbuddy_ai: "WorkBuddy AI",
-      workbuddy_ai_cli: "WorkBuddy AI CLI",
       codebuddy_cn: "CodeBuddy CN",
-      codebuddy_cn_cli: "CodeBuddy CN CLI",
       codebuddy: "CodeBuddy",
-      codebuddy_cli: "CodeBuddy CLI",
       remote: "远程",
     },
     dismiss: "知道了",
