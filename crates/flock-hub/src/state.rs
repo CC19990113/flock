@@ -9,8 +9,8 @@ use flock_adapter_claude::{
     ClaudeSessionScanner,
 };
 use flock_adapter_codebuddy::{
-    CodeBuddyAssetProvider, CodeBuddyInstallerAdapter, CodeBuddyLayout, CodeBuddyPeer,
-    CodeBuddyRuntimeAdapter, CodeBuddySessionScanner,
+    CodeBuddyAssetProvider, CodeBuddyInstallerAdapter, CodeBuddyLayout, CodeBuddyRuntimeAdapter,
+    CodeBuddySessionScanner, CodeBuddyVariant,
 };
 use flock_adapter_codex::{
     CodexAssetProvider, CodexInstallerAdapter, CodexLayout, CodexRuntimeAdapter,
@@ -23,10 +23,10 @@ use flock_adapter_grok::{
     GrokAssetProvider, GrokInstallerAdapter, GrokLayout, GrokRuntimeAdapter, GrokSessionScanner,
 };
 use flock_adapter_workbuddy::{
-    WorkBuddyAssetProvider, WorkBuddyInstallerAdapter, WorkBuddyLayout, WorkBuddyPeer,
-    WorkBuddyRuntimeAdapter, WorkBuddySessionScanner, WorkBuddyVariant,
+    WorkBuddyAssetProvider, WorkBuddyInstallerAdapter, WorkBuddyLayout, WorkBuddyRuntimeAdapter,
+    WorkBuddySessionScanner, WorkBuddyVariant,
 };
-use flock_assets::AssetPaths;
+use flock_assets::{AssetPaths, HarnessAssetProvider};
 use flock_core::{
     now_unix_secs, sessiongraph_config_path, sessiongraph_db_path, ApplyResult, DoctorReport,
     FlockError, HarnessDetection, HarnessKind, HarnessRuntimeAdapter, HarnessTarget, PeerProfile,
@@ -56,12 +56,9 @@ pub fn sessiongraph_source_for_harness(kind: HarnessKind) -> Option<&'static str
         HarnessKind::ChatGpt => Some("chatgpt"),
         HarnessKind::Claude => Some("claude"),
         HarnessKind::Grok => Some("grok"),
-        HarnessKind::WorkBuddy | HarnessKind::WorkBuddyCli => Some("workbuddy"),
-        HarnessKind::WorkBuddyAi | HarnessKind::WorkBuddyAiCli => Some("workbuddy_ai"),
-        HarnessKind::CodeBuddyCn
-        | HarnessKind::CodeBuddyCnCli
-        | HarnessKind::CodeBuddy
-        | HarnessKind::CodeBuddyCli => Some("codebuddy"),
+        HarnessKind::WorkBuddy => Some("workbuddy"),
+        HarnessKind::WorkBuddyAi => Some("workbuddy_ai"),
+        HarnessKind::CodeBuddyCn | HarnessKind::CodeBuddy => Some("codebuddy"),
         HarnessKind::Remote => None,
     }
 }
@@ -125,8 +122,8 @@ pub struct HubState {
     codex_adapter: Arc<CodexRuntimeAdapter>,
     claude_adapter: Arc<ClaudeRuntimeAdapter>,
     grok_adapter: Arc<GrokRuntimeAdapter>,
-    workbuddy_adapters: HashMap<WorkBuddyPeer, Arc<WorkBuddyRuntimeAdapter>>,
-    codebuddy_adapters: HashMap<CodeBuddyPeer, Arc<CodeBuddyRuntimeAdapter>>,
+    workbuddy_adapters: HashMap<WorkBuddyVariant, Arc<WorkBuddyRuntimeAdapter>>,
+    codebuddy_adapters: HashMap<CodeBuddyVariant, Arc<CodeBuddyRuntimeAdapter>>,
     pub queue_notify: Arc<Notify>,
     pub harness_manager: Arc<dyn HarnessManager>,
     pub auth_token: Option<String>,
@@ -489,14 +486,14 @@ impl HubState {
         if asset_paths.provider_for("grok").is_none() {
             asset_paths.register_provider(Arc::new(GrokAssetProvider::new()));
         }
-        for peer in WorkBuddyPeer::ALL {
-            if asset_paths.provider_for(peer.peer_id()).is_none() {
-                asset_paths.register_provider(Arc::new(WorkBuddyAssetProvider::new(peer)));
+        for provider in WorkBuddyAssetProvider::all() {
+            if asset_paths.provider_for(provider.peer_id()).is_none() {
+                asset_paths.register_provider(Arc::new(provider));
             }
         }
-        for peer in CodeBuddyPeer::ALL {
-            if asset_paths.provider_for(peer.peer_id()).is_none() {
-                asset_paths.register_provider(Arc::new(CodeBuddyAssetProvider::new(peer)));
+        for provider in CodeBuddyAssetProvider::all() {
+            if asset_paths.provider_for(provider.peer_id()).is_none() {
+                asset_paths.register_provider(Arc::new(provider));
             }
         }
         let (ui_tx, _) = broadcast::channel(512);
@@ -575,14 +572,13 @@ impl HubState {
             grok_adapter.kind(),
             Arc::clone(&grok_adapter) as Arc<dyn HarnessRuntimeAdapter>,
         );
-        let mut workbuddy_adapters: HashMap<WorkBuddyPeer, Arc<WorkBuddyRuntimeAdapter>> =
+        let mut workbuddy_adapters: HashMap<WorkBuddyVariant, Arc<WorkBuddyRuntimeAdapter>> =
             HashMap::new();
-        for peer in WorkBuddyPeer::ALL {
+        for variant in WorkBuddyVariant::ALL {
             let wb_layout =
-                WorkBuddyLayout::from_installer_paths(peer.variant(), &asset_paths.installer);
-            let mut wb_builder = WorkBuddyRuntimeAdapter::new(peer)
+                WorkBuddyLayout::from_installer_paths(variant, &asset_paths.installer);
+            let mut wb_builder = WorkBuddyRuntimeAdapter::new(variant)
                 .with_layout(wb_layout)
-                .with_flock_home(asset_paths.installer.flock_home.clone())
                 .with_store(store.clone())
                 .with_ui_tx(ui_tx.clone())
                 .with_queue_notify(Arc::clone(&queue_notify));
@@ -594,13 +590,13 @@ impl HubState {
                 wb_adapter.kind(),
                 Arc::clone(&wb_adapter) as Arc<dyn HarnessRuntimeAdapter>,
             );
-            workbuddy_adapters.insert(peer, wb_adapter);
+            workbuddy_adapters.insert(variant, wb_adapter);
         }
-        let mut codebuddy_adapters: HashMap<CodeBuddyPeer, Arc<CodeBuddyRuntimeAdapter>> =
+        let mut codebuddy_adapters: HashMap<CodeBuddyVariant, Arc<CodeBuddyRuntimeAdapter>> =
             HashMap::new();
-        for peer in CodeBuddyPeer::ALL {
+        for variant in CodeBuddyVariant::ALL {
             let cb_layout = CodeBuddyLayout::from_installer_paths(&asset_paths.installer);
-            let mut cb_builder = CodeBuddyRuntimeAdapter::new(peer)
+            let mut cb_builder = CodeBuddyRuntimeAdapter::new(variant)
                 .with_layout(cb_layout)
                 .with_flock_home(asset_paths.installer.flock_home.clone())
                 .with_store(store.clone())
@@ -614,7 +610,7 @@ impl HubState {
                 cb_adapter.kind(),
                 Arc::clone(&cb_adapter) as Arc<dyn HarnessRuntimeAdapter>,
             );
-            codebuddy_adapters.insert(peer, cb_adapter);
+            codebuddy_adapters.insert(variant, cb_adapter);
         }
         let mcp_hub = McpHubRuntime::new(asset_paths.clone(), http_client.clone());
         Arc::new(Self {
@@ -674,14 +670,20 @@ impl HubState {
         Arc::clone(&self.grok_adapter)
     }
 
-    /// Direct accessor for a registered [`WorkBuddyRuntimeAdapter`] peer.
-    pub fn workbuddy_adapter(&self, peer: WorkBuddyPeer) -> Option<Arc<WorkBuddyRuntimeAdapter>> {
-        self.workbuddy_adapters.get(&peer).cloned()
+    /// Direct accessor for a registered [`WorkBuddyRuntimeAdapter`] variant.
+    pub fn workbuddy_adapter(
+        &self,
+        variant: WorkBuddyVariant,
+    ) -> Option<Arc<WorkBuddyRuntimeAdapter>> {
+        self.workbuddy_adapters.get(&variant).cloned()
     }
 
-    /// Direct accessor for a registered [`CodeBuddyRuntimeAdapter`] peer.
-    pub fn codebuddy_adapter(&self, peer: CodeBuddyPeer) -> Option<Arc<CodeBuddyRuntimeAdapter>> {
-        self.codebuddy_adapters.get(&peer).cloned()
+    /// Direct accessor for a registered [`CodeBuddyRuntimeAdapter`] variant.
+    pub fn codebuddy_adapter(
+        &self,
+        variant: CodeBuddyVariant,
+    ) -> Option<Arc<CodeBuddyRuntimeAdapter>> {
+        self.codebuddy_adapters.get(&variant).cloned()
     }
 
     fn registered_sessiongraph_sources(&self) -> HashSet<&'static str> {

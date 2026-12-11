@@ -97,7 +97,7 @@ fn map_sg_err(err: SessionGraphError) -> ErrorData {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ListSessionsParams {
-    /// Target peer ID (e.g. "dsh", "antigravity", "chatgpt", "claude", "grok", "workbuddy", "workbuddy_cli", "workbuddy_ai", "workbuddy_ai_cli", "codebuddy_cn", "codebuddy_cn_cli", "codebuddy", or "codebuddy_cli").
+    /// Target peer ID (e.g. "dsh", "antigravity", "chatgpt", "claude", "grok", "workbuddy", "workbuddy_ai", "codebuddy_cn", or "codebuddy").
     pub peer_id: String,
     /// Optional workspace path substring filter.
     #[serde(default)]
@@ -184,7 +184,7 @@ pub struct McpAttachment {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct McpTargetRoute {
-    /// Target peer ID (e.g. "dsh", "antigravity", "chatgpt", "claude", "grok", "workbuddy", "workbuddy_cli", "workbuddy_ai", "workbuddy_ai_cli", "codebuddy_cn", "codebuddy_cn_cli", "codebuddy", "codebuddy_cli", or "human" when replying directly to a human-initiated room message).
+    /// Target peer ID (e.g. "dsh", "antigravity", "chatgpt", "claude", "grok", "workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy", or "human" when replying directly to a human-initiated room message).
     pub peer_id: String,
     /// Session routing strategy: "auto", {"kind":"auto"}, {"kind":"new","title":"...","cwd":"..."}, or {"kind":"existing","session_id":"..."}.
     #[serde(default)]
@@ -228,7 +228,7 @@ pub struct RoomHistoryParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ReportStatusParams {
-    /// Peer ID reporting status (e.g. "antigravity", "dsh", "chatgpt", "claude", "grok", "workbuddy", "workbuddy_cli", "workbuddy_ai", "workbuddy_ai_cli", "codebuddy_cn", "codebuddy_cn_cli", "codebuddy", "codebuddy_cli").
+    /// Peer ID reporting status (e.g. "antigravity", "dsh", "chatgpt", "claude", "grok", "workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy").
     pub peer_id: String,
     /// Session or conversation ID.
     pub session_id: String,

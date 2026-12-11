@@ -4949,14 +4949,14 @@ async fn test_grok_work_record_and_session_enrichment_use_grok_session_scanner()
 }
 
 #[tokio::test]
-async fn hub_wires_all_13_peers_and_9_sessiongraph_sources() {
-    use flock_adapter_codebuddy::CodeBuddyPeer;
-    use flock_adapter_workbuddy::WorkBuddyPeer;
+async fn hub_wires_all_9_peers_and_9_sessiongraph_sources() {
+    use flock_adapter_codebuddy::CodeBuddyVariant;
+    use flock_adapter_workbuddy::WorkBuddyVariant;
 
     let store = FlockStore::open_in_memory().unwrap();
     let state = HubState::new(store);
 
-    // 1. All 13 default peers seeded
+    // 1. All 9 default peers seeded
     let peers = state.store.list_peers().unwrap();
     let mut peer_ids: Vec<&str> = peers.iter().map(|p| p.id.as_str()).collect();
     peer_ids.sort_unstable();
@@ -4967,27 +4967,19 @@ async fn hub_wires_all_13_peers_and_9_sessiongraph_sources() {
         "claude",
         "grok",
         "workbuddy",
-        "workbuddy_cli",
         "workbuddy_ai",
-        "workbuddy_ai_cli",
         "codebuddy_cn",
-        "codebuddy_cn_cli",
         "codebuddy",
-        "codebuddy_cli",
     ];
     expected_peers.sort_unstable();
     assert_eq!(peer_ids, expected_peers);
 
-    // 2. All 8 WorkBuddy & CodeBuddy runtime adapters registered with expected capabilities
-    for (peer_id, kind, is_cli) in [
-        ("workbuddy", flock_core::HarnessKind::WorkBuddy, false),
-        ("workbuddy_cli", flock_core::HarnessKind::WorkBuddyCli, true),
-        ("workbuddy_ai", flock_core::HarnessKind::WorkBuddyAi, false),
-        ("workbuddy_ai_cli", flock_core::HarnessKind::WorkBuddyAiCli, true),
-        ("codebuddy_cn", flock_core::HarnessKind::CodeBuddyCn, false),
-        ("codebuddy_cn_cli", flock_core::HarnessKind::CodeBuddyCnCli, true),
-        ("codebuddy", flock_core::HarnessKind::CodeBuddy, false),
-        ("codebuddy_cli", flock_core::HarnessKind::CodeBuddyCli, true),
+    // 2. All 4 unified dual-mode WorkBuddy & CodeBuddy runtime adapters registered with expected capabilities
+    for (peer_id, kind) in [
+        ("workbuddy", flock_core::HarnessKind::WorkBuddy),
+        ("workbuddy_ai", flock_core::HarnessKind::WorkBuddyAi),
+        ("codebuddy_cn", flock_core::HarnessKind::CodeBuddyCn),
+        ("codebuddy", flock_core::HarnessKind::CodeBuddy),
     ] {
         let peer = state.store.get_peer(peer_id).unwrap().unwrap();
         assert_eq!(peer.harness_kind, kind);
@@ -4995,20 +4987,25 @@ async fn hub_wires_all_13_peers_and_9_sessiongraph_sources() {
             .runtime_adapter(kind)
             .unwrap_or_else(|| panic!("runtime adapter missing for {peer_id}"));
         assert_eq!(adapter.kind(), kind);
-        assert_eq!(adapter.capabilities().supports_cli, is_cli);
-        assert_eq!(adapter.capabilities().supports_gui, !is_cli);
-        assert_eq!(adapter.capabilities().supports_live_stream, is_cli);
+        assert!(adapter.capabilities().supports_cli);
+        assert!(adapter.capabilities().supports_gui);
+        assert!(adapter.capabilities().supports_live_stream);
     }
-    for wb_peer in WorkBuddyPeer::ALL {
-        assert!(state.workbuddy_adapter(wb_peer).is_some());
+    for wb_variant in WorkBuddyVariant::ALL {
+        assert!(state.workbuddy_adapter(wb_variant).is_some());
     }
-    for cb_peer in CodeBuddyPeer::ALL {
-        assert!(state.codebuddy_adapter(cb_peer).is_some());
+    for cb_variant in CodeBuddyVariant::ALL {
+        assert!(state.codebuddy_adapter(cb_variant).is_some());
     }
 
-    // 3. All 13 installer adapters registered (zero external placeholders)
+    // 3. All 9 installer adapters registered (8 HARNESS_REGISTRY builtins + chatgpt; zero external placeholders)
     let installer_reg = flock_hub::default_installer_registry();
-    assert_eq!(installer_reg.all().len(), 13);
+    assert_eq!(flock_installer::HARNESS_REGISTRY.len(), 8);
+    assert_eq!(installer_reg.all().len(), 9);
+    assert_eq!(
+        installer_reg.all().len(),
+        flock_installer::HARNESS_REGISTRY.len() + 1
+    );
     for (id, target) in [
         ("antigravity", flock_core::HarnessTarget::Antigravity),
         ("dsh_desktop", flock_core::HarnessTarget::DshDesktop),
@@ -5016,13 +5013,9 @@ async fn hub_wires_all_13_peers_and_9_sessiongraph_sources() {
         ("claude", flock_core::HarnessTarget::Claude),
         ("grok", flock_core::HarnessTarget::Grok),
         ("workbuddy", flock_core::HarnessTarget::WorkBuddy),
-        ("workbuddy_cli", flock_core::HarnessTarget::WorkBuddyCli),
         ("workbuddy_ai", flock_core::HarnessTarget::WorkBuddyAi),
-        ("workbuddy_ai_cli", flock_core::HarnessTarget::WorkBuddyAiCli),
         ("codebuddy_cn", flock_core::HarnessTarget::CodeBuddyCn),
-        ("codebuddy_cn_cli", flock_core::HarnessTarget::CodeBuddyCnCli),
         ("codebuddy", flock_core::HarnessTarget::CodeBuddy),
-        ("codebuddy_cli", flock_core::HarnessTarget::CodeBuddyCli),
     ] {
         let adapter = installer_reg
             .get_by_id(id)
@@ -5058,22 +5051,12 @@ async fn hub_wires_all_13_peers_and_9_sessiongraph_sources() {
         Some("workbuddy")
     );
     assert_eq!(
-        flock_hub::sessiongraph_source_for_harness(flock_core::HarnessKind::WorkBuddyCli),
-        Some("workbuddy")
-    );
-    assert_eq!(
         flock_hub::sessiongraph_source_for_harness(flock_core::HarnessKind::WorkBuddyAi),
-        Some("workbuddy_ai")
-    );
-    assert_eq!(
-        flock_hub::sessiongraph_source_for_harness(flock_core::HarnessKind::WorkBuddyAiCli),
         Some("workbuddy_ai")
     );
     for kind in [
         flock_core::HarnessKind::CodeBuddyCn,
-        flock_core::HarnessKind::CodeBuddyCnCli,
         flock_core::HarnessKind::CodeBuddy,
-        flock_core::HarnessKind::CodeBuddyCli,
     ] {
         assert_eq!(
             flock_hub::sessiongraph_source_for_harness(kind),
@@ -5085,17 +5068,8 @@ async fn hub_wires_all_13_peers_and_9_sessiongraph_sources() {
         None
     );
 
-    // 5. All 8 WorkBuddy/CodeBuddy AssetProviders registered & suppress external probes cleanly
-    for peer_id in [
-        "workbuddy",
-        "workbuddy_cli",
-        "workbuddy_ai",
-        "workbuddy_ai_cli",
-        "codebuddy_cn",
-        "codebuddy_cn_cli",
-        "codebuddy",
-        "codebuddy_cli",
-    ] {
+    // 5. All 4 WorkBuddy/CodeBuddy AssetProviders registered & suppress external probes cleanly
+    for peer_id in ["workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy"] {
         assert!(
             state.asset_paths.provider_for(peer_id).is_some(),
             "missing asset provider for {peer_id}"
@@ -5249,13 +5223,9 @@ async fn test_workbuddy_and_codebuddy_work_records_and_session_enrichment() {
 
     for (idx, (peer_id, expected_source, session_id, reply_text)) in [
         ("workbuddy", "workbuddy", "wb-sess-1", "WorkBuddy log verified"),
-        ("workbuddy_cli", "workbuddy", "wb-sess-1", "WorkBuddy log verified"),
         ("workbuddy_ai", "workbuddy_ai", "wbai-sess-1", "WorkBuddy AI log verified"),
-        ("workbuddy_ai_cli", "workbuddy_ai", "wbai-sess-1", "WorkBuddy AI log verified"),
         ("codebuddy_cn", "codebuddy", "cb-sess-1", "CodeBuddy log verified"),
-        ("codebuddy_cn_cli", "codebuddy", "cb-sess-1", "CodeBuddy log verified"),
         ("codebuddy", "codebuddy", "cb-sess-1", "CodeBuddy log verified"),
-        ("codebuddy_cli", "codebuddy", "cb-sess-1", "CodeBuddy log verified"),
     ]
     .into_iter()
     .enumerate()

@@ -77,36 +77,30 @@ enum CliTarget {
         alias = "work_buddy",
         alias = "work-buddy",
         alias = "workbuddy_app",
-        alias = "workbuddy-app"
-    )]
-    WorkBuddy,
-    #[value(
-        name = "workbuddy-cli",
+        alias = "workbuddy-app",
+        alias = "workbuddy-cli",
         alias = "workbuddy_cli",
         alias = "work_buddy_cli",
         alias = "work-buddy-cli",
         alias = "wb-cli",
         alias = "wb_cli"
     )]
-    WorkBuddyCli,
+    WorkBuddy,
     #[value(
         name = "workbuddy-ai",
         alias = "workbuddy_ai",
         alias = "work_buddy_ai",
         alias = "work-buddy-ai",
         alias = "workbuddy_ai_app",
-        alias = "workbuddy-ai-app"
-    )]
-    WorkBuddyAi,
-    #[value(
-        name = "workbuddy-ai-cli",
+        alias = "workbuddy-ai-app",
+        alias = "workbuddy-ai-cli",
         alias = "workbuddy_ai_cli",
         alias = "work_buddy_ai_cli",
         alias = "work-buddy-ai-cli",
         alias = "wb-ai-cli",
         alias = "wb_ai_cli"
     )]
-    WorkBuddyAiCli,
+    WorkBuddyAi,
     #[value(
         name = "codebuddy-cn",
         alias = "codebuddy_cn",
@@ -114,11 +108,8 @@ enum CliTarget {
         alias = "code-buddy-cn",
         alias = "codebuddycn",
         alias = "codebuddy_cn_app",
-        alias = "codebuddy-cn-app"
-    )]
-    CodeBuddyCn,
-    #[value(
-        name = "codebuddy-cn-cli",
+        alias = "codebuddy-cn-app",
+        alias = "codebuddy-cn-cli",
         alias = "codebuddy_cn_cli",
         alias = "code_buddy_cn_cli",
         alias = "code-buddy-cn-cli",
@@ -128,24 +119,21 @@ enum CliTarget {
         alias = "buddy-cn",
         alias = "buddy_cn"
     )]
-    CodeBuddyCnCli,
+    CodeBuddyCn,
     #[value(
         name = "codebuddy",
         alias = "code_buddy",
         alias = "code-buddy",
         alias = "codebuddy_app",
-        alias = "codebuddy-app"
-    )]
-    CodeBuddy,
-    #[value(
-        name = "codebuddy-cli",
+        alias = "codebuddy-app",
+        alias = "codebuddy-cli",
         alias = "codebuddy_cli",
         alias = "code_buddy_cli",
         alias = "code-buddy-cli",
         alias = "buddy",
         alias = "cbc"
     )]
-    CodeBuddyCli,
+    CodeBuddy,
 }
 
 impl From<CliTarget> for HarnessTarget {
@@ -158,13 +146,9 @@ impl From<CliTarget> for HarnessTarget {
             CliTarget::Claude => HarnessTarget::Claude,
             CliTarget::Grok => HarnessTarget::Grok,
             CliTarget::WorkBuddy => HarnessTarget::WorkBuddy,
-            CliTarget::WorkBuddyCli => HarnessTarget::WorkBuddyCli,
             CliTarget::WorkBuddyAi => HarnessTarget::WorkBuddyAi,
-            CliTarget::WorkBuddyAiCli => HarnessTarget::WorkBuddyAiCli,
             CliTarget::CodeBuddyCn => HarnessTarget::CodeBuddyCn,
-            CliTarget::CodeBuddyCnCli => HarnessTarget::CodeBuddyCnCli,
             CliTarget::CodeBuddy => HarnessTarget::CodeBuddy,
-            CliTarget::CodeBuddyCli => HarnessTarget::CodeBuddyCli,
         }
     }
 }
@@ -188,7 +172,7 @@ enum Commands {
     Detect,
     /// Install/apply Flock adapter wiring for harnesses (Zero-Interference guarded)
     Apply {
-        /// Target harness (all, antigravity, dsh/dsh-desktop, chatgpt/codex, claude, grok/cursor, workbuddy, workbuddy-cli, workbuddy-ai, workbuddy-ai-cli, codebuddy-cn, codebuddy-cn-cli/buddycn, codebuddy, codebuddy-cli/buddy)
+        /// Target harness (all, antigravity, dsh/dsh-desktop, chatgpt/codex, claude, grok/cursor, workbuddy, workbuddy-ai, codebuddy-cn/buddycn, codebuddy/buddy)
         #[arg(value_enum, default_value_t = CliTarget::All)]
         target: CliTarget,
         #[arg(long)]
@@ -196,7 +180,7 @@ enum Commands {
     },
     /// Roll back Flock adapter wiring from backups
     Rollback {
-        /// Target harness (all, antigravity, dsh/dsh-desktop, chatgpt/codex, claude, grok/cursor, workbuddy, workbuddy-cli, workbuddy-ai, workbuddy-ai-cli, codebuddy-cn, codebuddy-cn-cli/buddycn, codebuddy, codebuddy-cli/buddy)
+        /// Target harness (all, antigravity, dsh/dsh-desktop, chatgpt/codex, claude, grok/cursor, workbuddy, workbuddy-ai, codebuddy-cn/buddycn, codebuddy/buddy)
         #[arg(value_enum, default_value_t = CliTarget::All)]
         target: CliTarget,
         #[arg(long)]
@@ -317,7 +301,7 @@ struct SessiongraphArgs {
 
 #[derive(Args)]
 struct SendArgs {
-    /// Target peer ID (repeatable, e.g. antigravity, dsh, chatgpt, claude, grok, workbuddy, workbuddy_cli, workbuddy_ai, workbuddy_ai_cli, codebuddy_cn, codebuddy_cn_cli, codebuddy, codebuddy_cli)
+    /// Target peer ID (repeatable, e.g. antigravity, dsh, chatgpt, claude, grok, workbuddy, workbuddy_ai, codebuddy_cn, codebuddy)
     #[arg(long = "to", required = true)]
     targets: Vec<String>,
     /// Sender peer ID (defaults to "human")
@@ -2128,24 +2112,24 @@ mod tests {
             ("work-buddy", HarnessTarget::WorkBuddy),
             ("workbuddy_app", HarnessTarget::WorkBuddy),
             ("workbuddy-app", HarnessTarget::WorkBuddy),
-            ("workbuddy-cli", HarnessTarget::WorkBuddyCli),
-            ("workbuddy_cli", HarnessTarget::WorkBuddyCli),
-            ("work_buddy_cli", HarnessTarget::WorkBuddyCli),
-            ("work-buddy-cli", HarnessTarget::WorkBuddyCli),
-            ("wb-cli", HarnessTarget::WorkBuddyCli),
-            ("wb_cli", HarnessTarget::WorkBuddyCli),
+            ("workbuddy-cli", HarnessTarget::WorkBuddy),
+            ("workbuddy_cli", HarnessTarget::WorkBuddy),
+            ("work_buddy_cli", HarnessTarget::WorkBuddy),
+            ("work-buddy-cli", HarnessTarget::WorkBuddy),
+            ("wb-cli", HarnessTarget::WorkBuddy),
+            ("wb_cli", HarnessTarget::WorkBuddy),
             ("workbuddy-ai", HarnessTarget::WorkBuddyAi),
             ("workbuddy_ai", HarnessTarget::WorkBuddyAi),
             ("work_buddy_ai", HarnessTarget::WorkBuddyAi),
             ("work-buddy-ai", HarnessTarget::WorkBuddyAi),
             ("workbuddy_ai_app", HarnessTarget::WorkBuddyAi),
             ("workbuddy-ai-app", HarnessTarget::WorkBuddyAi),
-            ("workbuddy-ai-cli", HarnessTarget::WorkBuddyAiCli),
-            ("workbuddy_ai_cli", HarnessTarget::WorkBuddyAiCli),
-            ("work_buddy_ai_cli", HarnessTarget::WorkBuddyAiCli),
-            ("work-buddy-ai-cli", HarnessTarget::WorkBuddyAiCli),
-            ("wb-ai-cli", HarnessTarget::WorkBuddyAiCli),
-            ("wb_ai_cli", HarnessTarget::WorkBuddyAiCli),
+            ("workbuddy-ai-cli", HarnessTarget::WorkBuddyAi),
+            ("workbuddy_ai_cli", HarnessTarget::WorkBuddyAi),
+            ("work_buddy_ai_cli", HarnessTarget::WorkBuddyAi),
+            ("work-buddy-ai-cli", HarnessTarget::WorkBuddyAi),
+            ("wb-ai-cli", HarnessTarget::WorkBuddyAi),
+            ("wb_ai_cli", HarnessTarget::WorkBuddyAi),
             ("codebuddy-cn", HarnessTarget::CodeBuddyCn),
             ("codebuddy_cn", HarnessTarget::CodeBuddyCn),
             ("code_buddy_cn", HarnessTarget::CodeBuddyCn),
@@ -2153,26 +2137,26 @@ mod tests {
             ("codebuddycn", HarnessTarget::CodeBuddyCn),
             ("codebuddy_cn_app", HarnessTarget::CodeBuddyCn),
             ("codebuddy-cn-app", HarnessTarget::CodeBuddyCn),
-            ("codebuddy-cn-cli", HarnessTarget::CodeBuddyCnCli),
-            ("codebuddy_cn_cli", HarnessTarget::CodeBuddyCnCli),
-            ("code_buddy_cn_cli", HarnessTarget::CodeBuddyCnCli),
-            ("code-buddy-cn-cli", HarnessTarget::CodeBuddyCnCli),
-            ("codebuddycn_cli", HarnessTarget::CodeBuddyCnCli),
-            ("codebuddycn-cli", HarnessTarget::CodeBuddyCnCli),
-            ("buddycn", HarnessTarget::CodeBuddyCnCli),
-            ("buddy-cn", HarnessTarget::CodeBuddyCnCli),
-            ("buddy_cn", HarnessTarget::CodeBuddyCnCli),
+            ("codebuddy-cn-cli", HarnessTarget::CodeBuddyCn),
+            ("codebuddy_cn_cli", HarnessTarget::CodeBuddyCn),
+            ("code_buddy_cn_cli", HarnessTarget::CodeBuddyCn),
+            ("code-buddy-cn-cli", HarnessTarget::CodeBuddyCn),
+            ("codebuddycn_cli", HarnessTarget::CodeBuddyCn),
+            ("codebuddycn-cli", HarnessTarget::CodeBuddyCn),
+            ("buddycn", HarnessTarget::CodeBuddyCn),
+            ("buddy-cn", HarnessTarget::CodeBuddyCn),
+            ("buddy_cn", HarnessTarget::CodeBuddyCn),
             ("codebuddy", HarnessTarget::CodeBuddy),
             ("code_buddy", HarnessTarget::CodeBuddy),
             ("code-buddy", HarnessTarget::CodeBuddy),
             ("codebuddy_app", HarnessTarget::CodeBuddy),
             ("codebuddy-app", HarnessTarget::CodeBuddy),
-            ("codebuddy-cli", HarnessTarget::CodeBuddyCli),
-            ("codebuddy_cli", HarnessTarget::CodeBuddyCli),
-            ("code_buddy_cli", HarnessTarget::CodeBuddyCli),
-            ("code-buddy-cli", HarnessTarget::CodeBuddyCli),
-            ("buddy", HarnessTarget::CodeBuddyCli),
-            ("cbc", HarnessTarget::CodeBuddyCli),
+            ("codebuddy-cli", HarnessTarget::CodeBuddy),
+            ("codebuddy_cli", HarnessTarget::CodeBuddy),
+            ("code_buddy_cli", HarnessTarget::CodeBuddy),
+            ("code-buddy-cli", HarnessTarget::CodeBuddy),
+            ("buddy", HarnessTarget::CodeBuddy),
+            ("cbc", HarnessTarget::CodeBuddy),
         ];
 
         for (arg, expected) in cases {
@@ -2619,7 +2603,7 @@ mod tests {
     }
 
     #[test]
-    fn installer_registry_uses_all_13_first_class_adapters() {
+    fn installer_registry_uses_all_9_first_class_adapters() {
         let reg = build_installer_registry();
         let expected = [
             ("antigravity", HarnessTarget::Antigravity),
@@ -2628,13 +2612,9 @@ mod tests {
             ("claude", HarnessTarget::Claude),
             ("grok", HarnessTarget::Grok),
             ("workbuddy", HarnessTarget::WorkBuddy),
-            ("workbuddy_cli", HarnessTarget::WorkBuddyCli),
             ("workbuddy_ai", HarnessTarget::WorkBuddyAi),
-            ("workbuddy_ai_cli", HarnessTarget::WorkBuddyAiCli),
             ("codebuddy_cn", HarnessTarget::CodeBuddyCn),
-            ("codebuddy_cn_cli", HarnessTarget::CodeBuddyCnCli),
             ("codebuddy", HarnessTarget::CodeBuddy),
-            ("codebuddy_cli", HarnessTarget::CodeBuddyCli),
         ];
         for (id, target) in expected {
             let adapter = reg
@@ -2646,7 +2626,8 @@ mod tests {
             );
             assert_eq!(adapter.descriptor().target, target, "target mismatch for {id}");
         }
-        assert_eq!(reg.all().len(), 13);
+        assert_eq!(flock_installer::HARNESS_REGISTRY.len(), 8);
+        assert_eq!(reg.all().len(), 9);
         assert_eq!(reg.all().len(), flock_installer::HARNESS_REGISTRY.len() + 1);
     }
 }
