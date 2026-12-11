@@ -1015,6 +1015,10 @@ fn cli_stream_args_zero_interference_temp_mcp_config_and_ndjson_parser() {
     )
     .unwrap();
     assert!(!args_cn_omitted.iter().any(|a| a == "--mcp-config"));
+    assert!(
+        args_cn_omitted.windows(2).any(|w| w == ["--", "hello"]),
+        "build_codebuddy_args must emit `--` before prompt even when --mcp-config is omitted"
+    );
 
     let args_standalone = build_codebuddy_args(
         &CodeBuddyCliMode::New { cwd: None },

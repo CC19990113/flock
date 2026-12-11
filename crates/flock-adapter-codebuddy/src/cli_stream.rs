@@ -178,9 +178,7 @@ pub fn build_codebuddy_args(
     }
 
     if !use_stdin {
-        if prompt.starts_with('-') {
-            args.push("--".to_string());
-        }
+        args.push("--".to_string());
         args.push(prompt.to_string());
     }
 

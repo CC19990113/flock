@@ -770,6 +770,10 @@ fn cli_stream_args_env_and_ndjson_parser() {
     assert!(args.windows(2).any(|w| w == ["--resume", "wb-1"]));
     assert!(args.windows(2).any(|w| w == ["--add-dir", "/tmp/ws"]));
     assert!(
+        args.windows(2).any(|w| w == ["--", "hello"]),
+        "build_workbuddy_args must emit `--` before prompt so variadic --allowedTools cannot swallow it"
+    );
+    assert!(
         !args.iter().any(|a| a == "--mcp-config"),
         "built-in CLI must share mcp.json directly via CODEBUDDY_CONFIG_DIR without --mcp-config"
     );

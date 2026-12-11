@@ -91,7 +91,11 @@ pub fn build_workbuddy_env(
 
 /// Builds argv for headless WorkBuddy CLI:
 /// `-p --output-format stream-json --verbose --include-partial-messages [--resume <sid>]
-/// [--add-dir <cwd>] --allowedTools <9 mcp__flock__* + Read,Glob,Grep> <prompt>`.
+/// [--add-dir <cwd>] --allowedTools <9 mcp__flock__* + Read,Glob,Grep> -- <prompt>`.
+///
+/// NOTE: WorkBuddy's CLI defines `--allowedTools <tools...>` and `--add-dir <directories...>`
+/// as variadic Commander.js options, so `--` is ALWAYS emitted before `<prompt>` to prevent
+/// Commander from swallowing `<prompt>` as an extra tool/directory argument.
 ///
 /// Zero-Interference Invariant: NEVER emits `--model`, `--provider`, `--mcp-config`, or API keys.
 pub fn build_workbuddy_args(mode: &WorkBuddyCliMode, prompt: &str) -> Vec<String> {
@@ -115,10 +119,7 @@ pub fn build_workbuddy_args(mode: &WorkBuddyCliMode, prompt: &str) -> Vec<String
 
     args.push("--allowedTools".to_string());
     args.push(workbuddy_headless_allowed_tools());
-
-    if prompt.starts_with('-') {
-        args.push("--".to_string());
-    }
+    args.push("--".to_string());
     args.push(prompt.to_string());
     args
 }
@@ -694,7 +695,9 @@ pub async fn run_workbuddy_cli(
     let final_reply = if !parsed_any_json {
         let trimmed = raw_stdout.trim();
         if trimmed.is_empty() {
-            None
+            return Err(FlockError::Internal(format!(
+                "{peer_id} CLI exited cleanly but produced no output (prompt may not have been executed)"
+            )));
         } else {
             if !emitted_any_delta && let Some(tx) = ui_tx {
                 let _ = tx.send(WsUiEvent::StreamDelta(StreamDeltaPayload {
