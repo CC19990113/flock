@@ -7,7 +7,7 @@ import React, {
   useState,
 } from "react";
 import {
-  Activity,
+  Ban,
   History,
   MessageSquare,
   PanelLeftClose,
@@ -16,6 +16,7 @@ import {
   PlayCircle,
   Plug,
   RefreshCw,
+  RotateCcw,
   Server,
   Settings,
   ShieldAlert,
@@ -23,6 +24,7 @@ import {
   Users,
   WifiOff,
 } from "lucide-react";
+import { Popover } from "radix-ui";
 import { Toaster, toast } from "sonner";
 import {
   api,
@@ -35,7 +37,6 @@ import {
 import { usePreferences } from "./PreferencesContext";
 import { fmt } from "./i18n";
 import { getHarnessLabel, getHarnessMeta } from "./harnesses";
-import { ActivityView } from "./components/ActivityView";
 import { HarnessesView } from "./components/HarnessesView";
 import { McpHubView } from "./components/McpHubView";
 import { RoomsView } from "./components/RoomsView";
@@ -196,7 +197,6 @@ type NavTab =
   | "harnesses"
   | "mcp"
   | "skills"
-  | "activity"
   | "settings";
 
 const TAB_ORDER: NavTab[] = [
@@ -206,7 +206,6 @@ const TAB_ORDER: NavTab[] = [
   "harnesses",
   "mcp",
   "skills",
-  "activity",
   "settings",
 ];
 
@@ -251,6 +250,8 @@ export const App: React.FC = () => {
   liveStreamsRef.current = liveStreams;
 
   const [togglingPause, setTogglingPause] = useState(false);
+  const [queuePopoverOpen, setQueuePopoverOpen] = useState(false);
+  const [queueBusyId, setQueueBusyId] = useState<string | null>(null);
   const [sgSetup, setSgSetup] = useState<SessionGraphSetupResponse | null>(null);
   const [sgSyncing, setSgSyncing] = useState(false);
   const [sgProgress, setSgProgress] = useState<SessionGraphProgressPayload | null>(null);
@@ -990,6 +991,23 @@ export const App: React.FC = () => {
     [deliveries]
   );
 
+  const queueAttentionDeliveries = useMemo(
+    () =>
+      deliveries
+        .filter(
+          (d) =>
+            d.status === "queued" ||
+            d.status === "waiting_idle" ||
+            d.status === "debouncing" ||
+            d.status === "dispatched" ||
+            d.status === "failed" ||
+            d.status === "cancelled"
+        )
+        .sort((a, b) => b.updated_at - a.updated_at)
+        .slice(0, 20),
+    [deliveries]
+  );
+
   const activeRoomsCount = useMemo(
     () => rooms.filter((r) => !r.archived).length,
     [rooms]
@@ -1142,12 +1160,6 @@ export const App: React.FC = () => {
       icon: <Sparkles size={14} />,
     },
     {
-      id: "activity",
-      label: t.app.tabs.activity.nav,
-      icon: <Activity size={14} />,
-      badge: pendingDeliveriesCount > 0 ? pendingDeliveriesCount : null,
-    },
-    {
       id: "settings",
       label: t.app.tabs.settings.nav,
       icon: <Settings size={14} />,
@@ -1282,9 +1294,122 @@ export const App: React.FC = () => {
               total: visiblePeers.length,
             })}
           </span>
-          <span className="metric-pill">
-            {fmt(t.app.queuedCount, { count: pendingDeliveriesCount })}
-          </span>
+          <Popover.Root open={queuePopoverOpen} onOpenChange={setQueuePopoverOpen}>
+            <UiTooltip content={t.app.queueTooltip} side="bottom">
+              <Popover.Trigger asChild>
+                <button type="button" className="metric-pill metric-pill-btn">
+                  {fmt(t.app.queuedCount, { count: pendingDeliveriesCount })}
+                </button>
+              </Popover.Trigger>
+            </UiTooltip>
+            <Popover.Portal>
+              <Popover.Content
+                className="queue-popover"
+                sideOffset={8}
+                align="end"
+              >
+                <div className="queue-popover-head">
+                  <span>{t.app.queuePopoverTitle}</span>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => void refreshAll()}
+                  >
+                    <RefreshCw size={11} />
+                    {t.app.queueRefresh}
+                  </button>
+                </div>
+                {queueAttentionDeliveries.length === 0 ? (
+                  <div className="queue-popover-empty">{t.app.queueEmpty}</div>
+                ) : (
+                  <div className="queue-popover-list">
+                    {queueAttentionDeliveries.map((d) => {
+                      const canCancel =
+                        d.status === "queued" ||
+                        d.status === "waiting_idle" ||
+                        d.status === "debouncing" ||
+                        d.status === "dispatched";
+                      const canRetry =
+                        d.status === "failed" || d.status === "cancelled";
+                      const busy = queueBusyId === d.id;
+                      return (
+                        <div key={d.id} className="queue-popover-row">
+                          <div className="queue-popover-row-top">
+                            <span className="mono" style={{ fontWeight: 600 }}>
+                              @{d.from_peer} → @{d.target_peer}
+                            </span>
+                            <span
+                              className={`pill ${
+                                d.status === "failed"
+                                  ? "red"
+                                  : d.status === "cancelled"
+                                    ? "slate"
+                                    : "blue"
+                              }`}
+                            >
+                              {t.rooms.deliveryStatus[d.status] ?? d.status}
+                            </span>
+                          </div>
+                          {d.last_error && (
+                            <div className="queue-popover-err">{d.last_error}</div>
+                          )}
+                          <div className="queue-popover-actions">
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              onClick={() => {
+                                setSelectedRoomId(d.room_id);
+                                switchTab("rooms");
+                                setQueuePopoverOpen(false);
+                              }}
+                            >
+                              {t.app.queueOpenRoom}
+                            </button>
+                            {canCancel && (
+                              <button
+                                type="button"
+                                className="btn btn-danger btn-sm"
+                                disabled={busy}
+                                onClick={async () => {
+                                  setQueueBusyId(d.id);
+                                  try {
+                                    await handleCancelDelivery(d.id);
+                                  } finally {
+                                    setQueueBusyId(null);
+                                  }
+                                }}
+                              >
+                                <Ban size={11} />
+                                {t.app.queueCancel}
+                              </button>
+                            )}
+                            {canRetry && (
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                disabled={busy}
+                                onClick={async () => {
+                                  setQueueBusyId(d.id);
+                                  try {
+                                    await handleRetryDelivery(d.id);
+                                  } finally {
+                                    setQueueBusyId(null);
+                                  }
+                                }}
+                              >
+                                <RotateCcw size={11} />
+                                {t.app.queueRetry}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </Popover.Content>
+            </Popover.Portal>
+          </Popover.Root>
           <UiTooltip content={t.app.killSwitchTooltip} side="bottom">
             <button
               type="button"
@@ -1402,23 +1527,6 @@ export const App: React.FC = () => {
                 {t.app.tabs.skills.nav}
               </span>
             </button>
-
-            <button
-              ref={(el) => {
-                navItemRefs.current.activity = el;
-              }}
-              type="button"
-              className={`nav-item ${activeTab === "activity" ? "active" : ""}`}
-              onClick={() => switchTab("activity")}
-            >
-              <span className="nav-item-left">
-                <Activity size={15} />
-                {t.app.tabs.activity.nav}
-              </span>
-              {pendingDeliveriesCount > 0 && (
-                <span className="nav-badge">{pendingDeliveriesCount}</span>
-              )}
-            </button>
           </nav>
         </div>
 
@@ -1524,6 +1632,8 @@ export const App: React.FC = () => {
                 paused={paused}
                 onUpdateRoom={handleUpdateRoom}
                 onDeleteRoom={handleDeleteRoom}
+                onCancelDelivery={handleCancelDelivery}
+                onRetryDelivery={handleRetryDelivery}
                 peerAvatars={peerAvatars}
               />
             )}
@@ -1568,17 +1678,6 @@ export const App: React.FC = () => {
 
             {activeTab === "skills" && (
               <SkillsView online={online} peerAvatars={peerAvatars} />
-            )}
-
-            {activeTab === "activity" && (
-              <ActivityView
-                sessions={sessions}
-                peers={peers}
-                deliveries={deliveries}
-                onCancelDelivery={handleCancelDelivery}
-                onRetryDelivery={handleRetryDelivery}
-                onRefresh={refreshAll}
-              />
             )}
 
             {activeTab === "settings" && <SettingsView />}

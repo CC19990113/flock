@@ -3,7 +3,6 @@ import type {
   ElicitationPolicy,
   HarnessKind,
   HarnessTarget,
-  RunState,
   SessionGraphSource,
 } from "./types";
 import type {
@@ -26,7 +25,6 @@ export interface Messages {
       harnesses: { nav: string; title: string; subtitle: string };
       mcp: { nav: string; title: string; subtitle: string };
       skills: { nav: string; title: string; subtitle: string };
-      activity: { nav: string; title: string; subtitle: string };
       settings: { nav: string; title: string; subtitle: string };
     };
     daemonOnline: string;
@@ -36,6 +34,13 @@ export interface Messages {
     hideToMenuBar: string;
     onlineCount: string;
     queuedCount: string;
+    queueTooltip: string;
+    queuePopoverTitle: string;
+    queueEmpty: string;
+    queueOpenRoom: string;
+    queueCancel: string;
+    queueRetry: string;
+    queueRefresh: string;
     killSwitchTooltip: string;
     resumeDeliveries: string;
     pauseDeliveries: string;
@@ -70,6 +75,8 @@ export interface Messages {
     streaming: string;
     deliveryTooltipError: string;
     deliveryTooltipAttempts: string;
+    cancelDeliveryTitle: string;
+    retryDeliveryTitle: string;
     deliveryStatus: Record<DeliveryStatus, string>;
     showArchived: string;
     showArchivedCount: string;
@@ -139,6 +146,16 @@ export interface Messages {
     displayNamePlaceholder: string;
     descriptionLabel: string;
     descriptionPlaceholder: string;
+    aliasesLabel: string;
+    aliasesHint: string;
+    aliasPlaceholder: string;
+    addAliasBtn: string;
+    removeAliasAria: string;
+    aliasReservedError: string;
+    aliasInvalidError: string;
+    aliasSelfError: string;
+    aliasConflictIdError: string;
+    aliasConflictPeerError: string;
     capabilitiesLabel: string;
     removeCapabilityAria: string;
     capabilityPlaceholder: string;
@@ -240,39 +257,6 @@ export interface Messages {
     newInstalledToastTitle: string;
     newInstalledToastDesc: string;
     goConfigure: string;
-  };
-  activity: {
-    sessionsHeading: string;
-    refresh: string;
-    emptySessions: string;
-    colState: string;
-    colPeer: string;
-    colSessionId: string;
-    colTitleSummary: string;
-    colWorkspace: string;
-    colUpdated: string;
-    untitledSession: string;
-    deliveryQueueHeading: string;
-    pendingOnly: string;
-    emptyPending: string;
-    emptyDeliveries: string;
-    colStatus: string;
-    colRoute: string;
-    colRoomSession: string;
-    colAttempts: string;
-    colAction: string;
-    roomPrefix: string;
-    sessionPrefix: string;
-    cancel: string;
-    cancelling: string;
-    retry: string;
-    retrying: string;
-    nextRetryAt: string;
-    searchSessionsPlaceholder: string;
-    workspaceFilterPlaceholder: string;
-    clearFilters: string;
-    runState: Record<RunState, string>;
-    deliveryStatus: Record<DeliveryStatus, string>;
   };
   sessiongraph: {
     searchPlaceholder: string;
@@ -636,11 +620,6 @@ const EN_MESSAGES: Messages = {
         title: "Skills Library",
         subtitle: "Centralized SKILL.md library, per-harness distribution & conflict takeover",
       },
-      activity: {
-        nav: "Activity & Sessions",
-        title: "Activity & Sessions",
-        subtitle: "Live peer run states & queued delivery lifecycle",
-      },
       settings: {
         nav: "Settings",
         title: "Settings",
@@ -654,6 +633,13 @@ const EN_MESSAGES: Messages = {
     hideToMenuBar: "Hide to Menu Bar",
     onlineCount: "{online}/{total} Online",
     queuedCount: "{count} Queued",
+    queueTooltip: "Click to inspect pending and failed deliveries",
+    queuePopoverTitle: "Delivery Queue",
+    queueEmpty: "No pending or failed deliveries.",
+    queueOpenRoom: "Room",
+    queueCancel: "Cancel",
+    queueRetry: "Retry",
+    queueRefresh: "Refresh",
     killSwitchTooltip: "Global Kill Switch — pause or resume all queued deliveries",
     resumeDeliveries: "Resume Deliveries",
     pauseDeliveries: "Kill Switch: Pause",
@@ -689,6 +675,8 @@ const EN_MESSAGES: Messages = {
     streaming: "Streaming...",
     deliveryTooltipError: "Error: {error}",
     deliveryTooltipAttempts: "Attempts: {attempts}",
+    cancelDeliveryTitle: "Cancel queued delivery",
+    retryDeliveryTitle: "Retry delivery",
     deliveryStatus: {
       queued: "Queued",
       waiting_idle: "WaitingIdle",
@@ -768,6 +756,16 @@ const EN_MESSAGES: Messages = {
     displayNamePlaceholder: "Human-readable name",
     descriptionLabel: "Description",
     descriptionPlaceholder: "What this peer handles in the flock",
+    aliasesLabel: "Aliases",
+    aliasesHint: "Optional short names (e.g. cc for claude) that other agents can target directly.",
+    aliasPlaceholder: "Add alias (e.g. cc, gpt; comma-separated)",
+    addAliasBtn: "Add Alias",
+    removeAliasAria: "Remove alias {alias}",
+    aliasReservedError: "Alias \"{alias}\" is reserved and cannot be used.",
+    aliasInvalidError: "Alias \"{alias}\" cannot contain spaces.",
+    aliasSelfError: "Alias \"{alias}\" matches this peer's own ID.",
+    aliasConflictIdError: "Alias \"{alias}\" conflicts with existing peer @{peer}.",
+    aliasConflictPeerError: "Alias \"{alias}\" is already used by @{peer}.",
     capabilitiesLabel: "Capability Tags",
     removeCapabilityAria: "Remove {cap}",
     capabilityPlaceholder: "Add capability tag (e.g. rust, review, terminal)",
@@ -929,52 +927,6 @@ const EN_MESSAGES: Messages = {
     newInstalledToastTitle: "New harness detected: {names}",
     newInstalledToastDesc: "Not connected to Flock yet. Configure now?",
     goConfigure: "Configure",
-  },
-  activity: {
-    sessionsHeading: "Live Peer Sessions ({count})",
-    refresh: "Refresh",
-    emptySessions: "No active peer sessions reported yet.",
-    colState: "State",
-    colPeer: "Peer",
-    colSessionId: "Session ID",
-    colTitleSummary: "Title / Summary",
-    colWorkspace: "Workspace",
-    colUpdated: "Updated",
-    untitledSession: "Untitled session",
-    deliveryQueueHeading: "Delivery Queue ({count})",
-    pendingOnly: "Pending only",
-    emptyPending: "No pending deliveries.",
-    emptyDeliveries: "No deliveries recorded yet.",
-    colStatus: "Status",
-    colRoute: "Route",
-    colRoomSession: "Room / Target Session",
-    colAttempts: "Attempts",
-    colAction: "Action",
-    roomPrefix: "room:",
-    sessionPrefix: "session:",
-    cancel: "Cancel",
-    cancelling: "Cancelling...",
-    retry: "Retry",
-    retrying: "Retrying...",
-    nextRetryAt: "Next retry: {time}",
-    searchSessionsPlaceholder: "Search title, summary, or session ID...",
-    workspaceFilterPlaceholder: "Filter workspace path...",
-    clearFilters: "Clear",
-    runState: {
-      idle: "IDLE",
-      busy: "BUSY",
-      waiting_approval: "WaitingApproval",
-      offline: "Offline",
-    },
-    deliveryStatus: {
-      queued: "Queued",
-      waiting_idle: "WaitingIdle",
-      debouncing: "Debouncing",
-      dispatched: "Dispatched",
-      delivered: "Delivered",
-      failed: "Failed",
-      cancelled: "Cancelled",
-    },
   },
   sessiongraph: {
     searchPlaceholder: "Search cross-harness history (Chinese & English supported)...",
@@ -1454,11 +1406,6 @@ const ZH_MESSAGES: Messages = {
         title: "Skills 技能库",
         subtitle: "集中式 SKILL.md 管理、按端独立分发与冲突接管回滚",
       },
-      activity: {
-        nav: "状态与队列",
-        title: "活跃会话与投递队列",
-        subtitle: "实时 peer 运行状态与排队消息生命周期",
-      },
       settings: {
         nav: "设置",
         title: "设置",
@@ -1472,6 +1419,13 @@ const ZH_MESSAGES: Messages = {
     hideToMenuBar: "收起到菜单栏",
     onlineCount: "{online}/{total} 在线",
     queuedCount: "{count} 排队中",
+    queueTooltip: "点击查看排队中与失败投递",
+    queuePopoverTitle: "投递队列",
+    queueEmpty: "当前没有排队中或失败的投递。",
+    queueOpenRoom: "前往房间",
+    queueCancel: "取消",
+    queueRetry: "重试",
+    queueRefresh: "刷新",
     killSwitchTooltip: "全局熔断开关 — 暂停或恢复全部排队投递",
     resumeDeliveries: "恢复全部投递",
     pauseDeliveries: "熔断：暂停投递",
@@ -1506,6 +1460,8 @@ const ZH_MESSAGES: Messages = {
     streaming: "流式输出中...",
     deliveryTooltipError: "错误：{error}",
     deliveryTooltipAttempts: "尝试次数：{attempts}",
+    cancelDeliveryTitle: "取消此投递",
+    retryDeliveryTitle: "重新投递",
     deliveryStatus: {
       queued: "已入队",
       waiting_idle: "等待空闲",
@@ -1583,6 +1539,16 @@ const ZH_MESSAGES: Messages = {
     displayNamePlaceholder: "便于识别的名称",
     descriptionLabel: "节点描述",
     descriptionPlaceholder: "该节点在协作网络中负责的任务",
+    aliasesLabel: "节点别名",
+    aliasesHint: "可选短别名（如给 claude 配 cc），其他 Agent 呼叫或查会话时可直接填写。",
+    aliasPlaceholder: "添加别名（如 cc、gpt，支持逗号分隔）",
+    addAliasBtn: "添加别名",
+    removeAliasAria: "移除别名 {alias}",
+    aliasReservedError: "别名「{alias}」为系统保留字，不可使用。",
+    aliasInvalidError: "别名「{alias}」不能包含空格。",
+    aliasSelfError: "别名「{alias}」与当前节点 ID 相同。",
+    aliasConflictIdError: "别名「{alias}」与已有节点 @{peer} 重名。",
+    aliasConflictPeerError: "别名「{alias}」已被节点 @{peer} 使用。",
     capabilitiesLabel: "能力标签",
     removeCapabilityAria: "移除 {cap}",
     capabilityPlaceholder: "添加能力标签（如 rust、review、terminal）",
@@ -1743,52 +1709,6 @@ const ZH_MESSAGES: Messages = {
     newInstalledToastTitle: "检测到新安装端：{names}",
     newInstalledToastDesc: "尚未接入 Flock，可前往接入管理一键完成配置。",
     goConfigure: "前往接入",
-  },
-  activity: {
-    sessionsHeading: "活跃节点会话 ({count})",
-    refresh: "刷新",
-    emptySessions: "暂未上报活跃会话。",
-    colState: "状态",
-    colPeer: "节点",
-    colSessionId: "会话 ID",
-    colTitleSummary: "标题 / 摘要",
-    colWorkspace: "工作区",
-    colUpdated: "更新时间",
-    untitledSession: "未命名会话",
-    deliveryQueueHeading: "投递队列 ({count})",
-    pendingOnly: "仅看排队中",
-    emptyPending: "当前没有排队中的投递。",
-    emptyDeliveries: "暂无投递记录。",
-    colStatus: "状态",
-    colRoute: "路由路径",
-    colRoomSession: "房间 / 目标会话",
-    colAttempts: "重试",
-    colAction: "操作",
-    roomPrefix: "room:",
-    sessionPrefix: "session:",
-    cancel: "取消",
-    cancelling: "取消中...",
-    retry: "重试",
-    retrying: "重试中...",
-    nextRetryAt: "下次重试：{time}",
-    searchSessionsPlaceholder: "搜索标题、摘要或会话 ID...",
-    workspaceFilterPlaceholder: "按工作区路径筛选...",
-    clearFilters: "清空",
-    runState: {
-      idle: "空闲",
-      busy: "运行中",
-      waiting_approval: "等待审批",
-      offline: "离线",
-    },
-    deliveryStatus: {
-      queued: "已入队",
-      waiting_idle: "等待空闲",
-      debouncing: "防抖合并中",
-      dispatched: "已派发",
-      delivered: "已送达",
-      failed: "失败",
-      cancelled: "已取消",
-    },
   },
   sessiongraph: {
     searchPlaceholder: "输入关键词检索跨端历史（支持中文与英文）...",

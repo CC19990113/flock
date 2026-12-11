@@ -8,6 +8,7 @@ import {
   Copy,
   ExternalLink,
   Pencil,
+  RotateCcw,
   Search,
   Sparkles,
   Trash2,
@@ -88,8 +89,22 @@ interface RoomsViewProps {
   paused: boolean;
   onUpdateRoom: (id: string, body: UpdateRoomRequest) => Promise<void>;
   onDeleteRoom: (id: string) => Promise<void>;
+  onCancelDelivery?: (id: string) => Promise<void>;
+  onRetryDelivery?: (id: string) => Promise<void>;
   peerAvatars?: Record<string, string>;
 }
+
+const CANCELLABLE_DELIVERY_STATUSES = new Set<DeliveryStatus>([
+  "queued",
+  "waiting_idle",
+  "debouncing",
+  "dispatched",
+]);
+
+const RETRYABLE_DELIVERY_STATUSES = new Set<DeliveryStatus>([
+  "failed",
+  "cancelled",
+]);
 
 const DELIVERY_TONE: Record<DeliveryStatus, string> = {
   queued: "slate",
@@ -115,6 +130,8 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
   paused,
   onUpdateRoom,
   onDeleteRoom,
+  onCancelDelivery,
+  onRetryDelivery,
   peerAvatars,
 }) => {
   const { t, resolvedLocale } = usePreferences();
@@ -132,6 +149,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
   const [searchHits, setSearchHits] = useState<MessageSearchHit[] | null>(null);
   const [lastSearchedQuery, setLastSearchedQuery] = useState("");
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [busyDeliveryId, setBusyDeliveryId] = useState<string | null>(null);
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
 
   const timelineRef = useRef<HTMLDivElement | null>(null);
@@ -441,6 +459,19 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
       setLastSearchedQuery(q);
     } finally {
       setSearching(false);
+    }
+  };
+
+  const handleDeliveryAction = async (
+    id: string,
+    fn?: (deliveryId: string) => Promise<void>
+  ) => {
+    if (!fn || busyDeliveryId) return;
+    setBusyDeliveryId(id);
+    try {
+      await fn(id);
+    } finally {
+      setBusyDeliveryId(null);
     }
   };
 
@@ -961,24 +992,63 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
 
                         {msgDeliveries.length > 0 && (
                           <div className="msg-deliveries">
-                            {msgDeliveries.map((d) => (
-                              <span
-                                key={d.id}
-                                className={`pill ${DELIVERY_TONE[d.status] ?? "slate"}`}
-                                title={
-                                  d.last_error
-                                    ? fmt(t.rooms.deliveryTooltipError, {
-                                        error: d.last_error,
-                                      })
-                                    : fmt(t.rooms.deliveryTooltipAttempts, {
-                                        attempts: d.attempts,
-                                      })
-                                }
-                              >
-                                → {d.target_peer}:{" "}
-                                {t.rooms.deliveryStatus[d.status] ?? d.status}
-                              </span>
-                            ))}
+                            {msgDeliveries.map((d) => {
+                              const canCancel =
+                                Boolean(onCancelDelivery) &&
+                                CANCELLABLE_DELIVERY_STATUSES.has(d.status);
+                              const canRetry =
+                                Boolean(onRetryDelivery) &&
+                                RETRYABLE_DELIVERY_STATUSES.has(d.status);
+                              const busy = busyDeliveryId === d.id;
+                              return (
+                                <span
+                                  key={d.id}
+                                  className={`pill ${DELIVERY_TONE[d.status] ?? "slate"} delivery-pill`}
+                                  title={
+                                    d.last_error
+                                      ? fmt(t.rooms.deliveryTooltipError, {
+                                          error: d.last_error,
+                                        })
+                                      : fmt(t.rooms.deliveryTooltipAttempts, {
+                                          attempts: d.attempts,
+                                        })
+                                  }
+                                >
+                                  <span>
+                                    → {d.target_peer}:{" "}
+                                    {t.rooms.deliveryStatus[d.status] ?? d.status}
+                                  </span>
+                                  {canCancel && (
+                                    <button
+                                      type="button"
+                                      className="delivery-pill-action"
+                                      disabled={busy}
+                                      title={t.rooms.cancelDeliveryTitle}
+                                      aria-label={t.rooms.cancelDeliveryTitle}
+                                      onClick={() =>
+                                        void handleDeliveryAction(d.id, onCancelDelivery)
+                                      }
+                                    >
+                                      <X size={10} />
+                                    </button>
+                                  )}
+                                  {canRetry && (
+                                    <button
+                                      type="button"
+                                      className="delivery-pill-action"
+                                      disabled={busy}
+                                      title={t.rooms.retryDeliveryTitle}
+                                      aria-label={t.rooms.retryDeliveryTitle}
+                                      onClick={() =>
+                                        void handleDeliveryAction(d.id, onRetryDelivery)
+                                      }
+                                    >
+                                      <RotateCcw size={10} />
+                                    </button>
+                                  )}
+                                </span>
+                              );
+                            })}
                           </div>
                         )}
                       </div>

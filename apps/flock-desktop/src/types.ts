@@ -40,6 +40,7 @@ export interface PeerPermissions {
 export interface PeerProfile {
   id: string;
   display_name: string;
+  aliases?: string[];
   harness_kind: HarnessKind;
   capabilities: string[];
   description: string;

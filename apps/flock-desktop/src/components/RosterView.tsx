@@ -34,6 +34,7 @@ interface RosterViewProps {
 const DEFAULT_NEW_PEER: PeerProfile = {
   id: "",
   display_name: "",
+  aliases: [],
   harness_kind: "remote",
   capabilities: ["chat"],
   description: "",
@@ -62,6 +63,7 @@ export const RosterView: React.FC<RosterViewProps> = ({
   const [selectedId, setSelectedId] = useState<string>("");
   const [draft, setDraft] = useState<PeerProfile | null>(null);
   const [isNew, setIsNew] = useState(false);
+  const [newAlias, setNewAlias] = useState("");
   const [newCap, setNewCap] = useState("");
   const [allowedCallers, setAllowedCallers] = useState<string[]>([]);
   const [saving, setSaving] = useState(false);
@@ -139,6 +141,7 @@ export const RosterView: React.FC<RosterViewProps> = ({
       const profile: PeerProfile = {
         id: found.id,
         display_name: found.display_name,
+        aliases: [...(found.aliases ?? [])],
         harness_kind: found.harness_kind,
         capabilities: [...found.capabilities],
         description: found.description,
@@ -146,6 +149,7 @@ export const RosterView: React.FC<RosterViewProps> = ({
         permissions: { ...found.permissions },
       };
       setDraft(profile);
+      setNewAlias("");
       setAllowedCallers(
         profile.permissions.allowed_callers
           ? [...profile.permissions.allowed_callers]
@@ -161,12 +165,72 @@ export const RosterView: React.FC<RosterViewProps> = ({
     setIsNew(true);
     setSelectedId("");
     setDraft(structuredClone(DEFAULT_NEW_PEER));
+    setNewAlias("");
     setAllowedCallers([]);
   };
 
   const selectExistingPeer = (id: string) => {
     setIsNew(false);
+    setNewAlias("");
     setSelectedId(id);
+  };
+
+  const validateSingleAlias = (raw: string, selfId: string): string | null => {
+    const cleaned = raw.trim().replace(/^@+/, "").trim().toLowerCase();
+    if (!cleaned) return null;
+    if (/\s/.test(cleaned)) {
+      toast.error(fmt(t.roster.aliasInvalidError, { alias: cleaned }));
+      return null;
+    }
+    if (cleaned === "human" || cleaned === "all") {
+      toast.error(fmt(t.roster.aliasReservedError, { alias: cleaned }));
+      return null;
+    }
+    if (selfId && cleaned === selfId.trim().toLowerCase()) {
+      toast.error(t.roster.aliasSelfError);
+      return null;
+    }
+    for (const p of peers) {
+      if (p.id === selfId) continue;
+      if (p.id.toLowerCase() === cleaned) {
+        toast.error(fmt(t.roster.aliasConflictIdError, { alias: cleaned, peer: p.id }));
+        return null;
+      }
+      if ((p.aliases ?? []).some((a) => a.trim().toLowerCase() === cleaned)) {
+        toast.error(fmt(t.roster.aliasConflictPeerError, { alias: cleaned, peer: p.id }));
+        return null;
+      }
+    }
+    return cleaned;
+  };
+
+  const addAliases = () => {
+    if (!draft || !newAlias.trim()) return;
+    const parts = newAlias
+      .split(/[,，]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const current = [...(draft.aliases ?? [])];
+    let changed = false;
+    for (const part of parts) {
+      const valid = validateSingleAlias(part, draft.id.trim());
+      if (valid && !current.includes(valid)) {
+        current.push(valid);
+        changed = true;
+      }
+    }
+    if (changed) {
+      setDraft({ ...draft, aliases: current });
+    }
+    setNewAlias("");
+  };
+
+  const removeAlias = (alias: string) => {
+    if (!draft) return;
+    setDraft({
+      ...draft,
+      aliases: (draft.aliases ?? []).filter((a) => a !== alias),
+    });
   };
 
   const addCapability = () => {
@@ -195,10 +259,23 @@ export const RosterView: React.FC<RosterViewProps> = ({
         new Set(allowedCallers.map((s) => s.trim()).filter(Boolean))
       );
 
+      const normalizedAliases: string[] = [];
+      for (const raw of draft.aliases ?? []) {
+        const valid = validateSingleAlias(raw, draft.id.trim());
+        if (!valid) {
+          setSaving(false);
+          return;
+        }
+        if (!normalizedAliases.includes(valid)) {
+          normalizedAliases.push(valid);
+        }
+      }
+
       const payload: PeerProfile = {
         ...draft,
         id: draft.id.trim(),
         display_name: draft.display_name.trim() || draft.id.trim(),
+        aliases: normalizedAliases,
         permissions: {
           ...draft.permissions,
           allowed_callers: callers.length > 0 ? callers : null,
@@ -317,7 +394,12 @@ export const RosterView: React.FC<RosterViewProps> = ({
                   </div>
                 </div>
                 <div className="list-row-sub">
-                  <span className="mono">@{peer.id}</span>
+                  <span className="mono">
+                    @{peer.id}
+                    {peer.aliases && peer.aliases.length > 0
+                      ? ` · ${peer.aliases.join(", ")}`
+                      : ""}
+                  </span>
                   <span>
                     {fmt(t.roster.peerSubStats, {
                       sessions: peer.active_sessions,
@@ -450,6 +532,46 @@ export const RosterView: React.FC<RosterViewProps> = ({
                     }
                   />
                 </label>
+
+                <div className="field full">
+                  <span className="field-label">{t.roster.aliasesLabel}</span>
+                  {(draft.aliases ?? []).length > 0 && (
+                    <div className="tag-list">
+                      {(draft.aliases ?? []).map((alias) => (
+                        <span key={alias} className="tag-chip mono">
+                          {alias}
+                          <button
+                            type="button"
+                            className="tag-remove"
+                            onClick={() => removeAlias(alias)}
+                            aria-label={fmt(t.roster.removeAliasAria, { alias })}
+                          >
+                            ×
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  <div style={{ display: "flex", gap: 8, marginTop: 4 }}>
+                    <input
+                      className="input mono"
+                      style={{ flex: 1 }}
+                      value={newAlias}
+                      placeholder={t.roster.aliasPlaceholder}
+                      onChange={(e) => setNewAlias(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          addAliases();
+                        }
+                      }}
+                    />
+                    <button type="button" className="btn" onClick={addAliases}>
+                      {t.roster.addAliasBtn}
+                    </button>
+                  </div>
+                  <span className="field-hint">{t.roster.aliasesHint}</span>
+                </div>
 
                 <div className="field full">
                   <span className="field-label">{t.roster.capabilitiesLabel}</span>
