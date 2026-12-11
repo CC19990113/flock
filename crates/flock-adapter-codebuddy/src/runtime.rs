@@ -1,15 +1,15 @@
 //! [`CodeBuddyRuntimeAdapter`] implementing [`flock_core::HarnessRuntimeAdapter`]
-//! across all 4 CodeBuddy peers (`codebuddy_cn`, `codebuddy_cn_cli`, `codebuddy`, `codebuddy_cli`).
+//! across both unified dual-mode CodeBuddy peers (`codebuddy_cn`, `codebuddy`).
 //!
 //! Features:
-//! - App peers (`codebuddy_cn`, `codebuddy`) declare `supports_gui=true, supports_cli=false` and
-//!   refuse inbound dispatch cleanly with a `defer_reason` suggesting `codebuddy_cn_cli` /
-//!   `codebuddy_cli`.
-//! - CLI peers (`codebuddy_cn_cli`, `codebuddy_cli`) declare `supports_gui=false, supports_cli=true,
-//!   supports_live_stream=true`, dynamically probe `--cli` / `-p` capability before spawning (never
-//!   hanging or crashing on older `CodeBuddy.app` `1.106.1` `buddy`), and omit `--mcp-config` when
-//!   `buddycn --cli` already gets `mcpServers.flock` via `codebuddy-ide-host-mcp-proxy` (otherwise
-//!   supplying an ephemeral RAII `--mcp-config` file).
+//! - Dual-capability declaration (`supports_gui: true`, `supports_cli: true`,
+//!   `supports_live_stream: true`): CodeBuddy Desktop IDE has no external window prompt injection
+//!   protocol, so `DispatchPreference::AppOnly` defers cleanly, while `AppFirst` and `CliOnly`
+//!   dispatch via headless CLI (`buddycn --cli -- -p ...` or standalone `codebuddy` / `cbc`),
+//!   dynamically probing `--cli` / `-p` capability before spawning (never hanging or crashing on
+//!   older `CodeBuddy.app` `1.106.1` `buddy`) and omitting `--mcp-config` when `buddycn --cli`
+//!   already gets `mcpServers.flock` via `codebuddy-ide-host-mcp-proxy` (otherwise supplying an
+//!   ephemeral RAII `--mcp-config` file).
 //! - Merges `FlockStore` sessions with shared `~/.codebuddy/projects/**/*.jsonl` + strictly
 //!   read-only `~/.codebuddy/codebuddy.db`.
 //! - Workspace-aligned `resolve_auto_session` routing (never hijacks another workspace's session).
@@ -20,7 +20,7 @@
 
 use crate::cli_stream::{CodeBuddyCliMode, DEFAULT_CODEBUDDY_CLI_TIMEOUT, run_codebuddy_cli};
 use crate::layout::{
-    CodeBuddyLayout, CodeBuddyPeer, is_executable_file, probe_cli_capability_with_dirs,
+    CodeBuddyLayout, CodeBuddyVariant, is_executable_file, probe_cli_capability_with_dirs,
 };
 use crate::session_log::{
     codebuddy_fallback_id, fallback_title_from_text, parse_codebuddy_log_file,
@@ -116,9 +116,9 @@ impl Drop for BusySessionGuard {
     }
 }
 
-/// Parameterized runtime adapter for all 4 CodeBuddy peers.
+/// Parameterized runtime adapter for both unified CodeBuddy peers.
 pub struct CodeBuddyRuntimeAdapter {
-    peer: CodeBuddyPeer,
+    variant: CodeBuddyVariant,
     layout: CodeBuddyLayout,
     flock_home: PathBuf,
     store: Option<FlockStore>,
@@ -134,10 +134,10 @@ pub struct CodeBuddyRuntimeAdapter {
 }
 
 impl CodeBuddyRuntimeAdapter {
-    /// Creates a production [`CodeBuddyRuntimeAdapter`] for `peer` resolving layout and `PATH` from env.
-    pub fn new(peer: CodeBuddyPeer) -> Self {
+    /// Creates a production [`CodeBuddyRuntimeAdapter`] for `variant` resolving layout and `PATH` from env.
+    pub fn new(variant: CodeBuddyVariant) -> Self {
         Self {
-            peer,
+            variant,
             layout: CodeBuddyLayout::from_env(),
             flock_home: flock_home(),
             store: None,
@@ -153,28 +153,15 @@ impl CodeBuddyRuntimeAdapter {
     }
 
     pub fn cn() -> Self {
-        Self::new(CodeBuddyPeer::CodeBuddyCn)
-    }
-
-    pub fn cn_cli() -> Self {
-        Self::new(CodeBuddyPeer::CodeBuddyCnCli)
+        Self::new(CodeBuddyVariant::Cn)
     }
 
     pub fn international() -> Self {
-        Self::new(CodeBuddyPeer::CodeBuddy)
+        Self::new(CodeBuddyVariant::International)
     }
 
-    pub fn international_cli() -> Self {
-        Self::new(CodeBuddyPeer::CodeBuddyCli)
-    }
-
-    pub fn all() -> [Self; 4] {
-        [
-            Self::cn(),
-            Self::cn_cli(),
-            Self::international(),
-            Self::international_cli(),
-        ]
+    pub fn all() -> [Self; 2] {
+        [Self::cn(), Self::international()]
     }
 
     pub fn with_layout(mut self, layout: CodeBuddyLayout) -> Self {
@@ -221,8 +208,8 @@ impl CodeBuddyRuntimeAdapter {
         self
     }
 
-    pub const fn peer(&self) -> CodeBuddyPeer {
-        self.peer
+    pub const fn variant(&self) -> CodeBuddyVariant {
+        self.variant
     }
 
     pub fn layout(&self) -> &CodeBuddyLayout {
@@ -233,15 +220,11 @@ impl CodeBuddyRuntimeAdapter {
         if !self.search_system_path {
             return Vec::new();
         }
-        self.layout.all_bin_search_dirs(self.peer.variant())
+        self.layout.all_bin_search_dirs(self.variant)
     }
 
-    /// Resolves the CLI executable for CLI peers, honoring `binary_override` first.
-    /// Always returns `None` for App peers (`codebuddy_cn`, `codebuddy`).
+    /// Resolves the CLI executable for this variant, honoring `binary_override` first.
     pub fn resolve_cli_binary(&self) -> Option<PathBuf> {
-        if !self.peer.is_cli() {
-            return None;
-        }
         if let Some(ref bin) = self.binary_override {
             return is_executable_file(bin).then(|| bin.clone());
         }
@@ -250,7 +233,7 @@ impl CodeBuddyRuntimeAdapter {
         }
         let extra_bin_dirs = self.effective_extra_bin_dirs();
         self.layout.find_cli_binary(
-            self.peer.variant(),
+            self.variant,
             self.path_env.as_deref(),
             &extra_bin_dirs,
             true,
@@ -441,23 +424,20 @@ impl CodeBuddyRuntimeAdapter {
 #[async_trait]
 impl HarnessRuntimeAdapter for CodeBuddyRuntimeAdapter {
     fn kind(&self) -> HarnessKind {
-        self.peer.harness_kind()
+        self.variant.harness_kind()
     }
 
     fn capabilities(&self) -> AdapterCapabilities {
         AdapterCapabilities {
-            supports_gui: self.peer.supports_gui(),
-            supports_cli: self.peer.supports_cli(),
-            supports_live_stream: self.peer.is_cli(),
+            supports_gui: true,
+            supports_cli: true,
+            supports_live_stream: true,
             supports_hooks: false,
             supports_native_wait_inbox: false,
         }
     }
 
     async fn is_online(&self, peer: &PeerProfile) -> bool {
-        if !self.peer.is_cli() {
-            return false;
-        }
         if peer.permissions.dispatch_preference == DispatchPreference::AppOnly {
             return false;
         }
@@ -611,33 +591,15 @@ impl HarnessRuntimeAdapter for CodeBuddyRuntimeAdapter {
     }
 
     async fn dispatch(&self, req: AdapterDispatchRequest) -> Result<AdapterDispatchOutcome> {
-        if !self.peer.is_cli() {
-            let sibling_cli = self.peer.sibling_cli_peer().peer_id();
-            return Ok(AdapterDispatchOutcome {
-                actual_session_id: req.session_key,
-                channel: "app".to_string(),
-                delivered: false,
-                defer_reason: Some(format!(
-                    "{} Desktop IDE (`{}`) has no external headless prompt injection protocol; dispatch to `{sibling_cli}` instead.",
-                    self.peer.display_name(),
-                    self.peer.peer_id()
-                )),
-                direct_reply: None,
-            });
-        }
-
         if req.peer.permissions.dispatch_preference == DispatchPreference::AppOnly {
-            let sibling_app = match self.peer {
-                CodeBuddyPeer::CodeBuddyCnCli => "codebuddy_cn",
-                _ => "codebuddy",
-            };
             return Ok(AdapterDispatchOutcome {
                 actual_session_id: req.session_key,
                 channel: "app".to_string(),
                 delivered: false,
                 defer_reason: Some(format!(
-                    "{} CLI cannot satisfy dispatch_preference=app_only (and {sibling_app} Desktop IDE has no headless injection); switch dispatch_preference to cli_only or app_first.",
-                    self.peer.display_name()
+                    "{} ({}) — CodeBuddy IDE does not support external window prompt injection; use AppFirst or CliOnly.",
+                    self.variant.display_name(),
+                    self.variant.peer_id()
                 )),
                 direct_reply: None,
             });
@@ -649,9 +611,9 @@ impl HarnessRuntimeAdapter for CodeBuddyRuntimeAdapter {
                 channel: "cli".to_string(),
                 delivered: false,
                 defer_reason: Some(format!(
-                    "{} binary not found (searched {})",
-                    self.peer.display_name(),
-                    self.peer.cli_binary_aliases().join(", ")
+                    "{} CLI binary not found (searched {})",
+                    self.variant.display_name(),
+                    self.variant.cli_binary_aliases().join(", ")
                 )),
                 direct_reply: None,
             });
@@ -666,7 +628,7 @@ impl HarnessRuntimeAdapter for CodeBuddyRuntimeAdapter {
                 delivered: false,
                 defer_reason: Some(format!(
                     "{} binary `{}` lacks headless `--cli` / `-p` support (older IDE wrapper); upgrade CodeBuddy.app or install standalone `codebuddy` / `cbc` CLI.",
-                    self.peer.display_name(),
+                    self.variant.display_name(),
                     cli_bin.display()
                 )),
                 direct_reply: None,
@@ -686,7 +648,7 @@ impl HarnessRuntimeAdapter for CodeBuddyRuntimeAdapter {
                 delivered: false,
                 defer_reason: Some(format!(
                     "{} session '{}' is currently busy",
-                    self.peer.display_name(),
+                    self.variant.display_name(),
                     req.session_key
                 )),
                 direct_reply: None,
@@ -750,7 +712,7 @@ impl HarnessRuntimeAdapter for CodeBuddyRuntimeAdapter {
             &cli_bin,
             &search_dirs,
             Some(self.layout.codebuddy_home.as_path()),
-            self.peer,
+            self.variant,
             &mcp_token,
             &mode,
             &prompt,
@@ -768,7 +730,7 @@ impl HarnessRuntimeAdapter for CodeBuddyRuntimeAdapter {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| {
                 if req.is_new_session {
-                    format!("{}-{}", self.peer.peer_id(), uuid::Uuid::new_v4())
+                    format!("{}-{}", self.variant.peer_id(), uuid::Uuid::new_v4())
                 } else {
                     req.session_key.clone()
                 }

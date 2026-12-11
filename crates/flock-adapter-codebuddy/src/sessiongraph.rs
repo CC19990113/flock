@@ -1,6 +1,6 @@
 //! [`CodeBuddySessionScanner`] implementing [`flock_sessiongraph::SessionSourceScanner`].
 //!
-//! Provides ONE unified scanner (`source_id = "codebuddy"`) shared across all 4 CodeBuddy peers
+//! Provides ONE unified scanner (`source_id = "codebuddy"`) shared across both CodeBuddy peers
 //! so `~/.codebuddy/codebuddy.db` + `~/.codebuddy/projects/**/*.jsonl` are never indexed multiple
 //! times:
 //! 1. **Primary (Tencent JSONL)**: `<codebuddy_home>/projects/<slug>/<session_id>.jsonl`

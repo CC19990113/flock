@@ -1,5 +1,5 @@
 //! Single source of truth for CodeBuddy (`CodeBuddy CN` + `CodeBuddy` International,
-//! Desktop App + CLI) filesystem layout, parameterized 4-peer model, dynamic `--cli`
+//! dual-mode Desktop App + CLI) filesystem layout, parameterized 2-peer model, dynamic `--cli`
 //! capability probe, `.cmd` shim unwrapping, and Zero-Interference guards.
 
 use flock_core::paths::{
@@ -16,10 +16,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// Unified SessionGraph source identifier shared across all 4 CodeBuddy peers.
+/// Unified SessionGraph source identifier shared across both CodeBuddy peers.
 pub const CODEBUDDY_SESSIONGRAPH_SOURCE_ID: &str = "codebuddy";
 
-/// Unified SessionGraph display name shared across all 4 CodeBuddy peers.
+/// Unified SessionGraph display name shared across both CodeBuddy peers.
 pub const CODEBUDDY_SESSIONGRAPH_DISPLAY_NAME: &str = "CodeBuddy";
 
 /// Canonical Domestic CodeBuddy CN CLI binary name (`buddycn`).
@@ -39,7 +39,7 @@ pub const CODEBUDDY_MACOS_BUNDLE_ID: &str = "com.tencent.codebuddy";
 
 const CLI_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Regional edition of CodeBuddy.
+/// Regional dual-mode CodeBuddy variant (`CodeBuddy CN` vs `CodeBuddy` International).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CodeBuddyVariant {
     Cn,
@@ -47,6 +47,9 @@ pub enum CodeBuddyVariant {
 }
 
 impl CodeBuddyVariant {
+    /// Both CodeBuddy dual-mode peers in canonical registry order.
+    pub const ALL: [CodeBuddyVariant; 2] = [Self::Cn, Self::International];
+
     pub const fn app_bundle_name(self) -> &'static str {
         match self {
             Self::Cn => "CodeBuddy CN.app",
@@ -67,132 +70,54 @@ impl CodeBuddyVariant {
             Self::International => CODEBUDDY_MACOS_BUNDLE_ID,
         }
     }
-}
-
-/// Surface channel for a CodeBuddy peer (Desktop App vs CLI).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum CodeBuddyChannel {
-    App,
-    Cli,
-}
-
-/// Parameterized peer identity covering all 4 CodeBuddy peers (`Variant` x `Channel`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum CodeBuddyPeer {
-    CodeBuddyCn,
-    CodeBuddyCnCli,
-    CodeBuddy,
-    CodeBuddyCli,
-}
-
-impl CodeBuddyPeer {
-    /// All 4 CodeBuddy peers in canonical registry order.
-    pub const ALL: [CodeBuddyPeer; 4] = [
-        Self::CodeBuddyCn,
-        Self::CodeBuddyCnCli,
-        Self::CodeBuddy,
-        Self::CodeBuddyCli,
-    ];
-
-    pub const fn from_variant_channel(
-        variant: CodeBuddyVariant,
-        channel: CodeBuddyChannel,
-    ) -> Self {
-        match (variant, channel) {
-            (CodeBuddyVariant::Cn, CodeBuddyChannel::App) => Self::CodeBuddyCn,
-            (CodeBuddyVariant::Cn, CodeBuddyChannel::Cli) => Self::CodeBuddyCnCli,
-            (CodeBuddyVariant::International, CodeBuddyChannel::App) => Self::CodeBuddy,
-            (CodeBuddyVariant::International, CodeBuddyChannel::Cli) => Self::CodeBuddyCli,
-        }
-    }
-
-    pub const fn variant(self) -> CodeBuddyVariant {
-        match self {
-            Self::CodeBuddyCn | Self::CodeBuddyCnCli => CodeBuddyVariant::Cn,
-            Self::CodeBuddy | Self::CodeBuddyCli => CodeBuddyVariant::International,
-        }
-    }
-
-    pub const fn channel(self) -> CodeBuddyChannel {
-        match self {
-            Self::CodeBuddyCn | Self::CodeBuddy => CodeBuddyChannel::App,
-            Self::CodeBuddyCnCli | Self::CodeBuddyCli => CodeBuddyChannel::Cli,
-        }
-    }
-
-    pub const fn is_cli(self) -> bool {
-        matches!(self.channel(), CodeBuddyChannel::Cli)
-    }
-
-    pub const fn is_app(self) -> bool {
-        matches!(self.channel(), CodeBuddyChannel::App)
-    }
 
     pub const fn supports_gui(self) -> bool {
-        self.is_app()
+        true
     }
 
     pub const fn supports_cli(self) -> bool {
-        self.is_cli()
+        true
     }
 
     pub const fn peer_id(self) -> &'static str {
         match self {
-            Self::CodeBuddyCn => "codebuddy_cn",
-            Self::CodeBuddyCnCli => "codebuddy_cn_cli",
-            Self::CodeBuddy => "codebuddy",
-            Self::CodeBuddyCli => "codebuddy_cli",
+            Self::Cn => "codebuddy_cn",
+            Self::International => "codebuddy",
         }
     }
 
     pub const fn display_name(self) -> &'static str {
         match self {
-            Self::CodeBuddyCn => "CodeBuddy CN",
-            Self::CodeBuddyCnCli => "CodeBuddy CN CLI",
-            Self::CodeBuddy => "CodeBuddy",
-            Self::CodeBuddyCli => "CodeBuddy CLI",
+            Self::Cn => "CodeBuddy CN",
+            Self::International => "CodeBuddy",
         }
     }
 
     pub const fn harness_kind(self) -> HarnessKind {
         match self {
-            Self::CodeBuddyCn => HarnessKind::CodeBuddyCn,
-            Self::CodeBuddyCnCli => HarnessKind::CodeBuddyCnCli,
-            Self::CodeBuddy => HarnessKind::CodeBuddy,
-            Self::CodeBuddyCli => HarnessKind::CodeBuddyCli,
+            Self::Cn => HarnessKind::CodeBuddyCn,
+            Self::International => HarnessKind::CodeBuddy,
         }
     }
 
     pub const fn harness_target(self) -> HarnessTarget {
         match self {
-            Self::CodeBuddyCn => HarnessTarget::CodeBuddyCn,
-            Self::CodeBuddyCnCli => HarnessTarget::CodeBuddyCnCli,
-            Self::CodeBuddy => HarnessTarget::CodeBuddy,
-            Self::CodeBuddyCli => HarnessTarget::CodeBuddyCli,
+            Self::Cn => HarnessTarget::CodeBuddyCn,
+            Self::International => HarnessTarget::CodeBuddy,
         }
     }
 
     pub const fn cli_binary(self) -> Option<&'static str> {
         match self {
-            Self::CodeBuddyCn | Self::CodeBuddy => None,
-            Self::CodeBuddyCnCli => Some(CODEBUDDY_CN_CLI_BINARY),
-            Self::CodeBuddyCli => Some(CODEBUDDY_CLI_BINARY),
+            Self::Cn => Some(CODEBUDDY_CN_CLI_BINARY),
+            Self::International => Some(CODEBUDDY_CLI_BINARY),
         }
     }
 
     pub const fn cli_binary_aliases(self) -> &'static [&'static str] {
         match self {
-            Self::CodeBuddyCn | Self::CodeBuddy => &[],
-            Self::CodeBuddyCnCli => &[CODEBUDDY_CN_CLI_BINARY],
-            Self::CodeBuddyCli => CODEBUDDY_CLI_BINARY_ALIASES,
-        }
-    }
-
-    /// Returns the paired CLI peer for an App peer (or `self` if already CLI).
-    pub const fn sibling_cli_peer(self) -> Self {
-        match self {
-            Self::CodeBuddyCn | Self::CodeBuddyCnCli => Self::CodeBuddyCnCli,
-            Self::CodeBuddy | Self::CodeBuddyCli => Self::CodeBuddyCli,
+            Self::Cn => &[CODEBUDDY_CN_CLI_BINARY],
+            Self::International => CODEBUDDY_CLI_BINARY_ALIASES,
         }
     }
 
@@ -212,30 +137,24 @@ impl CodeBuddyPeer {
 
     pub fn from_peer_id(id: &str) -> Option<Self> {
         match id.trim() {
-            "codebuddy_cn" => Some(Self::CodeBuddyCn),
-            "codebuddy_cn_cli" => Some(Self::CodeBuddyCnCli),
-            "codebuddy" => Some(Self::CodeBuddy),
-            "codebuddy_cli" => Some(Self::CodeBuddyCli),
+            "codebuddy_cn" => Some(Self::Cn),
+            "codebuddy" => Some(Self::International),
             _ => None,
         }
     }
 
     pub const fn from_harness_kind(kind: HarnessKind) -> Option<Self> {
         match kind {
-            HarnessKind::CodeBuddyCn => Some(Self::CodeBuddyCn),
-            HarnessKind::CodeBuddyCnCli => Some(Self::CodeBuddyCnCli),
-            HarnessKind::CodeBuddy => Some(Self::CodeBuddy),
-            HarnessKind::CodeBuddyCli => Some(Self::CodeBuddyCli),
+            HarnessKind::CodeBuddyCn => Some(Self::Cn),
+            HarnessKind::CodeBuddy => Some(Self::International),
             _ => None,
         }
     }
 
     pub const fn from_harness_target(target: HarnessTarget) -> Option<Self> {
         match target {
-            HarnessTarget::CodeBuddyCn => Some(Self::CodeBuddyCn),
-            HarnessTarget::CodeBuddyCnCli => Some(Self::CodeBuddyCnCli),
-            HarnessTarget::CodeBuddy => Some(Self::CodeBuddy),
-            HarnessTarget::CodeBuddyCli => Some(Self::CodeBuddyCli),
+            HarnessTarget::CodeBuddyCn => Some(Self::Cn),
+            HarnessTarget::CodeBuddy => Some(Self::International),
             _ => None,
         }
     }
@@ -362,12 +281,12 @@ impl CodeBuddyLayout {
         }
     }
 
-    /// Shared MCP config across all 4 CodeBuddy peers (`~/.codebuddy/mcp.json`).
+    /// Shared MCP config across both CodeBuddy peers (`~/.codebuddy/mcp.json`).
     pub fn mcp_json_path(&self) -> PathBuf {
         self.codebuddy_home.join("mcp.json")
     }
 
-    /// Shared permissions/settings file across all 4 CodeBuddy peers (`~/.codebuddy/settings.json`).
+    /// Shared permissions/settings file across both CodeBuddy peers (`~/.codebuddy/settings.json`).
     pub fn settings_path(&self) -> PathBuf {
         self.codebuddy_home.join("settings.json")
     }
@@ -587,9 +506,9 @@ impl CodeBuddyLayout {
     }
 
     /// Resolves the CLI executable path for `variant`:
-    /// - `Cn` (`codebuddy_cn_cli`): searches `buddycn` in `path_env`, `extra_bin_dirs`, and (when
+    /// - `Cn` (`codebuddy_cn`): searches `buddycn` in `path_env`, `extra_bin_dirs`, and (when
     ///   `include_system_dirs` is true) `cli_bin_search_dirs()` + `app_bundled_bin_dirs(Cn)` (`buddycn` / `code`).
-    /// - `International` (`codebuddy_cli`): searches `buddy`, `codebuddy`, `cbc` in `path_env`,
+    /// - `International` (`codebuddy`): searches `buddy`, `codebuddy`, `cbc` in `path_env`,
     ///   `extra_bin_dirs`, and (when `include_system_dirs` is true) `cli_bin_search_dirs()` +
     ///   `app_bundled_bin_dirs(International)` (`buddy` / `code`).
     pub fn find_cli_binary(

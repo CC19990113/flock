@@ -1,5 +1,5 @@
 //! [`CodeBuddyInstallerAdapter`] implementing [`flock_installer::HarnessInstallerAdapter`]
-//! across all 4 CodeBuddy peers (`codebuddy_cn`, `codebuddy_cn_cli`, `codebuddy`, `codebuddy_cli`).
+//! across both unified dual-mode CodeBuddy peers (`codebuddy_cn`, `codebuddy`).
 //!
 //! Features:
 //! - Hard Zero-Interference Redline guards across the 2 shared extension files under
@@ -10,9 +10,9 @@
 //!      tool strings via `build_patched_json_allowlist_bytes` +
 //!      `verify_json_allowlist_zero_interference`. NEVER touches `env`, `language`,
 //!      `enabledPlugins`, `enableModelOptimization`, `http.proxySupport`, or user permissions.
-//! - Shared 4-peer stash coordination under `StashState.adapters["codebuddy"]`:
-//!   - Rolling back one peer while sibling peers remain applied leaves `mcpServers.flock` and
-//!     `permissions.allow` intact (updating `peer=` in the MCP URL to a remaining sibling if
+//! - Shared 2-peer stash coordination under `StashState.adapters["codebuddy"]`:
+//!   - Rolling back one peer while the sibling remains applied leaves `mcpServers.flock` and
+//!     `permissions.allow` intact (updating `peer=` in the MCP URL to the remaining sibling if
 //!     needed).
 //!   - Rolling back the LAST applied peer restores exact original bytes (or removes newly created
 //!     empty files and empty parent directories).
@@ -21,7 +21,7 @@
 //!   `cli_headless=false` cleanly.
 
 use crate::layout::{
-    CodeBuddyCliCapability, CodeBuddyLayout, CodeBuddyPeer, probe_cli_capability_with_dirs,
+    CodeBuddyCliCapability, CodeBuddyLayout, CodeBuddyVariant, probe_cli_capability_with_dirs,
 };
 use flock_core::fs_util::atomic_write_bytes;
 use flock_core::paths::{DEFAULT_FLOCK_ADDR, load_or_create_auth_token, read_auth_token};
@@ -73,7 +73,7 @@ pub struct FileStashRecord {
     pub backup_file: Option<String>,
 }
 
-/// Shared stash payload persisted under `StashState.adapters["codebuddy"]` across all 4 peers.
+/// Shared stash payload persisted under `StashState.adapters["codebuddy"]` across both peers.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CodeBuddySharedStash {
     pub applied_at: i64,
@@ -83,84 +83,60 @@ pub struct CodeBuddySharedStash {
     pub settings_json: FileStashRecord,
 }
 
-/// Self-contained parameterized installer adapter for all 4 CodeBuddy peers.
+/// Self-contained parameterized installer adapter for both unified CodeBuddy peers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CodeBuddyInstallerAdapter {
-    peer: CodeBuddyPeer,
+    variant: CodeBuddyVariant,
 }
 
 impl CodeBuddyInstallerAdapter {
-    pub const fn new(peer: CodeBuddyPeer) -> Self {
-        Self { peer }
+    pub const fn new(variant: CodeBuddyVariant) -> Self {
+        Self { variant }
     }
 
     pub const fn cn() -> Self {
-        Self::new(CodeBuddyPeer::CodeBuddyCn)
-    }
-
-    pub const fn cn_cli() -> Self {
-        Self::new(CodeBuddyPeer::CodeBuddyCnCli)
+        Self::new(CodeBuddyVariant::Cn)
     }
 
     pub const fn international() -> Self {
-        Self::new(CodeBuddyPeer::CodeBuddy)
+        Self::new(CodeBuddyVariant::International)
     }
 
-    pub const fn international_cli() -> Self {
-        Self::new(CodeBuddyPeer::CodeBuddyCli)
+    /// Returns both CodeBuddy installer adapters in canonical registry order.
+    pub const fn all() -> [Self; 2] {
+        [Self::cn(), Self::international()]
     }
 
-    /// Returns all 4 CodeBuddy installer adapters in canonical registry order.
-    pub const fn all() -> [Self; 4] {
-        [
-            Self::cn(),
-            Self::cn_cli(),
-            Self::international(),
-            Self::international_cli(),
-        ]
-    }
-
-    pub const fn peer(&self) -> CodeBuddyPeer {
-        self.peer
+    pub const fn variant(&self) -> CodeBuddyVariant {
+        self.variant
     }
 }
 
 impl HarnessInstallerAdapter for CodeBuddyInstallerAdapter {
     fn id(&self) -> &'static str {
-        self.peer.peer_id()
+        self.variant.peer_id()
     }
 
     fn descriptor(&self) -> HarnessDescriptor {
-        self.peer.harness_descriptor()
+        self.variant.harness_descriptor()
     }
 
     fn detect(&self, paths: &InstallerPaths) -> Result<HarnessDetection> {
         let layout = CodeBuddyLayout::from_installer_paths(paths);
-        let desc = self.peer.harness_descriptor();
-        let variant = self.peer.variant();
+        let desc = self.variant.harness_descriptor();
+        let variant = self.variant;
 
         let include_system_dirs = paths.path_env.is_some();
-        let bin_path = if self.peer.is_cli() {
-            layout.find_cli_binary(
-                variant,
-                paths.path_env.as_deref(),
-                &paths.extra_bin_dirs,
-                include_system_dirs,
-            )
-        } else {
-            None
-        };
-        let app_exists = self.peer.is_app()
-            && paths.probe_processes
-            && layout.find_app_bundle(variant, None).is_some();
-        let app_shell_exists = self.peer.is_app() && layout.has_app_shell_dir(variant);
+        let bin_path = layout.find_cli_binary(
+            variant,
+            paths.path_env.as_deref(),
+            &paths.extra_bin_dirs,
+            include_system_dirs,
+        );
+        let app_exists = paths.probe_processes && layout.find_app_bundle(variant, None).is_some();
+        let app_shell_exists = layout.has_app_shell_dir(variant);
 
-        // CLI peers require a CLI binary; App peers require an App bundle or edition shell dir.
-        let installed = if self.peer.is_cli() {
-            bin_path.is_some()
-        } else {
-            app_exists || app_shell_exists
-        };
+        let installed = bin_path.is_some() || app_exists || app_shell_exists;
 
         let cli_cap = bin_path.as_deref().map(|bin| {
             let mut dirs = Vec::new();
@@ -173,6 +149,7 @@ impl HarnessInstallerAdapter for CodeBuddyInstallerAdapter {
             }
             probe_cli_capability_with_dirs(bin, &dirs)
         });
+        let cli_headless_available = cli_cap.is_some_and(CodeBuddyCliCapability::supports_headless);
 
         let current_token = read_auth_token(&paths.flock_home);
         let mcp_json_path = layout.mcp_json_path();
@@ -184,7 +161,7 @@ impl HarnessInstallerAdapter for CodeBuddyInstallerAdapter {
             .as_ref()
             .is_none_or(|s| {
                 s.applied_peers.is_empty()
-                    || s.applied_peers.iter().any(|p| p == self.peer.peer_id())
+                    || s.applied_peers.iter().any(|p| p == self.variant.peer_id())
             });
 
         let mcp_inspect = inspect_codebuddy_mcp_config(&mcp_json_path, current_token.as_deref());
@@ -196,7 +173,7 @@ impl HarnessInstallerAdapter for CodeBuddyInstallerAdapter {
         {
             mcp_inspect.peer_is_codebuddy
         } else {
-            mcp_inspect.peer_id.as_deref() == Some(self.peer.peer_id())
+            mcp_inspect.peer_id.as_deref() == Some(self.variant.peer_id())
         };
         let mcp_applied = mcp_inspect.has_entry
             && !mcp_inspect.disabled
@@ -211,7 +188,7 @@ impl HarnessInstallerAdapter for CodeBuddyInstallerAdapter {
             (false, false)
         };
         let running_gui = desc.supports_gui && proc_gui;
-        let running_cli = desc.supports_cli && (bin_path.is_some() || proc_cli);
+        let running_cli = desc.supports_cli && (cli_headless_available || proc_cli);
 
         let mut details = format!(
             "codebuddy_home={} (exists={}), mcp_json={} (applied={}), settings={} (perms={}), app_bundle={}",
@@ -289,10 +266,10 @@ impl HarnessInstallerAdapter for CodeBuddyInstallerAdapter {
         };
 
         // Choose which peer ID appears in `mcpServers.flock.url` using deterministic priority:
-        // `codebuddy_cn_cli` > `codebuddy_cn` > `codebuddy_cli` > `codebuddy`.
-        // This ensures `flock apply all` (which visits `codebuddy_cli` last) never overwrites
-        // CN CLI identity with legacy `codebuddy_cli` when CN is applied.
-        let effective_url_peer = choose_effective_mcp_peer(self.peer, prior_stash.as_ref());
+        // `codebuddy_cn` > `codebuddy`.
+        // This ensures `flock apply all` (which visits `codebuddy` last) never overwrites
+        // CN identity with international `codebuddy` when CN is applied.
+        let effective_url_peer = choose_effective_mcp_peer(self.variant, prior_stash.as_ref());
         let mcp_entry = build_codebuddy_mcp_entry(&codebuddy_mcp_url(effective_url_peer, &token));
 
         let mcp_plan = prepare_json_object_patch(
@@ -310,12 +287,12 @@ impl HarnessInstallerAdapter for CodeBuddyInstallerAdapter {
 
         let peer_already_enrolled = prior_stash
             .as_ref()
-            .is_some_and(|s| s.applied_peers.iter().any(|p| p == self.peer.peer_id()));
+            .is_some_and(|s| s.applied_peers.iter().any(|p| p == self.variant.peer_id()));
         let any_changed = mcp_plan.changed || settings_plan.changed || !peer_already_enrolled;
 
         if !any_changed {
             return Ok(ApplyResult {
-                target: self.peer.harness_target(),
+                target: self.variant.harness_target(),
                 dry_run,
                 changed: false,
                 diff_preview: String::new(),
@@ -323,7 +300,7 @@ impl HarnessInstallerAdapter for CodeBuddyInstallerAdapter {
                 needs_restart: false,
                 message: format!(
                     "{} Flock integration is already up to date.",
-                    self.peer.display_name()
+                    self.variant.display_name()
                 ),
             });
         }
@@ -335,7 +312,7 @@ impl HarnessInstallerAdapter for CodeBuddyInstallerAdapter {
 
         if dry_run {
             return Ok(ApplyResult {
-                target: self.peer.harness_target(),
+                target: self.variant.harness_target(),
                 dry_run: true,
                 changed: true,
                 diff_preview,
@@ -345,7 +322,7 @@ impl HarnessInstallerAdapter for CodeBuddyInstallerAdapter {
                     "Dry-run: would configure mcpServers.flock in {} and pre-authorize 9 mcp__flock__* tools in {} for {}",
                     mcp_json_path.display(),
                     settings_path.display(),
-                    self.peer.display_name()
+                    self.variant.display_name()
                 ),
             });
         }
@@ -395,9 +372,9 @@ impl HarnessInstallerAdapter for CodeBuddyInstallerAdapter {
                 if !prev
                     .applied_peers
                     .iter()
-                    .any(|p| p == self.peer.peer_id())
+                    .any(|p| p == self.variant.peer_id())
                 {
-                    prev.applied_peers.push(self.peer.peer_id().to_string());
+                    prev.applied_peers.push(self.variant.peer_id().to_string());
                 }
                 CodeBuddySharedStash {
                     applied_at: now_unix_secs(),
@@ -412,7 +389,7 @@ impl HarnessInstallerAdapter for CodeBuddyInstallerAdapter {
             }
             None => CodeBuddySharedStash {
                 applied_at: now_unix_secs(),
-                applied_peers: vec![self.peer.peer_id().to_string()],
+                applied_peers: vec![self.variant.peer_id().to_string()],
                 mcp_json: new_stash_record(&mcp_plan, mcp_backup),
                 settings_json: new_stash_record(&settings_plan, settings_backup),
             },
@@ -421,7 +398,7 @@ impl HarnessInstallerAdapter for CodeBuddyInstallerAdapter {
         save_stash(paths, &stash)?;
 
         Ok(ApplyResult {
-            target: self.peer.harness_target(),
+            target: self.variant.harness_target(),
             dry_run: false,
             changed: true,
             diff_preview,
@@ -429,7 +406,7 @@ impl HarnessInstallerAdapter for CodeBuddyInstallerAdapter {
             needs_restart: false,
             message: format!(
                 "Configured {} MCP in {} and pre-authorized 9 mcp__flock__* tools in {} (env/language/plugins untouched).",
-                self.peer.display_name(),
+                self.variant.display_name(),
                 mcp_json_path.display(),
                 settings_path.display()
             ),
@@ -460,20 +437,20 @@ impl HarnessInstallerAdapter for CodeBuddyInstallerAdapter {
 
         // Check sibling peer coordination when shared stash tracks enrolled peers.
         if let Some(ref shared) = prior_stash {
-            let my_id = self.peer.peer_id();
+            let my_id = self.variant.peer_id();
             let is_enrolled = shared.applied_peers.iter().any(|p| p == my_id);
 
             if !is_enrolled && !shared.applied_peers.is_empty() {
                 return Ok(ApplyResult {
-                    target: self.peer.harness_target(),
+                    target: self.variant.harness_target(),
                     dry_run,
                     changed: false,
                     diff_preview: String::new(),
                     backup_path: None,
                     needs_restart: false,
                     message: format!(
-                        "{} is not applied (sibling CodeBuddy peers remain active: {}); nothing to roll back.",
-                        self.peer.display_name(),
+                        "{} is not applied (sibling CodeBuddy peer(s) remain active: {}); nothing to roll back.",
+                        self.variant.display_name(),
                         shared.applied_peers.join(", ")
                     ),
                 });
@@ -487,12 +464,16 @@ impl HarnessInstallerAdapter for CodeBuddyInstallerAdapter {
                 .collect();
 
             if !remaining_peers.is_empty() {
-                // Keep shared mcpServers.flock and settings.json permissions intact for remaining siblings!
+                // Keep shared mcpServers.flock and settings.json permissions intact for remaining sibling!
                 let preferred_sibling = pick_preferred_sibling(&remaining_peers);
                 let token = read_auth_token(&paths.flock_home);
                 let current_inspect =
                     inspect_codebuddy_mcp_config(&mcp_json_path, token.as_deref());
-                let needs_url_reassign = current_inspect.peer_id.as_deref() == Some(my_id)
+                let needs_url_reassign = current_inspect
+                    .peer_id
+                    .as_deref()
+                    .and_then(normalize_legacy_codebuddy_variant)
+                    == Some(self.variant)
                     && preferred_sibling.is_some();
 
                 let mut url_patch: Option<JsonPatchPlan> = None;
@@ -522,7 +503,7 @@ impl HarnessInstallerAdapter for CodeBuddyInstallerAdapter {
 
                 if dry_run {
                     return Ok(ApplyResult {
-                        target: self.peer.harness_target(),
+                        target: self.variant.harness_target(),
                         dry_run: true,
                         changed: true,
                         diff_preview,
@@ -530,7 +511,7 @@ impl HarnessInstallerAdapter for CodeBuddyInstallerAdapter {
                         needs_restart: false,
                         message: format!(
                             "Dry-run: would unenroll {} while keeping shared CodeBuddy MCP/permissions intact for sibling peer(s): {}",
-                            self.peer.display_name(),
+                            self.variant.display_name(),
                             remaining_peers.join(", ")
                         ),
                     });
@@ -557,7 +538,7 @@ impl HarnessInstallerAdapter for CodeBuddyInstallerAdapter {
                 save_stash(paths, &stash)?;
 
                 return Ok(ApplyResult {
-                    target: self.peer.harness_target(),
+                    target: self.variant.harness_target(),
                     dry_run: false,
                     changed: true,
                     diff_preview,
@@ -565,7 +546,7 @@ impl HarnessInstallerAdapter for CodeBuddyInstallerAdapter {
                     needs_restart: false,
                     message: format!(
                         "Unenrolled {}; kept shared CodeBuddy MCP and permissions intact for sibling peer(s): {}.",
-                        self.peer.display_name(),
+                        self.variant.display_name(),
                         remaining_peers.join(", ")
                     ),
                 });
@@ -590,7 +571,7 @@ impl HarnessInstallerAdapter for CodeBuddyInstallerAdapter {
         let any_changed = mcp_rb.changed || settings_rb.changed;
         if !any_changed && prior_stash.is_none() {
             return Ok(ApplyResult {
-                target: self.peer.harness_target(),
+                target: self.variant.harness_target(),
                 dry_run,
                 changed: false,
                 diff_preview: String::new(),
@@ -598,7 +579,7 @@ impl HarnessInstallerAdapter for CodeBuddyInstallerAdapter {
                 needs_restart: false,
                 message: format!(
                     "{} Flock integration is not applied; nothing to roll back.",
-                    self.peer.display_name()
+                    self.variant.display_name()
                 ),
             });
         }
@@ -610,7 +591,7 @@ impl HarnessInstallerAdapter for CodeBuddyInstallerAdapter {
 
         if dry_run {
             return Ok(ApplyResult {
-                target: self.peer.harness_target(),
+                target: self.variant.harness_target(),
                 dry_run: true,
                 changed: any_changed || prior_stash.is_some(),
                 diff_preview,
@@ -651,7 +632,7 @@ impl HarnessInstallerAdapter for CodeBuddyInstallerAdapter {
         }
 
         Ok(ApplyResult {
-            target: self.peer.harness_target(),
+            target: self.variant.harness_target(),
             dry_run: false,
             changed: any_changed || prior_stash.is_some(),
             diff_preview,
@@ -667,31 +648,20 @@ impl HarnessInstallerAdapter for CodeBuddyInstallerAdapter {
 
     fn doctor(&self, paths: &InstallerPaths) -> Result<Vec<DoctorCheck>> {
         let layout = CodeBuddyLayout::from_installer_paths(paths);
-        let variant = self.peer.variant();
-        let peer_id = self.peer.peer_id();
+        let variant = self.variant;
+        let peer_id = self.variant.peer_id();
         let mut checks = Vec::new();
 
         let include_system_dirs = paths.path_env.is_some();
-        let bin_path = if self.peer.is_cli() {
-            layout.find_cli_binary(
-                variant,
-                paths.path_env.as_deref(),
-                &paths.extra_bin_dirs,
-                include_system_dirs,
-            )
-        } else {
-            None
-        };
-        let app_bundle = if self.peer.is_app() {
-            layout.find_app_bundle(variant, None)
-        } else {
-            None
-        };
-        let installed = if self.peer.is_cli() {
-            bin_path.is_some()
-        } else {
-            app_bundle.is_some() || layout.has_app_shell_dir(variant)
-        };
+        let bin_path = layout.find_cli_binary(
+            variant,
+            paths.path_env.as_deref(),
+            &paths.extra_bin_dirs,
+            include_system_dirs,
+        );
+        let app_bundle = layout.find_app_bundle(variant, None);
+        let app_shell_exists = layout.has_app_shell_dir(variant);
+        let installed = bin_path.is_some() || app_bundle.is_some() || app_shell_exists;
 
         let cli_cap = bin_path.as_deref().map(|bin| {
             let mut dirs = Vec::new();
@@ -706,41 +676,34 @@ impl HarnessInstallerAdapter for CodeBuddyInstallerAdapter {
         });
 
         let install_msg = if installed {
-            if self.peer.is_cli() {
-                let cap_note = match cli_cap {
-                    Some(CodeBuddyCliCapability::IdeWrapperWithCliFlag) => {
-                        "headless --cli supported"
-                    }
-                    Some(CodeBuddyCliCapability::StandaloneDirectCli) => {
-                        "standalone -p CLI supported"
-                    }
-                    Some(CodeBuddyCliCapability::UnsupportedIdeWrapper) => {
-                        "legacy IDE wrapper lacks headless --cli (upgrade app or install standalone codebuddy/cbc)"
-                    }
-                    None => "unknown",
-                };
-                format!(
-                    "{} detected (bin={}, {})",
-                    self.peer.display_name(),
-                    bin_path
-                        .as_ref()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_else(|| "not-found".to_string()),
-                    cap_note
-                )
-            } else {
-                format!(
-                    "{} detected (app={}, shell={})",
-                    self.peer.display_name(),
-                    app_bundle
-                        .as_ref()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_else(|| "not-found".to_string()),
-                    layout.app_data_dir(variant).display()
-                )
-            }
+            let cap_note = match cli_cap {
+                Some(CodeBuddyCliCapability::IdeWrapperWithCliFlag) => {
+                    "headless --cli supported"
+                }
+                Some(CodeBuddyCliCapability::StandaloneDirectCli) => {
+                    "standalone -p CLI supported"
+                }
+                Some(CodeBuddyCliCapability::UnsupportedIdeWrapper) => {
+                    "legacy IDE wrapper lacks headless --cli (upgrade app or install standalone codebuddy/cbc)"
+                }
+                None => "cli not found",
+            };
+            format!(
+                "{} detected (app={}, shell={}, bin={}, {})",
+                self.variant.display_name(),
+                app_bundle
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "not-found".to_string()),
+                layout.app_data_dir(variant).display(),
+                bin_path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "not-found".to_string()),
+                cap_note
+            )
         } else {
-            format!("{} not detected", self.peer.display_name())
+            format!("{} not detected", self.variant.display_name())
         };
 
         checks.push(DoctorCheck {
@@ -793,23 +756,29 @@ impl HarnessInstallerAdapter for CodeBuddyInstallerAdapter {
 // Sibling Coordination & URL Helpers
 // ============================================================================
 
-const fn mcp_peer_priority(peer: CodeBuddyPeer) -> u8 {
-    match peer {
-        CodeBuddyPeer::CodeBuddyCnCli => 0,
-        CodeBuddyPeer::CodeBuddyCn => 1,
-        CodeBuddyPeer::CodeBuddyCli => 2,
-        CodeBuddyPeer::CodeBuddy => 3,
+const fn mcp_peer_priority(variant: CodeBuddyVariant) -> u8 {
+    match variant {
+        CodeBuddyVariant::Cn => 0,
+        CodeBuddyVariant::International => 1,
+    }
+}
+
+fn normalize_legacy_codebuddy_variant(id: &str) -> Option<CodeBuddyVariant> {
+    match id.trim() {
+        "codebuddy_cn" | "codebuddy_cn_cli" => Some(CodeBuddyVariant::Cn),
+        "codebuddy" | "codebuddy_cli" => Some(CodeBuddyVariant::International),
+        _ => None,
     }
 }
 
 fn choose_effective_mcp_peer(
-    current: CodeBuddyPeer,
+    current: CodeBuddyVariant,
     prior_stash: Option<&CodeBuddySharedStash>,
-) -> CodeBuddyPeer {
+) -> CodeBuddyVariant {
     let mut best = current;
     if let Some(shared) = prior_stash {
         for id in &shared.applied_peers {
-            if let Some(peer) = CodeBuddyPeer::from_peer_id(id)
+            if let Some(peer) = normalize_legacy_codebuddy_variant(id)
                 && mcp_peer_priority(peer) < mcp_peer_priority(best)
             {
                 best = peer;
@@ -819,17 +788,17 @@ fn choose_effective_mcp_peer(
     best
 }
 
-fn pick_preferred_sibling(peers: &[String]) -> Option<CodeBuddyPeer> {
+fn pick_preferred_sibling(peers: &[String]) -> Option<CodeBuddyVariant> {
     peers
         .iter()
-        .filter_map(|id| CodeBuddyPeer::from_peer_id(id))
+        .filter_map(|id| normalize_legacy_codebuddy_variant(id))
         .min_by_key(|p| mcp_peer_priority(*p))
 }
 
-pub fn codebuddy_mcp_url(peer: CodeBuddyPeer, token: &str) -> String {
+pub fn codebuddy_mcp_url(variant: CodeBuddyVariant, token: &str) -> String {
     format!(
         "http://{DEFAULT_FLOCK_ADDR}/mcp?peer={}&token={token}",
-        peer.peer_id()
+        variant.peer_id()
     )
 }
 
@@ -851,6 +820,7 @@ struct CodeBuddyMcpInspect {
     type_valid: bool,
     peer_id: Option<String>,
     peer_is_codebuddy: bool,
+    peer_is_codebuddy_or_legacy: bool,
     token_synced: bool,
 }
 
@@ -861,7 +831,7 @@ pub(crate) fn is_shared_mcp_flock_active(path: &Path, expected_token: Option<&st
     inspect.has_entry
         && !inspect.disabled
         && inspect.type_valid
-        && inspect.peer_is_codebuddy
+        && inspect.peer_is_codebuddy_or_legacy
         && inspect.token_synced
 }
 
@@ -909,7 +879,10 @@ fn inspect_codebuddy_mcp_bytes(bytes: &[u8], expected_token: Option<&str>) -> Co
         .flatten();
     let peer_is_codebuddy = peer_param
         .as_deref()
-        .is_some_and(|p| CodeBuddyPeer::from_peer_id(p).is_some());
+        .is_some_and(|p| CodeBuddyVariant::from_peer_id(p).is_some());
+    let peer_is_codebuddy_or_legacy = peer_param
+        .as_deref()
+        .is_some_and(|p| normalize_legacy_codebuddy_variant(p).is_some());
     let token_synced = match expected_token {
         Some(expected) => extract_query_param(url, "token").is_some_and(|tok| tok == expected),
         None => false,
@@ -921,6 +894,7 @@ fn inspect_codebuddy_mcp_bytes(bytes: &[u8], expected_token: Option<&str>) -> Co
         type_valid,
         peer_id: peer_param,
         peer_is_codebuddy,
+        peer_is_codebuddy_or_legacy,
         token_synced,
     }
 }
@@ -1728,10 +1702,21 @@ pub fn build_unpatched_json_allowlist_bytes(
 // ============================================================================
 
 fn read_shared_stash(stash: &StashState) -> Option<CodeBuddySharedStash> {
-    stash
+    let mut parsed = stash
         .adapters
         .get(CODEBUDDY_SHARED_STASH_KEY)
-        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .and_then(|v| serde_json::from_value::<CodeBuddySharedStash>(v.clone()).ok())?;
+    let mut normalized = Vec::with_capacity(parsed.applied_peers.len());
+    for raw in &parsed.applied_peers {
+        let mapped = normalize_legacy_codebuddy_variant(raw)
+            .map(|v| v.peer_id().to_string())
+            .unwrap_or_else(|| raw.clone());
+        if !normalized.contains(&mapped) {
+            normalized.push(mapped);
+        }
+    }
+    parsed.applied_peers = normalized;
+    Some(parsed)
 }
 
 fn write_shared_stash(stash: &mut StashState, val: Option<CodeBuddySharedStash>) -> Result<()> {
@@ -1761,52 +1746,83 @@ fn extract_query_param(url: &str, key: &str) -> Option<String> {
 
 /// Classifies running OS processes (`(tty, args)`) into `(gui_running, cli_running)`
 /// for the specified CodeBuddy variant (`Cn` vs `International`).
+///
+/// `CodeBuddy CN.app` / `CodeBuddy.app` GUI and Electron/extensionHost processes classify as
+/// `(true, false)`; only standalone `--cli` or `codebuddy -p` / `cbc` CLI processes classify
+/// as `cli_running = true`.
 pub fn classify_codebuddy_processes(
     entries: &[(String, String)],
-    variant: crate::layout::CodeBuddyVariant,
+    variant: CodeBuddyVariant,
 ) -> (bool, bool) {
     let mut gui = false;
     let mut cli = false;
     for (tty, args) in entries {
         let lower = args.to_ascii_lowercase();
-        if lower.contains("flock") || lower.contains("workbuddy") {
+        if lower.contains("flock")
+            || lower.contains("workbuddy")
+            || lower.contains("crashpad_handler")
+        {
             continue;
         }
         let matches_cn = lower.contains("codebuddy cn.app")
             || lower.contains("codebuddy_cn")
             || lower.contains("codebuddy-cn")
+            || lower.contains("codebuddy cn.exe")
+            || lower.contains("codebuddy cn helper")
             || has_cli_token(&lower, "buddycn");
         let matches_intl = !matches_cn
             && (lower.contains("codebuddy.app")
+                || lower.contains("codebuddy.exe")
+                || lower.contains("codebuddy helper")
                 || has_cli_token(&lower, "buddy")
                 || has_cli_token(&lower, "codebuddy")
                 || has_cli_token(&lower, "cbc"));
 
         let matches_variant = match variant {
-            crate::layout::CodeBuddyVariant::Cn => matches_cn,
-            crate::layout::CodeBuddyVariant::International => matches_intl,
+            CodeBuddyVariant::Cn => matches_cn,
+            CodeBuddyVariant::International => matches_intl,
         };
         if !matches_variant {
             continue;
         }
 
-        let is_cli_proc = lower.contains(" --cli")
-            || has_cli_token(&lower, "buddycn")
-            || has_cli_token(&lower, "buddy")
-            || has_cli_token(&lower, "codebuddy")
-            || has_cli_token(&lower, "cbc");
-        let is_gui_bundle =
-            lower.contains("codebuddy cn.app") || lower.contains("codebuddy.app");
+        let has_cli_flag = has_flag_token(&lower, "--cli");
+        let has_print_flag = has_flag_token(&lower, "-p") || has_flag_token(&lower, "--print");
+        let is_electron_or_helper = lower.contains("--type=")
+            || lower.contains("extensionhost")
+            || lower.contains("extension-host")
+            || lower.contains("--ms-enable-electron-run-as-node")
+            || lower.contains(" helper")
+            || lower.contains("--serve")
+            || lower.contains("--prewarm")
+            || lower.contains("codebuddy-ide-host-mcp-proxy");
+        let is_gui_bundle = lower.contains("codebuddy cn.app")
+            || lower.contains("codebuddy.app")
+            || lower.contains("codebuddy cn.exe")
+            || lower.contains(r"\programs\codebuddy\codebuddy.exe")
+            || lower.contains(r"\codebuddy\codebuddy.exe")
+            || lower.contains("/opt/codebuddy-cn/")
+            || lower.contains("/opt/codebuddy/");
 
-        if is_gui_bundle && !lower.contains(" --cli") {
+        if (is_gui_bundle || is_electron_or_helper) && !has_cli_flag {
             gui = true;
-        } else if (is_cli_proc && (!tty_is_detached(tty) || lower.contains(" --cli")))
-            || (!is_gui_bundle && !tty_is_detached(tty))
+        } else if !is_electron_or_helper
+            && (has_cli_flag
+                || has_cli_token(&lower, "cbc")
+                || (has_cli_token(&lower, "codebuddy")
+                    && !is_gui_bundle
+                    && (has_print_flag || !tty_is_detached(tty))))
         {
             cli = true;
         }
     }
     (gui, cli)
+}
+
+fn has_flag_token(lower_args: &str, flag: &str) -> bool {
+    lower_args
+        .split_whitespace()
+        .any(|tok| tok.trim_matches(|c| c == '"' || c == '\'') == flag)
 }
 
 fn has_cli_token(lower_args: &str, name: &str) -> bool {
