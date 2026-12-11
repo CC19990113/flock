@@ -607,6 +607,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "flock-adapter-codebuddy"
+version = "0.2.2"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "flock-assets",
+ "flock-core",
+ "flock-installer",
+ "flock-sessiongraph",
+ "flock-store",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "flock-adapter-codex"
 version = "0.2.2"
 dependencies = [
