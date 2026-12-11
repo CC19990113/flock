@@ -110,6 +110,7 @@ fn peer_profile(variant: WorkBuddyVariant, pref: DispatchPreference) -> PeerProf
     PeerProfile {
         id: variant.peer_id().to_string(),
         display_name: variant.display_name().to_string(),
+        aliases: Vec::new(),
         harness_kind: variant.harness_kind(),
         capabilities: Vec::new(),
         description: String::new(),

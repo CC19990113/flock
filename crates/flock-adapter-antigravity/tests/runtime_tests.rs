@@ -28,6 +28,7 @@ fn make_peer(pref: DispatchPreference) -> PeerProfile {
     PeerProfile {
         id: "antigravity".to_string(),
         display_name: "Antigravity".to_string(),
+        aliases: Vec::new(),
         harness_kind: HarnessKind::Antigravity,
         capabilities: vec!["coding".to_string()],
         description: "Antigravity".to_string(),

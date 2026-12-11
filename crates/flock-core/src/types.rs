@@ -273,6 +273,8 @@ impl Default for PeerPermissions {
 pub struct PeerProfile {
     pub id: String,
     pub display_name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
     pub harness_kind: HarnessKind,
     #[serde(default)]
     pub capabilities: Vec<String>,
@@ -282,6 +284,93 @@ pub struct PeerProfile {
     pub endpoint: PeerEndpoint,
     #[serde(default)]
     pub permissions: PeerPermissions,
+}
+
+/// Normalizes a single peer ID or alias lookup token by trimming whitespace,
+/// stripping any leading `@` signs, and lowercasing ASCII characters.
+pub fn normalize_peer_alias(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_start_matches('@').trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_ascii_lowercase())
+    }
+}
+
+/// Normalizes and validates a peer's alias list against reserved words and existing peers.
+pub fn validate_peer_aliases(
+    peer_id: &str,
+    raw_aliases: &[String],
+    existing_peers: &[PeerProfile],
+) -> crate::Result<Vec<String>> {
+    let norm_self = normalize_peer_alias(peer_id).ok_or_else(|| {
+        crate::FlockError::InvalidRequest("peer id cannot be empty".to_string())
+    })?;
+    if norm_self == "human" || norm_self == "all" {
+        return Err(crate::FlockError::InvalidRequest(format!(
+            "peer id '{peer_id}' uses reserved name"
+        )));
+    }
+    for other in existing_peers {
+        if other.id == peer_id {
+            continue;
+        }
+        if other
+            .aliases
+            .iter()
+            .any(|a| normalize_peer_alias(a).as_deref() == Some(norm_self.as_str()))
+        {
+            return Err(crate::FlockError::InvalidRequest(format!(
+                "peer id '{peer_id}' conflicts with an existing alias of peer '{}'",
+                other.id
+            )));
+        }
+    }
+
+    let mut out: Vec<String> = Vec::new();
+    for raw in raw_aliases {
+        let Some(alias) = normalize_peer_alias(raw) else {
+            continue;
+        };
+        if alias.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(crate::FlockError::InvalidRequest(format!(
+                "peer alias '{alias}' cannot contain whitespace or control characters"
+            )));
+        }
+        if alias == "human" || alias == "all" {
+            return Err(crate::FlockError::InvalidRequest(format!(
+                "peer alias '{alias}' is reserved and cannot be used"
+            )));
+        }
+        if alias == norm_self {
+            continue;
+        }
+        for other in existing_peers {
+            if other.id == peer_id {
+                continue;
+            }
+            if other.id.eq_ignore_ascii_case(&alias) {
+                return Err(crate::FlockError::InvalidRequest(format!(
+                    "alias '{alias}' conflicts with existing peer ID '{}'",
+                    other.id
+                )));
+            }
+            if other
+                .aliases
+                .iter()
+                .any(|a| normalize_peer_alias(a).as_deref() == Some(alias.as_str()))
+            {
+                return Err(crate::FlockError::InvalidRequest(format!(
+                    "alias '{alias}' is already used by peer '{}'",
+                    other.id
+                )));
+            }
+        }
+        if !out.contains(&alias) {
+            out.push(alias);
+        }
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -295,6 +384,7 @@ pub fn default_peers() -> Vec<PeerProfile> {
         PeerProfile {
             id: "antigravity".to_string(),
             display_name: "Antigravity".to_string(),
+            aliases: Vec::new(),
             harness_kind: HarnessKind::Antigravity,
             capabilities: vec![
                 "coding".to_string(),
@@ -309,6 +399,7 @@ pub fn default_peers() -> Vec<PeerProfile> {
         PeerProfile {
             id: "dsh".to_string(),
             display_name: "DSH Desktop".to_string(),
+            aliases: Vec::new(),
             harness_kind: HarnessKind::DshDesktop,
             capabilities: vec![
                 "coding".to_string(),
@@ -323,6 +414,7 @@ pub fn default_peers() -> Vec<PeerProfile> {
         PeerProfile {
             id: "chatgpt".to_string(),
             display_name: "ChatGPT".to_string(),
+            aliases: Vec::new(),
             harness_kind: HarnessKind::ChatGpt,
             capabilities: vec![
                 "coding".to_string(),
@@ -337,6 +429,7 @@ pub fn default_peers() -> Vec<PeerProfile> {
         PeerProfile {
             id: "claude".to_string(),
             display_name: "Claude".to_string(),
+            aliases: vec!["cc".to_string()],
             harness_kind: HarnessKind::Claude,
             capabilities: vec![
                 "coding".to_string(),
@@ -351,6 +444,7 @@ pub fn default_peers() -> Vec<PeerProfile> {
         PeerProfile {
             id: "grok".to_string(),
             display_name: "Grok Build".to_string(),
+            aliases: Vec::new(),
             harness_kind: HarnessKind::Grok,
             capabilities: vec![
                 "coding".to_string(),
@@ -366,6 +460,7 @@ pub fn default_peers() -> Vec<PeerProfile> {
         PeerProfile {
             id: "workbuddy".to_string(),
             display_name: "WorkBuddy".to_string(),
+            aliases: Vec::new(),
             harness_kind: HarnessKind::WorkBuddy,
             capabilities: vec![
                 "coding".to_string(),
@@ -381,6 +476,7 @@ pub fn default_peers() -> Vec<PeerProfile> {
         PeerProfile {
             id: "workbuddy_ai".to_string(),
             display_name: "WorkBuddy AI".to_string(),
+            aliases: Vec::new(),
             harness_kind: HarnessKind::WorkBuddyAi,
             capabilities: vec![
                 "coding".to_string(),
@@ -396,6 +492,7 @@ pub fn default_peers() -> Vec<PeerProfile> {
         PeerProfile {
             id: "codebuddy_cn".to_string(),
             display_name: "CodeBuddy CN".to_string(),
+            aliases: Vec::new(),
             harness_kind: HarnessKind::CodeBuddyCn,
             capabilities: vec![
                 "coding".to_string(),
@@ -411,6 +508,7 @@ pub fn default_peers() -> Vec<PeerProfile> {
         PeerProfile {
             id: "codebuddy".to_string(),
             display_name: "CodeBuddy".to_string(),
+            aliases: Vec::new(),
             harness_kind: HarnessKind::CodeBuddy,
             capabilities: vec![
                 "coding".to_string(),
@@ -1266,6 +1364,7 @@ elicitation_policy = "deny_all"
         assert_eq!(chatgpt.permissions.dispatch_preference, DispatchPreference::AppFirst);
         let claude = peers.iter().find(|p| p.id == "claude").unwrap();
         assert_eq!(claude.display_name, "Claude");
+        assert_eq!(claude.aliases, vec!["cc".to_string()]);
         assert_eq!(claude.harness_kind, HarnessKind::Claude);
         assert_eq!(claude.permissions.dispatch_preference, DispatchPreference::AppFirst);
         let grok = peers.iter().find(|p| p.id == "grok").unwrap();
@@ -1291,5 +1390,52 @@ elicitation_policy = "deny_all"
                 vec!["coding", "ide", "terminal", "workspace", "sessions"]
             );
         }
+    }
+
+    #[test]
+    fn peer_alias_normalization_and_validation_work() {
+        let peers = default_peers();
+        let normalized = validate_peer_aliases(
+            "claude",
+            &[
+                " @CC ".to_string(),
+                "ClaudeCode".to_string(),
+                "claude".to_string(),
+                "cc".to_string(),
+                "  ".to_string(),
+            ],
+            &peers,
+        )
+        .unwrap();
+        assert_eq!(normalized, vec!["cc".to_string(), "claudecode".to_string()]);
+
+        // Conflicts with another peer's ID
+        assert!(
+            validate_peer_aliases("claude", &["dsh".to_string()], &peers).is_err()
+        );
+        // Conflicts with another peer's alias
+        assert!(
+            validate_peer_aliases("grok", &["cc".to_string()], &peers).is_err()
+        );
+        // Reserved words rejected
+        assert!(
+            validate_peer_aliases("grok", &["human".to_string()], &peers).is_err()
+        );
+        assert!(
+            validate_peer_aliases("grok", &["all".to_string()], &peers).is_err()
+        );
+        // Whitespace inside alias rejected
+        assert!(
+            validate_peer_aliases("grok", &["my grok".to_string()], &peers).is_err()
+        );
+
+        // Backward-compatible JSON deserialization when `aliases` is omitted
+        let legacy_json = r#"{
+            "id": "custom",
+            "display_name": "Custom",
+            "harness_kind": "remote"
+        }"#;
+        let parsed: PeerProfile = serde_json::from_str(legacy_json).unwrap();
+        assert!(parsed.aliases.is_empty());
     }
 }

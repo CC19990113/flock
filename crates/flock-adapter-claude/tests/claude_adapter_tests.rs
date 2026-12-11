@@ -85,6 +85,7 @@ fn claude_peer(pref: DispatchPreference) -> PeerProfile {
     PeerProfile {
         id: CLAUDE_PEER_ID.to_string(),
         display_name: "Claude".to_string(),
+        aliases: Vec::new(),
         harness_kind: HarnessKind::Claude,
         capabilities: vec![
             "coding".to_string(),

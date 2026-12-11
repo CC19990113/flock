@@ -94,6 +94,7 @@ fn dsh_peer(pref: DispatchPreference, allow_new_session: bool) -> PeerProfile {
     PeerProfile {
         id: "dsh".to_string(),
         display_name: "DSH Desktop".to_string(),
+        aliases: Vec::new(),
         harness_kind: HarnessKind::DshDesktop,
         capabilities: vec!["coding".to_string()],
         description: "DSH Desktop".to_string(),

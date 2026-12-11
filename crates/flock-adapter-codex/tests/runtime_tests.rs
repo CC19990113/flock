@@ -26,6 +26,7 @@ fn peer() -> PeerProfile {
     PeerProfile {
         id: CHATGPT_PEER_ID.to_string(),
         display_name: "ChatGPT".to_string(),
+        aliases: Vec::new(),
         harness_kind: HarnessKind::ChatGpt,
         capabilities: vec!["coding".to_string()],
         description: "ChatGPT (Codex CLI)".to_string(),

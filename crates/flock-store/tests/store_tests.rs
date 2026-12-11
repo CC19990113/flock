@@ -20,6 +20,7 @@ fn test_peers_sessions_rooms_fts_and_recovery() {
     let custom = PeerProfile {
         id: "custom-remote".to_string(),
         display_name: "Custom Remote".to_string(),
+        aliases: Vec::new(),
         harness_kind: HarnessKind::Remote,
         capabilities: vec!["cli".to_string()],
         description: "Custom Remote Peer".to_string(),
@@ -620,4 +621,57 @@ description = "Deprecated CLI peer"
     let reopened = FlockStore::open(dir.path()).unwrap();
     assert_eq!(reopened.list_peers().unwrap().len(), 9);
     assert!(reopened.get_peer("codebuddy_cn_cli").unwrap().is_none());
+}
+
+#[test]
+fn peer_aliases_persist_migrate_resolve_and_reject_conflicts() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // Simulate a legacy DB missing `aliases_json` and no peers.toml yet.
+    {
+        let conn = rusqlite::Connection::open(dir.path().join("flock.db")).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE peers (
+                id TEXT PRIMARY KEY,
+                display_name TEXT NOT NULL,
+                harness_kind TEXT NOT NULL,
+                capabilities_json TEXT NOT NULL,
+                description TEXT NOT NULL,
+                endpoint_json TEXT NOT NULL,
+                permissions_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            INSERT INTO peers (id, display_name, harness_kind, capabilities_json, description, endpoint_json, permissions_json, updated_at)
+            VALUES ('claude', 'Claude', '"claude"', '[]', 'legacy', '{"kind":"local"}', '{}', 1);
+            "#,
+        )
+        .unwrap();
+    }
+
+    let store = FlockStore::open(dir.path()).unwrap();
+    let mut claude = store.get_peer("claude").unwrap().unwrap();
+    assert!(claude.aliases.is_empty());
+
+    // Normalize and persist custom aliases
+    claude.aliases = vec![" @CC ".to_string(), "ClaudeCode".to_string()];
+    store.upsert_peer(&claude).unwrap();
+
+    let resolved = store.resolve_peer("@ClaudeCode").unwrap().unwrap();
+    assert_eq!(resolved.id, "claude");
+    assert_eq!(store.resolve_peer("cc").unwrap().unwrap().id, "claude");
+    assert_eq!(store.resolve_peer("CLAUDE").unwrap().unwrap().id, "claude");
+
+    // Conflicting alias rejected
+    let mut grok = store.get_peer("grok").unwrap().unwrap();
+    grok.aliases = vec!["cc".to_string()];
+    assert!(store.upsert_peer(&grok).is_err());
+
+    // Reopen from disk to confirm TOML + SQLite persistence
+    drop(store);
+    let reopened = FlockStore::open(dir.path()).unwrap();
+    assert_eq!(
+        reopened.resolve_peer("claudecode").unwrap().unwrap().id,
+        "claude"
+    );
 }

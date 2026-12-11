@@ -87,6 +87,7 @@ fn grok_peer(pref: DispatchPreference) -> PeerProfile {
     PeerProfile {
         id: GROK_PEER_ID.to_string(),
         display_name: "Grok Build".to_string(),
+        aliases: Vec::new(),
         harness_kind: HarnessKind::Grok,
         capabilities: vec![
             "coding".to_string(),

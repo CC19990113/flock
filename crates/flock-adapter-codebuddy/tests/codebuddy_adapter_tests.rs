@@ -94,6 +94,7 @@ fn peer_profile(variant: CodeBuddyVariant, pref: DispatchPreference) -> PeerProf
     PeerProfile {
         id: variant.peer_id().to_string(),
         display_name: variant.display_name().to_string(),
+        aliases: Vec::new(),
         harness_kind: variant.harness_kind(),
         capabilities: vec![
             "coding".to_string(),

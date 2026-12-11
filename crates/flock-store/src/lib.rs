@@ -1,7 +1,8 @@
 use flock_core::{
-    default_peers, now_unix_ms, now_unix_secs, Attachment, ChatMessage, DeliveryRecord,
-    DeliveryStatus, FlockError, HarnessKind, MessageSearchHit, PeerEndpoint, PeerPermissions,
-    PeerProfile, PeersConfig, Result, Room, RunState, SessionFilter, SessionRef, SessionStrategy,
+    default_peers, normalize_peer_alias, now_unix_ms, now_unix_secs, validate_peer_aliases,
+    Attachment, ChatMessage, DeliveryRecord, DeliveryStatus, FlockError, HarnessKind,
+    MessageSearchHit, PeerEndpoint, PeerPermissions, PeerProfile, PeersConfig, Result, Room,
+    RunState, SessionFilter, SessionRef, SessionStrategy,
 };
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
@@ -80,6 +81,7 @@ impl FlockStore {
             CREATE TABLE IF NOT EXISTS peers (
                 id TEXT PRIMARY KEY,
                 display_name TEXT NOT NULL,
+                aliases_json TEXT NOT NULL DEFAULT '[]',
                 harness_kind TEXT NOT NULL,
                 capabilities_json TEXT NOT NULL,
                 description TEXT NOT NULL,
@@ -166,6 +168,7 @@ impl FlockStore {
         )
         .map_err(|e| FlockError::Storage(e.to_string()))?;
 
+        Self::ensure_column_exists(&conn, "peers", "aliases_json", "TEXT NOT NULL DEFAULT '[]'")?;
         Self::ensure_column_exists(&conn, "rooms", "archived", "INTEGER NOT NULL DEFAULT 0")?;
         Self::ensure_column_exists(&conn, "deliveries", "next_retry_at", "INTEGER")?;
         Ok(())
@@ -266,6 +269,7 @@ impl FlockStore {
 
     fn insert_peer_if_missing_db_only(&self, peer: &PeerProfile) -> Result<bool> {
         let conn = self.lock_conn()?;
+        let aliases_json = serde_json::to_string(&peer.aliases)?;
         let kind_json = serde_json::to_string(&peer.harness_kind)?;
         let caps_json = serde_json::to_string(&peer.capabilities)?;
         let endpoint_json = serde_json::to_string(&peer.endpoint)?;
@@ -273,11 +277,12 @@ impl FlockStore {
         let now = now_unix_ms();
         let rows = conn
             .execute(
-                "INSERT OR IGNORE INTO peers (id, display_name, harness_kind, capabilities_json, description, endpoint_json, permissions_json, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                "INSERT OR IGNORE INTO peers (id, display_name, aliases_json, harness_kind, capabilities_json, description, endpoint_json, permissions_json, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     peer.id,
                     peer.display_name,
+                    aliases_json,
                     kind_json,
                     caps_json,
                     peer.description,
@@ -336,16 +341,18 @@ impl FlockStore {
 
     fn upsert_peer_db_only(&self, peer: &PeerProfile) -> Result<()> {
         let conn = self.lock_conn()?;
+        let aliases_json = serde_json::to_string(&peer.aliases)?;
         let kind_json = serde_json::to_string(&peer.harness_kind)?;
         let caps_json = serde_json::to_string(&peer.capabilities)?;
         let endpoint_json = serde_json::to_string(&peer.endpoint)?;
         let perms_json = serde_json::to_string(&peer.permissions)?;
         let now = now_unix_ms();
         conn.execute(
-            "INSERT INTO peers (id, display_name, harness_kind, capabilities_json, description, endpoint_json, permissions_json, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "INSERT INTO peers (id, display_name, aliases_json, harness_kind, capabilities_json, description, endpoint_json, permissions_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(id) DO UPDATE SET
                 display_name = excluded.display_name,
+                aliases_json = excluded.aliases_json,
                 harness_kind = excluded.harness_kind,
                 capabilities_json = excluded.capabilities_json,
                 description = excluded.description,
@@ -355,6 +362,7 @@ impl FlockStore {
             params![
                 peer.id,
                 peer.display_name,
+                aliases_json,
                 kind_json,
                 caps_json,
                 peer.description,
@@ -368,7 +376,11 @@ impl FlockStore {
     }
 
     pub fn upsert_peer(&self, peer: &PeerProfile) -> Result<()> {
-        self.upsert_peer_db_only(peer)?;
+        let existing = self.list_peers()?;
+        let mut normalized = peer.clone();
+        normalized.id = normalized.id.trim().to_string();
+        normalized.aliases = validate_peer_aliases(&normalized.id, &peer.aliases, &existing)?;
+        self.upsert_peer_db_only(&normalized)?;
         self.write_peers_toml()?;
         Ok(())
     }
@@ -388,7 +400,7 @@ impl FlockStore {
     pub fn get_peer(&self, peer_id: &str) -> Result<Option<PeerProfile>> {
         let conn = self.lock_conn()?;
         conn.query_row(
-            "SELECT id, display_name, harness_kind, capabilities_json, description, endpoint_json, permissions_json
+            "SELECT id, display_name, harness_kind, capabilities_json, description, endpoint_json, permissions_json, aliases_json
              FROM peers WHERE id = ?1",
             params![peer_id],
             row_to_peer,
@@ -397,11 +409,34 @@ impl FlockStore {
         .map_err(|e| FlockError::Storage(e.to_string()))
     }
 
+    /// Resolves a peer by exact canonical ID, case-insensitive ID, or configured alias (with optional leading `@`).
+    pub fn resolve_peer(&self, id_or_alias: &str) -> Result<Option<PeerProfile>> {
+        let trimmed = id_or_alias.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        if let Some(exact) = self.get_peer(trimmed)? {
+            return Ok(Some(exact));
+        }
+        let Some(norm) = normalize_peer_alias(trimmed) else {
+            return Ok(None);
+        };
+        let peers = self.list_peers()?;
+        if let Some(by_id) = peers.iter().find(|p| p.id.eq_ignore_ascii_case(&norm)) {
+            return Ok(Some(by_id.clone()));
+        }
+        Ok(peers.into_iter().find(|p| {
+            p.aliases
+                .iter()
+                .any(|a| normalize_peer_alias(a).as_deref() == Some(norm.as_str()))
+        }))
+    }
+
     pub fn list_peers(&self) -> Result<Vec<PeerProfile>> {
         let conn = self.lock_conn()?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, display_name, harness_kind, capabilities_json, description, endpoint_json, permissions_json
+                "SELECT id, display_name, harness_kind, capabilities_json, description, endpoint_json, permissions_json, aliases_json
                  FROM peers ORDER BY id ASC",
             )
             .map_err(|e| FlockError::Storage(e.to_string()))?;
@@ -1223,9 +1258,11 @@ fn row_to_peer(row: &rusqlite::Row<'_>) -> rusqlite::Result<PeerProfile> {
     let description: String = row.get(4)?;
     let endpoint_raw: String = row.get(5)?;
     let perms_raw: String = row.get(6)?;
+    let aliases_raw: String = row.get(7)?;
 
     let harness_kind: HarnessKind =
         serde_json::from_str(&kind_raw).unwrap_or(HarnessKind::Remote);
+    let aliases: Vec<String> = serde_json::from_str(&aliases_raw).unwrap_or_default();
     let capabilities: Vec<String> = serde_json::from_str(&caps_raw).unwrap_or_default();
     let endpoint: PeerEndpoint = serde_json::from_str(&endpoint_raw).unwrap_or_default();
     let permissions: PeerPermissions = serde_json::from_str(&perms_raw).unwrap_or_default();
@@ -1233,6 +1270,7 @@ fn row_to_peer(row: &rusqlite::Row<'_>) -> rusqlite::Result<PeerProfile> {
     Ok(PeerProfile {
         id,
         display_name,
+        aliases,
         harness_kind,
         capabilities,
         description,
