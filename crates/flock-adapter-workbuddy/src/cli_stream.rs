@@ -1,24 +1,20 @@
 //! Headless WorkBuddy built-in CLI (`Electron` + `cli/bin/codebuddy`) command builder,
-//! scoped `--mcp-config` RAII generator, required env builder, and Claude-compatible
-//! `--output-format stream-json` NDJSON stream parser.
+//! required env builder, and Claude-compatible `--output-format stream-json` NDJSON stream parser.
 //!
 //! Strictly Zero-Interference:
-//! - NEVER passes `--model`, `--provider`, `--api-key`, `--settings`, or `--permission-mode`.
-//! - Passes `--mcp-config <temp_peer_mcp.json>` (cleaned up via RAII [`TempPeerMcpConfig`])
-//!   so `workbuddy_cli` / `workbuddy_ai_cli` report their true `peer_id` without clobbering
-//!   `~/.workbuddy/mcp.json` or `~/.workbuddy-ai/mcp.json`.
+//! - NEVER passes `--model`, `--provider`, `--api-key`, `--settings`, `--permission-mode`,
+//!   or `--mcp-config`: the built-in CLI shares `~/.workbuddy/mcp.json` (`peer=workbuddy`) or
+//!   `~/.workbuddy-ai/mcp.json` (`peer=workbuddy_ai`) directly via `CODEBUDDY_CONFIG_DIR`.
 //! - Surfaces `"Authentication required. Please use /login"` clearly without ever touching
 //!   `keyblob`, `wbipc`, or `CodeBuddyExtension/` auth files.
 
 use crate::layout::{WorkBuddyCliLauncher, WorkBuddyLayout};
 use flock_core::{FlockError, Result, StreamDeltaKind, StreamDeltaPayload, WsUiEvent};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
-use tempfile::NamedTempFile;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::broadcast;
@@ -38,48 +34,6 @@ pub const WORKBUDDY_AUTH_REQUIRED_MARKER: &str = "Authentication required. Pleas
 /// Returns the canonical `--allowedTools` CSV list for headless WorkBuddy CLI runs.
 pub fn workbuddy_headless_allowed_tools() -> String {
     format!("{WORKBUDDY_FLOCK_MCP_ALLOWED_TOOLS},{WORKBUDDY_READONLY_BUILTIN_TOOLS}")
-}
-
-/// RAII-managed temporary `--mcp-config` JSON file routing a headless CLI peer
-/// (`workbuddy_cli` or `workbuddy_ai_cli`) to its true `peer_id` without mutating `mcp.json`.
-pub struct TempPeerMcpConfig {
-    file: NamedTempFile,
-}
-
-impl TempPeerMcpConfig {
-    /// Creates a temporary `--mcp-config` JSON file on disk with `0o600` permissions (on Unix).
-    /// Automatically deleted when the returned guard is dropped.
-    pub fn create(flock_addr: &str, peer_id: &str, token: Option<&str>) -> Result<Self> {
-        let mut url = format!("http://{flock_addr}/mcp?peer={peer_id}");
-        if let Some(tok) = token.map(str::trim).filter(|s| !s.is_empty()) {
-            url.push_str(&format!("&token={tok}"));
-        }
-
-        let mut flock_obj = Map::new();
-        flock_obj.insert("type".to_string(), Value::String("http".to_string()));
-        flock_obj.insert("url".to_string(), Value::String(url));
-
-        let mut servers = Map::new();
-        servers.insert("flock".to_string(), Value::Object(flock_obj));
-
-        let mut root = Map::new();
-        root.insert("mcpServers".to_string(), Value::Object(servers));
-
-        let mut file = tempfile::Builder::new()
-            .prefix("flock-workbuddy-mcp-")
-            .suffix(".json")
-            .tempfile()?;
-        let payload = serde_json::to_vec_pretty(&Value::Object(root))?;
-        file.write_all(&payload)?;
-        file.write_all(b"\n")?;
-        file.flush()?;
-
-        Ok(Self { file })
-    }
-
-    pub fn path(&self) -> &Path {
-        self.file.path()
-    }
 }
 
 /// Mode for headless WorkBuddy CLI invocation.
@@ -137,14 +91,10 @@ pub fn build_workbuddy_env(
 
 /// Builds argv for headless WorkBuddy CLI:
 /// `-p --output-format stream-json --verbose --include-partial-messages [--resume <sid>]
-/// [--add-dir <cwd>] --allowedTools <9 mcp__flock__* + Read,Glob,Grep> --mcp-config <temp_peer_mcp.json> <prompt>`.
+/// [--add-dir <cwd>] --allowedTools <9 mcp__flock__* + Read,Glob,Grep> <prompt>`.
 ///
-/// Zero-Interference Invariant: NEVER emits `--model`, `--provider`, or API keys.
-pub fn build_workbuddy_args(
-    mode: &WorkBuddyCliMode,
-    mcp_config_path: &Path,
-    prompt: &str,
-) -> Vec<String> {
+/// Zero-Interference Invariant: NEVER emits `--model`, `--provider`, `--mcp-config`, or API keys.
+pub fn build_workbuddy_args(mode: &WorkBuddyCliMode, prompt: &str) -> Vec<String> {
     let mut args = vec![
         "-p".to_string(),
         "--output-format".to_string(),
@@ -165,8 +115,6 @@ pub fn build_workbuddy_args(
 
     args.push("--allowedTools".to_string());
     args.push(workbuddy_headless_allowed_tools());
-    args.push("--mcp-config".to_string());
-    args.push(mcp_config_path.to_string_lossy().into_owned());
 
     if prompt.starts_with('-') {
         args.push("--".to_string());
@@ -560,8 +508,8 @@ pub fn format_workbuddy_auth_error(peer_id: &str, detail: &str) -> Option<FlockE
 }
 
 /// Executes headless WorkBuddy CLI (`Electron` + `cli/bin/codebuddy`, or direct binary override)
-/// with required env vars and a scoped RAII `--mcp-config` file, streaming parsed
-/// [`StreamDeltaPayload`] events to `ui_tx` and firing `on_session_discovered` on `system:init`.
+/// with required env vars (`CODEBUDDY_CONFIG_DIR` pointing at `layout.workbuddy_home`), streaming
+/// parsed [`StreamDeltaPayload`] events to `ui_tx` and firing `on_session_discovered` on `system:init`.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_workbuddy_cli(
     exec: &WorkBuddyCliExec,
@@ -570,16 +518,13 @@ pub async fn run_workbuddy_cli(
     prompt: &str,
     peer_id: &str,
     initial_session_id: &str,
-    flock_addr: &str,
-    auth_token: Option<&str>,
     room_id: Option<String>,
     message_id: Option<String>,
     ui_tx: Option<&broadcast::Sender<WsUiEvent>>,
     on_session_discovered: Option<&(dyn Fn(&str) + Send + Sync)>,
     timeout: Duration,
 ) -> Result<WorkBuddyCliRunOutcome> {
-    let mcp_cfg = TempPeerMcpConfig::create(flock_addr, peer_id, auth_token)?;
-    let cli_args = build_workbuddy_args(mode, mcp_cfg.path(), prompt);
+    let cli_args = build_workbuddy_args(mode, prompt);
 
     let (program, spawn_args, resources_dir) = match exec {
         WorkBuddyCliExec::Launcher(launcher) => {
@@ -703,7 +648,6 @@ pub async fn run_workbuddy_cli(
     };
 
     let stderr_text = stderr_task.await.unwrap_or_default();
-    drop(mcp_cfg);
 
     if let Some(auth_err) = format_workbuddy_auth_error(
         peer_id,

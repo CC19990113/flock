@@ -1,29 +1,26 @@
 //! [`WorkBuddyRuntimeAdapter`] implementing [`flock_core::HarnessRuntimeAdapter`]
-//! for all 4 WorkBuddy peers (`workbuddy`, `workbuddy_cli`, `workbuddy_ai`, `workbuddy_ai_cli`).
+//! for both unified dual-mode WorkBuddy peers (`workbuddy` and `workbuddy_ai`).
 //!
 //! Features:
-//! - App peers (`workbuddy`, `workbuddy_ai`) declare `supports_gui = true, supports_cli = false`
-//!   and refuse inbound dispatch with an actionable message suggesting the sibling CLI peer
-//!   (`workbuddy_cli` / `workbuddy_ai_cli`).
-//! - CLI peers (`workbuddy_cli`, `workbuddy_ai_cli`) declare `supports_gui = false,
-//!   supports_cli = true, supports_live_stream = true`, executing the built-in CLI launcher
-//!   with scoped `--mcp-config <temp_peer_mcp.json>` (RAII cleaned), early `BusySessionGuard`
-//!   binding on `system:init` `session_id`, and `sent_via_flock_send` anti-echo.
+//! - Both variants declare `supports_gui = true, supports_cli = true, supports_live_stream = true`,
+//!   matching [`flock_adapter_claude::ClaudeRuntimeAdapter`] and [`flock_adapter_grok::GrokRuntimeAdapter`].
+//! - Respects [`DispatchPreference`]: `AppOnly` refuses inbound dispatch cleanly; `AppFirst` and
+//!   `CliOnly` execute the built-in CLI (`cli/bin/codebuddy -p --output-format stream-json ...`)
+//!   sharing `~/.workbuddy/mcp.json` or `~/.workbuddy-ai/mcp.json` via `CODEBUDDY_CONFIG_DIR`,
+//!   with early `BusySessionGuard` binding on `system:init` `session_id` and `sent_via_flock_send` anti-echo.
 //! - Merges `FlockStore` sessions with local `workbuddy.db` + `projects/**/*.jsonl`.
 
 use crate::cli_stream::{
     DEFAULT_WORKBUDDY_CLI_TIMEOUT, WorkBuddyCliExec, WorkBuddyCliMode, run_workbuddy_cli,
 };
-use crate::layout::{WorkBuddyLayout, WorkBuddyMode, WorkBuddyPeer, is_executable_file};
+use crate::layout::{WorkBuddyLayout, WorkBuddyVariant, is_executable_file};
 use crate::session_log::{
     fallback_title_from_text, parse_workbuddy_log_file, scan_workbuddy_db_sessions,
     workbuddy_fallback_id,
 };
 use crate::sessiongraph::{locate_workbuddy_session_log, scan_workbuddy_sessions_with_layout};
 use async_trait::async_trait;
-use flock_core::paths::{
-    flock_addr, flock_home, load_or_create_auth_token, read_auth_token, user_home_dir,
-};
+use flock_core::paths::user_home_dir;
 use flock_core::{
     AdapterCapabilities, AdapterDispatchOutcome, AdapterDispatchRequest, AdapterRoutingContext,
     ChatMessage, DispatchPreference, HarnessKind, HarnessRuntimeAdapter, HarnessTarget,
@@ -112,12 +109,10 @@ impl Drop for BusySessionGuard {
     }
 }
 
-/// Parameterized runtime adapter for all 4 WorkBuddy peers.
+/// Parameterized runtime adapter for both unified WorkBuddy peers (`workbuddy`, `workbuddy_ai`).
 pub struct WorkBuddyRuntimeAdapter {
-    peer: WorkBuddyPeer,
+    variant: WorkBuddyVariant,
     layout: WorkBuddyLayout,
-    flock_home: PathBuf,
-    flock_addr: String,
     store: Option<FlockStore>,
     ui_tx: Option<broadcast::Sender<WsUiEvent>>,
     queue_notify: Option<Arc<Notify>>,
@@ -131,14 +126,12 @@ pub struct WorkBuddyRuntimeAdapter {
 }
 
 impl WorkBuddyRuntimeAdapter {
-    /// Creates a production [`WorkBuddyRuntimeAdapter`] for `peer`, resolving paths from env.
-    pub fn new(peer: WorkBuddyPeer) -> Self {
-        let layout = WorkBuddyLayout::from_env(peer.variant());
+    /// Creates a production [`WorkBuddyRuntimeAdapter`] for `variant`, resolving paths from env.
+    pub fn new(variant: WorkBuddyVariant) -> Self {
+        let layout = WorkBuddyLayout::from_env(variant);
         Self {
-            peer,
+            variant,
             layout,
-            flock_home: flock_home(),
-            flock_addr: flock_addr(),
             store: None,
             ui_tx: None,
             queue_notify: None,
@@ -151,41 +144,28 @@ impl WorkBuddyRuntimeAdapter {
         }
     }
 
-    pub fn for_peer(peer: WorkBuddyPeer) -> Self {
-        Self::new(peer)
+    pub fn for_variant(variant: WorkBuddyVariant) -> Self {
+        Self::new(variant)
     }
 
     pub fn for_target(target: HarnessTarget) -> Option<Self> {
-        WorkBuddyPeer::from_target(target).map(Self::new)
+        WorkBuddyVariant::from_target(target).map(Self::new)
     }
 
     pub fn workbuddy() -> Self {
-        Self::new(WorkBuddyPeer::WorkBuddy)
-    }
-
-    pub fn workbuddy_cli() -> Self {
-        Self::new(WorkBuddyPeer::WorkBuddyCli)
+        Self::new(WorkBuddyVariant::Domestic)
     }
 
     pub fn workbuddy_ai() -> Self {
-        Self::new(WorkBuddyPeer::WorkBuddyAi)
+        Self::new(WorkBuddyVariant::International)
     }
 
-    pub fn workbuddy_ai_cli() -> Self {
-        Self::new(WorkBuddyPeer::WorkBuddyAiCli)
+    pub fn all() -> [Self; 2] {
+        [Self::workbuddy(), Self::workbuddy_ai()]
     }
 
-    pub fn all() -> [Self; 4] {
-        [
-            Self::workbuddy(),
-            Self::workbuddy_cli(),
-            Self::workbuddy_ai(),
-            Self::workbuddy_ai_cli(),
-        ]
-    }
-
-    pub const fn peer(&self) -> WorkBuddyPeer {
-        self.peer
+    pub const fn variant(&self) -> WorkBuddyVariant {
+        self.variant
     }
 
     pub fn layout(&self) -> &WorkBuddyLayout {
@@ -194,16 +174,6 @@ impl WorkBuddyRuntimeAdapter {
 
     pub fn with_layout(mut self, layout: WorkBuddyLayout) -> Self {
         self.layout = layout;
-        self
-    }
-
-    pub fn with_flock_home(mut self, path: PathBuf) -> Self {
-        self.flock_home = path;
-        self
-    }
-
-    pub fn with_flock_addr(mut self, addr: impl Into<String>) -> Self {
-        self.flock_addr = addr.into();
         self
     }
 
@@ -249,11 +219,8 @@ impl WorkBuddyRuntimeAdapter {
         self
     }
 
-    /// Resolves the headless CLI execution target (for `WorkBuddyMode::Cli` peers only).
+    /// Resolves the headless built-in CLI execution target.
     pub fn resolve_cli_execution(&self) -> Option<WorkBuddyCliExec> {
-        if self.peer.mode() != WorkBuddyMode::Cli {
-            return None;
-        }
         if let Some(ref bin) = self.binary_override {
             return is_executable_file(bin).then(|| WorkBuddyCliExec::DirectBinary(bin.clone()));
         }
@@ -427,32 +394,20 @@ impl WorkBuddyRuntimeAdapter {
 #[async_trait]
 impl HarnessRuntimeAdapter for WorkBuddyRuntimeAdapter {
     fn kind(&self) -> HarnessKind {
-        self.peer.harness_kind()
+        self.variant.harness_kind()
     }
 
     fn capabilities(&self) -> AdapterCapabilities {
-        match self.peer.mode() {
-            WorkBuddyMode::App => AdapterCapabilities {
-                supports_gui: true,
-                supports_cli: false,
-                supports_live_stream: false,
-                supports_hooks: false,
-                supports_native_wait_inbox: false,
-            },
-            WorkBuddyMode::Cli => AdapterCapabilities {
-                supports_gui: false,
-                supports_cli: true,
-                supports_live_stream: true,
-                supports_hooks: false,
-                supports_native_wait_inbox: false,
-            },
+        AdapterCapabilities {
+            supports_gui: true,
+            supports_cli: true,
+            supports_live_stream: true,
+            supports_hooks: false,
+            supports_native_wait_inbox: false,
         }
     }
 
     async fn is_online(&self, peer: &PeerProfile) -> bool {
-        if self.peer.mode() == WorkBuddyMode::App {
-            return false;
-        }
         if peer.permissions.dispatch_preference == DispatchPreference::AppOnly {
             return false;
         }
@@ -618,30 +573,15 @@ impl HarnessRuntimeAdapter for WorkBuddyRuntimeAdapter {
     }
 
     async fn dispatch(&self, req: AdapterDispatchRequest) -> Result<AdapterDispatchOutcome> {
-        // GUI App peers (`workbuddy`, `workbuddy_ai`) do not accept headless inbound dispatch;
-        // guide callers explicitly to the sibling CLI peer (`workbuddy_cli`, `workbuddy_ai_cli`).
-        if self.peer.mode() == WorkBuddyMode::App {
-            return Ok(AdapterDispatchOutcome {
-                actual_session_id: req.session_key,
-                channel: "app".to_string(),
-                delivered: false,
-                defer_reason: Some(format!(
-                    "{} GUI app has no headless inbound dispatch protocol (`supports_cli=false`); dispatch to sibling CLI peer `{}` instead.",
-                    self.peer.display_name(),
-                    self.peer.sibling_cli().peer_id()
-                )),
-                direct_reply: None,
-            });
-        }
-
         if req.peer.permissions.dispatch_preference == DispatchPreference::AppOnly {
             return Ok(AdapterDispatchOutcome {
                 actual_session_id: req.session_key,
                 channel: "app".to_string(),
                 delivered: false,
                 defer_reason: Some(format!(
-                    "{} is a headless CLI peer (`supports_gui=false`); switch dispatch_preference to cli_only or app_first.",
-                    self.peer.display_name()
+                    "{} GUI does not support external window prompt injection; use AppFirst or CliOnly so incoming turns run via built-in CLI sharing ~/{}/projects/",
+                    self.variant.display_name(),
+                    self.variant.home_dir_name()
                 )),
                 direct_reply: None,
             });
@@ -654,8 +594,8 @@ impl HarnessRuntimeAdapter for WorkBuddyRuntimeAdapter {
                 delivered: false,
                 defer_reason: Some(format!(
                     "{} built-in CLI launcher (`Electron` + `app.asar.unpacked/cli/bin/codebuddy`) not found inside {}",
-                    self.peer.display_name(),
-                    self.peer.variant().app_bundle_name()
+                    self.variant.display_name(),
+                    self.variant.app_bundle_name()
                 )),
                 direct_reply: None,
             });
@@ -674,7 +614,7 @@ impl HarnessRuntimeAdapter for WorkBuddyRuntimeAdapter {
                 delivered: false,
                 defer_reason: Some(format!(
                     "{} session '{}' is currently busy",
-                    self.peer.display_name(),
+                    self.variant.display_name(),
                     req.session_key
                 )),
                 direct_reply: None,
@@ -691,8 +631,6 @@ impl HarnessRuntimeAdapter for WorkBuddyRuntimeAdapter {
             );
         }
 
-        let token = read_auth_token(&self.flock_home)
-            .or_else(|| load_or_create_auth_token(&self.flock_home).ok());
         let prompt = format_dispatch_prompt(&req);
         let mode = if req.is_new_session {
             WorkBuddyCliMode::New { cwd: cwd.clone() }
@@ -742,8 +680,6 @@ impl HarnessRuntimeAdapter for WorkBuddyRuntimeAdapter {
             &prompt,
             &req.peer.id,
             &req.session_key,
-            &self.flock_addr,
-            token.as_deref(),
             Some(req.room_id.clone()),
             first_msg.map(|m| m.id.clone()),
             self.ui_tx.as_ref(),
@@ -757,7 +693,7 @@ impl HarnessRuntimeAdapter for WorkBuddyRuntimeAdapter {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| {
                 if req.is_new_session {
-                    format!("{}-{}", self.peer.peer_id(), uuid::Uuid::new_v4())
+                    format!("{}-{}", self.variant.peer_id(), uuid::Uuid::new_v4())
                 } else {
                     req.session_key.clone()
                 }
