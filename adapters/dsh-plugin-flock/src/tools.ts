@@ -198,7 +198,7 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
   const rosterTool: ToolDefinition = {
     name: 'flock_roster',
     description:
-      'List all peer harnesses registered in Flock (antigravity, dsh, chatgpt, claude, grok, and any custom peers), their online state, capabilities, permissions, and whether Flock global pause is active.',
+      'List all peer harnesses registered in Flock (antigravity, dsh, chatgpt, claude, grok, workbuddy, workbuddy_cli, workbuddy_ai, workbuddy_ai_cli, codebuddy_cn, codebuddy_cn_cli, codebuddy, codebuddy_cli, and any custom peers), their online state, capabilities, permissions, and whether Flock global pause is active.',
     parameters: {
       type: 'object',
       properties: {},
@@ -230,13 +230,14 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
   const listSessionsTool: ToolDefinition = {
     name: 'flock_list_sessions',
     description:
-      'List live and recent historical sessions and workspaces for any Flock peer (antigravity, dsh, chatgpt, claude, grok) to decide between Existing vs New session strategies, with optional workspace_path, query, run_state, and limit filters.',
+      'List live and recent historical sessions and workspaces for any Flock peer (antigravity, dsh, chatgpt, claude, grok, workbuddy, workbuddy_cli, workbuddy_ai, workbuddy_ai_cli, codebuddy_cn, codebuddy_cn_cli, codebuddy, codebuddy_cli) to decide between Existing vs New session strategies, with optional workspace_path, query, run_state, and limit filters.',
     parameters: {
       type: 'object',
       properties: {
         peer_id: {
           type: 'string',
-          description: 'Target peer identifier (e.g. "antigravity", "dsh", "chatgpt", "claude", or "grok").',
+          description:
+            'Target peer identifier (e.g. "antigravity", "dsh", "chatgpt", "claude", "grok", "workbuddy", "workbuddy_cli", "workbuddy_ai", "workbuddy_ai_cli", "codebuddy_cn", "codebuddy_cn_cli", "codebuddy", or "codebuddy_cli").',
         },
         workspace_path: {
           type: 'string',
@@ -306,7 +307,7 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
   const sendTool: ToolDefinition = {
     name: 'flock_send',
     description:
-      'Send a non-blocking message to one or more Flock peer targets (antigravity, dsh, chatgpt, claude, grok, or "human" when replying directly in a Flock room) using Auto, Existing { session_id }, or New { title, cwd } session strategies. Automatically attaches this DSH session ID so replies route back to this window. Note: calling flock_send suppresses automatic turn_completed fallback text for that turn to prevent closing-chatter echo; call flock_send again if you have additional updates in the same turn. Subagent sessions are isolated and excluded from Flock room streaming.',
+      'Send a non-blocking message to one or more Flock peer targets (antigravity, dsh, chatgpt, claude, grok, workbuddy, workbuddy_cli, workbuddy_ai, workbuddy_ai_cli, codebuddy_cn, codebuddy_cn_cli, codebuddy, codebuddy_cli, or "human" when replying directly in a Flock room) using Auto, Existing { session_id }, or New { title, cwd } session strategies. Automatically attaches this DSH session ID so replies route back to this window. Note: calling flock_send suppresses automatic turn_completed fallback text for that turn to prevent closing-chatter echo; call flock_send again if you have additional updates in the same turn. Subagent sessions are isolated and excluded from Flock room streaming.',
     parameters: {
       type: 'object',
       properties: {
@@ -486,7 +487,7 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
   const sessionGraphTool: ToolDefinition = {
     name: 'flock_sessiongraph',
     description:
-      'Search and inspect cross-harness session history (dsh, antigravity, chatgpt, claude, grok, flock_rooms) with Chinese bigram + BM25 search. Supports 9 operations: search, session, event, trace, timeline, workspaces, status, touched, index.',
+      'Search and inspect cross-harness session history (dsh, antigravity, chatgpt, claude, grok, workbuddy, workbuddy_ai, codebuddy, flock_rooms) with Chinese bigram + BM25 search. Supports 9 operations: search, session, event, trace, timeline, workspaces, status, touched, index.',
     parameters: {
       type: 'object',
       properties: {
@@ -509,8 +510,19 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
         },
         source: {
           type: 'string',
-          enum: ['dsh', 'antigravity', 'chatgpt', 'claude', 'grok', 'flock_rooms'],
-          description: 'Filter by source harness: dsh, antigravity, chatgpt, claude, grok, or flock_rooms.',
+          enum: [
+            'dsh',
+            'antigravity',
+            'chatgpt',
+            'claude',
+            'grok',
+            'workbuddy',
+            'workbuddy_ai',
+            'codebuddy',
+            'flock_rooms',
+          ],
+          description:
+            'Filter by source harness: dsh, antigravity, chatgpt, claude, grok, workbuddy, workbuddy_ai, codebuddy, or flock_rooms.',
         },
         since: {
           type: 'number',
