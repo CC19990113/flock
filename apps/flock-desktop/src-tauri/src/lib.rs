@@ -750,13 +750,9 @@ async fn get_peer_avatars() -> std::collections::HashMap<String, String> {
             "claude",
             "grok",
             "workbuddy",
-            "workbuddy_cli",
             "workbuddy_ai",
-            "workbuddy_ai_cli",
             "codebuddy_cn",
-            "codebuddy_cn_cli",
             "codebuddy",
-            "codebuddy_cli",
             "human",
         ] {
             if let Some(url) = resolve_custom_avatar(&home, key) {
@@ -843,14 +839,12 @@ fn normalize_open_kind(raw: &str) -> &str {
         "claude" | "claude_code" | "claude-code" | "claude_desktop" | "claude-desktop" => "claude",
         "grok" | "grok_build" | "grok-build" | "grokbuild" | "cursor" | "cursor_agent"
         | "cursor-agent" | "agent" => "grok",
-        "workbuddy" => "workbuddy",
-        "workbuddy_cli" | "workbuddy-cli" => "workbuddy_cli",
-        "workbuddy_ai" | "workbuddy-ai" => "workbuddy_ai",
-        "workbuddy_ai_cli" | "workbuddy-ai-cli" => "workbuddy_ai_cli",
-        "codebuddy_cn" | "codebuddy-cn" => "codebuddy_cn",
-        "codebuddy_cn_cli" | "codebuddy-cn-cli" | "buddycn" => "codebuddy_cn_cli",
-        "codebuddy" => "codebuddy",
-        "codebuddy_cli" | "codebuddy-cli" | "buddy" | "cbc" => "codebuddy_cli",
+        "workbuddy" | "workbuddy_cli" | "workbuddy-cli" => "workbuddy",
+        "workbuddy_ai" | "workbuddy-ai" | "workbuddy_ai_cli" | "workbuddy-ai-cli" => "workbuddy_ai",
+        "codebuddy_cn" | "codebuddy-cn" | "codebuddy_cn_cli" | "codebuddy-cn-cli" | "buddycn" => {
+            "codebuddy_cn"
+        }
+        "codebuddy" | "codebuddy_cli" | "codebuddy-cli" | "buddy" | "cbc" => "codebuddy",
         _ => "",
     }
 }
@@ -1027,8 +1021,8 @@ fn build_cli_resume_command_with_bin_and_home(
                 None => base,
             }
         }
-        "workbuddy_cli" | "workbuddy_ai_cli" => {
-            let is_ai = normalized == "workbuddy_ai_cli";
+        "workbuddy" | "workbuddy_ai" => {
+            let is_ai = normalized == "workbuddy_ai";
             let (electron, script) = resolve_workbuddy_cli_parts_from_bin(is_ai, cli_bin);
             let cfg_dir = workbuddy_config_dir_expr(is_ai, home);
             let base = format!(
@@ -1039,14 +1033,14 @@ fn build_cli_resume_command_with_bin_and_home(
                 None => base,
             }
         }
-        "codebuddy_cn_cli" => {
+        "codebuddy_cn" => {
             let bin = bin_cmd("buddycn");
             match sid {
                 Some(id) => format!("{bin} --cli -- -r {}", shell_single_quote(id)),
                 None => format!("{bin} --cli"),
             }
         }
-        "codebuddy_cli" => {
+        "codebuddy" => {
             let bin = bin_cmd("buddy");
             match sid {
                 Some(id) => format!("{bin} -r {}", shell_single_quote(id)),
@@ -1217,38 +1211,6 @@ fn resolve_macos_app_executable(app: &std::path::Path, default_name: &str) -> Op
     None
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn open_cli_only_macos_with<G>(
-    kind: &str,
-    target: &str,
-    not_found_message: &str,
-    cli_bin: Option<PathBuf>,
-    session_id: Option<String>,
-    workspace_path: Option<String>,
-    mut open_cli: G,
-) -> Result<OpenInHarnessResult, String>
-where
-    G: FnMut(Option<PathBuf>, Option<String>, Option<String>) -> Result<OpenInHarnessResult, String>,
-{
-    if let Some(bin) = cli_bin {
-        return open_cli(Some(bin), session_id, workspace_path);
-    }
-
-    let command = build_cli_resume_command_with_bin(
-        kind,
-        None,
-        session_id.as_deref(),
-        workspace_path.as_deref(),
-    );
-    Ok(OpenInHarnessResult {
-        mode: "copied_fallback".to_string(),
-        target: target.to_string(),
-        session_id,
-        command,
-        message: not_found_message.to_string(),
-    })
-}
-
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn windows_app_exe_candidates(
     kind: &str,
@@ -1312,7 +1274,7 @@ fn windows_app_exe_candidates(
                 candidates.push(pf.join("Cursor").join("Cursor.exe"));
             }
         }
-        "workbuddy" | "workbuddy_cli" => {
+        "workbuddy" => {
             if let Some(la) = local_appdata {
                 candidates.push(la.join("Programs").join("WorkBuddy").join("WorkBuddy.exe"));
                 candidates.push(la.join("WorkBuddy").join("WorkBuddy.exe"));
@@ -1321,7 +1283,7 @@ fn windows_app_exe_candidates(
                 candidates.push(pf.join("WorkBuddy").join("WorkBuddy.exe"));
             }
         }
-        "workbuddy_ai" | "workbuddy_ai_cli" => {
+        "workbuddy_ai" => {
             if let Some(la) = local_appdata {
                 candidates.push(
                     la.join("Programs")
@@ -1529,7 +1491,7 @@ fn resolve_cli_binary_for_kind(kind: &str) -> Option<PathBuf> {
         "grok" => find_cli_binary("agent")
             .or_else(|| find_cli_binary("cursor-agent"))
             .or_else(|| find_cli_binary("grok-build")),
-        "workbuddy_cli" => {
+        "workbuddy" => {
             #[cfg(target_os = "macos")]
             {
                 let home = user_home_dir_fallback();
@@ -1539,10 +1501,10 @@ fn resolve_cli_binary_for_kind(kind: &str) -> Option<PathBuf> {
             }
             #[cfg(target_os = "windows")]
             {
-                resolve_windows_app_exe("workbuddy_cli")
+                resolve_windows_app_exe("workbuddy")
             }
         }
-        "workbuddy_ai_cli" => {
+        "workbuddy_ai" => {
             #[cfg(target_os = "macos")]
             {
                 let home = user_home_dir_fallback();
@@ -1552,11 +1514,11 @@ fn resolve_cli_binary_for_kind(kind: &str) -> Option<PathBuf> {
             }
             #[cfg(target_os = "windows")]
             {
-                resolve_windows_app_exe("workbuddy_ai_cli")
+                resolve_windows_app_exe("workbuddy_ai")
             }
         }
-        "codebuddy_cn_cli" => find_cli_binary("buddycn"),
-        "codebuddy_cli" => find_cli_binary("buddy")
+        "codebuddy_cn" => find_cli_binary("buddycn"),
+        "codebuddy" => find_cli_binary("buddy")
             .or_else(|| find_cli_binary("codebuddy"))
             .or_else(|| find_cli_binary("cbc")),
         _ => None,
@@ -1912,6 +1874,39 @@ where
     )
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn buddy_macos_spec(
+    kind: &str,
+) -> Option<(&'static str, &'static str, &'static str, &'static str)> {
+    match kind {
+        "workbuddy" => Some((
+            "WorkBuddy",
+            "WorkBuddy.app",
+            "Opened session in WorkBuddy.",
+            "WorkBuddy.app and bundled CLI were not found; resume command ready to copy.",
+        )),
+        "workbuddy_ai" => Some((
+            "WorkBuddy AI",
+            "WorkBuddy AI.app",
+            "Opened session in WorkBuddy AI.",
+            "WorkBuddy AI.app and bundled CLI were not found; resume command ready to copy.",
+        )),
+        "codebuddy_cn" => Some((
+            "CodeBuddy CN",
+            "CodeBuddy CN.app",
+            "Opened session in CodeBuddy CN.",
+            "CodeBuddy CN.app and buddycn CLI were not found; resume command ready to copy.",
+        )),
+        "codebuddy" => Some((
+            "CodeBuddy",
+            "CodeBuddy.app",
+            "Opened session in CodeBuddy.",
+            "CodeBuddy.app and buddy / codebuddy / cbc CLI were not found; resume command ready to copy.",
+        )),
+        _ => None,
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[tauri::command]
 fn open_in_harness(
@@ -2007,103 +2002,22 @@ fn open_in_harness(
                 |bin, sid, ws| open_cli_in_macos_terminal(kind, bin, sid, ws),
             )
         }
-        "workbuddy" => {
-            let target = "WorkBuddy";
-            let candidates = macos_app_bundle_candidates("WorkBuddy.app", home.as_deref());
-            let scheme = resolve_deep_link_url(kind, session_id.as_deref());
-            open_gui_macos_with(
-                target,
-                "WorkBuddy.app",
-                scheme.as_deref(),
-                &candidates,
-                session_id,
-                |args| run_macos_open(target, args),
-            )
-        }
-        "workbuddy_ai" => {
-            let target = "WorkBuddy AI";
-            let candidates = macos_app_bundle_candidates("WorkBuddy AI.app", home.as_deref());
-            let scheme = resolve_deep_link_url(kind, session_id.as_deref());
-            open_gui_macos_with(
-                target,
-                "WorkBuddy AI.app",
-                scheme.as_deref(),
-                &candidates,
-                session_id,
-                |args| run_macos_open(target, args),
-            )
-        }
-        "codebuddy_cn" => {
-            let target = "CodeBuddy CN";
-            let candidates = macos_app_bundle_candidates("CodeBuddy CN.app", home.as_deref());
-            let scheme = resolve_deep_link_url(kind, session_id.as_deref());
-            open_gui_macos_with(
-                target,
-                "CodeBuddy CN.app",
-                scheme.as_deref(),
-                &candidates,
-                session_id,
-                |args| run_macos_open(target, args),
-            )
-        }
-        "codebuddy" => {
-            let target = "CodeBuddy";
-            let candidates = macos_app_bundle_candidates("CodeBuddy.app", home.as_deref());
-            let scheme = resolve_deep_link_url(kind, session_id.as_deref());
-            open_gui_macos_with(
-                target,
-                "CodeBuddy.app",
-                scheme.as_deref(),
-                &candidates,
-                session_id,
-                |args| run_macos_open(target, args),
-            )
-        }
-        "workbuddy_cli" => {
-            let cli_bin = resolve_cli_binary_for_kind("workbuddy_cli");
-            open_cli_only_macos_with(
+        "workbuddy" | "workbuddy_ai" | "codebuddy_cn" | "codebuddy" => {
+            let (target, app_bundle, deep_link_msg, not_found_msg) =
+                buddy_macos_spec(kind).expect("buddy kind spec");
+            let app_candidates = macos_app_bundle_candidates(app_bundle, home.as_deref());
+            let cli_bin = resolve_cli_binary_for_kind(kind);
+            open_dual_mode_macos_with(
                 kind,
-                "WorkBuddy CLI",
-                "WorkBuddy.app was not found; CLI resume command ready to copy.",
+                target,
+                deep_link_msg,
+                not_found_msg,
+                &app_candidates,
                 cli_bin,
+                dispatch_preference.as_deref(),
                 session_id,
                 workspace_path,
-                |bin, sid, ws| open_cli_in_macos_terminal(kind, bin, sid, ws),
-            )
-        }
-        "workbuddy_ai_cli" => {
-            let cli_bin = resolve_cli_binary_for_kind("workbuddy_ai_cli");
-            open_cli_only_macos_with(
-                kind,
-                "WorkBuddy AI CLI",
-                "WorkBuddy AI.app was not found; CLI resume command ready to copy.",
-                cli_bin,
-                session_id,
-                workspace_path,
-                |bin, sid, ws| open_cli_in_macos_terminal(kind, bin, sid, ws),
-            )
-        }
-        "codebuddy_cn_cli" => {
-            let cli_bin = resolve_cli_binary_for_kind("codebuddy_cn_cli");
-            open_cli_only_macos_with(
-                kind,
-                "CodeBuddy CN CLI",
-                "buddycn CLI was not found; resume command ready to copy.",
-                cli_bin,
-                session_id,
-                workspace_path,
-                |bin, sid, ws| open_cli_in_macos_terminal(kind, bin, sid, ws),
-            )
-        }
-        "codebuddy_cli" => {
-            let cli_bin = resolve_cli_binary_for_kind("codebuddy_cli");
-            open_cli_only_macos_with(
-                kind,
-                "CodeBuddy CLI",
-                "buddy / codebuddy / cbc CLI was not found; resume command ready to copy.",
-                cli_bin,
-                session_id,
-                workspace_path,
+                |args| run_macos_open(target, args),
                 |bin, sid, ws| open_cli_in_macos_terminal(kind, bin, sid, ws),
             )
         }
@@ -2296,10 +2210,10 @@ fn resolve_windows_app_exe(kind: &str) -> Option<PathBuf> {
             "Grok Build|Cursor",
             &["Grok Build.exe", "Cursor.exe"],
         ),
-        "workbuddy" | "workbuddy_cli" => {
+        "workbuddy" => {
             find_windows_uninstall_registry_exe(r"WorkBuddy(?!\s*AI)", &["WorkBuddy.exe"])
         }
-        "workbuddy_ai" | "workbuddy_ai_cli" => {
+        "workbuddy_ai" => {
             find_windows_uninstall_registry_exe(r"WorkBuddy\s*AI", &["WorkBuddy AI.exe"])
         }
         "codebuddy_cn" => {
@@ -2379,6 +2293,14 @@ fn open_in_harness(
                 "Claude CLI resume command ready to copy.".to_string()
             } else if kind == "grok" && cli_bin.is_some() {
                 "Grok Build (Cursor) CLI resume command ready to copy.".to_string()
+            } else if kind == "workbuddy" && cli_bin.is_some() {
+                "WorkBuddy CLI resume command ready to copy.".to_string()
+            } else if kind == "workbuddy_ai" && cli_bin.is_some() {
+                "WorkBuddy AI CLI resume command ready to copy.".to_string()
+            } else if kind == "codebuddy_cn" && cli_bin.is_some() {
+                "CodeBuddy CN CLI resume command ready to copy.".to_string()
+            } else if kind == "codebuddy" && cli_bin.is_some() {
+                "CodeBuddy CLI resume command ready to copy.".to_string()
             } else {
                 format!("{target} was not found; command or session ID ready to copy.")
             };
@@ -2388,28 +2310,6 @@ fn open_in_harness(
                 session_id,
                 command,
                 message,
-            })
-        }
-        "workbuddy_cli" | "workbuddy_ai_cli" | "codebuddy_cn_cli" | "codebuddy_cli" => {
-            let target = match kind {
-                "workbuddy_cli" => "WorkBuddy CLI",
-                "workbuddy_ai_cli" => "WorkBuddy AI CLI",
-                "codebuddy_cn_cli" => "CodeBuddy CN CLI",
-                _ => "CodeBuddy CLI",
-            };
-            let cli_bin = resolve_cli_binary_for_kind(kind);
-            let command = build_cli_resume_command_with_bin(
-                kind,
-                cli_bin.as_deref(),
-                session_id.as_deref(),
-                workspace_path.as_deref(),
-            );
-            Ok(OpenInHarnessResult {
-                mode: "copied_fallback".to_string(),
-                target: target.to_string(),
-                session_id,
-                command,
-                message: format!("{target} resume command ready to copy."),
             })
         }
         _ => {
@@ -4298,25 +4198,29 @@ mod tests {
     fn buddy_peers_normalize_deep_link_and_resume_commands() {
         assert_eq!(normalize_open_kind("workbuddy"), "workbuddy");
         assert_eq!(normalize_open_kind(" WorkBuddy "), "workbuddy");
-        assert_eq!(normalize_open_kind("workbuddy_cli"), "workbuddy_cli");
-        assert_eq!(normalize_open_kind("workbuddy-cli"), "workbuddy_cli");
+        assert_eq!(normalize_open_kind("workbuddy_cli"), "workbuddy");
+        assert_eq!(normalize_open_kind("workbuddy-cli"), "workbuddy");
         assert_eq!(normalize_open_kind("workbuddy_ai"), "workbuddy_ai");
         assert_eq!(normalize_open_kind("workbuddy-ai"), "workbuddy_ai");
-        assert_eq!(normalize_open_kind("workbuddy_ai_cli"), "workbuddy_ai_cli");
-        assert_eq!(normalize_open_kind("workbuddy-ai-cli"), "workbuddy_ai_cli");
+        assert_eq!(normalize_open_kind("workbuddy_ai_cli"), "workbuddy_ai");
+        assert_eq!(normalize_open_kind("workbuddy-ai-cli"), "workbuddy_ai");
         assert_eq!(normalize_open_kind("codebuddy_cn"), "codebuddy_cn");
         assert_eq!(normalize_open_kind("codebuddy-cn"), "codebuddy_cn");
-        assert_eq!(normalize_open_kind("codebuddy_cn_cli"), "codebuddy_cn_cli");
-        assert_eq!(normalize_open_kind("codebuddy-cn-cli"), "codebuddy_cn_cli");
-        assert_eq!(normalize_open_kind("buddycn"), "codebuddy_cn_cli");
+        assert_eq!(normalize_open_kind("codebuddy_cn_cli"), "codebuddy_cn");
+        assert_eq!(normalize_open_kind("codebuddy-cn-cli"), "codebuddy_cn");
+        assert_eq!(normalize_open_kind("buddycn"), "codebuddy_cn");
         assert_eq!(normalize_open_kind("codebuddy"), "codebuddy");
-        assert_eq!(normalize_open_kind("codebuddy_cli"), "codebuddy_cli");
-        assert_eq!(normalize_open_kind("codebuddy-cli"), "codebuddy_cli");
-        assert_eq!(normalize_open_kind("buddy"), "codebuddy_cli");
-        assert_eq!(normalize_open_kind("cbc"), "codebuddy_cli");
+        assert_eq!(normalize_open_kind("codebuddy_cli"), "codebuddy");
+        assert_eq!(normalize_open_kind("codebuddy-cli"), "codebuddy");
+        assert_eq!(normalize_open_kind("buddy"), "codebuddy");
+        assert_eq!(normalize_open_kind("cbc"), "codebuddy");
 
         assert_eq!(
             resolve_deep_link_url("workbuddy", None),
+            Some("workbuddy://".to_string())
+        );
+        assert_eq!(
+            resolve_deep_link_url("workbuddy_cli", Some("s1")),
             Some("workbuddy://".to_string())
         );
         assert_eq!(
@@ -4331,16 +4235,10 @@ mod tests {
             resolve_deep_link_url("codebuddy", Some("s2")),
             Some("codebuddy://".to_string())
         );
-        assert_eq!(resolve_deep_link_url("workbuddy_cli", Some("s1")), None);
-        assert_eq!(resolve_deep_link_url("codebuddy_cli", Some("s1")), None);
-
-        // GUI-only peers return None for CLI resume command
-        for gui_kind in ["workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy"] {
-            assert_eq!(
-                build_cli_resume_command_with_bin(gui_kind, None, Some("s1"), None),
-                None
-            );
-        }
+        assert_eq!(
+            resolve_deep_link_url("codebuddy_cli", Some("s1")),
+            Some("codebuddy://".to_string())
+        );
 
         let tmp = std::env::temp_dir().join(format!(
             "flock_buddy_resume_test_{}",
@@ -4366,13 +4264,13 @@ mod tests {
         std::fs::write(&wb_script, b"#!/usr/bin/env node\n").expect("write codebuddy script");
 
         let wb_cmd = build_cli_resume_command_with_bin_and_home(
-            "workbuddy_cli",
+            "workbuddy",
             Some(&wb_electron),
             Some("wb-sid-1"),
             Some(&ws.to_string_lossy()),
             Some(&tmp),
         )
-        .expect("workbuddy_cli command");
+        .expect("workbuddy command");
         assert_eq!(
             wb_cmd,
             format!(
@@ -4382,6 +4280,16 @@ mod tests {
                 wb_electron.to_string_lossy(),
                 wb_script.to_string_lossy(),
             )
+        );
+        assert_eq!(
+            build_cli_resume_command_with_bin_and_home(
+                "workbuddy_cli",
+                Some(&wb_electron),
+                Some("wb-sid-1"),
+                Some(&ws.to_string_lossy()),
+                Some(&tmp),
+            ),
+            Some(wb_cmd)
         );
 
         let wbai_app = tmp.join("WorkBuddy AI.app");
@@ -4400,13 +4308,13 @@ mod tests {
         std::fs::write(&wbai_script, b"#!/usr/bin/env node\n").expect("write ai codebuddy script");
 
         let wbai_cmd = build_cli_resume_command_with_bin_and_home(
-            "workbuddy_ai_cli",
+            "workbuddy_ai",
             Some(&wbai_electron),
             None,
             None,
             Some(&tmp),
         )
-        .expect("workbuddy_ai_cli command");
+        .expect("workbuddy_ai command");
         assert_eq!(
             wbai_cmd,
             format!(
@@ -4426,7 +4334,7 @@ mod tests {
 
         assert_eq!(
             build_cli_resume_command_with_bin_and_home(
-                "codebuddy_cn_cli",
+                "codebuddy_cn",
                 Some(&buddycn_bin),
                 Some("cn-sid"),
                 None,
@@ -4448,7 +4356,7 @@ mod tests {
         );
         assert_eq!(
             build_cli_resume_command_with_bin_and_home(
-                "codebuddy_cli",
+                "codebuddy",
                 Some(&buddy_bin),
                 Some("cb-sid"),
                 Some(&ws.to_string_lossy()),
@@ -4501,74 +4409,149 @@ mod tests {
         let wb_icns = wb_res.join("icon.icns");
         std::fs::write(&wb_icns, b"icns-wb").expect("write icon.icns");
         assert_eq!(resolve_macos_app_icns_path(&wb_app), Some(wb_icns));
+        let wb_electron = wb_app.join("Contents").join("MacOS").join("Electron");
+        std::fs::create_dir_all(wb_electron.parent().unwrap()).expect("create WorkBuddy MacOS");
+        std::fs::write(&wb_electron, b"electron").expect("write Electron");
 
-        // macOS GUI launcher: existing bundle -> `open -a <bundle>`
+        // 1. app_first + WorkBuddy.app -> deep link first, then falls back to `open -a <bundle>`
+        let (target, _, dl_msg, nf_msg) = buddy_macos_spec("workbuddy").unwrap();
         let mut seen_gui: Vec<Vec<String>> = Vec::new();
-        let res_wb = open_gui_macos_with(
-            "WorkBuddy",
-            "WorkBuddy.app",
-            Some("workbuddy://"),
+        let res_wb = open_dual_mode_macos_with(
+            "workbuddy",
+            target,
+            dl_msg,
+            nf_msg,
             std::slice::from_ref(&wb_app),
+            Some(wb_electron.clone()),
+            Some("app_first"),
             Some("sid-1".to_string()),
+            None,
             |args| {
-                seen_gui.push(args.iter().map(|a| a.to_string_lossy().into_owned()).collect());
-                Ok(())
+                let row: Vec<String> =
+                    args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+                let is_dl = row.first().map(|s| s.starts_with("workbuddy://")).unwrap_or(false);
+                seen_gui.push(row);
+                if is_dl {
+                    Err("no handler".to_string())
+                } else {
+                    Ok(())
+                }
             },
+            |_, _, _| unreachable!("should not invoke terminal when app bundle succeeds"),
         )
         .expect("WorkBuddy.app launch should succeed");
         assert_eq!(res_wb.mode, "app_activated");
         assert_eq!(res_wb.target, "WorkBuddy");
         assert_eq!(
             seen_gui,
-            vec![vec!["-a".to_string(), wb_app.to_string_lossy().into_owned()]]
-        );
-
-        // macOS GUI launcher: missing bundle -> tries `-a "WorkBuddy AI"` then `workbuddy-ai://`
-        let missing = tmp.join("Missing.app");
-        let mut seen_scheme: Vec<Vec<String>> = Vec::new();
-        let res_wbai = open_gui_macos_with(
-            "WorkBuddy AI",
-            "WorkBuddy AI.app",
-            Some("workbuddy-ai://"),
-            std::slice::from_ref(&missing),
-            None,
-            |args| {
-                let row: Vec<String> =
-                    args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
-                let ok = row == vec!["workbuddy-ai://".to_string()];
-                seen_scheme.push(row);
-                if ok {
-                    Ok(())
-                } else {
-                    Err("not found".to_string())
-                }
-            },
-        )
-        .expect("workbuddy-ai:// fallback should succeed");
-        assert_eq!(res_wbai.mode, "app_activated");
-        assert_eq!(
-            seen_scheme,
             vec![
-                vec!["-a".to_string(), "WorkBuddy AI".to_string()],
-                vec!["workbuddy-ai://".to_string()],
+                vec!["workbuddy://".to_string()],
+                vec!["-a".to_string(), wb_app.to_string_lossy().into_owned()],
             ]
         );
 
-        // macOS CLI-only launcher: missing CLI -> copied_fallback with command
-        let res_cli_missing = open_cli_only_macos_with(
-            "codebuddy_cn_cli",
-            "CodeBuddy CN CLI",
-            "buddycn CLI was not found; resume command ready to copy.",
+        // 2. cli_only + WorkBuddy.app -> bypasses GUI app and opens Terminal with Electron
+        let res_wb_cli = open_dual_mode_macos_with(
+            "workbuddy",
+            target,
+            dl_msg,
+            nf_msg,
+            std::slice::from_ref(&wb_app),
+            Some(wb_electron.clone()),
+            Some("cli_only"),
+            Some("sid-1".to_string()),
             None,
+            |_| unreachable!("cli_only must not open GUI app"),
+            |bin, sid, _| {
+                Ok(OpenInHarnessResult {
+                    mode: "terminal_session".to_string(),
+                    target: "Terminal".to_string(),
+                    session_id: sid,
+                    command: bin.map(|p| p.to_string_lossy().into_owned()),
+                    message: "ok".to_string(),
+                })
+            },
+        )
+        .expect("cli_only should launch terminal");
+        assert_eq!(res_wb_cli.mode, "terminal_session");
+        assert_eq!(
+            res_wb_cli.command.as_deref(),
+            Some(wb_electron.to_string_lossy().as_ref())
+        );
+
+        // 3. app_first + missing CodeBuddy CN.app + buddycn CLI -> falls back to Terminal
+        let missing = tmp.join("Missing.app");
+        let fake_buddycn = tmp.join("buddycn");
+        std::fs::write(&fake_buddycn, b"#!/bin/sh\n").expect("write fake buddycn");
+        let (cn_target, _, cn_dl_msg, cn_nf_msg) = buddy_macos_spec("codebuddy_cn").unwrap();
+        let res_cn_fallback = open_dual_mode_macos_with(
+            "codebuddy_cn",
+            cn_target,
+            cn_dl_msg,
+            cn_nf_msg,
+            std::slice::from_ref(&missing),
+            Some(fake_buddycn.clone()),
+            Some("app_first"),
             Some("cn-9".to_string()),
             None,
-            |_, _, _| unreachable!("should not invoke terminal when cli_bin is None"),
+            |_| unreachable!("missing app should not call open"),
+            |bin, sid, _| {
+                Ok(OpenInHarnessResult {
+                    mode: "terminal_session".to_string(),
+                    target: "Terminal".to_string(),
+                    session_id: sid,
+                    command: bin.map(|p| p.to_string_lossy().into_owned()),
+                    message: "ok".to_string(),
+                })
+            },
         )
-        .expect("missing cli_bin should return copied_fallback");
+        .expect("missing app should fall back to terminal");
+        assert_eq!(res_cn_fallback.mode, "terminal_session");
+        assert_eq!(
+            res_cn_fallback.command.as_deref(),
+            Some(fake_buddycn.to_string_lossy().as_ref())
+        );
+
+        // 4. app_only + missing CodeBuddy CN.app -> copied_fallback with `buddycn --cli -- -r 'cn-9'`
+        let res_cli_missing = open_dual_mode_macos_with(
+            "codebuddy_cn",
+            cn_target,
+            cn_dl_msg,
+            cn_nf_msg,
+            std::slice::from_ref(&missing),
+            Some(fake_buddycn),
+            Some("app_only"),
+            Some("cn-9".to_string()),
+            None,
+            |_| unreachable!("missing app should not call open"),
+            |_, _, _| unreachable!("app_only must not fall back to terminal"),
+        )
+        .expect("app_only missing app should return copied_fallback");
         assert_eq!(res_cli_missing.mode, "copied_fallback");
         assert_eq!(
             res_cli_missing.command.as_deref(),
             Some("buddycn --cli -- -r 'cn-9'")
+        );
+
+        // 5. missing app and missing CLI -> copied_fallback with command
+        let res_both_missing = open_dual_mode_macos_with(
+            "codebuddy",
+            "CodeBuddy",
+            "Opened session in CodeBuddy.",
+            "CodeBuddy.app and buddy / codebuddy / cbc CLI were not found; resume command ready to copy.",
+            std::slice::from_ref(&missing),
+            None,
+            Some("app_first"),
+            Some("cb-7".to_string()),
+            None,
+            |_| unreachable!("missing app should not call open"),
+            |_, _, _| unreachable!("missing cli should not invoke terminal"),
+        )
+        .expect("missing both should return copied_fallback");
+        assert_eq!(res_both_missing.mode, "copied_fallback");
+        assert_eq!(
+            res_both_missing.command.as_deref(),
+            Some("buddy -r 'cb-7'")
         );
 
         // Windows exe candidates

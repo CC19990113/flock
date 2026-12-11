@@ -5,13 +5,9 @@ export type HarnessKind =
   | "claude"
   | "grok"
   | "workbuddy"
-  | "workbuddy_cli"
   | "workbuddy_ai"
-  | "workbuddy_ai_cli"
   | "codebuddy_cn"
-  | "codebuddy_cn_cli"
   | "codebuddy"
-  | "codebuddy_cli"
   | "remote";
 
 export type PeerEndpoint =
@@ -182,13 +178,9 @@ export type HarnessTarget =
   | "claude"
   | "grok"
   | "workbuddy"
-  | "workbuddy_cli"
   | "workbuddy_ai"
-  | "workbuddy_ai_cli"
   | "codebuddy_cn"
-  | "codebuddy_cn_cli"
-  | "codebuddy"
-  | "codebuddy_cli";
+  | "codebuddy";
 
 export interface HarnessDetection {
   id: string;
@@ -502,13 +494,9 @@ export const ASSET_PEERS = [
   "claude",
   "grok",
   "workbuddy",
-  "workbuddy_cli",
   "workbuddy_ai",
-  "workbuddy_ai_cli",
   "codebuddy_cn",
-  "codebuddy_cn_cli",
   "codebuddy",
-  "codebuddy_cli",
 ] as const;
 
 export type AssetPeerId = (typeof ASSET_PEERS)[number];
