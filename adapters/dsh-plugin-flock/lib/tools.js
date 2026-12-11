@@ -359,6 +359,60 @@ export function createFlockToolDefinitions(options = {}) {
             };
         },
     };
+    const waitInboxTool = {
+        name: 'flock_wait_inbox',
+        description: 'Long-poll wait for replies or new messages in a Flock room (via room_id + optional after_message_id), returning immediately when newer messages arrive or waiting up to timeout_secs (default 55s, max 600s).',
+        parameters: {
+            type: 'object',
+            properties: {
+                room_id: {
+                    type: 'string',
+                    description: 'Flock room ID to long-poll for new messages or replies.',
+                },
+                after_message_id: {
+                    type: 'string',
+                    description: 'Optional message_id watermark from your previous flock_send or flock_wait_inbox call; only messages strictly after this ID are returned.',
+                },
+                peer_id: {
+                    type: 'string',
+                    description: 'Optional local peer filter to exclude your own messages (defaults to "dsh").',
+                },
+                timeout_secs: {
+                    type: 'number',
+                    description: 'Maximum seconds to wait for new messages (default 55, max 600).',
+                },
+            },
+            required: ['room_id'],
+            additionalProperties: false,
+        },
+        output: {
+            schema: {
+                type: 'object',
+                additionalProperties: true,
+            },
+            render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+        },
+        execute: async (args, exec) => {
+            const roomId = readRequiredString(args.room_id, 'room_id');
+            const afterMessageId = readOptionalTrimmedString(args.after_message_id);
+            const excludePeer = readOptionalTrimmedString(args.peer_id) ?? 'dsh';
+            const rawTimeout = typeof args.timeout_secs === 'number' && Number.isFinite(args.timeout_secs)
+                ? Math.floor(args.timeout_secs)
+                : 55;
+            const timeoutSecs = Math.max(1, Math.min(600, rawTimeout));
+            const params = new URLSearchParams();
+            if (afterMessageId !== undefined)
+                params.set('after_message_id', afterMessageId);
+            if (excludePeer !== '')
+                params.set('exclude_peer', excludePeer);
+            params.set('timeout_secs', String(timeoutSecs));
+            const httpTimeoutMs = Math.max(requestTimeoutMs, timeoutSecs * 1000 + 5_000);
+            return await requestJson(fetchImpl, `${httpUrl}/api/v1/rooms/${encodeURIComponent(roomId)}/wait?${params.toString()}`, {
+                method: 'GET',
+                signal: exec.signal,
+            }, authTokenOverride, httpTimeoutMs);
+        },
+    };
     const roomHistoryTool = {
         name: 'flock_room_history',
         description: 'Read recent message history from a Flock room.',
@@ -670,6 +724,7 @@ export function createFlockToolDefinitions(options = {}) {
         rosterTool,
         listSessionsTool,
         sendTool,
+        waitInboxTool,
         roomHistoryTool,
         sessionGraphTool,
         mcpListTool,

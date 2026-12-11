@@ -1,3 +1,6 @@
+use crate::inbox::{
+    DEFAULT_ANTIGRAVITY_WAIT_SECS, DEFAULT_PULL_INBOX_WAIT_SECS, MAX_WAIT_INBOX_SECS,
+};
 use crate::queue::validate_and_enqueue;
 use crate::state::HubState;
 use flock_core::{
@@ -247,10 +250,19 @@ pub struct ReportStatusParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct WaitInboxParams {
-    /// Optional Antigravity conversation/session ID to listen on. If omitted, uses the latest active Antigravity session.
+    /// Optional Antigravity conversation/session ID to listen on (Antigravity native background wakeup).
     #[serde(default)]
     pub session_id: Option<String>,
-    /// Maximum seconds to wait for incoming messages (default 300, max 600).
+    /// Optional Flock room ID to long-poll for new replies from other peers (supported for ALL peers, including WorkBuddy, WorkBuddy AI, CodeBuddy, Codex, Claude, Grok, and DSH).
+    #[serde(default)]
+    pub room_id: Option<String>,
+    /// Optional message ID anchor (typically the `message_id` returned by `flock_send`) so fast replies arriving before `flock_wait_inbox` starts are never missed.
+    #[serde(default)]
+    pub after_message_id: Option<String>,
+    /// Optional caller peer ID (defaults to `?peer=` query or `x-flock-peer` header). Used to exclude self-messages in room waits or listen on a peer's pull-inbox.
+    #[serde(default)]
+    pub peer_id: Option<String>,
+    /// Maximum seconds to wait for incoming messages (default 300 for Antigravity native mode, 55 for room/pull-inbox mode; max 600).
     #[serde(default)]
     pub timeout_secs: Option<u64>,
 }
@@ -286,7 +298,7 @@ pub struct McpCallParams {
 
 #[tool_router]
 impl FlockMcpServer {
-    #[tool(description = "List all registered Flock peers, their online status, capabilities, permissions, and global pause state.")]
+    #[tool(description = "List all registered Flock peers, their online status, capabilities, inbound delivery mode (push_gui, push_cli, or pull_inbox), permissions, and global pause state.")]
     pub async fn flock_roster(&self) -> Result<CallToolResult, ErrorData> {
         let peers = self
             .state
@@ -532,11 +544,76 @@ impl FlockMcpServer {
         json_result(res)
     }
 
-    #[tool(description = "Long-poll wait for incoming Flock messages addressed to an Antigravity conversation/session (designed for background MCP wakeup). Returns delivered messages with room_id, message_id, from_peer, from_session, and content.")]
+    #[tool(description = "Long-poll wait for incoming Flock messages. Supports ALL peers: pass `room_id` (+ optional `after_message_id` from `flock_send`) to wait for replies in any room (default 55s timeout for non-Antigravity MCP clients), omit `room_id` on Antigravity for native session background wakeup (default 300s), or omit `room_id` on other peers to listen on that peer's pull-inbox.")]
     pub async fn flock_wait_inbox(
         &self,
+        ctx: RequestContext<RoleServer>,
         Parameters(params): Parameters<WaitInboxParams>,
     ) -> Result<CallToolResult, ErrorData> {
+        let caller_peer = params
+            .peer_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| caller_peer_from_ctx(&ctx));
+
+        if let Some(room_id) = params
+            .room_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let default_secs = if caller_peer.as_deref() == Some("antigravity") {
+                DEFAULT_ANTIGRAVITY_WAIT_SECS
+            } else {
+                DEFAULT_PULL_INBOX_WAIT_SECS
+            };
+            let timeout_secs = params
+                .timeout_secs
+                .unwrap_or(default_secs)
+                .clamp(1, MAX_WAIT_INBOX_SECS);
+            let res = self
+                .state
+                .hub_inbox
+                .wait_room_messages(
+                    &self.state.store,
+                    room_id,
+                    caller_peer.as_deref(),
+                    params.after_message_id.as_deref(),
+                    timeout_secs,
+                )
+                .await
+                .map_err(map_flock_err)?;
+            let messages = format_wait_messages(&res.messages);
+            return json_result(json!({
+                "room_id": res.room_id,
+                "peer_id": res.peer_id,
+                "timed_out": res.timed_out,
+                "messages": messages,
+            }));
+        }
+
+        if let Some(ref peer) = caller_peer
+            && peer != "antigravity"
+        {
+            let timeout_secs = params
+                .timeout_secs
+                .unwrap_or(DEFAULT_PULL_INBOX_WAIT_SECS)
+                .clamp(1, MAX_WAIT_INBOX_SECS);
+            let res = self
+                .state
+                .hub_inbox
+                .wait_peer_inbox(peer, timeout_secs)
+                .await;
+            let messages = format_wait_messages(&res.messages);
+            return json_result(json!({
+                "peer_id": res.peer_id,
+                "timed_out": res.timed_out,
+                "messages": messages,
+            }));
+        }
+
         let adapter = self.state.antigravity_adapter();
         let session_id = match params
             .session_id
@@ -549,12 +626,15 @@ impl FlockMcpServer {
                 .await
                 .ok_or_else(|| {
                     ErrorData::invalid_params(
-                        "session_id was omitted and no active Antigravity session is registered yet; pass session_id explicitly or wait for SessionStart hook",
+                        "session_id was omitted and no active Antigravity session is registered yet; pass session_id explicitly or pass room_id for room waiting",
                         None,
                     )
                 })?,
         };
-        let timeout_secs = params.timeout_secs.unwrap_or(300).clamp(1, 600);
+        let timeout_secs = params
+            .timeout_secs
+            .unwrap_or(DEFAULT_ANTIGRAVITY_WAIT_SECS)
+            .clamp(1, MAX_WAIT_INBOX_SECS);
         let resp = adapter
             .wait_inbox(&session_id, timeout_secs)
             .await
@@ -640,9 +720,26 @@ impl FlockMcpServer {
 
 #[tool_handler(
     name = "flock",
-    instructions = "Flock multi-harness communication hub & unified MCP gateway. Use flock_roster, flock_list_sessions, flock_send, flock_room_history, flock_report_status, flock_wait_inbox, and flock_sessiongraph for multi-agent collaboration, and flock_mcp_list / flock_mcp_schema / flock_mcp_call to discover and call managed MCP tools."
+    instructions = "Flock multi-harness communication hub & unified MCP gateway. Use flock_roster (check inbound_mode: push_gui | push_cli | pull_inbox), flock_list_sessions, flock_send, flock_wait_inbox (supports Antigravity session_id or any peer via room_id + after_message_id), flock_room_history, flock_report_status, and flock_sessiongraph for multi-agent collaboration, and flock_mcp_list / flock_mcp_schema / flock_mcp_call to discover and call managed MCP tools."
 )]
 impl rmcp::ServerHandler for FlockMcpServer {}
+
+fn format_wait_messages(messages: &[flock_core::ChatMessage]) -> Vec<Value> {
+    messages
+        .iter()
+        .map(|m| {
+            json!({
+                "room_id": m.room_id,
+                "message_id": m.id,
+                "from_peer": m.from_peer,
+                "from_session": m.from_session,
+                "content": m.content,
+                "reply_to": m.reply_to,
+                "created_at": m.created_at,
+            })
+        })
+        .collect()
+}
 
 async fn resolve_latest_antigravity_session(
     state: &HubState,

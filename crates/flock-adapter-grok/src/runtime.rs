@@ -395,6 +395,7 @@ impl HarnessRuntimeAdapter for GrokRuntimeAdapter {
             supports_live_stream: true,
             supports_hooks: false,
             supports_native_wait_inbox: false,
+            supports_pull_inbox: true,
         }
     }
 
@@ -403,6 +404,11 @@ impl HarnessRuntimeAdapter for GrokRuntimeAdapter {
             return false;
         }
         self.resolve_grok_binary().is_some()
+    }
+
+    async fn can_push_inbound(&self, _peer: &PeerProfile) -> bool {
+        // Grok Build / Cursor CLI supports headless inbound CLI dispatch.
+        true
     }
 
     async fn list_sessions(

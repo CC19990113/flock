@@ -11,7 +11,7 @@
 //!      WorkBuddy's `McpTrustStore` (`UserMcpProvider`) via `verify_json_zero_interference`,
 //!      leaving all other user-approved custom MCP entries untouched.
 //!   3. `~/.workbuddy/settings.json` (Domestic) or `~/.workbuddy-ai/settings.json` (International):
-//!      appends/strips ONLY the 9 `mcp__flock__*` strings inside `permissions.allow` via
+//!      appends/strips ONLY the 10 `mcp__flock__*` strings inside `permissions.allow` via
 //!      `build_patched_json_allowlist_bytes`, `build_unpatched_json_allowlist_bytes`, and
 //!      `verify_json_allowlist_zero_interference`, leaving `sandbox`, `claw`, `enabledPlugins`,
 //!      `skillOverrides`, `pluginConfigs`, and existing user keys untouched.
@@ -45,12 +45,13 @@ const WORKBUDDY_MCP_SERVER_NAME: &str = "flock";
 const WORKBUDDY_MCP_KEY_PATH: [&str; 2] = ["mcpServers", "flock"];
 const WORKBUDDY_PERMISSIONS_ARRAY_PATH: [&str; 2] = ["permissions", "allow"];
 
-/// Canonical 9 Flock MCP tool permission entries registered in WorkBuddy's `settings.json`.
+/// Canonical 10 Flock MCP tool permission entries registered in WorkBuddy's `settings.json`.
 pub const WORKBUDDY_FLOCK_MCP_PERMISSION_ENTRIES: &[&str] = &[
     "mcp__flock__flock_roster",
     "mcp__flock__flock_list_sessions",
     "mcp__flock__flock_sessiongraph",
     "mcp__flock__flock_send",
+    "mcp__flock__flock_wait_inbox",
     "mcp__flock__flock_room_history",
     "mcp__flock__flock_report_status",
     "mcp__flock__flock_mcp_list",
@@ -358,7 +359,7 @@ impl HarnessInstallerAdapter for WorkBuddyInstallerAdapter {
                 backup_path: None,
                 needs_restart,
                 message: format!(
-                    "Dry-run: would register mcpServers.flock in {}, trust it in {}, and pre-authorize 9 mcp__flock__* tools in {}",
+                    "Dry-run: would register mcpServers.flock in {}, trust it in {}, and pre-authorize 10 mcp__flock__* tools in {}",
                     mcp_json_path.display(),
                     approvals_path.display(),
                     settings_path.display()
@@ -454,7 +455,7 @@ impl HarnessInstallerAdapter for WorkBuddyInstallerAdapter {
             backup_path: first_backup,
             needs_restart,
             message: format!(
-                "Configured & trusted {} MCP in {} + {}, and pre-authorized 9 mcp__flock__* tools in {} (restart {} if currently open so McpTrustStore reloads mcp-approvals.json; sandbox/claw/plugins/skills untouched).",
+                "Configured & trusted {} MCP in {} + {}, and pre-authorized 10 mcp__flock__* tools in {} (restart {} if currently open so McpTrustStore reloads mcp-approvals.json; sandbox/claw/plugins/skills untouched).",
                 variant.display_name(),
                 mcp_json_path.display(),
                 approvals_path.display(),
@@ -916,7 +917,7 @@ fn check_workbuddy_settings_doctor(
 
     let message = if ok {
         format!(
-            "permissions.allow pre-authorized (all 9 mcp__flock__* tools; sandbox/claw/plugins untouched) in {}",
+            "permissions.allow pre-authorized (all 10 mcp__flock__* tools; sandbox/claw/plugins untouched) in {}",
             path.display()
         )
     } else if !zi_ok {
@@ -926,7 +927,7 @@ fn check_workbuddy_settings_doctor(
         )
     } else {
         format!(
-            "permissions_drift=true (missing one or more of 9 mcp__flock__* entries) in {} (run `flock apply {peer_id}`)",
+            "permissions_drift=true (missing one or more of 10 mcp__flock__* entries) in {} (run `flock apply {peer_id}`)",
             path.display()
         )
     };

@@ -22,8 +22,8 @@ use tokio::sync::broadcast;
 /// Default headless WorkBuddy CLI execution timeout (5 minutes).
 pub const DEFAULT_WORKBUDDY_CLI_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Canonical 9 Flock MCP tools allowed during headless WorkBuddy CLI runs.
-pub const WORKBUDDY_FLOCK_MCP_ALLOWED_TOOLS: &str = "mcp__flock__flock_roster,mcp__flock__flock_list_sessions,mcp__flock__flock_sessiongraph,mcp__flock__flock_send,mcp__flock__flock_room_history,mcp__flock__flock_report_status,mcp__flock__flock_mcp_list,mcp__flock__flock_mcp_schema,mcp__flock__flock_mcp_call";
+/// Canonical 10 Flock MCP tools allowed during headless WorkBuddy CLI runs.
+pub const WORKBUDDY_FLOCK_MCP_ALLOWED_TOOLS: &str = "mcp__flock__flock_roster,mcp__flock__flock_list_sessions,mcp__flock__flock_sessiongraph,mcp__flock__flock_send,mcp__flock__flock_wait_inbox,mcp__flock__flock_room_history,mcp__flock__flock_report_status,mcp__flock__flock_mcp_list,mcp__flock__flock_mcp_schema,mcp__flock__flock_mcp_call";
 
 /// Safe read-only built-in tools additionally allowed in headless WorkBuddy CLI runs.
 pub const WORKBUDDY_READONLY_BUILTIN_TOOLS: &str = "Read,Glob,Grep";
@@ -91,7 +91,7 @@ pub fn build_workbuddy_env(
 
 /// Builds argv for headless WorkBuddy CLI:
 /// `-p --output-format stream-json --verbose --include-partial-messages [--resume <sid>]
-/// [--add-dir <cwd>] --allowedTools <9 mcp__flock__* + Read,Glob,Grep> -- <prompt>`.
+/// [--add-dir <cwd>] --allowedTools <10 mcp__flock__* + Read,Glob,Grep> -- <prompt>`.
 ///
 /// NOTE: WorkBuddy's CLI defines `--allowedTools <tools...>` and `--add-dir <directories...>`
 /// as variadic Commander.js options, so `--` is ALWAYS emitted before `<prompt>` to prevent

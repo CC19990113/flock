@@ -5,7 +5,7 @@
 //! - NEVER passes `--model`, `--agent`, `--agent-mode`, `--api-key`, `--settings`,
 //!   `--permission-mode`, `-y`, `--dangerously-skip-permissions`, or API key env vars.
 //! - Uses `buddycn --cli -- -p --output-format stream-json [-r <session_id>] [--add-dir <cwd>]
-//!   [--allowedTools <9 mcp__flock__* + Read,Glob,Grep>] [--mcp-config <temp_peer_mcp.json>] <prompt>`
+//!   [--allowedTools <10 mcp__flock__* + Read,Glob,Grep>] [--mcp-config <temp_peer_mcp.json>] <prompt>`
 //!   (or direct `-p ...` without `--cli --` for standalone `codebuddy` / `cbc` CLIs).
 //! - For IDE wrapper CLIs (`CodeBuddyCliCapability::IdeWrapperWithCliFlag`, e.g. `buddycn --cli`),
 //!   omits `--mcp-config <temp_peer_mcp.json>` whenever shared `~/.codebuddy/mcp.json` already has an
@@ -38,7 +38,7 @@ use tokio::sync::broadcast;
 pub const DEFAULT_CODEBUDDY_CLI_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Comma-separated Flock MCP tools allowed during headless CodeBuddy CLI runs.
-pub const CODEBUDDY_FLOCK_MCP_ALLOWED_TOOLS: &str = "mcp__flock__flock_roster,mcp__flock__flock_list_sessions,mcp__flock__flock_sessiongraph,mcp__flock__flock_send,mcp__flock__flock_room_history,mcp__flock__flock_report_status,mcp__flock__flock_mcp_list,mcp__flock__flock_mcp_schema,mcp__flock__flock_mcp_call";
+pub const CODEBUDDY_FLOCK_MCP_ALLOWED_TOOLS: &str = "mcp__flock__flock_roster,mcp__flock__flock_list_sessions,mcp__flock__flock_sessiongraph,mcp__flock__flock_send,mcp__flock__flock_wait_inbox,mcp__flock__flock_room_history,mcp__flock__flock_report_status,mcp__flock__flock_mcp_list,mcp__flock__flock_mcp_schema,mcp__flock__flock_mcp_call";
 
 /// Safe read-only built-in tools additionally allowed in headless CodeBuddy CLI runs.
 pub const CODEBUDDY_READONLY_BUILTIN_TOOLS: &str = "Read,Glob,Grep";

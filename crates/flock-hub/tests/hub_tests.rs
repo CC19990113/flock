@@ -5285,3 +5285,325 @@ async fn test_workbuddy_and_codebuddy_work_records_and_session_enrichment() {
         );
     }
 }
+
+#[tokio::test]
+async fn test_mcp_flock_wait_inbox_room_long_poll_and_fast_reply_no_race() {
+    let (addr, state, _dir) = start_test_hub().await;
+    let http = reqwest::Client::new();
+    let mcp_url = format!("http://{addr}/mcp?peer=workbuddy_ai");
+
+    // 1. Initialize MCP session as workbuddy_ai
+    let init_resp = http
+        .post(&mcp_url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "wbai-test", "version": "0.2.0" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(init_resp.status().is_success());
+    let mcp_session = init_resp
+        .headers()
+        .get("mcp-session-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    http.post(&mcp_url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Mcp-Session-Id", &mcp_session)
+        .json(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
+        .send()
+        .await
+        .unwrap();
+
+    // 2. workbuddy_ai sends outbound message into a room (targeting dsh)
+    let room_id = "room-universal-wait-1";
+    let sent1: SendMessageResponse = http
+        .post(format!("http://{addr}/api/v1/messages"))
+        .json(&SendMessageRequest {
+            from_peer: Some("workbuddy_ai".to_string()),
+            from_session: Some("wbai-gui-1".to_string()),
+            room_id: Some(room_id.to_string()),
+            targets: vec![TargetRoute {
+                peer_id: "dsh".to_string(),
+                session_strategy: SessionStrategy::Auto,
+            }],
+            content: "Hello DSH, please reply!".to_string(),
+            reply_to: None,
+            room_title: Some("Universal Wait Test".to_string()),
+            attachments: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // 3. Fast-reply race: DSH replies BEFORE workbuddy_ai calls flock_wait_inbox!
+    let fast_reply_id = "msg-dsh-fast-reply-1";
+    state
+        .store
+        .insert_message(&ChatMessage {
+            id: fast_reply_id.to_string(),
+            room_id: room_id.to_string(),
+            from_peer: "dsh".to_string(),
+            from_session: Some("dsh-sess-1".to_string()),
+            content: "Fast reply before wait".to_string(),
+            reply_to: Some(sent1.message_id.clone()),
+            hop_count: 1,
+            attachments: Vec::new(),
+            created_at: now_unix_ms() + 10,
+        })
+        .unwrap();
+    state.hub_inbox().notify_room(room_id).await;
+
+    let fast_resp = parse_mcp_json_or_sse(
+        http.post(&mcp_url)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json, text/event-stream")
+            .header("Mcp-Session-Id", &mcp_session)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "flock_wait_inbox",
+                    "arguments": {
+                        "room_id": room_id,
+                        "after_message_id": sent1.message_id,
+                        "timeout_secs": 5
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let fast_payload: Value = serde_json::from_str(
+        fast_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(fast_payload["room_id"], room_id);
+    assert_eq!(fast_payload["timed_out"], false);
+    let fast_msgs = fast_payload["messages"].as_array().unwrap();
+    assert_eq!(fast_msgs.len(), 1, "expected only messages strictly after after_message_id");
+    assert_eq!(fast_msgs[0]["message_id"], fast_reply_id);
+    assert_eq!(fast_msgs[0]["content"], "Fast reply before wait");
+
+    // 4. Blocking long-poll: wait after fast_reply_id, then trigger a delayed reply via HTTP /wait & MCP
+    let wait_http = http.clone();
+    let wait_url = mcp_url.clone();
+    let wait_sid = mcp_session.clone();
+    let wait_task = tokio::spawn(async move {
+        let resp = wait_http
+            .post(&wait_url)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json, text/event-stream")
+            .header("Mcp-Session-Id", &wait_sid)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "flock_wait_inbox",
+                    "arguments": {
+                        "room_id": room_id,
+                        "after_message_id": fast_reply_id,
+                        "timeout_secs": 5
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        parse_mcp_json_or_sse(resp).await
+    });
+
+    for _ in 0..40 {
+        if state.hub_inbox().has_room_waiter(room_id) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(state.hub_inbox().has_room_waiter(room_id));
+
+    let delayed_reply_id = "msg-dsh-delayed-reply-2";
+    state
+        .store
+        .insert_message(&ChatMessage {
+            id: delayed_reply_id.to_string(),
+            room_id: room_id.to_string(),
+            from_peer: "claude".to_string(),
+            from_session: Some("claude-1".to_string()),
+            content: "Delayed wake reply!".to_string(),
+            reply_to: Some(fast_reply_id.to_string()),
+            hop_count: 2,
+            attachments: Vec::new(),
+            created_at: now_unix_ms() + 20,
+        })
+        .unwrap();
+    state.hub_inbox().notify_room(room_id).await;
+
+    let blocked_resp = wait_task.await.unwrap();
+    let blocked_payload: Value = serde_json::from_str(
+        blocked_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(blocked_payload["timed_out"], false);
+    let blocked_msgs = blocked_payload["messages"].as_array().unwrap();
+    assert_eq!(blocked_msgs.len(), 1);
+    assert_eq!(blocked_msgs[0]["message_id"], delayed_reply_id);
+    assert_eq!(blocked_msgs[0]["from_peer"], "claude");
+
+    // 5. REST GET /api/v1/rooms/:id/wait works identically for DSH/CLI callers
+    let rest_wait: Value = http
+        .get(format!(
+            "http://{addr}/api/v1/rooms/{room_id}/wait?after_message_id={fast_reply_id}&exclude_peer=workbuddy_ai&timeout_secs=2"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rest_wait["timed_out"], false);
+    assert_eq!(rest_wait["messages"][0]["message_id"], delayed_reply_id);
+}
+
+#[tokio::test]
+async fn test_pull_inbox_peer_delivery_skips_failing_cli_and_wakes_waiter() {
+    let (addr, state, _dir) = start_test_hub().await;
+    let http = reqwest::Client::new();
+
+    // Force workbuddy_ai into AppOnly so can_push_inbound is deterministically false (PullInbox mode)
+    let mut wbai = state.store.get_peer("workbuddy_ai").unwrap().unwrap();
+    wbai.permissions.dispatch_preference = flock_core::DispatchPreference::AppOnly;
+    wbai.permissions.debounce_ms = 20;
+    state.store.upsert_peer(&wbai).unwrap();
+
+    // Verify /api/v1/status reports inbound_mode = "pull_inbox", can_push_inbound = false, supports_pull_inbox = true
+    let status: Value = http
+        .get(format!("http://{addr}/api/v1/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let wbai_summary = status["peers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "workbuddy_ai")
+        .unwrap()
+        .clone();
+    assert_eq!(wbai_summary["inbound_mode"], "pull_inbox");
+    assert_eq!(wbai_summary["can_push_inbound"], false);
+    assert_eq!(wbai_summary["supports_pull_inbox"], true);
+
+    // Connect workbuddy_ai MCP and wait on room_id after its outbound post
+    let room_id = "room-pull-inbox-1";
+    let sent_out: SendMessageResponse = http
+        .post(format!("http://{addr}/api/v1/messages"))
+        .json(&SendMessageRequest {
+            from_peer: Some("workbuddy_ai".to_string()),
+            from_session: Some("wbai-gui-session".to_string()),
+            room_id: Some(room_id.to_string()),
+            targets: vec![TargetRoute {
+                peer_id: "dsh".to_string(),
+                session_strategy: SessionStrategy::Auto,
+            }],
+            content: "Question from WorkBuddy AI GUI".to_string(),
+            reply_to: None,
+            room_title: Some("Pull Inbox Delivery".to_string()),
+            attachments: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Now DSH replies to workbuddy_ai -> must mark Delivered immediately via PullInbox (zero failed CLI retries)
+    let reply_res: SendMessageResponse = http
+        .post(format!("http://{addr}/api/v1/messages"))
+        .json(&SendMessageRequest {
+            from_peer: Some("dsh".to_string()),
+            from_session: Some("dsh-1".to_string()),
+            room_id: Some(room_id.to_string()),
+            targets: vec![TargetRoute {
+                peer_id: "workbuddy_ai".to_string(),
+                session_strategy: SessionStrategy::Auto,
+            }],
+            content: "Answer ready in Pull-Inbox!".to_string(),
+            reply_to: Some(sent_out.message_id.clone()),
+            room_title: None,
+            attachments: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    assert_eq!(reply_res.deliveries.len(), 1);
+    assert_eq!(reply_res.deliveries[0].target_peer, "workbuddy_ai");
+    assert_eq!(
+        reply_res.deliveries[0].status,
+        DeliveryStatus::Delivered,
+        "Pull-Inbox target must be marked Delivered immediately without failing CLI spawn"
+    );
+
+    // Wait via /api/v1/rooms/:id/wait retrieves the Pull-Inbox reply cleanly
+    let polled: Value = http
+        .get(format!(
+            "http://{addr}/api/v1/rooms/{room_id}/wait?after_message_id={}&exclude_peer=workbuddy_ai&timeout_secs=3",
+            sent_out.message_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(polled["timed_out"], false);
+    let msgs = polled["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0]["message_id"], reply_res.message_id);
+    assert_eq!(msgs[0]["content"], "Answer ready in Pull-Inbox!");
+
+    // Wait briefly and ensure queue worker did not turn it into Failed
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let stored: Vec<DeliveryRecord> = state
+        .store
+        .list_deliveries(None, 20)
+        .unwrap()
+        .into_iter()
+        .filter(|d| d.room_id == room_id && d.target_peer == "workbuddy_ai")
+        .collect();
+    assert!(!stored.is_empty());
+    assert!(
+        stored.iter().all(|d| d.status == DeliveryStatus::Delivered),
+        "no failed CLI deliveries expected for pull_inbox peer: {stored:?}"
+    );
+}

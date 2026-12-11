@@ -475,7 +475,7 @@ fn installer_preserves_env_theme_model_plugins_detects_drift_and_rolls_back_all_
     assert_eq!(desk_args[1], "--peer");
     assert_eq!(desk_args[2], "claude");
 
-    // Verify ~/.claude/settings.json: 9 mcp__flock__* tools added; DeepSeek env, theme, model, enabledPlugins untouched!
+    // Verify ~/.claude/settings.json: 10 mcp__flock__* tools added; DeepSeek env, theme, model, enabledPlugins untouched!
     let set_val: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
     assert_eq!(

@@ -1844,3 +1844,47 @@ fn installer_migrates_legacy_4_peer_stash_on_rollback() {
     assert!(!sb.layout.mcp_json_path().exists());
     assert_eq!(fs::read(sb.layout.settings_path()).unwrap(), orig_settings);
 }
+
+#[tokio::test]
+async fn runtime_can_push_inbound_legacy_wrapper_vs_headless_cli() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sb = Sandbox::new();
+    let legacy_bin = sb.home.join("bin/codebuddy-legacy");
+    fs::create_dir_all(legacy_bin.parent().unwrap()).unwrap();
+    fs::write(
+        &legacy_bin,
+        "#!/bin/sh\necho 'CodeBuddy Desktop Launcher (legacy, no --cli or -p)'\nexit 0\n",
+    )
+    .unwrap();
+    fs::set_permissions(&legacy_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let rt_legacy = CodeBuddyRuntimeAdapter::international()
+        .with_layout(sb.layout.clone())
+        .with_flock_home(&sb.flock_home)
+        .with_binary_override(Some(legacy_bin), false);
+    assert!(rt_legacy.capabilities().supports_pull_inbox);
+
+    let app_first = peer_profile(CodeBuddyVariant::International, DispatchPreference::AppFirst);
+    assert!(
+        !rt_legacy.can_push_inbound(&app_first).await,
+        "legacy wrapper without --cli/-p must report can_push_inbound=false (Pull-Inbox)"
+    );
+    let app_only = peer_profile(CodeBuddyVariant::International, DispatchPreference::AppOnly);
+    assert!(!rt_legacy.can_push_inbound(&app_only).await);
+
+    let headless_bin = sb.home.join("bin/buddycn-headless");
+    fs::write(
+        &headless_bin,
+        "#!/bin/sh\nif [ \"$1\" = \"--help\" ]; then\n  echo \"Usage: buddycn --cli -- [options]\"\n  echo \"  -p, --print\"\n  exit 0\nfi\nexit 0\n",
+    )
+    .unwrap();
+    fs::set_permissions(&headless_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let rt_headless = CodeBuddyRuntimeAdapter::cn()
+        .with_layout(sb.layout.clone())
+        .with_flock_home(&sb.flock_home)
+        .with_binary_override(Some(headless_bin), false);
+    let cn_app_first = peer_profile(CodeBuddyVariant::Cn, DispatchPreference::AppFirst);
+    assert!(rt_headless.can_push_inbound(&cn_app_first).await);
+}

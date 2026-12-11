@@ -6,7 +6,7 @@
 //!   `~/.codebuddy/`:
 //!   1. `~/.codebuddy/mcp.json` (`mcpServers.flock`): Streamable HTTP MCP config mutated via
 //!      `build_patched_json_bytes` + `verify_json_zero_interference`.
-//!   2. `~/.codebuddy/settings.json` (`permissions.allow`): Appends ONLY the 9 `mcp__flock__*`
+//!   2. `~/.codebuddy/settings.json` (`permissions.allow`): Appends ONLY the 10 `mcp__flock__*`
 //!      tool strings via `build_patched_json_allowlist_bytes` +
 //!      `verify_json_allowlist_zero_interference`. NEVER touches `env`, `language`,
 //!      `enabledPlugins`, `enableModelOptimization`, `http.proxySupport`, or user permissions.
@@ -45,13 +45,14 @@ const CODEBUDDY_SHARED_STASH_KEY: &str = "codebuddy";
 const CODEBUDDY_MCP_KEY_PATH: [&str; 2] = ["mcpServers", "flock"];
 const CODEBUDDY_PERMISSIONS_ARRAY_PATH: [&str; 2] = ["permissions", "allow"];
 
-/// Canonical 9 Flock MCP tool permission entries registered in `~/.codebuddy/settings.json`
+/// Canonical 10 Flock MCP tool permission entries registered in `~/.codebuddy/settings.json`
 /// (`permissions.allow`).
 pub const CODEBUDDY_FLOCK_MCP_PERMISSION_ENTRIES: &[&str] = &[
     "mcp__flock__flock_roster",
     "mcp__flock__flock_list_sessions",
     "mcp__flock__flock_sessiongraph",
     "mcp__flock__flock_send",
+    "mcp__flock__flock_wait_inbox",
     "mcp__flock__flock_room_history",
     "mcp__flock__flock_report_status",
     "mcp__flock__flock_mcp_list",
@@ -319,7 +320,7 @@ impl HarnessInstallerAdapter for CodeBuddyInstallerAdapter {
                 backup_path: None,
                 needs_restart: false,
                 message: format!(
-                    "Dry-run: would configure mcpServers.flock in {} and pre-authorize 9 mcp__flock__* tools in {} for {}",
+                    "Dry-run: would configure mcpServers.flock in {} and pre-authorize 10 mcp__flock__* tools in {} for {}",
                     mcp_json_path.display(),
                     settings_path.display(),
                     self.variant.display_name()
@@ -405,7 +406,7 @@ impl HarnessInstallerAdapter for CodeBuddyInstallerAdapter {
             backup_path: first_backup,
             needs_restart: false,
             message: format!(
-                "Configured {} MCP in {} and pre-authorized 9 mcp__flock__* tools in {} (env/language/plugins untouched).",
+                "Configured {} MCP in {} and pre-authorized 10 mcp__flock__* tools in {} (env/language/plugins untouched).",
                 self.variant.display_name(),
                 mcp_json_path.display(),
                 settings_path.display()
@@ -1049,7 +1050,7 @@ fn check_codebuddy_settings_doctor(
 
     let msg = if ok {
         format!(
-            "permissions_allowed=true (all 9 mcp__flock__* tools pre-authorized, env/language/plugins untouched) in {}",
+            "permissions_allowed=true (all 10 mcp__flock__* tools pre-authorized, env/language/plugins untouched) in {}",
             path.display()
         )
     } else if !zi_ok {
@@ -1059,7 +1060,7 @@ fn check_codebuddy_settings_doctor(
         )
     } else {
         format!(
-            "permissions_drift=true (missing one or more of 9 mcp__flock__* entries) in {} (run `flock apply {peer_id}`)",
+            "permissions_drift=true (missing one or more of 10 mcp__flock__* entries) in {} (run `flock apply {peer_id}`)",
             path.display()
         )
     };

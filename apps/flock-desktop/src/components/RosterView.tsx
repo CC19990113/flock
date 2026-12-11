@@ -295,9 +295,24 @@ export const RosterView: React.FC<RosterViewProps> = ({
                     <span className={`dot ${peer.online ? "green" : "gray"}`} />
                     {peer.display_name}
                   </span>
-                  <span className={`pill ${meta.tone}`}>
-                    {getHarnessShortLabel(t, peer.harness_kind)}
-                  </span>
+                  <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                    {peer.inbound_mode === "pull_inbox" && (
+                      <span
+                        className="pill"
+                        style={{
+                          fontSize: 10,
+                          padding: "1px 6px",
+                          background: "rgba(245, 158, 11, 0.14)",
+                          color: "#d97706",
+                        }}
+                      >
+                        Pull-Inbox
+                      </span>
+                    )}
+                    <span className={`pill ${meta.tone}`}>
+                      {getHarnessShortLabel(t, peer.harness_kind)}
+                    </span>
+                  </div>
                 </div>
                 <div className="list-row-sub">
                   <span className="mono">@{peer.id}</span>

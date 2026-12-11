@@ -64,3 +64,16 @@ fn flock_wait_inbox_rejects_non_antigravity_peer() {
         "expected helpful error message, got stderr: {stderr}"
     );
 }
+
+#[test]
+fn flock_wait_inbox_help_exposes_room_and_after_flags() {
+    let bin = env!("CARGO_BIN_EXE_flock");
+    let output = Command::new(bin)
+        .args(["wait-inbox", "--help"])
+        .output()
+        .expect("run flock wait-inbox --help");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("--room"), "expected --room in help: {stdout}");
+    assert!(stdout.contains("--after"), "expected --after in help: {stdout}");
+}

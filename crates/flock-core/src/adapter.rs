@@ -31,6 +31,19 @@ pub trait WsAdapterTransport: Send + Sync {
     async fn send_message(&self, peer_id: &str, msg: WsAdapterMessage) -> Result<()>;
 }
 
+/// Effective inbound delivery transport advertised for a peer in `flock_roster`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InboundMode {
+    /// Delivered directly into a live GUI session via hooks or WebSocket RPC (e.g. Antigravity / DSH).
+    PushGui,
+    /// Delivered by invoking a local CLI session sharing the peer's config dir (e.g. Claude / Codex / Grok / CodeBuddy CN).
+    #[default]
+    PushCli,
+    /// Outbound-capable GUI peer without usable CLI/hook push; receives replies via `flock_wait_inbox` / `flock_room_history`.
+    PullInbox,
+}
+
 /// Declarative runtime capability flags exposed by a [`HarnessRuntimeAdapter`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct AdapterCapabilities {
@@ -39,6 +52,8 @@ pub struct AdapterCapabilities {
     pub supports_live_stream: bool,
     pub supports_hooks: bool,
     pub supports_native_wait_inbox: bool,
+    #[serde(default)]
+    pub supports_pull_inbox: bool,
 }
 
 /// Context passed when asking an adapter to resolve an `Auto` session target.
@@ -90,6 +105,12 @@ pub trait HarnessRuntimeAdapter: Send + Sync {
 
     /// Returns `true` when the peer is currently reachable (GUI live, CLI binary ready, etc.).
     async fn is_online(&self, peer: &PeerProfile) -> bool;
+
+    /// Returns `true` when `dispatch()` can actively push inbound turns right now
+    /// (returns `false` for outbound-capable GUI peers lacking usable CLI or GUI push hooks).
+    async fn can_push_inbound(&self, _peer: &PeerProfile) -> bool {
+        true
+    }
 
     /// Lists known sessions for `peer`, filtered according to `filter`.
     async fn list_sessions(
@@ -145,6 +166,7 @@ mod tests {
             supports_live_stream: true,
             supports_hooks: true,
             supports_native_wait_inbox: true,
+            supports_pull_inbox: true,
         };
         let encoded = serde_json::to_string(&caps).unwrap();
         let decoded: AdapterCapabilities = serde_json::from_str(&encoded).unwrap();

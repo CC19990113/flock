@@ -177,6 +177,62 @@ pub async fn get_room_messages(
     })))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct RoomWaitQuery {
+    #[serde(default)]
+    pub after_message_id: Option<String>,
+    #[serde(default)]
+    pub exclude_peer: Option<String>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+pub async fn wait_room_messages(
+    Path(id): Path<String>,
+    Query(query): Query<RoomWaitQuery>,
+    State(state): State<Arc<HubState>>,
+) -> ApiResult<Value> {
+    let timeout_secs = query
+        .timeout_secs
+        .unwrap_or(crate::inbox::DEFAULT_PULL_INBOX_WAIT_SECS)
+        .clamp(1, crate::inbox::MAX_WAIT_INBOX_SECS);
+    let exclude = query
+        .exclude_peer
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let res = state
+        .hub_inbox
+        .wait_room_messages(
+            &state.store,
+            &id,
+            exclude,
+            query.after_message_id.as_deref(),
+            timeout_secs,
+        )
+        .await?;
+    let messages: Vec<Value> = res
+        .messages
+        .iter()
+        .map(|m| {
+            json!({
+                "room_id": m.room_id,
+                "message_id": m.id,
+                "from_peer": m.from_peer,
+                "from_session": m.from_session,
+                "content": m.content,
+                "reply_to": m.reply_to,
+                "created_at": m.created_at,
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "room_id": res.room_id,
+        "timed_out": res.timed_out,
+        "messages": messages,
+    })))
+}
+
 pub async fn post_room_message(
     Path(id): Path<String>,
     State(state): State<Arc<HubState>>,

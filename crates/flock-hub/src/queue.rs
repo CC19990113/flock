@@ -1,9 +1,10 @@
 use crate::state::HubState;
 use flock_core::{
     now_unix_ms, now_unix_secs, AdapterDispatchRequest, AdapterRoutingContext, ChatMessage,
-    DeliveryRecord, DeliveryStatus, FlockError, HarnessRuntimeAdapter, PeerEndpoint, PeerProfile,
-    Result, RunState, SendMessageRequest, SendMessageResponse, SessionRef, SessionStrategy,
-    TargetRoute, WsAdapterTransport, WsUiEvent, DEFAULT_MAX_AUTONOMOUS_HOPS,
+    DeliveryRecord, DeliveryStatus, DispatchPreference, FlockError, HarnessRuntimeAdapter,
+    PeerEndpoint, PeerProfile, Result, RunState, SendMessageRequest, SendMessageResponse,
+    SessionRef, SessionStrategy, TargetRoute, WsAdapterTransport, WsUiEvent,
+    DEFAULT_MAX_AUTONOMOUS_HOPS,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
@@ -322,6 +323,17 @@ pub async fn validate_and_enqueue(
     let mut has_queued = false;
     for (target, peer_opt, resolved_session) in validated_targets {
         let is_human_target = peer_opt.is_none();
+        let is_pull_inbox_target = if let Some(ref target_peer) = peer_opt {
+            let can_push = state.can_peer_push_inbound(target_peer).await;
+            let force_cli =
+                target_peer.permissions.dispatch_preference == DispatchPreference::CliOnly;
+            let waiting_pull = state.hub_inbox.has_peer_waiter(&target_peer.id)
+                && matches!(target.session_strategy, SessionStrategy::Auto);
+            (!can_push && !force_cli) || waiting_pull
+        } else {
+            false
+        };
+        let immediate_delivered = is_human_target || is_pull_inbox_target;
         let delivery = DeliveryRecord {
             id: format!("del-{}", Uuid::new_v4()),
             message_id: message.id.clone(),
@@ -330,24 +342,36 @@ pub async fn validate_and_enqueue(
             target_peer: target.peer_id,
             target_session: resolved_session,
             session_strategy: target.session_strategy,
-            status: if is_human_target {
+            status: if immediate_delivered {
                 DeliveryStatus::Delivered
             } else {
                 has_queued = true;
                 DeliveryStatus::Queued
             },
-            attempts: if is_human_target { 1 } else { 0 },
+            attempts: if immediate_delivered { 1 } else { 0 },
             last_error: None,
             debounce_until: None,
             next_retry_at: None,
             created_at: now_ms,
             updated_at: now_ms,
-            delivered_at: if is_human_target { Some(now_ms) } else { None },
+            delivered_at: if immediate_delivered {
+                Some(now_ms)
+            } else {
+                None
+            },
         };
         state.store.insert_delivery(&delivery)?;
         state.broadcast_ui(WsUiEvent::DeliveryUpdated(delivery.clone()));
+        if is_pull_inbox_target {
+            state
+                .hub_inbox
+                .push_peer_messages(&delivery.target_peer, vec![message.clone()])
+                .await;
+        }
         deliveries.push(delivery);
     }
+
+    state.hub_inbox.notify_room(&room.id).await;
 
     if has_queued {
         state.queue_notify.notify_one();
@@ -976,7 +1000,17 @@ async fn dispatch_runtime_adapter(
                 created_at: now_unix_ms(),
             };
             state.store.insert_message(&reply_msg)?;
-            state.broadcast_ui(WsUiEvent::MessageCreated(reply_msg));
+            state.broadcast_ui(WsUiEvent::MessageCreated(reply_msg.clone()));
+            state.hub_inbox.notify_room(&reply_msg.room_id).await;
+            if !first_msg.from_peer.eq_ignore_ascii_case("human")
+                && first_msg.from_peer != peer.id
+                && state.hub_inbox.has_peer_waiter(&first_msg.from_peer)
+            {
+                state
+                    .hub_inbox
+                    .push_peer_messages(&first_msg.from_peer, vec![reply_msg])
+                    .await;
+            }
         }
     }
 

@@ -367,6 +367,27 @@ async function startMockFlockServer(expectedToken?: string) {
       return
     }
 
+    if (req.method === 'GET' && req.url?.startsWith('/api/v1/rooms/room-9/wait')) {
+      res.end(
+        JSON.stringify({
+          room_id: 'room-9',
+          timed_out: false,
+          messages: [
+            {
+              room_id: 'room-9',
+              message_id: 'm2',
+              from_peer: 'claude',
+              from_session: 'cl-1',
+              content: 'Reply via long-poll',
+              reply_to: 'm1',
+              created_at: 3,
+            },
+          ],
+        }),
+      )
+      return
+    }
+
     if (req.method === 'GET' && req.url?.startsWith('/api/v1/rooms/room-9/messages')) {
       res.end(
         JSON.stringify({
@@ -584,6 +605,27 @@ test('connects with exponential backoff when flockd starts later, handles RPCs, 
       )
       return
     }
+    if (req.method === 'GET' && req.url?.startsWith('/api/v1/rooms/room-9/wait')) {
+      res.end(
+        JSON.stringify({
+          room_id: 'room-9',
+          timed_out: false,
+          messages: [
+            {
+              room_id: 'room-9',
+              message_id: 'm2',
+              from_peer: 'claude',
+              from_session: 'cl-1',
+              content: 'Reply via long-poll',
+              reply_to: 'm1',
+              created_at: 3,
+            },
+          ],
+        }),
+      )
+      return
+    }
+
     if (req.method === 'GET' && req.url?.startsWith('/api/v1/rooms/room-9/messages')) {
       res.end(
         JSON.stringify({
@@ -850,6 +892,7 @@ test('connects with exponential backoff when flockd starts later, handles RPCs, 
       'flock_roster',
       'flock_send',
       'flock_sessiongraph',
+      'flock_wait_inbox',
     ])
 
     const rosterTool = host.registeredTools.get('flock_roster')!.def
@@ -2335,6 +2378,41 @@ test('FlockWsClient queues lifecycle frames while disconnected and api-session/e
     assert.equal(tc?.content, 'buffered final reply')
     assert.equal(wsClient.pendingOutboundCount, 0)
     wsClient.stop()
+  } finally {
+    host.disposeAll()
+    await server.close()
+  }
+})
+
+test('flock_wait_inbox tool long-polls room wait endpoint with after_message_id and timeout', async () => {
+  const server = await startMockFlockServer()
+  const host = createMockHost()
+  apply(host.ctx, { wsUrl: server.wsUrl, httpUrl: server.httpUrl })
+  try {
+    const waitTool = host.registeredTools.get('flock_wait_inbox')?.def
+    assert.ok(waitTool, 'flock_wait_inbox must be registered on DSH tools')
+    const out = (await waitTool.execute(
+      {
+        room_id: 'room-9',
+        after_message_id: 'm1',
+        timeout_secs: 15,
+      },
+      { agent: { session: { id: 'dsh-sess-1' } } },
+    )) as Record<string, unknown>
+    assert.equal(out.room_id, 'room-9')
+    assert.equal(out.timed_out, false)
+    assert.equal(Array.isArray(out.messages), true)
+    assert.equal(
+      server.httpRequests.some(
+        (r) =>
+          r.method === 'GET' &&
+          r.url.includes('/api/v1/rooms/room-9/wait?') &&
+          r.url.includes('after_message_id=m1') &&
+          r.url.includes('exclude_peer=dsh') &&
+          r.url.includes('timeout_secs=15'),
+      ),
+      true,
+    )
   } finally {
     host.disposeAll()
     await server.close()

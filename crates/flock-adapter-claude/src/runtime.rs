@@ -368,6 +368,7 @@ impl HarnessRuntimeAdapter for ClaudeRuntimeAdapter {
             supports_live_stream: true,
             supports_hooks: false,
             supports_native_wait_inbox: false,
+            supports_pull_inbox: true,
         }
     }
 
@@ -376,6 +377,11 @@ impl HarnessRuntimeAdapter for ClaudeRuntimeAdapter {
             return false;
         }
         self.resolve_claude_binary().is_some()
+    }
+
+    async fn can_push_inbound(&self, _peer: &PeerProfile) -> bool {
+        // Claude Code supports headless inbound CLI dispatch.
+        true
     }
 
     async fn list_sessions(

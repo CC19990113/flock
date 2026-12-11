@@ -1,3 +1,4 @@
+use crate::inbox::HubInbox;
 use crate::mcp_hub::McpHubRuntime;
 pub use crate::ws::{AdapterHandle, RpcResult, WsAdapterBus};
 use flock_adapter_antigravity::{
@@ -28,8 +29,9 @@ use flock_adapter_workbuddy::{
 };
 use flock_assets::{AssetPaths, HarnessAssetProvider};
 use flock_core::{
-    now_unix_secs, sessiongraph_config_path, sessiongraph_db_path, ApplyResult, DoctorReport,
-    FlockError, HarnessDetection, HarnessKind, HarnessRuntimeAdapter, HarnessTarget, PeerProfile,
+    now_unix_secs, sessiongraph_config_path, sessiongraph_db_path, ApplyResult,
+    DispatchPreference, DoctorReport, FlockError, HarnessDetection, HarnessKind,
+    HarnessRuntimeAdapter, HarnessTarget, InboundMode, PeerEndpoint, PeerProfile,
     PeerStatusSummary, Result, RunState, SessionFilter, SessionGraphProgressPayload,
     SessionGraphSourceProgress, SessionGraphSyncRequest, SessionGraphUserConfig, SessionRef,
     WsAdapterTransport, WsUiEvent,
@@ -125,6 +127,7 @@ pub struct HubState {
     workbuddy_adapters: HashMap<WorkBuddyVariant, Arc<WorkBuddyRuntimeAdapter>>,
     codebuddy_adapters: HashMap<CodeBuddyVariant, Arc<CodeBuddyRuntimeAdapter>>,
     pub queue_notify: Arc<Notify>,
+    pub hub_inbox: Arc<HubInbox>,
     pub harness_manager: Arc<dyn HarnessManager>,
     pub auth_token: Option<String>,
     pub sessiongraph: Arc<SessionGraphEngine>,
@@ -499,6 +502,7 @@ impl HubState {
         let (ui_tx, _) = broadcast::channel(512);
         let http_client = reqwest::Client::new();
         let queue_notify = Arc::new(Notify::new());
+        let hub_inbox = Arc::new(HubInbox::new());
         let ws_bus = Arc::new(WsAdapterBus::new());
         let antigravity_adapter = Arc::new(
             agy_adapter
@@ -628,6 +632,7 @@ impl HubState {
             workbuddy_adapters,
             codebuddy_adapters,
             queue_notify,
+            hub_inbox,
             harness_manager,
             auth_token,
             sessiongraph,
@@ -648,6 +653,11 @@ impl HubState {
     /// Direct accessor for mounting `/api/v1/adapters/antigravity` routes and `flock_wait_inbox`.
     pub fn antigravity_adapter(&self) -> Arc<AntigravityRuntimeAdapter> {
         Arc::clone(&self.antigravity_adapter)
+    }
+
+    /// Direct accessor for the daemon-wide pull-inbox & room long-poll [`HubInbox`].
+    pub fn hub_inbox(&self) -> Arc<HubInbox> {
+        Arc::clone(&self.hub_inbox)
     }
 
     /// Direct accessor for the registered [`DshRuntimeAdapter`].
@@ -1000,11 +1010,62 @@ impl HubState {
         self.ws_bus.is_connected(&peer.id).await
     }
 
+    /// Returns `true` when `peer` currently supports active inbound push delivery (GUI hooks/WS or headless CLI).
+    pub async fn can_peer_push_inbound(&self, peer: &PeerProfile) -> bool {
+        if matches!(peer.endpoint, PeerEndpoint::Remote { .. })
+            || peer.harness_kind == HarnessKind::Remote
+        {
+            return true;
+        }
+        if let Some(adapter) = self.runtime_adapter(peer.harness_kind) {
+            return adapter.can_push_inbound(peer).await;
+        }
+        self.ws_bus.is_connected(&peer.id).await
+    }
+
+    async fn peer_inbound_capabilities(&self, peer: &PeerProfile) -> (InboundMode, bool, bool) {
+        if matches!(peer.endpoint, PeerEndpoint::Remote { .. })
+            || peer.harness_kind == HarnessKind::Remote
+        {
+            return (InboundMode::PushCli, true, false);
+        }
+        let can_push = self.can_peer_push_inbound(peer).await;
+        let supports_pull_inbox = self
+            .runtime_adapter(peer.harness_kind)
+            .map(|a| a.capabilities().supports_pull_inbox)
+            .unwrap_or(true);
+        let inbound_mode = if !can_push {
+            InboundMode::PullInbox
+        } else if peer.harness_kind == HarnessKind::DshDesktop {
+            InboundMode::PushGui
+        } else if peer.harness_kind == HarnessKind::Antigravity {
+            let gui_live = peer.permissions.dispatch_preference == DispatchPreference::AppOnly
+                || self.antigravity_adapter.registry().has_ls_entry().await
+                || self.antigravity_adapter.registry().has_live_sessions().await
+                || !self
+                    .antigravity_adapter
+                    .inbox()
+                    .waiter_session_ids()
+                    .await
+                    .is_empty();
+            if gui_live && peer.permissions.dispatch_preference != DispatchPreference::CliOnly {
+                InboundMode::PushGui
+            } else {
+                InboundMode::PushCli
+            }
+        } else {
+            InboundMode::PushCli
+        };
+        (inbound_mode, can_push, supports_pull_inbox)
+    }
+
     pub async fn build_peer_summaries(&self) -> Result<Vec<PeerStatusSummary>> {
         let peers = self.store.list_peers()?;
         let mut out = Vec::with_capacity(peers.len());
         for profile in peers {
             let online = self.is_peer_online(&profile).await;
+            let (inbound_mode, can_push_inbound, supports_pull_inbox) =
+                self.peer_inbound_capabilities(&profile).await;
             let sessions = self.store.list_sessions(Some(&profile.id))?;
             let active_sessions = sessions
                 .iter()
@@ -1016,6 +1077,9 @@ impl HubState {
                 online,
                 active_sessions,
                 queued_deliveries,
+                inbound_mode,
+                can_push_inbound,
+                supports_pull_inbox,
             });
         }
         Ok(out)
@@ -1024,6 +1088,8 @@ impl HubState {
     pub async fn broadcast_peer_update(&self, peer_id: &str) {
         if let Ok(Some(profile)) = self.store.get_peer(peer_id) {
             let online = self.is_peer_online(&profile).await;
+            let (inbound_mode, can_push_inbound, supports_pull_inbox) =
+                self.peer_inbound_capabilities(&profile).await;
             let sessions = self
                 .store
                 .list_sessions(Some(&profile.id))
@@ -1041,6 +1107,9 @@ impl HubState {
                 online,
                 active_sessions,
                 queued_deliveries,
+                inbound_mode,
+                can_push_inbound,
+                supports_pull_inbox,
             }));
         }
     }

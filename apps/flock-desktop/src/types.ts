@@ -16,6 +16,8 @@ export type PeerEndpoint =
 
 export type DispatchPreference = "app_first" | "app_only" | "cli_only";
 
+export type InboundMode = "push_gui" | "push_cli" | "pull_inbox";
+
 export interface PeerPermissions {
   can_be_called: boolean;
   can_initiate: boolean;
@@ -43,6 +45,9 @@ export interface PeerStatusSummary extends PeerProfile {
   online: boolean;
   active_sessions: number;
   queued_deliveries: number;
+  inbound_mode?: InboundMode;
+  can_push_inbound?: boolean;
+  supports_pull_inbox?: boolean;
 }
 
 export type RunState = "idle" | "busy" | "waiting_approval" | "offline";

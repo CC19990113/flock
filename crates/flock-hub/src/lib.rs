@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod error;
+pub mod inbox;
 pub mod mcp;
 pub mod mcp_hub;
 pub mod queue;
@@ -25,6 +26,7 @@ use flock_core::{
 use std::sync::Arc;
 use tokio::net::TcpListener;
 
+pub use inbox::HubInbox;
 pub use mcp_hub::McpHubRuntime;
 pub use queue::spawn_queue_worker;
 pub use state::{
@@ -258,6 +260,7 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             "/api/v1/rooms/{id}/messages",
             get(routes::get_room_messages).post(routes::post_room_message),
         )
+        .route("/api/v1/rooms/{id}/wait", get(routes::wait_room_messages))
         .route(
             "/api/v1/rooms/{id}/messages/{message_id}/work-record",
             get(routes::get_message_work_record),

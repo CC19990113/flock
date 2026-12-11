@@ -434,6 +434,7 @@ impl HarnessRuntimeAdapter for CodeBuddyRuntimeAdapter {
             supports_live_stream: true,
             supports_hooks: false,
             supports_native_wait_inbox: false,
+            supports_pull_inbox: true,
         }
     }
 
@@ -442,6 +443,17 @@ impl HarnessRuntimeAdapter for CodeBuddyRuntimeAdapter {
             return false;
         }
         self.resolve_cli_binary().is_some()
+    }
+
+    async fn can_push_inbound(&self, peer: &PeerProfile) -> bool {
+        if peer.permissions.dispatch_preference == DispatchPreference::AppOnly {
+            return false;
+        }
+        let Some(cli_bin) = self.resolve_cli_binary() else {
+            return false;
+        };
+        let search_dirs = self.search_dirs();
+        probe_cli_capability_with_dirs(&cli_bin, &search_dirs).supports_headless()
     }
 
     async fn list_sessions(

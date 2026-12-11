@@ -284,6 +284,7 @@ impl HarnessRuntimeAdapter for DshRuntimeAdapter {
             supports_live_stream: true,
             supports_hooks: false,
             supports_native_wait_inbox: false,
+            supports_pull_inbox: true,
         }
     }
 
@@ -292,6 +293,11 @@ impl HarnessRuntimeAdapter for DshRuntimeAdapter {
             return false;
         }
         self.ws.is_connected(&peer.id).await
+    }
+
+    async fn can_push_inbound(&self, _peer: &PeerProfile) -> bool {
+        // DSH receives inbound pushes over its WebSocket bridge; temporary disconnects must queue rather than fake Pull-Inbox delivery.
+        true
     }
 
     async fn list_sessions(

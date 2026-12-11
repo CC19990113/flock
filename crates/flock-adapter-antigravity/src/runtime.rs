@@ -970,6 +970,7 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
             supports_live_stream: true,
             supports_hooks: true,
             supports_native_wait_inbox: true,
+            supports_pull_inbox: true,
         }
     }
 
@@ -984,6 +985,11 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
             DispatchPreference::CliOnly => cli_ready,
             DispatchPreference::AppFirst => app_live || cli_ready,
         }
+    }
+
+    async fn can_push_inbound(&self, _peer: &PeerProfile) -> bool {
+        // Antigravity supports active inbound push via GUI hooks/LS or `agy` CLI (never degrades to passive Pull-Inbox when temporarily offline).
+        true
     }
 
     async fn list_sessions(

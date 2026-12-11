@@ -1,8 +1,13 @@
+use crate::adapter::InboundMode;
 use crate::types::{
     Attachment, ChatMessage, DeliveryRecord, HarnessTarget, PeerProfile, Room, RunState,
     SessionRef, TargetRoute,
 };
 use serde::{Deserialize, Serialize};
+
+fn default_true_bool() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HealthResponse {
@@ -19,6 +24,12 @@ pub struct PeerStatusSummary {
     pub online: bool,
     pub active_sessions: usize,
     pub queued_deliveries: usize,
+    #[serde(default)]
+    pub inbound_mode: InboundMode,
+    #[serde(default = "default_true_bool")]
+    pub can_push_inbound: bool,
+    #[serde(default = "default_true_bool")]
+    pub supports_pull_inbox: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

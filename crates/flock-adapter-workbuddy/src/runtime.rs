@@ -404,6 +404,7 @@ impl HarnessRuntimeAdapter for WorkBuddyRuntimeAdapter {
             supports_live_stream: true,
             supports_hooks: false,
             supports_native_wait_inbox: false,
+            supports_pull_inbox: true,
         }
     }
 
@@ -412,6 +413,28 @@ impl HarnessRuntimeAdapter for WorkBuddyRuntimeAdapter {
             return false;
         }
         self.resolve_cli_execution().is_some()
+    }
+
+    async fn can_push_inbound(&self, peer: &PeerProfile) -> bool {
+        if peer.permissions.dispatch_preference == DispatchPreference::AppOnly {
+            return false;
+        }
+        let Some(exec) = self.resolve_cli_execution() else {
+            return false;
+        };
+        if peer.permissions.dispatch_preference == DispatchPreference::CliOnly {
+            return true;
+        }
+        match exec {
+            WorkBuddyCliExec::DirectBinary(_) => true,
+            WorkBuddyCliExec::Launcher(launcher) => {
+                let dist_dir = launcher.resources_dir.join("app.asar.unpacked/cli/dist");
+                let lite_only = dist_dir.join("codebuddy-lite-wb.mjs").is_file()
+                    && !dist_dir.join("codebuddy.js").is_file()
+                    && !dist_dir.join("codebuddy-headless.js").is_file();
+                !lite_only
+            }
+        }
     }
 
     async fn list_sessions(

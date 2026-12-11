@@ -52,12 +52,10 @@ Call `flock_send`:
 
 If you expect a reply back from the peer in this conversation:
 
-1. Call the native background MCP tool **`flock_wait_inbox`** (passing `session_id` if known, or omitting it to use this conversation's active session; optional `timeout_secs`, e.g. `300`).
-2. Because `mcp_config.json` configures `flock_wait_inbox` with `"background": "always"` and `"timeoutSeconds": -1`, Antigravity launches it immediately as a native background task — **no `run_command` shellout needed**.
-3. Tell the user concisely that you sent the message and are waiting for the peer's reply, then **end your turn** without calling further tools.
-4. When the peer replies, `flockd` releases the long-poll, the background MCP tool completes, and Antigravity automatically wakes this exact conversation with the delivered message(s).
+1. **Antigravity native background wakeup**: Call **`flock_wait_inbox`** (passing `session_id` if known, or omitting it to use this conversation's active session; optional `timeout_secs`, e.g. `300`). Because `mcp_config.json` configures `flock_wait_inbox` with `"background": "always"` and `"timeoutSeconds": -1`, Antigravity launches it immediately as a native background task — **no `run_command` shellout needed**. Tell the user concisely that you sent the message and are waiting for the peer's reply, then **end your turn** without calling further tools. When the peer replies, `flockd` releases the long-poll and Antigravity automatically wakes this exact conversation.
+2. **Universal Room Long-Poll (`room_id` + `after_message_id`)**: Other peers (`workbuddy`, `workbuddy_ai`, `codebuddy`, `codebuddy_cn`, `chatgpt`, `claude`, `grok`, `dsh`) — especially `pull_inbox` GUI peers whose `inbound_mode` is `"pull_inbox"` — can wait for replies to a specific message by passing `room_id` and `after_message_id` from `flock_send` (default `55s`, max `600s`), looping on `timed_out: true` without duplicating already-returned `message_id`s.
 
-*(CLI fallback only if `flock_wait_inbox` is unavailable: run `flock wait-inbox --peer antigravity --session "$ANTIGRAVITY_CONVERSATION_ID"` via `run_command` with `WaitMsBeforeAsync: 500`, `IsDaemon: false`, `NotificationTimeoutSeconds: 300`.)*
+*(CLI fallback only if `flock_wait_inbox` is unavailable: run `flock wait-inbox --peer antigravity --session "$ANTIGRAVITY_CONVERSATION_ID"` or `flock wait-inbox --room <room_id> --after <message_id>` via `run_command` with `WaitMsBeforeAsync: 500`, `IsDaemon: false`, `NotificationTimeoutSeconds: 300`.)*
 
 ## Step 4: Handle Incoming Replies Cleanly
 

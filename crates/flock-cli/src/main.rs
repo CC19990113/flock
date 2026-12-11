@@ -211,11 +211,16 @@ enum Commands {
         action: AgyAction,
     },
     /// Long-poll wait for incoming batched Flock messages for an Antigravity session
+    /// Long-poll wait for incoming Flock messages (Antigravity inbox by session, or any peer by --room)
     WaitInbox {
         #[arg(long, default_value = "antigravity")]
         peer: String,
         #[arg(long, env = "ANTIGRAVITY_CONVERSATION_ID")]
-        session: String,
+        session: Option<String>,
+        #[arg(long)]
+        room: Option<String>,
+        #[arg(long)]
+        after: Option<String>,
         #[arg(long, default_value_t = 300)]
         timeout: u64,
     },
@@ -1125,16 +1130,60 @@ async fn main() -> Result<()> {
         Commands::WaitInbox {
             peer,
             session,
+            room,
+            after,
             timeout,
         } => {
+            if let Some(room_id) = room.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let mut url = format!(
+                    "{base_url}/api/v1/rooms/{}/wait?timeout_secs={timeout}",
+                    urlencoding_simple(room_id)
+                );
+                let trimmed_peer = peer.trim();
+                if !trimmed_peer.is_empty() {
+                    url.push_str("&exclude_peer=");
+                    url.push_str(&urlencoding_simple(trimmed_peer));
+                }
+                if let Some(aid) = after.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    url.push_str("&after_message_id=");
+                    url.push_str(&urlencoding_simple(aid));
+                }
+                let v: Value = get_json(&client, &url).await?;
+                print_output(&v, cli.json, |_| {
+                    let msgs = v["messages"].as_array().cloned().unwrap_or_default();
+                    if msgs.is_empty() {
+                        println!(
+                            "No messages received (timed_out={})",
+                            v["timed_out"].as_bool().unwrap_or(false)
+                        );
+                    } else {
+                        for m in &msgs {
+                            println!(
+                                "[room:{}] @{} ({}): {}",
+                                m["room_id"].as_str().unwrap_or(room_id),
+                                m["from_peer"].as_str().unwrap_or("unknown"),
+                                m["message_id"].as_str().unwrap_or(""),
+                                m["content"].as_str().unwrap_or("")
+                            );
+                        }
+                    }
+                });
+                return Ok(());
+            }
+
             let normalized_peer = peer.trim().to_ascii_lowercase();
             anyhow::ensure!(
                 normalized_peer == "antigravity",
-                "wait-inbox is only supported for peer 'antigravity' (got '{peer}')"
+                "wait-inbox is only supported for peer 'antigravity' unless --room is specified (got '{peer}')"
             );
+            let session = session
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("--session (or ANTIGRAVITY_CONVERSATION_ID) is required for antigravity wait-inbox"))?;
             let url = format!(
                 "{base_url}/api/v1/adapters/antigravity/wait-inbox?session={}&timeout_secs={timeout}",
-                urlencoding_simple(&session)
+                urlencoding_simple(session)
             );
             let v: Value = get_json(&client, &url).await?;
             let parsed: WaitInboxResponse =

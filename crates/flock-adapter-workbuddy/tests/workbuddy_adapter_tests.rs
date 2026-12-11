@@ -1325,3 +1325,27 @@ fn mcp_approvals_trust_store_zero_interference_drift_and_rollback() {
         orig_approvals
     );
 }
+
+#[tokio::test]
+async fn runtime_can_push_inbound_respects_app_only_cli_only_and_binary_override() {
+    let sb = Sandbox::new();
+    let intl = sb.layout(WorkBuddyVariant::International);
+    fs::create_dir_all(&intl.workbuddy_home).unwrap();
+
+    let stub = sb._tmp.path().join("wb-cli-stub.sh");
+    make_executable(&stub, "#!/bin/sh\nexit 0\n");
+
+    let rt = WorkBuddyRuntimeAdapter::workbuddy_ai()
+        .with_layout(intl)
+        .with_binary_override(Some(stub), false);
+    assert!(rt.capabilities().supports_pull_inbox);
+
+    let app_first = peer_profile(WorkBuddyVariant::International, DispatchPreference::AppFirst);
+    assert!(rt.can_push_inbound(&app_first).await);
+
+    let app_only = peer_profile(WorkBuddyVariant::International, DispatchPreference::AppOnly);
+    assert!(!rt.can_push_inbound(&app_only).await);
+
+    let cli_only = peer_profile(WorkBuddyVariant::International, DispatchPreference::CliOnly);
+    assert!(rt.can_push_inbound(&cli_only).await);
+}
