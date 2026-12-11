@@ -54,6 +54,62 @@ const HARNESS_META: Record<HarnessKind, HarnessVisualMeta> = {
     tone: "teal",
     colorVar: "var(--teal)",
   },
+  workbuddy: {
+    kind: "workbuddy",
+    target: "workbuddy",
+    defaultPeerId: "workbuddy",
+    tone: "purple",
+    colorVar: "var(--purple)",
+  },
+  workbuddy_cli: {
+    kind: "workbuddy_cli",
+    target: "workbuddy_cli",
+    defaultPeerId: "workbuddy_cli",
+    tone: "purple",
+    colorVar: "var(--purple)",
+  },
+  workbuddy_ai: {
+    kind: "workbuddy_ai",
+    target: "workbuddy_ai",
+    defaultPeerId: "workbuddy_ai",
+    tone: "blue",
+    colorVar: "var(--blue)",
+  },
+  workbuddy_ai_cli: {
+    kind: "workbuddy_ai_cli",
+    target: "workbuddy_ai_cli",
+    defaultPeerId: "workbuddy_ai_cli",
+    tone: "blue",
+    colorVar: "var(--blue)",
+  },
+  codebuddy_cn: {
+    kind: "codebuddy_cn",
+    target: "codebuddy_cn",
+    defaultPeerId: "codebuddy_cn",
+    tone: "teal",
+    colorVar: "var(--teal)",
+  },
+  codebuddy_cn_cli: {
+    kind: "codebuddy_cn_cli",
+    target: "codebuddy_cn_cli",
+    defaultPeerId: "codebuddy_cn_cli",
+    tone: "teal",
+    colorVar: "var(--teal)",
+  },
+  codebuddy: {
+    kind: "codebuddy",
+    target: "codebuddy",
+    defaultPeerId: "codebuddy",
+    tone: "green",
+    colorVar: "var(--green)",
+  },
+  codebuddy_cli: {
+    kind: "codebuddy_cli",
+    target: "codebuddy_cli",
+    defaultPeerId: "codebuddy_cli",
+    tone: "green",
+    colorVar: "var(--green)",
+  },
   remote: {
     kind: "remote",
     target: "all",
@@ -69,6 +125,14 @@ export const LOCAL_HARNESS_KINDS: HarnessKind[] = [
   "chatgpt",
   "claude",
   "grok",
+  "workbuddy",
+  "workbuddy_cli",
+  "workbuddy_ai",
+  "workbuddy_ai_cli",
+  "codebuddy_cn",
+  "codebuddy_cn_cli",
+  "codebuddy",
+  "codebuddy_cli",
 ];
 
 /**
@@ -107,6 +171,51 @@ export function normalizeHarnessKind(raw?: string | null): HarnessKind {
     norm.includes("cursor")
   ) {
     return "grok";
+  }
+  if (
+    norm === "workbuddy_ai_cli" ||
+    (norm.includes("workbuddy") && norm.includes("ai") && norm.includes("cli"))
+  ) {
+    return "workbuddy_ai_cli";
+  }
+  if (
+    norm === "workbuddy_ai" ||
+    (norm.includes("workbuddy") && norm.includes("ai"))
+  ) {
+    return "workbuddy_ai";
+  }
+  if (
+    norm === "workbuddy_cli" ||
+    (norm.includes("workbuddy") && norm.includes("cli"))
+  ) {
+    return "workbuddy_cli";
+  }
+  if (norm === "workbuddy" || norm.includes("workbuddy")) {
+    return "workbuddy";
+  }
+  if (
+    norm === "codebuddy_cn_cli" ||
+    norm === "buddycn" ||
+    (norm.includes("codebuddy") && norm.includes("cn") && norm.includes("cli"))
+  ) {
+    return "codebuddy_cn_cli";
+  }
+  if (
+    norm === "codebuddy_cn" ||
+    (norm.includes("codebuddy") && norm.includes("cn"))
+  ) {
+    return "codebuddy_cn";
+  }
+  if (
+    norm === "codebuddy_cli" ||
+    norm === "buddy" ||
+    norm === "cbc" ||
+    (norm.includes("codebuddy") && norm.includes("cli"))
+  ) {
+    return "codebuddy_cli";
+  }
+  if (norm === "codebuddy" || norm.includes("codebuddy")) {
+    return "codebuddy";
   }
   return "remote";
 }
