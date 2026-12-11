@@ -1,0 +1,24 @@
+[package]
+name = "flock-adapter-workbuddy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Self-contained WorkBuddy & WorkBuddy AI (App + CLI) adapter crate for Flock (layout, shared JSON zero-interference installer, Tencent JSONL & read-only workbuddy.db SessionGraph scanner, deduplicated assets, headless CLI stream & runtime)"
+
+[dependencies]
+flock-assets = { path = "../flock-assets" }
+flock-core = { path = "../flock-core" }
+flock-installer = { path = "../flock-installer" }
+flock-sessiongraph = { path = "../flock-sessiongraph" }
+flock-store = { path = "../flock-store" }
+
+async-trait = { workspace = true }
+chrono = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
