@@ -2,7 +2,7 @@
 
 [package]
 name = "flock-desktop"
-version = "0.2.1"
+version = "0.2.2"
 description = "Flock Desktop — Local AI Harness Communication Console"
 authors = ["Flock"]
 edition = "2021"
