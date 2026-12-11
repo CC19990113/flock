@@ -42,27 +42,29 @@ pub async fn validate_and_enqueue(
         ));
     }
 
-    let from_peer = req
+    let raw_from_peer = req
         .from_peer
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("human")
-        .to_string();
-    let is_human = from_peer == "human";
+        .unwrap_or("human");
+    let is_human = raw_from_peer.eq_ignore_ascii_case("human");
 
-    let caller_profile = if !is_human {
-        let p = state.store.get_peer(&from_peer)?;
+    let (from_peer, caller_profile) = if !is_human {
+        let p = state.store.resolve_peer(raw_from_peer)?;
         if let Some(ref caller) = p {
             if !caller.permissions.can_initiate {
                 return Err(FlockError::PermissionDenied(format!(
-                    "peer '{from_peer}' is not allowed to initiate calls (can_initiate=false)"
+                    "peer '{}' is not allowed to initiate calls (can_initiate=false)",
+                    caller.id
                 )));
             }
+            (caller.id.clone(), p)
+        } else {
+            (raw_from_peer.to_string(), None)
         }
-        p
     } else {
-        None
+        ("human".to_string(), None)
     };
 
     let explicit_title = req
@@ -197,22 +199,30 @@ pub async fn validate_and_enqueue(
 
         let target_peer = state
             .store
-            .get_peer(&target.peer_id)?
+            .resolve_peer(&target.peer_id)?
             .ok_or_else(|| FlockError::NotFound(format!("unknown target peer '{}'", target.peer_id)))?;
+        let canonical_target_id = target_peer.id.clone();
 
         if !target_peer.permissions.can_be_called {
             return Err(FlockError::PermissionDenied(format!(
-                "target peer '{}' has can_be_called=false",
-                target.peer_id
+                "target peer '{canonical_target_id}' has can_be_called=false"
             )));
         }
 
         if !is_human {
             if let Some(ref allowed) = target_peer.permissions.allowed_callers {
-                if !allowed.iter().any(|c| c == &from_peer) {
+                let caller_allowed = allowed.iter().any(|c| {
+                    c == &from_peer
+                        || state
+                            .store
+                            .resolve_peer(c)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|p| p.id == from_peer)
+                });
+                if !caller_allowed {
                     return Err(FlockError::PermissionDenied(format!(
-                        "peer '{from_peer}' is not in allowed_callers of '{}'",
-                        target.peer_id
+                        "peer '{from_peer}' is not in allowed_callers of '{canonical_target_id}'"
                     )));
                 }
             }
@@ -221,14 +231,12 @@ pub async fn validate_and_enqueue(
         match &target.session_strategy {
             SessionStrategy::New { .. } if !target_peer.permissions.allow_new_session => {
                 return Err(FlockError::PermissionDenied(format!(
-                    "target peer '{}' disallows creating new sessions",
-                    target.peer_id
+                    "target peer '{canonical_target_id}' disallows creating new sessions"
                 )));
             }
             SessionStrategy::Existing { .. } if !target_peer.permissions.allow_reuse_session => {
                 return Err(FlockError::PermissionDenied(format!(
-                    "target peer '{}' disallows reusing existing sessions",
-                    target.peer_id
+                    "target peer '{canonical_target_id}' disallows reusing existing sessions"
                 )));
             }
             _ => {}
@@ -264,7 +272,7 @@ pub async fn validate_and_enqueue(
 
         // Echo guard for autonomous peers
         if !is_human {
-            if from_peer == target.peer_id {
+            if from_peer == canonical_target_id {
                 match &target.session_strategy {
                     SessionStrategy::Auto => {
                         return Err(FlockError::EchoGuard(format!(
@@ -286,18 +294,21 @@ pub async fn validate_and_enqueue(
                 let is_echo = recent_msgs.iter().any(|m| {
                     (now_ms - m.created_at) <= ECHO_GUARD_WINDOW_MS
                         && m.content.trim() == normalized_content
-                        && (m.from_peer == from_peer || m.from_peer == target.peer_id)
+                        && (m.from_peer == from_peer || m.from_peer == canonical_target_id)
                 });
                 if is_echo {
                     return Err(FlockError::EchoGuard(format!(
-                        "duplicate or echoed message between '{from_peer}' and '{}' suppressed",
-                        target.peer_id
+                        "duplicate or echoed message between '{from_peer}' and '{canonical_target_id}' suppressed"
                     )));
                 }
             }
         }
 
-        validated_targets.push((target.clone(), Some(target_peer), resolved_session));
+        let canonical_target = TargetRoute {
+            peer_id: canonical_target_id,
+            session_strategy: target.session_strategy.clone(),
+        };
+        validated_targets.push((canonical_target, Some(target_peer), resolved_session));
     }
 
     let message = ChatMessage {

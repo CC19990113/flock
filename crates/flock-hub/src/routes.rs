@@ -110,6 +110,11 @@ pub async fn list_peer_sessions(
     Query(q): Query<PeerSessionsQuery>,
     State(state): State<Arc<HubState>>,
 ) -> ApiResult<Value> {
+    let canonical_id = state
+        .store
+        .resolve_peer(&id)?
+        .map(|p| p.id)
+        .unwrap_or(id);
     let filter = SessionFilter {
         workspace_path: q.workspace_path,
         query: q.query,
@@ -117,9 +122,11 @@ pub async fn list_peer_sessions(
         limit: Some(q.limit.unwrap_or(25).clamp(1, 200)),
         offset: q.offset,
     };
-    let sessions = state.list_sessions_filtered_for_peer(&id, &filter).await?;
+    let sessions = state
+        .list_sessions_filtered_for_peer(&canonical_id, &filter)
+        .await?;
     Ok(Json(json!({
-        "peer_id": id,
+        "peer_id": canonical_id,
         "sessions": sessions,
     })))
 }
@@ -200,13 +207,22 @@ pub async fn wait_room_messages(
         .exclude_peer
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .map(|raw| {
+            state
+                .store
+                .resolve_peer(raw)
+                .ok()
+                .flatten()
+                .map(|p| p.id)
+                .unwrap_or_else(|| raw.to_string())
+        });
     let res = state
         .hub_inbox
         .wait_room_messages(
             &state.store,
             &id,
-            exclude,
+            exclude.as_deref(),
             query.after_message_id.as_deref(),
             timeout_secs,
         )
@@ -285,7 +301,7 @@ pub async fn get_message_work_record(
         }));
     }
 
-    let source = if let Some(peer) = state.store.get_peer(&msg.from_peer)? {
+    let source = if let Some(peer) = state.store.resolve_peer(&msg.from_peer)? {
         sessiongraph_source_for_harness(peer.harness_kind).map(str::to_string)
     } else {
         match msg.from_peer.as_str() {

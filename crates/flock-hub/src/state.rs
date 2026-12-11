@@ -1133,20 +1133,21 @@ impl HubState {
     ) -> Result<Vec<SessionRef>> {
         let peer = self
             .store
-            .get_peer(peer_id)?
+            .resolve_peer(peer_id)?
             .ok_or_else(|| FlockError::NotFound(format!("unknown peer '{peer_id}'")))?;
+        let canonical_id = peer.id.as_str();
 
         if let Some(adapter) = self.runtime_adapter(peer.harness_kind) {
             let live_sessions = adapter
                 .list_sessions(&peer, &SessionFilter::default())
                 .await?;
             let merged = self
-                .enrich_sessions_with_sessiongraph(peer_id, peer.harness_kind, live_sessions)
+                .enrich_sessions_with_sessiongraph(canonical_id, peer.harness_kind, live_sessions)
                 .await;
             return Ok(apply_session_filter(merged, filter));
         }
 
-        self.store.list_sessions_filtered(Some(peer_id), filter)
+        self.store.list_sessions_filtered(Some(canonical_id), filter)
     }
 
     async fn enrich_sessions_with_sessiongraph(

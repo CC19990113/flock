@@ -2346,6 +2346,7 @@ async fn test_multi_round_4_agent_hop_count_progression() {
             .upsert_peer(&PeerProfile {
                 id: remote_id.to_string(),
                 display_name: remote_id.to_string(),
+                aliases: Vec::new(),
                 harness_kind: flock_core::HarnessKind::Remote,
                 capabilities: vec!["coding".to_string()],
                 description: format!("Custom remote peer {remote_id}"),
@@ -5606,4 +5607,87 @@ async fn test_pull_inbox_peer_delivery_skips_failing_cli_and_wakes_waiter() {
         stored.iter().all(|d| d.status == DeliveryStatus::Delivered),
         "no failed CLI deliveries expected for pull_inbox peer: {stored:?}"
     );
+}
+
+#[tokio::test]
+async fn hub_resolves_peer_aliases_across_http_and_queue_and_rejects_conflicts() {
+    let (addr, state, _tmp) = start_test_hub().await;
+    let client = reqwest::Client::new();
+
+    // Update workbuddy_ai with aliases ["wbai", "guai"]
+    let mut wbai = state.store.get_peer("workbuddy_ai").unwrap().unwrap();
+    wbai.aliases = vec![" @WBAI ".to_string(), "guai".to_string()];
+    let update_resp = client
+        .put(format!("http://{addr}/api/v1/peers/workbuddy_ai"))
+        .json(&wbai)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(update_resp.status(), reqwest::StatusCode::OK);
+    let updated_json: serde_json::Value = update_resp.json().await.unwrap();
+    assert_eq!(updated_json["aliases"], serde_json::json!(["wbai", "guai"]));
+
+    // Conflict: assigning "wbai" to another peer returns 400
+    let mut claude = state.store.get_peer("claude").unwrap().unwrap();
+    claude.aliases = vec!["wbai".to_string()];
+    let conflict_resp = client
+        .put(format!("http://{addr}/api/v1/peers/claude"))
+        .json(&claude)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // List sessions via alias resolves to canonical peer_id
+    let sess_resp: serde_json::Value = client
+        .get(format!("http://{addr}/api/v1/peers/wbai/sessions"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sess_resp["peer_id"], "workbuddy_ai");
+
+    // Send targeting alias "wbai" canonicalizes target_peer -> "workbuddy_ai" and delivers to Pull-Inbox
+    let send_res: SendMessageResponse = client
+        .post(format!("http://{addr}/api/v1/messages"))
+        .json(&serde_json::json!({
+            "from_peer": "human",
+            "room_title": "Alias routing room",
+            "targets": [{ "peer_id": "wbai", "session_strategy": { "kind": "auto" } }],
+            "content": "Ping via alias"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(send_res.deliveries.len(), 1);
+    assert_eq!(send_res.deliveries[0].target_peer, "workbuddy_ai");
+    assert_eq!(send_res.deliveries[0].status, DeliveryStatus::Delivered);
+
+    // Reply using alias "guai" as from_peer canonicalizes from_peer -> "workbuddy_ai"
+    let reply_res: SendMessageResponse = client
+        .post(format!("http://{addr}/api/v1/messages"))
+        .json(&serde_json::json!({
+            "from_peer": "guai",
+            "room_id": send_res.room_id,
+            "targets": [{ "peer_id": "human" }],
+            "content": "Reply from alias guai"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reply_res.deliveries[0].target_peer, "human");
+    let room_msgs = state
+        .store
+        .list_room_messages(&send_res.room_id, 10)
+        .unwrap();
+    let last_msg = room_msgs.last().unwrap();
+    assert_eq!(last_msg.from_peer, "workbuddy_ai");
 }

@@ -48,7 +48,21 @@ pub fn build_mcp_service(
     )
 }
 
-fn caller_peer_from_ctx(ctx: &RequestContext<RoleServer>) -> Option<String> {
+fn resolve_peer_token(state: &HubState, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("human") {
+        return trimmed.to_string();
+    }
+    state
+        .store
+        .resolve_peer(trimmed)
+        .ok()
+        .flatten()
+        .map(|p| p.id)
+        .unwrap_or_else(|| trimmed.to_string())
+}
+
+fn caller_peer_from_ctx(state: &HubState, ctx: &RequestContext<RoleServer>) -> Option<String> {
     let parts = ctx.extensions.get::<http::request::Parts>()?;
     if let Some(hdr) = parts
         .headers
@@ -57,15 +71,16 @@ fn caller_peer_from_ctx(ctx: &RequestContext<RoleServer>) -> Option<String> {
     {
         let trimmed = hdr.trim();
         if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
+            return Some(resolve_peer_token(state, trimmed));
         }
     }
     if let Some(query) = parts.uri.query() {
         for pair in query.split('&') {
-            if let Some((k, v)) = pair.split_once('=') {
-                if k == "peer" && !v.trim().is_empty() {
-                    return Some(v.trim().to_string());
-                }
+            if let Some((k, v)) = pair.split_once('=')
+                && k == "peer"
+                && !v.trim().is_empty()
+            {
+                return Some(resolve_peer_token(state, v));
             }
         }
     }
@@ -100,7 +115,7 @@ fn map_sg_err(err: SessionGraphError) -> ErrorData {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ListSessionsParams {
-    /// Target peer ID (e.g. "dsh", "antigravity", "chatgpt", "claude", "grok", "workbuddy", "workbuddy_ai", "codebuddy_cn", or "codebuddy").
+    /// Target peer ID or configured alias (e.g. "dsh", "antigravity", "chatgpt", "claude" or alias "cc", "grok", "workbuddy", "workbuddy_ai", "codebuddy_cn", or "codebuddy").
     pub peer_id: String,
     /// Optional workspace path substring filter.
     #[serde(default)]
@@ -187,7 +202,7 @@ pub struct McpAttachment {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct McpTargetRoute {
-    /// Target peer ID (e.g. "dsh", "antigravity", "chatgpt", "claude", "grok", "workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy", or "human" when replying directly to a human-initiated room message).
+    /// Target peer ID or configured alias (e.g. "dsh", "antigravity", "chatgpt", "claude" or alias "cc", "grok", "workbuddy", "workbuddy_ai", "codebuddy_cn", "codebuddy", or "human" when replying directly to a human-initiated room message).
     pub peer_id: String,
     /// Session routing strategy: "auto", {"kind":"auto"}, {"kind":"new","title":"...","cwd":"..."}, or {"kind":"existing","session_id":"..."}.
     #[serde(default)]
@@ -298,7 +313,7 @@ pub struct McpCallParams {
 
 #[tool_router]
 impl FlockMcpServer {
-    #[tool(description = "List all registered Flock peers, their online status, capabilities, inbound delivery mode (push_gui, push_cli, or pull_inbox), permissions, and global pause state.")]
+    #[tool(description = "List all registered Flock peers, their online status, aliases, capabilities, inbound delivery mode (push_gui, push_cli, or pull_inbox), permissions, and global pause state.")]
     pub async fn flock_roster(&self) -> Result<CallToolResult, ErrorData> {
         let peers = self
             .state
@@ -312,11 +327,12 @@ impl FlockMcpServer {
         }))
     }
 
-    #[tool(description = "List known sessions/conversations and their Idle/Busy state for a given Flock peer (enriched with SessionGraph history), with optional workspace_path, query, run_state, limit, and offset filters.")]
+    #[tool(description = "List known sessions/conversations and their Idle/Busy state for a given Flock peer ID or alias (enriched with SessionGraph history), with optional workspace_path, query, run_state, limit, and offset filters.")]
     pub async fn flock_list_sessions(
         &self,
         Parameters(params): Parameters<ListSessionsParams>,
     ) -> Result<CallToolResult, ErrorData> {
+        let canonical_peer_id = resolve_peer_token(&self.state, &params.peer_id);
         let run_state = match params.run_state.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             None => None,
             Some(raw) => {
@@ -340,22 +356,22 @@ impl FlockMcpServer {
         };
         let sessions = self
             .state
-            .list_sessions_filtered_for_peer(&params.peer_id, &filter)
+            .list_sessions_filtered_for_peer(&canonical_peer_id, &filter)
             .await
             .map_err(map_flock_err)?;
         json_result(json!({
-            "peer_id": params.peer_id,
+            "peer_id": canonical_peer_id,
             "sessions": sessions,
         }))
     }
 
-    #[tool(description = "Send a non-blocking message to one or more Flock peer targets (or \"human\" to post a reply directly into the Flock Room UI). Enforces permissions, hop limit, echo guard, and Busy-Aware Idle debounce delivery.")]
+    #[tool(description = "Send a non-blocking message to one or more Flock peer targets (by peer ID or configured alias, or \"human\" to post a reply directly into the Flock Room UI). Enforces permissions, hop limit, echo guard, and Busy-Aware Idle debounce delivery.")]
     pub async fn flock_send(
         &self,
         ctx: RequestContext<RoleServer>,
         Parameters(params): Parameters<SendParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let header_peer = caller_peer_from_ctx(&ctx);
+        let header_peer = caller_peer_from_ctx(&self.state, &ctx);
         let from_peer = params
             .from_peer
             .filter(|s| !s.trim().is_empty())
@@ -446,8 +462,9 @@ impl FlockMcpServer {
                 )
             })?;
 
+        let canonical_peer_id = resolve_peer_token(&self.state, &params.peer_id);
         let session = SessionRef {
-            peer_id: params.peer_id.clone(),
+            peer_id: canonical_peer_id.clone(),
             session_id: params.session_id.clone(),
             title: params.title,
             workspace_path: params.workspace_path,
@@ -462,12 +479,12 @@ impl FlockMcpServer {
         let stored = self
             .state
             .store
-            .get_session(&params.peer_id, &params.session_id)
+            .get_session(&canonical_peer_id, &params.session_id)
             .map_err(map_flock_err)?
             .unwrap_or(session);
         self.state
             .broadcast_ui(WsUiEvent::SessionUpdated(stored.clone()));
-        self.state.broadcast_peer_update(&params.peer_id).await;
+        self.state.broadcast_peer_update(&canonical_peer_id).await;
         self.state.queue_notify.notify_one();
 
         json_result(json!({
@@ -555,8 +572,8 @@ impl FlockMcpServer {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| caller_peer_from_ctx(&ctx));
+            .map(|raw| resolve_peer_token(&self.state, raw))
+            .or_else(|| caller_peer_from_ctx(&self.state, &ctx));
 
         if let Some(room_id) = params
             .room_id
@@ -667,7 +684,7 @@ impl FlockMcpServer {
         ctx: RequestContext<RoleServer>,
         Parameters(params): Parameters<McpListParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let peer_id = caller_peer_from_ctx(&ctx);
+        let peer_id = caller_peer_from_ctx(&self.state, &ctx);
         let res = self
             .state
             .mcp_hub
@@ -687,7 +704,7 @@ impl FlockMcpServer {
         ctx: RequestContext<RoleServer>,
         Parameters(params): Parameters<McpSchemaParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let peer_id = caller_peer_from_ctx(&ctx);
+        let peer_id = caller_peer_from_ctx(&self.state, &ctx);
         let res = self
             .state
             .mcp_hub
@@ -703,7 +720,7 @@ impl FlockMcpServer {
         ctx: RequestContext<RoleServer>,
         Parameters(params): Parameters<McpCallParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let peer_id = caller_peer_from_ctx(&ctx);
+        let peer_id = caller_peer_from_ctx(&self.state, &ctx);
         let args = params
             .arguments
             .map(Value::Object)
