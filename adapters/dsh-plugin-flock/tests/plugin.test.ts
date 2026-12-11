@@ -1191,13 +1191,28 @@ test('supports target strategies (Auto / Existing / New { cwd }) and preserves z
     const listTool = host.registeredTools.get('flock_list_sessions')!.def
     const sendTool = host.registeredTools.get('flock_send')!.def
 
-    for (const peerName of ['antigravity', 'dsh', 'chatgpt', 'claude', 'grok']) {
+    const allPeers = [
+      'antigravity',
+      'dsh',
+      'chatgpt',
+      'claude',
+      'grok',
+      'workbuddy',
+      'workbuddy_cli',
+      'workbuddy_ai',
+      'workbuddy_ai_cli',
+      'codebuddy_cn',
+      'codebuddy_cn_cli',
+      'codebuddy',
+      'codebuddy_cli',
+    ]
+    for (const peerName of allPeers) {
       assert.match(rosterTool.description, new RegExp(`\\b${peerName}\\b`, 'i'))
       assert.match(listTool.description, new RegExp(`\\b${peerName}\\b`, 'i'))
       assert.match(sendTool.description, new RegExp(`\\b${peerName}\\b`, 'i'))
     }
     const peerIdProp = listTool.parameters.properties.peer_id as { description: string }
-    for (const peerName of ['antigravity', 'dsh', 'chatgpt', 'claude', 'grok']) {
+    for (const peerName of allPeers) {
       assert.match(peerIdProp.description, new RegExp(`\\b${peerName}\\b`, 'i'))
     }
     for (const tool of [rosterTool, listTool, sendTool]) {
@@ -1926,12 +1941,22 @@ test('resolves FLOCK_ADDR fallback and custom peerId WS path with proper precede
   }
 })
 
-test('flock_sessiongraph tool description and source schema list all 6 sources', () => {
+test('flock_sessiongraph tool description and source schema list all 9 sources', () => {
   const tools = createFlockToolDefinitions({ httpUrl: 'http://127.0.0.1:47200' })
   const sgTool = tools.find((t) => t.name === 'flock_sessiongraph')!
   assert.ok(sgTool)
 
-  const expectedSources = ['dsh', 'antigravity', 'chatgpt', 'claude', 'grok', 'flock_rooms']
+  const expectedSources = [
+    'dsh',
+    'antigravity',
+    'chatgpt',
+    'claude',
+    'grok',
+    'workbuddy',
+    'workbuddy_ai',
+    'codebuddy',
+    'flock_rooms',
+  ]
   const sourceProp = sgTool.parameters.properties.source as {
     description: string
     enum?: string[]
