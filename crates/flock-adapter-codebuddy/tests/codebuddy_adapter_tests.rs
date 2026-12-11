@@ -6,9 +6,9 @@ use flock_adapter_codebuddy::{
     build_temp_mcp_config_json, classify_codebuddy_processes, decode_workspace_slug,
     discover_valid_skill_dirs, expand_tilde_with_home, find_binary_in_dirs,
     is_supported_codebuddy_mcp_transport, is_valid_codebuddy_mcp_server_id, is_windows_batch_file,
-    parse_file_uri, probe_cli_capability, resolve_home_dir_from_env, unwrap_windows_cmd_shim,
-    validate_codebuddy_mcp_server_id, validate_session_id, verify_json_allowlist_zero_interference,
-    verify_json_zero_interference,
+    parse_file_uri, probe_cli_capability, resolve_home_dir_from_env, should_omit_temp_mcp_config,
+    unwrap_windows_cmd_shim, validate_codebuddy_mcp_server_id, validate_session_id,
+    verify_json_allowlist_zero_interference, verify_json_zero_interference,
 };
 use flock_assets::{
     AssetPaths, HarnessAssetProvider, McpTransport, list_external_sources, scan_unmanaged_mcps,
@@ -970,7 +970,7 @@ fn cli_stream_args_zero_interference_temp_mcp_config_and_ndjson_parser() {
         },
         "-prompt with dash",
         CodeBuddyCliCapability::IdeWrapperWithCliFlag,
-        &mcp_path,
+        Some(&mcp_path),
         false,
     )
     .unwrap();
@@ -984,11 +984,21 @@ fn cli_stream_args_zero_interference_temp_mcp_config_and_ndjson_parser() {
         assert!(!args_cn.iter().any(|a| a == forbidden));
     }
 
+    let args_cn_omitted = build_codebuddy_args(
+        &CodeBuddyCliMode::New { cwd: None },
+        "hello",
+        CodeBuddyCliCapability::IdeWrapperWithCliFlag,
+        None,
+        false,
+    )
+    .unwrap();
+    assert!(!args_cn_omitted.iter().any(|a| a == "--mcp-config"));
+
     let args_standalone = build_codebuddy_args(
         &CodeBuddyCliMode::New { cwd: None },
         "hello",
         CodeBuddyCliCapability::StandaloneDirectCli,
-        &mcp_path,
+        Some(&mcp_path),
         false,
     )
     .unwrap();
@@ -998,7 +1008,7 @@ fn cli_stream_args_zero_interference_temp_mcp_config_and_ndjson_parser() {
         &CodeBuddyCliMode::New { cwd: None },
         "hello",
         CodeBuddyCliCapability::UnsupportedIdeWrapper,
-        &mcp_path,
+        Some(&mcp_path),
         false,
     )
     .is_err());
@@ -1481,5 +1491,314 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"d
         let _ = handle.await;
         assert!(!rt.is_session_busy("codebuddy_cli", "cbc-sess-7"));
         assert!(rt.is_session_idle(&peer, "cbc-sess-7").await.unwrap());
+    }
+}
+
+#[test]
+fn installer_shared_mcp_peer_priority_prefers_cn_over_legacy_cli() {
+    let sb = Sandbox::new();
+    fs::create_dir_all(&sb.codebuddy_home).unwrap();
+
+    let read_mcp_url = || -> String {
+        let v: serde_json::Value =
+            serde_json::from_slice(&fs::read(sb.layout.mcp_json_path()).unwrap()).unwrap();
+        v["mcpServers"]["flock"]["url"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    // 1. Applying all 4 peers in canonical order (`codebuddy_cli` last) MUST keep `peer=codebuddy_cn_cli`
+    for adapter in CodeBuddyInstallerAdapter::all() {
+        adapter.apply(&sb.installer_paths, false, None).unwrap();
+    }
+    assert!(
+        read_mcp_url().contains("peer=codebuddy_cn_cli&"),
+        "expected codebuddy_cn_cli priority after apply all, got {}",
+        read_mcp_url()
+    );
+
+    // 2. Rolling back `codebuddy_cn_cli` must fall back along `codebuddy_cn` > `codebuddy_cli` > `codebuddy`
+    CodeBuddyInstallerAdapter::cn_cli()
+        .rollback(&sb.installer_paths, false, None)
+        .unwrap();
+    assert!(
+        read_mcp_url().contains("peer=codebuddy_cn&"),
+        "expected codebuddy_cn next after cn_cli rollback, got {}",
+        read_mcp_url()
+    );
+
+    // 3. Rolling back `codebuddy_cn` falls back to `codebuddy_cli` (over `codebuddy`)
+    CodeBuddyInstallerAdapter::cn()
+        .rollback(&sb.installer_paths, false, None)
+        .unwrap();
+    assert!(
+        read_mcp_url().contains("peer=codebuddy_cli&"),
+        "expected codebuddy_cli next after cn rollback, got {}",
+        read_mcp_url()
+    );
+
+    // 4. Re-applying `codebuddy_cn_cli` when `codebuddy_cli` was already applied upgrades to `codebuddy_cn_cli`
+    CodeBuddyInstallerAdapter::cn_cli()
+        .apply(&sb.installer_paths, false, None)
+        .unwrap();
+    assert!(
+        read_mcp_url().contains("peer=codebuddy_cn_cli&"),
+        "expected codebuddy_cn_cli upgrade over codebuddy_cli, got {}",
+        read_mcp_url()
+    );
+}
+
+#[tokio::test]
+async fn cli_stream_omits_mcp_config_when_shared_mcp_json_active_and_surfaces_jsonl_errors() {
+    let sb = Sandbox::new();
+    fs::create_dir_all(&sb.codebuddy_home).unwrap();
+    let store = FlockStore::open(&sb.flock_home.join("flock.db")).unwrap();
+
+    // Apply `codebuddy_cn_cli` so `mcp.json` has an active, token-synced `mcpServers.flock`
+    CodeBuddyInstallerAdapter::cn_cli()
+        .apply(&sb.installer_paths, false, None)
+        .unwrap();
+    let token = fs::read_to_string(sb.flock_home.join("auth.token")).unwrap();
+    let token = token.trim().to_string();
+
+    // Unit checks for `should_omit_temp_mcp_config`:
+    // - IdeWrapperWithCliFlag + active synced mcp.json -> omit
+    assert!(should_omit_temp_mcp_config(
+        CodeBuddyCliCapability::IdeWrapperWithCliFlag,
+        Some(&sb.layout.mcp_json_path()),
+        &token,
+    ));
+    // - StandaloneDirectCli -> NEVER omit even with active mcp.json
+    assert!(!should_omit_temp_mcp_config(
+        CodeBuddyCliCapability::StandaloneDirectCli,
+        Some(&sb.layout.mcp_json_path()),
+        &token,
+    ));
+    // - Stale token -> do NOT omit
+    assert!(!should_omit_temp_mcp_config(
+        CodeBuddyCliCapability::IdeWrapperWithCliFlag,
+        Some(&sb.layout.mcp_json_path()),
+        "stale-wrong-token",
+    ));
+
+    // - `disabled: true` -> do NOT omit
+    let disabled_mcp = json!({
+        "mcpServers": {
+            "flock": {
+                "type": "http",
+                "disabled": true,
+                "url": format!("http://127.0.0.1:47200/mcp?peer=codebuddy_cn_cli&token={token}")
+            }
+        }
+    });
+    let disabled_path = sb.home.join("disabled-mcp.json");
+    fs::write(&disabled_path, serde_json::to_vec_pretty(&disabled_mcp).unwrap()).unwrap();
+    assert!(!should_omit_temp_mcp_config(
+        CodeBuddyCliCapability::IdeWrapperWithCliFlag,
+        Some(&disabled_path),
+        &token,
+    ));
+
+    #[cfg(unix)]
+    {
+        // 1. Live mock `buddycn --cli` with active `mcp.json` MUST NOT receive `--mcp-config`
+        let argv_dump_cn = sb.home.join("argv-cn.txt");
+        let mock_buddycn = sb.home.join("bin/buddycn-omit");
+        write_exec_script(
+            &mock_buddycn,
+            &format!(
+                r#"#!/bin/sh
+if [ "$1" = "--help" ]; then
+  echo "CodeBuddy CN 5.0.0"
+  echo "Usage: buddycn --cli -- [options]"
+  echo "  -p, --print"
+  echo "  --output-format <format>"
+  exit 0
+fi
+printf '%s\n' "$@" > "{}"
+printf '%s\n' '{{"type":"system","subtype":"init","session_id":"omit-sess-1"}}'
+printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"Total peers: 13.","session_id":"omit-sess-1"}}'
+"#,
+                argv_dump_cn.display()
+            ),
+        );
+        let rt_cn = CodeBuddyRuntimeAdapter::cn_cli()
+            .with_layout(sb.layout.clone())
+            .with_flock_home(&sb.flock_home)
+            .with_store(store.clone())
+            .with_binary_override(Some(mock_buddycn), false);
+        let cn_out = rt_cn
+            .dispatch(AdapterDispatchRequest {
+                peer: peer_profile(CodeBuddyPeer::CodeBuddyCnCli, DispatchPreference::CliOnly),
+                room_id: "r-omit".to_string(),
+                session_key: "new-omit".to_string(),
+                strategy: SessionStrategy::New {
+                    title: None,
+                    cwd: Some(sb.home.to_string_lossy().into_owned()),
+                },
+                messages: vec![],
+                caller_workspace: None,
+                is_new_session: true,
+            })
+            .await
+            .unwrap();
+        assert!(cn_out.delivered);
+        assert_eq!(cn_out.direct_reply.as_deref(), Some("Total peers: 13."));
+        let recorded_cn_args = fs::read_to_string(&argv_dump_cn).unwrap();
+        assert!(
+            !recorded_cn_args.lines().any(|l| l == "--mcp-config"),
+            "expected --mcp-config to be omitted when mcp.json is active, got:\n{recorded_cn_args}"
+        );
+
+        // 2. Standalone `cbc` with the exact same active `mcp.json` MUST STILL receive `--mcp-config`
+        let argv_dump_cbc = sb.home.join("argv-cbc.txt");
+        let mock_cbc = sb.home.join("bin/cbc");
+        write_exec_script(
+            &mock_cbc,
+            &format!(
+                r#"#!/bin/sh
+if [ "$1" = "--help" ]; then
+  echo "Usage: cbc [options]"
+  echo "  -p, --print"
+  echo "  --output-format <format>"
+  exit 0
+fi
+printf '%s\n' "$@" > "{}"
+printf '%s\n' '{{"type":"system","subtype":"init","session_id":"cbc-sess-9"}}'
+printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"cbc-sess-9"}}'
+"#,
+                argv_dump_cbc.display()
+            ),
+        );
+        let rt_cbc = CodeBuddyRuntimeAdapter::international_cli()
+            .with_layout(sb.layout.clone())
+            .with_flock_home(&sb.flock_home)
+            .with_store(store.clone())
+            .with_binary_override(Some(mock_cbc), false);
+        let cbc_out = rt_cbc
+            .dispatch(AdapterDispatchRequest {
+                peer: peer_profile(CodeBuddyPeer::CodeBuddyCli, DispatchPreference::CliOnly),
+                room_id: "r-cbc".to_string(),
+                session_key: "new-cbc".to_string(),
+                strategy: SessionStrategy::New {
+                    title: None,
+                    cwd: Some(sb.home.to_string_lossy().into_owned()),
+                },
+                messages: vec![],
+                caller_workspace: None,
+                is_new_session: true,
+            })
+            .await
+            .unwrap();
+        assert!(cbc_out.delivered);
+        let recorded_cbc_args = fs::read_to_string(&argv_dump_cbc).unwrap();
+        assert!(
+            recorded_cbc_args.lines().any(|l| l == "--mcp-config"),
+            "expected standalone cbc to still receive --mcp-config, got:\n{recorded_cbc_args}"
+        );
+
+        // 3. Generic `result.errors[0]` ("The agent could not complete this request.") surfaces
+        //    session JSONL `additionalDetails` (e.g. Duplicate tool names) and/or stderr!
+        let err_sid = "7e42eb33-fa36-4698-bfb5-723cc09e4ea0";
+        let proj_dir = sb.layout.projects_dir().join("Users-admin-www-flock");
+        fs::create_dir_all(&proj_dir).unwrap();
+        let jsonl_path = proj_dir.join(format!("{err_sid}.jsonl"));
+        fs::write(
+            &jsonl_path,
+            concat!(
+                r#"{"type":"message","role":"assistant","status":"incomplete","content":[{"type":"output_text","text":"Duplicate tool names found across MCP servers: mcp__flock__flock_list_sessions [mcpServers 0:flock=10,1:codebuddy-ide-host-mcp-proxy=46]"}],"providerData":{"error":{"message":"Duplicate tool names found across MCP servers: mcp__flock__flock_list_sessions"}}}"#,
+                "\n",
+                r#"{"type":"acp-terminal-state","stopReason":"error","error":{"code":"internal_error","message":"The agent could not complete this request.","additionalDetails":"Duplicate tool names found across MCP servers: mcp__flock__flock_list_sessions [mcpServers 0:flock=10,1:codebuddy-ide-host-mcp-proxy=46]"}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        let mock_err_cli = sb.home.join("bin/buddycn-err");
+        write_exec_script(
+            &mock_err_cli,
+            &format!(
+                r#"#!/bin/sh
+if [ "$1" = "--help" ]; then
+  echo "CodeBuddy CN 5.0.0"
+  echo "Usage: buddycn --cli -- [options]"
+  echo "  -p, --print"
+  echo "  --output-format <format>"
+  exit 0
+fi
+printf '%s\n' '{{"type":"system","subtype":"init","session_id":"{err_sid}"}}'
+printf '%s\n' '{{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["The agent could not complete this request."],"session_id":"{err_sid}"}}'
+"#,
+            ),
+        );
+        let rt_err = CodeBuddyRuntimeAdapter::cn_cli()
+            .with_layout(sb.layout.clone())
+            .with_flock_home(&sb.flock_home)
+            .with_store(store.clone())
+            .with_binary_override(Some(mock_err_cli), false);
+        let err = rt_err
+            .dispatch(AdapterDispatchRequest {
+                peer: peer_profile(CodeBuddyPeer::CodeBuddyCnCli, DispatchPreference::CliOnly),
+                room_id: "r-err".to_string(),
+                session_key: "new-err".to_string(),
+                strategy: SessionStrategy::New {
+                    title: None,
+                    cwd: None,
+                },
+                messages: vec![],
+                caller_workspace: None,
+                is_new_session: true,
+            })
+            .await
+            .unwrap_err();
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("Duplicate tool names found across MCP servers"),
+            "expected actionable JSONL error detail, got: {err_msg}"
+        );
+
+        // 4. Generic error without session JSONL falls back to stderr diagnostics
+        let mock_stderr_cli = sb.home.join("bin/buddycn-stderr");
+        write_exec_script(
+            &mock_stderr_cli,
+            r#"#!/bin/sh
+if [ "$1" = "--help" ]; then
+  echo "CodeBuddy CN 5.0.0"
+  echo "Usage: buddycn --cli -- [options]"
+  echo "  -p, --print"
+  echo "  --output-format <format>"
+  exit 0
+fi
+echo "Host MCP proxy connection refused on unix socket" >&2
+printf '%s\n' '{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["The agent could not complete this request."]}'
+exit 1
+"#,
+        );
+        let rt_stderr = CodeBuddyRuntimeAdapter::cn_cli()
+            .with_layout(sb.layout.clone())
+            .with_flock_home(&sb.flock_home)
+            .with_store(store)
+            .with_binary_override(Some(mock_stderr_cli), false);
+        let err2 = rt_stderr
+            .dispatch(AdapterDispatchRequest {
+                peer: peer_profile(CodeBuddyPeer::CodeBuddyCnCli, DispatchPreference::CliOnly),
+                room_id: "r-stderr".to_string(),
+                session_key: "new-stderr".to_string(),
+                strategy: SessionStrategy::New {
+                    title: None,
+                    cwd: None,
+                },
+                messages: vec![],
+                caller_workspace: None,
+                is_new_session: true,
+            })
+            .await
+            .unwrap_err();
+        let err2_msg = err2.to_string();
+        assert!(
+            err2_msg.contains("Host MCP proxy connection refused on unix socket"),
+            "expected stderr error detail, got: {err2_msg}"
+        );
     }
 }

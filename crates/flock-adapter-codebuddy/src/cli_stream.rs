@@ -5,20 +5,27 @@
 //! - NEVER passes `--model`, `--agent`, `--agent-mode`, `--api-key`, `--settings`,
 //!   `--permission-mode`, `-y`, `--dangerously-skip-permissions`, or API key env vars.
 //! - Uses `buddycn --cli -- -p --output-format stream-json [-r <session_id>] [--add-dir <cwd>]
-//!   [--allowedTools <9 mcp__flock__* + Read,Glob,Grep>] --mcp-config <temp_peer_mcp.json> <prompt>`
+//!   [--allowedTools <9 mcp__flock__* + Read,Glob,Grep>] [--mcp-config <temp_peer_mcp.json>] <prompt>`
 //!   (or direct `-p ...` without `--cli --` for standalone `codebuddy` / `cbc` CLIs).
-//! - Always supplies `--mcp-config <temp_peer_mcp.json>` (cleaned up via RAII [`TempMcpConfigGuard`])
-//!   because `buddycn --cli` enforces `strictMcpConfig: true` and blocks default user `mcp.json`.
+//! - For IDE wrapper CLIs (`CodeBuddyCliCapability::IdeWrapperWithCliFlag`, e.g. `buddycn --cli`),
+//!   omits `--mcp-config <temp_peer_mcp.json>` whenever shared `~/.codebuddy/mcp.json` already has an
+//!   enabled, token-synced `mcpServers.flock` entry, because `HeadlessCliHost` connects to
+//!   `codebuddy-ide-host-mcp-proxy` which already loads `~/.codebuddy/mcp.json` (passing both causes
+//!   `Duplicate tool names found across MCP servers`). For standalone CLIs or when `mcp.json` lacks
+//!   an active synced `flock` entry, supplies `--mcp-config <temp_peer_mcp.json>` via RAII
+//!   [`TempMcpConfigGuard`].
 
-use crate::installer::{build_codebuddy_mcp_entry, codebuddy_mcp_url};
+use crate::installer::{build_codebuddy_mcp_entry, codebuddy_mcp_url, is_shared_mcp_flock_active};
 use crate::layout::{
     CodeBuddyCliCapability, CodeBuddyPeer, is_windows_batch_file, probe_cli_capability_with_dirs,
     unwrap_windows_cmd_shim,
 };
+use crate::sessiongraph::locate_codebuddy_session_log;
 use flock_core::{FlockError, Result, StreamDeltaKind, StreamDeltaPayload, WsUiEvent};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
+use std::fs;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -102,6 +109,27 @@ impl TempMcpConfigGuard {
     }
 }
 
+/// Returns `true` when `--mcp-config <temp_peer_mcp.json>` should be omitted to avoid duplicate
+/// `mcp__flock__*` tool collisions with `codebuddy-ide-host-mcp-proxy`.
+///
+/// `IdeWrapperWithCliFlag` (`buddycn --cli`, modern `buddy --cli`) routes through the IDE's
+/// `HeadlessCliHost`, which attaches `codebuddy-ide-host-mcp-proxy` loading `~/.codebuddy/mcp.json`.
+/// Standalone CLIs (`codebuddy`, `cbc`) have no IDE host proxy and always need `--mcp-config`.
+pub fn should_omit_temp_mcp_config(
+    capability: CodeBuddyCliCapability,
+    shared_mcp_json: Option<&Path>,
+    expected_token: &str,
+) -> bool {
+    if capability != CodeBuddyCliCapability::IdeWrapperWithCliFlag {
+        return false;
+    }
+    let Some(path) = shared_mcp_json else {
+        return false;
+    };
+    let token = (!expected_token.trim().is_empty()).then_some(expected_token);
+    is_shared_mcp_flock_active(path, token)
+}
+
 /// Builds argv for headless CodeBuddy CLI invocation.
 ///
 /// Zero-Interference Invariant: NEVER emits `--model`, `--agent`, `--agent-mode`, `--api-key`,
@@ -110,7 +138,7 @@ pub fn build_codebuddy_args(
     mode: &CodeBuddyCliMode,
     prompt: &str,
     capability: CodeBuddyCliCapability,
-    mcp_config_path: &Path,
+    mcp_config_path: Option<&Path>,
     use_stdin: bool,
 ) -> Result<Vec<String>> {
     let mut args = Vec::new();
@@ -144,8 +172,10 @@ pub fn build_codebuddy_args(
 
     args.push("--allowedTools".to_string());
     args.push(codebuddy_headless_allowed_tools());
-    args.push("--mcp-config".to_string());
-    args.push(mcp_config_path.to_string_lossy().into_owned());
+    if let Some(mcp_path) = mcp_config_path {
+        args.push("--mcp-config".to_string());
+        args.push(mcp_path.to_string_lossy().into_owned());
+    }
 
     if !use_stdin {
         if prompt.starts_with('-') {
@@ -251,9 +281,7 @@ impl CodeBuddyStreamParser {
 
         if val.get("is_error").and_then(Value::as_bool) == Some(true) {
             self.is_error = true;
-            if let Some(err) = extract_error_text(&val) {
-                self.error_message = Some(err);
-            }
+            self.record_error_message(extract_error_text(&val));
         }
 
         let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
@@ -263,7 +291,7 @@ impl CodeBuddyStreamParser {
             let err =
                 extract_error_text(&val).unwrap_or_else(|| "codebuddy stream error".to_string());
             self.is_error = true;
-            self.error_message = Some(err.clone());
+            self.record_error_message(Some(err.clone()));
             let mut delta = self.make_delta(StreamDeltaKind::Status, err);
             delta.is_error = Some(true);
             deltas.push(delta);
@@ -354,9 +382,7 @@ impl CodeBuddyStreamParser {
         if ev_type == "result" {
             if matches!(subtype, "error" | "error_during_execution") {
                 self.is_error = true;
-                if let Some(err) = extract_error_text(&val) {
-                    self.error_message = Some(err);
-                }
+                self.record_error_message(extract_error_text(&val));
             }
             if !self.is_error
                 && let Some(res) = extract_text_from_fields(&val, &["result", "response", "text"])
@@ -496,6 +522,19 @@ impl CodeBuddyStreamParser {
         deltas
     }
 
+    fn record_error_message(&mut self, candidate: Option<String>) {
+        let Some(err) = candidate.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let replace = match self.error_message.as_deref() {
+            None => true,
+            Some(existing) => is_generic_error_message(existing) || !is_generic_error_message(&err),
+        };
+        if replace {
+            self.error_message = Some(err);
+        }
+    }
+
     fn make_delta(&self, kind: StreamDeltaKind, delta: String) -> StreamDeltaPayload {
         StreamDeltaPayload {
             peer_id: self.peer_id.clone(),
@@ -545,13 +584,15 @@ pub struct CodeBuddyCliRunOutcome {
 }
 
 /// Executes headless CodeBuddy CLI (`--cli -- -p --output-format stream-json` or standalone `-p`)
-/// as a subprocess with an ephemeral RAII `--mcp-config <temp_peer_mcp.json>`, streaming parsed
-/// [`StreamDeltaPayload`] events to `ui_tx` as they arrive and firing `on_session_discovered`
-/// immediately when `session_id` is observed.
+/// as a subprocess, omitting `--mcp-config` when `IdeWrapperWithCliFlag` already shares an active
+/// `mcpServers.flock` via `codebuddy-ide-host-mcp-proxy` and otherwise supplying an ephemeral RAII
+/// `--mcp-config <temp_peer_mcp.json>`. Streams parsed [`StreamDeltaPayload`] events to `ui_tx`
+/// as they arrive and fires `on_session_discovered` immediately when `session_id` is observed.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_codebuddy_cli(
     cli_bin: &Path,
     search_dirs: &[PathBuf],
+    codebuddy_home: Option<&Path>,
     peer: CodeBuddyPeer,
     mcp_token: &str,
     mode: &CodeBuddyCliMode,
@@ -572,7 +613,14 @@ pub async fn run_codebuddy_cli(
         )));
     }
 
-    let mcp_config_guard = TempMcpConfigGuard::create(peer, mcp_token)?;
+    let shared_mcp_json = codebuddy_home.map(|h| h.join("mcp.json"));
+    let omit_mcp_config =
+        should_omit_temp_mcp_config(capability, shared_mcp_json.as_deref(), mcp_token);
+    let mcp_config_guard = if omit_mcp_config {
+        None
+    } else {
+        Some(TempMcpConfigGuard::create(peer, mcp_token)?)
+    };
 
     let is_batch = is_windows_batch_file(cli_bin);
     let unwrapped = if is_batch {
@@ -586,8 +634,13 @@ pub async fn run_codebuddy_cli(
         && unwrapped.is_none()
         && (prompt.contains('\n') || prompt.contains('\r'));
 
-    let raw_args =
-        build_codebuddy_args(mode, prompt, capability, mcp_config_guard.path(), use_stdin)?;
+    let raw_args = build_codebuddy_args(
+        mode,
+        prompt,
+        capability,
+        mcp_config_guard.as_ref().map(TempMcpConfigGuard::path),
+        use_stdin,
+    )?;
     let (program, spawn_args) = match unwrapped {
         Some((prog, mut prefix_args)) => {
             prefix_args.extend(raw_args);
@@ -719,29 +772,43 @@ pub async fn run_codebuddy_cli(
     let stderr_text = stderr_task.await.unwrap_or_default();
     drop(mcp_config_guard);
 
+    let parsed_any_json = parser.parsed_any_json();
+    let emitted_any_delta = parser.emitted_any_delta();
+    let summary = parser.finish();
+    let effective_sid = summary.session_id.as_deref().or_else(|| match mode {
+        CodeBuddyCliMode::Resume { session_id, .. } => {
+            let trimmed = session_id.trim();
+            (!trimmed.is_empty()).then_some(trimmed)
+        }
+        CodeBuddyCliMode::New { .. } => None,
+    });
+
     if !status.success() {
-        let parsed_err = parser.error_message.clone();
-        let detail = parsed_err
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| first_non_empty_excerpt(&stderr_text))
-            .or_else(|| first_non_empty_excerpt(&raw_stdout))
-            .unwrap_or_else(|| format!("exit status {status}"));
+        let detail = enrich_cli_error_detail(
+            summary.error_message.as_deref(),
+            summary.final_response.as_deref(),
+            &stderr_text,
+            Some(&raw_stdout),
+            effective_sid,
+            codebuddy_home,
+        )
+        .unwrap_or_else(|| format!("exit status {status}"));
         return Err(FlockError::Internal(format!(
             "{} CLI failed: {detail}",
             peer.display_name()
         )));
     }
 
-    let parsed_any_json = parser.parsed_any_json();
-    let emitted_any_delta = parser.emitted_any_delta();
-    let summary = parser.finish();
-
     if summary.is_error {
-        let detail = summary
-            .error_message
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| first_non_empty_excerpt(&stderr_text))
-            .unwrap_or_else(|| format!("{} CLI reported stream error", peer.display_name()));
+        let detail = enrich_cli_error_detail(
+            summary.error_message.as_deref(),
+            summary.final_response.as_deref(),
+            &stderr_text,
+            None,
+            effective_sid,
+            codebuddy_home,
+        )
+        .unwrap_or_else(|| format!("{} CLI reported stream error", peer.display_name()));
         return Err(FlockError::Internal(format!(
             "{} CLI failed: {detail}",
             peer.display_name()
@@ -813,21 +880,48 @@ fn extract_text_from_fields(val: &Value, fields: &[&str]) -> Option<String> {
     None
 }
 
+fn extract_error_object_text(err: &Value) -> Option<String> {
+    if let Some(s) = err.as_str() {
+        let t = s.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+        return None;
+    }
+    let additional = err
+        .get("additionalDetails")
+        .or_else(|| err.get("details"))
+        .or_else(|| err.get("detail"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let message = err
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match (message, additional) {
+        (Some(msg), Some(extra)) if is_generic_error_message(msg) => {
+            Some(format!("{msg} ({extra})"))
+        }
+        (Some(msg), Some(extra)) if !msg.contains(extra) => Some(format!("{msg}: {extra}")),
+        (Some(msg), _) => Some(msg.to_string()),
+        (None, Some(extra)) => Some(extra.to_string()),
+        (None, None) => None,
+    }
+}
+
 fn extract_error_text(val: &Value) -> Option<String> {
-    if let Some(err) = val.get("error") {
-        if let Some(s) = err.as_str()
-            && !s.trim().is_empty()
-        {
-            return Some(s.trim().to_string());
-        }
-        if let Some(msg) = err.get("message").and_then(Value::as_str)
-            && !msg.trim().is_empty()
-        {
-            return Some(msg.trim().to_string());
-        }
+    if let Some(err) = val.get("error")
+        && let Some(text) = extract_error_object_text(err)
+    {
+        return Some(text);
     }
     if let Some(errors) = val.get("errors").and_then(Value::as_array) {
-        let joined: Vec<&str> = errors.iter().filter_map(Value::as_str).collect();
+        let joined: Vec<String> = errors
+            .iter()
+            .filter_map(extract_error_object_text)
+            .collect();
         if !joined.is_empty() {
             return Some(joined.join("; "));
         }
@@ -844,10 +938,143 @@ fn extract_error_text(val: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
+fn is_generic_error_message(msg: &str) -> bool {
+    let norm = msg.trim().trim_end_matches('.').to_ascii_lowercase();
+    matches!(
+        norm.as_str(),
+        "" | "the agent could not complete this request"
+            | "codebuddy stream error"
+            | "internal error"
+            | "internal_error"
+    )
+}
+
+fn enrich_cli_error_detail(
+    parsed_err: Option<&str>,
+    stream_text_fallback: Option<&str>,
+    stderr_text: &str,
+    raw_stdout: Option<&str>,
+    session_id: Option<&str>,
+    codebuddy_home: Option<&Path>,
+) -> Option<String> {
+    let parsed = parsed_err.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(err) = parsed
+        && !is_generic_error_message(err)
+    {
+        return Some(err.to_string());
+    }
+
+    let jsonl_detail = codebuddy_home
+        .zip(session_id)
+        .and_then(|(home, sid)| locate_codebuddy_session_log(home, sid))
+        .and_then(|log_path| extract_session_jsonl_error_detail(&log_path));
+
+    let extra_detail = jsonl_detail
+        .or_else(|| {
+            stream_text_fallback
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !is_generic_error_message(s))
+                .and_then(first_non_empty_excerpt)
+        })
+        .or_else(|| first_non_empty_excerpt(stderr_text));
+
+    match (parsed, extra_detail) {
+        (Some(base), Some(extra)) => {
+            if extra.contains(base) {
+                Some(extra)
+            } else {
+                Some(format!("{base} ({extra})"))
+            }
+        }
+        (None, Some(extra)) => Some(extra),
+        (Some(base), None) => Some(base.to_string()),
+        (None, None) => raw_stdout.and_then(first_non_empty_excerpt),
+    }
+}
+
+/// Inspects the tail of a CodeBuddy session JSONL file for actionable error details
+/// (e.g. `acp-terminal-state.error.additionalDetails`, `providerData.error.message`, or
+/// incomplete assistant `output_text` messages).
+pub fn extract_session_jsonl_error_detail(path: &Path) -> Option<String> {
+    let mut file = fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    const MAX_TAIL_BYTES: u64 = 128 * 1024;
+    let skip_first_partial = len > MAX_TAIL_BYTES;
+    if skip_first_partial {
+        file.seek(SeekFrom::End(-(MAX_TAIL_BYTES as i64))).ok()?;
+    }
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf).ok()?;
+    let raw = String::from_utf8_lossy(&buf);
+    let content = if skip_first_partial {
+        raw.split_once('\n').map_or(raw.as_ref(), |(_, rest)| rest)
+    } else {
+        raw.as_ref()
+    };
+
+    for line in content.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+
+        if let Some(err) = val.get("error") {
+            if let Some(extra) = err
+                .get("additionalDetails")
+                .or_else(|| err.get("details"))
+                .or_else(|| err.get("detail"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !is_generic_error_message(s))
+            {
+                return first_non_empty_excerpt(extra);
+            }
+            if let Some(msg) = err
+                .get("message")
+                .or_else(|| err.as_str().map(|_| err))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !is_generic_error_message(s))
+            {
+                return first_non_empty_excerpt(msg);
+            }
+        }
+
+        if let Some(pd_err) = val
+            .get("providerData")
+            .and_then(|p| p.get("error"))
+            .and_then(extract_error_object_text)
+            .filter(|s| !is_generic_error_message(s))
+        {
+            return first_non_empty_excerpt(&pd_err);
+        }
+
+        if val.get("status").and_then(Value::as_str) == Some("incomplete")
+            && let Some(items) = val.get("content").and_then(Value::as_array)
+        {
+            for item in items {
+                if let Some(t) = item
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !is_generic_error_message(s))
+                {
+                    return first_non_empty_excerpt(t);
+                }
+            }
+        }
+    }
+
+    None
+}
+
 fn first_non_empty_excerpt(text: &str) -> Option<String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return None;
     }
-    Some(trimmed.chars().take(400).collect())
+    Some(trimmed.chars().take(600).collect())
 }

@@ -36,7 +36,8 @@ pub use cli_stream::{
     CODEBUDDY_FLOCK_MCP_ALLOWED_TOOLS, CODEBUDDY_READONLY_BUILTIN_TOOLS, CodeBuddyCliMode,
     CodeBuddyCliRunOutcome, CodeBuddyStreamParser, CodeBuddyStreamSummary,
     DEFAULT_CODEBUDDY_CLI_TIMEOUT, TempMcpConfigGuard, build_codebuddy_args,
-    build_temp_mcp_config_json, codebuddy_headless_allowed_tools, run_codebuddy_cli,
+    build_temp_mcp_config_json, codebuddy_headless_allowed_tools,
+    extract_session_jsonl_error_detail, run_codebuddy_cli, should_omit_temp_mcp_config,
 };
 pub use flock_installer::guard::verify_json_zero_interference;
 pub use installer::{

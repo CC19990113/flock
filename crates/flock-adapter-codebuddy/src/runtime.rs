@@ -7,8 +7,9 @@
 //!   `codebuddy_cli`.
 //! - CLI peers (`codebuddy_cn_cli`, `codebuddy_cli`) declare `supports_gui=false, supports_cli=true,
 //!   supports_live_stream=true`, dynamically probe `--cli` / `-p` capability before spawning (never
-//!   hanging or crashing on older `CodeBuddy.app` `1.106.1` `buddy`), and pass an RAII
-//!   `--mcp-config` file because `buddycn --cli` enforces `strictMcpConfig: true`.
+//!   hanging or crashing on older `CodeBuddy.app` `1.106.1` `buddy`), and omit `--mcp-config` when
+//!   `buddycn --cli` already gets `mcpServers.flock` via `codebuddy-ide-host-mcp-proxy` (otherwise
+//!   supplying an ephemeral RAII `--mcp-config` file).
 //! - Merges `FlockStore` sessions with shared `~/.codebuddy/projects/**/*.jsonl` + strictly
 //!   read-only `~/.codebuddy/codebuddy.db`.
 //! - Workspace-aligned `resolve_auto_session` routing (never hijacks another workspace's session).
@@ -748,6 +749,7 @@ impl HarnessRuntimeAdapter for CodeBuddyRuntimeAdapter {
         let outcome = run_codebuddy_cli(
             &cli_bin,
             &search_dirs,
+            Some(self.layout.codebuddy_home.as_path()),
             self.peer,
             &mcp_token,
             &mode,

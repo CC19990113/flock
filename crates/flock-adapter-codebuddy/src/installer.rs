@@ -198,8 +198,11 @@ impl HarnessInstallerAdapter for CodeBuddyInstallerAdapter {
         } else {
             mcp_inspect.peer_id.as_deref() == Some(self.peer.peer_id())
         };
-        let mcp_applied =
-            mcp_inspect.has_entry && mcp_inspect.type_valid && peer_url_ok && mcp_inspect.token_synced;
+        let mcp_applied = mcp_inspect.has_entry
+            && !mcp_inspect.disabled
+            && mcp_inspect.type_valid
+            && peer_url_ok
+            && mcp_inspect.token_synced;
         let applied = enrolled_in_stash && mcp_applied && perms_ok;
 
         let (proc_gui, proc_cli) = if paths.probe_processes {
@@ -285,16 +288,11 @@ impl HarnessInstallerAdapter for CodeBuddyInstallerAdapter {
             load_or_create_auth_token(&paths.flock_home)?
         };
 
-        // Choose which peer ID appears in `mcpServers.flock.url`:
-        // - CLI peers write their own peer ID.
-        // - App peers preserve an already-applied CLI sibling's valid URL if present so `apply all`
-        //   prefers CLI peer identity in the single shared `mcp.json`.
-        let effective_url_peer = choose_effective_mcp_peer(
-            self.peer,
-            prior_stash.as_ref(),
-            &mcp_json_path,
-            Some(token.as_str()),
-        );
+        // Choose which peer ID appears in `mcpServers.flock.url` using deterministic priority:
+        // `codebuddy_cn_cli` > `codebuddy_cn` > `codebuddy_cli` > `codebuddy`.
+        // This ensures `flock apply all` (which visits `codebuddy_cli` last) never overwrites
+        // CN CLI identity with legacy `codebuddy_cli` when CN is applied.
+        let effective_url_peer = choose_effective_mcp_peer(self.peer, prior_stash.as_ref());
         let mcp_entry = build_codebuddy_mcp_entry(&codebuddy_mcp_url(effective_url_peer, &token));
 
         let mcp_plan = prepare_json_object_patch(
@@ -795,37 +793,37 @@ impl HarnessInstallerAdapter for CodeBuddyInstallerAdapter {
 // Sibling Coordination & URL Helpers
 // ============================================================================
 
+const fn mcp_peer_priority(peer: CodeBuddyPeer) -> u8 {
+    match peer {
+        CodeBuddyPeer::CodeBuddyCnCli => 0,
+        CodeBuddyPeer::CodeBuddyCn => 1,
+        CodeBuddyPeer::CodeBuddyCli => 2,
+        CodeBuddyPeer::CodeBuddy => 3,
+    }
+}
+
 fn choose_effective_mcp_peer(
     current: CodeBuddyPeer,
     prior_stash: Option<&CodeBuddySharedStash>,
-    mcp_json_path: &Path,
-    expected_token: Option<&str>,
 ) -> CodeBuddyPeer {
-    if current.is_cli() {
-        return current;
-    }
-    if let Some(shared) = prior_stash
-        && let Some(cli_sibling) = pick_preferred_sibling(&shared.applied_peers)
-        && cli_sibling.is_cli()
-    {
-        let inspect = inspect_codebuddy_mcp_config(mcp_json_path, expected_token);
-        if inspect.has_entry && inspect.type_valid && inspect.token_synced {
-            return cli_sibling;
+    let mut best = current;
+    if let Some(shared) = prior_stash {
+        for id in &shared.applied_peers {
+            if let Some(peer) = CodeBuddyPeer::from_peer_id(id)
+                && mcp_peer_priority(peer) < mcp_peer_priority(best)
+            {
+                best = peer;
+            }
         }
     }
-    current
+    best
 }
 
 fn pick_preferred_sibling(peers: &[String]) -> Option<CodeBuddyPeer> {
-    let parsed: Vec<CodeBuddyPeer> = peers
+    peers
         .iter()
         .filter_map(|id| CodeBuddyPeer::from_peer_id(id))
-        .collect();
-    parsed
-        .iter()
-        .copied()
-        .find(|p| p.is_cli())
-        .or_else(|| parsed.first().copied())
+        .min_by_key(|p| mcp_peer_priority(*p))
 }
 
 pub fn codebuddy_mcp_url(peer: CodeBuddyPeer, token: &str) -> String {
@@ -849,10 +847,22 @@ pub fn build_codebuddy_mcp_entry(mcp_url: &str) -> JsonValue {
 #[derive(Debug, Default)]
 struct CodeBuddyMcpInspect {
     has_entry: bool,
+    disabled: bool,
     type_valid: bool,
     peer_id: Option<String>,
     peer_is_codebuddy: bool,
     token_synced: bool,
+}
+
+/// Returns `true` when `path` (`~/.codebuddy/mcp.json`) already has an active, enabled,
+/// token-synced `mcpServers.flock` entry so `codebuddy-ide-host-mcp-proxy` will load it.
+pub(crate) fn is_shared_mcp_flock_active(path: &Path, expected_token: Option<&str>) -> bool {
+    let inspect = inspect_codebuddy_mcp_config(path, expected_token);
+    inspect.has_entry
+        && !inspect.disabled
+        && inspect.type_valid
+        && inspect.peer_is_codebuddy
+        && inspect.token_synced
 }
 
 fn inspect_codebuddy_mcp_config(path: &Path, expected_token: Option<&str>) -> CodeBuddyMcpInspect {
@@ -876,6 +886,10 @@ fn inspect_codebuddy_mcp_bytes(bytes: &[u8], expected_token: Option<&str>) -> Co
         };
     };
 
+    let disabled = obj
+        .get("disabled")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
     let type_valid = obj
         .get("type")
         .and_then(JsonValue::as_str)
@@ -883,6 +897,7 @@ fn inspect_codebuddy_mcp_bytes(bytes: &[u8], expected_token: Option<&str>) -> Co
     let Some(url) = obj.get("url").and_then(JsonValue::as_str) else {
         return CodeBuddyMcpInspect {
             has_entry: true,
+            disabled,
             type_valid,
             ..Default::default()
         };
@@ -902,6 +917,7 @@ fn inspect_codebuddy_mcp_bytes(bytes: &[u8], expected_token: Option<&str>) -> Co
 
     CodeBuddyMcpInspect {
         has_entry: true,
+        disabled,
         type_valid,
         peer_id: peer_param,
         peer_is_codebuddy,
@@ -957,6 +973,7 @@ fn check_codebuddy_mcp_doctor(
     let inspect = inspect_codebuddy_mcp_bytes(&bytes, expected_token);
     let ok = zi_ok
         && inspect.has_entry
+        && !inspect.disabled
         && inspect.type_valid
         && inspect.peer_is_codebuddy
         && inspect.token_synced;
@@ -974,6 +991,11 @@ fn check_codebuddy_mcp_doctor(
     } else if !inspect.has_entry {
         format!(
             "Missing mcpServers.flock in {} (run `flock apply {peer_id}`)",
+            path.display()
+        )
+    } else if inspect.disabled {
+        format!(
+            "mcpServers.flock is disabled in {} (remove \"disabled\": true or re-apply)",
             path.display()
         )
     } else if !inspect.type_valid || !inspect.peer_is_codebuddy {
