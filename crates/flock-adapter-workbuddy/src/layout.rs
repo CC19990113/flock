@@ -251,6 +251,11 @@ impl WorkBuddyLayout {
         self.workbuddy_home.join("mcp.json")
     }
 
+    /// Custom MCP trust store (`~/.workbuddy/mcp-approvals.json` or `~/.workbuddy-ai/mcp-approvals.json`).
+    pub fn mcp_approvals_path(&self) -> PathBuf {
+        self.workbuddy_home.join("mcp-approvals.json")
+    }
+
     /// Shared settings file (`~/.workbuddy/settings.json` or `~/.workbuddy-ai/settings.json`).
     pub fn settings_path(&self) -> PathBuf {
         self.workbuddy_home.join("settings.json")

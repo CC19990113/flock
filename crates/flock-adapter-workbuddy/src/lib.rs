@@ -39,7 +39,8 @@ pub use cli_stream::{
 pub use installer::{
     FileStashRecord, WORKBUDDY_FLOCK_MCP_PERMISSION_ENTRIES, WorkBuddyAdapterStash,
     WorkBuddyInstallerAdapter, build_patched_json_allowlist_bytes,
-    build_unpatched_json_allowlist_bytes, classify_workbuddy_processes, json_array_contains_all,
+    build_unpatched_json_allowlist_bytes, classify_workbuddy_processes,
+    compute_workbuddy_mcp_approval_key, compute_workbuddy_mcp_trust_hash, json_array_contains_all,
     json_array_contains_any, verify_json_allowlist_zero_interference,
 };
 pub use layout::{

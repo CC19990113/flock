@@ -2,11 +2,15 @@
 //! for both unified dual-mode WorkBuddy peers (`workbuddy`, `workbuddy_ai`).
 //!
 //! Features:
-//! - Hard Zero-Interference Redline guards across both files per variant:
+//! - Hard Zero-Interference Redline guards across all 3 files per variant:
 //!   1. `~/.workbuddy/mcp.json` (Domestic) or `~/.workbuddy-ai/mcp.json` (International):
 //!      manages ONLY `mcpServers.flock` (`{"type":"http","url":...}`) via
 //!      `build_patched_json_bytes`, `build_unpatched_json_bytes`, and `verify_json_zero_interference`.
-//!   2. `~/.workbuddy/settings.json` (Domestic) or `~/.workbuddy-ai/settings.json` (International):
+//!   2. `~/.workbuddy/mcp-approvals.json` (Domestic) or `~/.workbuddy-ai/mcp-approvals.json`
+//!      (International): manages ONLY `"<sha256(origin)>::flock": <unix_ms>` matching
+//!      WorkBuddy's `McpTrustStore` (`UserMcpProvider`) via `verify_json_zero_interference`,
+//!      leaving all other user-approved custom MCP entries untouched.
+//!   3. `~/.workbuddy/settings.json` (Domestic) or `~/.workbuddy-ai/settings.json` (International):
 //!      appends/strips ONLY the 9 `mcp__flock__*` strings inside `permissions.allow` via
 //!      `build_patched_json_allowlist_bytes`, `build_unpatched_json_allowlist_bytes`, and
 //!      `verify_json_allowlist_zero_interference`, leaving `sandbox`, `claw`, `enabledPlugins`,
@@ -31,9 +35,13 @@ use flock_installer::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as JsonValue};
+use sha2::{Digest, Sha256};
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
+use url::Url;
 
+const WORKBUDDY_MCP_SERVER_NAME: &str = "flock";
 const WORKBUDDY_MCP_KEY_PATH: [&str; 2] = ["mcpServers", "flock"];
 const WORKBUDDY_PERMISSIONS_ARRAY_PATH: [&str; 2] = ["permissions", "allow"];
 
@@ -71,6 +79,8 @@ pub struct WorkBuddyAdapterStash {
     pub applied_at: i64,
     pub mcp_json: FileStashRecord,
     pub settings_json: FileStashRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_approvals_json: Option<FileStashRecord>,
 }
 
 /// Parameterized WorkBuddy / WorkBuddy AI dual-mode installer adapter.
@@ -167,16 +177,20 @@ impl HarnessInstallerAdapter for WorkBuddyInstallerAdapter {
 
         let current_token = read_auth_token(&paths.flock_home);
         let mcp_json_path = layout.mcp_json_path();
+        let approvals_path = layout.mcp_approvals_path();
         let settings_path = layout.settings_path();
 
         let mcp_inspect =
             inspect_workbuddy_mcp_config(&mcp_json_path, variant, current_token.as_deref());
+        let approval_key =
+            resolve_workbuddy_approval_key(&mcp_json_path, &desc, current_token.as_deref());
+        let approvals_ok = inspect_workbuddy_mcp_approvals(&approvals_path, &approval_key);
         let perms_ok = inspect_workbuddy_settings_permissions(&settings_path);
         let mcp_applied = mcp_inspect.has_entry
             && mcp_inspect.type_valid
             && mcp_inspect.url_valid
             && mcp_inspect.token_synced;
-        let applied = mcp_applied && perms_ok;
+        let applied = mcp_applied && approvals_ok && perms_ok;
 
         let (proc_gui, proc_cli) = if paths.probe_processes {
             classify_workbuddy_processes(variant, &snapshot_processes())
@@ -187,11 +201,13 @@ impl HarnessInstallerAdapter for WorkBuddyInstallerAdapter {
         let running_cli = desc.supports_cli && (launcher.is_some() || proc_cli);
 
         let mut details = format!(
-            "workbuddy_home={} (exists={}), mcp_json={} (applied={}), settings={} (perms={}), app_bundle={}",
+            "workbuddy_home={} (exists={}), mcp_json={} (applied={}), approvals={} (approved={}), settings={} (perms={}), app_bundle={}",
             layout.workbuddy_home.display(),
             data_exists,
             mcp_json_path.display(),
             mcp_applied,
+            approvals_path.display(),
+            approvals_ok,
             settings_path.display(),
             perms_ok,
             app_bundle.is_some()
@@ -207,6 +223,9 @@ impl HarnessInstallerAdapter for WorkBuddyInstallerAdapter {
         }
         if mcp_inspect.has_entry && !mcp_inspect.token_synced {
             details.push_str(", token_stale=true");
+        }
+        if mcp_applied && !approvals_ok {
+            details.push_str(", approval_missing=true");
         }
         if settings_path.is_file() && !perms_ok {
             details.push_str(", permissions_drift=true");
@@ -237,9 +256,10 @@ impl HarnessInstallerAdapter for WorkBuddyInstallerAdapter {
         let variant = self.variant;
         let desc = self.descriptor();
         let mcp_json_path = layout.mcp_json_path();
+        let approvals_path = layout.mcp_approvals_path();
         let settings_path = layout.settings_path();
 
-        for target_path in [&mcp_json_path, &settings_path] {
+        for target_path in [&mcp_json_path, &approvals_path, &settings_path] {
             if layout.is_forbidden_path(target_path) {
                 return Err(FlockError::PermissionDenied(format!(
                     "Refusing to modify forbidden path: {}",
@@ -253,13 +273,17 @@ impl HarnessInstallerAdapter for WorkBuddyInstallerAdapter {
         } else {
             load_or_create_auth_token(&paths.flock_home)?
         };
+        let mcp_url = desc.mcp_url(&token);
+        let approval_key = compute_workbuddy_mcp_approval_key(&mcp_url);
 
         let mcp_plan = prepare_json_object_patch(
             &mcp_json_path,
             "mcp.json",
             &WORKBUDDY_MCP_KEY_PATH,
-            build_workbuddy_mcp_entry(&desc.mcp_url(&token)),
+            build_workbuddy_mcp_entry(&mcp_url),
         )?;
+
+        let approvals_plan = prepare_workbuddy_approvals_patch(&approvals_path, &approval_key)?;
 
         let settings_plan = prepare_json_allowlist_patch(
             &settings_path,
@@ -268,7 +292,7 @@ impl HarnessInstallerAdapter for WorkBuddyInstallerAdapter {
             WORKBUDDY_FLOCK_MCP_PERMISSION_ENTRIES,
         )?;
 
-        let any_changed = mcp_plan.changed || settings_plan.changed;
+        let any_changed = mcp_plan.changed || approvals_plan.changed || settings_plan.changed;
         if !any_changed {
             if !dry_run {
                 let mut stash = load_stash(paths)?;
@@ -279,16 +303,24 @@ impl HarnessInstallerAdapter for WorkBuddyInstallerAdapter {
                         .and_then(|v| v.get("applied_peers"))
                         .is_some();
                 let prev = read_adapter_stash(&stash, variant);
-                if prev.is_none() || had_legacy {
+                let missing_approvals_stash = prev
+                    .as_ref()
+                    .is_some_and(|existing| existing.mcp_approvals_json.is_none());
+                if prev.is_none() || had_legacy || missing_approvals_stash {
                     let entry = match prev {
                         Some(mut existing) => {
                             existing.applied_at = now_unix_secs();
+                            if existing.mcp_approvals_json.is_none() {
+                                existing.mcp_approvals_json =
+                                    Some(new_stash_record(&approvals_plan, None));
+                            }
                             existing
                         }
                         None => WorkBuddyAdapterStash {
                             applied_at: now_unix_secs(),
                             mcp_json: new_stash_record(&mcp_plan, None),
                             settings_json: new_stash_record(&settings_plan, None),
+                            mcp_approvals_json: Some(new_stash_record(&approvals_plan, None)),
                         },
                     };
                     write_adapter_stash(&mut stash, variant, Some(entry))?;
@@ -312,8 +344,10 @@ impl HarnessInstallerAdapter for WorkBuddyInstallerAdapter {
 
         let diff_preview = join_non_empty_diffs(&[
             mcp_plan.diff_preview.clone(),
+            approvals_plan.diff_preview.clone(),
             settings_plan.diff_preview.clone(),
         ]);
+        let needs_restart = mcp_plan.changed || approvals_plan.changed;
 
         if dry_run {
             return Ok(ApplyResult {
@@ -322,10 +356,11 @@ impl HarnessInstallerAdapter for WorkBuddyInstallerAdapter {
                 changed: true,
                 diff_preview,
                 backup_path: None,
-                needs_restart: false,
+                needs_restart,
                 message: format!(
-                    "Dry-run: would register mcpServers.flock in {} and pre-authorize 9 mcp__flock__* tools in {}",
+                    "Dry-run: would register mcpServers.flock in {}, trust it in {}, and pre-authorize 9 mcp__flock__* tools in {}",
                     mcp_json_path.display(),
+                    approvals_path.display(),
                     settings_path.display()
                 ),
             });
@@ -336,6 +371,13 @@ impl HarnessInstallerAdapter for WorkBuddyInstallerAdapter {
                 &mcp_plan.original_bytes,
                 &mcp_plan.proposed_bytes,
                 &WORKBUDDY_MCP_KEY_PATH,
+            )?;
+        }
+        if approvals_plan.changed {
+            verify_json_zero_interference(
+                &approvals_plan.original_bytes,
+                &approvals_plan.proposed_bytes,
+                &[approval_key.as_str()],
             )?;
         }
         if settings_plan.changed {
@@ -356,11 +398,18 @@ impl HarnessInstallerAdapter for WorkBuddyInstallerAdapter {
 
         let mut first_backup: Option<String> = None;
         let mcp_backup_name = format!("{}-mcp.json", variant.stash_key());
+        let approvals_backup_name = format!("{}-mcp-approvals.json", variant.stash_key());
         let settings_backup_name = format!("{}-settings.json", variant.stash_key());
         let mcp_backup = commit_json_plan(
             &mcp_plan,
             &backup_root,
             &mcp_backup_name,
+            &mut first_backup,
+        )?;
+        let approvals_backup = commit_json_plan(
+            &approvals_plan,
+            &backup_root,
+            &approvals_backup_name,
             &mut first_backup,
         )?;
         let settings_backup = commit_json_plan(
@@ -379,11 +428,18 @@ impl HarnessInstallerAdapter for WorkBuddyInstallerAdapter {
                     &settings_plan,
                     settings_backup,
                 ),
+                mcp_approvals_json: Some(match prev.mcp_approvals_json {
+                    Some(prev_app) => {
+                        merge_stash_record(prev_app, &approvals_plan, approvals_backup)
+                    }
+                    None => new_stash_record(&approvals_plan, approvals_backup),
+                }),
             },
             None => WorkBuddyAdapterStash {
                 applied_at: now_unix_secs(),
                 mcp_json: new_stash_record(&mcp_plan, mcp_backup),
                 settings_json: new_stash_record(&settings_plan, settings_backup),
+                mcp_approvals_json: Some(new_stash_record(&approvals_plan, approvals_backup)),
             },
         };
         write_adapter_stash(&mut stash, variant, Some(new_stash))?;
@@ -396,12 +452,14 @@ impl HarnessInstallerAdapter for WorkBuddyInstallerAdapter {
             changed: true,
             diff_preview,
             backup_path: first_backup,
-            needs_restart: false,
+            needs_restart,
             message: format!(
-                "Configured {} MCP in {} and pre-authorized 9 mcp__flock__* tools in {} (sandbox/claw/plugins/skills untouched).",
+                "Configured & trusted {} MCP in {} + {}, and pre-authorized 9 mcp__flock__* tools in {} (restart {} if currently open so McpTrustStore reloads mcp-approvals.json; sandbox/claw/plugins/skills untouched).",
                 variant.display_name(),
                 mcp_json_path.display(),
-                settings_path.display()
+                approvals_path.display(),
+                settings_path.display(),
+                variant.display_name(),
             ),
         })
     }
@@ -414,10 +472,13 @@ impl HarnessInstallerAdapter for WorkBuddyInstallerAdapter {
     ) -> Result<ApplyResult> {
         let layout = self.resolve_layout(paths);
         let variant = self.variant;
+        let desc = self.descriptor();
+        let current_token = read_auth_token(&paths.flock_home);
         let mcp_json_path = layout.mcp_json_path();
+        let approvals_path = layout.mcp_approvals_path();
         let settings_path = layout.settings_path();
 
-        for target_path in [&mcp_json_path, &settings_path] {
+        for target_path in [&mcp_json_path, &approvals_path, &settings_path] {
             if layout.is_forbidden_path(target_path) {
                 return Err(FlockError::PermissionDenied(format!(
                     "Refusing to modify forbidden path: {}",
@@ -429,12 +490,22 @@ impl HarnessInstallerAdapter for WorkBuddyInstallerAdapter {
         let mut stash = load_stash(paths)?;
         let prior_stash = read_adapter_stash(&stash, variant);
         let has_legacy_stash = stash.adapters.contains_key(variant.legacy_cli_id());
+        let approval_key =
+            resolve_workbuddy_approval_key(&mcp_json_path, &desc, current_token.as_deref());
 
         let mcp_rb = prepare_json_object_rollback(
             &mcp_json_path,
             "mcp.json",
             &WORKBUDDY_MCP_KEY_PATH,
             prior_stash.as_ref().map(|s| &s.mcp_json),
+        )?;
+        let approvals_rb = prepare_json_object_rollback(
+            &approvals_path,
+            "mcp-approvals.json",
+            &[approval_key.as_str()],
+            prior_stash
+                .as_ref()
+                .and_then(|s| s.mcp_approvals_json.as_ref()),
         )?;
         let settings_rb = prepare_json_allowlist_rollback(
             &settings_path,
@@ -444,7 +515,7 @@ impl HarnessInstallerAdapter for WorkBuddyInstallerAdapter {
             prior_stash.as_ref().map(|s| &s.settings_json),
         )?;
 
-        let any_changed = mcp_rb.changed || settings_rb.changed;
+        let any_changed = mcp_rb.changed || approvals_rb.changed || settings_rb.changed;
         if !any_changed && prior_stash.is_none() && !has_legacy_stash {
             return Ok(ApplyResult {
                 target: variant.harness_target(),
@@ -462,8 +533,10 @@ impl HarnessInstallerAdapter for WorkBuddyInstallerAdapter {
 
         let diff_preview = join_non_empty_diffs(&[
             mcp_rb.diff_preview.clone(),
+            approvals_rb.diff_preview.clone(),
             settings_rb.diff_preview.clone(),
         ]);
+        let needs_restart = mcp_rb.changed || approvals_rb.changed;
 
         if dry_run {
             return Ok(ApplyResult {
@@ -472,24 +545,33 @@ impl HarnessInstallerAdapter for WorkBuddyInstallerAdapter {
                 changed: any_changed || prior_stash.is_some() || has_legacy_stash,
                 diff_preview,
                 backup_path: None,
-                needs_restart: false,
+                needs_restart,
                 message: format!(
-                    "Dry-run: would roll back Flock entries from {} and {}",
+                    "Dry-run: would roll back Flock entries from {}, {}, and {}",
                     mcp_json_path.display(),
+                    approvals_path.display(),
                     settings_path.display()
                 ),
             });
         }
 
         let mut rollback_backup: Option<String> = None;
-        if mcp_rb.changed || settings_rb.changed {
+        if any_changed {
             let backup_root = match shared_backup {
                 Some(dir) => dir.to_path_buf(),
                 None => allocate_backup_dir(paths)?,
             };
             let mcp_pre_rb = format!("{}-mcp.json.pre-rollback", variant.stash_key());
+            let approvals_pre_rb =
+                format!("{}-mcp-approvals.json.pre-rollback", variant.stash_key());
             let settings_pre_rb = format!("{}-settings.json.pre-rollback", variant.stash_key());
             commit_json_rollback(&mcp_rb, &backup_root, &mcp_pre_rb, &mut rollback_backup)?;
+            commit_json_rollback(
+                &approvals_rb,
+                &backup_root,
+                &approvals_pre_rb,
+                &mut rollback_backup,
+            )?;
             commit_json_rollback(
                 &settings_rb,
                 &backup_root,
@@ -510,11 +592,12 @@ impl HarnessInstallerAdapter for WorkBuddyInstallerAdapter {
             changed: any_changed || prior_stash.is_some() || has_legacy_stash,
             diff_preview,
             backup_path: rollback_backup,
-            needs_restart: false,
+            needs_restart,
             message: format!(
-                "Rolled back {} Flock integration from {} and {}.",
+                "Rolled back {} Flock integration from {}, {}, and {}.",
                 variant.display_name(),
                 mcp_json_path.display(),
+                approvals_path.display(),
                 settings_path.display()
             ),
         })
@@ -560,6 +643,7 @@ impl HarnessInstallerAdapter for WorkBuddyInstallerAdapter {
             target: Some(peer_id.to_string()),
         });
 
+        let desc = self.descriptor();
         let current_token = read_auth_token(&paths.flock_home);
         let mcp_json_path = layout.mcp_json_path();
         let (mcp_check, mcp_has_entry) = check_workbuddy_mcp_doctor(
@@ -571,6 +655,13 @@ impl HarnessInstallerAdapter for WorkBuddyInstallerAdapter {
         );
         checks.push(mcp_check);
 
+        let approvals_path = layout.mcp_approvals_path();
+        let approval_key =
+            resolve_workbuddy_approval_key(&mcp_json_path, &desc, current_token.as_deref());
+        let (approvals_check, approvals_has_entry) =
+            check_workbuddy_approvals_doctor(peer_id, &approvals_path, &approval_key, installed);
+        checks.push(approvals_check);
+
         let settings_path = layout.settings_path();
         let (settings_check, settings_has_entries) =
             check_workbuddy_settings_doctor(peer_id, &settings_path, installed);
@@ -578,22 +669,25 @@ impl HarnessInstallerAdapter for WorkBuddyInstallerAdapter {
 
         let stash = load_stash(paths)?;
         let stashed = read_adapter_stash(&stash, variant).is_some();
-        let stash_consistent = !stashed || (mcp_has_entry && settings_has_entries);
+        let stash_consistent =
+            !stashed || (mcp_has_entry && approvals_has_entry && settings_has_entries);
         checks.push(DoctorCheck {
             name: format!("{peer_id}_stash_consistency"),
             ok: stash_consistent,
             message: if stash_consistent {
                 format!(
-                    "{} stash state matches {} and {}",
+                    "{} stash state matches {}, {}, and {}",
                     variant.display_name(),
                     mcp_json_path.display(),
+                    approvals_path.display(),
                     settings_path.display()
                 )
             } else {
                 format!(
-                    "Stash records {} as applied, but Flock entries are missing from {} or {}",
+                    "Stash records {} as applied, but Flock entries are missing from {}, {}, or {}",
                     peer_id,
                     mcp_json_path.display(),
+                    approvals_path.display(),
                     settings_path.display()
                 )
             },
@@ -845,6 +939,148 @@ fn check_workbuddy_settings_doctor(
             target: Some(peer_id.to_string()),
         },
         has_any,
+    )
+}
+
+/// Computes WorkBuddy's `McpTrustStore` `computeTrustConfigHash` for an HTTP/SSE MCP URL
+/// (`sha256(new URL(url).origin)` as lowercase hex, falling back to the raw URL on parse failure).
+pub fn compute_workbuddy_mcp_trust_hash(mcp_url: &str) -> String {
+    let origin = Url::parse(mcp_url)
+        .ok()
+        .filter(|u| u.origin().is_tuple())
+        .map(|u| u.origin().ascii_serialization())
+        .unwrap_or_else(|| mcp_url.to_string());
+    let digest = Sha256::digest(origin.as_bytes());
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// Computes WorkBuddy's `mcp-approvals.json` entry key (`"<sha256(origin)>::flock"`).
+pub fn compute_workbuddy_mcp_approval_key(mcp_url: &str) -> String {
+    format!(
+        "{}::{WORKBUDDY_MCP_SERVER_NAME}",
+        compute_workbuddy_mcp_trust_hash(mcp_url)
+    )
+}
+
+fn existing_flock_mcp_url(path: &Path) -> Option<String> {
+    let bytes = fs::read(path).ok()?;
+    let val = serde_json::from_slice::<JsonValue>(&bytes).ok()?;
+    json_get_key_path(&val, &WORKBUDDY_MCP_KEY_PATH)?
+        .as_object()?
+        .get("url")?
+        .as_str()
+        .map(ToString::to_string)
+}
+
+fn resolve_workbuddy_approval_key(
+    mcp_json_path: &Path,
+    desc: &HarnessDescriptor,
+    token: Option<&str>,
+) -> String {
+    let mcp_url = existing_flock_mcp_url(mcp_json_path)
+        .filter(|u| !u.trim().is_empty())
+        .unwrap_or_else(|| desc.mcp_url(token.unwrap_or("")));
+    compute_workbuddy_mcp_approval_key(&mcp_url)
+}
+
+fn inspect_workbuddy_mcp_approvals(path: &Path, approval_key: &str) -> bool {
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    inspect_workbuddy_mcp_approvals_bytes(&bytes, approval_key)
+}
+
+fn inspect_workbuddy_mcp_approvals_bytes(bytes: &[u8], approval_key: &str) -> bool {
+    let Ok(val) = serde_json::from_slice::<JsonValue>(bytes) else {
+        return false;
+    };
+    val.as_object()
+        .and_then(|obj| obj.get(approval_key))
+        .is_some_and(|v| v.as_f64().is_some_and(f64::is_finite))
+}
+
+fn prepare_workbuddy_approvals_patch(path: &Path, approval_key: &str) -> Result<JsonPatchPlan> {
+    let existing_number = fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<JsonValue>(&bytes).ok())
+        .and_then(|val| val.as_object()?.get(approval_key).cloned())
+        .filter(|v| v.as_f64().is_some_and(f64::is_finite));
+    let entry = existing_number.unwrap_or_else(|| {
+        let millis = chrono::Utc::now().timestamp_millis().max(1);
+        JsonValue::from(millis)
+    });
+    prepare_json_object_patch(path, "mcp-approvals.json", &[approval_key], entry)
+}
+
+fn check_workbuddy_approvals_doctor(
+    peer_id: &str,
+    path: &Path,
+    approval_key: &str,
+    installed: bool,
+) -> (DoctorCheck, bool) {
+    let check_name = format!("{peer_id}_mcp_approvals");
+    if !path.is_file() {
+        return (
+            DoctorCheck {
+                name: check_name,
+                ok: !installed,
+                message: format!(
+                    "WorkBuddy mcp-approvals.json not found at {} (run `flock apply {peer_id}` to trust mcpServers.flock)",
+                    path.display()
+                ),
+                target: Some(peer_id.to_string()),
+            },
+            false,
+        );
+    }
+
+    let Ok(bytes) = fs::read(path) else {
+        return (
+            DoctorCheck {
+                name: check_name,
+                ok: false,
+                message: format!("Failed to read {}", path.display()),
+                target: Some(peer_id.to_string()),
+            },
+            false,
+        );
+    };
+
+    let zi_ok = build_unpatched_json_bytes(&bytes, &[approval_key], false).is_ok();
+    let approved = inspect_workbuddy_mcp_approvals_bytes(&bytes, approval_key);
+    let ok = zi_ok && approved;
+
+    let message = if ok {
+        format!(
+            "mcpServers.flock trusted in {} ({})",
+            path.display(),
+            approval_key
+        )
+    } else if !zi_ok {
+        format!(
+            "Invalid JSON or zero-interference check failed in {}",
+            path.display()
+        )
+    } else {
+        format!(
+            "approval_missing=true: missing {} in {} (run `flock apply {peer_id}` then restart WorkBuddy)",
+            approval_key,
+            path.display()
+        )
+    };
+
+    (
+        DoctorCheck {
+            name: check_name,
+            ok,
+            message,
+            target: Some(peer_id.to_string()),
+        },
+        approved,
     )
 }
 

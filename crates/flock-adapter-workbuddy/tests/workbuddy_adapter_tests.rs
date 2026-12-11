@@ -2,8 +2,9 @@ use flock_adapter_workbuddy::{
     WORKBUDDY_AUTH_REQUIRED_MARKER, WORKBUDDY_FLOCK_MCP_PERMISSION_ENTRIES,
     WorkBuddyAssetProvider, WorkBuddyCliMode, WorkBuddyInstallerAdapter, WorkBuddyLayout,
     WorkBuddyRuntimeAdapter, WorkBuddySessionScanner, WorkBuddyStreamParser, WorkBuddyVariant,
-    build_workbuddy_args, build_workbuddy_env, classify_workbuddy_processes, parse_workbuddy_jsonl,
-    scan_valid_skill_dirs, verify_json_allowlist_zero_interference,
+    build_workbuddy_args, build_workbuddy_env, classify_workbuddy_processes,
+    compute_workbuddy_mcp_approval_key, parse_workbuddy_jsonl, scan_valid_skill_dirs,
+    verify_json_allowlist_zero_interference,
 };
 use flock_assets::{
     AssetPaths, HarnessAssetProvider, McpTransport, create_or_update_skill, list_external_sources,
@@ -352,14 +353,16 @@ fn registry_apply_all_and_rollback_all_international_from_scratch() {
         .unwrap();
     assert!(apply_all.changed);
     assert!(intl_home.join("mcp.json").is_file());
+    assert!(intl_home.join("mcp-approvals.json").is_file());
     assert!(intl_home.join("settings.json").is_file());
 
-    // Rollback All removes newly-created empty mcp.json and settings.json cleanly
+    // Rollback All removes newly-created empty mcp.json, mcp-approvals.json, and settings.json cleanly
     let rb_all = reg
         .rollback_target(&sb.installer_paths, HarnessTarget::All, false)
         .unwrap();
     assert!(rb_all.changed);
     assert!(!intl_home.join("mcp.json").exists());
+    assert!(!intl_home.join("mcp-approvals.json").exists());
     assert!(!intl_home.join("settings.json").exists());
 }
 
@@ -1253,5 +1256,68 @@ printf '{{"type":"result","subtype":"success","session_id":"wbai-busy-1","result
     assert_eq!(
         fs::read_to_string(&captured_cfg_dir).unwrap(),
         intl.workbuddy_home.to_string_lossy()
+    );
+}
+
+#[test]
+fn mcp_approvals_trust_store_zero_interference_drift_and_rollback() {
+    let sb = Sandbox::new();
+    let expected_key = compute_workbuddy_mcp_approval_key(
+        "http://127.0.0.1:47200/mcp?peer=workbuddy_ai&token=abc",
+    );
+    // sha256("http://127.0.0.1:47200")::flock matching WorkBuddy's McpTrustStore
+    assert_eq!(
+        expected_key,
+        "924f0fd32a9c077620886e80f50de306a68527155867ea51dca09482c33a630b::flock"
+    );
+
+    let intl_home = sb.wb_home(WorkBuddyVariant::International);
+    fs::create_dir_all(&intl_home).unwrap();
+    let orig_approvals = b"{\n  \"deadbeef::custom_other\": 1700000000000\n}\n";
+    fs::write(intl_home.join("mcp-approvals.json"), orig_approvals).unwrap();
+
+    let adapter = WorkBuddyInstallerAdapter::workbuddy_ai();
+    let res = adapter.apply(&sb.installer_paths, false, None).unwrap();
+    assert!(res.changed);
+    assert!(res.needs_restart);
+
+    let after: serde_json::Value =
+        serde_json::from_slice(&fs::read(intl_home.join("mcp-approvals.json")).unwrap()).unwrap();
+    assert_eq!(after["deadbeef::custom_other"], json!(1700000000000_i64));
+    assert!(after[&expected_key].as_i64().is_some_and(|v| v > 0));
+
+    // Idempotent re-apply keeps the existing timestamp untouched and reports changed=false
+    let ts_before = after[&expected_key].as_i64().unwrap();
+    let idem = adapter.apply(&sb.installer_paths, false, None).unwrap();
+    assert!(!idem.changed);
+    let after_idem: serde_json::Value =
+        serde_json::from_slice(&fs::read(intl_home.join("mcp-approvals.json")).unwrap()).unwrap();
+    assert_eq!(after_idem[&expected_key], json!(ts_before));
+
+    // Deleting the flock approval key triggers detect drift + doctor failure
+    fs::write(intl_home.join("mcp-approvals.json"), orig_approvals).unwrap();
+    let det = adapter.detect(&sb.installer_paths).unwrap();
+    assert!(!det.applied);
+    assert!(det.details.contains("approval_missing=true"));
+    let docs = adapter.doctor(&sb.installer_paths).unwrap();
+    let approval_doc = docs
+        .iter()
+        .find(|c| c.name == "workbuddy_ai_mcp_approvals")
+        .unwrap();
+    assert!(!approval_doc.ok);
+
+    // Re-applying repairs only mcp-approvals.json
+    let repair = adapter.apply(&sb.installer_paths, false, None).unwrap();
+    assert!(repair.changed);
+    assert!(repair.needs_restart);
+    assert!(adapter.detect(&sb.installer_paths).unwrap().applied);
+    assert!(adapter.doctor(&sb.installer_paths).unwrap().iter().all(|c| c.ok));
+
+    // Rollback restores exact pre-Flock mcp-approvals.json bytes
+    let rb = adapter.rollback(&sb.installer_paths, false, None).unwrap();
+    assert!(rb.changed);
+    assert_eq!(
+        fs::read(intl_home.join("mcp-approvals.json")).unwrap(),
+        orig_approvals
     );
 }
