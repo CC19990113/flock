@@ -80,26 +80,48 @@ fn request_builders_are_zero_interference() {
     assert_eq!(init["clientInfo"]["name"], "flock");
     assert!(find_forbidden_key(&init).is_none());
 
-    let (m, p) = build_thread_request(&CodexCliMode::New {
-        cwd: Some("/work/repo".to_string()),
-    });
+    let (m, p) = build_thread_request(
+        &CodexCliMode::New {
+            cwd: Some("/work/repo".to_string()),
+        },
+        false,
+    );
     assert_eq!(m, "thread/start");
     assert_eq!(p, json!({ "cwd": "/work/repo" }));
 
-    let (m, p) = build_thread_request(&CodexCliMode::New { cwd: None });
+    let (m, p) = build_thread_request(&CodexCliMode::New { cwd: None }, false);
     assert_eq!(m, "thread/start");
     assert_eq!(p, json!({}));
 
-    let (m, p) = build_thread_request(&CodexCliMode::Resume {
-        session_id: " thr-9 ".to_string(),
-        cwd: Some("/work/repo".to_string()),
-    });
+    let (m, p) = build_thread_request(
+        &CodexCliMode::Resume {
+            session_id: " thr-9 ".to_string(),
+            cwd: Some("/work/repo".to_string()),
+        },
+        false,
+    );
     assert_eq!(m, "thread/resume");
     assert_eq!(
         p,
         json!({ "threadId": "thr-9", "cwd": "/work/repo", "excludeTurns": true })
     );
     assert!(find_forbidden_key(&p).is_none());
+
+    let (m, p_skip) = build_thread_request(
+        &CodexCliMode::New {
+            cwd: Some("/work/repo".to_string()),
+        },
+        true,
+    );
+    assert_eq!(m, "thread/start");
+    assert_eq!(
+        p_skip,
+        json!({
+            "cwd": "/work/repo",
+            "approvalPolicy": "never",
+            "sandbox": "danger-full-access",
+        })
+    );
 
     let t = build_turn_start_params("thr-9", "-- hello\nworld");
     assert_eq!(
@@ -183,6 +205,7 @@ fn server_requests_are_always_answered_with_echoed_ids() {
         &json!({ "serverName": "github" }),
         &ctx(),
         Some(&accept_all),
+        false,
     );
     assert_eq!(reply.response["id"], json!(0));
     assert_eq!(reply.response["result"]["action"], "accept");
@@ -195,6 +218,7 @@ fn server_requests_are_always_answered_with_echoed_ids() {
         &cua_params(),
         &ctx(),
         None,
+        false,
     );
     assert_eq!(reply.response["result"]["_meta"]["persist"], "session");
     assert!(matches!(reply.events[0], WsUiEvent::StreamDelta(_)));
@@ -205,6 +229,7 @@ fn server_requests_are_always_answered_with_echoed_ids() {
         &json!({ "command": "rm -rf /" }),
         &ctx(),
         None,
+        false,
     );
     assert_eq!(reply.response["id"], json!("abc"));
     assert_eq!(reply.response["result"], json!({ "decision": "decline" }));
@@ -215,17 +240,48 @@ fn server_requests_are_always_answered_with_echoed_ids() {
             .any(|e| matches!(e, WsUiEvent::ApprovalBlocked(b) if b.reason.contains("rm -rf /")))
     );
 
-    let reply = resolve_server_request(&json!(1), "item/fileChange/requestApproval", &json!({}), &ctx(), None);
+    let reply = resolve_server_request(&json!(1), "item/fileChange/requestApproval", &json!({}), &ctx(), None, false);
     assert_eq!(reply.response["result"]["decision"], "decline");
-    let reply = resolve_server_request(&json!(2), "execCommandApproval", &json!({}), &ctx(), None);
+    let reply = resolve_server_request(&json!(2), "execCommandApproval", &json!({}), &ctx(), None, false);
     assert_eq!(reply.response["result"]["decision"], "denied");
-    let reply = resolve_server_request(&json!(3), "applyPatchApproval", &json!({}), &ctx(), None);
+    let reply = resolve_server_request(&json!(3), "applyPatchApproval", &json!({}), &ctx(), None, false);
     assert_eq!(reply.response["result"]["decision"], "denied");
-    let reply = resolve_server_request(&json!(4), "item/permissions/requestApproval", &json!({}), &ctx(), None);
+    let reply = resolve_server_request(&json!(4), "item/permissions/requestApproval", &json!({}), &ctx(), None, false);
     assert_eq!(reply.response["result"]["permissions"], json!({}));
-    let reply = resolve_server_request(&json!(5), "item/tool/requestUserInput", &json!({}), &ctx(), None);
+
+    // When skip_permissions=true, approvals are auto-accepted without emitting ApprovalBlocked.
+    let reply = resolve_server_request(
+        &json!("auto-1"),
+        "item/commandExecution/requestApproval",
+        &json!({ "command": "cargo test" }),
+        &ctx(),
+        None,
+        true,
+    );
+    assert_eq!(reply.response["result"], json!({ "decision": "accept" }));
+    assert!(!reply.events.iter().any(|e| matches!(e, WsUiEvent::ApprovalBlocked(_))));
+    let reply = resolve_server_request(&json!("auto-2"), "item/fileChange/requestApproval", &json!({}), &ctx(), None, true);
+    assert_eq!(reply.response["result"], json!({ "decision": "accept" }));
+    let reply = resolve_server_request(&json!("auto-3"), "execCommandApproval", &json!({}), &ctx(), None, true);
+    assert_eq!(reply.response["result"], json!({ "decision": "approved" }));
+    let reply = resolve_server_request(&json!("auto-4"), "applyPatchApproval", &json!({}), &ctx(), None, true);
+    assert_eq!(reply.response["result"], json!({ "decision": "approved" }));
+    let reply = resolve_server_request(
+        &json!("auto-5"),
+        "item/permissions/requestApproval",
+        &json!({ "permissions": { "network": true } }),
+        &ctx(),
+        None,
+        true,
+    );
+    assert_eq!(
+        reply.response["result"],
+        json!({ "permissions": { "network": true }, "scope": "session" })
+    );
+
+    let reply = resolve_server_request(&json!(5), "item/tool/requestUserInput", &json!({}), &ctx(), None, false);
     assert_eq!(reply.response["result"], json!({ "answers": {} }));
-    let reply = resolve_server_request(&json!(6), "item/tool/call", &json!({}), &ctx(), None);
+    let reply = resolve_server_request(&json!(6), "item/tool/call", &json!({}), &ctx(), None, false);
     assert_eq!(reply.response["result"]["success"], false);
 
     let reply = resolve_server_request(
@@ -234,6 +290,7 @@ fn server_requests_are_always_answered_with_echoed_ids() {
         &json!({}),
         &ctx(),
         None,
+        false,
     );
     assert_eq!(reply.response["id"], json!("srv-x"));
     assert_eq!(reply.response["error"]["code"], -32601);
@@ -392,6 +449,7 @@ async fn run_fake(
         elicitation_handler: handler.as_deref(),
         timeout,
         handshake_timeout,
+        skip_permissions: false,
     })
     .await;
     let elapsed = started.elapsed();
@@ -596,6 +654,7 @@ async fn app_server_fires_session_discovered_before_turn_starts() {
             elicitation_handler: None,
             timeout: T,
             handshake_timeout: HS,
+            skip_permissions: false,
         })
         .await
     });
@@ -762,6 +821,7 @@ async fn app_server_cancellation_kills_child() {
             elicitation_handler: None,
             timeout: T,
             handshake_timeout: HS,
+            skip_permissions: false,
         })
         .await
     });

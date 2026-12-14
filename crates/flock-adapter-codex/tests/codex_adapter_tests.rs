@@ -750,12 +750,22 @@ fn cli_stream_builds_zero_interference_args_and_parses_codex_ndjson() {
         },
         "-dash-prompt",
         false,
+        false,
     );
     assert_eq!(
         args_new,
         vec!["exec", "--skip-git-repo-check", "--json", "--", "-dash-prompt"]
     );
-    for forbidden in ["--model", "--provider", "--profile", "-p", "--config", "-c", "--api-key"] {
+    for forbidden in [
+        "--model",
+        "--provider",
+        "--profile",
+        "-p",
+        "--config",
+        "-c",
+        "--api-key",
+        "--dangerously-bypass-approvals-and-sandbox",
+    ] {
         assert!(!args_new.iter().any(|a| a == forbidden));
     }
 
@@ -766,16 +776,50 @@ fn cli_stream_builds_zero_interference_args_and_parses_codex_ndjson() {
         },
         "continue",
         false,
+        false,
     );
     assert_eq!(
         args_resume,
         vec!["exec", "resume", "thr-123", "--skip-git-repo-check", "--json", "continue"]
     );
 
-    let args_stdin = build_codex_args(&CodexCliMode::New { cwd: None }, "line1\nline2", true);
+    let args_stdin = build_codex_args(&CodexCliMode::New { cwd: None }, "line1\nline2", true, false);
     assert_eq!(
         args_stdin,
         vec!["exec", "--skip-git-repo-check", "--json", "-"]
+    );
+
+    let args_skip = build_codex_args(&CodexCliMode::New { cwd: None }, "run", false, true);
+    assert_eq!(
+        args_skip,
+        vec![
+            "exec",
+            "--dangerously-bypass-approvals-and-sandbox",
+            "--skip-git-repo-check",
+            "--json",
+            "run"
+        ]
+    );
+    let args_resume_skip = build_codex_args(
+        &CodexCliMode::Resume {
+            session_id: "thr-123".to_string(),
+            cwd: None,
+        },
+        "run",
+        false,
+        true,
+    );
+    assert_eq!(
+        args_resume_skip,
+        vec![
+            "exec",
+            "resume",
+            "thr-123",
+            "--dangerously-bypass-approvals-and-sandbox",
+            "--skip-git-repo-check",
+            "--json",
+            "run"
+        ]
     );
 
     assert!(is_codex_active_writer_conflict(

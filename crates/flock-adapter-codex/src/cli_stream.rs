@@ -1,9 +1,9 @@
 //! Headless `codex` CLI command builder, Windows `.cmd` shim unwrapper, active-writer
 //! `codex queue` fallback, and `--json` NDJSON stream parser.
 //!
-//! Strictly Zero-Interference:
-//! - NEVER passes `--model`, `--provider`, `-p`/`--profile`, `--config`/`-c`, `--api-key`,
-//!   or `--dangerously-bypass-approvals-and-sandbox`.
+//! Strictly Zero-Interference by default:
+//! - NEVER passes `--model`, `--provider`, `-p`/`--profile`, `--config`/`-c`, or `--api-key`.
+//! - Only emits `--dangerously-bypass-approvals-and-sandbox` when `skip_permissions` is `true`.
 //! - Uses `codex exec --skip-git-repo-check --json` for new sessions and
 //!   `codex exec resume <session_id> --skip-git-repo-check --json` for existing sessions.
 
@@ -49,17 +49,29 @@ impl CodexCliMode {
 /// Builds argv for headless `codex exec` / `codex exec resume`.
 ///
 /// Zero-Interference Invariant: never emits `--model`, `--provider`, `--profile`, `-p`,
-/// `--config`, `-c`, `--api-key`, or `--dangerously-bypass-approvals-and-sandbox`.
-pub fn build_codex_args(mode: &CodexCliMode, prompt: &str, use_stdin: bool) -> Vec<String> {
+/// `--config`, `-c`, or `--api-key`, and only emits `--dangerously-bypass-approvals-and-sandbox`
+/// when `skip_permissions` is explicitly `true`.
+pub fn build_codex_args(
+    mode: &CodexCliMode,
+    prompt: &str,
+    use_stdin: bool,
+    skip_permissions: bool,
+) -> Vec<String> {
     let mut args = vec!["exec".to_string()];
     match mode {
         CodexCliMode::New { .. } => {
+            if skip_permissions {
+                args.push("--dangerously-bypass-approvals-and-sandbox".to_string());
+            }
             args.push("--skip-git-repo-check".to_string());
             args.push("--json".to_string());
         }
         CodexCliMode::Resume { session_id, .. } => {
             args.push("resume".to_string());
             args.push(session_id.trim().to_string());
+            if skip_permissions {
+                args.push("--dangerously-bypass-approvals-and-sandbox".to_string());
+            }
             args.push("--skip-git-repo-check".to_string());
             args.push("--json".to_string());
         }
@@ -95,6 +107,12 @@ pub fn is_codex_active_writer_conflict(stderr: &str, stdout: &str) -> bool {
         lower.contains("already has an active writer") || lower.contains("thread-store conflict")
     };
     matches_text(stderr) || matches_text(stdout)
+}
+
+/// Returns `true` when an error message indicates the target Codex rollout/thread does not exist.
+pub fn is_codex_missing_thread_error(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("no rollout found for thread id") || lower.contains("thread not found")
 }
 
 /// Aggregated result returned after parsing a full `codex exec --json` stream.
@@ -410,6 +428,7 @@ pub async fn run_codex_cli(
     ui_tx: Option<&broadcast::Sender<WsUiEvent>>,
     on_session_discovered: Option<&(dyn Fn(&str) + Send + Sync)>,
     timeout: Duration,
+    skip_permissions: bool,
 ) -> Result<CodexCliRunOutcome> {
     let is_batch = is_windows_batch_file(codex_bin);
     let unwrapped = if is_batch {
@@ -425,7 +444,7 @@ pub async fn run_codex_cli(
         && unwrapped.is_none()
         && (prompt.contains('\n') || prompt.contains('\r'));
 
-    let raw_args = build_codex_args(mode, prompt, use_stdin);
+    let raw_args = build_codex_args(mode, prompt, use_stdin, skip_permissions);
     let (program, spawn_args) = match unwrapped {
         Some((prog, mut prefix_args)) => {
             prefix_args.extend(raw_args);

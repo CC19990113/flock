@@ -40,7 +40,8 @@ pub use assets::CodexAssetProvider;
 pub use cli_stream::{
     CodexCliMode, CodexCliRunOutcome, CodexStreamParser, CodexStreamSummary,
     DEFAULT_CODEX_CLI_TIMEOUT, DEFAULT_CODEX_QUEUE_TIMEOUT, build_codex_args,
-    build_codex_queue_args, is_codex_active_writer_conflict, run_codex_cli,
+    build_codex_queue_args, is_codex_active_writer_conflict, is_codex_missing_thread_error,
+    run_codex_cli,
 };
 pub use elicitation::{
     ElicitationAction, ElicitationDecision, ParsedElicitationRequest, evaluate_elicitation,

@@ -675,6 +675,7 @@ impl HarnessRuntimeAdapter for GrokRuntimeAdapter {
             self.ui_tx.as_ref(),
             Some(&on_session_discovered),
             self.cli_timeout,
+            req.peer.permissions.skip_permissions,
         )
         .await?;
 

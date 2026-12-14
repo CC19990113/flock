@@ -151,6 +151,13 @@ pub async fn validate_and_enqueue(
     } else {
         Vec::new()
     };
+    let sanitized_from_session = sanitize_sender_session(
+        state,
+        &from_peer,
+        req.from_session.as_deref(),
+        &room.id,
+        &recent_msgs,
+    );
     let normalized_content = req.content.trim();
 
     // Validate every target before writing anything
@@ -266,7 +273,7 @@ pub async fn validate_and_enqueue(
             &room.id,
             req.reply_to.as_deref(),
             &from_peer,
-            req.from_session.as_deref(),
+            sanitized_from_session.as_deref(),
         )
         .await?;
 
@@ -280,7 +287,7 @@ pub async fn validate_and_enqueue(
                         )));
                     }
                     SessionStrategy::Existing { session_id }
-                        if req.from_session.as_deref() == Some(session_id.as_str()) =>
+                        if sanitized_from_session.as_deref() == Some(session_id.as_str()) =>
                     {
                         return Err(FlockError::EchoGuard(format!(
                             "peer '{from_peer}' cannot send to its own session '{session_id}'"
@@ -315,7 +322,7 @@ pub async fn validate_and_enqueue(
         id: format!("msg-{}", Uuid::new_v4()),
         room_id: room.id.clone(),
         from_peer: from_peer.clone(),
-        from_session: req.from_session.clone(),
+        from_session: sanitized_from_session.clone(),
         content: req.content,
         reply_to: req.reply_to,
         hop_count,
@@ -412,6 +419,114 @@ async fn resolve_caller_workspace(
     state.resolve_session_workspace(from_peer, sid).await
 }
 
+/// Returns `true` when `sid` is demonstrably owned by another peer (cross-peer session ID leak / hallucination).
+fn is_session_owned_by_other_peer(
+    state: &Arc<HubState>,
+    peer_id: &str,
+    sid: &str,
+    room_id: &str,
+    recent_msgs: &[ChatMessage],
+    recent_deliveries: &[DeliveryRecord],
+) -> bool {
+    let trimmed = sid.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if state
+        .store
+        .get_session(peer_id, trimmed)
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return false;
+    }
+    if let Ok(all_sessions) = state.store.list_sessions(None) {
+        if all_sessions
+            .iter()
+            .any(|s| s.session_id == trimmed && s.peer_id != peer_id)
+        {
+            return true;
+        }
+    }
+    if recent_msgs
+        .iter()
+        .any(|m| m.from_session.as_deref() == Some(trimmed) && m.from_peer != peer_id)
+    {
+        return true;
+    }
+    let delivered_to_self = recent_deliveries.iter().any(|d| {
+        d.room_id == room_id
+            && d.status == DeliveryStatus::Delivered
+            && d.target_peer == peer_id
+            && d.target_session.as_deref() == Some(trimmed)
+    });
+    if delivered_to_self {
+        return false;
+    }
+    recent_deliveries.iter().any(|d| {
+        d.room_id == room_id
+            && d.target_session.as_deref() == Some(trimmed)
+            && d.target_peer != peer_id
+    })
+}
+
+/// Drops or repairs a sender `from_session` when the peer accidentally passed another peer's session ID.
+fn sanitize_sender_session(
+    state: &Arc<HubState>,
+    from_peer: &str,
+    raw_from_session: Option<&str>,
+    room_id: &str,
+    recent_msgs: &[ChatMessage],
+) -> Option<String> {
+    let sid = raw_from_session.map(str::trim).filter(|s| !s.is_empty())?;
+    if from_peer.eq_ignore_ascii_case("human") {
+        return Some(sid.to_string());
+    }
+    let recent_deliveries = state.store.list_deliveries(None, 200).unwrap_or_default();
+    if !is_session_owned_by_other_peer(
+        state,
+        from_peer,
+        sid,
+        room_id,
+        recent_msgs,
+        &recent_deliveries,
+    ) {
+        return Some(sid.to_string());
+    }
+
+    let fallback = recent_deliveries
+        .iter()
+        .filter(|d| {
+            d.room_id == room_id
+                && d.target_peer == from_peer
+                && d.status == DeliveryStatus::Delivered
+        })
+        .find_map(|d| {
+            let candidate = d.target_session.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+            if is_session_owned_by_other_peer(
+                state,
+                from_peer,
+                candidate,
+                room_id,
+                recent_msgs,
+                &recent_deliveries,
+            ) {
+                None
+            } else {
+                Some(candidate.to_string())
+            }
+        });
+    tracing::warn!(
+        peer = %from_peer,
+        room_id = %room_id,
+        poisoned_from_session = %sid,
+        fallback_session = ?fallback,
+        "ignoring cross-peer from_session contamination"
+    );
+    fallback
+}
+
 async fn resolve_initial_session(
     state: &Arc<HubState>,
     peer: &PeerProfile,
@@ -429,38 +544,99 @@ async fn resolve_initial_session(
                 return Ok(None);
             }
 
+            let room_msgs = state.store.list_room_messages(room_id, 50)?;
+            let recent_deliveries = state.store.list_deliveries(None, 200)?;
+
             // 1. Reply-to affinity: if replying to a specific message from `peer`, route back to its `from_session`
             if let Some(parent_id) = reply_to {
                 if let Some(parent) = state.store.get_message(parent_id)? {
                     if parent.from_peer == peer.id {
                         if let Some(sid) = parent.from_session.filter(|s| !s.trim().is_empty()) {
-                            return Ok(Some(sid));
+                            if !is_session_owned_by_other_peer(
+                                state,
+                                &peer.id,
+                                &sid,
+                                room_id,
+                                &room_msgs,
+                                &recent_deliveries,
+                            ) {
+                                return Ok(Some(sid));
+                            }
                         }
                     }
                 }
             }
 
             // 2. Room history affinity: newest message in this room originating from `peer`
-            let room_msgs = state.store.list_room_messages(room_id, 50)?;
             if let Some(sid) = room_msgs
                 .iter()
                 .rev()
-                .find(|m| m.from_peer == peer.id)
-                .and_then(|m| m.from_session.as_ref())
-                .filter(|s| !s.trim().is_empty())
-                .cloned()
+                .filter(|m| m.from_peer == peer.id)
+                .filter_map(|m| m.from_session.as_ref())
+                .map(|s| s.trim())
+                .find(|sid| {
+                    !sid.is_empty()
+                        && !is_session_owned_by_other_peer(
+                            state,
+                            &peer.id,
+                            sid,
+                            room_id,
+                            &room_msgs,
+                            &recent_deliveries,
+                        )
+                })
+                .map(str::to_string)
             {
                 return Ok(Some(sid));
             }
 
-            // 3. Room delivery affinity: any prior delivery in this room targeting `peer`
-            let recent_deliveries = state.store.list_deliveries(None, 200)?;
+            // 3. Room delivery affinity: prefer Delivered deliveries in this room targeting `peer`
             if let Some(sid) = recent_deliveries
                 .iter()
-                .find(|d| d.room_id == room_id && d.target_peer == peer.id)
-                .and_then(|d| d.target_session.as_ref())
-                .filter(|s| !s.trim().is_empty())
-                .cloned()
+                .filter(|d| {
+                    d.room_id == room_id
+                        && d.target_peer == peer.id
+                        && d.status == DeliveryStatus::Delivered
+                })
+                .filter_map(|d| d.target_session.as_deref())
+                .map(str::trim)
+                .find(|sid| {
+                    !sid.is_empty()
+                        && !is_session_owned_by_other_peer(
+                            state,
+                            &peer.id,
+                            sid,
+                            room_id,
+                            &room_msgs,
+                            &recent_deliveries,
+                        )
+                })
+                .map(str::to_string)
+            {
+                return Ok(Some(sid));
+            }
+            if let Some(sid) = recent_deliveries
+                .iter()
+                .filter(|d| {
+                    d.room_id == room_id
+                        && d.target_peer == peer.id
+                        && d.status != DeliveryStatus::Failed
+                        && d.status != DeliveryStatus::Cancelled
+                })
+                .filter_map(|d| d.target_session.as_deref())
+                .map(str::trim)
+                .find(|sid| {
+                    !sid.is_empty()
+                        && !is_session_owned_by_other_peer(
+                            state,
+                            &peer.id,
+                            sid,
+                            room_id,
+                            &room_msgs,
+                            &recent_deliveries,
+                        )
+                })
+                .map(str::to_string)
             {
                 return Ok(Some(sid));
             }
@@ -1361,5 +1537,180 @@ mod tests {
             compute_autonomous_hop_count(false, now, Some(&stale_parent), Some(&stale_latest)),
             1
         );
+    }
+
+    fn test_peer(id: &str, kind: flock_core::HarnessKind) -> PeerProfile {
+        PeerProfile {
+            id: id.to_string(),
+            display_name: id.to_string(),
+            aliases: Vec::new(),
+            harness_kind: kind,
+            capabilities: Vec::new(),
+            description: String::new(),
+            endpoint: PeerEndpoint::Local,
+            permissions: flock_core::PeerPermissions::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn validate_and_enqueue_sanitizes_cross_peer_from_session() {
+        let store = FlockStore::open_in_memory().unwrap();
+        let agy = test_peer("antigravity", flock_core::HarnessKind::Antigravity);
+        let chatgpt = test_peer("chatgpt", flock_core::HarnessKind::ChatGpt);
+        store.upsert_peer(&agy).unwrap();
+        store.upsert_peer(&chatgpt).unwrap();
+        store.upsert_session(&SessionRef {
+            peer_id: "antigravity".to_string(),
+            session_id: "agy-sess-1".to_string(),
+            title: None,
+            workspace_path: None,
+            run_state: RunState::Idle,
+            updated_at: 100,
+            summary: None,
+        }).unwrap();
+        store.ensure_room(Some("room-clean"), Some("Clean")).unwrap();
+        store.insert_message(&ChatMessage {
+            id: "msg-init".to_string(),
+            room_id: "room-clean".to_string(),
+            from_peer: "antigravity".to_string(),
+            from_session: Some("agy-origin".to_string()),
+            content: "hi".to_string(),
+            reply_to: None,
+            hop_count: 1,
+            attachments: Vec::new(),
+            created_at: 1_000,
+        }).unwrap();
+        store.insert_delivery(&DeliveryRecord {
+            id: "del-real-cg".to_string(),
+            message_id: "msg-init".to_string(),
+            room_id: "room-clean".to_string(),
+            from_peer: "antigravity".to_string(),
+            target_peer: "chatgpt".to_string(),
+            target_session: Some("codex-real-1".to_string()),
+            session_strategy: SessionStrategy::Auto,
+            status: DeliveryStatus::Delivered,
+            attempts: 1,
+            last_error: None,
+            debounce_until: None,
+            next_retry_at: None,
+            created_at: 1_001,
+            updated_at: 1_002,
+            delivered_at: Some(1_002),
+        }).unwrap();
+
+        let state = Arc::new(HubState::new(store));
+        let resp = validate_and_enqueue(
+            &state,
+            SendMessageRequest {
+                from_peer: Some("chatgpt".to_string()),
+                from_session: Some("agy-sess-1".to_string()),
+                room_id: Some("room-clean".to_string()),
+                room_title: None,
+                targets: vec![TargetRoute {
+                    peer_id: "human".to_string(),
+                    session_strategy: SessionStrategy::Auto,
+                }],
+                content: "reply".to_string(),
+                reply_to: None,
+                attachments: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let stored = state.store.get_message(&resp.message_id).unwrap().unwrap();
+        assert_eq!(stored.from_session.as_deref(), Some("codex-real-1"));
+    }
+
+    #[tokio::test]
+    async fn resolve_initial_session_skips_poisoned_history_and_prefers_delivered() {
+        let store = FlockStore::open_in_memory().unwrap();
+        let agy = test_peer("antigravity", flock_core::HarnessKind::Antigravity);
+        let chatgpt = test_peer("chatgpt", flock_core::HarnessKind::ChatGpt);
+        store.upsert_peer(&agy).unwrap();
+        store.upsert_peer(&chatgpt).unwrap();
+        store.upsert_session(&SessionRef {
+            peer_id: "antigravity".to_string(),
+            session_id: "agy-88bf".to_string(),
+            title: None,
+            workspace_path: None,
+            run_state: RunState::Idle,
+            updated_at: 100,
+            summary: None,
+        }).unwrap();
+        store.ensure_room(Some("room-poison"), Some("Poison")).unwrap();
+        store.insert_message(&ChatMessage {
+            id: "msg-1".to_string(),
+            room_id: "room-poison".to_string(),
+            from_peer: "antigravity".to_string(),
+            from_session: Some("agy-origin".to_string()),
+            content: "ask".to_string(),
+            reply_to: None,
+            hop_count: 1,
+            attachments: Vec::new(),
+            created_at: 1_000,
+        }).unwrap();
+        store.insert_delivery(&DeliveryRecord {
+            id: "del-ok".to_string(),
+            message_id: "msg-1".to_string(),
+            room_id: "room-poison".to_string(),
+            from_peer: "antigravity".to_string(),
+            target_peer: "chatgpt".to_string(),
+            target_session: Some("codex-01a2".to_string()),
+            session_strategy: SessionStrategy::New { title: None, cwd: None },
+            status: DeliveryStatus::Delivered,
+            attempts: 1,
+            last_error: None,
+            debounce_until: None,
+            next_retry_at: None,
+            created_at: 1_001,
+            updated_at: 1_002,
+            delivered_at: Some(1_002),
+        }).unwrap();
+        // Legacy poisoned row already in DB (e.g. before sanitization)
+        store.insert_message(&ChatMessage {
+            id: "msg-bad".to_string(),
+            room_id: "room-poison".to_string(),
+            from_peer: "chatgpt".to_string(),
+            from_session: Some("agy-88bf".to_string()),
+            content: "answer".to_string(),
+            reply_to: Some("msg-1".to_string()),
+            hop_count: 2,
+            attachments: Vec::new(),
+            created_at: 2_000,
+        }).unwrap();
+        // Failed delivery with poisoned target_session
+        store.insert_delivery(&DeliveryRecord {
+            id: "del-fail".to_string(),
+            message_id: "msg-bad".to_string(),
+            room_id: "room-poison".to_string(),
+            from_peer: "claude".to_string(),
+            target_peer: "chatgpt".to_string(),
+            target_session: Some("agy-88bf".to_string()),
+            session_strategy: SessionStrategy::Auto,
+            status: DeliveryStatus::Failed,
+            attempts: 3,
+            last_error: Some("no rollout found".to_string()),
+            debounce_until: None,
+            next_retry_at: None,
+            created_at: 2_001,
+            updated_at: 2_002,
+            delivered_at: None,
+        }).unwrap();
+
+        let state = Arc::new(HubState::new(store));
+        let resolved = resolve_initial_session(
+            &state,
+            &chatgpt,
+            &SessionStrategy::Auto,
+            "room-poison",
+            Some("msg-bad"),
+            "claude",
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(resolved.as_deref(), Some("codex-01a2"));
     }
 }

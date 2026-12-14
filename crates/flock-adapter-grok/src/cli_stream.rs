@@ -51,6 +51,7 @@ pub fn build_grok_args(
     prompt: &str,
     use_wrapper_subcommand: bool,
     use_stdin: bool,
+    skip_permissions: bool,
 ) -> Vec<String> {
     let mut args = Vec::new();
     if use_wrapper_subcommand {
@@ -64,6 +65,9 @@ pub fn build_grok_args(
         "--approve-mcps".to_string(),
         "--trust".to_string(),
     ]);
+    if skip_permissions {
+        args.push("--force".to_string());
+    }
 
     if let Some(dir) = mode.cwd() {
         args.push("--workspace".to_string());
@@ -416,6 +420,7 @@ pub async fn run_grok_cli(
     ui_tx: Option<&broadcast::Sender<WsUiEvent>>,
     on_session_discovered: Option<&(dyn Fn(&str) + Send + Sync)>,
     timeout: Duration,
+    skip_permissions: bool,
 ) -> Result<GrokCliRunOutcome> {
     let is_batch = is_windows_batch_file(grok_bin);
     let unwrapped = if is_batch {
@@ -430,7 +435,7 @@ pub async fn run_grok_cli(
         && (prompt.contains('\n') || prompt.contains('\r'));
 
     let use_wrapper_subcommand = is_app_wrapper_binary(grok_bin);
-    let raw_args = build_grok_args(mode, prompt, use_wrapper_subcommand, use_stdin);
+    let raw_args = build_grok_args(mode, prompt, use_wrapper_subcommand, use_stdin, skip_permissions);
     let (program, spawn_args) = match unwrapped {
         Some((prog, mut prefix_args)) => {
             prefix_args.extend(raw_args);

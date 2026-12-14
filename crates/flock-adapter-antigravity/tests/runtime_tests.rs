@@ -92,8 +92,10 @@ fn agy_cli_args_are_strictly_zero_interference() {
     let args_new = build_agy_args(
         &AgyCliMode::New {
             cwd: Some("/Users/dev/flock".to_string()),
+            project_id: Some("proj-flock-1".to_string()),
         },
         "Review PR",
+        false,
     );
     assert_eq!(
         args_new,
@@ -101,6 +103,8 @@ fn agy_cli_args_are_strictly_zero_interference() {
             "-p=Review PR",
             "--output-format",
             "stream-json",
+            "--project",
+            "proj-flock-1",
             "--add-dir",
             "/Users/dev/flock",
         ]
@@ -112,6 +116,7 @@ fn agy_cli_args_are_strictly_zero_interference() {
             cwd: None,
         },
         "-leading-dash-prompt",
+        false,
     );
     assert_eq!(
         args_resume,
@@ -130,6 +135,7 @@ fn agy_cli_args_are_strictly_zero_interference() {
             cwd: Some(" /tmp/ws ".to_string()),
         },
         "Line 1\nLine 2",
+        false,
     );
     assert_eq!(
         args_resume_with_cwd,
@@ -164,6 +170,28 @@ fn agy_cli_args_are_strictly_zero_interference() {
             );
         }
     }
+
+    let args_skip = build_agy_args(
+        &AgyCliMode::New {
+            cwd: Some("/Users/dev/flock".to_string()),
+            project_id: None,
+        },
+        "Auto fix",
+        true,
+    );
+    assert_eq!(
+        args_skip,
+        vec![
+            "-p=Auto fix",
+            "--output-format",
+            "stream-json",
+            "--mode",
+            "auto",
+            "--dangerously-skip-permissions",
+            "--add-dir",
+            "/Users/dev/flock",
+        ]
+    );
 }
 
 #[test]
@@ -962,4 +990,126 @@ async fn wait_inbox_when_already_idle_registers_waiter_before_notifying_queue_an
     worker2.await.unwrap();
     assert!(!resp2.timed_out);
     assert_eq!(resp2.messages[0].content, "Synced Idle");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn app_only_session_parks_waiting_idle_and_never_falls_back_to_agy_resume() {
+    use rusqlite::Connection;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let gemini = tmp.path().join("gemini");
+    let layout = AntigravityLayout::from_roots(home, gemini.clone());
+
+    let seed_db = |dir_name: &str, ids: &[&str]| {
+        let db_path = gemini.join(dir_name).join("conversation_summaries.db");
+        fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id TEXT PRIMARY KEY)",
+            [],
+        )
+        .unwrap();
+        for id in ids {
+            conn.execute(
+                "INSERT INTO conversation_summaries (conversation_id) VALUES (?1)",
+                [id],
+            )
+            .unwrap();
+        }
+    };
+    seed_db("antigravity", &["conv-desktop-only", "conv-cli-mirrored"]);
+    seed_db("antigravity-cli", &["conv-cli-mirrored"]);
+
+    let mock_agy = tmp.path().join("agy");
+    let marker_path = tmp.path().join("agy_invoked.txt");
+    fs::write(
+        &mock_agy,
+        format!(
+            "#!/bin/sh\necho \"$*\" > \"{}\"\necho '{{\"type\":\"result\",\"conversation_id\":\"conv-cli-mirrored\",\"status\":\"success\",\"response\":\"CLI OK\"}}'\n",
+            marker_path.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&mock_agy, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let adapter = Arc::new(
+        AntigravityRuntimeAdapter::with_layout(layout)
+            .without_system_agy_probe()
+            .with_agy_binary(mock_agy),
+    );
+    let peer = make_peer(DispatchPreference::AppFirst);
+
+    // 1. Desktop App-only session without waiter reports NOT idle so queue keeps it WaitingIdle.
+    assert!(!adapter.is_session_idle(&peer, "conv-desktop-only").await.unwrap());
+
+    // 2. Direct dispatch defers cleanly without invoking `agy --resume`.
+    let deferred = adapter
+        .dispatch(AdapterDispatchRequest {
+            peer: peer.clone(),
+            room_id: "room-desktop".to_string(),
+            session_key: "conv-desktop-only".to_string(),
+            strategy: SessionStrategy::Existing {
+                session_id: "conv-desktop-only".to_string(),
+            },
+            messages: vec![make_msg("m-d1", "room-desktop", "chatgpt", "Check this")],
+            caller_workspace: None,
+            is_new_session: false,
+        })
+        .await
+        .unwrap();
+    assert!(!deferred.delivered);
+    assert_eq!(deferred.channel, "app");
+    assert!(deferred.defer_reason.as_deref().unwrap_or("").contains("agy CLI cannot resume"));
+    assert!(!marker_path.exists(), "agy must NOT be spawned for Desktop App-only sessions");
+
+    // 3. When wait_inbox attaches, is_session_idle becomes true and dispatch delivers via app_inbox.
+    let adapter_wait = Arc::clone(&adapter);
+    let wait_task = tokio::spawn(async move { adapter_wait.wait_inbox("conv-desktop-only", 5).await.unwrap() });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !adapter.inbox().has_waiter("conv-desktop-only").await && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(adapter.is_session_idle(&peer, "conv-desktop-only").await.unwrap());
+    let delivered = adapter
+        .dispatch(AdapterDispatchRequest {
+            peer: peer.clone(),
+            room_id: "room-desktop".to_string(),
+            session_key: "conv-desktop-only".to_string(),
+            strategy: SessionStrategy::Existing {
+                session_id: "conv-desktop-only".to_string(),
+            },
+            messages: vec![make_msg("m-d2", "room-desktop", "chatgpt", "Delivered on wake")],
+            caller_workspace: None,
+            is_new_session: false,
+        })
+        .await
+        .unwrap();
+    assert!(delivered.delivered);
+    assert_eq!(delivered.channel, "app_inbox");
+    let waited = wait_task.await.unwrap();
+    assert_eq!(waited.messages[0].content, "Delivered on wake");
+    assert!(!marker_path.exists());
+
+    // 4. CLI-resumable session (present in antigravity-cli) still falls back to `agy --resume`.
+    assert!(adapter.is_session_idle(&peer, "conv-cli-mirrored").await.unwrap());
+    let cli_res = adapter
+        .dispatch(AdapterDispatchRequest {
+            peer,
+            room_id: "room-cli".to_string(),
+            session_key: "conv-cli-mirrored".to_string(),
+            strategy: SessionStrategy::Existing {
+                session_id: "conv-cli-mirrored".to_string(),
+            },
+            messages: vec![make_msg("m-c1", "room-cli", "human", "Resume CLI")],
+            caller_workspace: None,
+            is_new_session: false,
+        })
+        .await
+        .unwrap();
+    assert!(cli_res.delivered);
+    assert_eq!(cli_res.channel, "cli");
+    assert!(marker_path.exists(), "agy must be invoked for CLI-resumable sessions");
 }

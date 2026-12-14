@@ -62,13 +62,23 @@ impl ClaudeCliMode {
 /// Builds argv for headless `claude -p --output-format stream-json --verbose --include-partial-messages`.
 ///
 /// Zero-Interference Invariant: never emits `--model`, `--provider`, `--api-key`, `--settings`,
-/// `--permission-mode`, or write/bash tools.
-pub fn build_claude_args(mode: &ClaudeCliMode, prompt: &str, use_stdin: bool) -> Vec<String> {
+/// `--permission-mode`, or write/bash tools; only emits `--dangerously-skip-permissions`
+/// when `skip_permissions` is explicitly `true`.
+pub fn build_claude_args(
+    mode: &ClaudeCliMode,
+    prompt: &str,
+    use_stdin: bool,
+    skip_permissions: bool,
+) -> Vec<String> {
     let mut args = vec![
         "-p".to_string(),
         "--allowedTools".to_string(),
         claude_headless_allowed_tools(),
     ];
+
+    if skip_permissions {
+        args.push("--dangerously-skip-permissions".to_string());
+    }
 
     if let Some(dir) = mode.cwd() {
         args.push("--add-dir".to_string());
@@ -502,6 +512,7 @@ pub async fn run_claude_cli(
     ui_tx: Option<&broadcast::Sender<WsUiEvent>>,
     on_session_discovered: Option<&(dyn Fn(&str) + Send + Sync)>,
     timeout: Duration,
+    skip_permissions: bool,
 ) -> Result<ClaudeCliRunOutcome> {
     let is_batch = is_windows_batch_file(claude_bin);
     let unwrapped = if is_batch {
@@ -517,7 +528,7 @@ pub async fn run_claude_cli(
         && unwrapped.is_none()
         && (prompt.contains('\n') || prompt.contains('\r'));
 
-    let raw_args = build_claude_args(mode, prompt, use_stdin);
+    let raw_args = build_claude_args(mode, prompt, use_stdin, skip_permissions);
     let (program, spawn_args) = match unwrapped {
         Some((prog, mut prefix_args)) => {
             prefix_args.extend(raw_args);

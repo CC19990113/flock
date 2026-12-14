@@ -77,11 +77,22 @@ pub fn build_initialize_params() -> Value {
 
 /// Returns `(method, params)` for `thread/start` (new) or `thread/resume` (existing).
 ///
-/// Only `cwd` / `threadId` (and the response-shape-only `excludeTurns`) are ever sent.
-pub fn build_thread_request(mode: &CodexCliMode) -> (&'static str, Value) {
+/// Only `cwd` / `threadId` / `excludeTurns` are sent by default; when `skip_permissions` is
+/// explicitly `true`, also sets `approvalPolicy: "never"` and `sandbox: "danger-full-access"`.
+pub fn build_thread_request(mode: &CodexCliMode, skip_permissions: bool) -> (&'static str, Value) {
     let mut params = serde_json::Map::new();
     if let Some(cwd) = mode.cwd() {
         params.insert("cwd".to_string(), Value::String(cwd.to_string()));
+    }
+    if skip_permissions {
+        params.insert(
+            "approvalPolicy".to_string(),
+            Value::String("never".to_string()),
+        );
+        params.insert(
+            "sandbox".to_string(),
+            Value::String("danger-full-access".to_string()),
+        );
     }
     match mode {
         CodexCliMode::New { .. } => ("thread/start", Value::Object(params)),
@@ -254,7 +265,8 @@ pub struct ServerRequestReply {
 /// Resolves any server -> client request so Codex is never left blocked waiting on stdin.
 ///
 /// - `mcpServer/elicitation/request` -> `handler` (or [`DefaultElicitationHandler`]).
-/// - Command / file-change / permission approvals -> safe decline + `ApprovalBlocked`.
+/// - Command / file-change / permission approvals -> approved when `skip_permissions` is `true`,
+///   otherwise safe decline + `ApprovalBlocked`.
 /// - `item/tool/requestUserInput` -> empty answers; `item/tool/call` -> unsupported tool result.
 /// - Anything else -> JSON-RPC error `-32601`.
 pub fn resolve_server_request(
@@ -263,7 +275,11 @@ pub fn resolve_server_request(
     params: &Value,
     ctx: &ElicitationRequestContext,
     handler: Option<&dyn ElicitationHandler>,
+    skip_permissions: bool,
 ) -> ServerRequestReply {
+    let approved = |reason: String| -> Vec<WsUiEvent> {
+        vec![WsUiEvent::StreamDelta(status_delta(ctx, reason, None))]
+    };
     let blocked = |reason: String| -> Vec<WsUiEvent> {
         vec![
             WsUiEvent::StreamDelta(status_delta(ctx, reason.clone(), Some(true))),
@@ -276,7 +292,7 @@ pub fn resolve_server_request(
             }),
         ]
     };
-    let describe = |label: &str| -> String {
+    let describe = |verb: &str, label: &str| -> String {
         let detail = params
             .get("command")
             .or_else(|| params.get("reason"))
@@ -284,8 +300,8 @@ pub fn resolve_server_request(
             .map(|s| s.trim().chars().take(200).collect::<String>())
             .filter(|s| !s.is_empty());
         match detail {
-            Some(d) => format!("Declined Codex {label} request in headless Flock dispatch: {d}"),
-            None => format!("Declined Codex {label} request in headless Flock dispatch"),
+            Some(d) => format!("{verb} Codex {label} request in headless Flock dispatch: {d}"),
+            None => format!("{verb} Codex {label} request in headless Flock dispatch"),
         }
     };
 
@@ -307,26 +323,78 @@ pub fn resolve_server_request(
                 events,
             }
         }
-        "item/commandExecution/requestApproval" => ServerRequestReply {
-            response: rpc_result(id, json!({ "decision": "decline" })),
-            events: blocked(describe("command execution approval")),
-        },
-        "item/fileChange/requestApproval" => ServerRequestReply {
-            response: rpc_result(id, json!({ "decision": "decline" })),
-            events: blocked(describe("file change approval")),
-        },
-        "execCommandApproval" => ServerRequestReply {
-            response: rpc_result(id, json!({ "decision": "denied" })),
-            events: blocked(describe("command execution approval")),
-        },
-        "applyPatchApproval" => ServerRequestReply {
-            response: rpc_result(id, json!({ "decision": "denied" })),
-            events: blocked(describe("patch approval")),
-        },
-        "item/permissions/requestApproval" => ServerRequestReply {
-            response: rpc_result(id, json!({ "permissions": {}, "scope": "turn" })),
-            events: blocked(describe("additional permissions")),
-        },
+        "item/commandExecution/requestApproval" => {
+            if skip_permissions {
+                ServerRequestReply {
+                    response: rpc_result(id, json!({ "decision": "accept" })),
+                    events: approved(describe("Auto-approved", "command execution approval")),
+                }
+            } else {
+                ServerRequestReply {
+                    response: rpc_result(id, json!({ "decision": "decline" })),
+                    events: blocked(describe("Declined", "command execution approval")),
+                }
+            }
+        }
+        "item/fileChange/requestApproval" => {
+            if skip_permissions {
+                ServerRequestReply {
+                    response: rpc_result(id, json!({ "decision": "accept" })),
+                    events: approved(describe("Auto-approved", "file change approval")),
+                }
+            } else {
+                ServerRequestReply {
+                    response: rpc_result(id, json!({ "decision": "decline" })),
+                    events: blocked(describe("Declined", "file change approval")),
+                }
+            }
+        }
+        "execCommandApproval" => {
+            if skip_permissions {
+                ServerRequestReply {
+                    response: rpc_result(id, json!({ "decision": "approved" })),
+                    events: approved(describe("Auto-approved", "command execution approval")),
+                }
+            } else {
+                ServerRequestReply {
+                    response: rpc_result(id, json!({ "decision": "denied" })),
+                    events: blocked(describe("Declined", "command execution approval")),
+                }
+            }
+        }
+        "applyPatchApproval" => {
+            if skip_permissions {
+                ServerRequestReply {
+                    response: rpc_result(id, json!({ "decision": "approved" })),
+                    events: approved(describe("Auto-approved", "patch approval")),
+                }
+            } else {
+                ServerRequestReply {
+                    response: rpc_result(id, json!({ "decision": "denied" })),
+                    events: blocked(describe("Declined", "patch approval")),
+                }
+            }
+        }
+        "item/permissions/requestApproval" => {
+            if skip_permissions {
+                let granted = params
+                    .get("permissions")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                ServerRequestReply {
+                    response: rpc_result(
+                        id,
+                        json!({ "permissions": granted, "scope": "session" }),
+                    ),
+                    events: approved(describe("Auto-approved", "additional permissions")),
+                }
+            } else {
+                ServerRequestReply {
+                    response: rpc_result(id, json!({ "permissions": {}, "scope": "turn" })),
+                    events: blocked(describe("Declined", "additional permissions")),
+                }
+            }
+        }
         "item/tool/requestUserInput" => ServerRequestReply {
             response: rpc_result(id, json!({ "answers": {} })),
             events: vec![WsUiEvent::StreamDelta(status_delta(
@@ -822,6 +890,9 @@ pub struct CodexAppServerRequest<'a> {
     pub timeout: Duration,
     /// Budget for the `initialize` response (legacy/mock detection).
     pub handshake_timeout: Duration,
+    /// When `true`, launches threads with `approvalPolicy="never"`, `sandbox="danger-full-access"`,
+    /// and auto-approves command/file/patch/permission server requests.
+    pub skip_permissions: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1182,8 +1253,14 @@ async fn drive_session(
                     req.message_id.clone(),
                 )
                 .with_request_id(request_id.clone());
-                let reply =
-                    resolve_server_request(&id, &method, &params, &ctx, req.elicitation_handler);
+                let reply = resolve_server_request(
+                    &id,
+                    &method,
+                    &params,
+                    &ctx,
+                    req.elicitation_handler,
+                    req.skip_permissions,
+                );
                 tracing::info!(
                     peer = %req.peer_id,
                     method = %method,
@@ -1248,7 +1325,7 @@ async fn drive_session(
             RpcMessage::Response { id, result } => {
                 if id_matches(&id, INITIALIZE_ID) && phase == Phase::Initializing {
                     send!(rpc_notification("initialized"));
-                    let (method, params) = build_thread_request(req.mode);
+                    let (method, params) = build_thread_request(req.mode, req.skip_permissions);
                     send!(rpc_request(THREAD_ID, method, params));
                     phase = Phase::OpeningThread;
                 } else if id_matches(&id, THREAD_ID) && phase == Phase::OpeningThread {

@@ -111,6 +111,21 @@ pub enum HarnessKind {
     Remote,
 }
 
+impl HarnessKind {
+    /// Returns `true` when this harness supports CLI tool-approval bypass flags via `PeerPermissions::skip_permissions`.
+    pub fn supports_cli_skip_permissions(self) -> bool {
+        matches!(
+            self,
+            Self::Antigravity
+                | Self::ChatGpt
+                | Self::Claude
+                | Self::Grok
+                | Self::CodeBuddyCn
+                | Self::ZCode
+        )
+    }
+}
+
 impl fmt::Display for HarnessKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let s = match self {
@@ -195,6 +210,8 @@ pub struct PeerPermissions {
     pub dispatch_preference: DispatchPreference,
     #[serde(default)]
     pub elicitation_policy: ElicitationPolicy,
+    #[serde(default)]
+    pub skip_permissions: bool,
 }
 
 impl Default for PeerPermissions {
@@ -211,6 +228,7 @@ impl Default for PeerPermissions {
             retry_backoff_ms: DEFAULT_RETRY_BACKOFF_MS,
             dispatch_preference: DispatchPreference::AppFirst,
             elicitation_policy: ElicitationPolicy::ApproveComputerUse,
+            skip_permissions: false,
         }
     }
 }

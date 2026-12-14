@@ -174,6 +174,10 @@ export interface Messages {
     elicitationPolicyLabel: string;
     elicitationPolicyHint: string;
     elicitationPolicies: Record<ElicitationPolicy, { label: string; desc: string }>;
+    skipPermissionsTitle: string;
+    skipPermissionsDesc: string;
+    skipPermissionsBadge: string;
+    skipPermissionsFlags: Partial<Record<HarnessKind, string>>;
     allowedCallersLabel: string;
     allowedCallersPlaceholder: string;
     allowedCallersEmpty: string;
@@ -212,6 +216,10 @@ export interface Messages {
       cli_only: string;
     };
     dispatchModeSaved: string;
+    skipPermissionsLabel: string;
+    skipPermissionsBadge: string;
+    skipPermissionsSavedOn: string;
+    skipPermissionsSavedOff: string;
     noDetails: string;
     dryRunDiff: string;
     viewConfig: string;
@@ -798,6 +806,18 @@ const EN_MESSAGES: Messages = {
         desc: "Declines every MCP elicitation request and emits an Approval Blocked notice",
       },
     },
+    skipPermissionsTitle: "Skip CLI Permission Prompts (Auto Mode)",
+    skipPermissionsDesc:
+      "Passes native headless auto-approve flags when Flock spawns this CLI. Disabled by default (Zero-Interference): {flags}",
+    skipPermissionsBadge: "Auto-Approve",
+    skipPermissionsFlags: {
+      antigravity: "--mode auto --dangerously-skip-permissions",
+      claude: "--dangerously-skip-permissions",
+      chatgpt: "approvalPolicy=never sandbox=danger-full-access / --dangerously-bypass-approvals-and-sandbox",
+      grok: "--force",
+      codebuddy_cn: "--dangerously-skip-permissions",
+      zcode: "--mode yolo (guarded when off)",
+    },
     allowedCallersLabel: "Allowed Callers (leave empty for any)",
     allowedCallersPlaceholder: "Any peer (select peers to restrict callers)",
     allowedCallersEmpty: "No other peers available",
@@ -873,6 +893,10 @@ const EN_MESSAGES: Messages = {
       cli_only: "Terminal Only",
     },
     dispatchModeSaved: "Updated {name} dispatch mode: {mode}",
+    skipPermissionsLabel: "Auto-Approve",
+    skipPermissionsBadge: "Skip Permissions",
+    skipPermissionsSavedOn: "Enabled skip-permissions (auto mode) for {name}",
+    skipPermissionsSavedOff: "Disabled skip-permissions for {name}",
     noDetails: "No additional details",
     dryRunDiff: "Dry-Run Diff",
     viewConfig: "View Config",
@@ -1572,6 +1596,18 @@ const ZH_MESSAGES: Messages = {
         desc: "拒绝所有 MCP 交互式授权请求并在房间内推送审批拦截通知",
       },
     },
+    skipPermissionsTitle: "跳过 CLI 工具审批（全自动免审批）",
+    skipPermissionsDesc:
+      "Flock 无头拉起该 CLI 时自动附带其原生免审批参数。默认关闭以保持零侵入；开启后附加：{flags}",
+    skipPermissionsBadge: "免审批",
+    skipPermissionsFlags: {
+      antigravity: "--mode auto --dangerously-skip-permissions",
+      claude: "--dangerously-skip-permissions",
+      chatgpt: "approvalPolicy=never sandbox=danger-full-access / --dangerously-bypass-approvals-and-sandbox",
+      grok: "--force",
+      codebuddy_cn: "--dangerously-skip-permissions",
+      zcode: "--mode yolo（关闭时显式 --mode guarded）",
+    },
     allowedCallersLabel: "允许的调用方（留空表示不限）",
     allowedCallersPlaceholder: "不限（点击从节点中多选限制调用方）",
     allowedCallersEmpty: "暂无其他可选节点",
@@ -1646,6 +1682,10 @@ const ZH_MESSAGES: Messages = {
       cli_only: "仅终端",
     },
     dispatchModeSaved: "已更新 {name} 调用方式：{mode}",
+    skipPermissionsLabel: "免审批",
+    skipPermissionsBadge: "免审批",
+    skipPermissionsSavedOn: "已开启 {name} 免审批（全自动模式）",
+    skipPermissionsSavedOff: "已关闭 {name} 免审批，恢复默认审批策略",
     noDetails: "暂无详细信息",
     dryRunDiff: "预览 Diff",
     viewConfig: "查看配置",

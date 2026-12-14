@@ -1,8 +1,9 @@
 //! Headless `agy` CLI command builder and NDJSON stream parser.
 //!
-//! Strictly Zero-Interference:
-//! - NEVER passes `--model`, `--settings`, `--mode`, `--profile`, or
-//!   `--dangerously-skip-permissions`.
+//! Strictly Zero-Interference by default:
+//! - NEVER passes `--model`, `--settings`, or `--profile`.
+//! - Only emits `--mode auto --dangerously-skip-permissions` when the peer explicitly enables
+//!   `skip_permissions = true`.
 //! - Parses Antigravity's native `agy -p --output-format stream-json` NDJSON protocol:
 //!   `init` -> `step_update` (`user_input` | `agent_response` | `tool` | `checkpoint`,
 //!   `text_delta`, `tool_info`, `subagent_info`) -> `result` (`conversation_id`, `status`,
@@ -26,6 +27,7 @@ pub const DEFAULT_AGY_CLI_TIMEOUT: Duration = Duration::from_secs(300);
 pub enum AgyCliMode {
     New {
         cwd: Option<String>,
+        project_id: Option<String>,
     },
     Resume {
         session_id: String,
@@ -36,27 +38,47 @@ pub enum AgyCliMode {
 impl AgyCliMode {
     pub fn cwd(&self) -> Option<&str> {
         match self {
-            Self::New { cwd } | Self::Resume { cwd, .. } => {
+            Self::New { cwd, .. } | Self::Resume { cwd, .. } => {
                 cwd.as_deref().map(str::trim).filter(|s| !s.is_empty())
             }
         }
     }
+
+    pub fn project_id(&self) -> Option<&str> {
+        match self {
+            Self::New { project_id, .. } => {
+                project_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            }
+            Self::Resume { .. } => None,
+        }
+    }
 }
 
-/// Builds argv for `agy -p=<prompt> --output-format stream-json [--add-dir <cwd>] [--resume <id>]`.
+/// Builds argv for `agy -p=<prompt> --output-format stream-json [--project <id>] [--add-dir <cwd>] [--resume <id>]`.
 ///
 /// Attaching the prompt directly to `-p=<prompt>` prevents `agy` from consuming
 /// a following flag (such as `--output-format`) as the `-p` value and handles
 /// prompts starting with `-` without needing a `--` separator.
 ///
-/// Zero-Interference Invariant: never emits `--model`, `--settings`, `--mode`,
-/// `--profile`, or `--dangerously-skip-permissions`.
-pub fn build_agy_args(mode: &AgyCliMode, prompt: &str) -> Vec<String> {
+/// Zero-Interference Invariant: never emits `--model`, `--settings`, or `--profile`, and only emits
+/// `--mode auto --dangerously-skip-permissions` when `skip_permissions` is explicitly `true`.
+pub fn build_agy_args(mode: &AgyCliMode, prompt: &str, skip_permissions: bool) -> Vec<String> {
     let mut args = vec![
         format!("-p={prompt}"),
         "--output-format".to_string(),
         "stream-json".to_string(),
     ];
+
+    if skip_permissions {
+        args.push("--mode".to_string());
+        args.push("auto".to_string());
+        args.push("--dangerously-skip-permissions".to_string());
+    }
+
+    if let Some(pid) = mode.project_id() {
+        args.push("--project".to_string());
+        args.push(pid.to_string());
+    }
 
     if let Some(dir) = mode.cwd() {
         args.push("--add-dir".to_string());
@@ -507,8 +529,9 @@ pub async fn run_agy_cli(
     message_id: Option<String>,
     ui_tx: Option<&broadcast::Sender<WsUiEvent>>,
     timeout: Duration,
+    skip_permissions: bool,
 ) -> Result<AgyCliRunOutcome> {
-    let args = build_agy_args(mode, prompt);
+    let args = build_agy_args(mode, prompt, skip_permissions);
     let mut cmd = Command::new(agy_bin);
     cmd.args(&args)
         .stdin(Stdio::null())

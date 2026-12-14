@@ -25,6 +25,7 @@ import { fmt } from "../i18n";
 import { SelectDropdown } from "./Dropdown";
 import { PeerAvatar } from "./PeerAvatar";
 import { ModalDialog } from "./ui/Dialog";
+import { UiSwitch } from "./ui/Switch";
 import { UiTooltip } from "./ui/Tooltip";
 import type {
   ApplyResult,
@@ -242,6 +243,7 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
       const cleanProfile: PeerProfile = {
         id: peer.id,
         display_name: peer.display_name,
+        aliases: peer.aliases,
         harness_kind: peer.harness_kind,
         capabilities: peer.capabilities,
         description: peer.description,
@@ -266,11 +268,68 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
     }
   };
 
-  const renderStatusBadges = (h: HarnessDetection, pref: DispatchPreference) => {
+  const handleSkipPermissionsChange = async (
+    h: HarnessDetection,
+    peer: PeerStatusSummary,
+    nextSkip: boolean
+  ) => {
+    if (!onSavePeer || busyAction !== null) return;
+    setBusyAction(`perm:${h.id}`);
+    try {
+      const cleanProfile: PeerProfile = {
+        id: peer.id,
+        display_name: peer.display_name,
+        aliases: peer.aliases,
+        harness_kind: peer.harness_kind,
+        capabilities: peer.capabilities,
+        description: peer.description,
+        endpoint: peer.endpoint,
+        permissions: {
+          ...peer.permissions,
+          skip_permissions: nextSkip,
+        },
+      };
+      await onSavePeer(cleanProfile);
+      const displayName = getHarnessLabel(t, h.id) || h.name;
+      toast.success(
+        fmt(
+          nextSkip
+            ? t.harnesses.skipPermissionsSavedOn
+            : t.harnesses.skipPermissionsSavedOff,
+          { name: displayName }
+        )
+      );
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const supportsCliSkipPermissions = (kind: HarnessDetection["id"] | string) => {
+    const k = getHarnessMeta(kind).kind;
+    return (
+      k === "antigravity" ||
+      k === "chatgpt" ||
+      k === "claude" ||
+      k === "grok" ||
+      k === "codebuddy_cn" ||
+      k === "zcode"
+    );
+  };
+
+  const renderStatusBadges = (
+    h: HarnessDetection,
+    pref: DispatchPreference,
+    skipPermissions?: boolean
+  ) => {
     const supportsDualMode = Boolean(h.supports_gui && h.supports_cli);
     return (
       <div className="harness-badges">
         {h.phase2 && <span className="pill accent">{t.harnesses.phase2Badge}</span>}
+        {skipPermissions && (
+          <span className="pill amber">{t.harnesses.skipPermissionsBadge}</span>
+        )}
         {!h.installed && (
           <span className="pill slate">{t.harnesses.notDetectedBadge}</span>
         )}
@@ -337,10 +396,42 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
   ) => {
     if (h.phase2) return null;
     const supportsDualMode = Boolean(h.supports_gui && h.supports_cli);
+    const supportsSkip = supportsCliSkipPermissions(h.id);
     const pref: DispatchPreference =
       peer?.permissions.dispatch_preference ?? "app_first";
+    const skipFlagsHint =
+      t.roster.skipPermissionsFlags[getHarnessMeta(h.id).kind] ?? "";
     return (
       <div className="harness-action-row">
+        {supportsSkip && peer && onSavePeer && (
+          <UiTooltip
+            content={fmt(t.roster.skipPermissionsDesc, { flags: skipFlagsHint })}
+            side="top"
+          >
+            <label
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 6,
+                fontSize: "var(--text-xs)",
+                color: "var(--text-muted)",
+                cursor: !online || busyAction !== null ? "not-allowed" : "pointer",
+                padding: "0 4px",
+              }}
+            >
+              <span>{t.harnesses.skipPermissionsLabel}</span>
+              <UiSwitch
+                size="sm"
+                checked={Boolean(peer.permissions.skip_permissions)}
+                disabled={!online || busyAction !== null}
+                onCheckedChange={(checked) =>
+                  void handleSkipPermissionsChange(h, peer, checked)
+                }
+                ariaLabel={t.harnesses.skipPermissionsLabel}
+              />
+            </label>
+          </UiTooltip>
+        )}
         {supportsDualMode && peer && onSavePeer && (
           <SelectDropdown
             size="sm"
@@ -599,7 +690,7 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
                     </div>
                   </div>
                 </div>
-                <div>{renderStatusBadges(h, pref)}</div>
+                <div>{renderStatusBadges(h, pref, peer?.permissions.skip_permissions)}</div>
                 <div className="harness-details mono">
                   {h.details || t.harnesses.noDetails}
                 </div>
@@ -643,7 +734,7 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
                       </div>
                     </div>
                   </div>
-                  {renderStatusBadges(h, pref)}
+                  {renderStatusBadges(h, pref, peer?.permissions.skip_permissions)}
                 </div>
                 <div className="kv-table">
                   {kvRows.length > 0 ? (
@@ -692,7 +783,7 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
                       </div>
                     </div>
                   </div>
-                  {renderStatusBadges(h, pref)}
+                  {renderStatusBadges(h, pref, peer?.permissions.skip_permissions)}
                 </div>
 
                 <div className="path-well">

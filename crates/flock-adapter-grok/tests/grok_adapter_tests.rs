@@ -1157,6 +1157,7 @@ fn cli_args_and_ndjson_stream_parser_cover_zero_interference_and_protobuf_tool_c
         "-leading-dash-prompt",
         false,
         false,
+        false,
     );
     assert_eq!(
         args_new,
@@ -1184,13 +1185,23 @@ fn cli_args_and_ndjson_stream_parser_cover_zero_interference_and_protobuf_tool_c
         "continue",
         true,
         false,
+        false,
     );
     assert_eq!(args_wrapper_resume[0], "agent");
     assert!(args_wrapper_resume.windows(2).any(|w| w == ["--resume", "sess-abc"]));
-    for forbidden_flag in ["--model", "--api-key", "--endpoint", "-e", "--yolo", "-f"] {
+    for forbidden_flag in ["--model", "--api-key", "--endpoint", "-e", "--yolo", "-f", "--force"] {
         assert!(!args_new.contains(&forbidden_flag.to_string()));
         assert!(!args_wrapper_resume.contains(&forbidden_flag.to_string()));
     }
+
+    let args_skip = build_grok_args(
+        &GrokCliMode::New { cwd: None },
+        "go",
+        false,
+        false,
+        true,
+    );
+    assert!(args_skip.contains(&"--force".to_string()));
 
     let mut parser = GrokStreamParser::new("grok", "pending-1", Some("room-1".to_string()), None);
     assert!(

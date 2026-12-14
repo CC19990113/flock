@@ -20,7 +20,10 @@ use crate::routes::{
     AntigravityHookLsEnv, AntigravityHookPayload, AntigravityHookResponse,
     RegisterAntigravityEnvRequest, WaitInboxResponse,
 };
-use crate::summaries_db::{read_all_summaries, resolve_project_id_for_cwd};
+use crate::summaries_db::{
+    AntigravitySessionOrigin, detect_session_origin, read_all_summaries,
+    resolve_project_id_for_cwd,
+};
 use crate::transcript::{event_to_stream_deltas, parse_transcript_line};
 use async_trait::async_trait;
 use chrono::DateTime;
@@ -862,6 +865,28 @@ impl AntigravityRuntimeAdapter {
         }
     }
 
+    /// Returns `true` when `session_id` belongs exclusively to the Desktop App/IDE (and NOT to
+    /// `antigravity-cli`), meaning `agy --resume` cannot find or resume its trajectory.
+    async fn is_app_only_session(&self, session_id: &str) -> bool {
+        match detect_session_origin(&self.layout, session_id) {
+            AntigravitySessionOrigin::CliResumable => return false,
+            AntigravitySessionOrigin::AppOnly => return true,
+            AntigravitySessionOrigin::Unknown => {}
+        }
+        if let Some(live) = self.registry.get_live_session(session_id).await
+            && let Some(ref tp) = live.transcript_path
+        {
+            let norm = tp.to_string_lossy().replace('\\', "/");
+            if norm.contains("/antigravity-cli/") {
+                return false;
+            }
+            if norm.contains("/antigravity/") || norm.contains("/antigravity-ide/") {
+                return true;
+            }
+        }
+        false
+    }
+
     async fn dispatch_via_cli(
         &self,
         req: &AdapterDispatchRequest,
@@ -870,7 +895,10 @@ impl AntigravityRuntimeAdapter {
     ) -> Result<AdapterDispatchOutcome> {
         let cwd = resolve_dispatch_cwd(req);
         let mode = if req.is_new_session {
-            AgyCliMode::New { cwd }
+            let project_id = cwd
+                .as_deref()
+                .and_then(|dir| resolve_project_id_for_cwd(&self.layout.projects_dir(), dir));
+            AgyCliMode::New { cwd, project_id }
         } else {
             AgyCliMode::Resume {
                 session_id: req.session_key.clone(),
@@ -889,6 +917,7 @@ impl AntigravityRuntimeAdapter {
             first_msg.map(|m| m.id.clone()),
             self.ui_tx.as_ref(),
             self.cli_timeout,
+            req.peer.permissions.skip_permissions,
         )
         .await?;
 
@@ -1200,6 +1229,13 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
         if self.inbox.has_waiter(session_key).await {
             return Ok(true);
         }
+        // Desktop App-only sessions cannot be resumed via `agy --resume`; park deliveries in
+        // `WaitingIdle` until `flock_wait_inbox` attaches or the App hits its `Stop` hook.
+        if peer.permissions.dispatch_preference != DispatchPreference::CliOnly
+            && self.is_app_only_session(session_key).await
+        {
+            return Ok(false);
+        }
         if let Some(live) = self.registry.get_live_session(session_key).await {
             return Ok(live.run_state == RunState::Idle);
         }
@@ -1294,22 +1330,26 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
             }
 
             // 2d. Unlistened `Existing` session (or Auto with no LS):
-            // NEVER falsely mark as Delivered on App! Fall back to `agy` CLI if `AppFirst` and
-            // `agy` is available, otherwise defer cleanly with an actionable `defer_reason`.
-            if pref == DispatchPreference::AppFirst {
+            // NEVER falsely mark as Delivered on App! Fall back to `agy` CLI only when the
+            // session is not an App-only Desktop conversation (`agy` cannot resume App-only
+            // trajectories and always fails with `trajectory not found`); otherwise defer cleanly.
+            let app_only = self.is_app_only_session(&req.session_key).await;
+            if pref == DispatchPreference::AppFirst && !app_only {
                 if let Some(agy_bin) = self.resolve_agy_binary() {
                     return self.dispatch_via_cli(&req, &agy_bin, &prompt).await;
                 }
             }
 
+            let defer_reason = if app_only {
+                "Antigravity Desktop session is idle without an active flock_wait_inbox listener (agy CLI cannot resume Desktop App sessions); waiting for session to listen or run next turn"
+            } else {
+                "No active wait-inbox listener or running hook turn for this Antigravity session"
+            };
             return Ok(AdapterDispatchOutcome {
                 actual_session_id: req.session_key,
                 channel: "app".to_string(),
                 delivered: false,
-                defer_reason: Some(
-                    "No active wait-inbox listener or running hook turn for this Antigravity session"
-                        .to_string(),
-                ),
+                defer_reason: Some(defer_reason.to_string()),
                 direct_reply: None,
             });
         }

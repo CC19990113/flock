@@ -250,6 +250,64 @@ pub fn read_summaries_from_db(db_path: &Path) -> Vec<ConversationSummary> {
     out
 }
 
+/// Storage provenance of an Antigravity conversation ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AntigravitySessionOrigin {
+    /// Present in `$GEMINI_HOME/antigravity-cli/conversation_summaries.db` (resumable via `agy --resume`).
+    CliResumable,
+    /// Present only in Desktop App/IDE roots (`antigravity` or `antigravity-ide`), NOT in `antigravity-cli`.
+    AppOnly,
+    /// Not found in any `conversation_summaries.db`.
+    Unknown,
+}
+
+fn db_contains_conversation(db_path: &Path, session_id: &str) -> bool {
+    if !db_path.is_file() {
+        return false;
+    }
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let Ok(conn) = Connection::open_with_flags(db_path, flags) else {
+        return false;
+    };
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(250));
+    conn.query_row(
+        "SELECT 1 FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1",
+        [session_id],
+        |_| Ok(()),
+    )
+    .is_ok()
+}
+
+/// Inspects Antigravity's read-only `conversation_summaries.db` files to determine whether
+/// `session_id` can be resumed via `agy --resume` (`CliResumable`) or belongs solely to the
+/// Desktop App/IDE (`AppOnly`).
+pub fn detect_session_origin(
+    layout: &AntigravityLayout,
+    session_id: &str,
+) -> AntigravitySessionOrigin {
+    let trimmed = session_id.trim();
+    if trimmed.is_empty() {
+        return AntigravitySessionOrigin::Unknown;
+    }
+    let cli_db = layout
+        .gemini_home
+        .join("antigravity-cli")
+        .join("conversation_summaries.db");
+    if db_contains_conversation(&cli_db, trimmed) {
+        return AntigravitySessionOrigin::CliResumable;
+    }
+    for app_dir in ["antigravity", "antigravity-ide"] {
+        let app_db = layout
+            .gemini_home
+            .join(app_dir)
+            .join("conversation_summaries.db");
+        if db_contains_conversation(&app_db, trimmed) {
+            return AntigravitySessionOrigin::AppOnly;
+        }
+    }
+    AntigravitySessionOrigin::Unknown
+}
+
 /// Reads and merges `conversation_summaries.db` across all 3 Antigravity `<app_data_dir>`
 /// roots (`antigravity`, `antigravity-cli`, `antigravity-ide`), deduplicating by
 /// `conversation_id` and preferring the entry with the latest `last_modified_time`.
@@ -369,6 +427,8 @@ fn collect_project_resource_paths(val: &Value, out: &mut Vec<String>) {
                 if matches!(
                     lower.as_str(),
                     "uri"
+                        | "folderuri"
+                        | "folder_uri"
                         | "path"
                         | "rootpath"
                         | "workspaceuri"
@@ -532,5 +592,90 @@ fn hex_val(b: u8) -> Option<u8> {
         b'a'..=b'f' => Some(b - b'a' + 10),
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn resolve_project_id_for_cwd_matches_git_folder_uri() {
+        let dir = TempDir::new().unwrap();
+        let proj = serde_json::json!({
+            "id": "proj-portal-1",
+            "name": "portal-admin-be",
+            "projectResources": {
+                "resources": [
+                    {
+                        "gitFolder": {
+                            "folderUri": "file:///Users/admin/www/portal-admin-be",
+                            "defaultBranch": "main"
+                        }
+                    }
+                ]
+            }
+        });
+        fs::write(
+            dir.path().join("proj-portal-1.json"),
+            serde_json::to_string_pretty(&proj).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            resolve_project_id_for_cwd(dir.path(), "/Users/admin/www/portal-admin-be"),
+            Some("proj-portal-1".to_string())
+        );
+    }
+
+    fn seed_summary_db(db_path: &Path, ids: &[&str]) {
+        if let Some(parent) = db_path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        let conn = Connection::open(db_path).unwrap();
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id TEXT PRIMARY KEY)",
+            [],
+        )
+        .unwrap();
+        for id in ids {
+            conn.execute(
+                "INSERT INTO conversation_summaries (conversation_id) VALUES (?1)",
+                [id],
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn detect_session_origin_distinguishes_app_only_and_cli_resumable() {
+        let dir = TempDir::new().unwrap();
+        let layout = AntigravityLayout::from_roots(dir.path().join("home"), dir.path().join("gemini"));
+        seed_summary_db(
+            &layout.gemini_home.join("antigravity").join("conversation_summaries.db"),
+            &["conv-app-only", "conv-mirrored"],
+        );
+        seed_summary_db(
+            &layout.gemini_home.join("antigravity-cli").join("conversation_summaries.db"),
+            &["conv-mirrored", "conv-cli-only"],
+        );
+
+        assert_eq!(
+            detect_session_origin(&layout, "conv-app-only"),
+            AntigravitySessionOrigin::AppOnly
+        );
+        assert_eq!(
+            detect_session_origin(&layout, "conv-mirrored"),
+            AntigravitySessionOrigin::CliResumable
+        );
+        assert_eq!(
+            detect_session_origin(&layout, "conv-cli-only"),
+            AntigravitySessionOrigin::CliResumable
+        );
+        assert_eq!(
+            detect_session_origin(&layout, "conv-missing"),
+            AntigravitySessionOrigin::Unknown
+        );
     }
 }

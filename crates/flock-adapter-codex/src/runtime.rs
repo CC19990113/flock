@@ -15,8 +15,8 @@ use crate::app_server::{
     ElicitationHandler, PolicyElicitationHandler, run_codex_app_server,
 };
 use crate::cli_stream::{
-    CodexCliMode, CodexCliRunOutcome, DEFAULT_CODEX_CLI_TIMEOUT, run_codex_cli,
-    run_codex_queue_fallback,
+    CodexCliMode, CodexCliRunOutcome, DEFAULT_CODEX_CLI_TIMEOUT, is_codex_missing_thread_error,
+    run_codex_cli, run_codex_queue_fallback,
 };
 use crate::layout::{CHATGPT_PEER_ID, CodexLayout};
 use crate::session_log::{codex_fallback_id, parse_codex_log_file, read_codex_titles};
@@ -410,6 +410,7 @@ struct TurnInputs<'a> {
     message_id: Option<String>,
     on_session_discovered: &'a (dyn Fn(&str) + Send + Sync),
     elicitation_handler: &'a dyn ElicitationHandler,
+    skip_permissions: bool,
 }
 
 impl CodexRuntimeAdapter {
@@ -426,6 +427,7 @@ impl CodexRuntimeAdapter {
             self.ui_tx.as_ref(),
             Some(t.on_session_discovered),
             self.cli_timeout,
+            t.skip_permissions,
         )
         .await
     }
@@ -451,6 +453,7 @@ impl CodexRuntimeAdapter {
             elicitation_handler: Some(t.elicitation_handler),
             timeout: self.cli_timeout,
             handshake_timeout: self.app_server_handshake_timeout,
+            skip_permissions: t.skip_permissions,
         })
         .await;
 
@@ -765,7 +768,7 @@ impl HarnessRuntimeAdapter for CodexRuntimeAdapter {
             )),
         };
 
-        let outcome = self
+        let turn_result = self
             .run_turn(TurnInputs {
                 codex_bin: &codex_bin,
                 search_dirs: &search_dirs,
@@ -777,8 +780,42 @@ impl HarnessRuntimeAdapter for CodexRuntimeAdapter {
                 message_id: first_msg.map(|m| m.id.clone()),
                 on_session_discovered: &on_session_discovered,
                 elicitation_handler: elicitation_handler.as_ref(),
+                skip_permissions: req.peer.permissions.skip_permissions,
             })
-            .await?;
+            .await;
+
+        let outcome = match turn_result {
+            Ok(outcome) => outcome,
+            Err(err)
+                if !req.is_new_session
+                    && matches!(req.strategy, SessionStrategy::Auto)
+                    && req.peer.permissions.allow_new_session
+                    && is_codex_missing_thread_error(&err.to_string()) =>
+            {
+                tracing::warn!(
+                    peer = %req.peer.id,
+                    stale_session = %req.session_key,
+                    error = %err,
+                    "codex thread missing on Auto dispatch; falling back to new session"
+                );
+                let fresh_mode = CodexCliMode::New { cwd: cwd.clone() };
+                self.run_turn(TurnInputs {
+                    codex_bin: &codex_bin,
+                    search_dirs: &search_dirs,
+                    mode: &fresh_mode,
+                    prompt: &prompt,
+                    peer_id: &req.peer.id,
+                    initial_session_id: &req.session_key,
+                    room_id: Some(req.room_id.clone()),
+                    message_id: first_msg.map(|m| m.id.clone()),
+                    on_session_discovered: &on_session_discovered,
+                    elicitation_handler: elicitation_handler.as_ref(),
+                    skip_permissions: req.peer.permissions.skip_permissions,
+                })
+                .await?
+            }
+            Err(err) => return Err(err),
+        };
 
         let actual_session_id = outcome
             .session_id

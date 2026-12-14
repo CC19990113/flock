@@ -472,12 +472,36 @@ fn session_log_and_scanner_read_sqlite_read_only_and_filter_hidden_messages() {
 
 #[test]
 fn cli_args_zero_interference_and_stream_parser() {
+    let args_guarded = build_zcode_args(
+        &ZCodeCliMode::Resume {
+            session_id: "sess_abc".to_string(),
+            cwd: Some("/tmp/repo".to_string()),
+        },
+        "hello world",
+        false,
+    );
+    assert_eq!(
+        args_guarded,
+        vec![
+            "--cwd",
+            "/tmp/repo",
+            "--resume",
+            "sess_abc",
+            "--mode",
+            "guarded",
+            "--output-format",
+            "stream-json",
+            "-p",
+            "hello world",
+        ]
+    );
     let args = build_zcode_args(
         &ZCodeCliMode::Resume {
             session_id: "sess_abc".to_string(),
             cwd: Some("/tmp/repo".to_string()),
         },
         "hello world",
+        true,
     );
     assert_eq!(
         args,

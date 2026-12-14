@@ -3,7 +3,8 @@
 //!
 //! Strictly Zero-Interference:
 //! - NEVER passes `--model`, provider, API key, `--settings`, or endpoint overrides.
-//! - Uses `--cwd <cwd> [--resume <session_id>] --mode yolo --output-format stream-json -p <prompt>`.
+//! - Uses `--cwd <cwd> [--resume <session_id>] --mode <yolo|guarded> --output-format stream-json -p <prompt>`
+//!   (`yolo` when `skip_permissions = true`, `guarded` when `skip_permissions = false`).
 //! - For bundled `ZCode.app` / `ZCode.exe` execution, points `ZCODE_BUILTIN_PROVIDER_CONFIG_FILE`
 //!   at a writable file (so refresh locks never hit `EPERM` inside signed `.app` bundles) and
 //!   preserves `<zcode_home>/v2/provider_config.json` as `ZCODE_PERSONAL_PROVIDER_CONFIG_FILE`.
@@ -47,7 +48,8 @@ impl ZCodeCliMode {
 /// Builds argv (after optional `zcode.cjs`) for headless ZCode CLI invocation.
 ///
 /// Zero-Interference Invariant: NEVER emits `--model`, `--provider`, `--api-key`, or proxy flags.
-pub fn build_zcode_args(mode: &ZCodeCliMode, prompt: &str) -> Vec<String> {
+/// Passes `--mode yolo` when `skip_permissions` is `true`, otherwise `--mode guarded`.
+pub fn build_zcode_args(mode: &ZCodeCliMode, prompt: &str, skip_permissions: bool) -> Vec<String> {
     let mut args = Vec::new();
     if let Some(dir) = mode.cwd() {
         args.push("--cwd".to_string());
@@ -58,7 +60,7 @@ pub fn build_zcode_args(mode: &ZCodeCliMode, prompt: &str) -> Vec<String> {
         args.push(session_id.trim().to_string());
     }
     args.push("--mode".to_string());
-    args.push("yolo".to_string());
+    args.push(if skip_permissions { "yolo" } else { "guarded" }.to_string());
     args.push("--output-format".to_string());
     args.push("stream-json".to_string());
     args.push("-p".to_string());
@@ -422,8 +424,9 @@ pub async fn run_zcode_cli(
     ui_tx: Option<&broadcast::Sender<WsUiEvent>>,
     on_session_discovered: Option<&(dyn Fn(&str) + Send + Sync)>,
     timeout: Duration,
+    skip_permissions: bool,
 ) -> Result<ZCodeCliRunOutcome> {
-    let raw_args = build_zcode_args(mode, prompt);
+    let raw_args = build_zcode_args(mode, prompt, skip_permissions);
     let mut cmd = match cli_cmd {
         ZCodeCliCommand::Standalone { executable } => {
             let mut c = Command::new(executable);

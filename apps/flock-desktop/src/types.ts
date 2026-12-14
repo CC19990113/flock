@@ -33,6 +33,7 @@ export interface PeerPermissions {
   retry_backoff_ms?: number;
   dispatch_preference?: DispatchPreference;
   elicitation_policy?: ElicitationPolicy;
+  skip_permissions?: boolean;
 }
 
 export interface PeerProfile {

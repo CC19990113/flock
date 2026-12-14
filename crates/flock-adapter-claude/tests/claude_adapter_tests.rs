@@ -916,6 +916,7 @@ fn cli_stream_builds_zero_interference_args_and_parses_claude_stream_json() {
         },
         "-leading-dash-prompt",
         false,
+        false,
     );
     assert_eq!(
         args_new,
@@ -941,6 +942,7 @@ fn cli_stream_builds_zero_interference_args_and_parses_claude_stream_json() {
         "--api-key",
         "--settings",
         "--permission-mode",
+        "--dangerously-skip-permissions",
         "Write",
         "Edit",
         "Bash",
@@ -954,6 +956,7 @@ fn cli_stream_builds_zero_interference_args_and_parses_claude_stream_json() {
             cwd: None,
         },
         "continue",
+        false,
         false,
     );
     assert_eq!(
@@ -979,6 +982,7 @@ fn cli_stream_builds_zero_interference_args_and_parses_claude_stream_json() {
         },
         "line1\nline2",
         true,
+        false,
     );
     assert_eq!(
         args_stdin,
@@ -990,6 +994,30 @@ fn cli_stream_builds_zero_interference_args_and_parses_claude_stream_json() {
             "stream-json",
             "--verbose",
             "--include-partial-messages",
+        ]
+    );
+
+    let args_skip = build_claude_args(
+        &ClaudeCliMode::New {
+            title: None,
+            cwd: None,
+        },
+        "fix",
+        false,
+        true,
+    );
+    assert_eq!(
+        args_skip,
+        vec![
+            "-p",
+            "--allowedTools",
+            &expected_tools,
+            "--dangerously-skip-permissions",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--include-partial-messages",
+            "fix",
         ]
     );
 

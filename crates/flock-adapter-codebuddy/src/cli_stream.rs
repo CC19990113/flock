@@ -133,13 +133,15 @@ pub fn should_omit_temp_mcp_config(
 /// Builds argv for headless CodeBuddy CLI invocation.
 ///
 /// Zero-Interference Invariant: NEVER emits `--model`, `--agent`, `--agent-mode`, `--api-key`,
-/// `--settings`, `--permission-mode`, `-y`, `--dangerously-skip-permissions`, or write/bash tools.
+/// `--settings`, `--permission-mode`, `-y`, or write/bash tools; only emits
+/// `--dangerously-skip-permissions` when `skip_permissions` is explicitly `true`.
 pub fn build_codebuddy_args(
     mode: &CodeBuddyCliMode,
     prompt: &str,
     capability: CodeBuddyCliCapability,
     mcp_config_path: Option<&Path>,
     use_stdin: bool,
+    skip_permissions: bool,
 ) -> Result<Vec<String>> {
     let mut args = Vec::new();
     match capability {
@@ -172,6 +174,9 @@ pub fn build_codebuddy_args(
 
     args.push("--allowedTools".to_string());
     args.push(codebuddy_headless_allowed_tools());
+    if skip_permissions {
+        args.push("--dangerously-skip-permissions".to_string());
+    }
     if let Some(mcp_path) = mcp_config_path {
         args.push("--mcp-config".to_string());
         args.push(mcp_path.to_string_lossy().into_owned());
@@ -601,6 +606,7 @@ pub async fn run_codebuddy_cli(
     ui_tx: Option<&broadcast::Sender<WsUiEvent>>,
     on_session_discovered: Option<&(dyn Fn(&str) + Send + Sync)>,
     timeout: Duration,
+    skip_permissions: bool,
 ) -> Result<CodeBuddyCliRunOutcome> {
     let capability = probe_cli_capability_with_dirs(cli_bin, search_dirs);
     if !capability.supports_headless() {
@@ -638,6 +644,7 @@ pub async fn run_codebuddy_cli(
         capability,
         mcp_config_guard.as_ref().map(TempMcpConfigGuard::path),
         use_stdin,
+        skip_permissions,
     )?;
     let (program, spawn_args) = match unwrapped {
         Some((prog, mut prefix_args)) => {

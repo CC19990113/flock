@@ -49,6 +49,7 @@ const DEFAULT_NEW_PEER: PeerProfile = {
     debounce_ms: 2000,
     dispatch_preference: "app_first",
     elicitation_policy: "approve_computer_use",
+    skip_permissions: false,
   },
 };
 
@@ -118,6 +119,17 @@ export const RosterView: React.FC<RosterViewProps> = ({
 
   const draftSupportsElicitationPolicy =
     draft !== null && getHarnessMeta(draft.harness_kind).kind === "chatgpt";
+
+  const draftSupportsSkipPermissions =
+    draft !== null &&
+    [
+      "antigravity",
+      "chatgpt",
+      "claude",
+      "grok",
+      "codebuddy_cn",
+      "zcode",
+    ].includes(getHarnessMeta(draft.harness_kind).kind);
 
   const resolveAvatarUrl = (peerId: string, kind: HarnessKind) => {
     if (!peerAvatars) return undefined;
@@ -389,6 +401,19 @@ export const RosterView: React.FC<RosterViewProps> = ({
                         }}
                       >
                         Pull-Inbox
+                      </span>
+                    )}
+                    {peer.permissions.skip_permissions && (
+                      <span
+                        className="pill"
+                        style={{
+                          fontSize: 10,
+                          padding: "1px 6px",
+                          background: "rgba(245, 158, 11, 0.14)",
+                          color: "#d97706",
+                        }}
+                      >
+                        {t.roster.skipPermissionsBadge}
                       </span>
                     )}
                     <span className={`pill ${meta.tone}`}>
@@ -714,6 +739,34 @@ export const RosterView: React.FC<RosterViewProps> = ({
                     }
                   />
                 </label>
+
+                {draftSupportsSkipPermissions && (
+                  <label className="toggle-row">
+                    <div>
+                      <div style={{ fontWeight: 600 }}>{t.roster.skipPermissionsTitle}</div>
+                      <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                        {fmt(t.roster.skipPermissionsDesc, {
+                          flags:
+                            t.roster.skipPermissionsFlags[
+                              getHarnessMeta(draft.harness_kind).kind
+                            ] ?? "--dangerously-skip-permissions",
+                        })}
+                      </div>
+                    </div>
+                    <UiSwitch
+                      checked={Boolean(draft.permissions.skip_permissions)}
+                      onCheckedChange={(checked) =>
+                        setDraft({
+                          ...draft,
+                          permissions: {
+                            ...draft.permissions,
+                            skip_permissions: checked,
+                          },
+                        })
+                      }
+                    />
+                  </label>
+                )}
               </div>
 
               <div className="form-grid">

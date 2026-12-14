@@ -916,6 +916,7 @@ fn cli_stream_args_zero_interference_temp_mcp_config_and_ndjson_parser() {
         CodeBuddyCliCapability::IdeWrapperWithCliFlag,
         Some(&mcp_path),
         false,
+        false,
     )
     .unwrap();
     assert_eq!(&args_cn[..5], &["--cli", "--", "-p", "--output-format", "stream-json"]);
@@ -923,8 +924,15 @@ fn cli_stream_args_zero_interference_temp_mcp_config_and_ndjson_parser() {
     assert!(args_cn.windows(2).any(|w| w == ["--add-dir", "/tmp/repo"]));
     assert!(args_cn.windows(2).any(|w| w[0] == "--mcp-config" && w[1] == mcp_path.to_string_lossy()));
     assert!(args_cn.windows(2).any(|w| w == ["--", "-prompt with dash"]));
-    // Zero-Interference: never passes --model, --agent, or --permission-mode
-    for forbidden in ["--model", "--agent", "--api-key", "--permission-mode", "-y"] {
+    // Zero-Interference: never passes --model, --agent, --permission-mode, or --dangerously-skip-permissions when disabled
+    for forbidden in [
+        "--model",
+        "--agent",
+        "--api-key",
+        "--permission-mode",
+        "-y",
+        "--dangerously-skip-permissions",
+    ] {
         assert!(!args_cn.iter().any(|a| a == forbidden));
     }
 
@@ -933,6 +941,7 @@ fn cli_stream_args_zero_interference_temp_mcp_config_and_ndjson_parser() {
         "hello",
         CodeBuddyCliCapability::IdeWrapperWithCliFlag,
         None,
+        false,
         false,
     )
     .unwrap();
@@ -948,15 +957,18 @@ fn cli_stream_args_zero_interference_temp_mcp_config_and_ndjson_parser() {
         CodeBuddyCliCapability::StandaloneDirectCli,
         Some(&mcp_path),
         false,
+        true,
     )
     .unwrap();
     assert_eq!(&args_standalone[..3], &["-p", "--output-format", "stream-json"]);
+    assert!(args_standalone.iter().any(|a| a == "--dangerously-skip-permissions"));
 
     assert!(build_codebuddy_args(
         &CodeBuddyCliMode::New { cwd: None },
         "hello",
         CodeBuddyCliCapability::UnsupportedIdeWrapper,
         Some(&mcp_path),
+        false,
         false,
     )
     .is_err());
