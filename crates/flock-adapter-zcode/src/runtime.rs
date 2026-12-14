@@ -1,0 +1,795 @@
+//! [`ZCodeRuntimeAdapter`] implementing [`flock_core::HarnessRuntimeAdapter`].
+//!
+//! Features:
+//! - Dual-capability declaration (`supports_gui: true`, `supports_cli: true`,
+//!   `supports_live_stream: true`); `zcode://` deeplinks cannot auto-submit or stream output,
+//!   so incoming turns execute via headless `zcode` CLI or bundled `ZCode.app` + `glm/zcode.cjs`,
+//!   and `DispatchPreference::AppOnly` defers cleanly with an explicit explanation.
+//! - Merges `FlockStore` sessions with strictly read-only `<zcode_home>/cli/db/db.sqlite`
+//!   sessions.
+//! - Workspace-aligned `resolve_auto_session` routing (never hijacks another workspace's session).
+//! - Cancel-safe RAII [`BusySessionGuard`] tracking in-flight dispatches, binding `sessionId`
+//!   early on the first stream event, and restoring `RunState::Idle` even on drop.
+//! - Anti-echo (`skip_stdout_if_sent_via_flock_send` via tool result tracking,
+//!   `on_outbound_message`, and `FlockStore` room history).
+
+use crate::cli_stream::{DEFAULT_ZCODE_CLI_TIMEOUT, ZCodeCliMode, run_zcode_cli};
+use crate::layout::{ZCODE_PEER_ID, ZCodeCliCommand, ZCodeLayout, is_executable_file};
+use crate::session_log::{
+    load_zcode_session_summaries, read_zcode_db_snapshot, read_zcode_session_data,
+};
+use async_trait::async_trait;
+use flock_core::paths::user_home_dir;
+use flock_core::{
+    AdapterCapabilities, AdapterDispatchOutcome, AdapterDispatchRequest, AdapterRoutingContext,
+    ChatMessage, DispatchPreference, HarnessKind, HarnessRuntimeAdapter, PeerProfile, Result,
+    RunState, SessionFilter, SessionRef, SessionStrategy, WsUiEvent, now_unix_ms, now_unix_secs,
+};
+use flock_store::FlockStore;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+use tokio::sync::{Notify, broadcast};
+
+/// Cancel-safe RAII guard holding active `(peer_id, session_key)` busy slot(s) and restoring
+/// `RunState::Idle` when dropped (including on cancellation or error).
+pub struct BusySessionGuard {
+    active_sessions: Arc<StdMutex<HashSet<(String, String)>>>,
+    key: (String, String),
+    peer_id: String,
+    workspace_path: Option<String>,
+    discovered_sid: Arc<StdMutex<Option<String>>>,
+    actual_session_id: Option<String>,
+    store: Option<FlockStore>,
+    ui_tx: Option<broadcast::Sender<WsUiEvent>>,
+    queue_notify: Option<Arc<Notify>>,
+    is_new_placeholder: bool,
+}
+
+impl BusySessionGuard {
+    fn set_actual_session_id(&mut self, sid: String) {
+        if !sid.trim().is_empty() {
+            self.actual_session_id = Some(sid);
+        }
+    }
+
+    fn discovered_sid_handle(&self) -> Arc<StdMutex<Option<String>>> {
+        Arc::clone(&self.discovered_sid)
+    }
+}
+
+impl Drop for BusySessionGuard {
+    fn drop(&mut self) {
+        let disc = self
+            .discovered_sid
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+
+        {
+            let mut set = self
+                .active_sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            set.remove(&self.key);
+            if let Some(ref sid) = disc {
+                set.remove(&(self.peer_id.clone(), sid.clone()));
+            }
+            if let Some(ref sid) = self.actual_session_id {
+                set.remove(&(self.peer_id.clone(), sid.clone()));
+            }
+        }
+
+        let target_sid = self
+            .actual_session_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| disc.as_deref().filter(|s| !s.trim().is_empty()))
+            .or_else(|| (!self.is_new_placeholder).then_some(self.key.1.as_str()));
+
+        if let Some(sid) = target_sid {
+            emit_session_state_with(
+                self.store.as_ref(),
+                self.ui_tx.as_ref(),
+                &self.peer_id,
+                sid,
+                self.workspace_path.as_deref(),
+                RunState::Idle,
+            );
+        }
+
+        if let Some(ref notify) = self.queue_notify {
+            notify.notify_one();
+        }
+    }
+}
+
+/// Runtime adapter for ZCode (`ZCode.app` + headless `zcode` / `zcode.cjs`).
+pub struct ZCodeRuntimeAdapter {
+    layout: ZCodeLayout,
+    store: Option<FlockStore>,
+    ui_tx: Option<broadcast::Sender<WsUiEvent>>,
+    queue_notify: Option<Arc<Notify>>,
+    binary_override: Option<PathBuf>,
+    search_system_path: bool,
+    path_env: Option<String>,
+    cli_timeout: Duration,
+    active_sessions: Arc<StdMutex<HashSet<(String, String)>>>,
+    sent_via_flock_send: StdMutex<HashMap<(String, String), i64>>,
+}
+
+impl Default for ZCodeRuntimeAdapter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ZCodeRuntimeAdapter {
+    /// Creates a production [`ZCodeRuntimeAdapter`] resolving layout and `PATH` from env.
+    pub fn new() -> Self {
+        let layout = ZCodeLayout::from_env();
+        Self {
+            layout,
+            store: None,
+            ui_tx: None,
+            queue_notify: None,
+            binary_override: None,
+            search_system_path: true,
+            path_env: std::env::var("PATH").ok(),
+            cli_timeout: DEFAULT_ZCODE_CLI_TIMEOUT,
+            active_sessions: Arc::new(StdMutex::new(HashSet::new())),
+            sent_via_flock_send: StdMutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn with_layout(mut self, layout: ZCodeLayout) -> Self {
+        self.layout = layout;
+        self
+    }
+
+    pub fn with_store(mut self, store: FlockStore) -> Self {
+        self.store = Some(store);
+        self
+    }
+
+    pub fn with_ui_tx(mut self, ui_tx: broadcast::Sender<WsUiEvent>) -> Self {
+        self.ui_tx = Some(ui_tx);
+        self
+    }
+
+    pub fn with_queue_notify(mut self, queue_notify: Arc<Notify>) -> Self {
+        self.queue_notify = Some(queue_notify);
+        self
+    }
+
+    /// Overrides the ZCode CLI binary path (and disables system PATH/bundle lookup when
+    /// `search_system_path` is false).
+    pub fn with_binary_override(
+        mut self,
+        binary: Option<PathBuf>,
+        search_system_path: bool,
+    ) -> Self {
+        self.binary_override = binary;
+        self.search_system_path = search_system_path;
+        if !search_system_path {
+            self.path_env = None;
+            self.layout.app_bundle_dir = None;
+        }
+        self
+    }
+
+    pub fn with_cli_timeout(mut self, timeout: Duration) -> Self {
+        self.cli_timeout = timeout;
+        self
+    }
+
+    pub fn layout(&self) -> &ZCodeLayout {
+        &self.layout
+    }
+
+    /// Resolves the headless ZCode CLI command (`binary_override`, standalone `zcode`, or bundled
+    /// `ZCode` + `zcode.cjs`).
+    pub fn resolve_zcode_cli(&self) -> Option<ZCodeCliCommand> {
+        if let Some(ref bin) = self.binary_override {
+            return is_executable_file(bin).then(|| ZCodeCliCommand::Standalone {
+                executable: bin.clone(),
+            });
+        }
+        if !self.search_system_path {
+            return None;
+        }
+        let path_os = self.path_env.as_ref().map(std::ffi::OsString::from);
+        self.layout.find_zcode_cli(path_os.as_ref(), &[], true)
+    }
+
+    /// Returns `true` if `(peer_id, session_key)` currently has an in-flight dispatch.
+    pub fn is_session_busy(&self, peer_id: &str, session_key: &str) -> bool {
+        self.active_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&(peer_id.to_string(), session_key.to_string()))
+    }
+
+    fn try_acquire_busy_guard(
+        &self,
+        peer_id: &str,
+        session_key: &str,
+        workspace_path: Option<String>,
+        is_new_placeholder: bool,
+    ) -> Option<BusySessionGuard> {
+        let key = (peer_id.to_string(), session_key.to_string());
+        {
+            let mut set = self
+                .active_sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !set.insert(key.clone()) {
+                return None;
+            }
+        }
+        Some(BusySessionGuard {
+            active_sessions: Arc::clone(&self.active_sessions),
+            key,
+            peer_id: peer_id.to_string(),
+            workspace_path,
+            discovered_sid: Arc::new(StdMutex::new(None)),
+            actual_session_id: None,
+            store: self.store.clone(),
+            ui_tx: self.ui_tx.clone(),
+            queue_notify: self.queue_notify.clone(),
+            is_new_placeholder,
+        })
+    }
+
+    fn was_sent_via_flock_send(&self, room_id: &str, peer_id: &str, since_ms: i64) -> bool {
+        let in_memory = self
+            .sent_via_flock_send
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(room_id.to_string(), peer_id.to_string()))
+            .is_some_and(|&ts| ts >= since_ms);
+        if in_memory {
+            return true;
+        }
+        if let Some(ref store) = self.store
+            && let Ok(msgs) = store.list_room_messages(room_id, 50)
+        {
+            return msgs
+                .iter()
+                .any(|m| m.from_peer == peer_id && m.created_at >= since_ms);
+        }
+        false
+    }
+
+    fn scan_local_sessions(&self, peer_id: &str) -> Vec<SessionRef> {
+        let db_path = self.layout.cli_db_path();
+        let snap = read_zcode_db_snapshot(&db_path);
+        if snap.sessions.is_empty() {
+            return Vec::new();
+        }
+        let summaries = load_zcode_session_summaries(&db_path);
+        snap.sessions
+            .into_iter()
+            .map(|s| {
+                let updated_at = normalize_epoch_secs(s.time_updated.max(s.time_created));
+                let workspace_path = (!s.cwd.trim().is_empty()).then_some(s.cwd);
+                let summary = summaries.get(&s.id).cloned();
+                SessionRef {
+                    peer_id: peer_id.to_string(),
+                    session_id: s.id,
+                    title: s.title,
+                    workspace_path,
+                    run_state: RunState::Idle,
+                    updated_at,
+                    summary,
+                }
+            })
+            .collect()
+    }
+
+    fn emit_session_state(
+        &self,
+        peer_id: &str,
+        session_id: &str,
+        workspace_path: Option<&str>,
+        run_state: RunState,
+    ) {
+        emit_session_state_with(
+            self.store.as_ref(),
+            self.ui_tx.as_ref(),
+            peer_id,
+            session_id,
+            workspace_path,
+            run_state,
+        );
+    }
+}
+
+#[async_trait]
+impl HarnessRuntimeAdapter for ZCodeRuntimeAdapter {
+    fn kind(&self) -> HarnessKind {
+        HarnessKind::ZCode
+    }
+
+    fn capabilities(&self) -> AdapterCapabilities {
+        AdapterCapabilities {
+            supports_gui: true,
+            supports_cli: true,
+            supports_live_stream: true,
+            supports_hooks: false,
+            supports_native_wait_inbox: false,
+            supports_pull_inbox: true,
+        }
+    }
+
+    async fn is_online(&self, _peer: &PeerProfile) -> bool {
+        self.resolve_zcode_cli().is_some()
+    }
+
+    async fn can_push_inbound(&self, _peer: &PeerProfile) -> bool {
+        self.resolve_zcode_cli().is_some()
+    }
+
+    async fn list_sessions(
+        &self,
+        peer: &PeerProfile,
+        filter: &SessionFilter,
+    ) -> Result<Vec<SessionRef>> {
+        let mut by_id: HashMap<String, SessionRef> = HashMap::new();
+
+        if let Some(ref store) = self.store
+            && let Ok(stored) = store.list_sessions(Some(&peer.id))
+        {
+            for s in stored {
+                merge_session_entry(&mut by_id, s);
+            }
+        }
+
+        for local in self.scan_local_sessions(&peer.id) {
+            merge_session_entry(&mut by_id, local);
+        }
+
+        let mut sessions: Vec<SessionRef> = by_id.into_values().collect();
+        for s in &mut sessions {
+            if self.is_session_busy(&peer.id, &s.session_id) {
+                s.run_state = RunState::Busy;
+            }
+        }
+
+        apply_session_filter(&mut sessions, filter);
+        Ok(sessions)
+    }
+
+    async fn resolve_auto_session(
+        &self,
+        peer: &PeerProfile,
+        ctx: &AdapterRoutingContext,
+    ) -> Result<Option<String>> {
+        let sessions = self.list_sessions(peer, &SessionFilter::default()).await?;
+        let target_ws = ctx
+            .caller_workspace
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if let Some(ws) = target_ws {
+            if let Some(idle_match) = sessions.iter().find(|s| {
+                s.run_state == RunState::Idle
+                    && s.workspace_path
+                        .as_deref()
+                        .is_some_and(|w| workspace_matches(w, ws))
+            }) {
+                return Ok(Some(idle_match.session_id.clone()));
+            }
+            if !peer.permissions.allow_new_session
+                && let Some(any_match) = sessions.iter().find(|s| {
+                    s.run_state != RunState::Offline
+                        && s.workspace_path
+                            .as_deref()
+                            .is_some_and(|w| workspace_matches(w, ws))
+                })
+            {
+                return Ok(Some(any_match.session_id.clone()));
+            }
+            return Ok(None);
+        }
+
+        if let Some(idle) = sessions.iter().find(|s| s.run_state == RunState::Idle) {
+            return Ok(Some(idle.session_id.clone()));
+        }
+        if !peer.permissions.allow_new_session
+            && let Some(active) = sessions.iter().find(|s| s.run_state != RunState::Offline)
+        {
+            return Ok(Some(active.session_id.clone()));
+        }
+        Ok(None)
+    }
+
+    async fn refresh_session_states(
+        &self,
+        peer: &PeerProfile,
+        session_ids: &[String],
+    ) -> Result<Vec<SessionRef>> {
+        let mut refreshed = Vec::new();
+        let db_path = self.layout.cli_db_path();
+        for sid in session_ids {
+            let busy = self.is_session_busy(&peer.id, sid);
+            if let Some(ref store) = self.store
+                && let Ok(Some(mut stored)) = store.get_session(&peer.id, sid)
+            {
+                if busy {
+                    stored.run_state = RunState::Busy;
+                }
+                refreshed.push(stored);
+                continue;
+            }
+            if let Ok(parsed) = read_zcode_session_data(&db_path, sid) {
+                let updated_at = normalize_epoch_secs(parsed.last_at.max(parsed.created_at));
+                refreshed.push(SessionRef {
+                    peer_id: peer.id.clone(),
+                    session_id: sid.clone(),
+                    title: parsed.title,
+                    workspace_path: (!parsed.cwd.trim().is_empty()).then_some(parsed.cwd),
+                    run_state: if busy { RunState::Busy } else { RunState::Idle },
+                    updated_at,
+                    summary: parsed.summary_text,
+                });
+            }
+        }
+        Ok(refreshed)
+    }
+
+    async fn is_session_idle(&self, peer: &PeerProfile, session_key: &str) -> Result<bool> {
+        if self.is_session_busy(&peer.id, session_key) {
+            return Ok(false);
+        }
+        if let Some(ref store) = self.store
+            && let Ok(Some(stored)) = store.get_session(&peer.id, session_key)
+        {
+            return Ok(stored.run_state == RunState::Idle);
+        }
+        Ok(true)
+    }
+
+    async fn dispatch(&self, req: AdapterDispatchRequest) -> Result<AdapterDispatchOutcome> {
+        if req.peer.permissions.dispatch_preference == DispatchPreference::AppOnly {
+            return Ok(AdapterDispatchOutcome {
+                actual_session_id: req.session_key,
+                channel: "app".to_string(),
+                delivered: false,
+                defer_reason: Some(
+                    "ZCode (`zcode://`) does not support GUI auto-submit or output streaming; switch dispatch_preference to app_first or cli_only so incoming turns execute via headless `zcode` / `zcode.cjs` CLI"
+                        .to_string(),
+                ),
+                direct_reply: None,
+            });
+        }
+
+        let Some(cli_cmd) = self.resolve_zcode_cli() else {
+            return Ok(AdapterDispatchOutcome {
+                actual_session_id: req.session_key,
+                channel: "cli".to_string(),
+                delivered: false,
+                defer_reason: Some(
+                    "ZCode CLI (`zcode` or bundled `ZCode.app` `zcode.cjs`) not found"
+                        .to_string(),
+                ),
+                direct_reply: None,
+            });
+        };
+
+        let cwd = resolve_dispatch_cwd(&req, &self.layout);
+        let Some(mut guard) = self.try_acquire_busy_guard(
+            &req.peer.id,
+            &req.session_key,
+            cwd.clone(),
+            req.is_new_session,
+        ) else {
+            return Ok(AdapterDispatchOutcome {
+                actual_session_id: req.session_key.clone(),
+                channel: "cli".to_string(),
+                delivered: false,
+                defer_reason: Some(format!(
+                    "ZCode session '{}' is currently busy",
+                    req.session_key
+                )),
+                direct_reply: None,
+            });
+        };
+
+        let dispatch_started_at = now_unix_ms();
+        if !req.is_new_session {
+            self.emit_session_state(
+                &req.peer.id,
+                &req.session_key,
+                cwd.as_deref(),
+                RunState::Busy,
+            );
+        }
+
+        let prompt = format_dispatch_prompt(&req);
+        let mode = if req.is_new_session {
+            ZCodeCliMode::New { cwd: cwd.clone() }
+        } else {
+            ZCodeCliMode::Resume {
+                session_id: req.session_key.clone(),
+                cwd: cwd.clone(),
+            }
+        };
+
+        let first_msg = req.messages.first();
+        let discovered_handle = guard.discovered_sid_handle();
+        let active_sessions_ref = Arc::clone(&self.active_sessions);
+        let peer_id_cb = req.peer.id.clone();
+        let cwd_cb = cwd.clone();
+        let store_cb = self.store.clone();
+        let ui_tx_cb = self.ui_tx.clone();
+        let on_session_discovered = move |sid: &str| {
+            let trimmed = sid.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            {
+                let mut disc = discovered_handle.lock().unwrap_or_else(|e| e.into_inner());
+                *disc = Some(trimmed.to_string());
+            }
+            {
+                let mut set = active_sessions_ref
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                set.insert((peer_id_cb.clone(), trimmed.to_string()));
+            }
+            emit_session_state_with(
+                store_cb.as_ref(),
+                ui_tx_cb.as_ref(),
+                &peer_id_cb,
+                trimmed,
+                cwd_cb.as_deref(),
+                RunState::Busy,
+            );
+        };
+
+        let outcome = run_zcode_cli(
+            &cli_cmd,
+            &self.layout,
+            &mode,
+            &prompt,
+            &req.peer.id,
+            &req.session_key,
+            Some(req.room_id.clone()),
+            first_msg.map(|m| m.id.clone()),
+            self.ui_tx.as_ref(),
+            Some(&on_session_discovered),
+            self.cli_timeout,
+        )
+        .await?;
+
+        let actual_session_id = outcome
+            .session_id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                if req.is_new_session {
+                    format!("{ZCODE_PEER_ID}-{}", uuid::Uuid::new_v4())
+                } else {
+                    req.session_key.clone()
+                }
+            });
+        guard.set_actual_session_id(actual_session_id.clone());
+
+        let direct_reply = if outcome.sent_via_flock_send
+            || self.was_sent_via_flock_send(&req.room_id, &req.peer.id, dispatch_started_at)
+        {
+            None
+        } else {
+            outcome.reply_text
+        };
+
+        drop(guard);
+
+        Ok(AdapterDispatchOutcome {
+            actual_session_id,
+            channel: "cli".to_string(),
+            delivered: true,
+            defer_reason: None,
+            direct_reply,
+        })
+    }
+
+    async fn on_outbound_message(&self, peer_id: &str, message: &ChatMessage) {
+        let key = (message.room_id.clone(), peer_id.to_string());
+        let mut map = self
+            .sent_via_flock_send
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(key).or_insert(message.created_at);
+        if message.created_at > *entry {
+            *entry = message.created_at;
+        }
+    }
+}
+
+fn emit_session_state_with(
+    store: Option<&FlockStore>,
+    ui_tx: Option<&broadcast::Sender<WsUiEvent>>,
+    peer_id: &str,
+    session_id: &str,
+    workspace_path: Option<&str>,
+    run_state: RunState,
+) {
+    let mut session = SessionRef {
+        peer_id: peer_id.to_string(),
+        session_id: session_id.to_string(),
+        title: None,
+        workspace_path: workspace_path.map(str::to_string),
+        run_state,
+        updated_at: now_unix_secs(),
+        summary: None,
+    };
+    if let Some(store) = store {
+        if let Ok(Some(mut stored)) = store.get_session(peer_id, session_id) {
+            stored.run_state = run_state;
+            stored.updated_at = now_unix_secs();
+            if stored.workspace_path.is_none() {
+                stored.workspace_path = workspace_path.map(str::to_string);
+            }
+            let _ = store.upsert_session(&stored);
+            session = stored;
+        } else {
+            let _ = store.upsert_session(&session);
+        }
+    }
+    if let Some(tx) = ui_tx {
+        let _ = tx.send(WsUiEvent::SessionUpdated(session));
+    }
+}
+
+fn resolve_dispatch_cwd(req: &AdapterDispatchRequest, layout: &ZCodeLayout) -> Option<String> {
+    match &req.strategy {
+        SessionStrategy::New { cwd, .. } => cwd
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        _ => None,
+    }
+    .or_else(|| {
+        req.caller_workspace
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    })
+    .or_else(|| {
+        if !req.is_new_session {
+            read_zcode_session_data(&layout.cli_db_path(), &req.session_key)
+                .ok()
+                .map(|parsed| parsed.cwd)
+                .filter(|s| !s.trim().is_empty())
+        } else {
+            None
+        }
+    })
+    .or_else(|| Some(user_home_dir().to_string_lossy().into_owned()))
+}
+
+fn normalize_epoch_secs(ts: i64) -> i64 {
+    if ts > 100_000_000_000 {
+        ts / 1_000
+    } else {
+        ts
+    }
+}
+
+fn format_dispatch_prompt(req: &AdapterDispatchRequest) -> String {
+    let mut out = format!("[Flock room={}]", req.room_id);
+    if let Some(ref ws) = req.caller_workspace {
+        out.push_str(&format!(" [caller_workspace={ws}]"));
+    }
+    for m in &req.messages {
+        out.push_str(&format!(
+            "\n\nFrom {} (msg_id={}):\n{}",
+            m.from_peer, m.id, m.content
+        ));
+        if !m.attachments.is_empty() {
+            out.push_str("\nAttachments:");
+            for att in &m.attachments {
+                out.push_str(&format!("\n- {}", att.name));
+                if let Some(ref uri) = att.uri {
+                    out.push_str(&format!(" ({uri})"));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn merge_session_entry(by_id: &mut HashMap<String, SessionRef>, incoming: SessionRef) {
+    by_id
+        .entry(incoming.session_id.clone())
+        .and_modify(|existing| {
+            if incoming.updated_at >= existing.updated_at {
+                existing.updated_at = incoming.updated_at;
+                existing.run_state = incoming.run_state;
+            }
+            if incoming.title.is_some() {
+                existing.title = incoming.title.clone();
+            }
+            if incoming.workspace_path.is_some() {
+                existing.workspace_path = incoming.workspace_path.clone();
+            }
+            if incoming.summary.is_some() {
+                existing.summary = incoming.summary.clone();
+            }
+        })
+        .or_insert(incoming);
+}
+
+fn normalize_ws_cmp(path: &str) -> String {
+    let mut norm = path.trim().replace('\\', "/");
+    while norm.len() > 1 && norm.ends_with('/') {
+        norm.pop();
+    }
+    if cfg!(any(windows, target_os = "macos")) {
+        norm.to_ascii_lowercase()
+    } else {
+        norm
+    }
+}
+
+fn workspace_matches(a: &str, b: &str) -> bool {
+    let na = normalize_ws_cmp(a);
+    let nb = normalize_ws_cmp(b);
+    !na.is_empty() && na == nb
+}
+
+fn apply_session_filter(sessions: &mut Vec<SessionRef>, filter: &SessionFilter) {
+    if let Some(ref ws) = filter.workspace_path
+        && !ws.trim().is_empty()
+    {
+        sessions.retain(|s| {
+            s.workspace_path
+                .as_deref()
+                .is_some_and(|w| workspace_matches(w, ws))
+        });
+    }
+    if let Some(ref q) = filter.query
+        && !q.trim().is_empty()
+    {
+        let needle = q.trim().to_ascii_lowercase();
+        sessions.retain(|s| {
+            s.session_id.to_ascii_lowercase().contains(&needle)
+                || s.title
+                    .as_deref()
+                    .is_some_and(|t| t.to_ascii_lowercase().contains(&needle))
+                || s.workspace_path
+                    .as_deref()
+                    .is_some_and(|w| w.to_ascii_lowercase().contains(&needle))
+                || s.summary
+                    .as_deref()
+                    .is_some_and(|sum| sum.to_ascii_lowercase().contains(&needle))
+        });
+    }
+    if let Some(state) = filter.run_state {
+        sessions.retain(|s| s.run_state == state);
+    }
+
+    sessions.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| a.session_id.cmp(&b.session_id))
+    });
+
+    if let Some(offset) = filter.offset
+        && offset > 0
+    {
+        if offset >= sessions.len() {
+            sessions.clear();
+        } else {
+            sessions.drain(..offset);
+        }
+    }
+    if let Some(limit) = filter.limit {
+        sessions.truncate(limit);
+    }
+}

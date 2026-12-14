@@ -687,6 +687,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "flock-adapter-zcode"
+version = "0.2.3"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "flock-assets",
+ "flock-core",
+ "flock-installer",
+ "flock-sessiongraph",
+ "flock-store",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "flock-assets"
 version = "0.2.3"
 dependencies = [
@@ -712,6 +732,7 @@ dependencies = [
  "flock-adapter-codex",
  "flock-adapter-dsh",
  "flock-adapter-grok",
+ "flock-adapter-zcode",
  "flock-core",
  "flock-hub",
  "flock-installer",
@@ -752,6 +773,7 @@ dependencies = [
  "flock-adapter-codex",
  "flock-adapter-dsh",
  "flock-adapter-grok",
+ "flock-adapter-zcode",
  "flock-assets",
  "flock-core",
  "flock-installer",
@@ -760,6 +782,7 @@ dependencies = [
  "futures-util",
  "reqwest",
  "rmcp",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",

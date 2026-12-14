@@ -1,0 +1,689 @@
+use flock_adapter_zcode::{
+    ZCODE_HARNESS_ID, ZCODE_MCP_KEY_PATH, ZCODE_PEER_ID, ZCODE_SESSIONGRAPH_SOURCE_ID,
+    ZCodeAssetProvider, ZCodeCliCommand, ZCodeCliMode, ZCodeInstallerAdapter, ZCodeLayout,
+    ZCodeRuntimeAdapter, ZCodeSessionScanner, ZCodeStreamParser, build_zcode_args,
+    classify_zcode_processes, read_zcode_db_snapshot, read_zcode_session_data,
+};
+use flock_assets::{AssetPaths, HarnessAssetProvider, McpTransport};
+use flock_core::{
+    AdapterDispatchRequest, AdapterRoutingContext, DispatchPreference, HarnessRuntimeAdapter,
+    HarnessTarget, PeerEndpoint, PeerPermissions, PeerProfile, RunState, SessionFilter,
+    SessionStrategy, StreamDeltaKind,
+};
+use flock_installer::{HarnessInstallerAdapter, InstallerPaths};
+use flock_sessiongraph::{
+    DiscoveredPayload, ParseLimits, SessionGraphConfig, SessionSourceScanner, WorkRecordRequest,
+    WorkStepKind,
+};
+use flock_store::FlockStore;
+use rusqlite::Connection;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use tempfile::TempDir;
+
+struct Sandbox {
+    _tmp: TempDir,
+    layout: ZCodeLayout,
+    installer: InstallerPaths,
+}
+
+impl Sandbox {
+    fn new() -> Self {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let zcode_home = home.join(".zcode");
+        let flock_home = home.join(".config").join("flock");
+        let dsh_home = home.join(".dsh");
+        let gemini_home = home.join(".gemini");
+        let repo_root = tmp.path().join("repo");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&flock_home).unwrap();
+        fs::create_dir_all(&dsh_home).unwrap();
+        fs::create_dir_all(&gemini_home).unwrap();
+        fs::create_dir_all(&repo_root).unwrap();
+
+        let installer = InstallerPaths::for_sandbox(
+            home.clone(),
+            flock_home.clone(),
+            dsh_home,
+            gemini_home,
+            repo_root,
+        );
+        let layout = ZCodeLayout::from_roots_full(home, zcode_home, flock_home, None);
+        Self {
+            _tmp: tmp,
+            layout,
+            installer,
+        }
+    }
+}
+
+fn seed_sample_zcode_db(db_path: &Path) {
+    fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+    let conn = Connection::open(db_path).unwrap();
+    conn.execute_batch(
+        r#"
+        CREATE TABLE session (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            workspace_id TEXT,
+            parent_id TEXT,
+            slug TEXT NOT NULL,
+            directory TEXT NOT NULL,
+            path TEXT,
+            title TEXT NOT NULL,
+            version TEXT NOT NULL,
+            time_created INTEGER NOT NULL,
+            time_updated INTEGER NOT NULL,
+            time_deleted INTEGER,
+            task_type TEXT NOT NULL DEFAULT 'interactive',
+            owner_project_path TEXT
+        );
+        CREATE TABLE message (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            time_created INTEGER NOT NULL,
+            time_updated INTEGER NOT NULL,
+            data TEXT NOT NULL,
+            sequence INTEGER
+        );
+        CREATE TABLE part (
+            id TEXT PRIMARY KEY,
+            message_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            time_created INTEGER NOT NULL,
+            time_updated INTEGER NOT NULL,
+            data TEXT NOT NULL,
+            sequence INTEGER
+        );
+        "#,
+    )
+    .unwrap();
+
+    // Active session
+    conn.execute(
+        "INSERT INTO session (id, project_id, slug, directory, title, version, time_created, time_updated, time_deleted)
+         VALUES (?1, 'proj1', 'slug1', '/tmp/ws-alpha', 'Fix ZCode parser', '1', 1797217000000, 1797217050000, NULL)",
+        ["sess_active_1"],
+    )
+    .unwrap();
+
+    // Deleted session (must be excluded)
+    conn.execute(
+        "INSERT INTO session (id, project_id, slug, directory, title, version, time_created, time_updated, time_deleted)
+         VALUES (?1, 'proj1', 'slug2', '/tmp/ws-alpha', 'Deleted Session', '1', 1797216000000, 1797216000000, 1797216999000)",
+        ["sess_deleted_1"],
+    )
+    .unwrap();
+
+    // Hidden model-only runtime message (must be excluded)
+    conn.execute(
+        "INSERT INTO message VALUES ('msg_hidden', 'sess_active_1', 1797217000500, 1797217000500, ?1, 0)",
+        [r#"{"role":"user","metadata":{"visibility":"model-only","runtimeMessage":{"source":"model"}}}"#],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO part VALUES ('p_hidden', 'msg_hidden', 'sess_active_1', 1797217000500, 1797217000500, ?1, 0)",
+        [r#"{"type":"text","text":"INTERNAL MODEL PROMPT DO NOT INDEX"}"#],
+    )
+    .unwrap();
+
+    // Real user message with one real text part and one synthetic text part
+    conn.execute(
+        "INSERT INTO message VALUES ('msg_u1', 'sess_active_1', 1797217001000, 1797217001000, ?1, 1)",
+        [r#"{"role":"user","time":{"created":1797217001000}}"#],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO part VALUES ('p_u1_syn', 'msg_u1', 'sess_active_1', 1797217001000, 1797217001000, ?1, 0)",
+        [r#"{"type":"text","synthetic":true,"text":"SYNTHETIC CONTEXT"}"#],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO part VALUES ('p_u1_real', 'msg_u1', 'sess_active_1', 1797217001100, 1797217001100, ?1, 1)",
+        [r#"{"type":"text","text":"Please inspect Cargo.toml"}"#],
+    )
+    .unwrap();
+
+    // Assistant message with step-start, reasoning, tool call+result, text, step-finish
+    conn.execute(
+        "INSERT INTO message VALUES ('msg_a1', 'sess_active_1', 1797217002000, 1797217010000, ?1, 2)",
+        [r#"{"role":"assistant","time":{"created":1797217002000}}"#],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO part VALUES ('p_a1_s', 'msg_a1', 'sess_active_1', 1797217002000, 1797217002000, ?1, 0)",
+        [r#"{"type":"step-start"}"#],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO part VALUES ('p_a1_r', 'msg_a1', 'sess_active_1', 1797217002100, 1797217002100, ?1, 1)",
+        [r#"{"type":"reasoning","text":"Checking Cargo.toml first."}"#],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO part VALUES ('p_a1_t', 'msg_a1', 'sess_active_1', 1797217003000, 1797217004000, ?1, 2)",
+        [r#"{"type":"tool","callId":"call_read_1","tool":"Read","state":{"status":"completed","input":{"file_path":"Cargo.toml"},"output":"[workspace]"}}"#],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO part VALUES ('p_a1_txt', 'msg_a1', 'sess_active_1', 1797217005000, 1797217005000, ?1, 3)",
+        [r#"{"type":"text","text":"Looks valid."}"#],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO part VALUES ('p_a1_f', 'msg_a1', 'sess_active_1', 1797217006000, 1797217006000, ?1, 4)",
+        [r#"{"type":"step-finish","reason":"stop","cost":0,"tokens":{}}"#],
+    )
+    .unwrap();
+}
+
+#[test]
+fn layout_forbidden_paths_and_writable_builtin_config_resolution() {
+    let sb = Sandbox::new();
+    let zh = &sb.layout.zcode_home;
+
+    for forbidden in [
+        zh.join("v2/credentials.json"),
+        zh.join("v2/provider_config.json"),
+        zh.join("v2/setting.json"),
+        zh.join("v2/credential-source"),
+        zh.join("v2/certs/ca.pem"),
+        zh.join("v2/tasks-index.sqlite"),
+        zh.join("cli/db/db.sqlite"),
+        zh.join("cli/db/db.sqlite-wal"),
+        zh.join("v2/credential-secret"),
+        zh.join("v2/tasks-index.sqlite-wal"),
+        sb.layout.home_dir.join(".gemini/config/config.json"),
+        sb._tmp.path().join("ZCode.app/Contents/Resources/glm/zcode.cjs"),
+    ] {
+        assert!(
+            sb.layout.is_forbidden_path(&forbidden),
+            "expected {} to be forbidden",
+            forbidden.display()
+        );
+    }
+
+    assert!(!sb.layout.is_forbidden_path(&sb.layout.cli_config_path()));
+    assert!(!sb.layout.is_forbidden_path(&sb.layout.skills_dir().join("my-skill")));
+
+    // Writable builtin provider config copies bundled JSON into flock_home/runtime/zcode/
+    let bundled = sb._tmp.path().join("readonly-app/zcode-builtin.json");
+    fs::create_dir_all(bundled.parent().unwrap()).unwrap();
+    fs::write(&bundled, br#"{"providers":[]}"#).unwrap();
+
+    let writable = sb
+        .layout
+        .resolve_writable_builtin_provider_config(&bundled)
+        .expect("should copy bundled config into writable flock_home");
+    assert_eq!(
+        writable,
+        sb.layout.flock_home.join("runtime/zcode/zcode-builtin.json")
+    );
+    assert_eq!(fs::read(&writable).unwrap(), br#"{"providers":[]}"#);
+
+    // If runtime/provider/**/zcode-builtin.json exists, prefer it directly
+    let runtime_builtin = zh.join("v2/runtime/provider/darwin/1.0/endpoint-cn/zcode-builtin.json");
+    fs::create_dir_all(runtime_builtin.parent().unwrap()).unwrap();
+    fs::write(&runtime_builtin, br#"{"cached":true}"#).unwrap();
+    let preferred = sb
+        .layout
+        .resolve_writable_builtin_provider_config(&bundled)
+        .unwrap();
+    assert_eq!(preferred, runtime_builtin);
+}
+
+#[test]
+fn installer_apply_strict_schema_drift_rollback_and_doctor() {
+    let sb = Sandbox::new();
+    let adapter = ZCodeInstallerAdapter::new();
+    assert_eq!(adapter.id(), ZCODE_HARNESS_ID);
+    assert_eq!(adapter.descriptor().target, HarnessTarget::ZCode);
+
+    // Absent directory -> not installed, not applied
+    let det_empty = adapter.detect(&sb.installer).unwrap();
+    assert!(!det_empty.installed);
+    assert!(!det_empty.applied);
+
+    // Seed existing ZCode config with unrelated keys & sibling server
+    let cfg_path = sb.layout.cli_config_path();
+    fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+    fs::write(
+        &cfg_path,
+        r#"{
+  "theme": "dark",
+  "approvalMode": "auto",
+  "mcp": {
+    "servers": {
+      "github": {
+        "type": "http",
+        "url": "https://api.githubcopilot.com/mcp/",
+        "enabled": true
+      }
+    }
+  }
+}
+"#,
+    )
+    .unwrap();
+
+    // Dry-run does not mutate disk
+    let dry = adapter.apply(&sb.installer, true, None).unwrap();
+    assert!(dry.changed);
+    assert!(dry.diff_preview.contains("flock"));
+
+    // Apply writes ONLY mcp.servers.flock with strict canonical keys
+    let applied = adapter.apply(&sb.installer, false, None).unwrap();
+    assert!(applied.changed);
+
+    let after: Value = serde_json::from_slice(&fs::read(&cfg_path).unwrap()).unwrap();
+    assert_eq!(after["theme"], "dark");
+    assert_eq!(after["approvalMode"], "auto");
+    assert_eq!(
+        after["mcp"]["servers"]["github"]["url"],
+        "https://api.githubcopilot.com/mcp/"
+    );
+
+    let flock_obj = after["mcp"]["servers"]["flock"].as_object().unwrap();
+    assert_eq!(flock_obj.len(), 3, "strict ZCode schema allows no unknown keys");
+    assert_eq!(flock_obj["type"], "http");
+    assert_eq!(flock_obj["enabled"], true);
+    let url = flock_obj["url"].as_str().unwrap();
+    assert!(url.contains("peer=zcode"));
+    assert!(url.contains("token="));
+
+    // Idempotent re-apply
+    let second = adapter.apply(&sb.installer, false, None).unwrap();
+    assert!(!second.changed);
+
+    let det = adapter.detect(&sb.installer).unwrap();
+    assert!(det.installed);
+    assert!(det.applied);
+
+    // Doctor passes even without BYOK credentials (auth check is informational ok=true)
+    let checks = adapter.doctor(&sb.installer).unwrap();
+    assert!(checks.iter().all(|c| c.ok), "unexpected failed checks: {checks:?}");
+
+    // Token drift detected cleanly
+    let mut drifted = after.clone();
+    drifted["mcp"]["servers"]["flock"]["url"] =
+        json!("http://127.0.0.1:47200/mcp?peer=zcode&token=wrong");
+    drifted["mcp"]["servers"]["flock"]["enabled"] = json!(false);
+    fs::write(&cfg_path, serde_json::to_vec_pretty(&drifted).unwrap()).unwrap();
+    let det_drift = adapter.detect(&sb.installer).unwrap();
+    assert!(!det_drift.applied);
+    assert!(det_drift.details.contains("token_stale=true"));
+    assert!(det_drift.details.contains("enabled_drift=true"));
+
+    // Rollback removes only mcp.servers.flock and preserves sibling + settings
+    let rb = adapter.rollback(&sb.installer, false, None).unwrap();
+    assert!(rb.changed);
+    let after_rb: Value = serde_json::from_slice(&fs::read(&cfg_path).unwrap()).unwrap();
+    assert_eq!(after_rb["theme"], "dark");
+    assert!(after_rb["mcp"]["servers"].get("flock").is_none());
+    assert_eq!(
+        after_rb["mcp"]["servers"]["github"]["url"],
+        "https://api.githubcopilot.com/mcp/"
+    );
+}
+
+#[test]
+fn assets_provider_discovers_nested_mcp_targets_and_filters_host_bound() {
+    let sb = Sandbox::new();
+    let provider = ZCodeAssetProvider::with_layout(sb.layout.clone());
+    let paths = AssetPaths::for_sandbox(
+        sb.layout.home_dir.clone(),
+        sb.layout.flock_home.clone(),
+        sb.layout.home_dir.join(".dsh"),
+        sb.layout.home_dir.join(".gemini"),
+        sb._tmp.path().join("repo"),
+    );
+
+    let mcp_targets = provider.mcp_targets(&paths);
+    assert_eq!(mcp_targets.len(), 1);
+    assert_eq!(mcp_targets[0].root_key, "mcp.servers");
+    assert!(mcp_targets[0].takeover_supported);
+
+    assert_eq!(
+        provider.canonical_skill_dir(&paths),
+        Some(sb.layout.skills_dir())
+    );
+
+    let host_bound = McpTransport::Stdio {
+        command: "/Applications/ZCode.app/Contents/MacOS/ZCode".to_string(),
+        args: vec![],
+        env: BTreeMap::new(),
+        cwd: None,
+    };
+    assert!(provider.is_host_bound_mcp(&host_bound, None));
+
+    let portable = McpTransport::Stdio {
+        command: "npx".to_string(),
+        args: vec!["-y".to_string(), "modelcontextprotocol-server".to_string()],
+        env: BTreeMap::new(),
+        cwd: None,
+    };
+    assert!(!provider.is_host_bound_mcp(&portable, None));
+}
+
+#[test]
+fn session_log_and_scanner_read_sqlite_read_only_and_filter_hidden_messages() {
+    let sb = Sandbox::new();
+    let db_path = sb.layout.cli_db_path();
+
+    // Missing DB tolerance
+    assert!(read_zcode_db_snapshot(&db_path).sessions.is_empty());
+
+    // Corrupt DB tolerance
+    fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+    fs::write(&db_path, b"not-a-sqlite-db").unwrap();
+    assert!(read_zcode_db_snapshot(&db_path).sessions.is_empty());
+
+    // Valid DB with active, deleted, model-only, synthetic, reasoning, and tool rows
+    fs::remove_file(&db_path).unwrap();
+    seed_sample_zcode_db(&db_path);
+
+    let snap = read_zcode_db_snapshot(&db_path);
+    assert_eq!(snap.sessions.len(), 1);
+    assert_eq!(snap.sessions[0].id, "sess_active_1");
+
+    let parsed_data = read_zcode_session_data(&db_path, "sess_active_1").unwrap();
+    assert_eq!(parsed_data.cwd, "/tmp/ws-alpha");
+    assert_eq!(parsed_data.title.as_deref(), Some("Fix ZCode parser"));
+    assert_eq!(
+        parsed_data.first_user_text.as_deref(),
+        Some("Please inspect Cargo.toml")
+    );
+    assert_eq!(
+        parsed_data.last_assistant_text.as_deref(),
+        Some("Looks valid.")
+    );
+
+    let scanner = ZCodeSessionScanner::with_layout(sb.layout.clone());
+    assert_eq!(scanner.source_id(), ZCODE_SESSIONGRAPH_SOURCE_ID);
+    let cfg = SessionGraphConfig::default();
+    let discovered = scanner.scan(&cfg);
+    assert_eq!(discovered.len(), 1);
+    let DiscoveredPayload::Preparsed(ref ps) = discovered[0].payload else {
+        panic!("expected Preparsed payload");
+    };
+    assert!(ps.entries.iter().all(|e| !e.text.contains("INTERNAL MODEL PROMPT")));
+    assert!(ps.entries.iter().all(|e| !e.text.contains("SYNTHETIC CONTEXT")));
+    assert!(ps.entries.iter().any(|e| e.text.contains("Please inspect Cargo.toml")));
+    assert!(ps.entries.iter().any(|e| e.text.contains("Looks valid.")));
+
+    let limits = ParseLimits {
+        max_entry_chars: 16_384,
+        tool_call_chars: 1_024,
+    };
+    let reparsed = scanner.parse(&discovered[0], &limits).unwrap();
+    assert_eq!(reparsed.id, "sess_active_1");
+
+    let wr = scanner
+        .extract_work_record(
+            &discovered[0].file_path,
+            &WorkRecordRequest {
+                source: Some("zcode".to_string()),
+                session_id: "sess_active_1".to_string(),
+                target_time_ms: None,
+                message_content: Some("Looks valid.".to_string()),
+                max_steps: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert!(wr.available);
+    assert_eq!(wr.steps.len(), 3);
+    assert_eq!(wr.steps[0].kind, WorkStepKind::Thinking);
+    assert_eq!(wr.steps[1].kind, WorkStepKind::ToolCall);
+    assert_eq!(wr.steps[1].tool_name.as_deref(), Some("Read"));
+    assert_eq!(wr.steps[2].kind, WorkStepKind::ToolResult);
+}
+
+#[test]
+fn cli_args_zero_interference_and_stream_parser() {
+    let args = build_zcode_args(
+        &ZCodeCliMode::Resume {
+            session_id: "sess_abc".to_string(),
+            cwd: Some("/tmp/repo".to_string()),
+        },
+        "hello world",
+    );
+    assert_eq!(
+        args,
+        vec![
+            "--cwd",
+            "/tmp/repo",
+            "--resume",
+            "sess_abc",
+            "--mode",
+            "yolo",
+            "--output-format",
+            "stream-json",
+            "-p",
+            "hello world",
+        ]
+    );
+    assert!(!args.iter().any(|a| a == "--model" || a == "--api-key"));
+
+    let mut parser = ZCodeStreamParser::new("zcode", "pending-1", Some("room-1".into()), None);
+    let d1 = parser.parse_line(
+        r#"{"sessionId":"sess_real_99","type":"session.titleUpdated","payload":{"title":"hi"},"timestamp":1}"#,
+    );
+    assert!(d1.is_empty());
+    assert_eq!(parser.discovered_session_id(), Some("sess_real_99"));
+
+    let d2 = parser.parse_line(
+        r#"{"sessionId":"sess_real_99","type":"model.streaming","payload":{"kind":"reasoning_delta","delta":"thinking..."},"timestamp":2}"#,
+    );
+    assert_eq!(d2.len(), 1);
+    assert_eq!(d2[0].kind, StreamDeltaKind::Thinking);
+
+    let d3 = parser.parse_line(
+        r#"{"sessionId":"sess_real_99","type":"tool.updated","payload":{"kind":"scheduled","toolCallId":"tc1","toolName":"mcp__flock__flock_send","input":{"content":"hi"}},"timestamp":3}"#,
+    );
+    assert_eq!(d3.len(), 1);
+    assert_eq!(d3[0].kind, StreamDeltaKind::ToolCall);
+
+    // Duplicate started event for same toolCallId is deduplicated
+    let d3_dup = parser.parse_line(
+        r#"{"sessionId":"sess_real_99","type":"tool.updated","payload":{"kind":"started","toolCallId":"tc1","toolName":"mcp__flock__flock_send"},"timestamp":4}"#,
+    );
+    assert!(d3_dup.is_empty());
+
+    let d4 = parser.parse_line(
+        r#"{"sessionId":"sess_real_99","type":"tool.updated","payload":{"kind":"result","toolCallId":"tc1","result":{"ok":true}},"timestamp":5}"#,
+    );
+    assert_eq!(d4.len(), 1);
+    assert_eq!(d4[0].kind, StreamDeltaKind::ToolResult);
+    assert!(parser.sent_via_flock_send());
+
+    let d5 = parser.parse_line(
+        r#"{"sessionId":"sess_real_99","type":"permission.requested","payload":{"toolCallId":"tc2","toolName":"Bash","reason":"confirm command"},"timestamp":6}"#,
+    );
+    assert_eq!(d5.len(), 1);
+    assert_eq!(d5[0].kind, StreamDeltaKind::Status);
+    assert!(d5[0].delta.contains("approval requested"));
+
+    let d6 = parser.parse_line(
+        r#"{"sessionId":"sess_real_99","type":"turn.completed","payload":{"response":"OK-ZCODE-BIDIR","tokenCount":10,"toolCallCount":1,"duration":100},"timestamp":7}"#,
+    );
+    assert_eq!(d6.len(), 1);
+    assert_eq!(d6[0].kind, StreamDeltaKind::Text);
+
+    let summary = parser.finish();
+    assert_eq!(summary.session_id.as_deref(), Some("sess_real_99"));
+    assert_eq!(summary.final_response.as_deref(), Some("OK-ZCODE-BIDIR"));
+    assert!(!summary.is_error);
+    assert!(summary.sent_via_flock_send);
+}
+
+#[tokio::test]
+async fn runtime_adapter_dispatch_anti_echo_and_workspace_routing() {
+    let sb = Sandbox::new();
+    seed_sample_zcode_db(&sb.layout.cli_db_path());
+
+    let store_dir = sb._tmp.path().join("store");
+    let store = FlockStore::open(&store_dir).unwrap();
+
+    #[cfg(unix)]
+    let fake_cli = {
+        let p = sb._tmp.path().join("bin/zcode");
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let script = r#"#!/bin/sh
+echo '{"sessionId":"sess_fake_100","type":"session.titleUpdated","payload":{"title":"Test"},"timestamp":1}'
+echo '{"sessionId":"sess_fake_100","type":"model.streaming","payload":{"kind":"text_delta","delta":"Hello "},"timestamp":2}'
+echo '{"sessionId":"sess_fake_100","type":"model.streaming","payload":{"kind":"text_delta","delta":"World"},"timestamp":3}'
+echo '{"sessionId":"sess_fake_100","type":"turn.completed","payload":{"response":"Hello World","tokenCount":5,"toolCallCount":0,"duration":5},"timestamp":4}'
+"#;
+        fs::write(&p, script).unwrap();
+        let mut perms = fs::metadata(&p).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&p, perms).unwrap();
+        p
+    };
+
+    #[cfg(windows)]
+    let fake_cli = sb._tmp.path().join("bin/zcode.cmd");
+
+    let mut peer = PeerProfile {
+        id: ZCODE_PEER_ID.to_string(),
+        display_name: "ZCode".to_string(),
+        aliases: vec!["zc".to_string()],
+        harness_kind: flock_core::HarnessKind::ZCode,
+        capabilities: vec!["coding".to_string()],
+        description: "ZCode".to_string(),
+        endpoint: PeerEndpoint::Local,
+        permissions: PeerPermissions::default(),
+    };
+
+    let adapter = ZCodeRuntimeAdapter::new()
+        .with_layout(sb.layout.clone())
+        .with_store(store.clone())
+        .with_binary_override(Some(fake_cli.clone()), false);
+
+    assert!(adapter.is_online(&peer).await);
+    assert!(adapter.can_push_inbound(&peer).await);
+
+    // Lists DB sessions + workspace-aligned auto session selection
+    let sessions = adapter
+        .list_sessions(&peer, &SessionFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].session_id, "sess_active_1");
+
+    let auto_match = adapter
+        .resolve_auto_session(
+            &peer,
+            &AdapterRoutingContext {
+                caller_workspace: Some("/tmp/ws-alpha".to_string()),
+                room_id: "room-auto-1".to_string(),
+                strategy: SessionStrategy::Auto,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(auto_match.as_deref(), Some("sess_active_1"));
+
+    let auto_other = adapter
+        .resolve_auto_session(
+            &peer,
+            &AdapterRoutingContext {
+                caller_workspace: Some("/tmp/ws-beta".to_string()),
+                room_id: "room-auto-2".to_string(),
+                strategy: SessionStrategy::Auto,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(auto_other, None);
+
+    // AppOnly defers cleanly
+    peer.permissions.dispatch_preference = DispatchPreference::AppOnly;
+    let app_only_outcome = adapter
+        .dispatch(AdapterDispatchRequest {
+            peer: peer.clone(),
+            room_id: "room-z1".to_string(),
+            session_key: "sess_active_1".to_string(),
+            strategy: SessionStrategy::Auto,
+            caller_workspace: Some("/tmp/ws-alpha".to_string()),
+            messages: vec![],
+            is_new_session: false,
+        })
+        .await
+        .unwrap();
+    assert!(!app_only_outcome.delivered);
+    assert!(app_only_outcome.defer_reason.is_some());
+
+    #[cfg(unix)]
+    {
+        peer.permissions.dispatch_preference = DispatchPreference::AppFirst;
+        let out = adapter
+            .dispatch(AdapterDispatchRequest {
+                peer: peer.clone(),
+                room_id: "room-z2".to_string(),
+                session_key: "pending-new".to_string(),
+                strategy: SessionStrategy::New {
+                    title: Some("Test".to_string()),
+                    cwd: Some(sb._tmp.path().to_string_lossy().into_owned()),
+                },
+                caller_workspace: None,
+                messages: vec![],
+                is_new_session: true,
+            })
+            .await
+            .unwrap();
+        assert!(out.delivered);
+        assert_eq!(out.actual_session_id, "sess_fake_100");
+        assert_eq!(out.direct_reply.as_deref(), Some("Hello World"));
+        assert!(!adapter.is_session_busy("zcode", "sess_fake_100"));
+
+        // Verify anti-echo: when CLI executes mcp__flock__flock_send tool result, direct_reply is suppressed
+        let anti_echo_cli = {
+            let p = sb._tmp.path().join("bin/zcode-anticho");
+            let script = r#"#!/bin/sh
+echo '{"sessionId":"sess_fake_200","type":"tool.updated","payload":{"kind":"scheduled","toolCallId":"tc_fs","toolName":"mcp__flock__flock_send","input":{"content":"sent"}},"timestamp":1}'
+echo '{"sessionId":"sess_fake_200","type":"tool.updated","payload":{"kind":"result","toolCallId":"tc_fs","result":{"ok":true}},"timestamp":2}'
+echo '{"sessionId":"sess_fake_200","type":"turn.completed","payload":{"response":"duplicate stdout reply","tokenCount":5,"toolCallCount":1,"duration":5},"timestamp":3}'
+"#;
+            fs::write(&p, script).unwrap();
+            let mut perms = fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&p, perms).unwrap();
+            p
+        };
+        let anti_echo_adapter = ZCodeRuntimeAdapter::new()
+            .with_layout(sb.layout.clone())
+            .with_store(store.clone())
+            .with_binary_override(Some(anti_echo_cli), false);
+        let anti_echo_out = anti_echo_adapter
+            .dispatch(AdapterDispatchRequest {
+                peer: peer.clone(),
+                room_id: "room-z3".to_string(),
+                session_key: "pending-anticho".to_string(),
+                strategy: SessionStrategy::New {
+                    title: Some("AntiEcho".to_string()),
+                    cwd: Some(sb._tmp.path().to_string_lossy().into_owned()),
+                },
+                caller_workspace: None,
+                messages: vec![],
+                is_new_session: true,
+            })
+            .await
+            .unwrap();
+        assert!(anti_echo_out.delivered);
+        assert_eq!(anti_echo_out.direct_reply, None);
+
+        // Verify Idle restored in store
+        let stored = store.get_session("zcode", "sess_fake_100").unwrap().unwrap();
+        assert_eq!(stored.run_state, RunState::Idle);
+    }
+
+    // Verify unused imports / public helpers stay clean
+    let _ = (ZCODE_MCP_KEY_PATH, ZCodeCliCommand::Standalone { executable: fake_cli }, classify_zcode_processes(&[]), HashMap::<String, String>::new());
+}
