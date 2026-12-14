@@ -156,12 +156,8 @@ impl CodeBuddyRuntimeAdapter {
         Self::new(CodeBuddyVariant::Cn)
     }
 
-    pub fn international() -> Self {
-        Self::new(CodeBuddyVariant::International)
-    }
-
-    pub fn all() -> [Self; 2] {
-        [Self::cn(), Self::international()]
+    pub fn all() -> [Self; 1] {
+        [Self::cn()]
     }
 
     pub fn with_layout(mut self, layout: CodeBuddyLayout) -> Self {

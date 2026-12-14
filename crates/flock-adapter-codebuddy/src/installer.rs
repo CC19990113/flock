@@ -99,13 +99,9 @@ impl CodeBuddyInstallerAdapter {
         Self::new(CodeBuddyVariant::Cn)
     }
 
-    pub const fn international() -> Self {
-        Self::new(CodeBuddyVariant::International)
-    }
-
-    /// Returns both CodeBuddy installer adapters in canonical registry order.
-    pub const fn all() -> [Self; 2] {
-        [Self::cn(), Self::international()]
+    /// Returns supported CodeBuddy installer adapters in canonical registry order.
+    pub const fn all() -> [Self; 1] {
+        [Self::cn()]
     }
 
     pub const fn variant(&self) -> CodeBuddyVariant {
@@ -760,14 +756,12 @@ impl HarnessInstallerAdapter for CodeBuddyInstallerAdapter {
 const fn mcp_peer_priority(variant: CodeBuddyVariant) -> u8 {
     match variant {
         CodeBuddyVariant::Cn => 0,
-        CodeBuddyVariant::International => 1,
     }
 }
 
 fn normalize_legacy_codebuddy_variant(id: &str) -> Option<CodeBuddyVariant> {
     match id.trim() {
         "codebuddy_cn" | "codebuddy_cn_cli" => Some(CodeBuddyVariant::Cn),
-        "codebuddy" | "codebuddy_cli" => Some(CodeBuddyVariant::International),
         _ => None,
     }
 }
@@ -1771,17 +1765,8 @@ pub fn classify_codebuddy_processes(
             || lower.contains("codebuddy cn.exe")
             || lower.contains("codebuddy cn helper")
             || has_cli_token(&lower, "buddycn");
-        let matches_intl = !matches_cn
-            && (lower.contains("codebuddy.app")
-                || lower.contains("codebuddy.exe")
-                || lower.contains("codebuddy helper")
-                || has_cli_token(&lower, "buddy")
-                || has_cli_token(&lower, "codebuddy")
-                || has_cli_token(&lower, "cbc"));
-
         let matches_variant = match variant {
             CodeBuddyVariant::Cn => matches_cn,
-            CodeBuddyVariant::International => matches_intl,
         };
         if !matches_variant {
             continue;

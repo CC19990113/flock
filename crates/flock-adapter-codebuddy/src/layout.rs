@@ -39,35 +39,31 @@ pub const CODEBUDDY_MACOS_BUNDLE_ID: &str = "com.tencent.codebuddy";
 
 const CLI_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Regional dual-mode CodeBuddy variant (`CodeBuddy CN` vs `CodeBuddy` International).
+/// Supported CodeBuddy edition (`CodeBuddy CN` bidirectional App + `buddycn --cli`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CodeBuddyVariant {
     Cn,
-    International,
 }
 
 impl CodeBuddyVariant {
-    /// Both CodeBuddy dual-mode peers in canonical registry order.
-    pub const ALL: [CodeBuddyVariant; 2] = [Self::Cn, Self::International];
+    /// Supported CodeBuddy peers in canonical registry order.
+    pub const ALL: [CodeBuddyVariant; 1] = [Self::Cn];
 
     pub const fn app_bundle_name(self) -> &'static str {
         match self {
             Self::Cn => "CodeBuddy CN.app",
-            Self::International => "CodeBuddy.app",
         }
     }
 
     pub const fn app_data_folder_name(self) -> &'static str {
         match self {
             Self::Cn => "CodeBuddy CN",
-            Self::International => "CodeBuddy",
         }
     }
 
     pub const fn macos_bundle_id(self) -> &'static str {
         match self {
             Self::Cn => CODEBUDDY_CN_MACOS_BUNDLE_ID,
-            Self::International => CODEBUDDY_MACOS_BUNDLE_ID,
         }
     }
 
@@ -82,42 +78,36 @@ impl CodeBuddyVariant {
     pub const fn peer_id(self) -> &'static str {
         match self {
             Self::Cn => "codebuddy_cn",
-            Self::International => "codebuddy",
         }
     }
 
     pub const fn display_name(self) -> &'static str {
         match self {
             Self::Cn => "CodeBuddy CN",
-            Self::International => "CodeBuddy",
         }
     }
 
     pub const fn harness_kind(self) -> HarnessKind {
         match self {
             Self::Cn => HarnessKind::CodeBuddyCn,
-            Self::International => HarnessKind::CodeBuddy,
         }
     }
 
     pub const fn harness_target(self) -> HarnessTarget {
         match self {
             Self::Cn => HarnessTarget::CodeBuddyCn,
-            Self::International => HarnessTarget::CodeBuddy,
         }
     }
 
     pub const fn cli_binary(self) -> Option<&'static str> {
         match self {
             Self::Cn => Some(CODEBUDDY_CN_CLI_BINARY),
-            Self::International => Some(CODEBUDDY_CLI_BINARY),
         }
     }
 
     pub const fn cli_binary_aliases(self) -> &'static [&'static str] {
         match self {
             Self::Cn => &[CODEBUDDY_CN_CLI_BINARY],
-            Self::International => CODEBUDDY_CLI_BINARY_ALIASES,
         }
     }
 
@@ -138,7 +128,6 @@ impl CodeBuddyVariant {
     pub fn from_peer_id(id: &str) -> Option<Self> {
         match id.trim() {
             "codebuddy_cn" => Some(Self::Cn),
-            "codebuddy" => Some(Self::International),
             _ => None,
         }
     }
@@ -146,7 +135,6 @@ impl CodeBuddyVariant {
     pub const fn from_harness_kind(kind: HarnessKind) -> Option<Self> {
         match kind {
             HarnessKind::CodeBuddyCn => Some(Self::Cn),
-            HarnessKind::CodeBuddy => Some(Self::International),
             _ => None,
         }
     }
@@ -154,7 +142,6 @@ impl CodeBuddyVariant {
     pub const fn from_harness_target(target: HarnessTarget) -> Option<Self> {
         match target {
             HarnessTarget::CodeBuddyCn => Some(Self::Cn),
-            HarnessTarget::CodeBuddy => Some(Self::International),
             _ => None,
         }
     }
@@ -311,18 +298,16 @@ impl CodeBuddyLayout {
         self.codebuddy_home.join("bin")
     }
 
-    /// IDE shell runs directory (`~/.codebuddycn/ide-runs` for CN, `~/.codebuddy/ide-runs` for Intl).
+    /// IDE shell runs directory (`~/.codebuddycn/ide-runs` for CN).
     pub fn ide_runs_dir(&self, variant: CodeBuddyVariant) -> PathBuf {
         match variant {
             CodeBuddyVariant::Cn => self.codebuddy_cn_home.join("ide-runs"),
-            CodeBuddyVariant::International => self.codebuddy_home.join("ide-runs"),
         }
     }
 
     pub fn app_data_dir(&self, variant: CodeBuddyVariant) -> &Path {
         match variant {
             CodeBuddyVariant::Cn => &self.app_data_dir_cn,
-            CodeBuddyVariant::International => &self.app_data_dir_intl,
         }
     }
 
@@ -332,7 +317,6 @@ impl CodeBuddyLayout {
             CodeBuddyVariant::Cn => {
                 self.codebuddy_cn_home.is_dir() || self.app_data_dir_cn.is_dir()
             }
-            CodeBuddyVariant::International => self.app_data_dir_intl.is_dir(),
         }
     }
 
@@ -399,7 +383,6 @@ impl CodeBuddyLayout {
             let exe_name = format!("{folder}.exe");
             let slug = match variant {
                 CodeBuddyVariant::Cn => "codebuddy-cn",
-                CodeBuddyVariant::International => "codebuddy",
             };
             if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
                 let local = PathBuf::from(local);
@@ -416,7 +399,6 @@ impl CodeBuddyLayout {
         {
             let slug = match variant {
                 CodeBuddyVariant::Cn => "codebuddy-cn",
-                CodeBuddyVariant::International => "codebuddy",
             };
             out.push(PathBuf::from("/opt").join(slug).join(slug));
             out.push(self.home_dir.join(".local").join("share").join(slug));
@@ -529,7 +511,6 @@ impl CodeBuddyLayout {
 
         let aliases: &[&str] = match variant {
             CodeBuddyVariant::Cn => &[CODEBUDDY_CN_CLI_BINARY],
-            CodeBuddyVariant::International => CODEBUDDY_CLI_BINARY_ALIASES,
         };
         for bin in aliases {
             if let Some(found) = find_binary_in_dirs(bin, &primary_dirs, cfg!(windows)) {
@@ -541,7 +522,6 @@ impl CodeBuddyLayout {
             let bundled_dirs = self.app_bundled_bin_dirs(variant);
             let bundled_names: &[&str] = match variant {
                 CodeBuddyVariant::Cn => &[CODEBUDDY_CN_CLI_BINARY, "code"],
-                CodeBuddyVariant::International => &[CODEBUDDY_CLI_BINARY, "code"],
             };
             for bin in bundled_names {
                 if let Some(found) = find_binary_in_dirs(bin, &bundled_dirs, cfg!(windows)) {
