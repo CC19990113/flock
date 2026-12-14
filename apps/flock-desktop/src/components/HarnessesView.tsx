@@ -408,7 +408,7 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
             content={fmt(t.roster.skipPermissionsDesc, { flags: skipFlagsHint })}
             side="top"
           >
-            <label
+            <div
               style={{
                 display: "inline-flex",
                 alignItems: "center",
@@ -419,8 +419,16 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
                 padding: "0 4px",
               }}
             >
-              <span>{t.harnesses.skipPermissionsLabel}</span>
+              <label
+                htmlFor={`harness-skip-${h.id}`}
+                style={{
+                  cursor: !online || busyAction !== null ? "not-allowed" : "pointer",
+                }}
+              >
+                {t.harnesses.skipPermissionsLabel}
+              </label>
               <UiSwitch
+                id={`harness-skip-${h.id}`}
                 size="sm"
                 checked={Boolean(peer.permissions.skip_permissions)}
                 disabled={!online || busyAction !== null}
@@ -429,7 +437,7 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
                 }
                 ariaLabel={t.harnesses.skipPermissionsLabel}
               />
-            </label>
+            </div>
           </UiTooltip>
         )}
         {supportsDualMode && peer && onSavePeer && (

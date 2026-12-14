@@ -53,6 +53,26 @@ const DEFAULT_NEW_PEER: PeerProfile = {
   },
 };
 
+type BooleanPermissionKey =
+  | "can_be_called"
+  | "can_initiate"
+  | "allow_new_session"
+  | "allow_reuse_session"
+  | "skip_permissions";
+
+function toPeerProfile(found: PeerStatusSummary): PeerProfile {
+  return {
+    id: found.id,
+    display_name: found.display_name,
+    aliases: [...(found.aliases ?? [])],
+    harness_kind: found.harness_kind,
+    capabilities: [...found.capabilities],
+    description: found.description,
+    endpoint: found.endpoint,
+    permissions: { ...found.permissions },
+  };
+}
+
 export const RosterView: React.FC<RosterViewProps> = ({
   peers,
   harnesses,
@@ -68,9 +88,18 @@ export const RosterView: React.FC<RosterViewProps> = ({
   const [newCap, setNewCap] = useState("");
   const [allowedCallers, setAllowedCallers] = useState<string[]>([]);
   const [saving, setSaving] = useState(false);
+  const [togglingPerm, setTogglingPerm] = useState<string | null>(null);
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
   const [fetchedHarnesses, setFetchedHarnesses] = useState<HarnessDetection[]>([]);
   const fallbackFetchedRef = useRef(false);
+  const loadedPeerIdRef = useRef<string>("");
+  const loadedServerProfileRef = useRef<PeerProfile | null>(null);
+  const loadedServerKeyRef = useRef<string>("");
+  const draftRef = useRef<PeerProfile | null>(null);
+  const allowedCallersRef = useRef<string[]>([]);
+
+  draftRef.current = draft;
+  allowedCallersRef.current = allowedCallers;
 
   useEffect(() => {
     if (harnesses && harnesses.length > 0) return;
@@ -150,19 +179,37 @@ export const RosterView: React.FC<RosterViewProps> = ({
   }, [peers, selectedId, isNew]);
 
   useEffect(() => {
-    if (isNew) return;
+    if (isNew) {
+      loadedPeerIdRef.current = "";
+      loadedServerProfileRef.current = null;
+      loadedServerKeyRef.current = "";
+      return;
+    }
     const found = peers.find((p) => p.id === selectedId);
-    if (found) {
-      const profile: PeerProfile = {
-        id: found.id,
-        display_name: found.display_name,
-        aliases: [...(found.aliases ?? [])],
-        harness_kind: found.harness_kind,
-        capabilities: [...found.capabilities],
-        description: found.description,
-        endpoint: found.endpoint,
-        permissions: { ...found.permissions },
-      };
+    if (!found) {
+      loadedPeerIdRef.current = "";
+      loadedServerProfileRef.current = null;
+      loadedServerKeyRef.current = "";
+      setDraft(null);
+      setAllowedCallers([]);
+      return;
+    }
+
+    const profile = toPeerProfile(found);
+    const serverKey = JSON.stringify(profile);
+    const peerSwitched =
+      loadedPeerIdRef.current !== selectedId || draftRef.current === null;
+
+    if (!peerSwitched && loadedServerKeyRef.current === serverKey) {
+      return;
+    }
+
+    const prevServer = loadedServerProfileRef.current;
+    loadedPeerIdRef.current = selectedId;
+    loadedServerProfileRef.current = profile;
+    loadedServerKeyRef.current = serverKey;
+
+    if (peerSwitched || !prevServer || !draftRef.current) {
       setDraft(profile);
       setNewAlias("");
       setAllowedCallers(
@@ -170,9 +217,104 @@ export const RosterView: React.FC<RosterViewProps> = ({
           ? [...profile.permissions.allowed_callers]
           : []
       );
-    } else {
-      setDraft(null);
-      setAllowedCallers([]);
+      return;
+    }
+
+    const currentDraft = draftRef.current;
+    const prevCallers = prevServer.permissions.allowed_callers ?? [];
+    const currentCallers = allowedCallersRef.current;
+    const callersDirty =
+      JSON.stringify(currentCallers) !== JSON.stringify(prevCallers);
+
+    const hasDraftEdits =
+      currentDraft.display_name !== prevServer.display_name ||
+      JSON.stringify(currentDraft.aliases ?? []) !==
+        JSON.stringify(prevServer.aliases ?? []) ||
+      currentDraft.description !== prevServer.description ||
+      JSON.stringify(currentDraft.capabilities) !==
+        JSON.stringify(prevServer.capabilities) ||
+      JSON.stringify(currentDraft.endpoint) !==
+        JSON.stringify(prevServer.endpoint) ||
+      JSON.stringify({
+        ...currentDraft.permissions,
+        allowed_callers: currentCallers.length > 0 ? currentCallers : null,
+      }) !==
+        JSON.stringify({
+          ...prevServer.permissions,
+          allowed_callers: prevCallers.length > 0 ? prevCallers : null,
+        });
+
+    if (!hasDraftEdits && !callersDirty) {
+      setDraft(profile);
+      setAllowedCallers(
+        profile.permissions.allowed_callers
+          ? [...profile.permissions.allowed_callers]
+          : []
+      );
+      return;
+    }
+
+    // Preserve local unsaved edits while merging server changes on untouched fields.
+    setDraft((prev) => {
+      if (!prev) return profile;
+      const mergedPermissions = { ...prev.permissions };
+      const permKeys: (keyof PeerProfile["permissions"])[] = [
+        "can_be_called",
+        "can_initiate",
+        "allow_new_session",
+        "allow_reuse_session",
+        "skip_permissions",
+        "max_autonomous_hops",
+        "debounce_ms",
+        "max_retries",
+        "retry_backoff_ms",
+        "dispatch_preference",
+        "elicitation_policy",
+      ];
+      for (const k of permKeys) {
+        if (
+          JSON.stringify(prev.permissions[k]) ===
+          JSON.stringify(prevServer.permissions[k])
+        ) {
+          (mergedPermissions as Record<string, unknown>)[k] =
+            profile.permissions[k];
+        }
+      }
+      return {
+        ...prev,
+        display_name:
+          prev.display_name === prevServer.display_name
+            ? profile.display_name
+            : prev.display_name,
+        aliases:
+          JSON.stringify(prev.aliases ?? []) ===
+          JSON.stringify(prevServer.aliases ?? [])
+            ? [...(profile.aliases ?? [])]
+            : prev.aliases,
+        capabilities:
+          JSON.stringify(prev.capabilities) ===
+          JSON.stringify(prevServer.capabilities)
+            ? [...profile.capabilities]
+            : prev.capabilities,
+        description:
+          prev.description === prevServer.description
+            ? profile.description
+            : prev.description,
+        endpoint:
+          JSON.stringify(prev.endpoint) ===
+          JSON.stringify(prevServer.endpoint)
+            ? profile.endpoint
+            : prev.endpoint,
+        permissions: mergedPermissions,
+      };
+    });
+
+    if (!callersDirty) {
+      setAllowedCallers(
+        profile.permissions.allowed_callers
+          ? [...profile.permissions.allowed_callers]
+          : []
+      );
     }
   }, [selectedId, peers, isNew]);
 
@@ -300,6 +442,9 @@ export const RosterView: React.FC<RosterViewProps> = ({
       };
 
       await onSavePeer(payload);
+      loadedPeerIdRef.current = payload.id;
+      loadedServerProfileRef.current = payload;
+      loadedServerKeyRef.current = JSON.stringify(payload);
       setIsNew(false);
       setSelectedId(payload.id);
       toast.success(fmt(t.roster.savedFeedback, { id: payload.id }));
@@ -307,6 +452,74 @@ export const RosterView: React.FC<RosterViewProps> = ({
       toast.error(err instanceof Error ? err.message : String(err));
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleTogglePermission = async (
+    key: BooleanPermissionKey,
+    checked: boolean
+  ) => {
+    const current = draftRef.current;
+    if (!current) return;
+    const prevValue = Boolean(current.permissions[key]);
+
+    setDraft((prev) =>
+      prev
+        ? {
+            ...prev,
+            permissions: {
+              ...prev.permissions,
+              [key]: checked,
+            },
+          }
+        : prev
+    );
+
+    if (isNew) return;
+
+    const found = peers.find((p) => p.id === current.id);
+    if (!found) return;
+
+    const payload: PeerProfile = {
+      ...toPeerProfile(found),
+      permissions: {
+        ...found.permissions,
+        [key]: checked,
+      },
+    };
+
+    setTogglingPerm(key);
+    try {
+      await onSavePeer(payload);
+      loadedServerProfileRef.current = payload;
+      loadedServerKeyRef.current = JSON.stringify(payload);
+      if (key === "skip_permissions") {
+        toast.success(
+          fmt(
+            checked
+              ? t.harnesses.skipPermissionsSavedOn
+              : t.harnesses.skipPermissionsSavedOff,
+            { name: found.display_name || found.id }
+          )
+        );
+      } else {
+        toast.success(fmt(t.roster.savedFeedback, { id: found.id }));
+      }
+    } catch (err) {
+      setDraft((prev) =>
+        prev
+          ? {
+              ...prev,
+              permissions: {
+                ...prev.permissions,
+                [key]: prevValue,
+              },
+            }
+          : prev
+      );
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTogglingPerm(null);
     }
   };
 
@@ -656,117 +869,76 @@ export const RosterView: React.FC<RosterViewProps> = ({
               </div>
 
               <div className="toggle-grid" style={{ marginBottom: 14 }}>
-                <label className="toggle-row">
-                  <div>
-                    <div style={{ fontWeight: 600 }}>{t.roster.canBeCalledTitle}</div>
-                    <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                      {t.roster.canBeCalledDesc}
-                    </div>
-                  </div>
-                  <UiSwitch
-                    checked={draft.permissions.can_be_called}
-                    onCheckedChange={(checked) =>
-                      setDraft({
-                        ...draft,
-                        permissions: {
-                          ...draft.permissions,
-                          can_be_called: checked,
-                        },
-                      })
-                    }
-                  />
-                </label>
-
-                <label className="toggle-row">
-                  <div>
-                    <div style={{ fontWeight: 600 }}>{t.roster.canInitiateTitle}</div>
-                    <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                      {t.roster.canInitiateDesc}
-                    </div>
-                  </div>
-                  <UiSwitch
-                    checked={draft.permissions.can_initiate}
-                    onCheckedChange={(checked) =>
-                      setDraft({
-                        ...draft,
-                        permissions: {
-                          ...draft.permissions,
-                          can_initiate: checked,
-                        },
-                      })
-                    }
-                  />
-                </label>
-
-                <label className="toggle-row">
-                  <div>
-                    <div style={{ fontWeight: 600 }}>{t.roster.allowNewSessionTitle}</div>
-                    <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                      {t.roster.allowNewSessionDesc}
-                    </div>
-                  </div>
-                  <UiSwitch
-                    checked={draft.permissions.allow_new_session}
-                    onCheckedChange={(checked) =>
-                      setDraft({
-                        ...draft,
-                        permissions: {
-                          ...draft.permissions,
-                          allow_new_session: checked,
-                        },
-                      })
-                    }
-                  />
-                </label>
-
-                <label className="toggle-row">
-                  <div>
-                    <div style={{ fontWeight: 600 }}>{t.roster.allowReuseSessionTitle}</div>
-                    <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                      {t.roster.allowReuseSessionDesc}
-                    </div>
-                  </div>
-                  <UiSwitch
-                    checked={draft.permissions.allow_reuse_session}
-                    onCheckedChange={(checked) =>
-                      setDraft({
-                        ...draft,
-                        permissions: {
-                          ...draft.permissions,
-                          allow_reuse_session: checked,
-                        },
-                      })
-                    }
-                  />
-                </label>
-
-                {draftSupportsSkipPermissions && (
-                  <label className="toggle-row">
-                    <div>
-                      <div style={{ fontWeight: 600 }}>{t.roster.skipPermissionsTitle}</div>
-                      <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                        {fmt(t.roster.skipPermissionsDesc, {
-                          flags:
-                            t.roster.skipPermissionsFlags[
-                              getHarnessMeta(draft.harness_kind).kind
-                            ] ?? "--dangerously-skip-permissions",
-                        })}
-                      </div>
-                    </div>
-                    <UiSwitch
-                      checked={Boolean(draft.permissions.skip_permissions)}
-                      onCheckedChange={(checked) =>
-                        setDraft({
-                          ...draft,
-                          permissions: {
-                            ...draft.permissions,
-                            skip_permissions: checked,
+                {(
+                  [
+                    {
+                      key: "can_be_called",
+                      title: t.roster.canBeCalledTitle,
+                      desc: t.roster.canBeCalledDesc,
+                    },
+                    {
+                      key: "can_initiate",
+                      title: t.roster.canInitiateTitle,
+                      desc: t.roster.canInitiateDesc,
+                    },
+                    {
+                      key: "allow_new_session",
+                      title: t.roster.allowNewSessionTitle,
+                      desc: t.roster.allowNewSessionDesc,
+                    },
+                    {
+                      key: "allow_reuse_session",
+                      title: t.roster.allowReuseSessionTitle,
+                      desc: t.roster.allowReuseSessionDesc,
+                    },
+                    ...(draftSupportsSkipPermissions
+                      ? [
+                          {
+                            key: "skip_permissions" as const,
+                            title: t.roster.skipPermissionsTitle,
+                            desc: fmt(t.roster.skipPermissionsDesc, {
+                              flags:
+                                t.roster.skipPermissionsFlags[
+                                  getHarnessMeta(draft.harness_kind).kind
+                                ] ?? "--dangerously-skip-permissions",
+                            }),
                           },
-                        })
-                      }
-                    />
-                  </label>
-                )}
+                        ]
+                      : []),
+                  ] satisfies Array<{
+                    key: BooleanPermissionKey;
+                    title: string;
+                    desc: string;
+                  }>
+                ).map(({ key, title, desc }) => {
+                  const switchId = `roster-perm-${key}`;
+                  return (
+                    <div key={key} className="toggle-row">
+                      <label
+                        htmlFor={switchId}
+                        style={{ flex: 1, cursor: "pointer" }}
+                      >
+                        <div style={{ fontWeight: 600 }}>{title}</div>
+                        <div
+                          style={{
+                            fontSize: "var(--text-xs)",
+                            color: "var(--text-muted)",
+                          }}
+                        >
+                          {desc}
+                        </div>
+                      </label>
+                      <UiSwitch
+                        id={switchId}
+                        checked={Boolean(draft.permissions[key])}
+                        disabled={saving || togglingPerm === key}
+                        onCheckedChange={(checked) =>
+                          void handleTogglePermission(key, checked)
+                        }
+                      />
+                    </div>
+                  );
+                })}
               </div>
 
               <div className="form-grid">
