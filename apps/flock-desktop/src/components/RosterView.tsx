@@ -116,6 +116,9 @@ export const RosterView: React.FC<RosterViewProps> = ({
     return pref === "app_only" || pref === "cli_only";
   }, [draft, harnessCapabilitiesByKind]);
 
+  const draftSupportsElicitationPolicy =
+    draft !== null && getHarnessMeta(draft.harness_kind).kind === "chatgpt";
+
   const resolveAvatarUrl = (peerId: string, kind: HarnessKind) => {
     if (!peerAvatars) return undefined;
     if (peerAvatars[peerId]) return peerAvatars[peerId];
@@ -778,42 +781,44 @@ export const RosterView: React.FC<RosterViewProps> = ({
                   </div>
                 )}
 
-                <div className="field full">
-                  <span className="field-label">{t.roster.elicitationPolicyLabel}</span>
-                  <SelectDropdown
-                    value={draft.permissions.elicitation_policy ?? "approve_computer_use"}
-                    options={[
-                      {
-                        value: "approve_computer_use",
-                        label: t.roster.elicitationPolicies.approve_computer_use.label,
-                        description: t.roster.elicitationPolicies.approve_computer_use.desc,
-                      },
-                      {
-                        value: "approve_all",
-                        label: t.roster.elicitationPolicies.approve_all.label,
-                        description: t.roster.elicitationPolicies.approve_all.desc,
-                      },
-                      {
-                        value: "deny_all",
-                        label: t.roster.elicitationPolicies.deny_all.label,
-                        description: t.roster.elicitationPolicies.deny_all.desc,
-                      },
-                    ]}
-                    onChange={(val) =>
-                      setDraft({
-                        ...draft,
-                        permissions: {
-                          ...draft.permissions,
-                          elicitation_policy: val as ElicitationPolicy,
+                {draftSupportsElicitationPolicy && (
+                  <div className="field full">
+                    <span className="field-label">{t.roster.elicitationPolicyLabel}</span>
+                    <SelectDropdown
+                      value={draft.permissions.elicitation_policy ?? "approve_computer_use"}
+                      options={[
+                        {
+                          value: "approve_computer_use",
+                          label: t.roster.elicitationPolicies.approve_computer_use.label,
+                          description: t.roster.elicitationPolicies.approve_computer_use.desc,
                         },
-                      })
-                    }
-                    ariaLabel={t.roster.elicitationPolicyLabel}
-                  />
-                  <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                    {t.roster.elicitationPolicyHint}
-                  </span>
-                </div>
+                        {
+                          value: "approve_all",
+                          label: t.roster.elicitationPolicies.approve_all.label,
+                          description: t.roster.elicitationPolicies.approve_all.desc,
+                        },
+                        {
+                          value: "deny_all",
+                          label: t.roster.elicitationPolicies.deny_all.label,
+                          description: t.roster.elicitationPolicies.deny_all.desc,
+                        },
+                      ]}
+                      onChange={(val) =>
+                        setDraft({
+                          ...draft,
+                          permissions: {
+                            ...draft.permissions,
+                            elicitation_policy: val as ElicitationPolicy,
+                          },
+                        })
+                      }
+                      ariaLabel={t.roster.elicitationPolicyLabel}
+                    />
+                    <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                      {t.roster.elicitationPolicyHint}
+                    </span>
+                  </div>
+                )}
 
                 <div className="field full">
                   <span className="field-label">{t.roster.allowedCallersLabel}</span>

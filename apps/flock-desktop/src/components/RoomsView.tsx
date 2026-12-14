@@ -274,6 +274,10 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
 
   const handleTimelineWheel = useCallback((e: React.WheelEvent<HTMLDivElement>) => {
     if (e.deltaY < 0) {
+      const el = timelineRef.current;
+      if (!el || el.scrollHeight - el.clientHeight <= 48) {
+        return;
+      }
       const target = e.target as HTMLElement | null;
       const innerPre = target?.closest(".work-step-thinking-text, .work-step-code") as HTMLElement | null;
       if (innerPre && innerPre.scrollTop > 0 && innerPre.scrollHeight > innerPre.clientHeight) {

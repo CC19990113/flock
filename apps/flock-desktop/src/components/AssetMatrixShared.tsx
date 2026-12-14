@@ -26,9 +26,7 @@ export function formatSourceHarnessLabel(
   if (s === "external:cursor") return "Cursor";
   if (s === "external:windsurf") return "Windsurf";
   if (s === "external:claude-desktop") return "Claude Desktop";
-  if (s === "external:workbuddy") return "WorkBuddy";
-  if (s === "external:workbuddy-ai") return "WorkBuddy AI";
-  if (s === "external:codebuddy") return "CodeBuddy";
+  if (s === "external:codebuddy") return "CodeBuddy CN";
   if (s === "external:codebuddy-cn") return "CodeBuddy CN";
   if (s === "external:vscode") return "VS Code";
   if (s === "external:magpie") return "Magpie";

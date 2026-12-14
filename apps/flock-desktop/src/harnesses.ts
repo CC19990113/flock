@@ -54,33 +54,12 @@ const HARNESS_META: Record<HarnessKind, HarnessVisualMeta> = {
     tone: "teal",
     colorVar: "var(--teal)",
   },
-  workbuddy: {
-    kind: "workbuddy",
-    target: "workbuddy",
-    defaultPeerId: "workbuddy",
-    tone: "purple",
-    colorVar: "var(--purple)",
-  },
-  workbuddy_ai: {
-    kind: "workbuddy_ai",
-    target: "workbuddy_ai",
-    defaultPeerId: "workbuddy_ai",
-    tone: "blue",
-    colorVar: "var(--blue)",
-  },
   codebuddy_cn: {
     kind: "codebuddy_cn",
     target: "codebuddy_cn",
     defaultPeerId: "codebuddy_cn",
     tone: "teal",
     colorVar: "var(--teal)",
-  },
-  codebuddy: {
-    kind: "codebuddy",
-    target: "codebuddy",
-    defaultPeerId: "codebuddy",
-    tone: "green",
-    colorVar: "var(--green)",
   },
   remote: {
     kind: "remote",
@@ -97,10 +76,7 @@ export const LOCAL_HARNESS_KINDS: HarnessKind[] = [
   "chatgpt",
   "claude",
   "grok",
-  "workbuddy",
-  "workbuddy_ai",
   "codebuddy_cn",
-  "codebuddy",
 ];
 
 /**
@@ -141,35 +117,13 @@ export function normalizeHarnessKind(raw?: string | null): HarnessKind {
     return "grok";
   }
   if (
-    norm === "workbuddy_ai" ||
-    norm === "workbuddy_ai_cli" ||
-    (norm.includes("workbuddy") && norm.includes("ai"))
-  ) {
-    return "workbuddy_ai";
-  }
-  if (
-    norm === "workbuddy" ||
-    norm === "workbuddy_cli" ||
-    norm.includes("workbuddy")
-  ) {
-    return "workbuddy";
-  }
-  if (
     norm === "codebuddy_cn" ||
     norm === "codebuddy_cn_cli" ||
     norm === "buddycn" ||
-    (norm.includes("codebuddy") && norm.includes("cn"))
-  ) {
-    return "codebuddy_cn";
-  }
-  if (
     norm === "codebuddy" ||
-    norm === "codebuddy_cli" ||
-    norm === "buddy" ||
-    norm === "cbc" ||
     norm.includes("codebuddy")
   ) {
-    return "codebuddy";
+    return "codebuddy_cn";
   }
   return "remote";
 }

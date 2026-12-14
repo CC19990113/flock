@@ -44,8 +44,6 @@ const SOURCE_COLOR: Record<string, string> = {
   grok: "var(--teal)",
   grok_build: "var(--teal)",
   cursor: "var(--teal)",
-  workbuddy: "var(--purple)",
-  workbuddy_ai: "var(--blue)",
   codebuddy: "var(--teal)",
   codebuddy_cn: "var(--teal)",
   flock_rooms: "var(--text-secondary)",
@@ -61,23 +59,19 @@ const SOURCE_SHORT: Record<string, string> = {
   grok: "Grok Build",
   grok_build: "Grok Build",
   cursor: "Grok Build",
-  workbuddy: "WorkBuddy",
-  workbuddy_ai: "WorkBuddy AI",
-  codebuddy: "CodeBuddy",
+  codebuddy: "CodeBuddy CN",
   codebuddy_cn: "CodeBuddy CN",
   flock_rooms: "Rooms",
 };
 
 const ORBIT_COORDS: Array<{ x: number; y: number }> = [
   { x: 260, y: 24 },
-  { x: 132, y: 50 },
-  { x: 388, y: 50 },
-  { x: 76, y: 105 },
-  { x: 444, y: 105 },
-  { x: 82, y: 166 },
-  { x: 438, y: 166 },
-  { x: 182, y: 216 },
-  { x: 338, y: 216 },
+  { x: 112, y: 56 },
+  { x: 408, y: 56 },
+  { x: 76, y: 132 },
+  { x: 444, y: 132 },
+  { x: 162, y: 210 },
+  { x: 358, y: 210 },
 ];
 
 interface FeedEntry {
