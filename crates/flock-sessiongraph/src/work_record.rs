@@ -1359,7 +1359,7 @@ mod tests {
     }
 
     #[test]
-    fn pluggable_buddy_scanners_dispatch_cleanly_for_workbuddy_workbuddy_ai_and_codebuddy() {
+    fn pluggable_buddy_scanners_dispatch_cleanly_for_codebuddy() {
         struct PluggableBuddyScanner {
             source_id: &'static str,
             indexed_log: PathBuf,
@@ -1454,7 +1454,7 @@ mod tests {
         }
 
         let tmp = tempfile::tempdir().unwrap();
-        let sources: [&'static str; 3] = ["workbuddy", "workbuddy_ai", "codebuddy"];
+        let sources: [&'static str; 1] = ["codebuddy"];
         let mut scanners: Vec<Box<dyn SessionSourceScanner>> = Vec::new();
         for src in sources {
             let indexed_log = tmp.path().join(format!("{src}-indexed.jsonl"));
@@ -1473,7 +1473,7 @@ mod tests {
         let cfg = SessionGraphConfig::isolated(tmp.path().join("sg-buddy.db"));
         let engine = SessionGraphEngine::with_scanners(cfg, scanners);
         let report = engine.index(crate::IndexRequest::default()).unwrap();
-        assert_eq!(report.sessions, 3);
+        assert_eq!(report.sessions, 1);
 
         for src in sources {
             let indexed_res = engine.read_work_record(&WorkRecordRequest {
