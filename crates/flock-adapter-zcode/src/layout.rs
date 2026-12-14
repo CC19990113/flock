@@ -365,16 +365,32 @@ fn find_system_zcode_app(home_dir: &Path) -> Option<PathBuf> {
 pub fn resolve_bundle_resources_from_root(
     root: &Path,
 ) -> Option<(PathBuf, PathBuf, Option<PathBuf>)> {
-    let macos_exe = root.join("Contents").join("MacOS").join("ZCode");
     let macos_cjs = root.join("Contents").join("Resources").join("glm").join("zcode.cjs");
-    if is_executable_file(&macos_exe) && macos_cjs.is_file() {
-        let builtin = root
+    if macos_cjs.is_file() {
+        let macos_helper = root
             .join("Contents")
-            .join("Resources")
-            .join("config")
-            .join("provider")
-            .join("zcode-builtin.json");
-        return Some((macos_exe, macos_cjs, builtin.is_file().then_some(builtin)));
+            .join("Frameworks")
+            .join("ZCode Helper.app")
+            .join("Contents")
+            .join("MacOS")
+            .join("ZCode Helper");
+        let macos_exe = root.join("Contents").join("MacOS").join("ZCode");
+        let chosen = if is_executable_file(&macos_helper) {
+            Some(macos_helper)
+        } else if is_executable_file(&macos_exe) {
+            Some(macos_exe)
+        } else {
+            None
+        };
+        if let Some(exe) = chosen {
+            let builtin = root
+                .join("Contents")
+                .join("Resources")
+                .join("config")
+                .join("provider")
+                .join("zcode-builtin.json");
+            return Some((exe, macos_cjs, builtin.is_file().then_some(builtin)));
+        }
     }
 
     let base_dir = if root.is_file() {

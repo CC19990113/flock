@@ -1301,12 +1301,26 @@ fn find_cli_binary(bin_name: &str) -> Option<PathBuf> {
 
 fn resolve_bundled_zcode_cjs_for_exe(exe_path: &std::path::Path) -> Option<PathBuf> {
     let parent = exe_path.parent()?;
-    // macOS: <app>/Contents/MacOS/ZCode -> <app>/Contents/Resources/glm/zcode.cjs
     if parent.file_name().and_then(|n| n.to_str()) == Some("MacOS") {
         if let Some(contents) = parent.parent() {
+            // macOS: <app>/Contents/MacOS/ZCode -> <app>/Contents/Resources/glm/zcode.cjs
             let macos_cjs = contents.join("Resources").join("glm").join("zcode.cjs");
             if macos_cjs.is_file() {
                 return Some(macos_cjs);
+            }
+            // macOS Helper: <app>/Contents/Frameworks/ZCode Helper.app/Contents/MacOS/ZCode Helper
+            if let Some(helper_app) = contents.parent() {
+                if let Some(frameworks) = helper_app.parent() {
+                    if frameworks.file_name().and_then(|n| n.to_str()) == Some("Frameworks") {
+                        if let Some(outer_contents) = frameworks.parent() {
+                            let helper_cjs =
+                                outer_contents.join("Resources").join("glm").join("zcode.cjs");
+                            if helper_cjs.is_file() {
+                                return Some(helper_cjs);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1324,6 +1338,16 @@ fn find_bundled_zcode_binary() -> Option<PathBuf> {
     {
         let home = user_home_dir_fallback();
         for app in macos_app_bundle_candidates("ZCode.app", home.as_deref()) {
+            let helper = app
+                .join("Contents")
+                .join("Frameworks")
+                .join("ZCode Helper.app")
+                .join("Contents")
+                .join("MacOS")
+                .join("ZCode Helper");
+            if helper.is_file() && resolve_bundled_zcode_cjs_for_exe(&helper).is_some() {
+                return Some(helper);
+            }
             let exe = app.join("Contents").join("MacOS").join("ZCode");
             if exe.is_file() && resolve_bundled_zcode_cjs_for_exe(&exe).is_some() {
                 return Some(exe);
@@ -4313,6 +4337,28 @@ mod tests {
         assert!(bundled_cmd.starts_with("ELECTRON_RUN_AS_NODE=1 "));
         assert!(bundled_cmd.contains("zcode.cjs"));
         assert!(bundled_cmd.contains("--resume 'sess_456'"));
+
+        let helper_exe = app_dir
+            .join("Contents")
+            .join("Frameworks")
+            .join("ZCode Helper.app")
+            .join("Contents")
+            .join("MacOS")
+            .join("ZCode Helper");
+        std::fs::create_dir_all(helper_exe.parent().unwrap()).unwrap();
+        std::fs::write(&helper_exe, b"bin").unwrap();
+        let helper_cmd = build_cli_resume_command_with_bin_and_home(
+            "zcode",
+            Some(&helper_exe),
+            Some("sess_789"),
+            None,
+            Some(&tmp),
+        )
+        .unwrap();
+        assert!(helper_cmd.starts_with("ELECTRON_RUN_AS_NODE=1 "));
+        assert!(helper_cmd.contains("ZCode Helper"));
+        assert!(helper_cmd.contains("zcode.cjs"));
+        assert!(helper_cmd.contains("--resume 'sess_789'"));
 
         // 3. Windows exe candidates
         let local = PathBuf::from(r"C:\Users\alice\AppData\Local");

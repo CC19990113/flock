@@ -3,6 +3,7 @@ use flock_adapter_zcode::{
     ZCodeAssetProvider, ZCodeCliCommand, ZCodeCliMode, ZCodeInstallerAdapter, ZCodeLayout,
     ZCodeRuntimeAdapter, ZCodeSessionScanner, ZCodeStreamParser, build_zcode_args,
     classify_zcode_processes, read_zcode_db_snapshot, read_zcode_session_data,
+    resolve_bundle_resources_from_root,
 };
 use flock_assets::{AssetPaths, HarnessAssetProvider, McpTransport};
 use flock_core::{
@@ -235,6 +236,31 @@ fn layout_forbidden_paths_and_writable_builtin_config_resolution() {
         .resolve_writable_builtin_provider_config(&bundled)
         .unwrap();
     assert_eq!(preferred, runtime_builtin);
+
+    // Bundled ZCode.app prefers LSUIElement `ZCode Helper` over foreground `Contents/MacOS/ZCode`
+    let app_root = sb._tmp.path().join("Applications/ZCode.app");
+    let cjs = app_root.join("Contents/Resources/glm/zcode.cjs");
+    let main_exe = app_root.join("Contents/MacOS/ZCode");
+    let helper_exe = app_root.join("Contents/Frameworks/ZCode Helper.app/Contents/MacOS/ZCode Helper");
+    fs::create_dir_all(cjs.parent().unwrap()).unwrap();
+    fs::create_dir_all(main_exe.parent().unwrap()).unwrap();
+    fs::write(&cjs, b"// js").unwrap();
+    fs::write(&main_exe, b"#!/bin/sh\n").unwrap();
+    #[cfg(unix)]
+    {
+        fs::set_permissions(&main_exe, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let (res_fallback, _, _) = resolve_bundle_resources_from_root(&app_root).unwrap();
+    assert_eq!(res_fallback, main_exe);
+
+    fs::create_dir_all(helper_exe.parent().unwrap()).unwrap();
+    fs::write(&helper_exe, b"#!/bin/sh\n").unwrap();
+    #[cfg(unix)]
+    {
+        fs::set_permissions(&helper_exe, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let (res_helper, _, _) = resolve_bundle_resources_from_root(&app_root).unwrap();
+    assert_eq!(res_helper, helper_exe);
 }
 
 #[test]
