@@ -11,7 +11,7 @@
 
 Flock 的核心定位**不是把别的 Agent 接进来做成又一个聊天聚合壳**，而是让编码 Agent 通过统一索引发现彼此的工作区与历史会话，并**自主调用和驱动另一个 Agent 协作**（自动判断复用已有 `Existing` 会话或新建 `New { cwd }` 会话），由空闲防抖队列安全投递。
 
-**`v0.2.3`** 基于 Flock **核心与适配器彻底解耦架构**持续演进：所有核心 crate 完全与具体 Harness 解耦，每个接入端均作为独立 `crates/flock-adapter-*` crate 维护（现已涵盖 `flock-adapter-antigravity`、`flock-adapter-dsh`、`flock-adapter-codex`［ChatGPT / Codex CLI］、`flock-adapter-claude`［Claude.app + Claude Code CLI］、`flock-adapter-grok`［Grok Build，原 Cursor］、`flock-adapter-workbuddy`［WorkBuddy & WorkBuddy AI］与 `flock-adapter-codebuddy`［CodeBuddy CN & CodeBuddy］——共计 **9 个统一节点** 与 **9 源 SessionGraph**）。
+**`v0.2.3`** 基于 Flock **核心与适配器彻底解耦架构**持续演进：所有核心 crate 完全与具体 Harness 解耦，每个接入端均作为独立 `crates/flock-adapter-*` crate 维护（现已涵盖 `flock-adapter-antigravity`、`flock-adapter-dsh`、`flock-adapter-codex`［ChatGPT / Codex CLI］、`flock-adapter-claude`［Claude.app + Claude Code CLI］、`flock-adapter-grok`［Grok Build，原 Cursor］与 `flock-adapter-codebuddy`［CodeBuddy CN］——专注 **6 个真双向随叫随到节点** 与 **7 源 SessionGraph**）。
 
 ---
 
@@ -20,7 +20,7 @@ Flock 的核心定位**不是把别的 Agent 接进来做成又一个聊天聚�
 ### 1. 让 Agent 自主调 Agent（而非聚合聊天壳）
 - **实时房间 = 纯只读观测台**：实时观察 Agent↔Agent 协作房间、流式输出（`text` / `thinking` / `tool_call` / `tool_result` / `status`）、可折叠按需工作记录（思考过程逐条可折叠、Sticky 贴底防抢滚）、投递胶囊内联取消/重试、顶栏排队浮层、自治跳数护栏与 **打开原端**（`open_in_harness`）跨端直达。
 - **跨端会话、别名与工作区发现**：Agent 通过 `flock_roster`（含 `inbound_mode`：`push_gui` | `push_cli` | `pull_inbox` 与节点别名 `aliases` 如 `claude` → `cc`）、`flock_list_sessions` 和 9 合 1 `flock_sessiongraph` 检索过往上下文，支持传入规范 ID 或任意已配置别名自主决定继续已有会话或开启新会话（`cwd`）。
-- **Universal Pull-Inbox 与空闲防抖队列**：支持推流的目标忙时自动排队，空闲后合并防抖（`debounce_ms` 默认 `2000ms`）安全投递；GUI 外发端（`workbuddy`、`workbuddy_ai`、旧版 `codebuddy`，`inbound_mode = "pull_inbox"`）直达标 `delivered` 并通过 `flock_wait_inbox(room_id=..., after_message_id=...)` 长轮询实时唤醒（`GET /api/v1/rooms/{id}/wait`）。支持指数退避重试与全局一键熔断。
+- **空闲防抖队列与通用 `flock_wait_inbox`**：目标忙时自动排队，空闲后合并防抖（`debounce_ms` 默认 `2000ms`）安全投递；任意端也可通过 `flock_wait_inbox(room_id=..., after_message_id=...)` 长轮询实时等待房间回信（`GET /api/v1/rooms/{id}/wait`）。支持指数退避重试与全局一键熔断。
 
 ### 2. 解耦的独立适配器架构（`v0.2.0`）
 Flock 核心总线、安装器、历史图谱与资产管理引擎仅依赖 5 个清晰的核心 Trait 边界，核心代码零 Harness 硬编码耦合：
@@ -47,8 +47,8 @@ Flock **仅管理通信路由、只读历史索引与用户主动启用的 MCP/S
 
 ## `v0.2.3` 与 `v0.2.x` 核心亮点
 
-- **9 端统一双模节点 + 9 源 SessionGraph**：
-  - 新增 [`flock-adapter-workbuddy`](./crates/flock-adapter-workbuddy)（`workbuddy`、`workbuddy_ai`）与 [`flock-adapter-codebuddy`](./crates/flock-adapter-codebuddy)（`codebuddy_cn`、`codebuddy`），支持 `McpTrustStore`（`mcp-approvals.json`）信任哈希自动注入、无头 CLI 变长参数 `--` 防护、共享目录冲突仲裁及只读 SQLite + JSONL 扫描。
+- **6 个真双向随叫随到节点 + 7 源 SessionGraph**：
+  - 聚焦真正支持自主入站推流与随时唤醒的 6 个一等端（`antigravity`、`dsh`、`chatgpt`、`claude`、`grok`、`codebuddy_cn`）；[`flock-adapter-codebuddy`](./crates/flock-adapter-codebuddy) 提供 `buddycn --cli` 无头双向推流、`codebuddycn://` 深链、变长参数 `--` 防护及只读 SQLite + JSONL 扫描；旧版仅支持 Pull-Inbox 外发的端（`workbuddy`、`workbuddy_ai`、国际版 `codebuddy`、`trae`、`trae_cn`）会在升级启动时自动平滑清理。
 - **Universal Pull-Inbox 与全端 `flock_wait_inbox` 房间长轮询**：
   - 引入 `InboundMode`（`push_gui` / `push_cli` / `pull_inbox`）与 `HubInbox`（`GET /api/v1/rooms/{id}/wait`，非 Antigravity 默认 `55s`、Antigravity 原生 `300s` 后台唤醒不变），让 GUI 端免无效 CLI 重试直接可靠接力。
 - **双向 `codex app-server` 与可配置 `ElicitationPolicy`（Chrome CUA）**：
@@ -58,10 +58,10 @@ Flock **仅管理通信路由、只读历史索引与用户主动启用的 MCP/S
   - 移除冗余的「状态与队列」独立页面，将取消/重试内联进实时房间投递胶囊并把顶栏 `N 排队中` 升级为轻量弹出浮层；`WorkRecordPanel` 思考过程逐条可折叠，时间线升级为 Sticky 贴底防抢滚。
 - **统一 MCP 网关与跨端 Skills 管理**：
   - 提供 3 个扁平代理网关工具（`flock_mcp_list`、`flock_mcp_schema`、`flock_mcp_call`），支持 `stdio`、Streamable HTTP 与 SSE 下游服务按需拉起、长驻保活（`keep_alive`）、Schema 缓存、外部资产可逆接管回滚及宿主独占过滤。
-- **9 源 SessionGraph 与按需工作记录回看**：
-  - 纯 Rust 增量扫描 `dsh`、`antigravity`、`chatgpt`、`claude`、`grok`、`workbuddy`、`workbuddy_ai`、`codebuddy` 与纯指针 `flock_rooms` 九大数据源，支持中文二元组分词 + BM25 检索与按需 `/work-record` 源日志提取。
+- **7 源 SessionGraph 与按需工作记录回看**：
+  - 纯 Rust 增量扫描 `dsh`、`antigravity`、`chatgpt`、`claude`、`grok`、`codebuddy`（CodeBuddy CN）与纯指针 `flock_rooms` 七大数据源，支持中文二元组分词 + BM25 检索与按需 `/work-record` 源日志提取。
 - **Flock Desktop 体验**：
-  - **3 套 UI 风格 × 浅/深色 6 套完整主题**（`Instrument` / `Graphite` / `Ledger`）、**统一 `48px` 顶栏与可折叠导航**（`⌘B` / `Ctrl+B`）、9 源星轨同步向导、跨端 `open_in_harness` 直达与完整中英双语 i18n。
+  - **3 套 UI 风格 × 浅/深色 6 套完整主题**（`Instrument` / `Graphite` / `Ledger`）、**统一 `48px` 顶栏与可折叠导航**（`⌘B` / `Ctrl+B`）、7 源星轨同步向导、跨端 `open_in_harness` 直达与完整中英双语 i18n。
 
 ---
 
@@ -74,8 +74,7 @@ Flock **仅管理通信路由、只读历史索引与用户主动启用的 MCP/S
 | **ChatGPT (Codex CLI)** | [`flock-adapter-codex`](./crates/flock-adapter-codex) | 基于 `toml_edit` 零侵入在 `~/.codex/config.toml` 写入 `[mcp_servers.flock]` 与 `default_tools_approval_mode = "approve"`（自动探测 `ChatGPT.app` 内置 `codex-cli`、`Codex.app`、`$PATH` 及 Windows MSIX） | **双模支持（`ChatGPT.app` + `codex` CLI）**：`ChatGPT.app` 内可直接外呼；**打开原端**支持 `codex://threads/<id>` 深链或终端 `codex resume`；入站走双向 stdio `codex app-server`（保留 `exec`/`queue` 回退），按 `ElicitationPolicy` 自动路由 `computer-use` CUA 授权 | 支持（`chatgpt`），只读增量扫描 `sessions/` 与 `archived_sessions/`（`.jsonl`/`.jsonl.zst` 及 Windows WSL）、`session_index.jsonl` 与按需工作记录提取 |
 | **Claude (App + Code CLI)** | [`flock-adapter-claude`](./crates/flock-adapter-claude) | 零侵入同时注册 `~/.claude.json`（HTTP）、`claude_desktop_config.json`（stdio 桥接 `<flock_home>/bin/flock-mcp-bridge.mjs --peer claude`）与 `~/.claude/settings.json`（`permissions.allow` 预授权 10 个 `mcp__flock__*` 工具；严守不改 `env`/模型/provider/密钥） | **双模支持（`Claude.app` + `claude` CLI，`app_first`）**：App 与 CLI 均可直接外呼（默认别名 `cc`）；**打开原端**支持 `claude://resume?session=<id>` / `open -a Claude.app` 或终端 `claude --resume`；入站调度经无头 `claude -p --output-format stream-json --verbose --include-partial-messages` 执行并共享 `~/.claude/projects/` | 支持（`claude`），只读增量扫描 `~/.claude/projects/**/*.jsonl`（及 Windows WSL `.claude/projects`）与按需工作记录提取 |
 | **Grok Build（原 Cursor）** | [`flock-adapter-grok`](./crates/flock-adapter-grok) | 零侵入在共享 `~/.cursor/mcp.json` 中仅管理 `mcpServers.flock`（`{"type": "http", "url": "..."}`）、在 `~/.cursor/cli-config.json` 预授权 `"Mcp(flock:*)"` + 原生接管 `~/.cursor/skills/`（自动抑制 `external:cursor` 重复探针）；自动探测 `Grok Build.app` / `Cursor.app`（`com.todesktop.230313mzl4w4u92`）、`agent` / `cursor-agent` / `grok-build agent` CLI 与 Windows `.exe`/`.cmd` 包装器 | **双模支持（`Grok Build.app` / `Cursor.app` + `agent` CLI，`app_first`）**：App 与 CLI 共享 `~/.cursor/mcp.json` 均可直接外呼；**打开原端**唤起 `Grok Build.app` / `Cursor.app` 或终端 `agent --resume`；入站调度经无头 `agent -p --output-format stream-json --stream-partial-output --approve-mcps --trust` 执行（`app_only` 入站明确延后，因 `cursor://` 深链仅支持预填） | 支持（`grok`），主层 CLI JSONL `~/.cursor/projects/*/agent-transcripts/` + 次层严格只读 GUI `state.vscdb`（`workspaceStorage`/`globalStorage`），与 JSONL 去重并支持按需工作记录提取 |
-| **WorkBuddy & WorkBuddy AI** | [`flock-adapter-workbuddy`](./crates/flock-adapter-workbuddy) | 零侵入配置 `~/.workbuddy`（`workbuddy`）与 `~/.workbuddy-ai`（`workbuddy_ai`）的 `mcp.json`、`settings.json`（10 个 `mcp__flock__*` 工具）及 `mcp-approvals.json`（`<sha256(origin)>::flock` 信任哈希） | **双模适配（lite 客户端为 `pull_inbox`）**：桌面端内可稳定外呼并通过 `flock_wait_inbox(room_id=...)` 长轮询收信；**打开原端**支持 `workbuddy://` / `workbuddy-ai://` 或终端恢复；具备完整 CLI 登录态时支持无头入站 | 支持（`workbuddy`、`workbuddy_ai`），只读扫描 `workbuddy.db` 与 `projects/<slug>/<session_id>.jsonl` 并提取工作记录 |
-| **CodeBuddy CN & CodeBuddy** | [`flock-adapter-codebuddy`](./crates/flock-adapter-codebuddy) | 零侵入配置 `mcp.json`、`settings.json`（10 个 `mcp__flock__*` 工具），统一协调共享 `~/.codebuddy/` 目录（`codebuddy_cn` 优先级高于旧版 `codebuddy`，避免 IDE 代理重复注册 MCP） | **双模适配**：`codebuddy_cn` 支持无头 `buddycn --cli` 双向推流与 `codebuddycn://` 深链；旧版 `codebuddy` IDE Wrapper 自动判定为 `pull_inbox`（`codebuddy://` 深链 + `flock_wait_inbox` 收信） | 支持（`codebuddy`），只读扫描 `codebuddy.db` 与 `projects/` JSONL 并提取工作记录 |
+| **CodeBuddy CN** | [`flock-adapter-codebuddy`](./crates/flock-adapter-codebuddy) | 零侵入配置 `~/.codebuddy/` 下的 `mcp.json` 与 `settings.json`（10 个 `mcp__flock__*` 工具） | **双模支持（`CodeBuddy CN.app` + `buddycn` CLI）**：App 与 CLI 均可直接外呼；**打开原端**支持 `codebuddycn://` 深链或终端 `buddycn --cli -- -r`；入站调度走无头 `buddycn --cli` 双向推流 | 支持（`codebuddy`），只读扫描 `codebuddy.db` 与 `projects/` JSONL 并提取工作记录 |
 
 > **关于 ChatGPT (Codex CLI) 接入形态与能力边界说明**：
 > - **命名与底层路径**：OpenAI 已将桌面客户端统一更名为 `ChatGPT.app`（`CFBundleIdentifier = com.openai.codex`），但其内置 CLI（`codex`）、配置文件（`~/.codex/config.toml`）、会话目录（`~/.codex/sessions/`）与技能目录（`~/.codex/skills/`）仍沿用 `codex`。Flock 对外统一展示为 **ChatGPT**（`peer_id = "chatgpt"`、`SessionGraph` 源 `"chatgpt"`），并全程兼容 `codex` 别名。
@@ -134,8 +133,7 @@ flowchart LR
     GPT["ChatGPT\n(ChatGPT.app + codex CLI)"]
     CL["Claude\n(Claude.app + claude CLI)"]
     GR["Grok Build\n(Grok Build.app / Cursor + agent CLI)"]
-    WB["WorkBuddy & AI\n(Pull-Inbox + CLI)"]
-    CB["CodeBuddy & CN\n(IDE + buddycn CLI)"]
+    CB["CodeBuddy CN\n(CodeBuddy CN.app + buddycn CLI)"]
   end
 
   subgraph Adapters["独立适配器 Crates"]
@@ -144,17 +142,16 @@ flowchart LR
     GPTA["flock-adapter-codex"]
     CLA["flock-adapter-claude"]
     GRA["flock-adapter-grok"]
-    WBA["flock-adapter-workbuddy"]
     CBA["flock-adapter-codebuddy"]
     NEXT["后续 flock-adapter-*"]
   end
 
   subgraph Hub["flockd 核心总线 (127.0.0.1:47200)"]
     MCP["/mcp Streamable HTTP\n与 REST / WsAdapterBus"]
-    Q["Busy-Aware 队列\n& HubInbox Pull-Wait"]
+    Q["Busy-Aware 队列\n& HubInbox 房间等待"]
     GW["统一 MCP 网关\n与 Skills 引擎"]
     Store[("flock.db\nSQLite WAL + FTS5")]
-    SG[("sessiongraph.db\n9 源中文二元组 + BM25")]
+    SG[("sessiongraph.db\n7 源中文二元组 + BM25")]
   end
 
   UI["Flock Desktop\n(Tauri v2 · 3 风格 × 6 主题)"]
@@ -164,14 +161,12 @@ flowchart LR
   GPT <--> GPTA
   CL <--> CLA
   GR <--> GRA
-  WB <--> WBA
   CB <--> CBA
   AGA <--> MCP
   DSHA <--> MCP
   GPTA <--> MCP
   CLA <--> MCP
   GRA <--> MCP
-  WBA <--> MCP
   CBA <--> MCP
   NEXT -.-> MCP
   MCP --> Q
@@ -194,11 +189,10 @@ flowchart LR
 - [`crates/flock-adapter-codex`](./crates/flock-adapter-codex) — 独立 ChatGPT / Codex CLI 适配器（自动探测 `ChatGPT.app` 内置 `codex-cli` 与 Windows MSIX、`toml_edit` 零侵入 `[mcp_servers.flock]` + `default_tools_approval_mode = "approve"`、rollout/WSL SessionGraph 扫描、`TomlMcpServers` & `~/.codex/skills/` 资产提供器，以及双向 `codex app-server` 运行时与 `ElicitationPolicy` 策略路由 + `exec`/`queue` 回退）。
 - [`crates/flock-adapter-claude`](./crates/flock-adapter-claude) — 独立 Claude（Claude.app + Claude Code CLI）适配器（探测 `Claude.app`、CLI、VS Code 原生二进制与 Windows MSIX；双配置 `~/.claude.json` HTTP + `claude_desktop_config.json` stdio 桥接 + 10 工具 `permissions.allow` 零侵入安装器；`~/.claude/projects/**/*.jsonl` + WSL SessionGraph 扫描；`ClaudeAssetProvider` 与含 `init` 早绑忙锁及 `AppOnly` 边界的 `claude -p --output-format stream-json` 流式运行时）。
 - [`crates/flock-adapter-grok`](./crates/flock-adapter-grok) — 独立 Grok Build（原 Cursor）适配器（探测 `Grok Build.app` / `Cursor.app`、`agent` / `cursor-agent` / `grok-build` CLI 与 Windows `.cmd` 包装器；零侵入 `~/.cursor/mcp.json` `mcpServers.flock` + `~/.cursor/cli-config.json` `"Mcp(flock:*)"` 安装器；CLI JSONL `~/.cursor/projects/*/agent-transcripts/` + 严格只读 GUI `state.vscdb` 双层 SessionGraph 扫描；抑制 `external:cursor` 的 `GrokAssetProvider`；含 `AppOnly` 明确延后边界的 `agent -p --output-format stream-json` 流式运行时）。
-- [`crates/flock-adapter-workbuddy`](./crates/flock-adapter-workbuddy) — 独立 WorkBuddy & WorkBuddy AI 适配器（`~/.workbuddy` / `~/.workbuddy-ai`、`mcp-approvals.json` 信任哈希注入、`pull_inbox` 与 CLI 支持及 SQLite/JSONL SessionGraph 扫描）。
-- [`crates/flock-adapter-codebuddy`](./crates/flock-adapter-codebuddy) — 独立 CodeBuddy CN & CodeBuddy 适配器（`~/.codebuddycn` / `~/.codebuddy`、`buddycn --cli` 推流与旧版 `pull_inbox` 适配及 SQLite/JSONL SessionGraph 扫描）。
-- [`crates/flock-cli`](./crates/flock-cli) — `flock` CLI 与 `flockd` 守护进程（macOS 下含 `service` LaunchAgent 管理，以及 `mcp` / `skill` / `sessiongraph` / `wait-inbox` / `agy` 等子命令，支持全部 9 端与 `all` 目标）。
+- [`crates/flock-adapter-codebuddy`](./crates/flock-adapter-codebuddy) — 独立 CodeBuddy CN 适配器（`~/.codebuddycn` / `~/.codebuddy`、`buddycn --cli` 推流、`codebuddycn://` 深链及 SQLite/JSONL SessionGraph 扫描）。
+- [`crates/flock-cli`](./crates/flock-cli) — `flock` CLI 与 `flockd` 守护进程（macOS 下含 `service` LaunchAgent 管理，以及 `mcp` / `skill` / `sessiongraph` / `wait-inbox` / `agy` 等子命令，支持全部 6 个真双向端与 `all` 目标）。
 - [`adapters/`](./adapters) — 原生端插件包：`antigravity-flock`（`hooks.json`、`mcp_config.json`、`SKILL.md`）与 `dsh-plugin-flock`（加固版 Cordis WebSocket 插件，含 `flock_wait_inbox`）。
-- [`apps/flock-desktop`](./apps/flock-desktop) — Tauri v2 + React + TypeScript 桌面控制台（实时房间含思考折叠/Sticky 滚动/内联取消重试、9 源跨端历史图谱与星轨向导、MCP 网关、Skills 管理、支持别名与 `ElicitationPolicy` 的节点名录、接入管理、顶栏排队浮层、设置页；3 套风格 × 浅/深色 6 主题；中英双语）。
+- [`apps/flock-desktop`](./apps/flock-desktop) — Tauri v2 + React + TypeScript 桌面控制台（实时房间含思考折叠/Sticky 滚动/内联取消重试、7 源跨端历史图谱与星轨向导、MCP 网关、Skills 管理、支持别名与 Codex `ElicitationPolicy` 的节点名录、接入管理、顶栏排队浮层、设置页；3 套风格 × 浅/深色 6 主题；中英双语）。
 
 ---
 

@@ -1240,13 +1240,10 @@ test('supports target strategies (Auto / Existing / New { cwd }) and preserves z
       'chatgpt',
       'claude',
       'grok',
-      'workbuddy',
-      'workbuddy_ai',
       'codebuddy_cn',
-      'codebuddy',
     ]
     const obsoleteCliPeers =
-      /\b(?:workbuddy_cli|workbuddy_ai_cli|codebuddy_cn_cli|codebuddy_cli)\b/i
+      /\b(?:workbuddy|workbuddy_ai|workbuddy_cli|workbuddy_ai_cli|codebuddy_cn_cli|codebuddy_cli|codebuddy)\b/i
     for (const peerName of allPeers) {
       assert.match(rosterTool.description, new RegExp(`\\b${peerName}\\b`, 'i'))
       assert.match(listTool.description, new RegExp(`\\b${peerName}\\b`, 'i'))
@@ -1990,7 +1987,7 @@ test('resolves FLOCK_ADDR fallback and custom peerId WS path with proper precede
   }
 })
 
-test('flock_sessiongraph tool description and source schema list all 9 sources', () => {
+test('flock_sessiongraph tool description and source schema list all 7 sources', () => {
   const tools = createFlockToolDefinitions({ httpUrl: 'http://127.0.0.1:47200' })
   const sgTool = tools.find((t) => t.name === 'flock_sessiongraph')!
   assert.ok(sgTool)
@@ -2001,8 +1998,6 @@ test('flock_sessiongraph tool description and source schema list all 9 sources',
     'chatgpt',
     'claude',
     'grok',
-    'workbuddy',
-    'workbuddy_ai',
     'codebuddy',
     'flock_rooms',
   ]
