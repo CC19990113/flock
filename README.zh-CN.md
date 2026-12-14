@@ -11,7 +11,7 @@
 
 Flock 的核心定位**不是把别的 Agent 接进来做成又一个聊天聚合壳**，而是让编码 Agent 通过统一索引发现彼此的工作区与历史会话，并**自主调用和驱动另一个 Agent 协作**（自动判断复用已有 `Existing` 会话或新建 `New { cwd }` 会话），由空闲防抖队列安全投递。
 
-**`v0.2.3`** 基于 Flock **核心与适配器彻底解耦架构**持续演进：所有核心 crate 完全与具体 Harness 解耦，每个接入端均作为独立 `crates/flock-adapter-*` crate 维护（现已涵盖 `flock-adapter-antigravity`、`flock-adapter-dsh`、`flock-adapter-codex`［ChatGPT / Codex CLI］、`flock-adapter-claude`［Claude.app + Claude Code CLI］、`flock-adapter-grok`［Grok Build，原 Cursor］、`flock-adapter-codebuddy`［CodeBuddy CN］与 `flock-adapter-zcode`［ZCode］——专注 **7 个真双向随叫随到节点** 与 **8 源 SessionGraph**）。
+**`v0.2.4`** 基于 Flock **核心与适配器彻底解耦架构**持续演进：所有核心 crate 完全与具体 Harness 解耦，每个接入端均作为独立 `crates/flock-adapter-*` crate 维护（现已涵盖 `flock-adapter-antigravity`、`flock-adapter-dsh`、`flock-adapter-codex`［ChatGPT / Codex CLI］、`flock-adapter-claude`［Claude.app + Claude Code CLI］、`flock-adapter-grok`［Grok Build，原 Cursor］、`flock-adapter-codebuddy`［CodeBuddy CN］与 `flock-adapter-zcode`［ZCode］——专注 **7 个真双向随叫随到节点** 与 **8 源 SessionGraph**）。
 
 ---
 
@@ -46,10 +46,16 @@ Flock **仅管理通信路由、只读历史索引与用户主动启用的 MCP/S
 
 ---
 
-## `v0.2.3` 与 `v0.2.x` 核心亮点
+## `v0.2.4` 与 `v0.2.x` 核心亮点
 
+- **每个 CLI 独立的「免审批」开关（`skip_permissions`，默认关闭保零侵入）**：
+  - `PeerPermissions` 新增 `skip_permissions` 字段（默认 `false`），支持在桌面端 **接入管理** 卡片与 **节点名录** 抽屉内按端一键开关，无头拉起时自动附上各端原生参数：Antigravity（`--mode auto --dangerously-skip-permissions`）、Claude（`--dangerously-skip-permissions`）、ChatGPT（`app-server` 传 `approvalPolicy="never"` + `sandbox="danger-full-access"` 与自动批准服务端授权 / `exec` 传 `--dangerously-bypass-approvals-and-sandbox`）、Grok Build（`--force`）、CodeBuddy CN（`--dangerously-skip-permissions`）、ZCode（开启 `--mode yolo`，关闭显式传 `--mode guarded`）。
+- **Antigravity 项目绑定与路由稳定性加固**：
+  - 补全 `~/.gemini/config/projects/*.json` 中 `gitFolder.folderUri` 的项目匹配并在无头新建会话时自动附带 `--project <id>`，避免会话落入默认 CLI 项目。
+  - 识别 Antigravity 桌面端专属会话（`antigravity` / `antigravity-ide`），未挂 `flock_wait_inbox` 时稳妥停留在 `WaitingIdle` 等待监听或下次 `Stop` hook 续接，不再错误降级调用 `agy --resume` 报错。
+  - 拦截跨端 `from_session` 串台污染，并在 Codex `Auto` 调度遇到失效线程时自动新建会话兜底恢复。
 - **7 个真双向随叫随到节点 + 8 源 SessionGraph**：
-  - 聚焦真正支持自主入站推流与随时唤醒的 7 个一等端（`antigravity`、`dsh`、`chatgpt`、`claude`、`grok`、`codebuddy_cn`、`zcode`［默认别名 `zc`］）；[`flock-adapter-zcode`](./crates/flock-adapter-zcode) 新增对 ZCode（`ZCode.app` + 无头 `zcode` / 内置 `glm/zcode.cjs`、严格 `mcp.servers.flock` 零侵入配置、只读 `db.sqlite` SessionGraph 与工作记录提取）的一等支持，[`flock-adapter-codebuddy`](./crates/flock-adapter-codebuddy) 提供 `buddycn --cli` 无头双向推流、`codebuddycn://` 深链、变长参数 `--` 防护及只读 SQLite + JSONL 扫描；旧版仅支持 Pull-Inbox 外发的端（`workbuddy`、`workbuddy_ai`、国际版 `codebuddy`、`trae`、`trae_cn`）会在升级启动时自动平滑清理。
+  - 聚焦真正支持自主入站推流与随时唤醒的 7 个一等端（`antigravity`、`dsh`、`chatgpt`、`claude`、`grok`、`codebuddy_cn`、`zcode`［默认别名 `zc`］）；[`flock-adapter-zcode`](./crates/flock-adapter-zcode) 新增对 ZCode（`ZCode.app` + 无头 `zcode` / 内置 `glm/zcode.cjs`、`ZCode Helper.app` `LSUIElement` 静默拉起、严格 `mcp.servers.flock` 零侵入配置、只读 `db.sqlite` SessionGraph 与工作记录提取）的一等支持，[`flock-adapter-codebuddy`](./crates/flock-adapter-codebuddy) 提供 `buddycn --cli` 无头双向推流、`codebuddycn://` 深链、变长参数 `--` 防护及只读 SQLite + JSONL 扫描；旧版仅支持 Pull-Inbox 外发的端（`workbuddy`、`workbuddy_ai`、国际版 `codebuddy`、`trae`、`trae_cn`）会在升级启动时自动平滑清理。
 - **Universal Pull-Inbox 与全端 `flock_wait_inbox` 房间长轮询**：
   - 引入 `InboundMode`（`push_gui` / `push_cli` / `pull_inbox`）与 `HubInbox`（`GET /api/v1/rooms/{id}/wait`，非 Antigravity 默认 `55s`、Antigravity 原生 `300s` 后台唤醒不变），让 GUI 端免无效 CLI 重试直接可靠接力。
 - **双向 `codex app-server` 与可配置 `ElicitationPolicy`（Chrome CUA）**：
@@ -109,16 +115,16 @@ Flock **仅管理通信路由、只读历史索引与用户主动启用的 MCP/S
 
 ## 下载与安装（macOS & Windows）
 
-**`v0.2.3`** 预编译安装包已内置 **Flock Desktop** 与 **`flock` / `flock.exe` CLI 及自包含适配器**，开箱即用，无需本地配置 Rust 或 Node 环境。
+**`v0.2.4`** 预编译安装包已内置 **Flock Desktop** 与 **`flock` / `flock.exe` CLI 及自包含适配器**，开箱即用，无需本地配置 Rust 或 Node 环境。
 
 前往 **[GitHub Releases](https://github.com/CC19990113/flock/releases/latest)** 下载：
 
 | 平台 | 安装包 | 说明 |
 | --- | --- | --- |
-| **macOS Apple Silicon**（M 芯片，`arm64`） | `Flock_0.2.3_arm64.dmg` | 拖入 `/Applications` 即可；当前为 ad-hoc 签名，首次打开前请执行一次 `xattr -cr /Applications/Flock.app`。 |
-| **macOS Intel** (`x86_64`) | `Flock_0.2.3_x86_64.dmg` | 拖入 `/Applications` 即可；当前为 ad-hoc 签名，首次打开前请执行一次 `xattr -cr /Applications/Flock.app`。 |
-| **Windows x64**（NSIS 安装包） | `Flock_0.2.3_x64-setup.exe` | 推荐 Windows 安装包；自动适配 `%USERPROFILE%`（`C:\Users\<user>\.config\flock`）。 |
-| **Windows x64**（MSI 安装包） | `Flock_0.2.3_x64_en-US.msi` | 企业级 MSI 安装包。 |
+| **macOS Apple Silicon**（M 芯片，`arm64`） | `Flock_0.2.4_arm64.dmg` | 拖入 `/Applications` 即可；当前为 ad-hoc 签名，首次打开前请执行一次 `xattr -cr /Applications/Flock.app`。 |
+| **macOS Intel** (`x86_64`) | `Flock_0.2.4_x86_64.dmg` | 拖入 `/Applications` 即可；当前为 ad-hoc 签名，首次打开前请执行一次 `xattr -cr /Applications/Flock.app`。 |
+| **Windows x64**（NSIS 安装包） | `Flock_0.2.4_x64-setup.exe` | 推荐 Windows 安装包；自动适配 `%USERPROFILE%`（`C:\Users\<user>\.config\flock`）。 |
+| **Windows x64**（MSI 安装包） | `Flock_0.2.4_x64_en-US.msi` | 企业级 MSI 安装包。 |
 | **Windows x64**（独立 CLI） | `flock.exe` | 独立 CLI 与 `flockd` 守护进程单文件。 |
 
 每次发布均附带 `SHA256SUMS.txt` 供校验。
@@ -256,8 +262,8 @@ cd ../../apps/flock-desktop && pnpm install && npx tsc --noEmit && pnpm build
 ./scripts/package-macos-app.sh --target arm64
 ./scripts/package-macos-app.sh --target x86_64
 # 产物：
-#   dist/Flock_0.2.3_arm64.dmg
-#   dist/Flock_0.2.3_x86_64.dmg
+#   dist/Flock_0.2.4_arm64.dmg
+#   dist/Flock_0.2.4_x86_64.dmg
 ```
 
 ### 打包 Windows `.exe` / `.msi`

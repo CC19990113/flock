@@ -11,7 +11,7 @@ English | [简体中文](./README.zh-CN.md)
 
 Instead of pulling agents into yet another chat aggregator shell, Flock lets coding agents discover peer workspaces and past sessions through a unified index, then **autonomously invoke and collaborate with another agent** (`Existing` session resume or `New { cwd }` session) through a busy-aware delivery queue.
 
-**`v0.2.3`** builds on Flock's **decoupled standalone adapter architecture**: core crates remain completely harness-agnostic, while each harness lives in an isolated `crates/flock-adapter-*` crate (`flock-adapter-antigravity`, `flock-adapter-dsh`, `flock-adapter-codex` for ChatGPT / Codex CLI, `flock-adapter-claude` for Claude.app + Claude Code CLI, `flock-adapter-grok` for Grok Build / formerly Cursor, `flock-adapter-codebuddy` for CodeBuddy CN, and `flock-adapter-zcode` for ZCode — totaling **7 bidirectional, on-demand peers** and **8 SessionGraph sources**).
+**`v0.2.4`** builds on Flock's **decoupled standalone adapter architecture**: core crates remain completely harness-agnostic, while each harness lives in an isolated `crates/flock-adapter-*` crate (`flock-adapter-antigravity`, `flock-adapter-dsh`, `flock-adapter-codex` for ChatGPT / Codex CLI, `flock-adapter-claude` for Claude.app + Claude Code CLI, `flock-adapter-grok` for Grok Build / formerly Cursor, `flock-adapter-codebuddy` for CodeBuddy CN, and `flock-adapter-zcode` for ZCode — totaling **7 bidirectional, on-demand peers** and **8 SessionGraph sources**).
 
 ---
 
@@ -46,10 +46,16 @@ Flock manages **communication routing, read-only session indexing, and opt-in MC
 
 ---
 
-## What's New in `v0.2.3` (and the `v0.2.x` Series)
+## What's New in `v0.2.4` (and the `v0.2.x` Series)
 
+- **Opt-In Per-CLI Auto-Approve Toggle (`skip_permissions`)**:
+  - Added `PeerPermissions::skip_permissions` (default `false` to strictly preserve Zero-Interference) with inline toggles in both **Harnesses** and **Roster** views across all 6 CLI-capable peers: Antigravity (`--mode auto --dangerously-skip-permissions`), Claude (`--dangerously-skip-permissions`), ChatGPT (`approvalPolicy=never` + `sandbox=danger-full-access` + auto-approval in `app-server` / `--dangerously-bypass-approvals-and-sandbox`), Grok Build (`--force`), CodeBuddy CN (`--dangerously-skip-permissions`), and ZCode (`--mode yolo`, explicitly `--mode guarded` when disabled).
+- **Antigravity Desktop & CLI Routing Hardening**:
+  - Parses `gitFolder.folderUri` from `~/.gemini/config/projects/*.json` and passes `--project <id>` on new `agy` runs so headless sessions bind cleanly to their workspace project.
+  - Guards Desktop App-only sessions (`antigravity` / `antigravity-ide`) against futile `agy --resume` fallbacks (`trajectory not found`), parking unread deliveries cleanly in `WaitingIdle` until `flock_wait_inbox` or the next `Stop` hook.
+  - Sanitizes cross-peer `from_session` contamination in the hub queue and falls back cleanly when Codex `Auto` dispatch hits `no rollout found`.
 - **7 Bidirectional, On-Demand Peers & 8-Source SessionGraph**:
-  - Focuses strictly on true two-way callable harnesses (`antigravity`, `dsh`, `chatgpt`, `claude`, `grok`, `codebuddy_cn`, `zcode` with default alias `zc`), with [`flock-adapter-zcode`](./crates/flock-adapter-zcode) adding ZCode (`ZCode.app` + headless `zcode` / bundled `glm/zcode.cjs`, strict `mcp.servers.flock` config, read-only `db.sqlite` SessionGraph & work-record scanning) and [`flock-adapter-codebuddy`](./crates/flock-adapter-codebuddy) providing headless `buddycn --cli` push, `codebuddycn://` deeplinks, `--` variadic CLI flag guards, and read-only SQLite + JSONL SessionGraph & work-record scanning. Pull-Inbox-only GUI harnesses (`workbuddy`, `workbuddy_ai`, international `codebuddy`, `trae`, `trae_cn`) are auto-pruned cleanly on boot.
+  - Focuses strictly on true two-way callable harnesses (`antigravity`, `dsh`, `chatgpt`, `claude`, `grok`, `codebuddy_cn`, `zcode` with default alias `zc`), with [`flock-adapter-zcode`](./crates/flock-adapter-zcode) adding ZCode (`ZCode.app` + headless `zcode` / bundled `glm/zcode.cjs`, `ZCode Helper.app` `LSUIElement` silent execution, strict `mcp.servers.flock` config, read-only `db.sqlite` SessionGraph & work-record scanning) and [`flock-adapter-codebuddy`](./crates/flock-adapter-codebuddy) providing headless `buddycn --cli` push, `codebuddycn://` deeplinks, `--` variadic CLI flag guards, and read-only SQLite + JSONL SessionGraph & work-record scanning. Pull-Inbox-only GUI harnesses (`workbuddy`, `workbuddy_ai`, international `codebuddy`, `trae`, `trae_cn`) are auto-pruned cleanly on boot.
 - **Universal Pull-Inbox & `flock_wait_inbox` Room Long-Polling**:
   - Added `InboundMode` (`push_gui` / `push_cli` / `pull_inbox`) and `HubInbox` (`GET /api/v1/rooms/{id}/wait`, default `55s` for non-Antigravity MCP clients while preserving Antigravity's `300s` native background wakeup); pull-inbox targets deliver cleanly without futile CLI retries.
 - **Bidirectional `codex app-server` & Configurable `ElicitationPolicy` (Chrome CUA)**:
@@ -109,16 +115,16 @@ Flock manages **communication routing, read-only session indexing, and opt-in MC
 
 ## Downloads (macOS & Windows)
 
-Prebuilt installers for **`v0.2.3`** bundle both **Flock Desktop** and the **`flock` CLI + self-contained adapters**—no Rust or Node toolchain required.
+Prebuilt installers for **`v0.2.4`** bundle both **Flock Desktop** and the **`flock` CLI + self-contained adapters**—no Rust or Node toolchain required.
 
 Visit **[GitHub Releases](https://github.com/CC19990113/flock/releases/latest)** to download:
 
 | Platform | Package | Notes |
 | --- | --- | --- |
-| **macOS Apple Silicon** (M-series, `arm64`) | `Flock_0.2.3_arm64.dmg` | Drag `Flock.app` to `/Applications`. Ad-hoc signed: on first launch, run `xattr -cr /Applications/Flock.app`. |
-| **macOS Intel** (`x86_64`) | `Flock_0.2.3_x86_64.dmg` | Drag `Flock.app` to `/Applications`. Ad-hoc signed: on first launch, run `xattr -cr /Applications/Flock.app`. |
-| **Windows x64** (NSIS Installer) | `Flock_0.2.3_x64-setup.exe` | Recommended Windows installer; resolves paths under `%USERPROFILE%` (`C:\Users\<user>\.config\flock`). |
-| **Windows x64** (MSI Installer) | `Flock_0.2.3_x64_en-US.msi` | Enterprise MSI package. |
+| **macOS Apple Silicon** (M-series, `arm64`) | `Flock_0.2.4_arm64.dmg` | Drag `Flock.app` to `/Applications`. Ad-hoc signed: on first launch, run `xattr -cr /Applications/Flock.app`. |
+| **macOS Intel** (`x86_64`) | `Flock_0.2.4_x86_64.dmg` | Drag `Flock.app` to `/Applications`. Ad-hoc signed: on first launch, run `xattr -cr /Applications/Flock.app`. |
+| **Windows x64** (NSIS Installer) | `Flock_0.2.4_x64-setup.exe` | Recommended Windows installer; resolves paths under `%USERPROFILE%` (`C:\Users\<user>\.config\flock`). |
+| **Windows x64** (MSI Installer) | `Flock_0.2.4_x64_en-US.msi` | Enterprise MSI package. |
 | **Windows x64** (Standalone CLI) | `flock.exe` | Standalone CLI & `flockd` daemon binary. |
 
 Verify checksums with `SHA256SUMS.txt` attached to each release.
@@ -256,8 +262,8 @@ cd ../../apps/flock-desktop && pnpm install && npx tsc --noEmit && pnpm build
 ./scripts/package-macos-app.sh --target arm64
 ./scripts/package-macos-app.sh --target x86_64
 # Outputs:
-#   dist/Flock_0.2.3_arm64.dmg
-#   dist/Flock_0.2.3_x86_64.dmg
+#   dist/Flock_0.2.4_arm64.dmg
+#   dist/Flock_0.2.4_x86_64.dmg
 ```
 
 ### Package Windows `.exe` / `.msi`
