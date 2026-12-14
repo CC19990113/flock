@@ -15,6 +15,7 @@ flock-adapter-codebuddy = { path = "../flock-adapter-codebuddy" }
 flock-adapter-codex = { path = "../flock-adapter-codex" }
 flock-adapter-dsh = { path = "../flock-adapter-dsh" }
 flock-adapter-grok = { path = "../flock-adapter-grok" }
+flock-adapter-zcode = { path = "../flock-adapter-zcode" }
 flock-core = { path = "../flock-core" }
 flock-hub = { path = "../flock-hub" }
 flock-installer = { path = "../flock-installer" }

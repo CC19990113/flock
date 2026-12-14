@@ -11,6 +11,7 @@ flock-adapter-codebuddy = { path = "../flock-adapter-codebuddy" }
 flock-adapter-codex = { path = "../flock-adapter-codex" }
 flock-adapter-dsh = { path = "../flock-adapter-dsh" }
 flock-adapter-grok = { path = "../flock-adapter-grok" }
+flock-adapter-zcode = { path = "../flock-adapter-zcode" }
 flock-core = { path = "../flock-core" }
 flock-assets = { path = "../flock-assets" }
 flock-installer = { path = "../flock-installer" }
@@ -32,6 +33,7 @@ tracing = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+rusqlite = { workspace = true }
 tempfile = { workspace = true }
 tokio-tungstenite = { workspace = true }
 zstd = { workspace = true }

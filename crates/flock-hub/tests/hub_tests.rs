@@ -4950,7 +4950,7 @@ async fn test_grok_work_record_and_session_enrichment_use_grok_session_scanner()
 }
 
 #[tokio::test]
-async fn hub_wires_all_6_peers_and_7_sessiongraph_sources() {
+async fn hub_wires_all_7_peers_and_8_sessiongraph_sources() {
     use flock_adapter_codebuddy::CodeBuddyVariant;
 
     let store = FlockStore::open_in_memory().unwrap();
@@ -4967,6 +4967,7 @@ async fn hub_wires_all_6_peers_and_7_sessiongraph_sources() {
         "claude",
         "grok",
         "codebuddy_cn",
+        "zcode",
     ];
     expected_peers.sort_unstable();
     assert_eq!(peer_ids, expected_peers);
@@ -4985,10 +4986,10 @@ async fn hub_wires_all_6_peers_and_7_sessiongraph_sources() {
         assert!(state.codebuddy_adapter(cb_variant).is_some());
     }
 
-    // 3. All 6 installer adapters registered (5 HARNESS_REGISTRY builtins + chatgpt; zero external placeholders)
+    // 3. All 7 installer adapters registered (6 HARNESS_REGISTRY builtins + chatgpt; zero external placeholders)
     let installer_reg = flock_hub::default_installer_registry();
-    assert_eq!(flock_installer::HARNESS_REGISTRY.len(), 5);
-    assert_eq!(installer_reg.all().len(), 6);
+    assert_eq!(flock_installer::HARNESS_REGISTRY.len(), 6);
+    assert_eq!(installer_reg.all().len(), 7);
     assert_eq!(
         installer_reg.all().len(),
         flock_installer::HARNESS_REGISTRY.len() + 1
@@ -5000,6 +5001,7 @@ async fn hub_wires_all_6_peers_and_7_sessiongraph_sources() {
         ("claude", flock_core::HarnessTarget::Claude),
         ("grok", flock_core::HarnessTarget::Grok),
         ("codebuddy_cn", flock_core::HarnessTarget::CodeBuddyCn),
+        ("zcode", flock_core::HarnessTarget::ZCode),
     ] {
         let adapter = installer_reg
             .get_by_id(id)
@@ -5008,7 +5010,7 @@ async fn hub_wires_all_6_peers_and_7_sessiongraph_sources() {
         assert_eq!(adapter.descriptor().target, target);
     }
 
-    // 4. All 7 SessionGraph scanners registered & harness source mapping complete
+    // 4. All 8 SessionGraph scanners registered & harness source mapping complete
     let mut scanner_ids: Vec<&str> = state
         .sessiongraph
         .scanners()
@@ -5026,6 +5028,7 @@ async fn hub_wires_all_6_peers_and_7_sessiongraph_sources() {
             "dsh",
             "flock_rooms",
             "grok",
+            "zcode",
         ]
     );
     assert_eq!(
@@ -5629,4 +5632,220 @@ async fn hub_resolves_peer_aliases_across_http_and_queue_and_rejects_conflicts()
         .unwrap();
     let last_msg = room_msgs.last().unwrap();
     assert_eq!(last_msg.from_peer, "codebuddy_cn");
+}
+
+#[tokio::test]
+async fn hub_wires_zcode_across_installer_sessiongraph_assets_and_runtime() {
+    let store = FlockStore::open_in_memory().unwrap();
+    let state = HubState::new(store);
+
+    let zcode_peer = state.store.get_peer("zcode").unwrap().unwrap();
+    assert_eq!(zcode_peer.display_name, "ZCode");
+    assert_eq!(zcode_peer.aliases, vec!["zc".to_string()]);
+    assert_eq!(zcode_peer.harness_kind, flock_core::HarnessKind::ZCode);
+    assert_eq!(
+        zcode_peer.permissions.dispatch_preference,
+        flock_core::DispatchPreference::AppFirst
+    );
+
+    let adapter = state.runtime_adapter(flock_core::HarnessKind::ZCode).unwrap();
+    assert_eq!(adapter.kind(), flock_core::HarnessKind::ZCode);
+    assert!(adapter.capabilities().supports_cli);
+    assert!(adapter.capabilities().supports_gui);
+    assert!(adapter.capabilities().supports_live_stream);
+    assert_eq!(
+        flock_core::HarnessRuntimeAdapter::kind(state.zcode_adapter().as_ref()),
+        flock_core::HarnessKind::ZCode
+    );
+
+    let installer_reg = flock_hub::default_installer_registry();
+    let zcode_installer = installer_reg.get_by_id("zcode").unwrap();
+    assert_eq!(
+        zcode_installer.descriptor().target,
+        flock_core::HarnessTarget::ZCode
+    );
+    assert!(!zcode_installer.is_external_placeholder());
+
+    assert_eq!(
+        flock_hub::sessiongraph_source_for_harness(flock_core::HarnessKind::ZCode),
+        Some("zcode")
+    );
+
+    assert!(state.asset_paths.provider_for("zcode").is_some());
+    assert!(state.asset_paths.canonical_skill_dir("zcode").is_some());
+}
+
+#[tokio::test]
+async fn test_zcode_work_record_and_session_enrichment() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let flock_home = home.join(".config").join("flock");
+    let zcode_home = home.join(".zcode");
+    let db_path = zcode_home.join("cli").join("db").join("db.sqlite");
+    std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(&flock_home).unwrap();
+
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE session (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                workspace_id TEXT,
+                parent_id TEXT,
+                slug TEXT NOT NULL,
+                directory TEXT NOT NULL,
+                path TEXT,
+                title TEXT NOT NULL,
+                version TEXT NOT NULL,
+                time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL,
+                time_deleted INTEGER,
+                task_type TEXT NOT NULL DEFAULT 'interactive',
+                owner_project_path TEXT
+            );
+            CREATE TABLE message (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL,
+                data TEXT NOT NULL,
+                sequence INTEGER
+            );
+            CREATE TABLE part (
+                id TEXT PRIMARY KEY,
+                message_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL,
+                data TEXT NOT NULL,
+                sequence INTEGER
+            );
+            "#,
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session (id, project_id, slug, directory, title, version, time_created, time_updated, time_deleted)
+             VALUES ('zcode-sess-1', 'p1', 's1', '/tmp/ws-zcode', 'ZCode E2E Session', '1', 1797217000000, 1797217050000, NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message VALUES ('m1', 'zcode-sess-1', 1797217001000, 1797217001000, ?1, 0)",
+            [r#"{"role":"user","time":{"created":1797217001000}}"#],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO part VALUES ('p1', 'm1', 'zcode-sess-1', 1797217001000, 1797217001000, ?1, 0)",
+            [r#"{"type":"text","text":"check zcode hub wiring"}"#],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message VALUES ('m2', 'zcode-sess-1', 1797217002000, 1797217005000, ?1, 1)",
+            [r#"{"role":"assistant","time":{"created":1797217002000}}"#],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO part VALUES ('p2', 'm2', 'zcode-sess-1', 1797217002100, 1797217002100, ?1, 0)",
+            [r#"{"type":"reasoning","text":"Inspecting ZCode session state"}"#],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO part VALUES ('p3', 'm2', 'zcode-sess-1', 1797217003000, 1797217003000, ?1, 1)",
+            [r#"{"type":"tool","callId":"tc_zc_1","tool":"mcp__flock__flock_roster","state":{"status":"completed","input":{},"output":"ok"}}"#],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO part VALUES ('p4', 'm2', 'zcode-sess-1', 1797217004000, 1797217004000, ?1, 2)",
+            [r#"{"type":"text","text":"ZCode log verified"}"#],
+        )
+        .unwrap();
+    }
+
+    let sg_cfg = flock_sessiongraph::SessionGraphConfig::isolated(home.join("sg.db"));
+    let engine = flock_hub::new_sessiongraph_engine(sg_cfg);
+    engine
+        .index(flock_sessiongraph::IndexRequest {
+            sources: Some(vec!["zcode".to_string()]),
+            force: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+    let asset_paths = flock_assets::AssetPaths::for_sandbox(
+        home.clone(),
+        flock_home,
+        home.join(".dsh"),
+        home.join(".gemini"),
+        dir.path().join("repo"),
+    );
+    let state = HubState::with_all_options_and_assets(
+        FlockStore::open_in_memory().unwrap(),
+        None,
+        engine,
+        home.join("sg.json"),
+        Arc::new(flock_hub::LiveHarnessManager),
+        asset_paths,
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = build_router(Arc::clone(&state));
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let http = reqwest::Client::new();
+    let sess_resp: Value = http
+        .get(format!("http://{addr}/api/v1/peers/zcode/sessions"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sessions = sess_resp["sessions"].as_array().unwrap();
+    assert!(
+        sessions.iter().any(|s| s["session_id"] == "zcode-sess-1"),
+        "expected zcode-sess-1 in /peers/zcode/sessions: {sess_resp}"
+    );
+
+    state.store.ensure_room(Some("room-zcode-wr"), None).unwrap();
+    let msg = ChatMessage {
+        id: "msg-zcode-wr-1".to_string(),
+        room_id: "room-zcode-wr".to_string(),
+        from_peer: "zcode".to_string(),
+        from_session: Some("zcode-sess-1".to_string()),
+        content: "ZCode log verified".to_string(),
+        reply_to: None,
+        hop_count: 1,
+        attachments: Vec::new(),
+        created_at: 1_797_217_005_000,
+    };
+    state.store.insert_message(&msg).unwrap();
+
+    let wr: MessageWorkRecordResponse = http
+        .get(format!(
+            "http://{addr}/api/v1/rooms/room-zcode-wr/messages/msg-zcode-wr-1/work-record"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(wr.available, "work record should be available for ZCode sqlite log: {wr:?}");
+    assert_eq!(wr.source.as_deref(), Some("zcode"));
+    assert_eq!(wr.session_id.as_deref(), Some("zcode-sess-1"));
+    assert!(
+        wr.steps.iter().any(|s| s.kind == WorkStepKind::Thinking),
+        "expected Thinking step in ZCode work record, got: {:?}",
+        wr.steps
+    );
+    assert!(
+        wr.steps.iter().any(|s| s.kind == WorkStepKind::ToolCall),
+        "expected ToolCall step in ZCode work record, got: {:?}",
+        wr.steps
+    );
 }

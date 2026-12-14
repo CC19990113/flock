@@ -9,6 +9,7 @@ use flock_adapter_codebuddy::CodeBuddyInstallerAdapter;
 use flock_adapter_codex::CodexInstallerAdapter;
 use flock_adapter_dsh::DshInstallerAdapter;
 use flock_adapter_grok::GrokInstallerAdapter;
+use flock_adapter_zcode::ZCodeInstallerAdapter;
 use flock_core::{
     flock_addr, flock_base_url, flock_home, launchd_plist_path, load_or_create_auth_token,
     lock_path, logs_dir, pid_path, read_auth_token, HarnessTarget, SendMessageRequest,
@@ -90,6 +91,15 @@ enum CliTarget {
         alias = "buddy_cn"
     )]
     CodeBuddyCn,
+    #[value(
+        name = "zcode",
+        alias = "zc",
+        alias = "z-code",
+        alias = "z_code",
+        alias = "zcode-cli",
+        alias = "zcode_cli"
+    )]
+    ZCode,
 }
 
 impl From<CliTarget> for HarnessTarget {
@@ -102,6 +112,7 @@ impl From<CliTarget> for HarnessTarget {
             CliTarget::Claude => HarnessTarget::Claude,
             CliTarget::Grok => HarnessTarget::Grok,
             CliTarget::CodeBuddyCn => HarnessTarget::CodeBuddyCn,
+            CliTarget::ZCode => HarnessTarget::ZCode,
         }
     }
 }
@@ -125,7 +136,7 @@ enum Commands {
     Detect,
     /// Install/apply Flock adapter wiring for harnesses (Zero-Interference guarded)
     Apply {
-        /// Target harness (all, antigravity, dsh/dsh-desktop, chatgpt/codex, claude, grok/cursor, codebuddy-cn/buddycn)
+        /// Target harness (all, antigravity, dsh/dsh-desktop, chatgpt/codex, claude, grok/cursor, codebuddy-cn/buddycn, zcode/zc)
         #[arg(value_enum, default_value_t = CliTarget::All)]
         target: CliTarget,
         #[arg(long)]
@@ -133,7 +144,7 @@ enum Commands {
     },
     /// Roll back Flock adapter wiring from backups
     Rollback {
-        /// Target harness (all, antigravity, dsh/dsh-desktop, chatgpt/codex, claude, grok/cursor, codebuddy-cn/buddycn)
+        /// Target harness (all, antigravity, dsh/dsh-desktop, chatgpt/codex, claude, grok/cursor, codebuddy-cn/buddycn, zcode/zc)
         #[arg(value_enum, default_value_t = CliTarget::All)]
         target: CliTarget,
         #[arg(long)]
@@ -243,7 +254,7 @@ struct SessiongraphArgs {
     /// Workspace path filter
     #[arg(long)]
     workspace: Option<String>,
-    /// Source filter (dsh, antigravity, chatgpt, claude, grok, workbuddy, workbuddy_ai, codebuddy, flock_rooms)
+    /// Source filter (dsh, antigravity, chatgpt, claude, grok, codebuddy, zcode, flock_rooms)
     #[arg(long)]
     source: Option<String>,
     /// Maximum results to return
@@ -259,7 +270,7 @@ struct SessiongraphArgs {
 
 #[derive(Args)]
 struct SendArgs {
-    /// Target peer ID (repeatable, e.g. antigravity, dsh, chatgpt, claude, grok, workbuddy, workbuddy_ai, codebuddy_cn, codebuddy)
+    /// Target peer ID (repeatable, e.g. antigravity, dsh, chatgpt, claude, grok, codebuddy_cn, zcode)
     #[arg(long = "to", required = true)]
     targets: Vec<String>,
     /// Sender peer ID (defaults to "human")
@@ -616,6 +627,7 @@ fn build_installer_registry() -> InstallerAdapterRegistry {
     for adapter in CodeBuddyInstallerAdapter::all() {
         registry.register(Box::new(adapter));
     }
+    registry.register(Box::new(ZCodeInstallerAdapter::new()));
     registry
 }
 
@@ -2122,6 +2134,12 @@ mod tests {
             ("buddycn", HarnessTarget::CodeBuddyCn),
             ("buddy-cn", HarnessTarget::CodeBuddyCn),
             ("buddy_cn", HarnessTarget::CodeBuddyCn),
+            ("zcode", HarnessTarget::ZCode),
+            ("zc", HarnessTarget::ZCode),
+            ("z-code", HarnessTarget::ZCode),
+            ("z_code", HarnessTarget::ZCode),
+            ("zcode-cli", HarnessTarget::ZCode),
+            ("zcode_cli", HarnessTarget::ZCode),
         ];
 
         for (arg, expected) in cases {
@@ -2568,7 +2586,7 @@ mod tests {
     }
 
     #[test]
-    fn installer_registry_uses_all_6_first_class_adapters() {
+    fn installer_registry_uses_all_7_first_class_adapters() {
         let reg = build_installer_registry();
         let expected = [
             ("antigravity", HarnessTarget::Antigravity),
@@ -2577,6 +2595,7 @@ mod tests {
             ("claude", HarnessTarget::Claude),
             ("grok", HarnessTarget::Grok),
             ("codebuddy_cn", HarnessTarget::CodeBuddyCn),
+            ("zcode", HarnessTarget::ZCode),
         ];
         for (id, target) in expected {
             let adapter = reg
@@ -2588,8 +2607,8 @@ mod tests {
             );
             assert_eq!(adapter.descriptor().target, target, "target mismatch for {id}");
         }
-        assert_eq!(flock_installer::HARNESS_REGISTRY.len(), 5);
-        assert_eq!(reg.all().len(), 6);
+        assert_eq!(flock_installer::HARNESS_REGISTRY.len(), 6);
+        assert_eq!(reg.all().len(), 7);
         assert_eq!(reg.all().len(), flock_installer::HARNESS_REGISTRY.len() + 1);
     }
 }

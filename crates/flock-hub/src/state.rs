@@ -23,6 +23,10 @@ use flock_adapter_dsh::{
 use flock_adapter_grok::{
     GrokAssetProvider, GrokInstallerAdapter, GrokLayout, GrokRuntimeAdapter, GrokSessionScanner,
 };
+use flock_adapter_zcode::{
+    ZCodeAssetProvider, ZCodeInstallerAdapter, ZCodeLayout, ZCodeRuntimeAdapter,
+    ZCodeSessionScanner,
+};
 use flock_assets::{AssetPaths, HarnessAssetProvider};
 use flock_core::{
     now_unix_secs, sessiongraph_config_path, sessiongraph_db_path, ApplyResult,
@@ -55,6 +59,7 @@ pub fn sessiongraph_source_for_harness(kind: HarnessKind) -> Option<&'static str
         HarnessKind::Claude => Some("claude"),
         HarnessKind::Grok => Some("grok"),
         HarnessKind::CodeBuddyCn => Some("codebuddy"),
+        HarnessKind::ZCode => Some("zcode"),
         HarnessKind::Remote => None,
     }
 }
@@ -68,7 +73,7 @@ pub trait HarnessManager: Send + Sync {
 }
 
 /// Builds the default [`InstallerAdapterRegistry`] with built-in adapters plus the
-/// first-class Antigravity, DSH, Codex, Claude, Grok Build, and CodeBuddy CN
+/// first-class Antigravity, DSH, Codex, Claude, Grok Build, CodeBuddy CN, and ZCode
 /// installer adapters.
 pub fn default_installer_registry() -> InstallerAdapterRegistry {
     let mut registry = InstallerAdapterRegistry::with_builtins();
@@ -80,6 +85,7 @@ pub fn default_installer_registry() -> InstallerAdapterRegistry {
     for adapter in CodeBuddyInstallerAdapter::all() {
         registry.register(Box::new(adapter));
     }
+    registry.register(Box::new(ZCodeInstallerAdapter::new()));
     registry
 }
 
@@ -116,6 +122,7 @@ pub struct HubState {
     claude_adapter: Arc<ClaudeRuntimeAdapter>,
     grok_adapter: Arc<GrokRuntimeAdapter>,
     codebuddy_adapters: HashMap<CodeBuddyVariant, Arc<CodeBuddyRuntimeAdapter>>,
+    zcode_adapter: Arc<ZCodeRuntimeAdapter>,
     pub queue_notify: Arc<Notify>,
     pub hub_inbox: Arc<HubInbox>,
     pub harness_manager: Arc<dyn HarnessManager>,
@@ -130,22 +137,23 @@ pub struct HubState {
 }
 
 /// Builds a [`SessionGraphEngine`] with first-class Antigravity, DSH, Codex, Claude, Grok Build,
-/// and CodeBuddy CN scanners registered.
+/// CodeBuddy CN, and ZCode scanners registered.
 ///
 /// When `cfg` has any built-in source disabled (e.g. `SessionGraphConfig::isolated`), `CodexSessionScanner`,
-/// `ClaudeSessionScanner`, `GrokSessionScanner`, and `CodeBuddySessionScanner`
-/// are sandboxed to `<index_dir>/.{codex,claude,cursor,codebuddy}` so hermetic tests
+/// `ClaudeSessionScanner`, `GrokSessionScanner`, `CodeBuddySessionScanner`, and `ZCodeSessionScanner`
+/// are sandboxed to `<index_dir>/.{codex,claude,cursor,codebuddy,zcode}` so hermetic tests
 /// never scan the host's real home directories.
 pub fn new_sessiongraph_engine(cfg: SessionGraphConfig) -> Arc<SessionGraphEngine> {
     let is_full_env_cfg = cfg.dsh_sessions_root.is_some()
         && cfg.antigravity_root.is_some()
         && cfg.flock_db_path.is_some();
-    let (codex_scanner, claude_scanner, grok_scanner, codebuddy_scanner) = if is_full_env_cfg {
+    let (codex_scanner, claude_scanner, grok_scanner, codebuddy_scanner, zcode_scanner) = if is_full_env_cfg {
         (
             CodexSessionScanner::new(),
             ClaudeSessionScanner::new(),
             GrokSessionScanner::new(),
             CodeBuddySessionScanner::new(),
+            ZCodeSessionScanner::new(),
         )
     } else {
         let sandbox_root = cfg
@@ -172,6 +180,10 @@ pub fn new_sessiongraph_engine(cfg: SessionGraphConfig) -> Arc<SessionGraphEngin
                 sandbox_root.join(".codebuddy"),
                 sandbox_root.join(".codebuddycn"),
             )),
+            ZCodeSessionScanner::with_layout(ZCodeLayout::from_roots(
+                sandbox_root.clone(),
+                sandbox_root.join(".zcode"),
+            )),
         )
     };
     let mut engine = SessionGraphEngine::new(cfg);
@@ -181,6 +193,7 @@ pub fn new_sessiongraph_engine(cfg: SessionGraphConfig) -> Arc<SessionGraphEngin
     engine.replace_scanner(Box::new(claude_scanner));
     engine.replace_scanner(Box::new(grok_scanner));
     engine.replace_scanner(Box::new(codebuddy_scanner));
+    engine.replace_scanner(Box::new(zcode_scanner));
     Arc::new(engine)
 }
 
@@ -192,6 +205,7 @@ fn new_sessiongraph_engine_with_layouts(
     claude_layout: ClaudeLayout,
     grok_layout: GrokLayout,
     codebuddy_layout: CodeBuddyLayout,
+    zcode_layout: ZCodeLayout,
 ) -> Arc<SessionGraphEngine> {
     let mut engine = SessionGraphEngine::new(cfg);
     engine.replace_scanner(Box::new(AntigravitySessionScanner::new()));
@@ -202,6 +216,7 @@ fn new_sessiongraph_engine_with_layouts(
     engine.replace_scanner(Box::new(CodeBuddySessionScanner::with_layout(
         codebuddy_layout,
     )));
+    engine.replace_scanner(Box::new(ZCodeSessionScanner::with_layout(zcode_layout)));
     Arc::new(engine)
 }
 
@@ -218,6 +233,7 @@ fn isolated_test_sessiongraph() -> Arc<SessionGraphEngine> {
         sandbox_home.join(".codebuddy"),
         sandbox_home.join(".codebuddycn"),
     );
+    let zcode_layout = ZCodeLayout::from_roots(sandbox_home.clone(), sandbox_home.join(".zcode"));
     new_sessiongraph_engine_with_layouts(
         SessionGraphConfig::isolated(path),
         dsh_layout,
@@ -225,6 +241,7 @@ fn isolated_test_sessiongraph() -> Arc<SessionGraphEngine> {
         claude_layout,
         grok_layout,
         codebuddy_layout,
+        zcode_layout,
     )
 }
 
@@ -246,7 +263,8 @@ fn isolated_test_asset_paths() -> AssetPaths {
     .with_provider(Arc::new(DshAssetProvider::new()))
     .with_provider(Arc::new(CodexAssetProvider::new()))
     .with_provider(Arc::new(ClaudeAssetProvider::new()))
-    .with_provider(Arc::new(GrokAssetProvider::new()));
+    .with_provider(Arc::new(GrokAssetProvider::new()))
+    .with_provider(Arc::new(ZCodeAssetProvider::new()));
     for provider in CodeBuddyAssetProvider::all() {
         paths.register_provider(Arc::new(provider));
     }
@@ -337,12 +355,14 @@ impl HubState {
         let claude_layout = ClaudeLayout::from_env();
         let grok_layout = GrokLayout::from_env();
         let codebuddy_layout = CodeBuddyLayout::from_env();
+        let zcode_layout = ZCodeLayout::from_env();
         let mut asset_paths = AssetPaths::from_env()
             .with_provider(Arc::new(AntigravityAssetProvider::new()))
             .with_provider(Arc::new(DshAssetProvider::new()))
             .with_provider(Arc::new(CodexAssetProvider::new()))
             .with_provider(Arc::new(ClaudeAssetProvider::new()))
-            .with_provider(Arc::new(GrokAssetProvider::new()));
+            .with_provider(Arc::new(GrokAssetProvider::new()))
+            .with_provider(Arc::new(ZCodeAssetProvider::new()));
         for provider in CodeBuddyAssetProvider::all() {
             asset_paths.register_provider(Arc::new(provider));
         }
@@ -356,6 +376,7 @@ impl HubState {
                 claude_layout,
                 grok_layout,
                 codebuddy_layout,
+                zcode_layout,
             ),
             sessiongraph_config_path(),
             Arc::new(LiveHarnessManager),
@@ -427,6 +448,9 @@ impl HubState {
         }
         if asset_paths.provider_for("grok").is_none() {
             asset_paths.register_provider(Arc::new(GrokAssetProvider::new()));
+        }
+        if asset_paths.provider_for("zcode").is_none() {
+            asset_paths.register_provider(Arc::new(ZCodeAssetProvider::new()));
         }
         for provider in CodeBuddyAssetProvider::all() {
             if asset_paths.provider_for(provider.peer_id()).is_none() {
@@ -530,6 +554,20 @@ impl HubState {
             );
             codebuddy_adapters.insert(variant, cb_adapter);
         }
+        let zcode_layout = ZCodeLayout::from_installer_paths(&asset_paths.installer);
+        let mut zcode_builder = ZCodeRuntimeAdapter::new()
+            .with_layout(zcode_layout)
+            .with_store(store.clone())
+            .with_ui_tx(ui_tx.clone())
+            .with_queue_notify(Arc::clone(&queue_notify));
+        if asset_paths.installer.path_env.is_none() {
+            zcode_builder = zcode_builder.with_binary_override(None, false);
+        }
+        let zcode_adapter = Arc::new(zcode_builder);
+        runtime_adapters.insert(
+            zcode_adapter.kind(),
+            Arc::clone(&zcode_adapter) as Arc<dyn HarnessRuntimeAdapter>,
+        );
         let mcp_hub = McpHubRuntime::new(asset_paths.clone(), http_client.clone());
         Arc::new(Self {
             store,
@@ -544,6 +582,7 @@ impl HubState {
             claude_adapter,
             grok_adapter,
             codebuddy_adapters,
+            zcode_adapter,
             queue_notify,
             hub_inbox,
             harness_manager,
@@ -599,6 +638,11 @@ impl HubState {
         variant: CodeBuddyVariant,
     ) -> Option<Arc<CodeBuddyRuntimeAdapter>> {
         self.codebuddy_adapters.get(&variant).cloned()
+    }
+
+    /// Direct accessor for the registered [`ZCodeRuntimeAdapter`].
+    pub fn zcode_adapter(&self) -> Arc<ZCodeRuntimeAdapter> {
+        Arc::clone(&self.zcode_adapter)
     }
 
     fn registered_sessiongraph_sources(&self) -> HashSet<&'static str> {

@@ -115,7 +115,7 @@ fn map_sg_err(err: SessionGraphError) -> ErrorData {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ListSessionsParams {
-    /// Target peer ID or configured alias (e.g. "dsh", "antigravity", "chatgpt", "claude" or alias "cc", "grok", or "codebuddy_cn").
+    /// Target peer ID or configured alias (e.g. "dsh", "antigravity", "chatgpt", "claude" or alias "cc", "grok", "codebuddy_cn", or "zcode" / "zc").
     pub peer_id: String,
     /// Optional workspace path substring filter.
     #[serde(default)]
@@ -148,7 +148,7 @@ pub struct SessionGraphParams {
     /// Workspace path filter.
     #[serde(default)]
     pub workspace: Option<String>,
-    /// Source filter ("dsh", "antigravity", "chatgpt", "claude", "grok", "codebuddy", "flock_rooms").
+    /// Source filter ("dsh", "antigravity", "chatgpt", "claude", "grok", "codebuddy", "zcode", "flock_rooms").
     #[serde(default)]
     pub source: Option<String>,
     /// Lower bound timestamp in Unix ms.
@@ -202,7 +202,7 @@ pub struct McpAttachment {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct McpTargetRoute {
-    /// Target peer ID or configured alias (e.g. "dsh", "antigravity", "chatgpt", "claude" or alias "cc", "grok", "codebuddy_cn", or "human" when replying directly to a human-initiated room message).
+    /// Target peer ID or configured alias (e.g. "dsh", "antigravity", "chatgpt", "claude" or alias "cc", "grok", "codebuddy_cn", "zcode" / "zc", or "human" when replying directly to a human-initiated room message).
     pub peer_id: String,
     /// Session routing strategy: "auto", {"kind":"auto"}, {"kind":"new","title":"...","cwd":"..."}, or {"kind":"existing","session_id":"..."}.
     #[serde(default)]
@@ -246,7 +246,7 @@ pub struct RoomHistoryParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ReportStatusParams {
-    /// Peer ID reporting status (e.g. "antigravity", "dsh", "chatgpt", "claude", "grok", "codebuddy_cn").
+    /// Peer ID reporting status (e.g. "antigravity", "dsh", "chatgpt", "claude", "grok", "codebuddy_cn", "zcode").
     pub peer_id: String,
     /// Session or conversation ID.
     pub session_id: String,
@@ -493,7 +493,7 @@ impl FlockMcpServer {
         }))
     }
 
-    #[tool(description = "Query or index the cross-harness SessionGraph (dsh, antigravity, chatgpt, claude, grok, codebuddy, flock_rooms). Supports operations: search (default), session, event, trace, timeline, workspaces, status, touched, index.")]
+    #[tool(description = "Query or index the cross-harness SessionGraph (dsh, antigravity, chatgpt, claude, grok, codebuddy, zcode, flock_rooms). Supports operations: search (default), session, event, trace, timeline, workspaces, status, touched, index.")]
     pub async fn flock_sessiongraph(
         &self,
         Parameters(params): Parameters<SessionGraphParams>,

@@ -1454,7 +1454,7 @@ mod tests {
         }
 
         let tmp = tempfile::tempdir().unwrap();
-        let sources: [&'static str; 1] = ["codebuddy"];
+        let sources: [&'static str; 2] = ["codebuddy", "zcode"];
         let mut scanners: Vec<Box<dyn SessionSourceScanner>> = Vec::new();
         for src in sources {
             let indexed_log = tmp.path().join(format!("{src}-indexed.jsonl"));
@@ -1473,7 +1473,7 @@ mod tests {
         let cfg = SessionGraphConfig::isolated(tmp.path().join("sg-buddy.db"));
         let engine = SessionGraphEngine::with_scanners(cfg, scanners);
         let report = engine.index(crate::IndexRequest::default()).unwrap();
-        assert_eq!(report.sessions, 1);
+        assert_eq!(report.sessions, 2);
 
         for src in sources {
             let indexed_res = engine.read_work_record(&WorkRecordRequest {
