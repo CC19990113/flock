@@ -409,10 +409,7 @@ fn classify_running_modes(processes: &[ProcessEntry], target: HarnessTarget) -> 
             | HarnessTarget::ChatGpt
             | HarnessTarget::Claude
             | HarnessTarget::Grok
-            | HarnessTarget::WorkBuddy
-            | HarnessTarget::WorkBuddyAi
-            | HarnessTarget::CodeBuddyCn
-            | HarnessTarget::CodeBuddy => {}
+            | HarnessTarget::CodeBuddyCn => {}
         }
 
         // macOS / Unix CLI terminal process matching.
@@ -425,10 +422,7 @@ fn classify_running_modes(processes: &[ProcessEntry], target: HarnessTarget) -> 
             | HarnessTarget::ChatGpt
             | HarnessTarget::Claude
             | HarnessTarget::Grok
-            | HarnessTarget::WorkBuddy
-            | HarnessTarget::WorkBuddyAi
-            | HarnessTarget::CodeBuddyCn
-            | HarnessTarget::CodeBuddy => false,
+            | HarnessTarget::CodeBuddyCn => false,
         };
         if is_cli {
             cli = true;
@@ -594,7 +588,7 @@ mod tests {
         paths.probe_processes = false;
 
         let detected = detect_with_paths(&paths).unwrap();
-        assert_eq!(detected.len(), 8);
+        assert_eq!(detected.len(), 5);
         let by_id = |id: &str| detected.iter().find(|d| d.id == id).unwrap().clone();
 
         let agy = by_id("antigravity");
@@ -613,15 +607,8 @@ mod tests {
         assert_eq!((grok.supports_gui, grok.supports_cli), (true, true));
         assert!(!grok.phase2);
 
-        for (id, exp) in [
-            ("workbuddy", (true, true)),
-            ("workbuddy_ai", (true, true)),
-            ("codebuddy_cn", (true, true)),
-            ("codebuddy", (true, true)),
-        ] {
-            let det = by_id(id);
-            assert_eq!((det.supports_gui, det.supports_cli), exp, "{id} modes");
-            assert!(!det.phase2);
-        }
+        let cbcn = by_id("codebuddy_cn");
+        assert_eq!((cbcn.supports_gui, cbcn.supports_cli), (true, true));
+        assert!(!cbcn.phase2);
     }
 }

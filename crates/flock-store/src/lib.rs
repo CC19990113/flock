@@ -12,16 +12,51 @@ use uuid::Uuid;
 
 const ROOM_COLUMNS: &str = "id, title, archived, created_at, updated_at";
 const DELIVERY_COLUMNS: &str = "id, message_id, room_id, from_peer, target_peer, target_session, session_strategy_json, status, attempts, last_error, debounce_until, created_at, updated_at, delivered_at, next_retry_at";
-const DEPRECATED_PEER_IDS: [&str; 4] = [
+const DEPRECATED_PEER_IDS: [&str; 9] = [
+    "workbuddy",
+    "workbuddy_ai",
     "workbuddy_cli",
     "workbuddy_ai_cli",
+    "codebuddy",
     "codebuddy_cn_cli",
     "codebuddy_cli",
+    "trae",
+    "trae_cn",
 ];
 
 fn is_deprecated_peer_id(id: &str) -> bool {
     let norm = id.trim().to_ascii_lowercase();
     DEPRECATED_PEER_IDS.contains(&norm.as_str())
+}
+
+fn is_deprecated_harness_kind_raw(kind: &str) -> bool {
+    let norm = kind.trim().to_ascii_lowercase().replace('-', "_");
+    matches!(
+        norm.as_str(),
+        "workbuddy"
+            | "work_buddy"
+            | "workbuddy_app"
+            | "workbuddy_cli"
+            | "work_buddy_cli"
+            | "wb_cli"
+            | "workbuddy_ai"
+            | "work_buddy_ai"
+            | "workbuddy_ai_app"
+            | "workbuddy_ai_cli"
+            | "work_buddy_ai_cli"
+            | "wb_ai_cli"
+            | "codebuddy"
+            | "code_buddy"
+            | "codebuddy_app"
+            | "codebuddy_cli"
+            | "code_buddy_cli"
+            | "buddy"
+            | "cbc"
+            | "trae"
+            | "trae_cn"
+            | "traecn"
+            | "trae_cn_app"
+    )
 }
 
 #[derive(Clone)]
@@ -218,7 +253,11 @@ impl FlockStore {
                             .get("id")
                             .and_then(toml::Value::as_str)
                             .is_some_and(is_deprecated_peer_id);
-                        !id_deprecated
+                        let kind_deprecated = entry
+                            .get("harness_kind")
+                            .and_then(toml::Value::as_str)
+                            .is_some_and(is_deprecated_harness_kind_raw);
+                        !id_deprecated && !kind_deprecated
                     });
                     if peers_val.len() != before_len {
                         pruned = true;
@@ -250,7 +289,7 @@ impl FlockStore {
         let conn = self.lock_conn()?;
         let deleted = conn
             .execute(
-                "DELETE FROM peers WHERE id IN ('workbuddy_cli', 'workbuddy_ai_cli', 'codebuddy_cn_cli', 'codebuddy_cli')",
+                "DELETE FROM peers WHERE id IN ('workbuddy', 'workbuddy_ai', 'workbuddy_cli', 'workbuddy_ai_cli', 'codebuddy', 'codebuddy_cn_cli', 'codebuddy_cli', 'trae', 'trae_cn')",
                 [],
             )
             .map_err(|e| FlockError::Storage(e.to_string()))?;

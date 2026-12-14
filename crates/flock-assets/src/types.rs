@@ -2,23 +2,25 @@ use flock_core::{FlockError, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const ALL_ASSET_PEERS: [&str; 9] = [
+pub const ALL_ASSET_PEERS: [&str; 6] = [
     "antigravity",
     "dsh",
     "chatgpt",
     "claude",
     "grok",
-    "workbuddy",
-    "workbuddy_ai",
     "codebuddy_cn",
-    "codebuddy",
 ];
 
-pub const OBSOLETE_ASSET_PEERS: [&str; 4] = [
+pub const OBSOLETE_ASSET_PEERS: [&str; 9] = [
+    "workbuddy",
+    "workbuddy_ai",
     "workbuddy_cli",
     "workbuddy_ai_cli",
+    "codebuddy",
     "codebuddy_cn_cli",
     "codebuddy_cli",
+    "trae",
+    "trae_cn",
 ];
 
 pub fn is_obsolete_asset_peer(peer: &str) -> bool {
@@ -660,8 +662,8 @@ mod tests {
     }
 
     #[test]
-    fn normalize_peer_set_accepts_all_9_canonical_peers_and_ignores_obsolete_cli() {
-        assert_eq!(ALL_ASSET_PEERS.len(), 9);
+    fn normalize_peer_set_accepts_all_6_canonical_peers_and_ignores_obsolete() {
+        assert_eq!(ALL_ASSET_PEERS.len(), 6);
         let input: BTreeSet<String> = [
             " Antigravity ",
             "DSH",
@@ -676,12 +678,14 @@ mod tests {
             "codebuddy_cn_cli",
             "codebuddy",
             "codebuddy_cli",
+            "trae",
+            "trae_cn",
         ]
         .into_iter()
         .map(str::to_string)
         .collect();
         let norm = normalize_peer_set(&input).unwrap();
-        assert_eq!(norm.len(), 9);
+        assert_eq!(norm.len(), 6);
         for peer in ALL_ASSET_PEERS {
             assert!(norm.contains(peer), "missing peer {peer}");
         }

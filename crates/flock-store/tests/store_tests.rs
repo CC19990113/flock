@@ -13,7 +13,7 @@ fn test_peers_sessions_rooms_fts_and_recovery() {
 
     // Default peers seeded + peers.toml written
     let peers = store.list_peers().unwrap();
-    assert_eq!(peers.len(), 9);
+    assert_eq!(peers.len(), 6);
     assert!(dir.path().join("peers.toml").exists());
 
     // Custom peer upsert & delete
@@ -423,7 +423,7 @@ retry_backoff_ms = 1000
 
     let store = FlockStore::open(dir.path()).unwrap();
     let peers = store.list_peers().unwrap();
-    assert_eq!(peers.len(), 9);
+    assert_eq!(peers.len(), 6);
 
     // Existing user-configured peer must remain intact
     let agy = store.get_peer("antigravity").unwrap().unwrap();
@@ -465,7 +465,7 @@ retry_backoff_ms = 1000
     // Re-opening must preserve both custom peer and seeded defaults
     drop(store);
     let reopened = FlockStore::open(dir.path()).unwrap();
-    assert_eq!(reopened.list_peers().unwrap().len(), 9);
+    assert_eq!(reopened.list_peers().unwrap().len(), 6);
     assert_eq!(
         reopened.get_peer("antigravity").unwrap().unwrap().display_name,
         "My Custom Antigravity"
@@ -507,13 +507,10 @@ url = "http://10.0.0.2:47200"
             "antigravity",
             "chatgpt",
             "claude",
-            "codebuddy",
             "codebuddy_cn",
             "dsh",
             "grok",
             "partner-remote",
-            "workbuddy",
-            "workbuddy_ai",
         ]
     );
 
@@ -529,7 +526,7 @@ url = "http://10.0.0.2:47200"
     // Second boot is idempotent
     drop(store);
     let reopened = FlockStore::open(dir.path()).unwrap();
-    assert_eq!(reopened.list_peers().unwrap().len(), 10);
+    assert_eq!(reopened.list_peers().unwrap().len(), 7);
 }
 
 #[test]
@@ -537,10 +534,40 @@ fn test_boot_prunes_deprecated_cli_peers_from_toml_and_sqlite() {
     let dir = tempfile::tempdir().unwrap();
     let legacy_toml = r#"
 [[peers]]
+id = "codebuddy_cn"
+display_name = "Custom CodeBuddy CN"
+harness_kind = "codebuddy_cn"
+description = "Kept bidirectional CodeBuddy CN"
+
+[[peers]]
 id = "workbuddy"
-display_name = "Custom WorkBuddy"
+display_name = "Removed WorkBuddy"
 harness_kind = "workbuddy"
-description = "Unified WorkBuddy"
+description = "Removed pull-inbox peer"
+
+[[peers]]
+id = "workbuddy_ai"
+display_name = "Removed WorkBuddy AI"
+harness_kind = "workbuddy_ai"
+description = "Removed pull-inbox peer"
+
+[[peers]]
+id = "codebuddy"
+display_name = "Removed CodeBuddy Intl"
+harness_kind = "codebuddy"
+description = "Removed pull-inbox peer"
+
+[[peers]]
+id = "trae"
+display_name = "Removed Trae"
+harness_kind = "trae"
+description = "Removed pull-inbox peer"
+
+[[peers]]
+id = "trae_cn"
+display_name = "Removed Trae CN"
+harness_kind = "trae_cn"
+description = "Removed pull-inbox peer"
 
 [[peers]]
 id = "workbuddy_cli"
@@ -569,7 +596,7 @@ description = "Deprecated CLI peer"
     let toml_path = dir.path().join("peers.toml");
     std::fs::write(&toml_path, legacy_toml).unwrap();
 
-    // Also pre-seed a deprecated row directly into SQLite peers table
+    // Opening prunes deprecated pull-inbox & *_cli peers while keeping custom bidirectional peers
     {
         let store = FlockStore::open(dir.path()).unwrap();
         let mut peer_ids: Vec<String> = store.list_peers().unwrap().into_iter().map(|p| p.id).collect();
@@ -580,23 +607,25 @@ description = "Deprecated CLI peer"
                 "antigravity",
                 "chatgpt",
                 "claude",
-                "codebuddy",
                 "codebuddy_cn",
                 "dsh",
                 "grok",
-                "workbuddy",
-                "workbuddy_ai",
             ]
         );
         assert_eq!(
-            store.get_peer("workbuddy").unwrap().unwrap().display_name,
-            "Custom WorkBuddy"
+            store.get_peer("codebuddy_cn").unwrap().unwrap().display_name,
+            "Custom CodeBuddy CN"
         );
     }
 
-    // Rewritten peers.toml must not contain deprecated *_cli peers
+    // Rewritten peers.toml must not contain deprecated peers
     let rewritten = std::fs::read_to_string(&toml_path).unwrap();
     for deprecated in [
+        "\"workbuddy\"",
+        "\"workbuddy_ai\"",
+        "\"codebuddy\"",
+        "\"trae\"",
+        "\"trae_cn\"",
         "workbuddy_cli",
         "workbuddy_ai_cli",
         "codebuddy_cn_cli",
@@ -608,7 +637,7 @@ description = "Deprecated CLI peer"
         );
     }
 
-    // Re-insert a deprecated row directly into SQLite and re-open without it in peers.toml
+    // Re-insert deprecated rows directly into SQLite and re-open without them in peers.toml
     {
         let conn = rusqlite::Connection::open(dir.path().join("flock.db")).unwrap();
         conn.execute(
@@ -617,10 +646,17 @@ description = "Deprecated CLI peer"
             [],
         )
         .unwrap();
+        conn.execute(
+            "INSERT INTO peers (id, display_name, harness_kind, capabilities_json, description, endpoint_json, permissions_json, updated_at)
+             VALUES ('workbuddy', 'WorkBuddy', '\"workbuddy\"', '[]', 'legacy', '{\"kind\":\"local\"}', '{}', 0)",
+            [],
+        )
+        .unwrap();
     }
     let reopened = FlockStore::open(dir.path()).unwrap();
-    assert_eq!(reopened.list_peers().unwrap().len(), 9);
+    assert_eq!(reopened.list_peers().unwrap().len(), 6);
     assert!(reopened.get_peer("codebuddy_cn_cli").unwrap().is_none());
+    assert!(reopened.get_peer("workbuddy").unwrap().is_none());
 }
 
 #[test]

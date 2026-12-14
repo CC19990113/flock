@@ -338,7 +338,7 @@ fn detect_all_and_doctor_in_sandbox() {
     );
 
     let initial = detect_with_paths(&paths).unwrap();
-    assert_eq!(initial.len(), 8);
+    assert_eq!(initial.len(), 5);
     assert!(initial.iter().all(|d| !d.phase2), "all harnesses must have phase2=false");
     let agy = initial.iter().find(|d| d.id == "antigravity").unwrap();
     assert!(agy.installed && !agy.applied);
@@ -348,17 +348,9 @@ fn detect_all_and_doctor_in_sandbox() {
     assert!(!claude.installed && !claude.applied && claude.supports_gui && claude.supports_cli);
     let grok = initial.iter().find(|d| d.id == "grok").unwrap();
     assert!(!grok.installed && !grok.applied && grok.supports_gui && grok.supports_cli);
-    for (id, exp_gui, exp_cli) in [
-        ("workbuddy", true, true),
-        ("workbuddy_ai", true, true),
-        ("codebuddy_cn", true, true),
-        ("codebuddy", true, true),
-    ] {
-        let d = initial.iter().find(|d| d.id == id).unwrap();
-        assert!(!d.installed && !d.applied && !d.phase2);
-        assert_eq!(d.supports_gui, exp_gui, "{id} supports_gui");
-        assert_eq!(d.supports_cli, exp_cli, "{id} supports_cli");
-    }
+    let cbcn = initial.iter().find(|d| d.id == "codebuddy_cn").unwrap();
+    assert!(!cbcn.installed && !cbcn.applied && !cbcn.phase2);
+    assert!(cbcn.supports_gui && cbcn.supports_cli);
 
     let res = apply_with_paths(&paths, HarnessTarget::All, false).unwrap();
     assert!(res.changed);
@@ -636,26 +628,10 @@ fn all_harnesses_apply_token_wiring_and_rollback() {
         repo,
     );
 
-    assert_eq!(HARNESS_REGISTRY.len(), 8);
+    assert_eq!(HARNESS_REGISTRY.len(), 5);
     assert_eq!(
         HARNESS_REGISTRY.iter().find(|d| d.id == "codebuddy_cn").unwrap().cli_binary,
         Some("buddycn")
-    );
-    assert_eq!(
-        HARNESS_REGISTRY.iter().find(|d| d.id == "codebuddy").unwrap().cli_binary,
-        Some("buddy")
-    );
-    assert_eq!(
-        HARNESS_REGISTRY.iter().find(|d| d.id == "codebuddy").unwrap().cli_binary_aliases,
-        &["buddy", "codebuddy", "cbc"]
-    );
-    assert_eq!(
-        HARNESS_REGISTRY.iter().find(|d| d.id == "workbuddy").unwrap().cli_binary,
-        Some("codebuddy")
-    );
-    assert_eq!(
-        HARNESS_REGISTRY.iter().find(|d| d.id == "workbuddy_ai").unwrap().cli_binary,
-        Some("codebuddy")
     );
 
     // Apply all detected harnesses at once
@@ -663,7 +639,7 @@ fn all_harnesses_apply_token_wiring_and_rollback() {
     assert!(res.changed);
 
     let dets = detect_with_paths(&paths).unwrap();
-    assert_eq!(dets.len(), 8);
+    assert_eq!(dets.len(), 5);
     for id in ["antigravity", "dsh_desktop"] {
         let d = dets.iter().find(|d| d.id == id).unwrap();
         assert!(d.installed, "expected {} installed", d.id);
