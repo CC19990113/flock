@@ -13,7 +13,7 @@ fn test_peers_sessions_rooms_fts_and_recovery() {
 
     // Default peers seeded + peers.toml written
     let peers = store.list_peers().unwrap();
-    assert_eq!(peers.len(), 6);
+    assert_eq!(peers.len(), 7);
     assert!(dir.path().join("peers.toml").exists());
 
     // Custom peer upsert & delete
@@ -423,7 +423,7 @@ retry_backoff_ms = 1000
 
     let store = FlockStore::open(dir.path()).unwrap();
     let peers = store.list_peers().unwrap();
-    assert_eq!(peers.len(), 6);
+    assert_eq!(peers.len(), 7);
 
     // Existing user-configured peer must remain intact
     let agy = store.get_peer("antigravity").unwrap().unwrap();
@@ -465,7 +465,15 @@ retry_backoff_ms = 1000
     // Re-opening must preserve both custom peer and seeded defaults
     drop(store);
     let reopened = FlockStore::open(dir.path()).unwrap();
-    assert_eq!(reopened.list_peers().unwrap().len(), 6);
+    assert_eq!(reopened.list_peers().unwrap().len(), 7);
+    let zcode = reopened.get_peer("zcode").unwrap().expect("expected zcode default peer");
+    assert_eq!(zcode.display_name, "ZCode");
+    assert_eq!(zcode.aliases, vec!["zc".to_string()]);
+    assert_eq!(zcode.harness_kind, HarnessKind::ZCode);
+    assert_eq!(
+        reopened.resolve_peer("zc").unwrap().map(|p| p.id),
+        Some("zcode".to_string())
+    );
     assert_eq!(
         reopened.get_peer("antigravity").unwrap().unwrap().display_name,
         "My Custom Antigravity"
@@ -511,6 +519,7 @@ url = "http://10.0.0.2:47200"
             "dsh",
             "grok",
             "partner-remote",
+            "zcode",
         ]
     );
 
@@ -526,7 +535,7 @@ url = "http://10.0.0.2:47200"
     // Second boot is idempotent
     drop(store);
     let reopened = FlockStore::open(dir.path()).unwrap();
-    assert_eq!(reopened.list_peers().unwrap().len(), 7);
+    assert_eq!(reopened.list_peers().unwrap().len(), 8);
 }
 
 #[test]
@@ -610,6 +619,7 @@ description = "Deprecated CLI peer"
                 "codebuddy_cn",
                 "dsh",
                 "grok",
+                "zcode",
             ]
         );
         assert_eq!(
@@ -654,7 +664,15 @@ description = "Deprecated CLI peer"
         .unwrap();
     }
     let reopened = FlockStore::open(dir.path()).unwrap();
-    assert_eq!(reopened.list_peers().unwrap().len(), 6);
+    assert_eq!(reopened.list_peers().unwrap().len(), 7);
+    let zcode = reopened.get_peer("zcode").unwrap().expect("expected zcode default peer");
+    assert_eq!(zcode.display_name, "ZCode");
+    assert_eq!(zcode.aliases, vec!["zc".to_string()]);
+    assert_eq!(zcode.harness_kind, HarnessKind::ZCode);
+    assert_eq!(
+        reopened.resolve_peer("zc").unwrap().map(|p| p.id),
+        Some("zcode".to_string())
+    );
     assert!(reopened.get_peer("codebuddy_cn_cli").unwrap().is_none());
     assert!(reopened.get_peer("workbuddy").unwrap().is_none());
 }

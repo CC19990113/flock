@@ -83,6 +83,17 @@ pub const HARNESS_REGISTRY: &[HarnessDescriptor] = &[
         supports_cli: true,
         integration: HarnessIntegrationKind::ExternalAdapter,
     },
+    HarnessDescriptor {
+        id: "zcode",
+        peer_id: "zcode",
+        name: "ZCode",
+        target: HarnessTarget::ZCode,
+        cli_binary: Some("zcode"),
+        cli_binary_aliases: &["zcode", "zc"],
+        supports_gui: true,
+        supports_cli: true,
+        integration: HarnessIntegrationKind::ExternalAdapter,
+    },
 ];
 
 impl HarnessDescriptor {

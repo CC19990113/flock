@@ -409,7 +409,8 @@ fn classify_running_modes(processes: &[ProcessEntry], target: HarnessTarget) -> 
             | HarnessTarget::ChatGpt
             | HarnessTarget::Claude
             | HarnessTarget::Grok
-            | HarnessTarget::CodeBuddyCn => {}
+            | HarnessTarget::CodeBuddyCn
+            | HarnessTarget::ZCode => {}
         }
 
         // macOS / Unix CLI terminal process matching.
@@ -422,7 +423,8 @@ fn classify_running_modes(processes: &[ProcessEntry], target: HarnessTarget) -> 
             | HarnessTarget::ChatGpt
             | HarnessTarget::Claude
             | HarnessTarget::Grok
-            | HarnessTarget::CodeBuddyCn => false,
+            | HarnessTarget::CodeBuddyCn
+            | HarnessTarget::ZCode => false,
         };
         if is_cli {
             cli = true;
@@ -588,7 +590,7 @@ mod tests {
         paths.probe_processes = false;
 
         let detected = detect_with_paths(&paths).unwrap();
-        assert_eq!(detected.len(), 5);
+        assert_eq!(detected.len(), 6);
         let by_id = |id: &str| detected.iter().find(|d| d.id == id).unwrap().clone();
 
         let agy = by_id("antigravity");
@@ -610,5 +612,9 @@ mod tests {
         let cbcn = by_id("codebuddy_cn");
         assert_eq!((cbcn.supports_gui, cbcn.supports_cli), (true, true));
         assert!(!cbcn.phase2);
+
+        let zcode = by_id("zcode");
+        assert_eq!((zcode.supports_gui, zcode.supports_cli), (true, true));
+        assert!(!zcode.phase2);
     }
 }

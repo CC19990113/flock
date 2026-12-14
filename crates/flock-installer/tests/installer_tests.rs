@@ -338,7 +338,7 @@ fn detect_all_and_doctor_in_sandbox() {
     );
 
     let initial = detect_with_paths(&paths).unwrap();
-    assert_eq!(initial.len(), 5);
+    assert_eq!(initial.len(), 6);
     assert!(initial.iter().all(|d| !d.phase2), "all harnesses must have phase2=false");
     let agy = initial.iter().find(|d| d.id == "antigravity").unwrap();
     assert!(agy.installed && !agy.applied);
@@ -351,6 +351,9 @@ fn detect_all_and_doctor_in_sandbox() {
     let cbcn = initial.iter().find(|d| d.id == "codebuddy_cn").unwrap();
     assert!(!cbcn.installed && !cbcn.applied && !cbcn.phase2);
     assert!(cbcn.supports_gui && cbcn.supports_cli);
+    let zcode = initial.iter().find(|d| d.id == "zcode").unwrap();
+    assert!(!zcode.installed && !zcode.applied && !zcode.phase2);
+    assert!(zcode.supports_gui && zcode.supports_cli);
 
     let res = apply_with_paths(&paths, HarnessTarget::All, false).unwrap();
     assert!(res.changed);
@@ -628,10 +631,14 @@ fn all_harnesses_apply_token_wiring_and_rollback() {
         repo,
     );
 
-    assert_eq!(HARNESS_REGISTRY.len(), 5);
+    assert_eq!(HARNESS_REGISTRY.len(), 6);
     assert_eq!(
         HARNESS_REGISTRY.iter().find(|d| d.id == "codebuddy_cn").unwrap().cli_binary,
         Some("buddycn")
+    );
+    assert_eq!(
+        HARNESS_REGISTRY.iter().find(|d| d.id == "zcode").unwrap().cli_binary,
+        Some("zcode")
     );
 
     // Apply all detected harnesses at once
@@ -639,7 +646,7 @@ fn all_harnesses_apply_token_wiring_and_rollback() {
     assert!(res.changed);
 
     let dets = detect_with_paths(&paths).unwrap();
-    assert_eq!(dets.len(), 5);
+    assert_eq!(dets.len(), 6);
     for id in ["antigravity", "dsh_desktop"] {
         let d = dets.iter().find(|d| d.id == id).unwrap();
         assert!(d.installed, "expected {} installed", d.id);

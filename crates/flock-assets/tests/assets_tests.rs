@@ -1,3 +1,4 @@
+use flock_assets::paths::McpConfigFormat;
 use flock_assets::{
     AdoptMcpRequest, AdoptSkillRequest, AssetPaths, HarnessAssetProvider, ManagedMcpServer,
     McpScanTarget, McpTransport, RollbackMcpRequest, RollbackSkillRequest, SkillScanTarget,
@@ -1383,35 +1384,36 @@ fn peer_validation_enforces_supported_asset_peers_strictly() {
     )
     .unwrap();
 
-    // Supported peers succeed (all 6 canonical peers)
-    let all_6 = [
+    // Supported peers succeed (all 7 canonical peers)
+    let all_7 = [
         "antigravity",
         "dsh",
         "chatgpt",
         "claude",
         "grok",
         "codebuddy_cn",
+        "zcode",
     ];
     let updated_mcp = set_mcp_peers(
         &sb.paths,
         "demo-mcp",
-        all_6.iter().map(|s| s.to_string()).collect(),
+        all_7.iter().map(|s| s.to_string()).collect(),
     )
     .unwrap();
     assert_eq!(
         updated_mcp.enabled_peers,
-        all_6.iter().map(|s| s.to_string()).collect()
+        all_7.iter().map(|s| s.to_string()).collect()
     );
 
     let updated_skill = set_skill_peers(
         &sb.paths,
         "demo-skill",
-        all_6.iter().map(|s| s.to_string()).collect(),
+        all_7.iter().map(|s| s.to_string()).collect(),
     )
     .unwrap();
     assert_eq!(
         updated_skill.enabled_peers,
-        all_6.iter().map(|s| s.to_string()).collect()
+        all_7.iter().map(|s| s.to_string()).collect()
     );
 
     // Obsolete peers are ignored cleanly without failing validation
@@ -2041,5 +2043,116 @@ fn buddy_providers_suppress_external_probes_and_dedup_canonical_paths() {
     assert_eq!(
         loaded_skill.skills["legacy-skill"].enabled_peers,
         ["codebuddy_cn".to_string()].into_iter().collect()
+    );
+}
+
+struct MockZCodeMcpProvider;
+
+impl HarnessAssetProvider for MockZCodeMcpProvider {
+    fn peer_id(&self) -> &'static str {
+        "zcode"
+    }
+
+    fn mcp_targets(&self, paths: &AssetPaths) -> Vec<McpScanTarget> {
+        vec![McpScanTarget {
+            harness: "zcode".to_string(),
+            config_path: paths.installer.home_dir.join(".zcode/cli/config.json"),
+            format: McpConfigFormat::JsonMcpServers,
+            root_key: "mcp.servers".to_string(),
+            takeover_supported: true,
+            source_note: None,
+        }]
+    }
+
+    fn skill_targets(&self, paths: &AssetPaths) -> Vec<SkillScanTarget> {
+        vec![SkillScanTarget {
+            harness: "zcode".to_string(),
+            skills_dir: paths.installer.home_dir.join(".zcode/skills"),
+            takeover_supported: true,
+            source_note: None,
+        }]
+    }
+
+    fn canonical_skill_dir(&self, paths: &AssetPaths) -> Option<PathBuf> {
+        Some(paths.installer.home_dir.join(".zcode/skills"))
+    }
+}
+
+#[test]
+fn test_dotted_nested_mcp_root_key_scan_adopt_and_rollback() {
+    let sb = Sandbox::new();
+    let paths = sb
+        .paths
+        .clone()
+        .with_provider(Arc::new(MockZCodeMcpProvider));
+    let zcode_cfg = paths.installer.home_dir.join(".zcode/cli/config.json");
+    fs::create_dir_all(zcode_cfg.parent().unwrap()).unwrap();
+    fs::write(
+        &zcode_cfg,
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "theme": "dark",
+            "mcp": {
+                "servers": {
+                    "custom-doc": {
+                        "type": "stdio",
+                        "command": "npx",
+                        "args": ["-y", "custom-doc-mcp"],
+                        "enabled": true
+                    }
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let groups = scan_unmanaged_mcps(&paths).unwrap();
+    let doc_group = groups
+        .iter()
+        .find(|g| g.id == "custom-doc")
+        .expect("custom-doc should be discovered under nested mcp.servers");
+    assert_eq!(doc_group.instances.len(), 1);
+    assert_eq!(doc_group.instances[0].harness, "zcode");
+
+    let adopt_res = adopt_mcp(
+        &paths,
+        AdoptMcpRequest {
+            server_id: "custom-doc".to_string(),
+            source_harness: "zcode".to_string(),
+            source_config_path: None,
+            enabled_peers: ["zcode".to_string()].into_iter().collect(),
+            take_over_harnesses: Vec::new(),
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    assert!(!adopt_res.actions.is_empty());
+
+    let after_adopt: serde_json::Value =
+        serde_json::from_slice(&fs::read(&zcode_cfg).unwrap()).unwrap();
+    assert_eq!(after_adopt["theme"], "dark");
+    assert!(
+        after_adopt["mcp"]["servers"].get("custom-doc").is_none(),
+        "custom-doc should be removed from nested mcp.servers after adopt"
+    );
+
+    let rollback_res = rollback_mcp(
+        &paths,
+        RollbackMcpRequest {
+            server_id: Some("custom-doc".to_string()),
+            harness: Some("zcode".to_string()),
+            source_config_path: None,
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    assert!(!rollback_res.actions.is_empty());
+
+    let after_rollback: serde_json::Value =
+        serde_json::from_slice(&fs::read(&zcode_cfg).unwrap()).unwrap();
+    assert_eq!(after_rollback["theme"], "dark");
+    assert_eq!(
+        after_rollback["mcp"]["servers"]["custom-doc"]["command"],
+        "npx"
     );
 }

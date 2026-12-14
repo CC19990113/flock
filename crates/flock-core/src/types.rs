@@ -96,6 +96,17 @@ pub enum HarnessKind {
         alias = "buddy-cn"
     )]
     CodeBuddyCn,
+    #[serde(
+        rename = "zcode",
+        alias = "ZCode",
+        alias = "Zcode",
+        alias = "z-code",
+        alias = "z_code",
+        alias = "zcode_cli",
+        alias = "zcode-cli",
+        alias = "zc"
+    )]
+    ZCode,
     #[serde(alias = "Remote")]
     Remote,
 }
@@ -109,6 +120,7 @@ impl fmt::Display for HarnessKind {
             Self::Claude => "claude",
             Self::Grok => "grok",
             Self::CodeBuddyCn => "codebuddy_cn",
+            Self::ZCode => "zcode",
             Self::Remote => "remote",
         };
         f.write_str(s)
@@ -406,6 +418,22 @@ pub fn default_peers() -> Vec<PeerProfile> {
                 "sessions".to_string(),
             ],
             description: "CodeBuddy CN (Desktop IDE & buddycn CLI) agent peer".to_string(),
+            endpoint: PeerEndpoint::Local,
+            permissions: PeerPermissions::default(),
+        },
+        PeerProfile {
+            id: "zcode".to_string(),
+            display_name: "ZCode".to_string(),
+            aliases: vec!["zc".to_string()],
+            harness_kind: HarnessKind::ZCode,
+            capabilities: vec![
+                "coding".to_string(),
+                "ide".to_string(),
+                "terminal".to_string(),
+                "workspace".to_string(),
+                "sessions".to_string(),
+            ],
+            description: "ZCode (ZCode.app & built-in zcode CLI) agent peer".to_string(),
             endpoint: PeerEndpoint::Local,
             permissions: PeerPermissions::default(),
         },
@@ -766,6 +794,17 @@ pub enum HarnessTarget {
         alias = "buddy-cn"
     )]
     CodeBuddyCn,
+    #[serde(
+        rename = "zcode",
+        alias = "ZCode",
+        alias = "Zcode",
+        alias = "z-code",
+        alias = "z_code",
+        alias = "zcode_cli",
+        alias = "zcode-cli",
+        alias = "zc"
+    )]
+    ZCode,
 }
 
 impl fmt::Display for HarnessTarget {
@@ -778,6 +817,7 @@ impl fmt::Display for HarnessTarget {
             Self::Claude => f.write_str("claude"),
             Self::Grok => f.write_str("grok"),
             Self::CodeBuddyCn => f.write_str("codebuddy_cn"),
+            Self::ZCode => f.write_str("zcode"),
         }
     }
 }
@@ -1094,6 +1134,21 @@ elicitation_policy = "deny_all"
                 HarnessKind::CodeBuddyCn,
                 "codebuddy_cn",
             ),
+            (
+                &[
+                    "\"zcode\"",
+                    "\"ZCode\"",
+                    "\"Zcode\"",
+                    "\"z-code\"",
+                    "\"z_code\"",
+                    "\"zcode_cli\"",
+                    "\"zcode-cli\"",
+                    "\"zc\"",
+                ],
+                HarnessTarget::ZCode,
+                HarnessKind::ZCode,
+                "zcode",
+            ),
         ];
         for (aliases, expected_target, expected_kind, canonical) in buddy_cases {
             for alias in *aliases {
@@ -1121,7 +1176,7 @@ elicitation_policy = "deny_all"
         }
 
         let peers = default_peers();
-        assert_eq!(peers.len(), 6);
+        assert_eq!(peers.len(), 7);
         assert_eq!(
             peers.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
             vec![
@@ -1131,6 +1186,7 @@ elicitation_policy = "deny_all"
                 "claude",
                 "grok",
                 "codebuddy_cn",
+                "zcode",
             ]
         );
         let chatgpt = peers.iter().find(|p| p.id == "chatgpt").unwrap();
@@ -1156,6 +1212,15 @@ elicitation_policy = "deny_all"
         assert_eq!(cbcn.permissions.dispatch_preference, DispatchPreference::AppFirst);
         assert_eq!(
             cbcn.capabilities,
+            vec!["coding", "ide", "terminal", "workspace", "sessions"]
+        );
+        let zcode = peers.iter().find(|p| p.id == "zcode").unwrap();
+        assert_eq!(zcode.display_name, "ZCode");
+        assert_eq!(zcode.aliases, vec!["zc".to_string()]);
+        assert_eq!(zcode.harness_kind, HarnessKind::ZCode);
+        assert_eq!(zcode.permissions.dispatch_preference, DispatchPreference::AppFirst);
+        assert_eq!(
+            zcode.capabilities,
             vec!["coding", "ide", "terminal", "workspace", "sessions"]
         );
     }

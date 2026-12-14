@@ -224,6 +224,17 @@ pub fn codebuddy_cn_home() -> PathBuf {
     user_home_dir().join(".codebuddycn")
 }
 
+/// Returns `$ZCODE_HOME`, `$ZCODE_DATA_BASE_DIR/.zcode`, or `~/.zcode`.
+pub fn zcode_home() -> PathBuf {
+    if let Some(val) = std::env::var_os("ZCODE_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(val);
+    }
+    if let Some(base) = std::env::var_os("ZCODE_DATA_BASE_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(base).join(".zcode");
+    }
+    user_home_dir().join(".zcode")
+}
+
 /// Returns `~/.claude.json` (Claude Code CLI user config file).
 pub fn claude_json_path() -> PathBuf {
     user_home_dir().join(".claude.json")
@@ -815,6 +826,75 @@ fn is_codebuddy_forbidden_write_path_impl(
     false
 }
 
+fn is_zcode_forbidden_write_path_impl(
+    candidate_lex: &str,
+    candidate_canon: &str,
+    home_dir: &Path,
+    zcode_home_dir: &Path,
+    case_insensitive: bool,
+) -> bool {
+    let zcode_roots = [home_dir.join(".zcode"), zcode_home_dir.to_path_buf()];
+    for root in &zcode_roots {
+        let v2_dir = root.join("v2");
+        for file_name in [
+            "credentials.json",
+            "provider_config.json",
+            "setting.json",
+            "credential-source",
+            "credential-secret",
+            "onboarding-record.json",
+            "bot-config.v3.json",
+            "bot-state.v3.json",
+            "telemetry-state.json",
+            "tasks-index.sqlite",
+            "tasks-index.sqlite-wal",
+            "tasks-index.sqlite-shm",
+            "tasks-index.sqlite-journal",
+        ] {
+            if candidate_matches_exact(
+                candidate_lex,
+                candidate_canon,
+                &v2_dir.join(file_name),
+                case_insensitive,
+            ) {
+                return true;
+            }
+        }
+        for sub_dir in [v2_dir.join("certs"), root.join("cli").join("db")] {
+            if candidate_is_at_or_under_dir(candidate_lex, candidate_canon, &sub_dir, case_insensitive)
+            {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+/// Hard Zero-Interference Redline write-path check for ZCode sensitive credentials, provider
+/// configs, desktop settings, certificates, and SQLite databases against explicit roots.
+pub fn is_zcode_forbidden_write_path_with_roots(
+    path: &Path,
+    home_dir: &Path,
+    zcode_home_dir: &Path,
+) -> bool {
+    let case_insensitive = cfg!(any(windows, target_os = "macos"));
+    let candidate_lex = normalized_cmp_key(path, case_insensitive);
+    let candidate_canon = normalized_cmp_key(&canonicalize_best_effort(path), case_insensitive);
+    if path_touches_macos_app_bundle(&candidate_lex)
+        || path_touches_macos_app_bundle(&candidate_canon)
+    {
+        return true;
+    }
+    is_zcode_forbidden_write_path_impl(
+        &candidate_lex,
+        &candidate_canon,
+        home_dir,
+        zcode_home_dir,
+        case_insensitive,
+    )
+}
+
 /// Hard Zero-Interference Redline write-path check for CodeBuddy / CodeBuddy CN sensitive files
 /// against explicit `(home_dir, codebuddy_home_dir, codebuddy_cn_home_dir)` roots.
 pub fn is_codebuddy_forbidden_write_path_with_roots(
@@ -933,6 +1013,17 @@ fn is_forbidden_write_path_impl(
         return true;
     }
 
+    // 7. ZCode credentials, provider/desktop settings, certs, and session/task SQLite DBs
+    if is_zcode_forbidden_write_path_impl(
+        &candidate_lex,
+        &candidate_canon,
+        home_dir,
+        &home_dir.join(".zcode"),
+        case_insensitive,
+    ) {
+        return true;
+    }
+
     false
 }
 
@@ -985,13 +1076,22 @@ pub fn is_forbidden_write_path(path: &Path) -> bool {
         return true;
     }
     let ext_data_dir = codebuddy_extension_data_dir();
-    is_codebuddy_forbidden_write_path_impl(
+    if is_codebuddy_forbidden_write_path_impl(
         &candidate_lex,
         &candidate_canon,
         &home,
         &codebuddy_home(),
         &codebuddy_cn_home(),
         Some(&ext_data_dir),
+        case_insensitive,
+    ) {
+        return true;
+    }
+    is_zcode_forbidden_write_path_impl(
+        &candidate_lex,
+        &candidate_canon,
+        &home,
+        &zcode_home(),
         case_insensitive,
     )
 }
@@ -1778,6 +1878,46 @@ mod tests {
             &home,
             &custom_cb,
             &custom_cb_cn,
+        ));
+
+        // 7. ZCode sensitive files and allowed siblings
+        let custom_zcode = tmp.path().join("custom-zcode");
+        for root in [home.join(".zcode"), custom_zcode.clone()] {
+            let v2 = root.join("v2");
+            for p in [
+                v2.join("credentials.json"),
+                v2.join("provider_config.json"),
+                v2.join("setting.json"),
+                v2.join("credential-source"),
+                v2.join("credential-secret"),
+                v2.join("tasks-index.sqlite"),
+                v2.join("tasks-index.sqlite-wal"),
+                v2.join("certs").join("zcode-network-ca.key"),
+                root.join("cli").join("db").join("db.sqlite"),
+                root.join("cli").join("db").join("db.sqlite-wal"),
+            ] {
+                assert!(
+                    is_zcode_forbidden_write_path_with_roots(&p, &home, &custom_zcode),
+                    "expected {} to be forbidden",
+                    p.display()
+                );
+            }
+            for allowed in [
+                root.join("cli").join("config.json"),
+                root.join("skills").join("demo").join("SKILL.md"),
+            ] {
+                assert!(
+                    !is_zcode_forbidden_write_path_with_roots(&allowed, &home, &custom_zcode),
+                    "expected {} to be allowed",
+                    allowed.display()
+                );
+            }
+        }
+        assert!(is_forbidden_write_path_with_roots(
+            Path::new("/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs"),
+            &home,
+            &custom_gemini,
+            &custom_dsh,
         ));
     }
 }

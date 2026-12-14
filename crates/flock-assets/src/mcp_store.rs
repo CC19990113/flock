@@ -16,7 +16,7 @@ use flock_installer::guard::{
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::Value as JsonValue;
+use serde_json::{Map as JsonMap, Value as JsonValue};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -389,6 +389,25 @@ fn is_magpie_hub_stub(transport: &McpTransport) -> bool {
     is_local && lower.contains("/mcp/magpie/hub/")
 }
 
+fn split_root_key_segments(root_key: &str) -> Vec<&str> {
+    root_key
+        .split('.')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn json_object_at_key_path<'a>(
+    val: &'a JsonValue,
+    path: &[&str],
+) -> Option<&'a JsonMap<String, JsonValue>> {
+    let mut cur = val;
+    for seg in path {
+        cur = cur.as_object()?.get(*seg)?;
+    }
+    cur.as_object()
+}
+
 fn scan_target_entries_from_bytes(
     paths: &AssetPaths,
     target: &McpScanTarget,
@@ -404,11 +423,8 @@ fn scan_target_entries_from_bytes(
             let Ok(val) = serde_json::from_slice::<JsonValue>(bytes) else {
                 return out;
             };
-            let Some(servers) = val
-                .as_object()
-                .and_then(|o| o.get(&target.root_key))
-                .and_then(JsonValue::as_object)
-            else {
+            let root_segments = split_root_key_segments(&target.root_key);
+            let Some(servers) = json_object_at_key_path(&val, &root_segments) else {
                 return out;
             };
             for (id, entry) in servers {
@@ -794,10 +810,8 @@ fn read_raw_mcp_from_bytes(
             let Ok(val) = serde_json::from_slice::<JsonValue>(orig_bytes) else {
                 return Ok(None);
             };
-            let Some(entry) = val
-                .as_object()
-                .and_then(|o| o.get(&target.root_key))
-                .and_then(JsonValue::as_object)
+            let root_segments = split_root_key_segments(&target.root_key);
+            let Some(entry) = json_object_at_key_path(&val, &root_segments)
                 .and_then(|m| m.get(server_id))
             else {
                 return Ok(None);
@@ -805,8 +819,9 @@ fn read_raw_mcp_from_bytes(
             let Some(transport) = parse_json_mcp_entry(entry, target.format) else {
                 return Ok(None);
             };
-            let key_path = vec![target.root_key.clone(), server_id.to_string()];
-            let key_refs = [target.root_key.as_str(), server_id];
+            let mut key_refs = root_segments;
+            key_refs.push(server_id);
+            let key_path: Vec<String> = key_refs.iter().map(|s| (*s).to_string()).collect();
             let (unpatched, _) = build_unpatched_json_bytes(orig_bytes, &key_refs, false)?;
             Ok(Some((
                 transport,
