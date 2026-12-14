@@ -46,6 +46,7 @@ const SOURCE_COLOR: Record<string, string> = {
   cursor: "var(--teal)",
   codebuddy: "var(--teal)",
   codebuddy_cn: "var(--teal)",
+  zcode: "var(--purple)",
   flock_rooms: "var(--text-secondary)",
 };
 
@@ -61,17 +62,19 @@ const SOURCE_SHORT: Record<string, string> = {
   cursor: "Grok Build",
   codebuddy: "CodeBuddy CN",
   codebuddy_cn: "CodeBuddy CN",
+  zcode: "ZCode",
   flock_rooms: "Rooms",
 };
 
 const ORBIT_COORDS: Array<{ x: number; y: number }> = [
   { x: 260, y: 24 },
-  { x: 112, y: 56 },
-  { x: 408, y: 56 },
-  { x: 76, y: 132 },
-  { x: 444, y: 132 },
-  { x: 162, y: 210 },
-  { x: 358, y: 210 },
+  { x: 132, y: 46 },
+  { x: 388, y: 46 },
+  { x: 76, y: 124 },
+  { x: 444, y: 124 },
+  { x: 132, y: 202 },
+  { x: 388, y: 202 },
+  { x: 260, y: 224 },
 ];
 
 interface FeedEntry {

@@ -750,7 +750,7 @@ const EN_MESSAGES: Messages = {
     savingBtn: "Saving...",
     savedFeedback: "Saved profile for @{id}.",
     peerIdLabel: "Peer ID",
-    peerIdPlaceholder: "e.g. antigravity, dsh, chatgpt, claude, grok, codebuddy_cn, or remote-worker",
+    peerIdPlaceholder: "e.g. antigravity, dsh, chatgpt, claude, grok, codebuddy_cn, zcode, or remote-worker",
     harnessKindLabel: "Harness Type",
     displayNameLabel: "Display Name",
     displayNamePlaceholder: "Human-readable name",
@@ -829,6 +829,8 @@ const EN_MESSAGES: Messages = {
         "Grok Build (Cursor) MCP configuration updated (~/.cursor/mcp.json). Start a new `agent` CLI session or restart Grok Build (Cursor) to load the Flock MCP server.",
       codebuddy_cn:
         "CodeBuddy CN MCP configuration updated (~/.codebuddy/mcp.json). Start a new `buddycn --cli` session or restart CodeBuddy CN.app to load the Flock MCP server.",
+      zcode:
+        "ZCode MCP configuration updated (~/.zcode/cli/config.json -> mcp.servers.flock). Start a new `zcode` session or restart ZCode.app to load the Flock MCP server.",
     },
     allTargetsLabel: "All Harnesses",
     labels: {
@@ -838,6 +840,7 @@ const EN_MESSAGES: Messages = {
       claude: "Claude",
       grok: "Grok Build (Cursor)",
       codebuddy_cn: "CodeBuddy CN",
+      zcode: "ZCode",
       remote: "Remote Peer",
     },
     shortLabels: {
@@ -847,6 +850,7 @@ const EN_MESSAGES: Messages = {
       claude: "Claude",
       grok: "Grok Build",
       codebuddy_cn: "CodeBuddy CN",
+      zcode: "ZCode",
       remote: "Remote",
     },
     dismiss: "Dismiss",
@@ -929,6 +933,7 @@ const EN_MESSAGES: Messages = {
       claude: "Claude",
       grok: "Grok Build",
       codebuddy: "CodeBuddy CN",
+      zcode: "ZCode",
       flock_rooms: "Flock Rooms",
     },
     workspacePlaceholder: "Filter workspace path...",
@@ -941,7 +946,7 @@ const EN_MESSAGES: Messages = {
     truncatedNote: "Showing top matches",
     emptyPromptTitle: "Search across all your AI harness histories",
     emptyPromptDesc:
-      "Find past discussions, tool calls, and decisions across DSH, Antigravity, ChatGPT, Claude, Grok Build, CodeBuddy CN, and Flock Rooms.",
+      "Find past discussions, tool calls, and decisions across DSH, Antigravity, ChatGPT, Claude, Grok Build, CodeBuddy CN, ZCode, and Flock Rooms.",
     noResults: "No matching entries found for \"{query}\".",
     untitledSession: "Untitled session",
     setupSourcesBtn: "Setup & Sync Sources",
@@ -1519,7 +1524,7 @@ const ZH_MESSAGES: Messages = {
     savingBtn: "保存中...",
     savedFeedback: "已保存 @{id} 的通信配置。",
     peerIdLabel: "Peer ID",
-    peerIdPlaceholder: "例如 antigravity、dsh、chatgpt、claude、grok、codebuddy_cn 或 remote-worker",
+    peerIdPlaceholder: "例如 antigravity、dsh、chatgpt、claude、grok、codebuddy_cn、zcode 或 remote-worker",
     harnessKindLabel: "Harness 类型",
     displayNameLabel: "显示名称",
     displayNamePlaceholder: "便于识别的名称",
@@ -1598,6 +1603,8 @@ const ZH_MESSAGES: Messages = {
         "Grok Build (Cursor) MCP 配置已更新（~/.cursor/mcp.json）。请启动新的 `agent` CLI 会话或重启 Grok Build (Cursor) 以加载 Flock MCP 服务。",
       codebuddy_cn:
         "CodeBuddy CN MCP 配置已更新（~/.codebuddy/mcp.json）。请启动新的 `buddycn --cli` 会话或重启 CodeBuddy CN.app 以加载 Flock MCP 服务。",
+      zcode:
+        "ZCode MCP 配置已更新（~/.zcode/cli/config.json -> mcp.servers.flock）。请启动新的 `zcode` 会话或重启 ZCode.app 以加载 Flock MCP 服务。",
     },
     allTargetsLabel: "全部 Harness",
     labels: {
@@ -1607,6 +1614,7 @@ const ZH_MESSAGES: Messages = {
       claude: "Claude",
       grok: "Grok Build (Cursor)",
       codebuddy_cn: "CodeBuddy CN",
+      zcode: "ZCode",
       remote: "远程节点",
     },
     shortLabels: {
@@ -1616,6 +1624,7 @@ const ZH_MESSAGES: Messages = {
       claude: "Claude",
       grok: "Grok Build",
       codebuddy_cn: "CodeBuddy CN",
+      zcode: "ZCode",
       remote: "远程",
     },
     dismiss: "知道了",
@@ -1697,6 +1706,7 @@ const ZH_MESSAGES: Messages = {
       claude: "Claude",
       grok: "Grok Build",
       codebuddy: "CodeBuddy CN",
+      zcode: "ZCode",
       flock_rooms: "Flock 房间",
     },
     workspacePlaceholder: "按工作区路径过滤...",
@@ -1709,7 +1719,7 @@ const ZH_MESSAGES: Messages = {
     truncatedNote: "仅显示前排匹配结果",
     emptyPromptTitle: "统一检索跨端 AI 协作历史",
     emptyPromptDesc:
-      "在 DSH、Antigravity、ChatGPT、Claude、Grok Build、CodeBuddy CN 与 Flock 房间历史中检索过往讨论、工具调用与决策。",
+      "在 DSH、Antigravity、ChatGPT、Claude、Grok Build、CodeBuddy CN、ZCode 与 Flock 房间历史中检索过往讨论、工具调用与决策。",
     noResults: "未找到与「{query}」匹配的记录。",
     untitledSession: "未命名会话",
     setupSourcesBtn: "配置同步源",

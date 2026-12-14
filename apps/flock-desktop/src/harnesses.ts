@@ -61,6 +61,13 @@ const HARNESS_META: Record<HarnessKind, HarnessVisualMeta> = {
     tone: "teal",
     colorVar: "var(--teal)",
   },
+  zcode: {
+    kind: "zcode",
+    target: "zcode",
+    defaultPeerId: "zcode",
+    tone: "purple",
+    colorVar: "var(--purple)",
+  },
   remote: {
     kind: "remote",
     target: "all",
@@ -77,6 +84,7 @@ export const LOCAL_HARNESS_KINDS: HarnessKind[] = [
   "claude",
   "grok",
   "codebuddy_cn",
+  "zcode",
 ];
 
 /**
@@ -124,6 +132,15 @@ export function normalizeHarnessKind(raw?: string | null): HarnessKind {
     norm.includes("codebuddy")
   ) {
     return "codebuddy_cn";
+  }
+  if (
+    norm === "zcode" ||
+    norm === "zc" ||
+    norm === "z_code" ||
+    norm === "zcode_cli" ||
+    norm.includes("zcode")
+  ) {
+    return "zcode";
   }
   return "remote";
 }

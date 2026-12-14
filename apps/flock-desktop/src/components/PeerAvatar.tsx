@@ -18,6 +18,7 @@ const HARNESS_MONOGRAM: Record<HarnessKind, string> = {
   claude: "CL",
   grok: "GB",
   codebuddy_cn: "CN",
+  zcode: "ZC",
   remote: "RM",
 };
 

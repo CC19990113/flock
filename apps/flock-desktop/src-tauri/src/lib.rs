@@ -336,6 +336,7 @@ fn resolve_macos_app_icon(flock_home: &std::path::Path, key: &str) -> Option<Str
         | "cursor-agent" => &["Grok Build.app", "Cursor.app"],
         "codebuddy_cn" | "codebuddy-cn" | "codebuddy_cn_cli" | "codebuddy-cn-cli"
         | "buddycn" => &["CodeBuddy CN.app"],
+        "zcode" | "zc" | "z-code" | "z_code" | "zcode_cli" | "zcode-cli" => &["ZCode.app"],
         _ => &[],
     };
 
@@ -619,6 +620,17 @@ function Resolve-Source([string]$key) {
         if ($p -and (Test-Path -LiteralPath $p -PathType Leaf)) { return @{ Path = $p; Index = 0 } }
       }
     }
+    '^zcode$|^zc$|^z-code$|^z_code$|^zcode_cli$|^zcode-cli$' {
+      $reg = Find-RegIcon 'ZCode' @('ZCode.exe')
+      if ($reg) { return $reg }
+      foreach ($p in @(
+        "$env:LOCALAPPDATA\Programs\ZCode\ZCode.exe",
+        "$env:LOCALAPPDATA\ZCode\ZCode.exe",
+        "$env:ProgramFiles\ZCode\ZCode.exe"
+      )) {
+        if ($p -and (Test-Path -LiteralPath $p -PathType Leaf)) { return @{ Path = $p; Index = 0 } }
+      }
+    }
   }
   return $null
 }
@@ -710,6 +722,7 @@ async fn get_peer_avatars() -> std::collections::HashMap<String, String> {
             "claude",
             "grok",
             "codebuddy_cn",
+            "zcode",
             "human",
         ] {
             if let Some(url) = resolve_custom_avatar(&home, key) {
@@ -799,6 +812,7 @@ fn normalize_open_kind(raw: &str) -> &str {
         "codebuddy_cn" | "codebuddy-cn" | "codebuddy_cn_cli" | "codebuddy-cn-cli" | "buddycn" => {
             "codebuddy_cn"
         }
+        "zcode" | "zc" | "z-code" | "z_code" | "zcode_cli" | "zcode-cli" => "zcode",
         _ => "",
     }
 }
@@ -867,6 +881,46 @@ fn build_cli_resume_command_with_bin_and_home(
             match sid {
                 Some(id) => format!("{bin} --cli -- -r {}", shell_single_quote(id)),
                 None => format!("{bin} --cli"),
+            }
+        }
+        "zcode" => {
+            if let Some((bin_path, cjs_path)) =
+                cli_bin.and_then(|p| resolve_bundled_zcode_cjs_for_exe(p).map(|cjs| (p, cjs)))
+            {
+                let mut parts = vec![
+                    "ELECTRON_RUN_AS_NODE=1".to_string(),
+                    shell_single_quote(&bin_path.to_string_lossy()),
+                    shell_single_quote(&cjs_path.to_string_lossy()),
+                ];
+                if let Some(dir) = workspace_path
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .filter(|s| std::path::Path::new(s).is_dir())
+                {
+                    parts.push("--cwd".to_string());
+                    parts.push(shell_single_quote(dir));
+                }
+                if let Some(id) = sid {
+                    parts.push("--resume".to_string());
+                    parts.push(shell_single_quote(id));
+                }
+                parts.join(" ")
+            } else {
+                let bin = bin_cmd("zcode");
+                let mut parts = vec![bin];
+                if let Some(dir) = workspace_path
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .filter(|s| std::path::Path::new(s).is_dir())
+                {
+                    parts.push("--cwd".to_string());
+                    parts.push(shell_single_quote(dir));
+                }
+                if let Some(id) = sid {
+                    parts.push("--resume".to_string());
+                    parts.push(shell_single_quote(id));
+                }
+                parts.join(" ")
             }
         }
         _ => return None,
@@ -1076,6 +1130,15 @@ fn windows_app_exe_candidates(
                 candidates.push(pf.join("CodeBuddy CN").join("CodeBuddy CN.exe"));
             }
         }
+        "zcode" => {
+            if let Some(la) = local_appdata {
+                candidates.push(la.join("Programs").join("ZCode").join("ZCode.exe"));
+                candidates.push(la.join("ZCode").join("ZCode.exe"));
+            }
+            if let Some(pf) = program_files {
+                candidates.push(pf.join("ZCode").join("ZCode.exe"));
+            }
+        }
         _ => {}
     }
     candidates
@@ -1125,6 +1188,7 @@ fn cli_binary_search_dirs(
         if let Some(h) = home {
             dirs.push(h.join(".local").join("bin"));
             dirs.push(h.join(".codebuddy").join("bin"));
+            dirs.push(h.join(".zcode").join("bin"));
             dirs.push(h.join(".cursor").join("bin"));
             dirs.push(h.join(".antigravity").join("antigravity").join("bin"));
             dirs.push(h.join(".claude").join("local"));
@@ -1156,6 +1220,7 @@ fn cli_binary_search_dirs(
         if let Some(h) = home {
             dirs.push(h.join(".local").join("bin"));
             dirs.push(h.join(".codebuddy").join("bin"));
+            dirs.push(h.join(".zcode").join("bin"));
             dirs.push(h.join(".cursor").join("bin"));
             dirs.push(h.join(".antigravity").join("antigravity").join("bin"));
             dirs.push(h.join(".claude").join("local"));
@@ -1234,6 +1299,51 @@ fn find_cli_binary(bin_name: &str) -> Option<PathBuf> {
     find_cli_binary_in_dirs(bin_name, &dirs, cfg!(windows))
 }
 
+fn resolve_bundled_zcode_cjs_for_exe(exe_path: &std::path::Path) -> Option<PathBuf> {
+    let parent = exe_path.parent()?;
+    // macOS: <app>/Contents/MacOS/ZCode -> <app>/Contents/Resources/glm/zcode.cjs
+    if parent.file_name().and_then(|n| n.to_str()) == Some("MacOS") {
+        if let Some(contents) = parent.parent() {
+            let macos_cjs = contents.join("Resources").join("glm").join("zcode.cjs");
+            if macos_cjs.is_file() {
+                return Some(macos_cjs);
+            }
+        }
+    }
+    // Windows: <dir>/ZCode.exe -> <dir>/resources/glm/zcode.cjs
+    let win_cjs = parent.join("resources").join("glm").join("zcode.cjs");
+    if win_cjs.is_file() {
+        return Some(win_cjs);
+    }
+    None
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn find_bundled_zcode_binary() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let home = user_home_dir_fallback();
+        for app in macos_app_bundle_candidates("ZCode.app", home.as_deref()) {
+            let exe = app.join("Contents").join("MacOS").join("ZCode");
+            if exe.is_file() && resolve_bundled_zcode_cjs_for_exe(&exe).is_some() {
+                return Some(exe);
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let local_appdata = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        let pf = std::env::var_os("ProgramFiles").map(PathBuf::from);
+        for exe in windows_app_exe_candidates("zcode", local_appdata.as_deref(), pf.as_deref()) {
+            if exe.is_file() && resolve_bundled_zcode_cjs_for_exe(&exe).is_some() {
+                return Some(exe);
+            }
+        }
+        None
+    }
+}
+
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn resolve_cli_binary_for_kind(kind: &str) -> Option<PathBuf> {
     match normalize_open_kind(kind) {
@@ -1244,6 +1354,9 @@ fn resolve_cli_binary_for_kind(kind: &str) -> Option<PathBuf> {
             .or_else(|| find_cli_binary("cursor-agent"))
             .or_else(|| find_cli_binary("grok-build")),
         "codebuddy_cn" => find_cli_binary("buddycn"),
+        "zcode" => find_cli_binary("zcode")
+            .or_else(|| find_cli_binary("zc"))
+            .or_else(find_bundled_zcode_binary),
         _ => None,
     }
 }
@@ -1260,6 +1373,9 @@ fn resolve_deep_link_url(kind: &str, session_id: Option<&str>) -> Option<String>
     let normalized = normalize_open_kind(kind);
     if normalized == "codebuddy_cn" {
         return Some("codebuddycn://".to_string());
+    }
+    if normalized == "zcode" {
+        return Some("zcode://".to_string());
     }
     let sid = session_id.map(str::trim).filter(|s| !s.is_empty())?;
     match normalized {
@@ -1722,6 +1838,23 @@ fn open_in_harness(
                 |bin, sid, ws| open_cli_in_macos_terminal(kind, bin, sid, ws),
             )
         }
+        "zcode" => {
+            let app_candidates = macos_app_bundle_candidates("ZCode.app", home.as_deref());
+            let cli_bin = resolve_cli_binary_for_kind(kind);
+            open_dual_mode_macos_with(
+                kind,
+                "ZCode",
+                "Opened session in ZCode.",
+                "ZCode.app and zcode CLI were not found; resume command ready to copy.",
+                &app_candidates,
+                cli_bin,
+                dispatch_preference.as_deref(),
+                session_id,
+                workspace_path,
+                |args| run_macos_open("ZCode", args),
+                |bin, sid, ws| open_cli_in_macos_terminal(kind, bin, sid, ws),
+            )
+        }
         _ => Ok(OpenInHarnessResult {
             mode: "copied_fallback".to_string(),
             target: harness_kind.trim().to_string(),
@@ -1914,6 +2047,7 @@ fn resolve_windows_app_exe(kind: &str) -> Option<PathBuf> {
         "codebuddy_cn" => {
             find_windows_uninstall_registry_exe(r"CodeBuddy\s*CN", &["CodeBuddy CN.exe"])
         }
+        "zcode" => find_windows_uninstall_registry_exe("^ZCode", &["ZCode.exe"]),
         _ => None,
     }
 }
@@ -1938,13 +2072,15 @@ fn open_in_harness(
     let _ = resolve_deep_link_url(kind, session_id.as_deref());
 
     match kind {
-        "antigravity" | "dsh_desktop" | "chatgpt" | "claude" | "grok" | "codebuddy_cn" => {
+        "antigravity" | "dsh_desktop" | "chatgpt" | "claude" | "grok" | "codebuddy_cn"
+        | "zcode" => {
             let target = match kind {
                 "antigravity" => "Antigravity",
                 "chatgpt" => "ChatGPT",
                 "claude" => "Claude",
                 "grok" => "Grok Build",
                 "codebuddy_cn" => "CodeBuddy CN",
+                "zcode" => "ZCode",
                 _ => "DeepSeek Harness",
             };
             if !force_cli {
@@ -1983,6 +2119,8 @@ fn open_in_harness(
                 "Grok Build (Cursor) CLI resume command ready to copy.".to_string()
             } else if kind == "codebuddy_cn" && cli_bin.is_some() {
                 "CodeBuddy CN CLI resume command ready to copy.".to_string()
+            } else if kind == "zcode" && cli_bin.is_some() {
+                "ZCode CLI resume command ready to copy.".to_string()
             } else {
                 format!("{target} was not found; command or session ID ready to copy.")
             };
@@ -4103,6 +4241,86 @@ mod tests {
         let pf = PathBuf::from(r"C:\Program Files");
         assert!(windows_app_exe_candidates("codebuddy_cn", Some(&local), Some(&pf))
             .contains(&local.join("Programs").join("CodeBuddy CN").join("CodeBuddy CN.exe")));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn zcode_normalizes_deep_link_bundled_and_standalone_resume_commands() {
+        assert_eq!(normalize_open_kind("zcode"), "zcode");
+        assert_eq!(normalize_open_kind("zc"), "zcode");
+        assert_eq!(normalize_open_kind("z-code"), "zcode");
+        assert_eq!(normalize_open_kind("z_code"), "zcode");
+        assert_eq!(normalize_open_kind("zcode_cli"), "zcode");
+        assert_eq!(normalize_open_kind("zcode-cli"), "zcode");
+
+        assert_eq!(
+            resolve_deep_link_url("zcode", None),
+            Some("zcode://".to_string())
+        );
+
+        let tmp = std::env::temp_dir().join(format!(
+            "flock_zcode_resume_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let ws = tmp.join("ws");
+        std::fs::create_dir_all(&ws).expect("create temp workspace");
+
+        // 1. Standalone binary command
+        let standalone_bin = tmp.join(".zcode").join("bin").join("zcode");
+        std::fs::create_dir_all(standalone_bin.parent().unwrap()).unwrap();
+        std::fs::write(&standalone_bin, b"#!/bin/sh\n").unwrap();
+        let standalone_cmd = build_cli_resume_command_with_bin_and_home(
+            "zcode",
+            Some(&standalone_bin),
+            Some("sess_123"),
+            Some(&ws.to_string_lossy()),
+            Some(&tmp),
+        )
+        .unwrap();
+        assert!(standalone_cmd.contains("--resume 'sess_123'"));
+        assert!(standalone_cmd.contains("--cwd"));
+        assert!(!standalone_cmd.contains("ELECTRON_RUN_AS_NODE"));
+
+        // 2. Bundled ZCode.app Electron command (contains ELECTRON_RUN_AS_NODE=1 and glm/zcode.cjs)
+        let app_dir = tmp.join("Applications").join("ZCode.app");
+        let exe = app_dir.join("Contents").join("MacOS").join("ZCode");
+        let cjs = app_dir
+            .join("Contents")
+            .join("Resources")
+            .join("glm")
+            .join("zcode.cjs");
+        let icns = app_dir
+            .join("Contents")
+            .join("Resources")
+            .join("icon.icns");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(cjs.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"bin").unwrap();
+        std::fs::write(&cjs, b"// js").unwrap();
+        std::fs::write(&icns, b"icns-zcode").unwrap();
+        assert_eq!(resolve_macos_app_icns_path(&app_dir), Some(icns));
+
+        let bundled_cmd = build_cli_resume_command_with_bin_and_home(
+            "zcode",
+            Some(&exe),
+            Some("sess_456"),
+            None,
+            Some(&tmp),
+        )
+        .unwrap();
+        assert!(bundled_cmd.starts_with("ELECTRON_RUN_AS_NODE=1 "));
+        assert!(bundled_cmd.contains("zcode.cjs"));
+        assert!(bundled_cmd.contains("--resume 'sess_456'"));
+
+        // 3. Windows exe candidates
+        let local = PathBuf::from(r"C:\Users\alice\AppData\Local");
+        let pf = PathBuf::from(r"C:\Program Files");
+        assert!(
+            windows_app_exe_candidates("zcode", Some(&local), Some(&pf))
+                .contains(&local.join("Programs").join("ZCode").join("ZCode.exe"))
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
