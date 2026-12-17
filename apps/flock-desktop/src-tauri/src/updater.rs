@@ -230,6 +230,7 @@ pub async fn check_app_update() -> Result<UpdateCheckResult, String> {
         .map(|a| a.browser_download_url.clone());
 
     let can_install_in_app = matched_asset.is_some()
+        && sha256_url.is_some()
         && cfg!(any(target_os = "macos", target_os = "windows"));
 
     Ok(UpdateCheckResult {
@@ -260,10 +261,15 @@ pub async fn download_and_install_update(
     if !is_safe_asset_name(&asset_name) {
         return Err("Invalid update asset filename".to_string());
     }
-    if let Some(ref sum_url) = sha256_url {
-        if !is_trusted_download_url(sum_url) {
-            return Err("Untrusted SHA256SUMS URL".to_string());
-        }
+    let sum_url = sha256_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "Release is missing SHA256SUMS.txt; refusing unverified installation".to_string()
+        })?;
+    if !is_trusted_download_url(sum_url) {
+        return Err("Untrusted SHA256SUMS URL".to_string());
     }
 
     let client = reqwest::Client::builder()
@@ -271,25 +277,28 @@ pub async fn download_and_install_update(
         .build()
         .map_err(|e| format!("Failed to initialize HTTP client: {e}"))?;
 
-    let expected_sha256 = if let Some(sum_url) = sha256_url.as_deref() {
-        emit_progress(&app, "downloading", 0, None, "Fetching SHA256SUMS.txt...");
-        let sum_resp = client
-            .get(sum_url)
-            .header("User-Agent", format!("Flock-Desktop/{CURRENT_VERSION}"))
-            .send()
-            .await
-            .map_err(|e| format!("Failed to fetch SHA256SUMS.txt: {e}"))?;
-        if !sum_resp.status().is_success() {
-            return Err(format!("Failed to fetch SHA256SUMS.txt: HTTP {}", sum_resp.status()));
-        }
-        let sum_text = sum_resp
-            .text()
-            .await
-            .map_err(|e| format!("Failed to read SHA256SUMS.txt: {e}"))?;
-        parse_sha256_for_asset(&sum_text, &asset_name)
-    } else {
-        None
-    };
+    emit_progress(&app, "downloading", 0, None, "Fetching SHA256SUMS.txt...");
+    let sum_resp = client
+        .get(sum_url)
+        .header("User-Agent", format!("Flock-Desktop/{CURRENT_VERSION}"))
+        .send()
+        .await
+        .map_err(|e| format!("Failed to fetch SHA256SUMS.txt: {e}"))?;
+    if !sum_resp.status().is_success() {
+        return Err(format!(
+            "Failed to fetch SHA256SUMS.txt: HTTP {}",
+            sum_resp.status()
+        ));
+    }
+    let sum_text = sum_resp
+        .text()
+        .await
+        .map_err(|e| format!("Failed to read SHA256SUMS.txt: {e}"))?;
+    let expected_sha256 = parse_sha256_for_asset(&sum_text, &asset_name).ok_or_else(|| {
+        format!(
+            "SHA256SUMS.txt does not contain a valid SHA-256 entry for {asset_name}; refusing unverified installation"
+        )
+    })?;
 
     let stage_dir = std::env::temp_dir().join(format!("flock-update-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&stage_dir);
@@ -360,13 +369,11 @@ pub async fn download_and_install_update(
     );
 
     let actual_sha = hex_encode(&hasher.finalize());
-    if let Some(expected) = expected_sha256 {
-        if actual_sha != expected {
-            let _ = std::fs::remove_dir_all(&stage_dir);
-            return Err(format!(
-                "SHA-256 checksum mismatch for {asset_name}: expected {expected}, got {actual_sha}"
-            ));
-        }
+    if actual_sha != expected_sha256 {
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        return Err(format!(
+            "SHA-256 checksum mismatch for {asset_name}: expected {expected_sha256}, got {actual_sha}"
+        ));
     }
 
     emit_progress(
@@ -571,15 +578,64 @@ rm -rf "$TEMP_DIR"
 #[cfg(target_os = "windows")]
 async fn install_platform_package(
     app: AppHandle,
-    _stage_dir: PathBuf,
+    stage_dir: PathBuf,
     installer_path: PathBuf,
 ) -> Result<InstallUpdateResult, String> {
-    Command::new(&installer_path)
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let pid_str = std::process::id().to_string();
+    let cli_hint = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("flock.exe")))
+        .unwrap_or_default();
+
+    // All paths are passed strictly via environment variables (zero string interpolation)
+    // so arbitrary characters in temp paths cannot inject into PowerShell.
+    let ps_script = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+try {
+  $oldPid = [int]$env:FLOCK_OLD_PID
+  for ($i = 0; $i -lt 60; $i++) {
+    if (-not (Get-Process -Id $oldPid -ErrorAction SilentlyContinue)) { break }
+    Start-Sleep -Milliseconds 250
+  }
+  $proc = Start-Process -FilePath $env:FLOCK_INSTALLER -Wait -PassThru
+  if ($proc -and $proc.ExitCode -eq 0) {
+    $candidates = @()
+    if ($env:LOCALAPPDATA) { $candidates += (Join-Path $env:LOCALAPPDATA 'Flock\flock.exe') }
+    if ($env:FLOCK_CLI_HINT) { $candidates += $env:FLOCK_CLI_HINT }
+    $cmd = Get-Command flock.exe -ErrorAction SilentlyContinue
+    if ($cmd) { $candidates += $cmd.Source }
+    $flockExe = $candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+    if ($flockExe) {
+      & $flockExe service restart *> $null
+      Start-Sleep -Seconds 1
+      & $flockExe apply all *> $null
+    }
+  }
+} finally {
+  if ($env:FLOCK_STAGE_DIR -and (Test-Path -LiteralPath $env:FLOCK_STAGE_DIR)) {
+    Remove-Item -LiteralPath $env:FLOCK_STAGE_DIR -Recurse -Force -ErrorAction SilentlyContinue
+  }
+}
+"#;
+
+    Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps_script])
+        .env("FLOCK_OLD_PID", &pid_str)
+        .env("FLOCK_INSTALLER", &installer_path)
+        .env("FLOCK_STAGE_DIR", &stage_dir)
+        .env("FLOCK_CLI_HINT", &cli_hint)
+        .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| format!("Failed to launch Windows installer: {e}"))?;
+        .map_err(|e| {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            format!("Failed to launch Windows installer helper: {e}")
+        })?;
 
     emit_progress(
         &app,
@@ -611,32 +667,78 @@ async fn install_platform_package(
     Err("In-app update installation is only supported on macOS and Windows.".to_string())
 }
 
+fn validate_external_https_url(url: &str) -> Result<String, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("Invalid external URL".to_string());
+    }
+    let parsed = reqwest::Url::parse(trimmed).map_err(|_| "Invalid external URL".to_string())?;
+    if parsed.scheme() != "https" || parsed.host_str().is_none() {
+        return Err("Only https:// URLs with a valid host are supported".to_string());
+    }
+    Ok(parsed.to_string())
+}
+
+#[cfg(target_os = "windows")]
+fn open_url_windows_shell_execute(url: &str) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    unsafe extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut core::ffi::c_void,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+    const SW_SHOWNORMAL: i32 = 1;
+    let op_wide: Vec<u16> = std::ffi::OsStr::new("open")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let url_wide: Vec<u16> = std::ffi::OsStr::new(url)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // ShellExecuteW bypasses cmd.exe entirely, eliminating `&`/`|`/`%VAR%` command injection.
+    let res = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op_wide.as_ptr(),
+            url_wide.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if res <= 32 {
+        return Err(format!("ShellExecuteW failed with code {res}"));
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub fn open_external_url(url: String) -> Result<(), String> {
-    let trimmed = url.trim();
-    if !trimmed.starts_with("https://") {
-        return Err("Only https:// URLs are supported".to_string());
-    }
+    let safe_url = validate_external_https_url(&url)?;
     #[cfg(target_os = "macos")]
     {
         Command::new("open")
-            .arg(trimmed)
+            .arg(&safe_url)
             .spawn()
             .map_err(|e| format!("Failed to open URL: {e}"))?;
         Ok(())
     }
     #[cfg(target_os = "windows")]
     {
-        Command::new("cmd")
-            .args(["/C", "start", "", trimmed])
-            .spawn()
-            .map_err(|e| format!("Failed to open URL: {e}"))?;
-        Ok(())
+        open_url_windows_shell_execute(&safe_url)
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         Command::new("xdg-open")
-            .arg(trimmed)
+            .arg(&safe_url)
             .spawn()
             .map_err(|e| format!("Failed to open URL: {e}"))?;
         Ok(())
@@ -705,5 +807,17 @@ notavalidhash  Flock_0.2.6_x64-setup.exe
             "https://objects.githubusercontent.com/github-production-release-asset/123"
         ));
         assert!(!is_trusted_download_url("https://evil.example.com/Flock.dmg"));
+    }
+
+    #[test]
+    fn external_url_validation_accepts_https_with_queries_and_rejects_injection_chars() {
+        assert!(validate_external_https_url(
+            "https://github.com/CC19990113/flock/releases?tag=v0.2.6&ref=app"
+        )
+        .is_ok());
+        assert!(validate_external_https_url("http://github.com/CC19990113/flock").is_err());
+        assert!(validate_external_https_url("javascript:alert(1)").is_err());
+        assert!(validate_external_https_url("https://example.com\r\ncalc.exe").is_err());
+        assert!(validate_external_https_url("https://example.com & calc.exe").is_err());
     }
 }

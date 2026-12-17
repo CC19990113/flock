@@ -88,6 +88,24 @@ fn flock_home_dir() -> PathBuf {
     PathBuf::from(".config/flock")
 }
 
+fn read_admin_token() -> Option<String> {
+    if let Ok(val) = std::env::var("FLOCK_ADMIN_TOKEN") {
+        let trimmed = val.trim().to_string();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
+    }
+    let path = flock_home_dir().join("admin.token");
+    if let Some(tok) = std::fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(tok);
+    }
+    read_auth_token()
+}
+
 fn read_auth_token() -> Option<String> {
     if let Ok(val) = std::env::var("FLOCK_AUTH_TOKEN") {
         let trimmed = val.trim().to_string();
@@ -103,7 +121,7 @@ fn read_auth_token() -> Option<String> {
 }
 
 fn with_auth(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-    if let Some(token) = read_auth_token() {
+    if let Some(token) = read_admin_token() {
         req.bearer_auth(token)
     } else {
         req
@@ -112,7 +130,7 @@ fn with_auth(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
 
 fn flock_ws_url_with_token() -> String {
     let base = flock_ws_url();
-    match read_auth_token() {
+    match read_admin_token() {
         Some(token) => format!("{base}?token={token}"),
         None => base,
     }
@@ -161,7 +179,7 @@ fn get_daemon_urls() -> serde_json::Value {
     serde_json::json!({
         "httpUrl": flock_http_url(),
         "wsUrl": flock_ws_url(),
-        "authToken": read_auth_token(),
+        "authToken": read_admin_token(),
     })
 }
 
