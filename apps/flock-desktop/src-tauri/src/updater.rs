@@ -421,7 +421,21 @@ async fn install_platform_package(
     stage_dir: PathBuf,
     dmg_path: PathBuf,
 ) -> Result<InstallUpdateResult, String> {
-    let target_app = resolve_target_app_bundle();
+    let target_app = {
+        let detected = resolve_target_app_bundle();
+        if detected.parent().is_some_and(is_dir_writable) {
+            detected
+        } else {
+            // Handles read-only launches (e.g. macOS App Translocation or mounted DMG)
+            // by installing silently into /Applications/Flock.app when writable.
+            let applications_app = PathBuf::from("/Applications/Flock.app");
+            if applications_app.parent().is_some_and(is_dir_writable) {
+                applications_app
+            } else {
+                detected
+            }
+        }
+    };
     let parent_dir = target_app
         .parent()
         .ok_or_else(|| "Invalid target application path".to_string())?
@@ -449,7 +463,7 @@ async fn install_platform_package(
         let attach = Command::new("hdiutil")
             .arg("attach")
             .arg(&dmg_bg)
-            .args(["-nobrowse", "-readonly", "-mountpoint"])
+            .args(["-nobrowse", "-noautoopen", "-readonly", "-mountpoint"])
             .arg(&mount_dir)
             .output()
             .map_err(|e| format!("Failed to run hdiutil attach: {e}"))?;
@@ -509,6 +523,7 @@ async fn install_platform_package(
     let pid_str = std::process::id().to_string();
 
     let script = r#"
+trap 'rm -rf "$TEMP_DIR"' EXIT
 i=0
 while kill -0 "$OLD_PID" 2>/dev/null && [ "$i" -lt 60 ]; do
   sleep 0.25
@@ -534,8 +549,7 @@ if [ -x "$TARGET_APP/Contents/MacOS/flock" ]; then
   sleep 1
   "$TARGET_APP/Contents/MacOS/flock" apply all >/dev/null 2>&1 || true
 fi
-open -n "$TARGET_APP"
-rm -rf "$TEMP_DIR"
+open "$TARGET_APP"
 "#;
 
     Command::new("/bin/sh")
