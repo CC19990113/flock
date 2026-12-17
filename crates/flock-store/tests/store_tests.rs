@@ -770,7 +770,7 @@ url = "http://127.0.0.1:47299"
     {
         let store = FlockStore::open(dir.path()).unwrap();
         let peers = store.list_peers().unwrap();
-        assert_eq!(peers.len(), 11);
+        assert_eq!(peers.len(), flock_core::default_peers().len() + 1);
         assert!(store.get_peer("gemini_cli").unwrap().is_none());
         assert!(store.get_peer("open_code").unwrap().is_none());
         assert!(store.get_peer("custom_unknown_old").unwrap().is_none());
@@ -811,7 +811,10 @@ url = "http://127.0.0.1:47299"
     }
 
     let reopened = FlockStore::open(dir.path()).unwrap();
-    assert_eq!(reopened.list_peers().unwrap().len(), 11);
+    assert_eq!(
+        reopened.list_peers().unwrap().len(),
+        flock_core::default_peers().len() + 1
+    );
     assert!(reopened.get_peer("gemini_cli").unwrap().is_none());
     assert!(reopened.get_peer("open_code").unwrap().is_none());
     assert!(reopened.get_peer("ghost_old").unwrap().is_none());
