@@ -2647,3 +2647,85 @@ test('multi-step tool loop defers turn_completed and keeps room binding until ap
     await server.close()
   }
 })
+
+test('list_sessions stays busy during api-session/status running and transient false blip with tool step', async () => {
+  const server = await startMockFlockServer()
+  const host = createMockHost({
+    sessions: [
+      {
+        sessionId: 'sess-dsh-busy',
+        title: '[Goal] Deep audit',
+        cwd: '/tmp/ws',
+        runState: 'idle',
+        updatedAt: Math.floor(Date.now() / 1000),
+      },
+    ],
+  })
+  apply(host.ctx, {
+    wsUrl: server.wsUrl,
+    httpUrl: server.httpUrl,
+    toolStepEndFallbackMs: 250,
+  })
+  try {
+    await waitFor(() => server.receivedWs.some((m) => m.type === 'hello'), 3_000, 'ws hello')
+    await server.sendRpc('rpc-inject-busy', 'inject_prompt', {
+      session_id: 'sess-dsh-busy',
+      room_id: 'room-goal-2',
+      message_id: 'msg-goal-2',
+      text: 'Run audit',
+    })
+
+    // Step 1: visible progress text + tool call + transient api-session/status=false blip
+    host.emitEvent('api-session/status', { sessionId: 'sess-dsh-busy', isRunning: true })
+    host.emitStream({ agent: { session: { id: 'sess-dsh-busy' } }, frame: { type: 'start' } })
+    host.emitStream({
+      agent: { session: { id: 'sess-dsh-busy' } },
+      frame: { type: 'chunk', chunk: { type: 'text-delta', text: 'Working on step 1...' } },
+    })
+    host.emitStream({
+      agent: { session: { id: 'sess-dsh-busy' } },
+      frame: {
+        type: 'chunk',
+        chunk: { type: 'tool-call', toolCallId: 'tc-blip', toolName: 'read', input: '{}' },
+      },
+    })
+    host.emitStream({ agent: { session: { id: 'sess-dsh-busy' } }, frame: { type: 'end' } })
+    // Transient false while tool is still in flight
+    host.emitEvent('api-session/status', 'sess-dsh-busy', false)
+
+    const listedMid = await server.sendRpc('rpc-list-mid', 'list_sessions', {})
+    const sessionsMid = listedMid.result as Array<Record<string, unknown>>
+    const targetMid = sessionsMid.find((s) => s.session_id === 'sess-dsh-busy')
+    assert.equal(targetMid?.run_state, 'busy', 'list_sessions must stay busy while tool is in flight')
+
+    // Tool result arrives, next step starts before deferred timer fires
+    host.emitStream({
+      agent: { session: { id: 'sess-dsh-busy' } },
+      frame: {
+        type: 'chunk',
+        chunk: { type: 'tool-result', toolCallId: 'tc-blip', toolName: 'read', output: 'data' },
+      },
+    })
+    host.emitEvent('api-session/status', 'sess-dsh-busy', true)
+    host.emitStream({ agent: { session: { id: 'sess-dsh-busy' } }, frame: { type: 'start' } })
+    host.emitStream({
+      agent: { session: { id: 'sess-dsh-busy' } },
+      frame: { type: 'chunk', chunk: { type: 'text-delta', text: ' All finished.' } },
+    })
+    host.emitStream({ agent: { session: { id: 'sess-dsh-busy' } }, frame: { type: 'end' } })
+    host.emitEvent('api-session/status', 'sess-dsh-busy', false)
+
+    const tc = await waitFor(
+      () =>
+        server.receivedWs.find(
+          (m) => m.type === 'turn_completed' && m.session_id === 'sess-dsh-busy',
+        ),
+      3_000,
+      'turn_completed after real end',
+    )
+    assert.equal(tc.content, 'Working on step 1... All finished.')
+  } finally {
+    host.disposeAll()
+    await server.close()
+  }
+})

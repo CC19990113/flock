@@ -55,7 +55,7 @@ export declare class FlockRuntime {
     onSessionAdded(payload?: unknown): void;
     onSessionRemoved(payload?: unknown): void;
     onSessionArchived(payload?: unknown): void;
-    onSessionStatus(sessionIdRaw: unknown, isRunning: unknown): void;
+    onSessionStatus(sessionIdRaw: unknown, isRunningRaw?: unknown): void;
     onSessionError(payload?: unknown, err?: unknown): void;
     registerTools(): Disposer;
     bindSessionToFlockRoom(sessionId: string, roomId: string, messageId?: string): void;

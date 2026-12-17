@@ -334,13 +334,43 @@ export class FlockRuntime {
         content,
       })
     }
-    this.#emitSessionState(sessionId, 'idle')
+    const stillQueuedOrRunning =
+      this.#sessionRunning.has(sessionId) ||
+      (this.#pendingFlockTurns.get(sessionId)?.length ?? 0) > 0
+    this.#emitSessionState(sessionId, stillQueuedOrRunning ? 'busy' : 'idle')
   }
 
-  onSessionStatus(sessionIdRaw: unknown, isRunning: unknown): void {
+  #scheduleDeferredFinalize(sessionId: string): void {
+    this.#clearDeferredEndTimer(sessionId)
+    const timer = setTimeout(() => {
+      this.#deferredEndTimers.delete(sessionId)
+      if (this.#stopped || this.#sessionRunning.has(sessionId)) return
+      const active = this.#turns.get(sessionId)
+      if (active !== undefined && active.pendingToolCalls.size === 0) {
+        this.#finalizeTurn(sessionId)
+      }
+    }, this.#toolStepEndFallbackMs)
+    timer.unref?.()
+    this.#deferredEndTimers.set(sessionId, timer)
+  }
+
+  onSessionStatus(sessionIdRaw: unknown, isRunningRaw?: unknown): void {
     const sessionId = extractEventSessionId(sessionIdRaw)
     if (sessionId === undefined || this.#isSubagentSession(sessionId)) return
-    if (typeof isRunning !== 'boolean') return
+    let isRunning: boolean | undefined = typeof isRunningRaw === 'boolean' ? isRunningRaw : undefined
+    if (isRunning === undefined && typeof sessionIdRaw === 'object' && sessionIdRaw !== null) {
+      const rec = sessionIdRaw as Record<string, unknown>
+      if (typeof rec.isRunning === 'boolean') {
+        isRunning = rec.isRunning
+      } else if (typeof rec.running === 'boolean') {
+        isRunning = rec.running
+      } else if (typeof rec.status === 'string') {
+        const lower = rec.status.toLowerCase()
+        if (lower === 'running' || lower === 'busy') isRunning = true
+        else if (lower === 'idle' || lower === 'stopped') isRunning = false
+      }
+    }
+    if (isRunning === undefined) return
 
     if (isRunning) {
       this.#sessionRunning.add(sessionId)
@@ -353,11 +383,20 @@ export class FlockRuntime {
     }
 
     this.#sessionRunning.delete(sessionId)
-    if (this.#turns.has(sessionId)) {
+    const turn = this.#turns.get(sessionId)
+    if (turn !== undefined) {
+      if (turn.pendingToolCalls.size > 0) {
+        return
+      }
+      if (turn.stepHadToolCall && this.#toolStepEndFallbackMs > 0) {
+        this.#scheduleDeferredFinalize(sessionId)
+        return
+      }
       this.#finalizeTurn(sessionId)
     } else {
       this.#clearDeferredEndTimer(sessionId)
-      this.#emitSessionState(sessionId, 'idle')
+      const hasQueued = (this.#pendingFlockTurns.get(sessionId)?.length ?? 0) > 0
+      this.#emitSessionState(sessionId, hasQueued ? 'busy' : 'idle')
     }
   }
 
@@ -470,7 +509,9 @@ export class FlockRuntime {
       const baseRunState =
         tracked?.runState ?? normalizeRunState(item.runState) ?? ('idle' as const)
       const hasActiveOrPendingTurn =
+        this.#sessionRunning.has(item.sessionId) ||
         this.#turns.has(item.sessionId) ||
+        this.#deferredEndTimers.has(item.sessionId) ||
         (this.#pendingFlockTurns.get(item.sessionId)?.length ?? 0) > 0
       const runState: RunState =
         baseRunState === 'waiting_approval'
@@ -827,15 +868,7 @@ export class FlockRuntime {
         return
       }
       if (turn !== undefined && turn.stepHadToolCall && this.#toolStepEndFallbackMs > 0) {
-        const timer = setTimeout(() => {
-          this.#deferredEndTimers.delete(sessionId)
-          if (this.#stopped || this.#sessionRunning.has(sessionId)) return
-          if (this.#turns.has(sessionId)) {
-            this.#finalizeTurn(sessionId)
-          }
-        }, this.#toolStepEndFallbackMs)
-        timer.unref?.()
-        this.#deferredEndTimers.set(sessionId, timer)
+        this.#scheduleDeferredFinalize(sessionId)
         return
       }
       this.#finalizeTurn(sessionId)

@@ -1141,3 +1141,65 @@ async fn push_gui_settle_window_cancel_aborts_worker_and_verify_renews_lease() {
     let quote_ok = run_verify_cmd(&ws, "test \"a\" = \"a\"", 5).await;
     assert!(quote_ok.passed);
 }
+
+#[tokio::test]
+async fn test_late_worker_report_recovers_premature_turn_end_needs_review() {
+    let (state, _dir) = make_state();
+    let ws = _dir.path().to_string_lossy().to_string();
+    let _created = validate_and_create_goal(
+        &state,
+        &CallerIdentity::Peer("antigravity".into()),
+        CreateGoalRequest {
+            title: "DSH late report recovery".into(),
+            description: "Worker finishes real report after premature turn_completed".into(),
+            acceptance: None,
+            workspace_path: ws,
+            from_peer: None,
+            from_session: None,
+            callback_mode: None,
+            lease_timeout_secs: None,
+            tasks: vec![GoalTaskInput {
+                key: "dsh_step".into(),
+                title: "DSH step".into(),
+                instruction: "Write file then report".into(),
+                assignee_peer: "dsh".into(),
+                blocked_by: vec![],
+                lock_key: None,
+                verify_cmd: None,
+            }],
+        },
+    )
+    .await
+    .unwrap();
+
+    let claimed = state.store.claim_next_ready_tasks(now_unix_ms(), 4).unwrap();
+    let task_id = claimed[0].1.id.clone();
+
+    // Simulate premature turn_completed fallback moving task to needs_review (no verify_output)
+    handle_task_turn_finished(&state, &task_id, "I will read the files...").await;
+    let mid = state.store.get_goal_task(&task_id).unwrap().unwrap();
+    assert_eq!(mid.status, GoalTaskStatus::NeedsReview);
+    assert!(mid.verify_output.is_none());
+
+    // Assigned worker's real report(done) recovers cleanly instead of returning HTTP 400
+    let done = handle_task_report(
+        &state,
+        &CallerIdentity::Peer("dsh".into()),
+        &task_id,
+        GoalTaskReportRequest {
+            status: GoalTaskStatus::Done,
+            summary: Some("Actual completed summary".into()),
+            question: None,
+            session_id: None,
+            from_peer: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(done.goal.status, GoalStatus::Completed);
+    assert_eq!(done.tasks[0].status, GoalTaskStatus::Done);
+    assert_eq!(
+        done.tasks[0].summary.as_deref(),
+        Some("Actual completed summary")
+    );
+}

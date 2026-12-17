@@ -873,12 +873,21 @@ pub async fn handle_task_report(
     if task.status == req.status || task.status == GoalTaskStatus::Done {
         return Ok(goal_detail);
     }
-    if task.status != GoalTaskStatus::Running {
+    // Recover gracefully if an interactive worker (e.g. DSH) had a premature turn-end fallback
+    // (`needs_review` with no failed `verify_output`) and then submitted its real `flock_goal(report)`.
+    let recoverable_fallback_review =
+        task.status == GoalTaskStatus::NeedsReview && task.verify_output.is_none();
+    if task.status != GoalTaskStatus::Running && !recoverable_fallback_review {
         return Err(FlockError::InvalidRequest(format!(
             "task '{}' is '{}' (expected 'running')",
             task.key, task.status
         )));
     }
+    let allowed_from: &[GoalTaskStatus] = if recoverable_fallback_review {
+        &[GoalTaskStatus::Running, GoalTaskStatus::NeedsReview]
+    } else {
+        &[GoalTaskStatus::Running]
+    };
 
     let summary_opt = req
         .summary
@@ -902,7 +911,7 @@ pub async fn handle_task_report(
             })?;
             if let Some((detail, updated_task, _)) = state.store.transition_task_and_release_lock(
                 &task.id,
-                &[GoalTaskStatus::Running],
+                allowed_from,
                 GoalTaskStatus::NeedsInput,
                 summary_opt,
                 Some(q.clone()),
@@ -928,7 +937,7 @@ pub async fn handle_task_report(
             let err_summary = summary_opt.unwrap_or_else(|| "Reported failed without summary".to_string());
             if let Some((detail, updated_task, _)) = state.store.transition_task_and_release_lock(
                 &task.id,
-                &[GoalTaskStatus::Running],
+                allowed_from,
                 GoalTaskStatus::Failed,
                 Some(err_summary.clone()),
                 None,
@@ -967,7 +976,7 @@ pub async fn handle_task_report(
                 if verify.passed {
                     if let Some((detail, updated_task, _)) = state.store.transition_task_and_release_lock(
                         &task.id,
-                        &[GoalTaskStatus::Running],
+                        allowed_from,
                         GoalTaskStatus::Done,
                         summary_opt,
                         None,
@@ -982,7 +991,7 @@ pub async fn handle_task_report(
                     }
                 } else if let Some((detail, updated_task, _)) = state.store.transition_task_and_release_lock(
                     &task.id,
-                    &[GoalTaskStatus::Running],
+                    allowed_from,
                     GoalTaskStatus::NeedsReview,
                     summary_opt,
                     None,
@@ -1007,7 +1016,7 @@ pub async fn handle_task_report(
                 }
             } else if let Some((detail, updated_task, _)) = state.store.transition_task_and_release_lock(
                 &task.id,
-                &[GoalTaskStatus::Running],
+                allowed_from,
                 GoalTaskStatus::Done,
                 summary_opt,
                 None,
