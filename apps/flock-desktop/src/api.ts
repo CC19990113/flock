@@ -54,6 +54,19 @@ import type {
 let baseHttpUrl = "http://127.0.0.1:47200";
 let baseWsUrl = "ws://127.0.0.1:47200/ws/ui";
 let authToken: string | null = null;
+let adminTokenReady = false;
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly body: string;
+
+  constructor(status: number, body: string, statusText: string) {
+    super(body || `HTTP ${status} ${statusText}`);
+    this.name = "ApiError";
+    this.status = status;
+    this.body = body;
+  }
+}
 
 export function isTauriEnv(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -63,6 +76,7 @@ export async function initDaemonUrls(): Promise<{
   httpUrl: string;
   wsUrl: string;
   authToken: string | null;
+  isAdminToken: boolean;
 }> {
   if (isTauriEnv()) {
     try {
@@ -71,6 +85,7 @@ export async function initDaemonUrls(): Promise<{
         httpUrl: string;
         wsUrl: string;
         authToken?: string | null;
+        isAdminToken?: boolean;
       }>("get_daemon_urls");
       if (res?.httpUrl) baseHttpUrl = res.httpUrl;
       if (res?.wsUrl) baseWsUrl = res.wsUrl;
@@ -79,11 +94,12 @@ export async function initDaemonUrls(): Promise<{
       } else {
         authToken = null;
       }
+      adminTokenReady = Boolean(res?.isAdminToken);
     } catch {
       // Fallback to defaults
     }
   }
-  return { httpUrl: baseHttpUrl, wsUrl: baseWsUrl, authToken };
+  return { httpUrl: baseHttpUrl, wsUrl: baseWsUrl, authToken, isAdminToken: adminTokenReady };
 }
 
 export function getHttpUrl(): string {
@@ -98,6 +114,10 @@ export function getWsUrl(): string {
 
 export function getAuthToken(): string | null {
   return authToken;
+}
+
+export function hasAdminToken(): boolean {
+  return adminTokenReady;
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -122,10 +142,11 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     headers: buildHeaders(),
   });
 
-  if (resp.status === 401 && isTauriEnv()) {
+  if ((resp.status === 401 || resp.status === 403) && isTauriEnv()) {
     const prevToken = authToken;
+    const wasAdmin = adminTokenReady;
     await initDaemonUrls();
-    if (authToken && authToken !== prevToken) {
+    if (authToken && (authToken !== prevToken || (!wasAdmin && adminTokenReady))) {
       resp = await fetch(`${baseHttpUrl}${path}`, {
         ...init,
         headers: buildHeaders(),
@@ -135,7 +156,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
   if (!resp.ok) {
     const body = await resp.text().catch(() => "");
-    throw new Error(body || `HTTP ${resp.status} ${resp.statusText}`);
+    throw new ApiError(resp.status, body, resp.statusText);
   }
   if (resp.status === 204) {
     return undefined as T;

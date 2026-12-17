@@ -88,7 +88,7 @@ fn flock_home_dir() -> PathBuf {
     PathBuf::from(".config/flock")
 }
 
-fn read_admin_token() -> Option<String> {
+fn read_admin_token_strict() -> Option<String> {
     if let Ok(val) = std::env::var("FLOCK_ADMIN_TOKEN") {
         let trimmed = val.trim().to_string();
         if !trimmed.is_empty() {
@@ -96,14 +96,14 @@ fn read_admin_token() -> Option<String> {
         }
     }
     let path = flock_home_dir().join("admin.token");
-    if let Some(tok) = std::fs::read_to_string(path)
+    std::fs::read_to_string(path)
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-    {
-        return Some(tok);
-    }
-    read_auth_token()
+}
+
+fn read_admin_token() -> Option<String> {
+    read_admin_token_strict().or_else(read_auth_token)
 }
 
 fn read_auth_token() -> Option<String> {
@@ -175,11 +175,27 @@ struct StatusResponse {
 }
 
 #[tauri::command]
-fn get_daemon_urls() -> serde_json::Value {
+async fn get_daemon_urls() -> serde_json::Value {
+    // On first upgrade/startup, flock-desktop can invoke `get_daemon_urls` a couple of
+    // seconds before `flockd` finishes generating `admin.token`. Wait briefly for the
+    // admin credential instead of immediately caching the lower-privilege peer `auth.token`.
+    let mut admin_tok = read_admin_token_strict();
+    if admin_tok.is_none() {
+        for _ in 0..25 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            admin_tok = read_admin_token_strict();
+            if admin_tok.is_some() {
+                break;
+            }
+        }
+    }
+    let is_admin = admin_tok.is_some();
+    let token = admin_tok.or_else(read_auth_token);
     serde_json::json!({
         "httpUrl": flock_http_url(),
         "wsUrl": flock_ws_url(),
-        "authToken": read_admin_token(),
+        "authToken": token,
+        "isAdminToken": is_admin,
     })
 }
 

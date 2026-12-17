@@ -28,10 +28,12 @@ import {
 import { Popover } from "radix-ui";
 import { Toaster, toast } from "sonner";
 import {
+  ApiError,
   api,
   formatUptime,
   getAuthToken,
   getWsUrl,
+  hasAdminToken,
   initDaemonUrls,
   isTauriEnv,
 } from "./api";
@@ -242,6 +244,7 @@ export const App: React.FC = () => {
   }>({ top: 0, height: 0, ready: false });
   const [online, setOnline] = useState(false);
   const [reconnecting, setReconnecting] = useState(true);
+  const [authSyncing, setAuthSyncing] = useState(false);
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [uptimeSecs, setUptimeSecs] = useState<number>(0);
   const [paused, setPaused] = useState(false);
@@ -547,6 +550,7 @@ export const App: React.FC = () => {
       setGoals(gls);
       setOnline(true);
       setReconnecting(false);
+      setAuthSyncing(false);
 
       const sessionLists = await Promise.all(
         st.peers.map((p) => api.listPeerSessions(p.id).catch(() => [] as SessionRef[]))
@@ -571,7 +575,12 @@ export const App: React.FC = () => {
           return [...other, ...msgs];
         });
       }
-    } catch {
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+        setAuthSyncing(true);
+      } else {
+        setAuthSyncing(false);
+      }
       setOnline(false);
       setReconnecting(true);
     }
@@ -605,7 +614,7 @@ export const App: React.FC = () => {
 
     const connectWs = async () => {
       if (disposed) return;
-      if (isTauriEnv() && !getAuthToken()) {
+      if (isTauriEnv() && (!getAuthToken() || !hasAdminToken())) {
         await initDaemonUrls();
         if (disposed) return;
       }
@@ -620,6 +629,7 @@ export const App: React.FC = () => {
         backoffMs = 1000;
         setOnline(true);
         setReconnecting(false);
+        setAuthSyncing(false);
         void refreshAll();
       };
 
@@ -683,12 +693,14 @@ export const App: React.FC = () => {
                   return changed ? next : prev;
                 });
               }
-              setApprovalAlerts((prev) => {
-                const filtered = prev.filter(
-                  (a) => !(a.peer_id === sess.peer_id && a.session_id === sess.session_id)
-                );
-                return filtered.length === prev.length ? prev : filtered;
-              });
+              if (sess.run_state !== "waiting_approval") {
+                setApprovalAlerts((prev) => {
+                  const filtered = prev.filter(
+                    (a) => !(a.peer_id === sess.peer_id && a.session_id === sess.session_id)
+                  );
+                  return filtered.length === prev.length ? prev : filtered;
+                });
+              }
               break;
             }
             case "sessions_batch": {
@@ -858,15 +870,22 @@ export const App: React.FC = () => {
             }
             case "goal_attention": {
               const attn = parsed.payload;
+              const isActionable =
+                attn.kind === "pending_approval" ||
+                attn.kind === "needs_input" ||
+                attn.kind === "needs_review";
               const toastFn =
                 attn.kind === "failed"
                   ? toast.error
                   : attn.kind === "completed"
                     ? toast.success
-                    : toast.info;
-              toastFn(`${attn.goal_title}${attn.task_title ? ` · ${attn.task_title}` : ""}`, {
+                    : isActionable
+                      ? toast.warning
+                      : toast.info;
+              const title = `${attn.goal_title}${attn.task_title ? ` · ${attn.task_title}` : ""}`;
+              toastFn(title, {
                 description: attn.message,
-                duration: 8000,
+                duration: isActionable ? 15000 : 8000,
                 action: {
                   label: tRef.current.goals.toastAction,
                   onClick: () => {
@@ -875,6 +894,26 @@ export const App: React.FC = () => {
                   },
                 },
               });
+              if (
+                isActionable &&
+                isTauriEnv() &&
+                (document.hidden || !document.hasFocus())
+              ) {
+                void import("@tauri-apps/plugin-notification")
+                  .then(async (notif) => {
+                    let granted = await notif.isPermissionGranted();
+                    if (!granted) {
+                      granted = (await notif.requestPermission()) === "granted";
+                    }
+                    if (granted) {
+                      notif.sendNotification({
+                        title: `Flock · ${title}`,
+                        body: attn.message,
+                      });
+                    }
+                  })
+                  .catch(() => {});
+              }
               break;
             }
           }
@@ -887,6 +926,18 @@ export const App: React.FC = () => {
         if (disposed) return;
         setOnline(false);
         setReconnecting(true);
+        void api
+          .healthz()
+          .then(async () => {
+            if (disposed) return;
+            setAuthSyncing(true);
+            if (isTauriEnv()) {
+              await initDaemonUrls();
+            }
+          })
+          .catch(() => {
+            if (!disposed) setAuthSyncing(false);
+          });
         scheduleReconnect();
       };
 
@@ -1834,24 +1885,30 @@ export const App: React.FC = () => {
       {/* Main Content Area */}
       <div className="main-area">
         {!online && (
-          <div className="banner offline" role="status">
+          <div className={`banner ${authSyncing ? "paused" : "offline"}`} role="status">
             <div className="banner-left">
-              <WifiOff size={15} />
-              <span>
-                <strong>
-                  {reconnecting ? t.app.connectingTitle : t.app.offlineTitle}
-                </strong>{" "}
-                — {t.app.offlineDescBefore}{" "}
-                <span className="mono">http://127.0.0.1:47200</span>.{" "}
-                {t.app.offlineDescMiddle}{" "}
-                <span className="mono">flock daemon</span>{" "}
-                {t.app.offlineDescAfter}
-              </span>
+              {authSyncing ? <ShieldAlert size={15} /> : <WifiOff size={15} />}
+              {authSyncing ? (
+                <span>
+                  <strong>{t.app.authSyncTitle}</strong> — {t.app.authSyncDesc}
+                </span>
+              ) : (
+                <span>
+                  <strong>
+                    {reconnecting ? t.app.connectingTitle : t.app.offlineTitle}
+                  </strong>{" "}
+                  — {t.app.offlineDescBefore}{" "}
+                  <span className="mono">http://127.0.0.1:47200</span>.{" "}
+                  {t.app.offlineDescMiddle}{" "}
+                  <span className="mono">flock daemon</span>{" "}
+                  {t.app.offlineDescAfter}
+                </span>
+              )}
             </div>
             <button
               type="button"
               className="btn btn-sm"
-              onClick={() => void refreshAll()}
+              onClick={() => void initDaemonUrls().then(() => refreshAll())}
             >
               <RefreshCw size={12} />
               {t.app.retry}

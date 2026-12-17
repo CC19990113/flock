@@ -50,6 +50,8 @@ export interface Messages {
     offlineDescBefore: string;
     offlineDescMiddle: string;
     offlineDescAfter: string;
+    authSyncTitle: string;
+    authSyncDesc: string;
     retry: string;
     killSwitchBannerTitle: string;
     killSwitchBannerDesc: string;
@@ -739,6 +741,8 @@ const EN_MESSAGES: Messages = {
     offlineDescBefore: "Waiting for daemon at",
     offlineDescMiddle: "Start with",
     offlineDescAfter: "if not auto-launched.",
+    authSyncTitle: "Syncing admin credentials with flockd...",
+    authSyncDesc: "flockd is online, refreshing desktop admin.token for live updates and human approvals.",
     retry: "Retry",
     killSwitchBannerTitle: "Global Kill Switch Active:",
     killSwitchBannerDesc:
@@ -1630,6 +1634,8 @@ const ZH_MESSAGES: Messages = {
     offlineDescBefore: "正在等待守护进程上线：",
     offlineDescMiddle: "如未自动拉起，请执行",
     offlineDescAfter: "启动。",
+    authSyncTitle: "正在同步管理员凭证...",
+    authSyncDesc: "flockd 守护进程已在线，正在重新加载桌面端 admin.token 以恢复实时连接与人类审批权限。",
     retry: "重试",
     killSwitchBannerTitle: "全局熔断已开启：",
     killSwitchBannerDesc: "自治路由与队列投递已全部暂停，直到手动恢复。",
