@@ -1,0 +1,709 @@
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tauri::{AppHandle, Emitter};
+
+const GITHUB_LATEST_RELEASE_URL: &str =
+    "https://api.github.com/repos/CC19990113/flock/releases/latest";
+const ALLOWED_DOWNLOAD_PREFIXES: &[&str] = &[
+    "https://github.com/CC19990113/flock/",
+    "https://api.github.com/repos/CC19990113/flock/",
+    "https://objects.githubusercontent.com/",
+    "https://release-assets.githubusercontent.com/",
+];
+const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateCheckResult {
+    pub current_version: String,
+    pub latest_version: String,
+    pub has_update: bool,
+    pub release_url: String,
+    pub published_at: Option<String>,
+    pub notes: Option<String>,
+    pub asset_name: Option<String>,
+    pub asset_size: Option<u64>,
+    pub download_url: Option<String>,
+    pub sha256_url: Option<String>,
+    pub can_install_in_app: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateProgressPayload {
+    pub stage: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub percent: Option<u8>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallUpdateResult {
+    pub action: String,
+    pub message: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GithubRelease {
+    tag_name: String,
+    html_url: String,
+    published_at: Option<String>,
+    body: Option<String>,
+    #[serde(default)]
+    assets: Vec<GithubAsset>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GithubAsset {
+    name: String,
+    size: u64,
+    browser_download_url: String,
+}
+
+fn strip_v_prefix(raw: &str) -> &str {
+    raw.trim().trim_start_matches(['v', 'V'])
+}
+
+fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
+    let core = strip_v_prefix(raw).split('-').next()?.split('+').next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+pub(crate) fn is_newer_version(current: &str, latest: &str) -> bool {
+    match (parse_semver_tuple(current), parse_semver_tuple(latest)) {
+        (Some(c), Some(l)) => l > c,
+        _ => false,
+    }
+}
+
+pub(crate) fn expected_asset_name(version: &str, os: &str, arch: &str) -> Option<String> {
+    let ver = strip_v_prefix(version);
+    if ver.is_empty() {
+        return None;
+    }
+    match (os, arch) {
+        ("macos", "aarch64") => Some(format!("Flock_{ver}_arm64.dmg")),
+        ("macos", "x86_64") => Some(format!("Flock_{ver}_x86_64.dmg")),
+        ("windows", "x86_64") => Some(format!("Flock_{ver}_x64-setup.exe")),
+        _ => None,
+    }
+}
+
+pub(crate) fn parse_sha256_for_asset(sums_text: &str, filename: &str) -> Option<String> {
+    let target_name = Path::new(filename)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(filename)
+        .trim();
+    if target_name.is_empty() {
+        return None;
+    }
+    for line in sums_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.splitn(2, char::is_whitespace);
+        let hash = parts.next().unwrap_or("").trim();
+        let rest = parts
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_start_matches('*')
+            .trim();
+        let entry_name = Path::new(rest)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(rest);
+        if hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()) && entry_name == target_name
+        {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+pub(crate) fn is_safe_asset_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    !trimmed.is_empty()
+        && !trimmed.contains('/')
+        && !trimmed.contains('\\')
+        && !trimmed.contains("..")
+        && !trimmed.contains('\0')
+}
+
+pub(crate) fn is_trusted_download_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    ALLOWED_DOWNLOAD_PREFIXES
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix))
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn emit_progress(
+    app: &AppHandle,
+    stage: &str,
+    downloaded_bytes: u64,
+    total_bytes: Option<u64>,
+    message: impl Into<String>,
+) {
+    let percent = total_bytes
+        .filter(|t| *t > 0)
+        .map(|t| ((downloaded_bytes.saturating_mul(100)) / t).min(100) as u8);
+    let _ = app.emit(
+        "app-update-progress",
+        UpdateProgressPayload {
+            stage: stage.to_string(),
+            downloaded_bytes,
+            total_bytes,
+            percent,
+            message: message.into(),
+        },
+    );
+}
+
+#[tauri::command]
+pub async fn check_app_update() -> Result<UpdateCheckResult, String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .build()
+        .map_err(|e| format!("Failed to initialize HTTP client: {e}"))?;
+
+    let resp = client
+        .get(GITHUB_LATEST_RELEASE_URL)
+        .header("User-Agent", format!("Flock-Desktop/{CURRENT_VERSION}"))
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| format!("Failed to check updates: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("GitHub Releases API returned HTTP {}", resp.status()));
+    }
+
+    let release: GithubRelease = resp
+        .json()
+        .await
+        .map_err(|e| format!("Failed to parse release metadata: {e}"))?;
+
+    let latest_version = strip_v_prefix(&release.tag_name).to_string();
+    let has_update = is_newer_version(CURRENT_VERSION, &latest_version);
+
+    let desired_name = expected_asset_name(
+        &latest_version,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    );
+    let matched_asset = desired_name.as_ref().and_then(|target| {
+        release
+            .assets
+            .iter()
+            .find(|a| a.name == *target)
+    });
+    let sha256_url = release
+        .assets
+        .iter()
+        .find(|a| a.name == "SHA256SUMS.txt")
+        .map(|a| a.browser_download_url.clone());
+
+    let can_install_in_app = matched_asset.is_some()
+        && cfg!(any(target_os = "macos", target_os = "windows"));
+
+    Ok(UpdateCheckResult {
+        current_version: CURRENT_VERSION.to_string(),
+        latest_version,
+        has_update,
+        release_url: release.html_url,
+        published_at: release.published_at,
+        notes: release.body,
+        asset_name: matched_asset.map(|a| a.name.clone()),
+        asset_size: matched_asset.map(|a| a.size),
+        download_url: matched_asset.map(|a| a.browser_download_url.clone()),
+        sha256_url,
+        can_install_in_app,
+    })
+}
+
+#[tauri::command]
+pub async fn download_and_install_update(
+    app: AppHandle,
+    download_url: String,
+    asset_name: String,
+    sha256_url: Option<String>,
+) -> Result<InstallUpdateResult, String> {
+    if !is_trusted_download_url(&download_url) {
+        return Err("Untrusted update download URL".to_string());
+    }
+    if !is_safe_asset_name(&asset_name) {
+        return Err("Invalid update asset filename".to_string());
+    }
+    if let Some(ref sum_url) = sha256_url {
+        if !is_trusted_download_url(sum_url) {
+            return Err("Untrusted SHA256SUMS URL".to_string());
+        }
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(300))
+        .build()
+        .map_err(|e| format!("Failed to initialize HTTP client: {e}"))?;
+
+    let expected_sha256 = if let Some(sum_url) = sha256_url.as_deref() {
+        emit_progress(&app, "downloading", 0, None, "Fetching SHA256SUMS.txt...");
+        let sum_resp = client
+            .get(sum_url)
+            .header("User-Agent", format!("Flock-Desktop/{CURRENT_VERSION}"))
+            .send()
+            .await
+            .map_err(|e| format!("Failed to fetch SHA256SUMS.txt: {e}"))?;
+        if !sum_resp.status().is_success() {
+            return Err(format!("Failed to fetch SHA256SUMS.txt: HTTP {}", sum_resp.status()));
+        }
+        let sum_text = sum_resp
+            .text()
+            .await
+            .map_err(|e| format!("Failed to read SHA256SUMS.txt: {e}"))?;
+        parse_sha256_for_asset(&sum_text, &asset_name)
+    } else {
+        None
+    };
+
+    let stage_dir = std::env::temp_dir().join(format!("flock-update-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&stage_dir);
+    std::fs::create_dir_all(&stage_dir)
+        .map_err(|e| format!("Failed to create staging dir: {e}"))?;
+    let download_path = stage_dir.join(asset_name.trim());
+
+    let mut resp = client
+        .get(download_url.trim())
+        .header("User-Agent", format!("Flock-Desktop/{CURRENT_VERSION}"))
+        .send()
+        .await
+        .map_err(|e| format!("Failed to download update: {e}"))?;
+    if !resp.status().is_success() {
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        return Err(format!("Download failed: HTTP {}", resp.status()));
+    }
+
+    let total_bytes = resp.content_length();
+    let mut file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&download_path)
+        .map_err(|e| format!("Failed to create update file: {e}"))?;
+
+    let mut hasher = Sha256::new();
+    let mut downloaded: u64 = 0;
+    let mut last_emit = Instant::now();
+    emit_progress(
+        &app,
+        "downloading",
+        0,
+        total_bytes,
+        format!("Downloading {asset_name}..."),
+    );
+
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Download interrupted: {e}"))?
+    {
+        file.write_all(&chunk)
+            .map_err(|e| format!("Failed to write update file: {e}"))?;
+        hasher.update(&chunk);
+        downloaded = downloaded.saturating_add(chunk.len() as u64);
+        if last_emit.elapsed() >= Duration::from_millis(150) {
+            emit_progress(
+                &app,
+                "downloading",
+                downloaded,
+                total_bytes,
+                format!("Downloading {asset_name}..."),
+            );
+            last_emit = Instant::now();
+        }
+    }
+    file.flush()
+        .map_err(|e| format!("Failed to flush update file: {e}"))?;
+    drop(file);
+
+    emit_progress(
+        &app,
+        "verifying",
+        downloaded,
+        total_bytes.or(Some(downloaded)),
+        "Verifying SHA-256 checksum...",
+    );
+
+    let actual_sha = hex_encode(&hasher.finalize());
+    if let Some(expected) = expected_sha256 {
+        if actual_sha != expected {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            return Err(format!(
+                "SHA-256 checksum mismatch for {asset_name}: expected {expected}, got {actual_sha}"
+            ));
+        }
+    }
+
+    emit_progress(
+        &app,
+        "installing",
+        downloaded,
+        total_bytes.or(Some(downloaded)),
+        "Installing update...",
+    );
+
+    install_platform_package(app, stage_dir, download_path).await
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_target_app_bundle() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors() {
+            if ancestor
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+            {
+                return ancestor.to_path_buf();
+            }
+        }
+    }
+    PathBuf::from("/Applications/Flock.app")
+}
+
+#[cfg(target_os = "macos")]
+fn is_dir_writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(".flock-write-probe-{}", std::process::id()));
+    match OpenOptions::new().create_new(true).write(true).open(&probe) {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn install_platform_package(
+    app: AppHandle,
+    stage_dir: PathBuf,
+    dmg_path: PathBuf,
+) -> Result<InstallUpdateResult, String> {
+    let target_app = resolve_target_app_bundle();
+    let parent_dir = target_app
+        .parent()
+        .ok_or_else(|| "Invalid target application path".to_string())?
+        .to_path_buf();
+
+    if !is_dir_writable(&parent_dir) {
+        let _ = Command::new("open").arg(&dmg_path).spawn();
+        return Ok(InstallUpdateResult {
+            action: "opened_installer".to_string(),
+            message: format!(
+                "Target directory {} requires permission; opened DMG for manual drag-to-Applications.",
+                parent_dir.display()
+            ),
+        });
+    }
+
+    let stage_dir_bg = stage_dir.clone();
+    let dmg_bg = dmg_path.clone();
+
+    let new_app = tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
+        let mount_dir = stage_dir_bg.join("mnt");
+        std::fs::create_dir_all(&mount_dir)
+            .map_err(|e| format!("Failed to create mount point: {e}"))?;
+
+        let attach = Command::new("hdiutil")
+            .arg("attach")
+            .arg(&dmg_bg)
+            .args(["-nobrowse", "-readonly", "-mountpoint"])
+            .arg(&mount_dir)
+            .output()
+            .map_err(|e| format!("Failed to run hdiutil attach: {e}"))?;
+        if !attach.status.success() {
+            return Err(format!(
+                "hdiutil attach failed: {}",
+                String::from_utf8_lossy(&attach.stderr).trim()
+            ));
+        }
+
+        let mounted_app = mount_dir.join("Flock.app");
+        let stage_new_app = parent_dir.join("Flock.app.update-new");
+        let copy_res = (|| -> Result<(), String> {
+            if !mounted_app.is_dir() {
+                return Err("Flock.app not found inside mounted DMG".to_string());
+            }
+            let verify_sig = Command::new("codesign")
+                .args(["--verify", "--deep", "--strict"])
+                .arg(&mounted_app)
+                .output()
+                .map_err(|e| format!("Failed to run codesign verify: {e}"))?;
+            if !verify_sig.status.success() {
+                return Err(format!(
+                    "Mounted Flock.app signature verification failed: {}",
+                    String::from_utf8_lossy(&verify_sig.stderr).trim()
+                ));
+            }
+            let _ = std::fs::remove_dir_all(&stage_new_app);
+            let ditto = Command::new("ditto")
+                .arg(&mounted_app)
+                .arg(&stage_new_app)
+                .output()
+                .map_err(|e| format!("Failed to copy Flock.app: {e}"))?;
+            if !ditto.status.success() {
+                let _ = std::fs::remove_dir_all(&stage_new_app);
+                return Err(format!(
+                    "ditto failed: {}",
+                    String::from_utf8_lossy(&ditto.stderr).trim()
+                ));
+            }
+            Ok(())
+        })();
+
+        let _ = Command::new("hdiutil")
+            .arg("detach")
+            .arg(&mount_dir)
+            .arg("-force")
+            .output();
+
+        copy_res?;
+        Ok(stage_new_app)
+    })
+    .await
+    .map_err(|e| format!("Update prepare task panicked: {e}"))??;
+
+    let old_app = target_app.with_file_name("Flock.app.update-old");
+    let pid_str = std::process::id().to_string();
+
+    let script = r#"
+i=0
+while kill -0 "$OLD_PID" 2>/dev/null && [ "$i" -lt 60 ]; do
+  sleep 0.25
+  i=$((i + 1))
+done
+rm -rf "$OLD_APP"
+if [ -e "$TARGET_APP" ]; then
+  mv "$TARGET_APP" "$OLD_APP" || exit 1
+fi
+if ! mv "$NEW_APP" "$TARGET_APP"; then
+  if [ -e "$OLD_APP" ] && [ ! -e "$TARGET_APP" ]; then
+    mv "$OLD_APP" "$TARGET_APP"
+  fi
+  exit 1
+fi
+rm -rf "$OLD_APP"
+xattr -cr "$TARGET_APP" 2>/dev/null || true
+if [ -w "$HOME/.cargo/bin" ] && [ -x "$HOME/.cargo/bin/flock" ] && [ -x "$TARGET_APP/Contents/MacOS/flock" ]; then
+  install -m 755 "$TARGET_APP/Contents/MacOS/flock" "$HOME/.cargo/bin/flock.update-new" && mv "$HOME/.cargo/bin/flock.update-new" "$HOME/.cargo/bin/flock"
+fi
+if [ -x "$TARGET_APP/Contents/MacOS/flock" ]; then
+  "$TARGET_APP/Contents/MacOS/flock" service restart >/dev/null 2>&1 || true
+  sleep 1
+  "$TARGET_APP/Contents/MacOS/flock" apply all >/dev/null 2>&1 || true
+fi
+open -n "$TARGET_APP"
+rm -rf "$TEMP_DIR"
+"#;
+
+    Command::new("/bin/sh")
+        .arg("-c")
+        .arg(script)
+        .env("OLD_PID", &pid_str)
+        .env("TARGET_APP", &target_app)
+        .env("NEW_APP", &new_app)
+        .env("OLD_APP", &old_app)
+        .env("TEMP_DIR", &stage_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| {
+            let _ = std::fs::remove_dir_all(&new_app);
+            format!("Failed to launch update swap helper: {e}")
+        })?;
+
+    emit_progress(
+        &app,
+        "restarting",
+        100,
+        Some(100),
+        "Update verified; restarting Flock...",
+    );
+
+    let app_exit = app.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        app_exit.exit(0);
+    });
+
+    Ok(InstallUpdateResult {
+        action: "restarting".to_string(),
+        message: "Update installed; restarting Flock...".to_string(),
+    })
+}
+
+#[cfg(target_os = "windows")]
+async fn install_platform_package(
+    app: AppHandle,
+    _stage_dir: PathBuf,
+    installer_path: PathBuf,
+) -> Result<InstallUpdateResult, String> {
+    Command::new(&installer_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Failed to launch Windows installer: {e}"))?;
+
+    emit_progress(
+        &app,
+        "restarting",
+        100,
+        Some(100),
+        "Installer launched; closing Flock...",
+    );
+
+    let app_exit = app.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        app_exit.exit(0);
+    });
+
+    Ok(InstallUpdateResult {
+        action: "launched_installer".to_string(),
+        message: "Installer launched; closing Flock...".to_string(),
+    })
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+async fn install_platform_package(
+    _app: AppHandle,
+    stage_dir: PathBuf,
+    _package_path: PathBuf,
+) -> Result<InstallUpdateResult, String> {
+    let _ = std::fs::remove_dir_all(&stage_dir);
+    Err("In-app update installation is only supported on macOS and Windows.".to_string())
+}
+
+#[tauri::command]
+pub fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://") {
+        return Err("Only https:// URLs are supported".to_string());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| format!("Failed to open URL: {e}"))?;
+        Ok(())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("cmd")
+            .args(["/C", "start", "", trimmed])
+            .spawn()
+            .map_err(|e| format!("Failed to open URL: {e}"))?;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        Command::new("xdg-open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| format!("Failed to open URL: {e}"))?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semver_comparison_handles_v_prefixes_and_upgrades() {
+        assert!(is_newer_version("0.2.5", "0.2.6"));
+        assert!(is_newer_version("0.2.5", "v0.3.0"));
+        assert!(is_newer_version("v0.2.9", "1.0.0"));
+        assert!(!is_newer_version("0.2.6", "0.2.6"));
+        assert!(!is_newer_version("0.2.6", "v0.2.5"));
+        assert!(!is_newer_version("bad", "0.2.6"));
+    }
+
+    #[test]
+    fn expected_asset_name_matches_supported_platforms() {
+        assert_eq!(
+            expected_asset_name("v0.2.6", "macos", "aarch64").as_deref(),
+            Some("Flock_0.2.6_arm64.dmg")
+        );
+        assert_eq!(
+            expected_asset_name("0.2.6", "macos", "x86_64").as_deref(),
+            Some("Flock_0.2.6_x86_64.dmg")
+        );
+        assert_eq!(
+            expected_asset_name("0.2.6", "windows", "x86_64").as_deref(),
+            Some("Flock_0.2.6_x64-setup.exe")
+        );
+        assert_eq!(expected_asset_name("0.2.6", "linux", "x86_64"), None);
+    }
+
+    #[test]
+    fn sha256sums_parser_extracts_exact_hex_hash() {
+        let sums = "\
+dcb8d838ea715943fc114c82f1ce57ed11223344556677889900aabbccddeeff  Flock_0.2.6_arm64.dmg
+810b8b376b675c11aaabbc2ba8e0e71111223344556677889900aabbccddeeff *./Flock_0.2.6_x86_64.dmg
+notavalidhash  Flock_0.2.6_x64-setup.exe
+";
+        assert_eq!(
+            parse_sha256_for_asset(sums, "Flock_0.2.6_arm64.dmg").as_deref(),
+            Some("dcb8d838ea715943fc114c82f1ce57ed11223344556677889900aabbccddeeff")
+        );
+        assert_eq!(
+            parse_sha256_for_asset(sums, "Flock_0.2.6_x86_64.dmg").as_deref(),
+            Some("810b8b376b675c11aaabbc2ba8e0e71111223344556677889900aabbccddeeff")
+        );
+        assert_eq!(parse_sha256_for_asset(sums, "Flock_0.2.6_x64-setup.exe"), None);
+    }
+
+    #[test]
+    fn url_and_filename_safety_checks_reject_traversal_and_foreign_hosts() {
+        assert!(is_safe_asset_name("Flock_0.2.6_arm64.dmg"));
+        assert!(!is_safe_asset_name("../evil.dmg"));
+        assert!(!is_safe_asset_name("sub/Flock.dmg"));
+
+        assert!(is_trusted_download_url(
+            "https://github.com/CC19990113/flock/releases/download/v0.2.6/Flock_0.2.6_arm64.dmg"
+        ));
+        assert!(is_trusted_download_url(
+            "https://objects.githubusercontent.com/github-production-release-asset/123"
+        ));
+        assert!(!is_trusted_download_url("https://evil.example.com/Flock.dmg"));
+    }
+}
