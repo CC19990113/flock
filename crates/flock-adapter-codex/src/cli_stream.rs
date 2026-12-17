@@ -460,6 +460,7 @@ pub async fn run_codex_cli(
         } else {
             Stdio::null()
         })
+        .env_remove("FLOCK_ADMIN_TOKEN")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -691,6 +692,7 @@ pub(crate) async fn run_codex_queue_fallback(
     let mut cmd = Command::new(&program);
     cmd.args(&spawn_args)
         .stdin(Stdio::null())
+        .env_remove("FLOCK_ADMIN_TOKEN")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);

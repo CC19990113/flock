@@ -11,8 +11,9 @@ use flock_adapter_dsh::DshInstallerAdapter;
 use flock_adapter_grok::GrokInstallerAdapter;
 use flock_adapter_zcode::ZCodeInstallerAdapter;
 use flock_core::{
-    flock_addr, flock_base_url, flock_home, launchd_plist_path, load_or_create_auth_token,
-    lock_path, logs_dir, pid_path, read_auth_token, GoalControlRequest, GoalDetail,
+    flock_addr, flock_base_url, flock_home, launchd_plist_path, load_or_create_admin_token,
+    load_or_create_auth_token, lock_path, logs_dir, pid_path, read_admin_token, read_auth_token,
+    GoalControlRequest, GoalDetail,
     GoalTaskStatus, HarnessTarget, SendMessageRequest, SessionStrategy, TargetRoute,
 };
 use flock_installer::{InstallerAdapterRegistry, InstallerPaths};
@@ -646,13 +647,23 @@ fn init_logging(is_daemon: bool) {
 }
 
 fn resolve_cli_auth_token() -> Option<String> {
+    if let Ok(tok) = std::env::var("FLOCK_ADMIN_TOKEN") {
+        let trimmed = tok.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    let home = flock_home();
+    if let Some(admin) = read_admin_token(&home) {
+        return Some(admin);
+    }
     if let Ok(tok) = std::env::var("FLOCK_AUTH_TOKEN") {
         let trimmed = tok.trim();
         if !trimmed.is_empty() {
             return Some(trimmed.to_string());
         }
     }
-    read_auth_token(&flock_home())
+    read_auth_token(&home)
 }
 
 fn build_http_client() -> Result<reqwest::Client> {
@@ -1426,6 +1437,8 @@ async fn run_daemon(addr_override: Option<String>) -> Result<()> {
 
     let token =
         load_or_create_auth_token(&home).context("failed to load or create daemon auth token")?;
+    let admin_token = load_or_create_admin_token(&home)
+        .context("failed to load or create daemon admin token")?;
 
     let pid_file = pid_path();
     let lock_file = lock_path();
@@ -1440,7 +1453,7 @@ async fn run_daemon(addr_override: Option<String>) -> Result<()> {
     std::fs::write(&pid_file, format!("{}\n", std::process::id()))?;
 
     let store = FlockStore::open(&home).context("failed to open flock SQLite store")?;
-    let state = flock_hub::HubState::for_daemon(store, Some(token));
+    let state = flock_hub::HubState::for_daemon(store, Some(token), Some(admin_token));
     state.spawn_background_index();
     state.mcp_hub.spawn_idle_reaper();
 

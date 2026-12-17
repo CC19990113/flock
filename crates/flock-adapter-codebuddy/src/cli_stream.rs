@@ -661,6 +661,7 @@ pub async fn run_codebuddy_cli(
         } else {
             Stdio::null()
         })
+        .env_remove("FLOCK_ADMIN_TOKEN")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);

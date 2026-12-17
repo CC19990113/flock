@@ -535,6 +535,7 @@ pub async fn run_agy_cli(
     let mut cmd = Command::new(agy_bin);
     cmd.args(&args)
         .stdin(Stdio::null())
+        .env_remove("FLOCK_ADMIN_TOKEN")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);

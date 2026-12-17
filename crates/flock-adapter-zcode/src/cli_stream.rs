@@ -459,6 +459,7 @@ pub async fn run_zcode_cli(
     }
 
     cmd.stdin(Stdio::null())
+        .env_remove("FLOCK_ADMIN_TOKEN")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);

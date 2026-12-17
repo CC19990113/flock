@@ -1017,6 +1017,7 @@ pub async fn run_codex_app_server(
     let mut cmd = Command::new(&program);
     cmd.args(&spawn_args)
         .stdin(Stdio::piped())
+        .env_remove("FLOCK_ADMIN_TOKEN")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
