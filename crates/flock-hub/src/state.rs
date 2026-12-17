@@ -44,7 +44,7 @@ use flock_store::FlockStore;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, Notify, RwLock};
@@ -109,6 +109,11 @@ impl HarnessManager for LiveHarnessManager {
     }
 }
 
+pub struct ActiveGoalDispatch {
+    pub abort_handle: tokio::task::AbortHandle,
+    pub done_rx: tokio::sync::watch::Receiver<bool>,
+}
+
 pub struct HubState {
     pub store: FlockStore,
     pub started_at: Instant,
@@ -125,10 +130,12 @@ pub struct HubState {
     zcode_adapter: Arc<ZCodeRuntimeAdapter>,
     pub queue_notify: Arc<Notify>,
     pub goal_notify: Arc<Notify>,
-    pub inflight_goal_tasks: std::sync::Mutex<HashMap<String, tokio::sync::watch::Receiver<bool>>>,
+    pub active_goal_dispatches: std::sync::Mutex<HashMap<String, ActiveGoalDispatch>>,
+    pub gui_turn_settle_ms: AtomicU64,
     pub hub_inbox: Arc<HubInbox>,
     pub harness_manager: Arc<dyn HarnessManager>,
     pub auth_token: Option<String>,
+    pub admin_token: Option<String>,
     pub sessiongraph: Arc<SessionGraphEngine>,
     pub sessiongraph_config_path: PathBuf,
     pub sg_sync_state: Arc<RwLock<Option<SessionGraphProgressPayload>>>,
@@ -306,14 +313,32 @@ impl HubState {
         )
     }
 
-    /// Creates a [`HubState`] with an explicit Bearer auth token and isolated SessionGraph engine.
+    /// Creates a [`HubState`] with an explicit Bearer peer auth token and isolated SessionGraph engine.
     pub fn with_auth_token(store: FlockStore, auth_token: Option<String>) -> Arc<Self> {
-        Self::with_options(
+        Self::with_tokens(store, auth_token, None)
+    }
+
+    /// Creates a [`HubState`] with separate peer (`auth_token`) and human/admin (`admin_token`)
+    /// Bearer tokens and an isolated SessionGraph engine.
+    pub fn with_tokens(
+        store: FlockStore,
+        auth_token: Option<String>,
+        admin_token: Option<String>,
+    ) -> Arc<Self> {
+        let asset_paths = isolated_test_asset_paths();
+        let agy_layout = AntigravityLayout::from_installer_paths(&asset_paths.installer);
+        let agy_adapter =
+            AntigravityRuntimeAdapter::with_layout(agy_layout).without_system_agy_probe();
+        Self::with_all_options_and_tokens(
             store,
             auth_token,
+            admin_token,
+            0,
             isolated_test_sessiongraph(),
             isolated_test_sg_config_path(),
             Arc::new(LiveHarnessManager),
+            asset_paths,
+            agy_adapter,
         )
     }
 
@@ -349,7 +374,11 @@ impl HubState {
 
     /// Creates a production daemon [`HubState`] pointing SessionGraph at `sessiongraph_db_path()`
     /// and `sessiongraph_config_path()`.
-    pub fn for_daemon(store: FlockStore, auth_token: Option<String>) -> Arc<Self> {
+    pub fn for_daemon(
+        store: FlockStore,
+        auth_token: Option<String>,
+        admin_token: Option<String>,
+    ) -> Arc<Self> {
         let mut cfg = SessionGraphConfig::with_index_path(sessiongraph_db_path());
         cfg.num_threads = 2;
         let dsh_layout = DshLayout::from_env();
@@ -368,9 +397,11 @@ impl HubState {
         for provider in CodeBuddyAssetProvider::all() {
             asset_paths.register_provider(Arc::new(provider));
         }
-        Self::with_all_options_and_adapter(
+        Self::with_all_options_and_tokens(
             store,
             auth_token,
+            admin_token,
+            3_000,
             new_sessiongraph_engine_with_layouts(
                 cfg,
                 dsh_layout,
@@ -430,6 +461,31 @@ impl HubState {
     pub fn with_all_options_and_adapter(
         store: FlockStore,
         auth_token: Option<String>,
+        sessiongraph: Arc<SessionGraphEngine>,
+        sessiongraph_config_path: PathBuf,
+        harness_manager: Arc<dyn HarnessManager>,
+        asset_paths: AssetPaths,
+        agy_adapter: AntigravityRuntimeAdapter,
+    ) -> Arc<Self> {
+        Self::with_all_options_and_tokens(
+            store,
+            auth_token,
+            None,
+            0,
+            sessiongraph,
+            sessiongraph_config_path,
+            harness_manager,
+            asset_paths,
+            agy_adapter,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_all_options_and_tokens(
+        store: FlockStore,
+        auth_token: Option<String>,
+        admin_token: Option<String>,
+        gui_turn_settle_ms: u64,
         sessiongraph: Arc<SessionGraphEngine>,
         sessiongraph_config_path: PathBuf,
         harness_manager: Arc<dyn HarnessManager>,
@@ -588,10 +644,12 @@ impl HubState {
             zcode_adapter,
             queue_notify,
             goal_notify,
-            inflight_goal_tasks: std::sync::Mutex::new(HashMap::new()),
+            active_goal_dispatches: std::sync::Mutex::new(HashMap::new()),
+            gui_turn_settle_ms: AtomicU64::new(gui_turn_settle_ms),
             hub_inbox,
             harness_manager,
             auth_token,
+            admin_token,
             sessiongraph,
             sessiongraph_config_path,
             sg_sync_state: Arc::new(RwLock::new(None)),

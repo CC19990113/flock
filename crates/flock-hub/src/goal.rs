@@ -1,18 +1,50 @@
 use crate::queue::{dispatch_runtime_adapter_detailed, dispatch_ws_adapter};
-use crate::state::HubState;
+use crate::state::{ActiveGoalDispatch, HubState};
 use flock_core::{
-    now_unix_ms, ChatMessage, CreateGoalRequest, DeliveryRecord, DeliveryStatus, FlockError, Goal,
-    GoalAttentionPayload, GoalCallbackMode, GoalControlRequest, GoalDeletedPayload, GoalDetail,
-    GoalEvent, GoalStatus, GoalTask, GoalTaskReportRequest, GoalTaskStatus, InboundMode,
-    PeerEndpoint, PeerProfile, Result, Room, RunState, SendMessageRequest, SessionStrategy,
-    TargetRoute, WsAdapterTransport, WsUiEvent, DEFAULT_GOAL_LEASE_SECS,
+    now_unix_ms, strip_windows_verbatim_prefix, ChatMessage, CreateGoalRequest, DeliveryRecord,
+    DeliveryStatus, FlockError, Goal, GoalAttentionPayload, GoalCallbackMode, GoalControlRequest,
+    GoalDeletedPayload, GoalDetail, GoalEvent, GoalStatus, GoalTask, GoalTaskReportRequest,
+    GoalTaskStatus, InboundMode, PeerEndpoint, PeerProfile, Result, Room, RunState,
+    SendMessageRequest, SessionStrategy, TargetRoute, WsAdapterTransport, WsUiEvent,
+    DEFAULT_GOAL_LEASE_SECS,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::process::Stdio;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::process::Command;
 use uuid::Uuid;
+
+/// Trusted caller identity derived strictly from the authenticated transport layer
+/// (`AuthRole` + `x-flock-peer` / `?peer=`), never elevated by untrusted request body fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallerIdentity {
+    /// Authenticated human/admin caller (`admin.token` without a non-human peer override).
+    Human,
+    /// Authenticated peer caller (canonical peer ID).
+    Peer(String),
+}
+
+impl CallerIdentity {
+    pub fn is_human(&self) -> bool {
+        matches!(self, Self::Human)
+    }
+
+    pub fn peer_id(&self) -> Option<&str> {
+        match self {
+            Self::Human => None,
+            Self::Peer(id) => Some(id.as_str()),
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Human => "human",
+            Self::Peer(id) => id.as_str(),
+        }
+    }
+}
 
 pub const GOAL_SYSTEM_PEER: &str = "flock-goal";
 pub const MAX_TASKS_PER_GOAL: usize = 64;
@@ -106,7 +138,7 @@ fn insert_goal_room_message(
 
 pub async fn validate_and_create_goal(
     state: &Arc<HubState>,
-    caller_peer: &str,
+    caller: &CallerIdentity,
     req: CreateGoalRequest,
 ) -> Result<GoalDetail> {
     let title = req.title.trim().to_string();
@@ -121,7 +153,7 @@ pub async fn validate_and_create_goal(
             "goal description cannot be empty".to_string(),
         ));
     }
-    let raw_ws = req.workspace_path.trim().to_string();
+    let raw_ws = strip_windows_verbatim_prefix(req.workspace_path.trim());
     if raw_ws.is_empty() {
         return Err(FlockError::InvalidRequest(
             "workspace_path cannot be empty".to_string(),
@@ -135,7 +167,8 @@ pub async fn validate_and_create_goal(
             "workspace_path '{raw_ws}' is not a directory"
         )));
     }
-    let canonical_workspace = canonical_ws_path.to_string_lossy().to_string();
+    let canonical_workspace =
+        strip_windows_verbatim_prefix(&canonical_ws_path.to_string_lossy());
 
     if req.tasks.is_empty() {
         return Err(FlockError::InvalidRequest(
@@ -149,21 +182,42 @@ pub async fn validate_and_create_goal(
         )));
     }
 
-    let raw_origin = req
+    let body_from_peer = req
         .from_peer
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(caller_peer);
-    let is_human = raw_origin.eq_ignore_ascii_case("human");
-    let origin_peer = if is_human {
-        "human".to_string()
-    } else {
-        state
-            .store
-            .resolve_peer(raw_origin)?
-            .map(|p| p.id)
-            .ok_or_else(|| FlockError::NotFound(format!("unknown origin peer '{raw_origin}'")))?
+        .filter(|s| !s.is_empty());
+
+    let (is_human, origin_peer) = match caller {
+        CallerIdentity::Human => {
+            if let Some(fp) = body_from_peer {
+                if fp.eq_ignore_ascii_case("human") {
+                    (true, "human".to_string())
+                } else {
+                    let resolved = state
+                        .store
+                        .resolve_peer(fp)?
+                        .map(|p| p.id)
+                        .ok_or_else(|| FlockError::NotFound(format!("unknown origin peer '{fp}'")))?;
+                    (false, resolved)
+                }
+            } else {
+                (true, "human".to_string())
+            }
+        }
+        CallerIdentity::Peer(pid) => {
+            if body_from_peer.is_some_and(|fp| fp.eq_ignore_ascii_case("human")) {
+                return Err(FlockError::PermissionDenied(
+                    "peer credentials cannot spoof human identity in from_peer".to_string(),
+                ));
+            }
+            let resolved = state
+                .store
+                .resolve_peer(pid)?
+                .map(|p| p.id)
+                .ok_or_else(|| FlockError::NotFound(format!("unknown origin peer '{pid}'")))?;
+            (false, resolved)
+        }
     };
 
     let requested_cb = req.callback_mode.unwrap_or(GoalCallbackMode::Notify);
@@ -195,9 +249,9 @@ pub async fn validate_and_create_goal(
                 "duplicate task key '{key}'"
             )));
         }
-        if t.title.trim().is_empty() || t.instruction.trim().is_empty() {
+        if t.instruction.trim().is_empty() {
             return Err(FlockError::InvalidRequest(format!(
-                "task '{key}' title and instruction cannot be empty"
+                "task '{key}' instruction cannot be empty"
             )));
         }
         let assignee = state
@@ -336,11 +390,20 @@ pub async fn validate_and_create_goal(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| truncate_utf8_head(s, 2048));
+        let task_key = t.key.trim().to_string();
+        let task_title = {
+            let trimmed = t.title.trim();
+            if trimmed.is_empty() {
+                task_key.as_str()
+            } else {
+                trimmed
+            }
+        };
         tasks.push(GoalTask {
             id: format!("gtask-{}", Uuid::new_v4()),
             goal_id: goal_id.clone(),
-            key: t.key.trim().to_string(),
-            title: truncate_utf8_head(t.title.trim(), 256),
+            key: task_key.clone(),
+            title: truncate_utf8_head(task_title, 256),
             instruction: truncate_utf8_head(t.instruction.trim(), MAX_TEXT_FIELD_BYTES),
             assignee_peer: resolved_assignees[idx].clone(),
             blocked_by: normalized_deps[idx].clone(),
@@ -449,10 +512,7 @@ pub fn spawn_goal_worker(state: Arc<HubState>) {
                             if let Ok(Some(detail)) = state.store.get_goal_detail(&goal.id) {
                                 state.broadcast_ui(WsUiEvent::GoalUpdated(detail));
                             }
-                            let st = Arc::clone(&state);
-                            tokio::spawn(async move {
-                                dispatch_claimed_task(st, goal, task, upstream).await;
-                            });
+                            spawn_tracked_task_dispatch(Arc::clone(&state), goal, task, upstream);
                         }
                     }
                     Err(e) => {
@@ -500,13 +560,65 @@ fn format_task_dispatch_prompt(goal: &Goal, task: &GoalTask, upstream: &[GoalTas
     out
 }
 
-async fn dispatch_claimed_task(
+struct InflightTaskGuard {
+    state: Arc<HubState>,
+    task_id: String,
+    tx: tokio::sync::watch::Sender<bool>,
+    rx: tokio::sync::watch::Receiver<bool>,
+}
+
+impl Drop for InflightTaskGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.state.active_goal_dispatches.lock()
+            && let Some(existing) = map.get(&self.task_id)
+            && existing.done_rx.same_channel(&self.rx)
+        {
+            map.remove(&self.task_id);
+        }
+        let _ = self.tx.send(true);
+    }
+}
+
+fn spawn_tracked_task_dispatch(
     state: Arc<HubState>,
     goal: Goal,
     task: GoalTask,
     upstream: Vec<GoalTask>,
 ) {
+    let task_id = task.id.clone();
+    let (done_tx, done_rx) = tokio::sync::watch::channel(false);
+    let st_for_task = Arc::clone(&state);
+    let rx_for_guard = done_rx.clone();
+    let task_id_for_guard = task_id.clone();
+    let join_handle = tokio::spawn(async move {
+        let guard = InflightTaskGuard {
+            state: Arc::clone(&st_for_task),
+            task_id: task_id_for_guard,
+            tx: done_tx,
+            rx: rx_for_guard,
+        };
+        dispatch_claimed_task(st_for_task, goal, task, upstream, guard).await;
+    });
+    if let Ok(mut map) = state.active_goal_dispatches.lock() {
+        map.insert(
+            task_id,
+            ActiveGoalDispatch {
+                abort_handle: join_handle.abort_handle(),
+                done_rx,
+            },
+        );
+    }
+}
+
+async fn dispatch_claimed_task(
+    state: Arc<HubState>,
+    goal: Goal,
+    task: GoalTask,
+    upstream: Vec<GoalTask>,
+    inflight_guard: InflightTaskGuard,
+) {
     let Some(peer) = state.store.resolve_peer(&task.assignee_peer).ok().flatten() else {
+        drop(inflight_guard);
         let _ = fail_dispatched_task(&state, &task.id, "assignee peer disappeared").await;
         return;
     };
@@ -523,18 +635,19 @@ async fn dispatch_claimed_task(
     ) {
         Ok(m) => m,
         Err(e) => {
+            drop(inflight_guard);
             let _ = fail_dispatched_task(&state, &task.id, &format!("failed to insert room message: {e}")).await;
             return;
         }
     };
     state.hub_inbox.notify_room(&goal.room_id).await;
 
+    // Only resume an existing worker session when answering a `needs_input` question.
+    // Retries (`retry_count > 0`) always start a clean new session to escape blown context or broken tool state.
     let strategy = match task.worker_session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(sid) if task.pending_answer.is_some() || task.retry_count > 0 => {
-            SessionStrategy::Existing {
-                session_id: sid.to_string(),
-            }
-        }
+        Some(sid) if task.pending_answer.is_some() => SessionStrategy::Existing {
+            session_id: sid.to_string(),
+        },
         _ => SessionStrategy::New {
             title: Some(format!("[Goal] {}", task.title)),
             cwd: Some(goal.workspace_path.clone()),
@@ -574,42 +687,6 @@ async fn dispatch_claimed_task(
         Some(&msg.id),
         Some(&ephemeral_delivery.id),
     );
-
-    struct InflightTaskGuard {
-        state: Arc<HubState>,
-        task_id: String,
-        tx: tokio::sync::watch::Sender<bool>,
-        rx: tokio::sync::watch::Receiver<bool>,
-    }
-
-    impl InflightTaskGuard {
-        fn new(state: Arc<HubState>, task_id: String) -> Self {
-            let (tx, rx) = tokio::sync::watch::channel(false);
-            if let Ok(mut map) = state.inflight_goal_tasks.lock() {
-                map.insert(task_id.clone(), rx.clone());
-            }
-            Self {
-                state,
-                task_id,
-                tx,
-                rx,
-            }
-        }
-    }
-
-    impl Drop for InflightTaskGuard {
-        fn drop(&mut self) {
-            if let Ok(mut map) = self.state.inflight_goal_tasks.lock()
-                && let Some(existing) = map.get(&self.task_id)
-                && existing.same_channel(&self.rx)
-            {
-                map.remove(&self.task_id);
-            }
-            let _ = self.tx.send(true);
-        }
-    }
-
-    let inflight_guard = InflightTaskGuard::new(Arc::clone(&state), task.id.clone());
 
     let dispatch_res: Result<(Option<String>, String)> = match &peer.endpoint {
         PeerEndpoint::Remote { url, .. } => {
@@ -738,7 +815,7 @@ async fn fail_dispatched_task(state: &Arc<HubState>, task_id: &str, err_msg: &st
 
 pub async fn handle_task_report(
     state: &Arc<HubState>,
-    caller_peer: &str,
+    caller: &CallerIdentity,
     task_id: &str,
     req: GoalTaskReportRequest,
 ) -> Result<GoalDetail> {
@@ -753,20 +830,21 @@ pub async fn handle_task_report(
         return Err(FlockError::NotFound(format!("unknown goal '{}'", task.goal_id)));
     };
 
-    let canonical_caller = if caller_peer.eq_ignore_ascii_case("human") {
-        "human".to_string()
-    } else {
-        state
-            .store
-            .resolve_peer(caller_peer)?
-            .map(|p| p.id)
-            .unwrap_or_else(|| caller_peer.to_string())
-    };
-    if canonical_caller != "human" && canonical_caller != task.assignee_peer {
-        return Err(FlockError::PermissionDenied(format!(
-            "peer '{canonical_caller}' cannot report task '{}' assigned to '{}'",
-            task.key, task.assignee_peer
-        )));
+    if !caller.is_human() {
+        let canonical_caller = match caller.peer_id() {
+            Some(pid) => state
+                .store
+                .resolve_peer(pid)?
+                .map(|p| p.id)
+                .unwrap_or_else(|| pid.to_string()),
+            None => String::new(),
+        };
+        if canonical_caller != task.assignee_peer {
+            return Err(FlockError::PermissionDenied(format!(
+                "peer '{canonical_caller}' cannot report task '{}' assigned to '{}'",
+                task.key, task.assignee_peer
+            )));
+        }
     }
 
     if !matches!(
@@ -873,7 +951,9 @@ pub async fn handle_task_report(
         }
         GoalTaskStatus::Done => {
             if let Some(ref cmd) = task.verify_cmd {
-                let verify = run_verify_cmd(
+                let verify = run_verify_cmd_with_lease_renewal(
+                    state,
+                    &task.id,
                     &goal_detail.goal.canonical_workspace,
                     cmd,
                     DEFAULT_VERIFY_TIMEOUT_SECS,
@@ -995,7 +1075,9 @@ pub async fn handle_task_turn_finished(
         .then(|| truncate_utf8_tail(trailing_trimmed, MAX_VERIFY_OUTPUT_BYTES));
 
     if let Some(ref cmd) = task.verify_cmd {
-        let verify = run_verify_cmd(
+        let verify = run_verify_cmd_with_lease_renewal(
+            state,
+            &task.id,
             &goal_detail.goal.canonical_workspace,
             cmd,
             DEFAULT_VERIFY_TIMEOUT_SECS,
@@ -1092,6 +1174,43 @@ pub async fn on_session_turn_completed(
     else {
         return;
     };
+
+    // For interactive PushGui peers (e.g. DSH Desktop / Antigravity), a single assistant stream
+    // `end` frame can occur between tool-calling steps while the agent continues working.
+    // Wait a brief settle window and verify both the task is still Running AND the session
+    // remained Idle before treating the turn as finished and releasing the workspace lock.
+    let settle_ms = state.gui_turn_settle_ms.load(Ordering::Relaxed);
+    if settle_ms > 0
+        && let Ok(Some(peer)) = state.store.resolve_peer(peer_id)
+        && resolve_peer_inbound_mode(&state, &peer).await == InboundMode::PushGui
+    {
+        tokio::time::sleep(Duration::from_millis(settle_ms)).await;
+        let still_running = state
+            .store
+            .get_goal_task(&task.id)
+            .ok()
+            .flatten()
+            .is_some_and(|t| t.status == GoalTaskStatus::Running);
+        if !still_running {
+            return;
+        }
+        let session_still_idle = state
+            .store
+            .get_session(&peer.id, session_id)
+            .ok()
+            .flatten()
+            .is_none_or(|s| s.run_state == RunState::Idle);
+        if !session_still_idle {
+            tracing::debug!(
+                peer = %peer.id,
+                session_id = %session_id,
+                task_id = %task.id,
+                "skipping premature turn_completed fallback: GUI session resumed active work during settle window"
+            );
+            return;
+        }
+    }
+
     handle_task_turn_finished(&state, &task.id, content).await;
 }
 
@@ -1125,35 +1244,9 @@ pub async fn on_session_approval_blocked(
     .await;
 }
 
-fn resolve_goal_control_caller(
-    state: &HubState,
-    caller_peer: &str,
-    from_peer_override: Option<&str>,
-) -> Result<String> {
-    let trimmed_header = caller_peer.trim();
-    let caller_is_peer = !trimmed_header.is_empty() && !trimmed_header.eq_ignore_ascii_case("human");
-    let raw_caller = if caller_is_peer {
-        trimmed_header
-    } else {
-        from_peer_override
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("human")
-    };
-    if raw_caller.eq_ignore_ascii_case("human") {
-        Ok("human".to_string())
-    } else {
-        Ok(state
-            .store
-            .resolve_peer(raw_caller)?
-            .map(|p| p.id)
-            .unwrap_or_else(|| raw_caller.to_string()))
-    }
-}
-
 pub async fn handle_goal_control(
     state: &Arc<HubState>,
-    caller_peer: &str,
+    caller: &CallerIdentity,
     goal_id: &str,
     req: GoalControlRequest,
 ) -> Result<GoalDetail> {
@@ -1162,9 +1255,32 @@ pub async fn handle_goal_control(
         return Err(FlockError::NotFound(format!("unknown goal '{goal_id}'")));
     };
 
-    let canonical_caller =
-        resolve_goal_control_caller(state, caller_peer, req.from_peer.as_deref())?;
-    if canonical_caller != "human" && canonical_caller != existing.goal.origin_peer {
+    if !caller.is_human()
+        && req
+            .from_peer
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|fp| fp.eq_ignore_ascii_case("human"))
+    {
+        return Err(FlockError::PermissionDenied(
+            "peer credentials cannot spoof human identity in from_peer".to_string(),
+        ));
+    }
+
+    let is_human = caller.is_human();
+    let canonical_caller = if is_human {
+        "human".to_string()
+    } else {
+        match caller.peer_id() {
+            Some(pid) => state
+                .store
+                .resolve_peer(pid)?
+                .map(|p| p.id)
+                .unwrap_or_else(|| pid.to_string()),
+            None => String::new(),
+        }
+    };
+    if !is_human && canonical_caller != existing.goal.origin_peer {
         return Err(FlockError::PermissionDenied(format!(
             "only human or origin_peer '{}' may control goal '{}' (got '{}')",
             existing.goal.origin_peer, goal_id, canonical_caller
@@ -1176,19 +1292,17 @@ pub async fn handle_goal_control(
 
     match action.as_str() {
         "approve" => {
+            if !is_human {
+                return Err(FlockError::PermissionDenied(
+                    "only human/admin may approve pending_approval goals or needs_review tasks"
+                        .to_string(),
+                ));
+            }
             let task_id_opt = req
                 .task_id
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            if task_id_opt.is_none()
-                && existing.goal.status == GoalStatus::PendingApproval
-                && canonical_caller != "human"
-            {
-                return Err(FlockError::PermissionDenied(
-                    "only human may approve pending_approval verification commands".to_string(),
-                ));
-            }
             let detail = state
                 .store
                 .approve_goal_or_task(goal_id, task_id_opt, now)?;
@@ -1215,6 +1329,11 @@ pub async fn handle_goal_control(
             Ok(detail)
         }
         "skip_verify" => {
+            if !is_human {
+                return Err(FlockError::PermissionDenied(
+                    "only human/admin may skip_verify on pending_approval goals".to_string(),
+                ));
+            }
             let detail = state.store.approve_goal_without_verify(goal_id, now)?;
             let _ = insert_goal_room_message(
                 state,
@@ -1246,10 +1365,10 @@ pub async fn handle_goal_control(
             // If the first turn called flock_goal(report, needs_input) over MCP while its CLI
             // subprocess is still exiting, wait briefly so worker_session_id persists first.
             let inflight_rx = state
-                .inflight_goal_tasks
+                .active_goal_dispatches
                 .lock()
                 .ok()
-                .and_then(|map| map.get(task_id).cloned());
+                .and_then(|map| map.get(task_id).map(|d| d.done_rx.clone()));
             if let Some(mut rx) = inflight_rx {
                 let _ = tokio::time::timeout(Duration::from_secs(15), rx.wait_for(|done| *done)).await;
             }
@@ -1267,11 +1386,12 @@ pub async fn handle_goal_control(
                     .filter(|t| claimed_task.blocked_by.contains(&t.key))
                     .cloned()
                     .collect();
-                let goal_clone = detail.goal.clone();
-                let st = Arc::clone(state);
-                tokio::spawn(async move {
-                    dispatch_claimed_task(st, goal_clone, claimed_task, upstream).await;
-                });
+                spawn_tracked_task_dispatch(
+                    Arc::clone(state),
+                    detail.goal.clone(),
+                    claimed_task,
+                    upstream,
+                );
             } else {
                 state.goal_notify.notify_one();
             }
@@ -1301,8 +1421,58 @@ pub async fn handle_goal_control(
             Ok(detail)
         }
         "cancel" => {
-            let (detail, _prev_running) =
-                state.store.cancel_goal(goal_id, req.text.as_deref(), now)?;
+            let (detail, prev_running) =
+                state
+                    .store
+                    .cancel_goal_mark_only(goal_id, req.text.as_deref(), now)?;
+
+            // Abort running CLI dispatch futures and send cancel_session RPCs to GUI/WS workers
+            // BEFORE releasing workspace `goal_locks` so cancelled workers cannot race with new tasks.
+            let mut wait_receivers = Vec::new();
+            for running_task in &prev_running {
+                let active = state
+                    .active_goal_dispatches
+                    .lock()
+                    .ok()
+                    .and_then(|mut map| map.remove(&running_task.id));
+                if let Some(dispatch) = active {
+                    dispatch.abort_handle.abort();
+                    wait_receivers.push(dispatch.done_rx);
+                }
+
+                if let Some(sid) = running_task
+                    .worker_session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && let Ok(Some(peer)) = state.store.resolve_peer(&running_task.assignee_peer)
+                {
+                    if let Some(adapter) = state.runtime_adapter(peer.harness_kind) {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            adapter.cancel_session(&peer, sid),
+                        )
+                        .await;
+                    } else if state.ws_bus.is_connected(&peer.id).await {
+                        let _ = state
+                            .ws_bus
+                            .send_rpc(
+                                &peer.id,
+                                "cancel_session",
+                                serde_json::json!({ "session_id": sid }),
+                                Duration::from_secs(5),
+                            )
+                            .await;
+                    }
+                }
+            }
+
+            for mut rx in wait_receivers {
+                let _ = tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|done| *done))
+                    .await;
+            }
+
+            let _ = state.store.release_goal_locks(goal_id);
             let _ = insert_goal_room_message(
                 state,
                 &detail.goal.room_id,
@@ -1311,6 +1481,7 @@ pub async fn handle_goal_control(
             );
             state.hub_inbox.notify_room(&detail.goal.room_id).await;
             state.broadcast_ui(WsUiEvent::GoalUpdated(detail.clone()));
+            state.goal_notify.notify_one();
             Ok(detail)
         }
         other => Err(FlockError::InvalidRequest(format!(
@@ -1321,19 +1492,17 @@ pub async fn handle_goal_control(
 
 pub async fn handle_delete_goal(
     state: &Arc<HubState>,
-    caller_peer: &str,
+    caller: &CallerIdentity,
     goal_id: &str,
 ) -> Result<()> {
     let goal_id = goal_id.trim();
-    let Some(existing) = state.store.get_goal_detail(goal_id)? else {
+    if !caller.is_human() {
+        return Err(FlockError::PermissionDenied(
+            "only human/admin may delete goals".to_string(),
+        ));
+    }
+    if state.store.get_goal_detail(goal_id)?.is_none() {
         return Err(FlockError::NotFound(format!("unknown goal '{goal_id}'")));
-    };
-    let canonical_caller = resolve_goal_control_caller(state, caller_peer, None)?;
-    if canonical_caller != "human" && canonical_caller != existing.goal.origin_peer {
-        return Err(FlockError::PermissionDenied(format!(
-            "only human or origin_peer '{}' may delete goal '{}' (got '{}')",
-            existing.goal.origin_peer, goal_id, canonical_caller
-        )));
     }
     if state.store.delete_goal(goal_id)?.is_none() {
         return Err(FlockError::NotFound(format!("unknown goal '{goal_id}'")));
@@ -1344,23 +1513,189 @@ pub async fn handle_delete_goal(
     Ok(())
 }
 
+/// Decodes process stdout/stderr bytes into UTF-8.
+/// Fast-paths valid UTF-8; on Windows falls back to OEM codepage (e.g. CP936/GBK) then ANSI
+/// codepage via `MultiByteToWideChar` so localized Windows shell errors never garble into ``.
+pub fn decode_process_output(bytes: &[u8]) -> String {
+    if let Ok(utf8) = std::str::from_utf8(bytes) {
+        return utf8.to_string();
+    }
+    #[cfg(windows)]
+    {
+        if let Some(decoded) = decode_windows_codepage(bytes, 1, 0x0000_0008) // CP_OEMCP + MB_ERR_INVALID_CHARS
+            .or_else(|| decode_windows_codepage(bytes, 0, 0)) // CP_ACP
+        {
+            return decoded;
+        }
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[cfg(windows)]
+fn decode_windows_codepage(bytes: &[u8], codepage: u32, flags: u32) -> Option<String> {
+    if bytes.is_empty() {
+        return Some(String::new());
+    }
+    unsafe extern "system" {
+        fn MultiByteToWideChar(
+            code_page: u32,
+            dw_flags: u32,
+            lp_multi_byte_str: *const u8,
+            cb_multi_byte: i32,
+            lp_wide_char_str: *mut u16,
+            cch_wide_char: i32,
+        ) -> i32;
+    }
+    let len = i32::try_from(bytes.len()).ok()?;
+    let needed =
+        unsafe { MultiByteToWideChar(codepage, flags, bytes.as_ptr(), len, std::ptr::null_mut(), 0) };
+    if needed <= 0 {
+        return None;
+    }
+    let mut wide = vec![0u16; needed as usize];
+    let written = unsafe {
+        MultiByteToWideChar(
+            codepage,
+            flags,
+            bytes.as_ptr(),
+            len,
+            wide.as_mut_ptr(),
+            needed,
+        )
+    };
+    if written <= 0 {
+        return None;
+    }
+    wide.truncate(written as usize);
+    Some(String::from_utf16_lossy(&wide))
+}
+
+fn kill_process_tree(pid: u32) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        const SIGKILL: i32 = 9;
+        // Negative PID targets the entire process group created via `process_group(0)`.
+        let _ = unsafe { kill(-(pid as i32), SIGKILL) };
+    }
+}
+
+struct ProcessTreeKillGuard {
+    pid: Option<u32>,
+}
+
+impl ProcessTreeKillGuard {
+    fn new(pid: Option<u32>) -> Self {
+        Self { pid }
+    }
+
+    fn disarm(&mut self) {
+        self.pid = None;
+    }
+}
+
+impl Drop for ProcessTreeKillGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pid.take() {
+            kill_process_tree(pid);
+        }
+    }
+}
+
+struct LeaseRenewalGuard {
+    abort_handle: tokio::task::AbortHandle,
+}
+
+impl Drop for LeaseRenewalGuard {
+    fn drop(&mut self) {
+        self.abort_handle.abort();
+    }
+}
+
+async fn run_verify_cmd_with_lease_renewal(
+    state: &Arc<HubState>,
+    task_id: &str,
+    canonical_workspace: &str,
+    cmd: &str,
+    timeout_secs: u64,
+) -> VerifyOutcome {
+    let clamped_secs = timeout_secs.clamp(5, MAX_VERIFY_TIMEOUT_SECS);
+    let now = now_unix_ms();
+    let initial_extend_ms = (clamped_secs.saturating_add(60) as i64).saturating_mul(1000);
+    let _ = state
+        .store
+        .extend_task_lease(task_id, now.saturating_add(initial_extend_ms), now);
+
+    let st = Arc::clone(state);
+    let tid = task_id.to_string();
+    let renew_handle = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(30));
+        interval.tick().await; // skip immediate tick
+        loop {
+            interval.tick().await;
+            let t = now_unix_ms();
+            let _ = st
+                .store
+                .extend_task_lease(&tid, t.saturating_add(90_000), t);
+        }
+    });
+    let _lease_guard = LeaseRenewalGuard {
+        abort_handle: renew_handle.abort_handle(),
+    };
+
+    run_verify_cmd(canonical_workspace, cmd, clamped_secs).await
+}
+
 pub async fn run_verify_cmd(
     canonical_workspace: &str,
     cmd: &str,
     timeout_secs: u64,
 ) -> VerifyOutcome {
     let clamped_secs = timeout_secs.clamp(5, MAX_VERIFY_TIMEOUT_SECS);
-    let mut command = if cfg!(windows) {
+    let effective_cwd = strip_windows_verbatim_prefix(canonical_workspace);
+
+    #[cfg(windows)]
+    let mut command = {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let mut c = Command::new("cmd");
-        c.args(["/C", cmd]);
-        c
-    } else {
-        let mut c = Command::new("sh");
-        c.args(["-c", cmd]);
+        // `/D` disables AutoRun; `/S` strips strictly the single outer quote pair and preserves
+        // all inner quotes verbatim (preventing Rust CRT `\"` escaping from breaking PowerShell).
+        c.raw_arg("/D")
+            .raw_arg("/S")
+            .raw_arg("/C")
+            .raw_arg(format!("\"{cmd}\""))
+            .creation_flags(CREATE_NO_WINDOW);
         c
     };
+
+    #[cfg(not(windows))]
+    let mut command = {
+        let mut c = Command::new("sh");
+        c.args(["-c", cmd]);
+        #[cfg(unix)]
+        {
+            c.process_group(0);
+        }
+        c
+    };
+
     command
-        .current_dir(canonical_workspace)
+        .current_dir(&effective_cwd)
+        .env_remove("FLOCK_ADMIN_TOKEN")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1377,12 +1712,14 @@ pub async fn run_verify_cmd(
             };
         }
     };
+    let mut tree_guard = ProcessTreeKillGuard::new(child.id());
 
     match tokio::time::timeout(Duration::from_secs(clamped_secs), child.wait_with_output()).await {
         Ok(Ok(out)) => {
+            tree_guard.disarm();
             let mut combined = String::new();
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let stderr = String::from_utf8_lossy(&out.stderr);
+            let stdout = decode_process_output(&out.stdout);
+            let stderr = decode_process_output(&out.stderr);
             if !stdout.is_empty() {
                 combined.push_str(&stdout);
             }
@@ -1405,12 +1742,16 @@ pub async fn run_verify_cmd(
             timed_out: false,
             output_tail: format!("verify_cmd wait failed: {e}"),
         },
-        Err(_) => VerifyOutcome {
-            passed: false,
-            exit_code: None,
-            timed_out: true,
-            output_tail: format!("verify_cmd timed out after {clamped_secs}s"),
-        },
+        Err(_) => {
+            // Explicitly kill the entire process tree before returning timeout.
+            drop(tree_guard);
+            VerifyOutcome {
+                passed: false,
+                exit_code: None,
+                timed_out: true,
+                output_tail: format!("verify_cmd timed out after {clamped_secs}s"),
+            }
+        }
     }
 }
 

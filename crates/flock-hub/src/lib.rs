@@ -273,56 +273,24 @@ pub fn build_router(state: Arc<HubState>) -> Router {
 
     let cors = auth::build_cors_layer();
 
-    Router::new()
-        .route("/healthz", get(routes::healthz))
-        .route("/api/v1/status", get(routes::status))
-        .route("/api/v1/peers", get(routes::list_peers))
+    let admin_router = Router::new()
         .route(
             "/api/v1/peers/{id}",
             put(routes::upsert_peer).delete(routes::delete_peer),
         )
-        .route("/api/v1/peers/{id}/sessions", get(routes::list_peer_sessions))
-        .route("/api/v1/rooms", get(routes::list_rooms))
         .route(
             "/api/v1/rooms/{id}",
             patch(routes::update_room).delete(routes::delete_room),
         )
-        .route(
-            "/api/v1/rooms/{id}/messages",
-            get(routes::get_room_messages).post(routes::post_room_message),
-        )
-        .route("/api/v1/rooms/{id}/wait", get(routes::wait_room_messages))
-        .route(
-            "/api/v1/rooms/{id}/messages/{message_id}/work-record",
-            get(routes::get_message_work_record),
-        )
-        .route("/api/v1/messages", post(routes::post_message))
-        .route("/api/v1/messages/search", get(routes::search_messages))
-        .route("/api/v1/deliveries", get(routes::list_deliveries))
         .route("/api/v1/deliveries/{id}/cancel", post(routes::cancel_delivery))
         .route("/api/v1/deliveries/{id}/retry", post(routes::retry_delivery))
-        .route("/api/v1/sessiongraph/query", post(routes::sessiongraph_query))
-        .route("/api/v1/sessiongraph/status", get(routes::sessiongraph_status))
-        .route("/api/v1/sessiongraph/setup", get(routes::sessiongraph_setup))
-        .route(
-            "/api/v1/sessiongraph/discover",
-            get(routes::sessiongraph_discover),
-        )
-        .route("/api/v1/sessiongraph/sync", post(routes::sessiongraph_sync))
-        .route(
-            "/api/v1/sessiongraph/sync-status",
-            get(routes::sessiongraph_sync_status),
-        )
         .route("/api/v1/control/pause", post(routes::control_pause))
         .route("/api/v1/control/resume", post(routes::control_resume))
-        .route("/api/v1/harnesses", get(routes::harnesses_detect))
         .route("/api/v1/harnesses/apply", post(routes::harnesses_apply))
         .route(
             "/api/v1/harnesses/rollback",
             post(routes::harnesses_rollback),
         )
-        .route("/api/v1/harnesses/doctor", get(routes::harnesses_doctor))
-        .route("/api/v1/mcp/overview", get(routes::mcp_overview))
         .route("/api/v1/mcp/servers", post(routes::mcp_upsert_server))
         .route(
             "/api/v1/mcp/servers/{id}",
@@ -339,14 +307,6 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         )
         .route("/api/v1/mcp/adopt", post(routes::mcp_adopt))
         .route("/api/v1/mcp/rollback", post(routes::mcp_rollback))
-        .route("/api/v1/mcp/tools/list", post(routes::mcp_tools_list))
-        .route("/api/v1/mcp/tools/schema", post(routes::mcp_tools_schema))
-        .route("/api/v1/mcp/tools/call", post(routes::mcp_tools_call))
-        .route("/api/v1/skills/overview", get(routes::skills_overview))
-        .route(
-            "/api/v1/skills/{id}/content",
-            get(routes::skill_read_content),
-        )
         .route("/api/v1/skills", post(routes::skill_upsert))
         .route("/api/v1/skills/import", post(routes::skill_import))
         .route(
@@ -358,14 +318,65 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         .route("/api/v1/skills/rollback", post(routes::skill_rollback))
         .route(
             "/api/v1/assets/sources",
-            get(routes::assets_list_sources).post(routes::assets_add_source),
+            post(routes::assets_add_source),
         )
         .route(
             "/api/v1/assets/sources/{kind}/{id}",
             axum::routing::delete(routes::assets_remove_source),
         )
+        .route(
+            "/api/v1/goals/{id}",
+            axum::routing::delete(routes::delete_goal),
+        )
+        .route("/ws/ui", get(ws::ws_ui_handler))
+        .route_layer(middleware::from_fn(auth::require_admin_middleware))
+        .with_state(Arc::clone(&state));
+
+    Router::new()
+        .route("/healthz", get(routes::healthz))
+        .route("/api/v1/status", get(routes::status))
+        .route("/api/v1/peers", get(routes::list_peers))
+        .route("/api/v1/peers/{id}/sessions", get(routes::list_peer_sessions))
+        .route("/api/v1/rooms", get(routes::list_rooms))
+        .route(
+            "/api/v1/rooms/{id}/messages",
+            get(routes::get_room_messages).post(routes::post_room_message),
+        )
+        .route("/api/v1/rooms/{id}/wait", get(routes::wait_room_messages))
+        .route(
+            "/api/v1/rooms/{id}/messages/{message_id}/work-record",
+            get(routes::get_message_work_record),
+        )
+        .route("/api/v1/messages", post(routes::post_message))
+        .route("/api/v1/messages/search", get(routes::search_messages))
+        .route("/api/v1/deliveries", get(routes::list_deliveries))
+        .route("/api/v1/sessiongraph/query", post(routes::sessiongraph_query))
+        .route("/api/v1/sessiongraph/status", get(routes::sessiongraph_status))
+        .route("/api/v1/sessiongraph/setup", get(routes::sessiongraph_setup))
+        .route(
+            "/api/v1/sessiongraph/discover",
+            get(routes::sessiongraph_discover),
+        )
+        .route("/api/v1/sessiongraph/sync", post(routes::sessiongraph_sync))
+        .route(
+            "/api/v1/sessiongraph/sync-status",
+            get(routes::sessiongraph_sync_status),
+        )
+        .route("/api/v1/harnesses", get(routes::harnesses_detect))
+        .route("/api/v1/harnesses/doctor", get(routes::harnesses_doctor))
+        .route("/api/v1/mcp/overview", get(routes::mcp_overview))
+        .route("/api/v1/mcp/tools/list", post(routes::mcp_tools_list))
+        .route("/api/v1/mcp/tools/schema", post(routes::mcp_tools_schema))
+        .route("/api/v1/mcp/tools/call", post(routes::mcp_tools_call))
+        .route("/api/v1/skills/overview", get(routes::skills_overview))
+        .route(
+            "/api/v1/skills/{id}/content",
+            get(routes::skill_read_content),
+        )
+        .route("/api/v1/assets/sources", get(routes::assets_list_sources))
         .route("/api/v1/goals", get(routes::list_goals).post(routes::create_goal))
-        .route("/api/v1/goals/{id}", get(routes::get_goal).delete(routes::delete_goal))
+        .route("/api/v1/goals/{id}", get(routes::get_goal))
+        .route("/api/v1/goals/{id}/events", get(routes::list_goal_events))
         .route("/api/v1/goals/{id}/control", post(routes::control_goal))
         .route(
             "/api/v1/goals/{id}/tasks/{task_id}/report",
@@ -376,8 +387,8 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             post(routes::report_goal_task),
         )
         .route("/ws/adapter/{peer_id}", get(ws::ws_adapter_handler))
-        .route("/ws/ui", get(ws::ws_ui_handler))
         .with_state(Arc::clone(&state))
+        .merge(admin_router)
         .nest("/api/v1/adapters/antigravity", antigravity_router)
         .merge(mcp_router)
         .layer(middleware::from_fn_with_state(

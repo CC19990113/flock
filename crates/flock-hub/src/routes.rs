@@ -1,8 +1,10 @@
+use crate::auth::AuthRole;
 use crate::error::HubHttpError;
+use crate::goal::CallerIdentity;
 use crate::queue::validate_and_enqueue;
 use crate::state::{sessiongraph_source_for_harness, HubState};
 use axum::{
-    extract::{Path, Query, State},
+    extract::{Extension, Path, Query, State},
     http::HeaderMap,
     Json,
 };
@@ -17,7 +19,8 @@ use flock_assets::{
 };
 use flock_core::{
     ApplyResult, CreateGoalRequest, DeliveryRecord, DeliveryStatus, DoctorReport, FlockError,
-    GoalControlRequest, GoalDetail, GoalStatus, GoalTaskReportRequest, HarnessActionRequest,
+    GoalControlRequest, GoalDetail, GoalEventsPage, GoalStatus, GoalTaskReportRequest,
+    HarnessActionRequest,
     HarnessDetection, HealthResponse, MessageSearchHit, MessageWorkRecordResponse, PeerProfile,
     PeerStatusSummary, Room, RoomDeletedPayload, RunState, SendMessageRequest,
     SendMessageResponse, SessionFilter, SessionGraphSetupResponse, SessionGraphSourceDiscovery,
@@ -1133,22 +1136,81 @@ pub async fn assets_remove_source(
 pub struct ListGoalsQuery {
     #[serde(default)]
     pub status: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub offset: Option<usize>,
 }
 
-fn caller_peer_from_headers(state: &HubState, headers: &HeaderMap) -> String {
-    if let Some(raw) = headers.get("x-flock-peer").and_then(|v| v.to_str().ok()) {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            if trimmed.eq_ignore_ascii_case("human") {
-                return "human".to_string();
+#[derive(Debug, Deserialize)]
+pub struct ListGoalEventsQuery {
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub offset: Option<usize>,
+}
+
+fn extract_caller_identity(
+    state: &HubState,
+    auth_role: AuthRole,
+    headers: &HeaderMap,
+    body_peer_hint: Option<&str>,
+) -> Result<CallerIdentity, FlockError> {
+    let header_raw = headers
+        .get("x-flock-peer")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    match auth_role {
+        AuthRole::Admin => {
+            if let Some(raw) = header_raw {
+                if raw.eq_ignore_ascii_case("human") {
+                    return Ok(CallerIdentity::Human);
+                }
+                let resolved = state
+                    .store
+                    .resolve_peer(raw)?
+                    .map(|p| p.id)
+                    .unwrap_or_else(|| raw.to_string());
+                Ok(CallerIdentity::Peer(resolved))
+            } else {
+                Ok(CallerIdentity::Human)
             }
-            if let Ok(Some(p)) = state.store.resolve_peer(trimmed) {
-                return p.id;
+        }
+        AuthRole::Peer => {
+            if let Some(raw) = header_raw {
+                if raw.eq_ignore_ascii_case("human") {
+                    return Err(FlockError::PermissionDenied(
+                        "peer credentials cannot claim human identity".to_string(),
+                    ));
+                }
+                let resolved = state
+                    .store
+                    .resolve_peer(raw)?
+                    .map(|p| p.id)
+                    .unwrap_or_else(|| raw.to_string());
+                return Ok(CallerIdentity::Peer(resolved));
             }
-            return trimmed.to_string();
+            if let Some(hint) = body_peer_hint.map(str::trim).filter(|s| !s.is_empty()) {
+                if hint.eq_ignore_ascii_case("human") {
+                    return Err(FlockError::PermissionDenied(
+                        "peer credentials cannot claim human identity".to_string(),
+                    ));
+                }
+                let resolved = state
+                    .store
+                    .resolve_peer(hint)?
+                    .map(|p| p.id)
+                    .unwrap_or_else(|| hint.to_string());
+                return Ok(CallerIdentity::Peer(resolved));
+            }
+            Err(FlockError::PermissionDenied(
+                "peer identity required: send x-flock-peer header (peer credentials cannot default to human)"
+                    .to_string(),
+            ))
         }
     }
-    "human".to_string()
 }
 
 pub async fn list_goals(
@@ -1161,7 +1223,9 @@ pub async fn list_goals(
         })?),
         None => None,
     };
-    let goals = state.store.list_goal_details(filter)?;
+    let goals = state
+        .store
+        .list_goal_details_paged(filter, q.limit, q.offset)?;
     Ok(Json(goals))
 }
 
@@ -1176,12 +1240,34 @@ pub async fn get_goal(
     Ok(Json(detail))
 }
 
+pub async fn list_goal_events(
+    Path(id): Path<String>,
+    Query(q): Query<ListGoalEventsQuery>,
+    State(state): State<Arc<HubState>>,
+) -> ApiResult<GoalEventsPage> {
+    let limit = q.limit.unwrap_or(50).clamp(1, 200);
+    let offset = q.offset.unwrap_or(0);
+    let Some((events, total)) = state.store.list_goal_events(&id, limit, offset)? else {
+        return Err(FlockError::NotFound(format!("unknown goal '{id}'")).into());
+    };
+    let has_more = offset.saturating_add(events.len()) < total;
+    Ok(Json(GoalEventsPage {
+        goal_id: id,
+        events,
+        total,
+        limit,
+        offset,
+        has_more,
+    }))
+}
+
 pub async fn create_goal(
     State(state): State<Arc<HubState>>,
+    Extension(auth_role): Extension<AuthRole>,
     headers: HeaderMap,
     Json(req): Json<CreateGoalRequest>,
 ) -> ApiResult<GoalDetail> {
-    let caller = caller_peer_from_headers(&state, &headers);
+    let caller = extract_caller_identity(&state, auth_role, &headers, req.from_peer.as_deref())?;
     let detail = crate::goal::validate_and_create_goal(&state, &caller, req).await?;
     Ok(Json(detail))
 }
@@ -1189,10 +1275,11 @@ pub async fn create_goal(
 pub async fn control_goal(
     Path(id): Path<String>,
     State(state): State<Arc<HubState>>,
+    Extension(auth_role): Extension<AuthRole>,
     headers: HeaderMap,
     Json(req): Json<GoalControlRequest>,
 ) -> ApiResult<GoalDetail> {
-    let caller = caller_peer_from_headers(&state, &headers);
+    let caller = extract_caller_identity(&state, auth_role, &headers, req.from_peer.as_deref())?;
     let detail = crate::goal::handle_goal_control(&state, &caller, &id, req).await?;
     Ok(Json(detail))
 }
@@ -1200,9 +1287,10 @@ pub async fn control_goal(
 pub async fn delete_goal(
     Path(id): Path<String>,
     State(state): State<Arc<HubState>>,
+    Extension(auth_role): Extension<AuthRole>,
     headers: HeaderMap,
 ) -> ApiResult<serde_json::Value> {
-    let caller = caller_peer_from_headers(&state, &headers);
+    let caller = extract_caller_identity(&state, auth_role, &headers, None)?;
     crate::goal::handle_delete_goal(&state, &caller, &id).await?;
     Ok(Json(serde_json::json!({ "deleted": true, "id": id })))
 }
@@ -1210,20 +1298,11 @@ pub async fn delete_goal(
 pub async fn report_goal_task(
     Path(task_id): Path<String>,
     State(state): State<Arc<HubState>>,
+    Extension(auth_role): Extension<AuthRole>,
     headers: HeaderMap,
     Json(req): Json<GoalTaskReportRequest>,
 ) -> ApiResult<GoalDetail> {
-    let header_caller = caller_peer_from_headers(&state, &headers);
-    let caller = if header_caller != "human" {
-        header_caller
-    } else {
-        req.from_peer
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or(header_caller)
-    };
+    let caller = extract_caller_identity(&state, auth_role, &headers, req.from_peer.as_deref())?;
     let detail = crate::goal::handle_task_report(&state, &caller, &task_id, req).await?;
     Ok(Json(detail))
 }
@@ -1231,6 +1310,7 @@ pub async fn report_goal_task(
 pub async fn report_goal_task_with_goal(
     Path((goal_id, task_id)): Path<(String, String)>,
     State(state): State<Arc<HubState>>,
+    Extension(auth_role): Extension<AuthRole>,
     headers: HeaderMap,
     Json(req): Json<GoalTaskReportRequest>,
 ) -> ApiResult<GoalDetail> {
@@ -1244,17 +1324,7 @@ pub async fn report_goal_task_with_goal(
         ))
         .into());
     }
-    let header_caller = caller_peer_from_headers(&state, &headers);
-    let caller = if header_caller != "human" {
-        header_caller
-    } else {
-        req.from_peer
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or(header_caller)
-    };
+    let caller = extract_caller_identity(&state, auth_role, &headers, req.from_peer.as_deref())?;
     let detail = crate::goal::handle_task_report(&state, &caller, &task_id, req).await?;
     Ok(Json(detail))
 }

@@ -1,3 +1,5 @@
+use crate::auth::AuthRole;
+use crate::goal::CallerIdentity;
 use crate::inbox::{
     DEFAULT_ANTIGRAVITY_WAIT_SECS, DEFAULT_PULL_INBOX_WAIT_SECS, MAX_WAIT_INBOX_SECS,
 };
@@ -86,6 +88,37 @@ fn caller_peer_from_ctx(state: &HubState, ctx: &RequestContext<RoleServer>) -> O
         }
     }
     None
+}
+
+fn auth_role_from_ctx(ctx: &RequestContext<RoleServer>) -> AuthRole {
+    ctx.extensions
+        .get::<http::request::Parts>()
+        .and_then(|parts| parts.extensions.get::<AuthRole>())
+        .copied()
+        .unwrap_or(AuthRole::Peer)
+}
+
+fn goal_caller_from_mcp_ctx(
+    state: &HubState,
+    ctx: &RequestContext<RoleServer>,
+) -> Result<CallerIdentity, ErrorData> {
+    let role = auth_role_from_ctx(ctx);
+    let Some(peer_raw) = caller_peer_from_ctx(state, ctx) else {
+        return Err(ErrorData::invalid_params(
+            "missing peer identity: connect to /mcp?peer=<peer_id> or provide x-flock-peer header (MCP never defaults to human)",
+            None,
+        ));
+    };
+    if peer_raw.eq_ignore_ascii_case("human") {
+        if role == AuthRole::Admin {
+            return Ok(CallerIdentity::Human);
+        }
+        return Err(ErrorData::invalid_params(
+            "peer credentials cannot claim human identity over /mcp",
+            None,
+        ));
+    }
+    Ok(CallerIdentity::Peer(peer_raw))
 }
 
 fn json_result(val: Value) -> Result<CallToolResult, ErrorData> {
@@ -316,8 +349,9 @@ pub struct McpCallParams {
 pub struct GoalTaskInputParam {
     /// Short unique key within the goal (e.g. "db", "api", "ui"), used in blocked_by.
     pub key: String,
-    /// Concise task title.
-    pub title: String,
+    /// Optional concise task title (defaults to `key` if omitted or empty).
+    #[serde(default)]
+    pub title: Option<String>,
     /// Detailed execution instruction for the assigned peer.
     pub instruction: String,
     /// Target peer ID or alias (e.g. "claude", "cc", "chatgpt", "dsh", "antigravity", "grok", "codebuddy_cn", "zcode").
@@ -813,17 +847,17 @@ impl FlockMcpServer {
         json_result(res)
     }
 
-    #[tool(description = "Manage multi-peer Goal DAGs: operation='create' (submit flat DAG of tasks with blocked_by, optional lock_key & verify_cmd), 'get' (inspect a goal by goal_id/room_id or list compact status), 'report' (assigned worker reports done/needs_input/failed), or 'control' (origin/human runs approve/answer/retry/pause/resume/cancel).")]
+    #[tool(description = "Manage multi-peer Goal DAGs: operation='create' (submit flat DAG of tasks with blocked_by, optional lock_key & verify_cmd), 'get' (inspect a goal by goal_id/room_id or list compact status), 'report' (assigned worker reports done/needs_input/failed), or 'control' (origin/human runs approve/skip_verify/answer/retry/pause/resume/cancel; approve and skip_verify require human/admin).")]
     pub async fn flock_goal(
         &self,
         ctx: RequestContext<RoleServer>,
         Parameters(params): Parameters<GoalParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let caller_peer = caller_peer_from_ctx(&self.state, &ctx).unwrap_or_else(|| "human".to_string());
         let op = params.operation.trim().to_ascii_lowercase();
 
         match op.as_str() {
             "create" => {
+                let caller = goal_caller_from_mcp_ctx(&self.state, &ctx)?;
                 let title = params
                     .title
                     .ok_or_else(|| ErrorData::invalid_params("create requires title", None))?;
@@ -852,14 +886,23 @@ impl FlockMcpServer {
                 };
                 let tasks = raw_tasks
                     .into_iter()
-                    .map(|t| GoalTaskInput {
-                        key: t.key,
-                        title: t.title,
-                        instruction: t.instruction,
-                        assignee_peer: t.assignee_peer,
-                        blocked_by: t.blocked_by,
-                        lock_key: t.lock_key,
-                        verify_cmd: t.verify_cmd,
+                    .map(|t| {
+                        let fallback_title = t
+                            .title
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(t.key.trim())
+                            .to_string();
+                        GoalTaskInput {
+                            key: t.key,
+                            title: fallback_title,
+                            instruction: t.instruction,
+                            assignee_peer: t.assignee_peer,
+                            blocked_by: t.blocked_by,
+                            lock_key: t.lock_key,
+                            verify_cmd: t.verify_cmd,
+                        }
                     })
                     .collect();
 
@@ -868,13 +911,13 @@ impl FlockMcpServer {
                     description,
                     acceptance: params.acceptance,
                     workspace_path,
-                    from_peer: Some(caller_peer.clone()),
+                    from_peer: Some(caller.as_str().to_string()),
                     from_session: params.from_session,
                     callback_mode,
                     lease_timeout_secs: params.lease_timeout_secs,
                     tasks,
                 };
-                let detail = crate::goal::validate_and_create_goal(&self.state, &caller_peer, req)
+                let detail = crate::goal::validate_and_create_goal(&self.state, &caller, req)
                     .await
                     .map_err(map_flock_err)?;
                 json_result(serde_json::to_value(detail).unwrap_or(Value::Null))
@@ -978,6 +1021,7 @@ impl FlockMcpServer {
                 json_result(json!({ "goals": compact }))
             }
             "report" => {
+                let caller = goal_caller_from_mcp_ctx(&self.state, &ctx)?;
                 let task_id = params
                     .task_id
                     .as_deref()
@@ -1001,15 +1045,16 @@ impl FlockMcpServer {
                     summary: params.summary,
                     question: params.question,
                     session_id: params.from_session,
-                    from_peer: Some(caller_peer.clone()),
+                    from_peer: Some(caller.as_str().to_string()),
                 };
                 let detail =
-                    crate::goal::handle_task_report(&self.state, &caller_peer, task_id, req)
+                    crate::goal::handle_task_report(&self.state, &caller, task_id, req)
                         .await
                         .map_err(map_flock_err)?;
                 json_result(serde_json::to_value(detail).unwrap_or(Value::Null))
             }
             "control" => {
+                let caller = goal_caller_from_mcp_ctx(&self.state, &ctx)?;
                 let goal_id = params
                     .goal_id
                     .as_deref()
@@ -1027,10 +1072,10 @@ impl FlockMcpServer {
                     action,
                     task_id: params.task_id,
                     text: params.text,
-                    from_peer: Some(caller_peer.clone()),
+                    from_peer: Some(caller.as_str().to_string()),
                 };
                 let detail =
-                    crate::goal::handle_goal_control(&self.state, &caller_peer, goal_id, req)
+                    crate::goal::handle_goal_control(&self.state, &caller, goal_id, req)
                         .await
                         .map_err(map_flock_err)?;
                 json_result(serde_json::to_value(detail).unwrap_or(Value::Null))

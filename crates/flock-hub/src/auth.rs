@@ -13,6 +13,15 @@ use serde_json::json;
 use std::sync::Arc;
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
+/// Authenticated caller privilege tier injected by [`bearer_auth_middleware`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthRole {
+    /// Human / management client holding `admin.token` (Desktop app or local `flock` CLI).
+    Admin,
+    /// Peer AI harness holding `auth.token` (MCP clients, DSH plugin, Antigravity hooks/bridge).
+    Peer,
+}
+
 fn is_valid_port(port: &str) -> bool {
     !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
 }
@@ -97,36 +106,70 @@ pub async fn host_origin_middleware(req: Request, next: Next) -> Response {
 }
 
 /// Enforces Bearer token authentication (`Authorization: Bearer <token>` or `?token=<token>`)
-/// on all routes except `GET /healthz` when `state.auth_token` is `Some` and
-/// `FLOCK_ALLOW_INSECURE_LOCAL` is not `"1"`.
+/// on all routes except `GET /healthz`, and injects [`AuthRole`] into request extensions:
+/// - Matching `state.admin_token` -> [`AuthRole::Admin`]
+/// - Matching `state.auth_token`  -> [`AuthRole::Peer`]
+/// - When neither token is configured (unit tests) or `FLOCK_ALLOW_INSECURE_LOCAL=1`,
+///   requests with a non-human `x-flock-peer` header receive [`AuthRole::Peer`] and others
+///   receive [`AuthRole::Admin`].
 pub async fn bearer_auth_middleware(
     State(state): State<Arc<HubState>>,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> Response {
     if req.method() == Method::GET && req.uri().path() == "/healthz" {
         return next.run(req).await;
     }
 
-    if std::env::var("FLOCK_ALLOW_INSECURE_LOCAL")
+    let insecure_local = std::env::var("FLOCK_ALLOW_INSECURE_LOCAL")
         .ok()
         .as_deref()
-        == Some("1")
-    {
+        == Some("1");
+
+    if insecure_local || (state.auth_token.is_none() && state.admin_token.is_none()) {
+        let has_peer_identity = req
+            .headers()
+            .get("x-flock-peer")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty() && !s.eq_ignore_ascii_case("human"));
+        let role = if has_peer_identity {
+            AuthRole::Peer
+        } else {
+            AuthRole::Admin
+        };
+        req.extensions_mut().insert(role);
         return next.run(req).await;
     }
 
-    let Some(ref expected) = state.auth_token else {
-        return next.run(req).await;
+    let provided = extract_bearer_token(&req).or_else(|| extract_query_token(&req));
+    let Some(tok) = provided else {
+        return unauthorized("missing or invalid bearer token");
     };
 
-    if extract_bearer_token(&req).is_some_and(|tok| constant_time_eq(&tok, expected))
-        || extract_query_token(&req).is_some_and(|tok| constant_time_eq(&tok, expected))
+    if let Some(ref admin_expected) = state.admin_token
+        && constant_time_eq(&tok, admin_expected)
     {
+        req.extensions_mut().insert(AuthRole::Admin);
+        return next.run(req).await;
+    }
+
+    if let Some(ref peer_expected) = state.auth_token
+        && constant_time_eq(&tok, peer_expected)
+    {
+        req.extensions_mut().insert(AuthRole::Peer);
         return next.run(req).await;
     }
 
     unauthorized("missing or invalid bearer token")
+}
+
+/// Route-level guard requiring [`AuthRole::Admin`] (human/management credentials).
+pub async fn require_admin_middleware(req: Request, next: Next) -> Response {
+    match req.extensions().get::<AuthRole>() {
+        Some(AuthRole::Admin) => next.run(req).await,
+        _ => forbidden("admin privileges required (use admin.token)"),
+    }
 }
 
 fn extract_bearer_token(req: &Request) -> Option<String> {
