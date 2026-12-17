@@ -922,19 +922,82 @@ export const App: React.FC = () => {
     };
   }, [refreshAll]);
 
+  const notifiedUpdateVersionRef = useRef<string | null>(null);
+  const updateInfoRef = useRef<UpdateCheckResult | null>(null);
+  updateInfoRef.current = updateInfo;
+  const installingUpdateRef = useRef(false);
+
+  const handleInstallUpdate = useCallback(async (overrideInfo?: UpdateCheckResult) => {
+    if (installingUpdateRef.current) return;
+    const target = overrideInfo ?? updateInfoRef.current;
+    if (!isTauriEnv() || !target?.downloadUrl || !target?.assetName) return;
+    installingUpdateRef.current = true;
+    setInstallingUpdate(true);
+    setUpdateProgress({
+      stage: "downloading",
+      downloadedBytes: 0,
+      totalBytes: target.assetSize ?? null,
+      percent: 0,
+      message: "Preparing download...",
+    });
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      const res = await invoke<{ action: string; message: string }>("download_and_install_update", {
+        downloadUrl: target.downloadUrl,
+        assetName: target.assetName,
+        sha256Url: target.sha256Url ?? null,
+      });
+      toast.success(res.message);
+      if (res.action !== "restarting") {
+        installingUpdateRef.current = false;
+        setInstallingUpdate(false);
+      }
+    } catch (err) {
+      installingUpdateRef.current = false;
+      setInstallingUpdate(false);
+      setUpdateProgress(null);
+      toast.error(
+        fmt(tRef.current.settings.update.installFailedToast, {
+          err: err instanceof Error ? err.message : String(err),
+        })
+      );
+    }
+  }, []);
+
   const handleCheckUpdate = useCallback(async (silent = false) => {
     if (!isTauriEnv()) return;
     setCheckingUpdate(true);
     try {
       const { invoke } = await import("@tauri-apps/api/core");
       const res = await invoke<UpdateCheckResult>("check_app_update");
+      updateInfoRef.current = res;
       setUpdateInfo(res);
-      if (!silent) {
-        if (res.hasUpdate) {
-          toast.info(fmt(tRef.current.settings.update.availableToast, { version: res.latestVersion }));
-        } else {
-          toast.success(fmt(tRef.current.settings.update.upToDateToast, { version: res.currentVersion }));
+      if (res.hasUpdate) {
+        const shouldNotify =
+          !silent || notifiedUpdateVersionRef.current !== res.latestVersion;
+        if (shouldNotify) {
+          notifiedUpdateVersionRef.current = res.latestVersion;
+          const canOneClick = Boolean(res.canInstallInApp && res.downloadUrl && res.assetName);
+          toast.info(
+            fmt(tRef.current.settings.update.availableToast, { version: res.latestVersion }),
+            {
+              duration: 12000,
+              action: {
+                label: canOneClick
+                  ? tRef.current.settings.update.updateNowAction
+                  : tRef.current.settings.update.viewUpdateAction,
+                onClick: () => {
+                  setActiveTab("settings");
+                  if (canOneClick) {
+                    void handleInstallUpdate(res);
+                  }
+                },
+              },
+            }
+          );
         }
+      } else if (!silent) {
+        toast.success(fmt(tRef.current.settings.update.upToDateToast, { version: res.currentVersion }));
       }
     } catch (err) {
       if (!silent) {
@@ -947,39 +1010,7 @@ export const App: React.FC = () => {
     } finally {
       setCheckingUpdate(false);
     }
-  }, []);
-
-  const handleInstallUpdate = useCallback(async () => {
-    if (!isTauriEnv() || !updateInfo?.downloadUrl || !updateInfo?.assetName) return;
-    setInstallingUpdate(true);
-    setUpdateProgress({
-      stage: "downloading",
-      downloadedBytes: 0,
-      totalBytes: updateInfo.assetSize ?? null,
-      percent: 0,
-      message: "Preparing download...",
-    });
-    try {
-      const { invoke } = await import("@tauri-apps/api/core");
-      const res = await invoke<{ action: string; message: string }>("download_and_install_update", {
-        downloadUrl: updateInfo.downloadUrl,
-        assetName: updateInfo.assetName,
-        sha256Url: updateInfo.sha256Url ?? null,
-      });
-      toast.success(res.message);
-      if (res.action !== "restarting") {
-        setInstallingUpdate(false);
-      }
-    } catch (err) {
-      setInstallingUpdate(false);
-      setUpdateProgress(null);
-      toast.error(
-        fmt(tRef.current.settings.update.installFailedToast, {
-          err: err instanceof Error ? err.message : String(err),
-        })
-      );
-    }
-  }, [updateInfo]);
+  }, [handleInstallUpdate]);
 
   const handleOpenExternalUrl = useCallback(async (url: string) => {
     if (!url) return;

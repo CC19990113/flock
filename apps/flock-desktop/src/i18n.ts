@@ -395,6 +395,8 @@ export interface Messages {
       installFailedToast: string;
       upToDateToast: string;
       availableToast: string;
+      updateNowAction: string;
+      viewUpdateAction: string;
     };
   };
   mcp: {
@@ -1246,6 +1248,8 @@ const EN_MESSAGES: Messages = {
       installFailedToast: "Update failed: {err}",
       upToDateToast: "Flock v{version} is already up to date.",
       availableToast: "New version Flock v{version} is available.",
+      updateNowAction: "Update Now",
+      viewUpdateAction: "View Update",
     },
   },
   mcp: {
@@ -2128,6 +2132,8 @@ const ZH_MESSAGES: Messages = {
       installFailedToast: "应用内更新失败：{err}",
       upToDateToast: "Flock v{version} 已是最新版本。",
       availableToast: "发现新版本 Flock v{version}。",
+      updateNowAction: "立即更新",
+      viewUpdateAction: "查看更新",
     },
   },
   mcp: {

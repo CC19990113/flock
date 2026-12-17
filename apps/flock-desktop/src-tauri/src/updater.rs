@@ -585,13 +585,17 @@ async fn install_platform_package(
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     let pid_str = std::process::id().to_string();
-    let cli_hint = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("flock.exe")))
+    let app_exe = std::env::current_exe().unwrap_or_default();
+    let cli_hint = app_exe
+        .parent()
+        .map(|d| d.join("flock.exe"))
         .unwrap_or_default();
 
     // All paths are passed strictly via environment variables (zero string interpolation)
     // so arbitrary characters in temp paths cannot inject into PowerShell.
+    // Runs NSIS silently (`/S`) so no "Already Installed" wizard dialog pops up, stops
+    // any running `flock.exe` holding file locks beforehand, syncs daemon + adapters
+    // afterward, relaunches Flock Desktop, and always cleans up the temp staging dir.
     let ps_script = r#"
 $ErrorActionPreference = 'SilentlyContinue'
 try {
@@ -600,18 +604,43 @@ try {
     if (-not (Get-Process -Id $oldPid -ErrorAction SilentlyContinue)) { break }
     Start-Sleep -Milliseconds 250
   }
-  $proc = Start-Process -FilePath $env:FLOCK_INSTALLER -Wait -PassThru
-  if ($proc -and $proc.ExitCode -eq 0) {
+
+  $findFlockExe = {
     $candidates = @()
     if ($env:LOCALAPPDATA) { $candidates += (Join-Path $env:LOCALAPPDATA 'Flock\flock.exe') }
     if ($env:FLOCK_CLI_HINT) { $candidates += $env:FLOCK_CLI_HINT }
     $cmd = Get-Command flock.exe -ErrorAction SilentlyContinue
     if ($cmd) { $candidates += $cmd.Source }
-    $flockExe = $candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+    $candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+  }
+
+  # Stop running flock.exe daemon before NSIS overwrites binaries in %LOCALAPPDATA%\Flock
+  $prevFlock = & $findFlockExe
+  if ($prevFlock) {
+    & $prevFlock service stop *> $null
+  }
+  Get-Process -Name 'flock' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+  Start-Sleep -Milliseconds 400
+
+  $proc = Start-Process -FilePath $env:FLOCK_INSTALLER -ArgumentList '/S' -Wait -PassThru
+  if ($proc -and $proc.ExitCode -eq 0) {
+    $flockExe = & $findFlockExe
     if ($flockExe) {
       & $flockExe service restart *> $null
       Start-Sleep -Seconds 1
       & $flockExe apply all *> $null
+    }
+
+    $appCandidates = @()
+    if ($env:FLOCK_APP_EXE) { $appCandidates += $env:FLOCK_APP_EXE }
+    if ($env:LOCALAPPDATA) {
+      $appCandidates += (Join-Path $env:LOCALAPPDATA 'Flock\flock-desktop.exe')
+      $appCandidates += (Join-Path $env:LOCALAPPDATA 'Flock\Flock.exe')
+    }
+    $flockApp = $appCandidates | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+    $alreadyRunning = Get-Process -Name 'flock-desktop','Flock' -ErrorAction SilentlyContinue
+    if ($flockApp -and -not $alreadyRunning) {
+      Start-Process -FilePath $flockApp
     }
   }
 } finally {
@@ -626,6 +655,7 @@ try {
         .env("FLOCK_OLD_PID", &pid_str)
         .env("FLOCK_INSTALLER", &installer_path)
         .env("FLOCK_STAGE_DIR", &stage_dir)
+        .env("FLOCK_APP_EXE", &app_exe)
         .env("FLOCK_CLI_HINT", &cli_hint)
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
@@ -634,7 +664,7 @@ try {
         .spawn()
         .map_err(|e| {
             let _ = std::fs::remove_dir_all(&stage_dir);
-            format!("Failed to launch Windows installer helper: {e}")
+            format!("Failed to launch Windows silent updater helper: {e}")
         })?;
 
     emit_progress(
@@ -642,18 +672,18 @@ try {
         "restarting",
         100,
         Some(100),
-        "Installer launched; closing Flock...",
+        "Update verified; installing silently and restarting Flock...",
     );
 
     let app_exit = app.clone();
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(Duration::from_millis(350)).await;
         app_exit.exit(0);
     });
 
     Ok(InstallUpdateResult {
-        action: "launched_installer".to_string(),
-        message: "Installer launched; closing Flock...".to_string(),
+        action: "restarting".to_string(),
+        message: "Update verified; installing silently and restarting Flock...".to_string(),
     })
 }
 
