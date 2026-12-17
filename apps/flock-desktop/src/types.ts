@@ -365,6 +365,8 @@ export interface GoalTask {
   blocked_by_lock_holder?: string | null;
   verify_cmd?: string | null;
   status: GoalTaskStatus;
+  completion_source?: string | null;
+  approved_by?: string | null;
   summary?: string | null;
   question?: string | null;
   pending_answer?: string | null;

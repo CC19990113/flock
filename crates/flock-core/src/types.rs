@@ -1084,6 +1084,10 @@ pub struct GoalTask {
     pub verify_cmd: Option<String>,
     pub status: GoalTaskStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub question: Option<String>,

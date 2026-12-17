@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 const GOAL_COLUMNS: &str = "id, title, description, acceptance, workspace_path, canonical_workspace, origin_peer, origin_session, room_id, status, callback_mode, lease_timeout_secs, created_at, updated_at, parent_goal_id, parent_task_id, root_goal_id, depth";
-const GOAL_TASK_COLUMNS: &str = "id, goal_id, key, title, instruction, assignee_peer, blocked_by_json, lock_key, verify_cmd, status, summary, question, pending_answer, verify_output, worker_session_id, dispatch_message_id, delivery_id, attempt, retry_count, started_at, lease_expires_at, created_at, updated_at";
+const GOAL_TASK_COLUMNS: &str = "id, goal_id, key, title, instruction, assignee_peer, blocked_by_json, lock_key, verify_cmd, status, summary, question, pending_answer, verify_output, worker_session_id, dispatch_message_id, delivery_id, attempt, retry_count, started_at, lease_expires_at, created_at, updated_at, completion_source, approved_by";
 const GOAL_EVENT_COLUMNS: &str = "id, goal_id, task_id, kind, detail, created_at";
 
 fn row_to_goal(row: &rusqlite::Row<'_>) -> rusqlite::Result<Goal> {
@@ -56,6 +56,8 @@ fn row_to_goal_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<GoalTask> {
         blocked_by_lock_holder: None,
         verify_cmd: row.get(8)?,
         status: GoalTaskStatus::parse_str(&status_raw).unwrap_or(GoalTaskStatus::Pending),
+        completion_source: row.get(23)?,
+        approved_by: row.get(24)?,
         summary: row.get(10)?,
         question: row.get(11)?,
         pending_answer: row.get(12)?,
@@ -374,11 +376,11 @@ impl FlockStore {
                     summary, question, pending_answer, verify_output,
                     worker_session_id, dispatch_message_id, delivery_id,
                     attempt, retry_count, started_at, lease_expires_at,
-                    created_at, updated_at
+                    created_at, updated_at, completion_source, approved_by
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
                     ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20,
-                    ?21, ?22, ?23
+                    ?21, ?22, ?23, ?24, ?25
                  )",
                 params![
                     t.id,
@@ -404,6 +406,8 @@ impl FlockStore {
                     t.lease_expires_at,
                     t.created_at,
                     t.updated_at,
+                    t.completion_source,
+                    t.approved_by,
                 ],
             )
             .map_err(|e| FlockError::Storage(e.to_string()))?;
@@ -920,13 +924,24 @@ impl FlockStore {
             task.pending_answer = None;
         }
         task.status = new_status;
+        if new_status == GoalTaskStatus::Done {
+            task.completion_source = Some(if event_detail.contains("turn end fallback") {
+                "auto_fallback".to_string()
+            } else if event_kind == "verified" {
+                "verified".to_string()
+            } else {
+                "reported".to_string()
+            });
+            task.approved_by = None;
+        }
         task.lease_expires_at = None;
         task.updated_at = now_ms;
 
         tx.execute(
             "UPDATE goal_tasks
              SET status = ?2, summary = ?3, question = ?4, pending_answer = ?5,
-                 verify_output = ?6, lease_expires_at = NULL, updated_at = ?7
+                 verify_output = ?6, lease_expires_at = NULL, updated_at = ?7,
+                 completion_source = ?8, approved_by = ?9
              WHERE id = ?1",
             params![
                 task.id,
@@ -936,6 +951,8 @@ impl FlockStore {
                 task.pending_answer,
                 task.verify_output,
                 now_ms,
+                task.completion_source,
+                task.approved_by,
             ],
         )
         .map_err(|e| FlockError::Storage(e.to_string()))?;
@@ -1111,7 +1128,8 @@ impl FlockStore {
              SET status = 'pending', retry_count = ?2, summary = NULL, question = NULL,
                  pending_answer = NULL, verify_output = NULL, worker_session_id = NULL,
                  dispatch_message_id = NULL, delivery_id = NULL, started_at = NULL,
-                 lease_expires_at = NULL, updated_at = ?3
+                 lease_expires_at = NULL, completion_source = NULL, approved_by = NULL,
+                 updated_at = ?3
              WHERE id = ?1",
             params![task.id, next_retry as i64, now_ms],
         )
@@ -1140,6 +1158,19 @@ impl FlockStore {
         task_id: Option<&str>,
         now_ms: i64,
     ) -> Result<GoalDetail> {
+        self.approve_goal_or_task_with_note(goal_id, task_id, None, now_ms)
+    }
+
+    pub fn approve_goal_or_task_with_note(
+        &self,
+        goal_id: &str,
+        task_id: Option<&str>,
+        approval_note: Option<&str>,
+        now_ms: i64,
+    ) -> Result<GoalDetail> {
+        const GENERIC_FALLBACK_SUMMARY: &str =
+            "Worker turn completed without calling flock_goal(report); review output before approving.";
+
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1174,9 +1205,22 @@ impl FlockStore {
                     task.key, task.status
                 )));
             }
+            let note_trimmed = approval_note.map(str::trim).filter(|s| !s.is_empty());
+            let next_summary = match note_trimmed {
+                Some(note) => Some(note.to_string()),
+                None => match task.summary.as_deref().map(str::trim) {
+                    None | Some("") | Some(GENERIC_FALLBACK_SUMMARY) => {
+                        Some("Manually approved as done by human.".to_string())
+                    }
+                    Some(existing) => Some(existing.to_string()),
+                },
+            };
             tx.execute(
-                "UPDATE goal_tasks SET status = 'done', lease_expires_at = NULL, updated_at = ?2 WHERE id = ?1",
-                params![task.id, now_ms],
+                "UPDATE goal_tasks
+                 SET status = 'done', summary = ?2, completion_source = 'human_override',
+                     approved_by = 'human', lease_expires_at = NULL, updated_at = ?3
+                 WHERE id = ?1",
+                params![task.id, next_summary, now_ms],
             )
             .map_err(|e| FlockError::Storage(e.to_string()))?;
             tx.execute("DELETE FROM goal_locks WHERE task_id = ?1", params![task.id])
@@ -1186,7 +1230,7 @@ impl FlockStore {
                 goal_id,
                 Some(&task.id),
                 "approved",
-                &format!("Task '{}' manually approved as done", task.key),
+                &format!("Task '{}' manually approved as done (human_override)", task.key),
                 now_ms,
             )?;
             recompute_and_update_goal_status_conn(&tx, goal_id, now_ms)?;
@@ -1214,6 +1258,64 @@ impl FlockStore {
         tx.commit().map_err(|e| FlockError::Storage(e.to_string()))?;
         load_goal_detail_conn(&conn, goal_id)?
             .ok_or_else(|| FlockError::Storage("goal missing after approve".to_string()))
+    }
+
+    pub fn renew_task_lease(
+        &self,
+        goal_id: &str,
+        task_id: &str,
+        extend_secs: u64,
+        caller_label: &str,
+        now_ms: i64,
+    ) -> Result<GoalDetail> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+
+        let sql = format!(
+            "SELECT {GOAL_TASK_COLUMNS} FROM goal_tasks WHERE id = ?1 AND goal_id = ?2"
+        );
+        let Some(task) = tx
+            .query_row(&sql, params![task_id, goal_id], row_to_goal_task)
+            .optional()
+            .map_err(|e| FlockError::Storage(e.to_string()))?
+        else {
+            return Err(FlockError::NotFound(format!(
+                "unknown task '{task_id}' in goal '{goal_id}'"
+            )));
+        };
+        if task.status != GoalTaskStatus::Running {
+            return Err(FlockError::InvalidRequest(format!(
+                "task '{}' is '{}' (expected 'running' to renew lease)",
+                task.key, task.status
+            )));
+        }
+        let extend_ms = (extend_secs.clamp(60, 7200) as i64).saturating_mul(1000);
+        let new_expires = now_ms.saturating_add(extend_ms);
+        tx.execute(
+            "UPDATE goal_tasks
+             SET lease_expires_at = MAX(COALESCE(lease_expires_at, 0), ?2), updated_at = ?3
+             WHERE id = ?1 AND status = 'running'",
+            params![task.id, new_expires, now_ms],
+        )
+        .map_err(|e| FlockError::Storage(e.to_string()))?;
+        insert_goal_event_conn(
+            &tx,
+            goal_id,
+            Some(&task.id),
+            "lease_renewed",
+            &format!(
+                "Task '{}' lease renewed by '{}' (+{}s)",
+                task.key,
+                caller_label,
+                extend_secs.clamp(60, 7200)
+            ),
+            now_ms,
+        )?;
+        tx.commit().map_err(|e| FlockError::Storage(e.to_string()))?;
+        load_goal_detail_conn(&conn, goal_id)?
+            .ok_or_else(|| FlockError::Storage("goal missing after lease renewal".to_string()))
     }
 
     pub fn approve_goal_without_verify(&self, goal_id: &str, now_ms: i64) -> Result<GoalDetail> {
@@ -1593,6 +1695,8 @@ mod tests {
                 blocked_by_lock_holder: None,
                 verify_cmd: None,
                 status: GoalTaskStatus::Pending,
+                completion_source: None,
+                approved_by: None,
                 summary: None,
                 question: None,
                 pending_answer: None,

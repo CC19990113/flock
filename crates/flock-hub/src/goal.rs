@@ -533,6 +533,8 @@ pub async fn validate_and_create_goal(
             blocked_by_lock_holder: None,
             verify_cmd,
             status: GoalTaskStatus::Pending,
+            completion_source: None,
+            approved_by: None,
             summary: None,
             question: None,
             pending_answer: None,
@@ -707,8 +709,14 @@ fn format_task_dispatch_prompt(goal: &Goal, task: &GoalTask, upstream: &[GoalTas
     }
     out.push_str(&format!("\n\n## Your Task Instruction\n{}", task.instruction));
     out.push_str(&format!(
-        "\n\n## Mandatory Reporting Protocol\nWhen finished (or if blocked needing clarification), you MUST call:\n`flock_goal(operation=\"report\", task_id=\"{}\", status=\"done\" | \"needs_input\" | \"failed\", summary=\"...\" or question=\"...\")`",
-        task.id
+        "\n\n## Mandatory Reporting Protocol\nWhen finished (or if blocked), call `flock_goal` with ONE of these exact valid calls:\n\
+- Completed:\n  `flock_goal(operation=\"report\", task_id=\"{tid}\", status=\"done\", summary=\"Concise summary of changes\")`\n\
+- Blocked needing user/origin clarification:\n  `flock_goal(operation=\"report\", task_id=\"{tid}\", status=\"needs_input\", question=\"Specific question\")`\n\
+- Failed:\n  `flock_goal(operation=\"report\", task_id=\"{tid}\", status=\"failed\", summary=\"Failure reason\")`\n\
+- Long-running task (> {}s)? Extend lease anytime with:\n  `flock_goal(operation=\"control\", goal_id=\"{gid}\", action=\"renew_lease\", task_id=\"{tid}\")`",
+        goal.lease_timeout_secs,
+        tid = task.id,
+        gid = goal.id,
     ));
     out
 }
@@ -801,10 +809,19 @@ async fn dispatch_claimed_task(
         Some(sid) if task.pending_answer.is_some() => SessionStrategy::Existing {
             session_id: sid.to_string(),
         },
-        _ => SessionStrategy::New {
-            title: Some(format!("[Goal] {}", task.title)),
-            cwd: Some(goal.workspace_path.clone()),
-        },
+        _ => {
+            let short_gid: String = goal
+                .id
+                .strip_prefix("goal-")
+                .unwrap_or(&goal.id)
+                .chars()
+                .take(8)
+                .collect();
+            SessionStrategy::New {
+                title: Some(format!("[Goal #{short_gid}/{}] {}", task.key, task.title)),
+                cwd: Some(goal.workspace_path.clone()),
+            }
+        }
     };
 
     let session_key = match &strategy {
@@ -1442,6 +1459,23 @@ pub async fn handle_goal_control(
             None => String::new(),
         }
     };
+    let action = req.action.trim().to_ascii_lowercase();
+    let now = now_unix_ms();
+
+    let is_assigned_worker_renew = action == "renew_lease"
+        && !is_human
+        && req
+            .task_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|tid| {
+                existing
+                    .tasks
+                    .iter()
+                    .any(|t| t.id == tid && t.assignee_peer == canonical_caller)
+            });
+
     let has_ancestor_origin_access = if !is_human && canonical_caller != existing.goal.origin_peer {
         let mut allowed = false;
         for ancestor_id in [
@@ -1462,15 +1496,16 @@ pub async fn handle_goal_control(
     } else {
         false
     };
-    if !is_human && canonical_caller != existing.goal.origin_peer && !has_ancestor_origin_access {
+    if !is_human
+        && canonical_caller != existing.goal.origin_peer
+        && !has_ancestor_origin_access
+        && !is_assigned_worker_renew
+    {
         return Err(FlockError::PermissionDenied(format!(
             "only human or origin_peer '{}' may control goal '{}' (got '{}')",
             existing.goal.origin_peer, goal_id, canonical_caller
         )));
     }
-
-    let action = req.action.trim().to_ascii_lowercase();
-    let now = now_unix_ms();
 
     match action.as_str() {
         "approve" => {
@@ -1485,9 +1520,12 @@ pub async fn handle_goal_control(
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let detail = state
-                .store
-                .approve_goal_or_task(goal_id, task_id_opt, now)?;
+            let detail = state.store.approve_goal_or_task_with_note(
+                goal_id,
+                task_id_opt,
+                req.text.as_deref(),
+                now,
+            )?;
             state.broadcast_ui(WsUiEvent::GoalUpdated(detail.clone()));
             if detail.goal.status == GoalStatus::Completed {
                 emit_goal_attention(
@@ -1691,8 +1729,35 @@ pub async fn handle_goal_control(
             state.goal_notify.notify_one();
             Ok(detail)
         }
+        "renew_lease" => {
+            let task_id = req
+                .task_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    FlockError::InvalidRequest("renew_lease requires task_id".to_string())
+                })?;
+            let extend_secs = req
+                .text
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(existing.goal.lease_timeout_secs)
+                .clamp(60, 7200);
+            let detail = state.store.renew_task_lease(
+                goal_id,
+                task_id,
+                extend_secs,
+                &canonical_caller,
+                now,
+            )?;
+            state.broadcast_ui(WsUiEvent::GoalUpdated(detail.clone()));
+            Ok(detail)
+        }
         other => Err(FlockError::InvalidRequest(format!(
-            "unsupported goal control action '{other}'; expected approve | skip_verify | answer | retry | pause | resume | cancel"
+            "unsupported goal control action '{other}'; expected approve | skip_verify | answer | retry | pause | resume | cancel | renew_lease"
         ))),
     }
 }

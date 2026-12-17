@@ -1412,3 +1412,126 @@ async fn nested_goal_lifecycle_deadlock_guard_parent_control_mirroring_and_casca
     let child_after = state.store.get_goal_detail(&child.goal.id).unwrap().unwrap();
     assert_eq!(child_after.goal.status, GoalStatus::Cancelled);
 }
+
+#[tokio::test]
+async fn completion_source_audit_human_override_summary_and_worker_lease_renewal() {
+    let (state, dir) = make_state();
+    let ws = dir.path().to_string_lossy().to_string();
+
+    let created = validate_and_create_goal(
+        &state,
+        &CallerIdentity::Peer("antigravity".into()),
+        CreateGoalRequest {
+            title: "Audit & Lease Renewal".into(),
+            description: "Verify completion_source and renew_lease".into(),
+            acceptance: None,
+            workspace_path: ws,
+            from_peer: None,
+            from_session: None,
+            callback_mode: None,
+            lease_timeout_secs: Some(300),
+            parent_goal_id: None,
+            parent_task_id: None,
+            tasks: vec![
+                task_in("t_reported", "claude", vec![], Some("l1"), None),
+                task_in("t_override", "dsh", vec![], Some("l2"), None),
+            ],
+        },
+    )
+    .await
+    .unwrap();
+
+    let claimed = state.store.claim_next_ready_tasks(now_unix_ms(), 4).unwrap();
+    assert_eq!(claimed.len(), 2);
+    let t_rep_id = created.tasks[0].id.clone();
+    let t_ovr_id = created.tasks[1].id.clone();
+
+    // Unassigned peer cannot renew_lease
+    let deny = handle_goal_control(
+        &state,
+        &CallerIdentity::Peer("chatgpt".into()),
+        &created.goal.id,
+        GoalControlRequest {
+            action: "renew_lease".into(),
+            task_id: Some(t_rep_id.clone()),
+            text: Some("600".into()),
+            from_peer: None,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(deny, FlockError::PermissionDenied(_)));
+
+    // Assigned worker (`claude`) CAN renew its own lease
+    let before_exp = state
+        .store
+        .get_goal_task(&t_rep_id)
+        .unwrap()
+        .unwrap()
+        .lease_expires_at
+        .unwrap();
+    let renewed = handle_goal_control(
+        &state,
+        &CallerIdentity::Peer("claude".into()),
+        &created.goal.id,
+        GoalControlRequest {
+            action: "renew_lease".into(),
+            task_id: Some(t_rep_id.clone()),
+            text: Some("900".into()),
+            from_peer: None,
+        },
+    )
+    .await
+    .unwrap();
+    let after_exp = renewed.tasks[0].lease_expires_at.unwrap();
+    assert!(after_exp > before_exp);
+    assert!(renewed.recent_events.iter().any(|e| e.kind == "lease_renewed"));
+
+    // Reported task gets completion_source = "reported"
+    let reported = handle_task_report(
+        &state,
+        &CallerIdentity::Peer("claude".into()),
+        &t_rep_id,
+        GoalTaskReportRequest {
+            status: GoalTaskStatus::Done,
+            summary: Some("Implemented cleanly".into()),
+            question: None,
+            session_id: None,
+            from_peer: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(reported.tasks[0].completion_source.as_deref(), Some("reported"));
+    assert_eq!(reported.tasks[0].approved_by, None);
+
+    // Fallback needs_review + human approve sets human_override and replaces generic warning summary
+    handle_task_turn_finished(&state, &t_ovr_id, "").await;
+    let approved = handle_goal_control(
+        &state,
+        &CallerIdentity::Human,
+        &created.goal.id,
+        GoalControlRequest {
+            action: "approve".into(),
+            task_id: Some(t_ovr_id.clone()),
+            text: None,
+            from_peer: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(approved.goal.status, GoalStatus::Completed);
+    assert_eq!(
+        approved.tasks[1].completion_source.as_deref(),
+        Some("human_override")
+    );
+    assert_eq!(approved.tasks[1].approved_by.as_deref(), Some("human"));
+    assert!(
+        !approved.tasks[1]
+            .summary
+            .as_deref()
+            .unwrap_or("")
+            .contains("review output before approving"),
+        "human override must not leave generic fallback warning as final summary"
+    );
+}

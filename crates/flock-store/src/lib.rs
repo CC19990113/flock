@@ -307,6 +307,8 @@ impl FlockStore {
         Self::ensure_column_exists(&conn, "goals", "parent_task_id", "TEXT")?;
         Self::ensure_column_exists(&conn, "goals", "root_goal_id", "TEXT")?;
         Self::ensure_column_exists(&conn, "goals", "depth", "INTEGER NOT NULL DEFAULT 0")?;
+        Self::ensure_column_exists(&conn, "goal_tasks", "completion_source", "TEXT")?;
+        Self::ensure_column_exists(&conn, "goal_tasks", "approved_by", "TEXT")?;
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_goals_parent ON goals (parent_goal_id);
              CREATE INDEX IF NOT EXISTS idx_goals_root ON goals (root_goal_id);",
