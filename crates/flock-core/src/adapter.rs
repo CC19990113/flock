@@ -140,6 +140,11 @@ pub trait HarnessRuntimeAdapter: Send + Sync {
     /// Dispatches one debounced batch of room messages to the harness.
     async fn dispatch(&self, req: AdapterDispatchRequest) -> Result<AdapterDispatchOutcome>;
 
+    /// Best-effort cancellation of an active session/turn (e.g. WS `cancel_session` RPC).
+    async fn cancel_session(&self, _peer: &PeerProfile, _session_id: &str) -> Result<()> {
+        Ok(())
+    }
+
     /// Hook notified whenever `peer_id` emits an outbound message (e.g. to stop a live tailer).
     async fn on_outbound_message(&self, _peer_id: &str, _message: &ChatMessage) {}
 

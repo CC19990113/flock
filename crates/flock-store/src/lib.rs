@@ -376,10 +376,55 @@ impl FlockStore {
             pruned = true;
         }
         let inserted = self.seed_missing_default_peers()?;
-        if !toml_existed || inserted > 0 || pruned {
+        let alias_backfilled = self.backfill_chatgpt_codex_alias()?;
+        if !toml_existed || inserted > 0 || pruned || alias_backfilled {
             self.write_peers_toml()?;
         }
         Ok(())
+    }
+
+    fn backfill_chatgpt_codex_alias(&self) -> Result<bool> {
+        const META_KEY: &str = "migrated_chatgpt_codex_alias";
+        let already_migrated = {
+            let conn = self.lock_conn()?;
+            conn.query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![META_KEY],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| FlockError::Storage(e.to_string()))?
+            .as_deref()
+                == Some("1")
+        };
+        if already_migrated {
+            return Ok(false);
+        }
+
+        let mut updated = false;
+        let peers = self.list_peers()?;
+        let codex_taken = peers.iter().any(|p| {
+            p.id.eq_ignore_ascii_case("codex")
+                || p.aliases
+                    .iter()
+                    .any(|a| normalize_peer_alias(a).as_deref() == Some("codex"))
+        });
+        if !codex_taken
+            && let Some(mut chatgpt) = peers.into_iter().find(|p| p.id == "chatgpt")
+        {
+            chatgpt.aliases.push("codex".to_string());
+            self.upsert_peer_db_only(&chatgpt)?;
+            updated = true;
+        }
+
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, '1')
+             ON CONFLICT(key) DO UPDATE SET value = '1'",
+            params![META_KEY],
+        )
+        .map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(updated)
     }
 
     fn prune_deprecated_peers_db_only(&self) -> Result<usize> {
@@ -973,7 +1018,7 @@ impl FlockStore {
         let mut stmt = conn
             .prepare(
                 "SELECT id, room_id, from_peer, from_session, content, reply_to, hop_count, attachments_json, created_at
-                 FROM messages WHERE room_id = ?1 ORDER BY created_at DESC LIMIT ?2",
+                 FROM messages WHERE room_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT ?2",
             )
             .map_err(|e| FlockError::Storage(e.to_string()))?;
         let rows = stmt
@@ -1011,7 +1056,7 @@ impl FlockStore {
                      FROM messages_fts f
                      JOIN messages m ON m.id = f.message_id
                      WHERE messages_fts MATCH ?1 AND m.room_id = ?2
-                     ORDER BY m.created_at DESC
+                     ORDER BY m.created_at DESC, m.rowid DESC
                      LIMIT ?3",
                 )?;
                 let rows = stmt.query_map(params![trimmed, rid, effective_limit], row_to_message)?;
@@ -1024,7 +1069,7 @@ impl FlockStore {
                      FROM messages_fts f
                      JOIN messages m ON m.id = f.message_id
                      WHERE messages_fts MATCH ?1
-                     ORDER BY m.created_at DESC
+                     ORDER BY m.created_at DESC, m.rowid DESC
                      LIMIT ?2",
                 )?;
                 let rows = stmt.query_map(params![trimmed, effective_limit], row_to_message)?;
@@ -1055,7 +1100,7 @@ impl FlockStore {
                     "SELECT id, room_id, from_peer, from_session, content, reply_to, hop_count, attachments_json, created_at
                      FROM messages
                      WHERE room_id = ?1 AND LOWER(content) LIKE ?2 ESCAPE '\\'
-                     ORDER BY created_at DESC
+                     ORDER BY created_at DESC, rowid DESC
                      LIMIT ?3",
                 )
                 .map_err(|e| FlockError::Storage(e.to_string()))?;
@@ -1073,7 +1118,7 @@ impl FlockStore {
                     "SELECT id, room_id, from_peer, from_session, content, reply_to, hop_count, attachments_json, created_at
                      FROM messages
                      WHERE LOWER(content) LIKE ?1 ESCAPE '\\'
-                     ORDER BY created_at DESC
+                     ORDER BY created_at DESC, rowid DESC
                      LIMIT ?2",
                 )
                 .map_err(|e| FlockError::Storage(e.to_string()))?;
@@ -1141,7 +1186,7 @@ impl FlockStore {
         if let Some(status) = status_filter {
             let status_json = serde_json::to_string(&status)?;
             let sql = format!(
-                "SELECT {DELIVERY_COLUMNS} FROM deliveries WHERE status = ?1 ORDER BY created_at DESC LIMIT ?2"
+                "SELECT {DELIVERY_COLUMNS} FROM deliveries WHERE status = ?1 ORDER BY created_at DESC, rowid DESC LIMIT ?2"
             );
             let mut stmt = conn
                 .prepare(&sql)
@@ -1154,7 +1199,7 @@ impl FlockStore {
             }
         } else {
             let sql = format!(
-                "SELECT {DELIVERY_COLUMNS} FROM deliveries ORDER BY created_at DESC LIMIT ?1"
+                "SELECT {DELIVERY_COLUMNS} FROM deliveries ORDER BY created_at DESC, rowid DESC LIMIT ?1"
             );
             let mut stmt = conn
                 .prepare(&sql)
@@ -1178,7 +1223,7 @@ impl FlockStore {
             "SELECT {DELIVERY_COLUMNS}
              FROM deliveries
              WHERE status IN (?1, ?2, ?3)
-             ORDER BY created_at ASC"
+             ORDER BY created_at ASC, rowid ASC"
         );
         let mut stmt = conn
             .prepare(&sql)
@@ -1377,7 +1422,7 @@ impl FlockStore {
                 "SELECT {DELIVERY_COLUMNS}
                  FROM deliveries
                  WHERE status IN (?1, ?2)
-                 ORDER BY created_at ASC"
+                 ORDER BY created_at ASC, rowid ASC"
             );
             let mut stmt = conn
                 .prepare(&sql)

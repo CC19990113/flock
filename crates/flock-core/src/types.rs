@@ -380,7 +380,7 @@ pub fn default_peers() -> Vec<PeerProfile> {
         PeerProfile {
             id: "chatgpt".to_string(),
             display_name: "ChatGPT".to_string(),
-            aliases: Vec::new(),
+            aliases: vec!["codex".to_string()],
             harness_kind: HarnessKind::ChatGpt,
             capabilities: vec![
                 "coding".to_string(),
@@ -1119,8 +1119,19 @@ pub struct GoalDetail {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalEventsPage {
+    pub goal_id: String,
+    pub events: Vec<GoalEvent>,
+    pub total: usize,
+    pub limit: usize,
+    pub offset: usize,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GoalTaskInput {
     pub key: String,
+    #[serde(default)]
     pub title: String,
     pub instruction: String,
     pub assignee_peer: String,

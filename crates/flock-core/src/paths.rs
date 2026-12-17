@@ -1143,6 +1143,25 @@ pub fn auth_token_path() -> PathBuf {
     flock_home().join("auth.token")
 }
 
+pub fn admin_token_path() -> PathBuf {
+    flock_home().join("admin.token")
+}
+
+/// Strips Windows extended-length verbatim path prefixes (`\\?\C:\...` -> `C:\...`,
+/// `\\?\UNC\server\share` -> `\\server\share`) while leaving normal paths untouched.
+pub fn strip_windows_verbatim_prefix(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{rest}");
+    }
+    if let Some(rest) = path.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return rest.to_string();
+        }
+    }
+    path.to_string()
+}
+
 pub fn logs_dir() -> PathBuf {
     flock_home().join("logs")
 }
@@ -1162,9 +1181,8 @@ pub fn launchd_plist_path() -> PathBuf {
         .join("ai.flock.daemon.plist")
 }
 
-/// Reads `$FLOCK_HOME/auth.token`, trimming whitespace, returning `None` if missing or empty.
-pub fn read_auth_token(flock_home: &Path) -> Option<String> {
-    let path = flock_home.join("auth.token");
+fn read_token_file(flock_home: &Path, filename: &str) -> Option<String> {
+    let path = flock_home.join(filename);
     let raw = std::fs::read_to_string(path).ok()?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1174,15 +1192,14 @@ pub fn read_auth_token(flock_home: &Path) -> Option<String> {
     }
 }
 
-/// Loads `$FLOCK_HOME/auth.token` if present and non-empty, or creates a new 32-byte random hex token with `0600` permissions on Unix.
-pub fn load_or_create_auth_token(flock_home: &Path) -> Result<String> {
-    if let Some(existing) = read_auth_token(flock_home) {
+fn load_or_create_token_file(flock_home: &Path, filename: &str) -> Result<String> {
+    if let Some(existing) = read_token_file(flock_home, filename) {
         return Ok(existing);
     }
 
     std::fs::create_dir_all(flock_home)?;
     let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-    let path = flock_home.join("auth.token");
+    let path = flock_home.join(filename);
 
     #[cfg(unix)]
     {
@@ -1206,6 +1223,34 @@ pub fn load_or_create_auth_token(flock_home: &Path) -> Result<String> {
     }
 
     Ok(token)
+}
+
+/// Reads `$FLOCK_HOME/auth.token` (peer-scoped token), trimming whitespace, returning `None` if missing or empty.
+pub fn read_auth_token(flock_home: &Path) -> Option<String> {
+    read_token_file(flock_home, "auth.token")
+}
+
+/// Loads `$FLOCK_HOME/auth.token` if present and non-empty, or creates a new 32-byte random hex token with `0600` permissions on Unix.
+pub fn load_or_create_auth_token(flock_home: &Path) -> Result<String> {
+    load_or_create_token_file(flock_home, "auth.token")
+}
+
+/// Reads `$FLOCK_HOME/admin.token` (human/admin-only token), trimming whitespace, returning `None` if missing or empty.
+pub fn read_admin_token(flock_home: &Path) -> Option<String> {
+    read_token_file(flock_home, "admin.token")
+}
+
+/// Loads `$FLOCK_HOME/admin.token` if present and non-empty, or creates a new 32-byte random hex token with `0600` permissions on Unix.
+///
+/// SECURITY: `admin.token` MUST NEVER be written into AI harness MCP configs or forwarded to AI subprocesses.
+pub fn load_or_create_admin_token(flock_home: &Path) -> Result<String> {
+    load_or_create_token_file(flock_home, "admin.token")
+}
+
+/// Reads `$FLOCK_HOME/admin.token` if present, falling back to `$FLOCK_HOME/auth.token` for backward compatibility
+/// when connecting to an older daemon that has not minted `admin.token` yet.
+pub fn read_admin_or_auth_token(flock_home: &Path) -> Option<String> {
+    read_admin_token(flock_home).or_else(|| read_auth_token(flock_home))
 }
 
 pub fn now_unix_secs() -> i64 {
@@ -1338,6 +1383,40 @@ mod tests {
 
         std::fs::write(tmp.join("auth.token"), "   \n").unwrap();
         assert!(read_auth_token(&tmp).is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_admin_token_and_strip_windows_verbatim_prefix() {
+        let tmp = std::env::temp_dir().join(format!("flock-core-admin-{}", Uuid::new_v4()));
+        assert!(read_admin_token(&tmp).is_none());
+
+        let auth = load_or_create_auth_token(&tmp).unwrap();
+        assert_eq!(read_admin_or_auth_token(&tmp).as_deref(), Some(auth.as_str()));
+
+        let admin = load_or_create_admin_token(&tmp).unwrap();
+        assert_ne!(admin, auth);
+        assert_eq!(read_admin_token(&tmp).as_deref(), Some(admin.as_str()));
+        assert_eq!(read_admin_or_auth_token(&tmp).as_deref(), Some(admin.as_str()));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let meta = std::fs::metadata(tmp.join("admin.token")).unwrap();
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        }
+
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\C:\Users\cc\Desktop\repo"),
+            r"C:\Users\cc\Desktop\repo"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\UNC\server\share\proj"),
+            r"\\server\share\proj"
+        );
+        assert_eq!(strip_windows_verbatim_prefix("/Users/admin/www/flock"), "/Users/admin/www/flock");
+        assert_eq!(strip_windows_verbatim_prefix(r"C:\Users\cc"), r"C:\Users\cc");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
