@@ -2672,9 +2672,15 @@ tr:last-child td {
   transition: border-color 120ms ease, background 120ms ease, box-shadow 120ms ease;
 }
 
-.sg-source-card:hover {
+.sg-source-card:hover:not(:disabled) {
   border-color: var(--border-strong);
   background: var(--bg-hover);
+}
+
+.sg-source-card:disabled,
+.sg-source-card.disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 .sg-source-card.checked {

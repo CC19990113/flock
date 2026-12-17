@@ -172,14 +172,20 @@ export const SessionGraphWizard: React.FC<SessionGraphWizardProps> = ({
       }
       setDiscovered(list);
       if (initialSetup?.initialized && initialSetup.enabled_sources.length > 0) {
-        const known = new Set(list.map((s) => s.source));
+        const availableSet = new Set(
+          list.filter((s) => s.available).map((s) => s.source)
+        );
         setSelectedSources(
-          initialSetup.enabled_sources.filter((id) => known.has(id))
+          initialSetup.enabled_sources.filter((id) => availableSet.has(id))
         );
       } else {
         setSelectedSources(
           list
-            .filter((s) => s.session_count > 0 || s.source === "flock_rooms")
+            .filter(
+              (s) =>
+                s.available &&
+                (s.session_count > 0 || s.source === "flock_rooms")
+            )
             .map((s) => s.source)
         );
       }
@@ -361,6 +367,8 @@ export const SessionGraphWizard: React.FC<SessionGraphWizardProps> = ({
   }, [discovered, selectedSources]);
 
   const toggleSource = (src: string) => {
+    const item = discovered.find((s) => s.source === src);
+    if (!item?.available) return;
     setSelectedSources((prev) =>
       prev.includes(src) ? prev.filter((s) => s !== src) : [...prev, src]
     );
@@ -578,7 +586,12 @@ export const SessionGraphWizard: React.FC<SessionGraphWizardProps> = ({
                   <button
                     type="button"
                     className="btn btn-sm"
-                    onClick={() => setSelectedSources(discovered.map((s) => s.source))}
+                    disabled={!discovered.some((s) => s.available)}
+                    onClick={() =>
+                      setSelectedSources(
+                        discovered.filter((s) => s.available).map((s) => s.source)
+                      )
+                    }
                   >
                     {t.wizard.selectAll}
                   </button>
@@ -600,14 +613,20 @@ export const SessionGraphWizard: React.FC<SessionGraphWizardProps> = ({
 
               <div className="sg-source-grid">
                 {discovered.map((src) => {
-                  const checked = selectedSources.includes(src.source);
+                  const disabled = !src.available;
+                  const checked =
+                    src.available && selectedSources.includes(src.source);
                   const accentColor = SOURCE_COLOR[src.source] ?? "var(--accent)";
                   return (
                     <button
                       key={src.source}
                       type="button"
-                      className={`sg-source-card ${checked ? "checked" : ""}`}
-                      onClick={() => toggleSource(src.source)}
+                      disabled={disabled}
+                      aria-disabled={disabled}
+                      className={`sg-source-card ${checked ? "checked" : ""}${disabled ? " disabled" : ""}`}
+                      onClick={() => {
+                        if (!disabled) toggleSource(src.source);
+                      }}
                       aria-pressed={checked}
                     >
                       <div className="sg-source-card-head">
