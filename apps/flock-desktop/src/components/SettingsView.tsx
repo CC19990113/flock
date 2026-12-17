@@ -1,13 +1,22 @@
-import React from "react";
+import React, { useState } from "react";
 import {
+  ArrowUpCircle,
   Check,
+  ChevronDown,
+  ChevronRight,
+  Download,
+  ExternalLink,
   Globe,
   Palette,
+  RefreshCw,
   RotateCcw,
   ShieldCheck,
   Type,
 } from "lucide-react";
+import { isTauriEnv } from "../api";
+import { fmt } from "../i18n";
 import { usePreferences } from "../PreferencesContext";
+import type { UpdateCheckResult, UpdateProgressPayload } from "../types";
 import {
   FONT_FAMILY_STACKS,
   MONO_FAMILY_STACKS,
@@ -167,7 +176,33 @@ const ThemePreviewThumbnail: React.FC<{ mode: ThemeMode }> = ({ mode }) => {
   );
 };
 
-export const SettingsView: React.FC = () => {
+interface SettingsViewProps {
+  currentVersion?: string;
+  updateInfo?: UpdateCheckResult | null;
+  checkingUpdate?: boolean;
+  installingUpdate?: boolean;
+  updateProgress?: UpdateProgressPayload | null;
+  onCheckUpdate?: () => void;
+  onInstallUpdate?: () => void;
+  onOpenReleaseUrl?: (url: string) => void;
+}
+
+function formatUpdateBytes(bytes?: number | null): string {
+  if (!bytes || bytes <= 0) return "";
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
+}
+
+export const SettingsView: React.FC<SettingsViewProps> = ({
+  currentVersion,
+  updateInfo,
+  checkingUpdate = false,
+  installingUpdate = false,
+  updateProgress,
+  onCheckUpdate,
+  onInstallUpdate,
+  onOpenReleaseUrl,
+}) => {
   const {
     preferences,
     resolvedTheme,
@@ -176,6 +211,8 @@ export const SettingsView: React.FC = () => {
     updatePreferences,
     resetPreferences,
   } = usePreferences();
+  const [notesOpen, setNotesOpen] = useState(false);
+  const inDesktop = isTauriEnv();
 
   const resolvedThemeLabel =
     resolvedTheme === "dark" ? t.settings.themeNames.dark : t.settings.themeNames.light;
@@ -188,6 +225,169 @@ export const SettingsView: React.FC = () => {
   return (
     <div className="page-scroll">
       <div className="settings-container">
+        {/* Section 0: In-App Update */}
+        <section className="card settings-card">
+          <div className="settings-section-header">
+            <div>
+              <div className="settings-section-title">
+                <ArrowUpCircle size={16} />
+                <span>{t.settings.update.title}</span>
+              </div>
+              <div className="settings-section-desc">{t.settings.update.desc}</div>
+            </div>
+            {updateInfo && (
+              <span className={`pill ${updateInfo.hasUpdate ? "green" : "slate"}`}>
+                {updateInfo.hasUpdate
+                  ? fmt(t.settings.update.availableBadge, { version: updateInfo.latestVersion })
+                  : t.settings.update.upToDateBadge}
+              </span>
+            )}
+          </div>
+
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 12,
+              flexWrap: "wrap",
+            }}
+          >
+            <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+              <div style={{ display: "flex", gap: 14, flexWrap: "wrap", fontSize: "var(--text-sm)" }}>
+                <span>
+                  {t.settings.update.currentVersionLabel}:{" "}
+                  <strong className="mono">
+                    v{updateInfo?.currentVersion ?? currentVersion ?? "0.2.6"}
+                  </strong>
+                </span>
+                {updateInfo && (
+                  <span>
+                    {t.settings.update.latestVersionLabel}:{" "}
+                    <strong className="mono">v{updateInfo.latestVersion}</strong>
+                  </span>
+                )}
+              </div>
+              <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                {!inDesktop
+                  ? t.settings.update.desktopOnlyHint
+                  : !updateInfo
+                    ? t.settings.update.uncheckedHint
+                    : !updateInfo.hasUpdate
+                      ? t.settings.update.upToDateHint
+                      : updateInfo.canInstallInApp && updateInfo.assetName
+                        ? `${updateInfo.assetName}${
+                            updateInfo.assetSize ? ` (${formatUpdateBytes(updateInfo.assetSize)})` : ""
+                          }`
+                        : t.settings.update.noAssetHint}
+              </div>
+            </div>
+
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={!inDesktop || checkingUpdate || installingUpdate}
+                onClick={onCheckUpdate}
+              >
+                <RefreshCw size={12} className={checkingUpdate ? "spin" : ""} />
+                {checkingUpdate ? t.settings.update.checkingBtn : t.settings.update.checkBtn}
+              </button>
+
+              {updateInfo?.hasUpdate && updateInfo.canInstallInApp && (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={installingUpdate || checkingUpdate}
+                  onClick={onInstallUpdate}
+                >
+                  <Download size={12} />
+                  {installingUpdate ? t.settings.update.installingBtn : t.settings.update.installBtn}
+                </button>
+              )}
+
+              {updateInfo?.releaseUrl && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => onOpenReleaseUrl?.(updateInfo.releaseUrl)}
+                >
+                  <ExternalLink size={12} />
+                  {t.settings.update.openGithubBtn}
+                </button>
+              )}
+            </div>
+          </div>
+
+          {installingUpdate && updateProgress && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              <div
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  fontSize: "var(--text-xs)",
+                  color: "var(--text-secondary)",
+                }}
+              >
+                <span>{updateProgress.message}</span>
+                <span className="mono">
+                  {updateProgress.percent !== null && updateProgress.percent !== undefined
+                    ? `${updateProgress.percent}%`
+                    : ""}
+                </span>
+              </div>
+              <div
+                style={{
+                  height: 6,
+                  borderRadius: 999,
+                  background: "var(--bg-subtle)",
+                  overflow: "hidden",
+                }}
+              >
+                <div
+                  style={{
+                    height: "100%",
+                    width: `${updateProgress.percent ?? 35}%`,
+                    background: "var(--accent)",
+                    transition: "width 140ms ease",
+                  }}
+                />
+              </div>
+            </div>
+          )}
+
+          {updateInfo?.hasUpdate && updateInfo.notes && (
+            <div>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => setNotesOpen((v) => !v)}
+              >
+                {notesOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                {notesOpen ? t.settings.update.notesToggleHide : t.settings.update.notesToggleShow}
+              </button>
+              {notesOpen && (
+                <pre
+                  className="mono"
+                  style={{
+                    marginTop: 8,
+                    marginBottom: 0,
+                    padding: 10,
+                    borderRadius: 8,
+                    background: "var(--bg-subtle)",
+                    fontSize: "var(--text-xs)",
+                    whiteSpace: "pre-wrap",
+                    maxHeight: 200,
+                    overflow: "auto",
+                  }}
+                >
+                  {updateInfo.notes}
+                </pre>
+              )}
+            </div>
+          )}
+        </section>
+
         {/* Section 1: Theme / Appearance */}
         <section className="card settings-card">
           <div className="settings-section-header">
