@@ -11,6 +11,7 @@ import type {
   ExternalSourceInfo,
   GoalControlRequest,
   GoalDetail,
+  GoalEventsPage,
   GoalStatus,
   HarnessDetection,
   HarnessTarget,
@@ -420,6 +421,15 @@ export const api = {
   },
   getGoal: (id: string) =>
     request<GoalDetail>(`/api/v1/goals/${encodeURIComponent(id)}`),
+  listGoalEvents: (id: string, opts?: { limit?: number; offset?: number }) => {
+    const params = new URLSearchParams();
+    if (opts?.limit !== undefined) params.set("limit", String(opts.limit));
+    if (opts?.offset !== undefined) params.set("offset", String(opts.offset));
+    const qs = params.toString();
+    return request<GoalEventsPage>(
+      `/api/v1/goals/${encodeURIComponent(id)}/events${qs ? `?${qs}` : ""}`
+    );
+  },
   createGoal: (body: CreateGoalRequest) =>
     request<GoalDetail>("/api/v1/goals", {
       method: "POST",

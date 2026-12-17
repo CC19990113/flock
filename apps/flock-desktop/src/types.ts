@@ -390,6 +390,15 @@ export interface GoalDetail {
   recent_events: GoalEvent[];
 }
 
+export interface GoalEventsPage {
+  goal_id: string;
+  events: GoalEvent[];
+  total: number;
+  limit: number;
+  offset: number;
+  has_more: boolean;
+}
+
 export interface GoalAttentionPayload {
   goal_id: string;
   goal_title: string;

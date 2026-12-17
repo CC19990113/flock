@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   AlertCircle,
   Check,
@@ -14,18 +14,34 @@ import {
   XCircle,
 } from "lucide-react";
 import { toast } from "sonner";
-import { formatDateTime } from "../api";
+import { api, formatDateTime } from "../api";
 import { fmt } from "../i18n";
 import { usePreferences } from "../PreferencesContext";
 import type {
   GoalControlRequest,
   GoalDetail,
+  GoalEvent,
   GoalStatus,
   GoalTask,
   GoalTaskStatus,
   PeerStatusSummary,
 } from "../types";
 import { PeerAvatar } from "./PeerAvatar";
+
+function formatDisplayPath(raw: string): string {
+  if (!raw) return raw;
+  if (raw.startsWith("\\\\?\\UNC\\")) {
+    return "\\\\" + raw.slice("\\\\?\\UNC\\".length);
+  }
+  if (raw.startsWith("\\\\?\\") && /^[A-Za-z]:/.test(raw.slice(4))) {
+    return raw.slice(4);
+  }
+  return raw;
+}
+
+function formatDisplayLockKey(raw: string): string {
+  return raw.replace(/workspace:\\\\\?\\UNC\\/g, "workspace:\\\\").replace(/workspace:\\\\\?\\([A-Za-z]:)/g, "workspace:$1");
+}
 
 interface GoalsViewProps {
   goals: GoalDetail[];
@@ -72,9 +88,15 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
   const [filter, setFilter] = useState<"all" | "active" | "attention">("all");
   const [answerDrafts, setAnswerDrafts] = useState<Record<string, string>>({});
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [confirmApproveKey, setConfirmApproveKey] = useState<string | null>(null);
   const [confirmCancelKey, setConfirmCancelKey] = useState<string | null>(null);
   const [confirmDeleteGoalId, setConfirmDeleteGoalId] = useState<string | null>(null);
+  const [attentionCollapsed, setAttentionCollapsed] = useState<boolean>(false);
   const [expandedOutputs, setExpandedOutputs] = useState<Record<string, boolean>>({});
+  const [extraEventsByGoal, setExtraEventsByGoal] = useState<
+    Record<string, { events: GoalEvent[]; total: number; hasMore: boolean }>
+  >({});
+  const [loadingEventsGoalId, setLoadingEventsGoalId] = useState<string | null>(null);
 
   const peerHarnessMap = useMemo(() => {
     const map = new Map<string, PeerStatusSummary>();
@@ -146,6 +168,68 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
     [goals, filteredGoals, selectedGoalId]
   );
 
+  useEffect(() => {
+    setConfirmApproveKey(null);
+    setConfirmCancelKey(null);
+  }, [selectedDetail?.goal.id]);
+
+  const displayedEvents = useMemo(() => {
+    if (!selectedDetail) return { events: [] as GoalEvent[], hasMore: false, total: 0 };
+    const cached = extraEventsByGoal[selectedDetail.goal.id];
+    if (!cached) {
+      const recent = selectedDetail.recent_events;
+      const shown = recent.slice(0, 8);
+      return {
+        events: shown,
+        hasMore: recent.length > 8 || recent.length >= 30,
+        total: recent.length,
+      };
+    }
+    const merged = new Map<string, GoalEvent>();
+    for (const ev of selectedDetail.recent_events) merged.set(ev.id, ev);
+    for (const ev of cached.events) {
+      if (!merged.has(ev.id)) merged.set(ev.id, ev);
+    }
+    const events = Array.from(merged.values()).sort((a, b) => b.created_at - a.created_at);
+    return {
+      events,
+      hasMore: cached.hasMore,
+      total: Math.max(cached.total, events.length),
+    };
+  }, [selectedDetail, extraEventsByGoal]);
+
+  const handleLoadMoreEvents = async (goalId: string) => {
+    setLoadingEventsGoalId(goalId);
+    try {
+      const existing = extraEventsByGoal[goalId];
+      const nextOffset = existing ? existing.events.length : 0;
+      const page = await api.listGoalEvents(goalId, { limit: 50, offset: nextOffset });
+      setExtraEventsByGoal((prev) => {
+        const prevEvents = prev[goalId]?.events ?? [];
+        const seen = new Set(prevEvents.map((e) => e.id));
+        const combined = [...prevEvents];
+        for (const ev of page.events) {
+          if (!seen.has(ev.id)) {
+            seen.add(ev.id);
+            combined.push(ev);
+          }
+        }
+        return {
+          ...prev,
+          [goalId]: {
+            events: combined,
+            total: page.total,
+            hasMore: page.has_more,
+          },
+        };
+      });
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoadingEventsGoalId(null);
+    }
+  };
+
   const runAction = async (
     key: string,
     goalId: string,
@@ -156,6 +240,9 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
     setBusyKey(key);
     try {
       await onControlGoal(goalId, req);
+      if (req.action === "approve") {
+        setConfirmApproveKey(null);
+      }
       if (req.action === "cancel") {
         setConfirmCancelKey(null);
         setFilter("all");
@@ -186,35 +273,58 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
         gap: 14,
       }}
     >
-      {/* Top Attention Section (Quiet by default: hidden when empty) */}
+      {/* Top Attention Section (Quiet by default: hidden when empty, collapsible with sticky header) */}
       {attentionItems.length > 0 && (
         <section
           className="card"
           style={{
-            padding: 12,
+            padding: 0,
             borderColor: "var(--amber)",
             background: "var(--amber-soft)",
-            maxHeight: 240,
-            overflowY: "auto",
+            maxHeight: attentionCollapsed ? undefined : "min(36vh, 320px)",
+            overflowY: attentionCollapsed ? "hidden" : "auto",
             flexShrink: 0,
           }}
         >
           <div
             style={{
+              position: "sticky",
+              top: 0,
+              zIndex: 2,
+              background: "var(--amber-soft)",
               display: "flex",
               alignItems: "center",
+              justifyContent: "space-between",
               gap: 8,
-              fontWeight: 600,
-              fontSize: "var(--text-sm)",
-              marginBottom: 10,
+              padding: "10px 12px",
+              borderBottom: attentionCollapsed ? "none" : "1px solid var(--border-subtle)",
             }}
           >
-            <AlertCircle size={15} />
-            <span>
-              {t.goals.attentionHeading} ({attentionItems.length})
-            </span>
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 8,
+                fontWeight: 600,
+                fontSize: "var(--text-sm)",
+              }}
+            >
+              <AlertCircle size={15} />
+              <span>
+                {t.goals.attentionHeading} ({attentionItems.length})
+              </span>
+            </div>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => setAttentionCollapsed((v) => !v)}
+            >
+              {attentionCollapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
+              {attentionCollapsed ? t.goals.expandAttentionBtn : t.goals.collapseAttentionBtn}
+            </button>
           </div>
-          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          {!attentionCollapsed && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 8, padding: 12 }}>
             {attentionItems.map((item) => {
               const { detail, task, kind } = item;
               const isBusy = busyKey === item.key;
@@ -282,7 +392,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                   {kind === "pending_approval" && (
                     <>
                       <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                        {t.goals.verifyHeading} ({detail.goal.canonical_workspace}):
+                        {t.goals.verifyHeading} ({formatDisplayPath(detail.goal.workspace_path || detail.goal.canonical_workspace)}):
                       </div>
                       <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
                         {detail.tasks
@@ -310,22 +420,47 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                           alignItems: "center",
                         }}
                       >
-                        <button
-                          type="button"
-                          className="btn btn-primary btn-sm"
-                          disabled={isBusy}
-                          onClick={() =>
-                            void runAction(
-                              item.key,
-                              detail.goal.id,
-                              { action: "approve" },
-                              t.goals.approvedGoalToast
-                            )
-                          }
-                        >
-                          <ShieldCheck size={12} />
-                          {t.goals.approveGoalBtn}
-                        </button>
+                        {confirmApproveKey === item.key ? (
+                          <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+                            <span style={{ fontSize: "var(--text-xs)", color: "var(--amber)", fontWeight: 600 }}>
+                              {t.goals.confirmApprovePrompt}
+                            </span>
+                            <button
+                              type="button"
+                              className="btn btn-primary btn-sm"
+                              disabled={isBusy}
+                              onClick={() =>
+                                void runAction(
+                                  item.key,
+                                  detail.goal.id,
+                                  { action: "approve" },
+                                  t.goals.approvedGoalToast
+                                )
+                              }
+                            >
+                              <ShieldCheck size={12} />
+                              {t.goals.confirmApproveYes}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              disabled={isBusy}
+                              onClick={() => setConfirmApproveKey(null)}
+                            >
+                              {t.goals.confirmCancelNo}
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm"
+                            disabled={isBusy}
+                            onClick={() => setConfirmApproveKey(item.key)}
+                          >
+                            <ShieldCheck size={12} />
+                            {t.goals.approveGoalBtn}
+                          </button>
+                        )}
                         <button
                           type="button"
                           className="btn btn-sm"
@@ -507,6 +642,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
               );
             })}
           </div>
+          )}
         </section>
       )}
 
@@ -698,7 +834,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                     }}
                   >
                     {t.goals.originLabel}: @{selectedDetail.goal.origin_peer} ·{" "}
-                    {t.goals.workspaceLabel}: {selectedDetail.goal.workspace_path}
+                    {t.goals.workspaceLabel}: {formatDisplayPath(selectedDetail.goal.workspace_path)}
                   </div>
                 </div>
 
@@ -713,22 +849,47 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                   </button>
                   {selectedDetail.goal.status === "pending_approval" && (
                     <>
-                      <button
-                        type="button"
-                        className="btn btn-primary btn-sm"
-                        disabled={busyKey === `hdr:${selectedDetail.goal.id}`}
-                        onClick={() =>
-                          void runAction(
-                            `hdr:${selectedDetail.goal.id}`,
-                            selectedDetail.goal.id,
-                            { action: "approve" },
-                            t.goals.approvedGoalToast
-                          )
-                        }
-                      >
-                        <ShieldCheck size={12} />
-                        {t.goals.approveGoalBtn}
-                      </button>
+                      {confirmApproveKey === `hdr:${selectedDetail.goal.id}` ? (
+                        <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+                          <span style={{ fontSize: "var(--text-xs)", color: "var(--amber)", fontWeight: 600 }}>
+                            {t.goals.confirmApprovePrompt}
+                          </span>
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm"
+                            disabled={busyKey === `hdr:${selectedDetail.goal.id}`}
+                            onClick={() =>
+                              void runAction(
+                                `hdr:${selectedDetail.goal.id}`,
+                                selectedDetail.goal.id,
+                                { action: "approve" },
+                                t.goals.approvedGoalToast
+                              )
+                            }
+                          >
+                            <ShieldCheck size={12} />
+                            {t.goals.confirmApproveYes}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            disabled={busyKey === `hdr:${selectedDetail.goal.id}`}
+                            onClick={() => setConfirmApproveKey(null)}
+                          >
+                            {t.goals.confirmCancelNo}
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          disabled={busyKey === `hdr:${selectedDetail.goal.id}`}
+                          onClick={() => setConfirmApproveKey(`hdr:${selectedDetail.goal.id}`)}
+                        >
+                          <ShieldCheck size={12} />
+                          {t.goals.approveGoalBtn}
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="btn btn-sm"
@@ -993,7 +1154,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                         {task.lock_key && (
                           <span>
                             {t.goals.lockLabel}:{" "}
-                            <span className="mono">{task.lock_key}</span>
+                            <span className="mono">{formatDisplayLockKey(task.lock_key)}</span>
                           </span>
                         )}
                         {task.verify_cmd && (
@@ -1057,7 +1218,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                 })}
               </div>
 
-              {selectedDetail.recent_events.length > 0 && (
+              {displayedEvents.events.length > 0 && (
                 <div style={{ marginTop: 4 }}>
                   <div
                     style={{
@@ -1065,12 +1226,21 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                       fontWeight: 600,
                       color: "var(--text-muted)",
                       marginBottom: 6,
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
                     }}
                   >
-                    {t.goals.eventsHeading}
+                    <span>
+                      {t.goals.eventsHeading} ({displayedEvents.events.length}
+                      {displayedEvents.total > displayedEvents.events.length
+                        ? ` / ${displayedEvents.total}`
+                        : ""}
+                      )
+                    </span>
                   </div>
                   <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                    {selectedDetail.recent_events.slice(0, 8).map((ev) => (
+                    {displayedEvents.events.map((ev) => (
                       <div
                         key={ev.id}
                         style={{
@@ -1090,6 +1260,20 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                       </div>
                     ))}
                   </div>
+                  {displayedEvents.hasMore && (
+                    <div style={{ marginTop: 8 }}>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={loadingEventsGoalId === selectedDetail.goal.id}
+                        onClick={() => void handleLoadMoreEvents(selectedDetail.goal.id)}
+                      >
+                        {loadingEventsGoalId === selectedDetail.goal.id
+                          ? t.goals.loadingEventsLabel
+                          : t.goals.loadMoreEventsBtn}
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
               </div>

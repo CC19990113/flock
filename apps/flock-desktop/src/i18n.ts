@@ -633,12 +633,18 @@ export interface Messages {
     resumeBtn: string;
     cancelBtn: string;
     approveGoalBtn: string;
+    confirmApprovePrompt: string;
+    confirmApproveYes: string;
     skipVerifyBtn: string;
     approveTaskBtn: string;
     retryTaskBtn: string;
     confirmCancelPrompt: string;
     confirmCancelYes: string;
     confirmCancelNo: string;
+    collapseAttentionBtn: string;
+    expandAttentionBtn: string;
+    loadMoreEventsBtn: string;
+    loadingEventsLabel: string;
     approvedGoalToast: string;
     skippedVerifyToast: string;
     cancelledGoalToast: string;
@@ -1500,12 +1506,18 @@ const EN_MESSAGES: Messages = {
     resumeBtn: "Resume",
     cancelBtn: "Cancel Goal",
     approveGoalBtn: "Approve Cmds & Start",
+    confirmApprovePrompt: "Run these shell commands on your machine?",
+    confirmApproveYes: "Confirm & Run",
     skipVerifyBtn: "Reject Cmds, Run Tasks",
     approveTaskBtn: "Approve Done",
     retryTaskBtn: "Retry",
     confirmCancelPrompt: "Cancel entire goal?",
     confirmCancelYes: "Confirm Cancel",
     confirmCancelNo: "Keep",
+    collapseAttentionBtn: "Collapse",
+    expandAttentionBtn: "Expand",
+    loadMoreEventsBtn: "Load more events",
+    loadingEventsLabel: "Loading...",
     approvedGoalToast: "Commands approved; Goal started.",
     skippedVerifyToast: "Commands rejected; tasks started without verify_cmd.",
     cancelledGoalToast: "Goal cancelled (kept in All list).",
@@ -2376,12 +2388,18 @@ const ZH_MESSAGES: Messages = {
     resumeBtn: "恢复",
     cancelBtn: "取消目标",
     approveGoalBtn: "批准命令并启动",
+    confirmApprovePrompt: "确认在本机执行上述验证命令？",
+    confirmApproveYes: "确认执行",
     skipVerifyBtn: "拒绝命令，仅启动任务",
     approveTaskBtn: "批准通过",
     retryTaskBtn: "重试",
     confirmCancelPrompt: "确认作废整个目标？",
     confirmCancelYes: "确认取消",
     confirmCancelNo: "保留",
+    collapseAttentionBtn: "收起",
+    expandAttentionBtn: "展开",
+    loadMoreEventsBtn: "加载更多事件",
+    loadingEventsLabel: "加载中...",
     approvedGoalToast: "已批准验证命令并启动执行",
     skippedVerifyToast: "已拒绝验证命令，任务照常启动（不执行命令）",
     cancelledGoalToast: "目标已取消（可在「全部」列表查看）",
