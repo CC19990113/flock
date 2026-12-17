@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 const ROOM_COLUMNS: &str = "id, title, archived, created_at, updated_at, goal_id";
 const DELIVERY_COLUMNS: &str = "id, message_id, room_id, from_peer, target_peer, target_session, session_strategy_json, status, attempts, last_error, debounce_until, created_at, updated_at, delivered_at, next_retry_at";
-const DEPRECATED_PEER_IDS: [&str; 9] = [
+const DEPRECATED_PEER_IDS: [&str; 15] = [
     "workbuddy",
     "workbuddy_ai",
     "workbuddy_cli",
@@ -24,6 +24,12 @@ const DEPRECATED_PEER_IDS: [&str; 9] = [
     "codebuddy_cli",
     "trae",
     "trae_cn",
+    "gemini_cli",
+    "gemini-cli",
+    "gemini",
+    "opencode",
+    "open_code",
+    "open-code",
 ];
 
 fn is_deprecated_peer_id(id: &str) -> bool {
@@ -58,7 +64,16 @@ fn is_deprecated_harness_kind_raw(kind: &str) -> bool {
             | "trae_cn"
             | "traecn"
             | "trae_cn_app"
+            | "gemini_cli"
+            | "geminicli"
+            | "gemini"
+            | "open_code"
+            | "opencode"
     )
+}
+
+fn is_valid_harness_kind_toml(val: &toml::Value) -> bool {
+    val.clone().try_into::<HarnessKind>().is_ok()
 }
 
 #[derive(Clone)]
@@ -335,11 +350,11 @@ impl FlockStore {
                             .get("id")
                             .and_then(toml::Value::as_str)
                             .is_some_and(is_deprecated_peer_id);
-                        let kind_deprecated = entry
-                            .get("harness_kind")
-                            .and_then(toml::Value::as_str)
-                            .is_some_and(is_deprecated_harness_kind_raw);
-                        !id_deprecated && !kind_deprecated
+                        let kind_deprecated_or_unknown = entry.get("harness_kind").is_some_and(|val| {
+                            val.as_str().is_some_and(is_deprecated_harness_kind_raw)
+                                || !is_valid_harness_kind_toml(val)
+                        });
+                        !id_deprecated && !kind_deprecated_or_unknown
                     });
                     if peers_val.len() != before_len {
                         pruned = true;
@@ -368,12 +383,42 @@ impl FlockStore {
     }
 
     fn prune_deprecated_peers_db_only(&self) -> Result<usize> {
-        let conn = self.lock_conn()?;
-        let deleted = conn
-            .execute(
-                "DELETE FROM peers WHERE id IN ('workbuddy', 'workbuddy_ai', 'workbuddy_cli', 'workbuddy_ai_cli', 'codebuddy', 'codebuddy_cn_cli', 'codebuddy_cli', 'trae', 'trae_cn')",
-                [],
-            )
+        let mut conn = self.lock_conn()?;
+        let ids_to_delete: Vec<String> = {
+            let mut stmt = conn
+                .prepare("SELECT id, harness_kind FROM peers")
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+            let mut out = Vec::new();
+            for r in rows {
+                let (id, kind_raw) = r.map_err(|e| FlockError::Storage(e.to_string()))?;
+                let kind_deprecated = serde_json::from_str::<String>(&kind_raw)
+                    .ok()
+                    .is_some_and(|s| is_deprecated_harness_kind_raw(&s));
+                let kind_unknown = serde_json::from_str::<HarnessKind>(&kind_raw).is_err();
+                if is_deprecated_peer_id(&id) || kind_deprecated || kind_unknown {
+                    out.push(id);
+                }
+            }
+            out
+        };
+        if ids_to_delete.is_empty() {
+            return Ok(0);
+        }
+        let tx = conn
+            .transaction()
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let mut deleted = 0usize;
+        for id in &ids_to_delete {
+            deleted += tx
+                .execute("DELETE FROM peers WHERE id = ?1", params![id])
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+        }
+        tx.commit()
             .map_err(|e| FlockError::Storage(e.to_string()))?;
         Ok(deleted)
     }

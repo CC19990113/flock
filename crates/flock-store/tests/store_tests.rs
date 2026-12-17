@@ -729,3 +729,94 @@ fn peer_aliases_persist_migrate_resolve_and_reject_conflicts() {
         "claude"
     );
 }
+
+#[test]
+fn test_boot_prunes_legacy_gemini_cli_opencode_and_unknown_harness_kinds() {
+    let dir = tempfile::tempdir().unwrap();
+    let legacy_toml = r#"
+[[peers]]
+id = "gemini_cli"
+display_name = "Gemini CLI"
+harness_kind = "gemini_cli"
+description = "Legacy removed Gemini CLI peer"
+
+[[peers]]
+id = "open_code"
+display_name = "OpenCode"
+harness_kind = "open_code"
+description = "Legacy removed OpenCode peer"
+
+[[peers]]
+id = "custom_unknown_old"
+display_name = "Removed Legacy CLI"
+harness_kind = "legacy_removed_cli"
+description = "Arbitrary removed unknown harness_kind"
+
+[[peers]]
+id = "remote_box"
+display_name = "Remote Box"
+harness_kind = "remote"
+description = "Legitimate custom remote peer"
+
+[peers.endpoint]
+kind = "remote"
+url = "http://127.0.0.1:47299"
+"#;
+    let toml_path = dir.path().join("peers.toml");
+    std::fs::write(&toml_path, legacy_toml).unwrap();
+
+    // Opening must succeed without failing on `unknown variant 'gemini_cli'`,
+    // prune all removed/unknown entries, and preserve the legitimate remote peer + 10 defaults.
+    {
+        let store = FlockStore::open(dir.path()).unwrap();
+        let peers = store.list_peers().unwrap();
+        assert_eq!(peers.len(), 11);
+        assert!(store.get_peer("gemini_cli").unwrap().is_none());
+        assert!(store.get_peer("open_code").unwrap().is_none());
+        assert!(store.get_peer("custom_unknown_old").unwrap().is_none());
+        let remote = store.get_peer("remote_box").unwrap().expect("remote_box preserved");
+        assert_eq!(remote.harness_kind, HarnessKind::Remote);
+    }
+
+    let rewritten = std::fs::read_to_string(&toml_path).unwrap();
+    for removed in ["gemini_cli", "open_code", "custom_unknown_old", "legacy_removed_cli"] {
+        assert!(
+            !rewritten.contains(removed),
+            "expected {removed} to be pruned from peers.toml"
+        );
+    }
+    assert!(rewritten.contains("remote_box"));
+
+    // Re-insert removed / unknown rows directly into SQLite and reopen without them in peers.toml
+    {
+        let conn = rusqlite::Connection::open(dir.path().join("flock.db")).unwrap();
+        conn.execute(
+            "INSERT INTO peers (id, display_name, harness_kind, capabilities_json, description, endpoint_json, permissions_json, updated_at)
+             VALUES ('gemini_cli', 'Gemini CLI', '\"gemini_cli\"', '[]', 'legacy', '{\"kind\":\"local\"}', '{}', 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO peers (id, display_name, harness_kind, capabilities_json, description, endpoint_json, permissions_json, updated_at)
+             VALUES ('open_code', 'OpenCode', '\"open_code\"', '[]', 'legacy', '{\"kind\":\"local\"}', '{}', 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO peers (id, display_name, harness_kind, capabilities_json, description, endpoint_json, permissions_json, updated_at)
+             VALUES ('ghost_old', 'Ghost Old', '\"some_old_cli\"', '[]', 'legacy', '{\"kind\":\"local\"}', '{}', 0)",
+            [],
+        )
+        .unwrap();
+    }
+
+    let reopened = FlockStore::open(dir.path()).unwrap();
+    assert_eq!(reopened.list_peers().unwrap().len(), 11);
+    assert!(reopened.get_peer("gemini_cli").unwrap().is_none());
+    assert!(reopened.get_peer("open_code").unwrap().is_none());
+    assert!(reopened.get_peer("ghost_old").unwrap().is_none());
+    assert_eq!(
+        reopened.get_peer("remote_box").unwrap().unwrap().harness_kind,
+        HarnessKind::Remote
+    );
+}
