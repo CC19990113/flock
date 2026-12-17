@@ -722,7 +722,7 @@ export function createFlockToolDefinitions(options = {}) {
     };
     const goalTool = {
         name: 'flock_goal',
-        description: 'Manage multi-peer Goal DAGs: operation="create" (submit flat DAG of tasks with blocked_by, optional lock_key & verify_cmd), "get" (inspect a goal by goal_id/room_id or list compact status), "report" (assigned worker reports done/needs_input/failed), or "control" (origin/human runs approve/answer/retry/pause/resume/cancel).',
+        description: 'Manage multi-peer Goal DAGs: operation="create" (submit flat DAG of tasks with blocked_by, optional lock_key & verify_cmd), "get" (inspect a goal by goal_id/room_id or list compact status), "report" (assigned worker reports done/needs_input/failed), or "control" (origin/human runs approve/skip_verify/answer/retry/pause/resume/cancel; approve and skip_verify require human/admin).',
         parameters: {
             type: 'object',
             properties: {
@@ -751,8 +751,8 @@ export function createFlockToolDefinitions(options = {}) {
                 status_filter: { type: 'string', description: 'Optional goal status filter (for list/get).' },
                 action: {
                     type: 'string',
-                    enum: ['approve', 'answer', 'retry', 'pause', 'resume', 'cancel'],
-                    description: 'Control action (for control).',
+                    enum: ['approve', 'skip_verify', 'answer', 'retry', 'pause', 'resume', 'cancel'],
+                    description: 'Control action (for control; approve and skip_verify require human/admin).',
                 },
                 text: { type: 'string', description: 'Answer text or cancellation reason (for control).' },
                 task_id: { type: 'string', description: 'Task ID (for report, control answer/retry, or task approve).' },
@@ -855,12 +855,14 @@ export function createFlockToolDefinitions(options = {}) {
                         ? { question: readOptionalTrimmedString(args.question) }
                         : {}),
                 };
-                return await fetchJson(`${httpUrl}/api/v1/goals/tasks/${encodeURIComponent(taskId)}/report`, {
+                const result = await fetchJson(`${httpUrl}/api/v1/goals/tasks/${encodeURIComponent(taskId)}/report`, {
                     method: 'POST',
                     headers: peerHeaders,
                     body: JSON.stringify(payload),
                     signal: exec.signal,
                 });
+                options.onGoalReportSuccess?.(fromSession);
+                return result;
             }
             if (op === 'control') {
                 const goalId = readRequiredString(args.goal_id, 'goal_id');

@@ -28,6 +28,7 @@ export interface FlockToolsOptions {
         readonly roomId: string;
         readonly messageId: string;
     }) => void;
+    readonly onGoalReportSuccess?: (sessionId?: string) => void;
 }
 export declare function createFlockToolDefinitions(options?: FlockToolsOptions): ToolDefinition[];
 export declare function registerFlockTools(tools: ToolsService | undefined, options?: FlockToolsOptions): Disposer;

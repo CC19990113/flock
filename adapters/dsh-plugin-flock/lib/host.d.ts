@@ -9,8 +9,9 @@
  *   `frame.type === 'end'`), `approval/request`, and `user-questions/request`
  *   events (unconditionally delegating via `next()`).
  * - Registers native DSH tools (`flock_roster`, `flock_list_sessions`,
- *   `flock_send`, `flock_room_history`, `flock_sessiongraph`, `flock_mcp_list`,
- *   `flock_mcp_schema`, `flock_mcp_call`) that extract `exec.agent` session IDs.
+ *   `flock_send`, `flock_wait_inbox`, `flock_room_history`, `flock_sessiongraph`,
+ *   `flock_mcp_list`, `flock_mcp_schema`, `flock_mcp_call`, `flock_goal`) that
+ *   extract `exec.agent` session IDs.
  *
  * HARD RULE — Zero-Interference Invariant:
  * NEVER call `sessionController.selectModel`, NEVER mutate user workspace titles,
@@ -35,6 +36,7 @@ export interface FlockPluginConfig {
     readonly pongTimeoutMs?: number;
     readonly snapshotDebounceMs?: number;
     readonly requestTimeoutMs?: number;
+    readonly toolStepEndFallbackMs?: number;
 }
 export interface FlockInternals {
     readonly fetchImpl?: typeof fetch;
@@ -53,6 +55,7 @@ export declare class FlockRuntime {
     onSessionAdded(payload?: unknown): void;
     onSessionRemoved(payload?: unknown): void;
     onSessionArchived(payload?: unknown): void;
+    onSessionStatus(sessionIdRaw: unknown, isRunning: unknown): void;
     onSessionError(payload?: unknown, err?: unknown): void;
     registerTools(): Disposer;
     bindSessionToFlockRoom(sessionId: string, roomId: string, messageId?: string): void;

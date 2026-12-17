@@ -2570,3 +2570,80 @@ test('flock_goal tool forwards create, get, report, and control with DSH peer/se
     await server.close()
   }
 })
+
+test('multi-step tool loop defers turn_completed and keeps room binding until api-session/status idle', async () => {
+  const server = await startMockFlockServer()
+  const host = createMockHost()
+  apply(host.ctx, { wsUrl: server.wsUrl, httpUrl: server.httpUrl })
+  try {
+    await waitFor(() => server.receivedWs.some((m) => m.type === 'hello'), 3_000, 'ws hello')
+    const rpc = await server.sendRpc('rpc-goal-dsh-1', 'inject_prompt', {
+      session_id: 'sess-goal-dsh',
+      room_id: 'room-goal-1',
+      message_id: 'msg-goal-1',
+      text: 'Execute Goal task',
+    })
+    assert.equal(rpc.ok, true)
+
+    const before = server.receivedWs.length
+
+    // DSH marks session running and streams step 1 (text + tool_call + end)
+    host.emitEvent('api-session/status', 'sess-goal-dsh', true)
+    host.emitStream({ agent: { session: { id: 'sess-goal-dsh' } }, frame: { type: 'start' } })
+    host.emitStream({
+      agent: { session: { id: 'sess-goal-dsh' } },
+      frame: { type: 'chunk', chunk: { type: 'text-delta', text: 'Reading upstream files...' } },
+    })
+    host.emitStream({
+      agent: { session: { id: 'sess-goal-dsh' } },
+      frame: {
+        type: 'chunk',
+        chunk: { type: 'tool-call', toolCallId: 'tc-1', toolName: 'read_file', input: '{}' },
+      },
+    })
+    host.emitStream({ agent: { session: { id: 'sess-goal-dsh' } }, frame: { type: 'end' } })
+
+    await new Promise((r) => setTimeout(r, 80))
+    const mid = server.receivedWs.slice(before)
+    assert.equal(
+      mid.some((m) => m.type === 'turn_completed'),
+      false,
+      'intermediate step end during api-session/status=true MUST NOT emit turn_completed',
+    )
+    assert.equal(
+      mid.some((m) => m.type === 'session_state_changed' && m.run_state === 'idle'),
+      false,
+      'intermediate step end MUST NOT mark session idle',
+    )
+
+    // Step 2: tool finishes, model emits final text, end frame, then api-session/status=false
+    host.emitStream({ agent: { session: { id: 'sess-goal-dsh' } }, frame: { type: 'start' } })
+    host.emitStream({
+      agent: { session: { id: 'sess-goal-dsh' } },
+      frame: {
+        type: 'chunk',
+        chunk: { type: 'tool-result', toolCallId: 'tc-1', toolName: 'read_file', output: 'ok' },
+      },
+    })
+    host.emitStream({
+      agent: { session: { id: 'sess-goal-dsh' } },
+      frame: { type: 'chunk', chunk: { type: 'text-delta', text: ' Done!' } },
+    })
+    host.emitStream({ agent: { session: { id: 'sess-goal-dsh' } }, frame: { type: 'end' } })
+    host.emitEvent('api-session/status', 'sess-goal-dsh', false)
+
+    const tc = await waitFor(
+      () =>
+        server.receivedWs
+          .slice(before)
+          .find((m) => m.type === 'turn_completed' && m.session_id === 'sess-goal-dsh'),
+      3_000,
+      'turn_completed after api-session/status=false',
+    )
+    assert.equal(tc.room_id, 'room-goal-1')
+    assert.equal(tc.content, 'Reading upstream files... Done!')
+  } finally {
+    host.disposeAll()
+    await server.close()
+  }
+})

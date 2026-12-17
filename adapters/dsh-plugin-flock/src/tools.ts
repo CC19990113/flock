@@ -31,6 +31,7 @@ export interface FlockToolsOptions {
     readonly roomId: string
     readonly messageId: string
   }) => void
+  readonly onGoalReportSuccess?: (sessionId?: string) => void
 }
 
 const DEFAULT_HTTP_TIMEOUT_MS = 30_000
@@ -819,7 +820,7 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
   const goalTool: ToolDefinition = {
     name: 'flock_goal',
     description:
-      'Manage multi-peer Goal DAGs: operation="create" (submit flat DAG of tasks with blocked_by, optional lock_key & verify_cmd), "get" (inspect a goal by goal_id/room_id or list compact status), "report" (assigned worker reports done/needs_input/failed), or "control" (origin/human runs approve/answer/retry/pause/resume/cancel).',
+      'Manage multi-peer Goal DAGs: operation="create" (submit flat DAG of tasks with blocked_by, optional lock_key & verify_cmd), "get" (inspect a goal by goal_id/room_id or list compact status), "report" (assigned worker reports done/needs_input/failed), or "control" (origin/human runs approve/skip_verify/answer/retry/pause/resume/cancel; approve and skip_verify require human/admin).',
     parameters: {
       type: 'object',
       properties: {
@@ -848,8 +849,8 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
         status_filter: { type: 'string', description: 'Optional goal status filter (for list/get).' },
         action: {
           type: 'string',
-          enum: ['approve', 'answer', 'retry', 'pause', 'resume', 'cancel'],
-          description: 'Control action (for control).',
+          enum: ['approve', 'skip_verify', 'answer', 'retry', 'pause', 'resume', 'cancel'],
+          description: 'Control action (for control; approve and skip_verify require human/admin).',
         },
         text: { type: 'string', description: 'Answer text or cancellation reason (for control).' },
         task_id: { type: 'string', description: 'Task ID (for report, control answer/retry, or task approve).' },
@@ -956,7 +957,7 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
             ? { question: readOptionalTrimmedString(args.question) }
             : {}),
         }
-        return await fetchJson(
+        const result = await fetchJson(
           `${httpUrl}/api/v1/goals/tasks/${encodeURIComponent(taskId)}/report`,
           {
             method: 'POST',
@@ -965,6 +966,8 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
             signal: exec.signal,
           },
         )
+        options.onGoalReportSuccess?.(fromSession)
+        return result
       }
 
       if (op === 'control') {

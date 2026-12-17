@@ -9,8 +9,9 @@
  *   `frame.type === 'end'`), `approval/request`, and `user-questions/request`
  *   events (unconditionally delegating via `next()`).
  * - Registers native DSH tools (`flock_roster`, `flock_list_sessions`,
- *   `flock_send`, `flock_room_history`, `flock_sessiongraph`, `flock_mcp_list`,
- *   `flock_mcp_schema`, `flock_mcp_call`) that extract `exec.agent` session IDs.
+ *   `flock_send`, `flock_wait_inbox`, `flock_room_history`, `flock_sessiongraph`,
+ *   `flock_mcp_list`, `flock_mcp_schema`, `flock_mcp_call`, `flock_goal`) that
+ *   extract `exec.agent` session IDs.
  *
  * HARD RULE — Zero-Interference Invariant:
  * NEVER call `sessionController.selectModel`, NEVER mutate user workspace titles,
@@ -100,6 +101,7 @@ function isSubagentPayload(payload) {
     return isSubagentHeader(optionalString(header.origin) ?? optionalString(rec.origin), optionalString(header.parentSession) ?? optionalString(rec.parentSession), depth);
 }
 const DEFAULT_SNAPSHOT_DEBOUNCE_MS = 250;
+const DEFAULT_TOOL_STEP_END_FALLBACK_MS = 4_000;
 export class FlockRuntime {
     #ctx;
     #peerId;
@@ -108,11 +110,14 @@ export class FlockRuntime {
     #authToken;
     #requestTimeoutMs;
     #snapshotDebounceMs;
+    #toolStepEndFallbackMs;
     #fetchImpl;
     #onLog;
     #turns = new Map();
     #sessionMeta = new Map();
     #pendingFlockTurns = new Map();
+    #sessionRunning = new Set();
+    #deferredEndTimers = new Map();
     #snapshotDebounceTimer;
     #stopped = false;
     constructor(ctx, config = {}, internals = {}) {
@@ -122,6 +127,7 @@ export class FlockRuntime {
         this.#authToken = config.authToken;
         this.#requestTimeoutMs = config.requestTimeoutMs;
         this.#snapshotDebounceMs = Math.max(0, config.snapshotDebounceMs ?? DEFAULT_SNAPSHOT_DEBOUNCE_MS);
+        this.#toolStepEndFallbackMs = Math.max(0, config.toolStepEndFallbackMs ?? DEFAULT_TOOL_STEP_END_FALLBACK_MS);
         this.#fetchImpl = internals.fetchImpl;
         this.#onLog = internals.onLog;
         this.#wsClient = new FlockWsClient({
@@ -152,10 +158,15 @@ export class FlockRuntime {
             clearTimeout(this.#snapshotDebounceTimer);
             this.#snapshotDebounceTimer = undefined;
         }
+        for (const timer of this.#deferredEndTimers.values()) {
+            clearTimeout(timer);
+        }
+        this.#deferredEndTimers.clear();
         this.#wsClient.stop();
         this.#turns.clear();
         this.#pendingFlockTurns.clear();
         this.#sessionMeta.clear();
+        this.#sessionRunning.clear();
     }
     scheduleSessionsSnapshot() {
         if (this.#stopped)
@@ -190,22 +201,76 @@ export class FlockRuntime {
     onSessionRemoved(payload) {
         const sessionId = extractEventSessionId(payload);
         if (sessionId !== undefined) {
+            this.#clearDeferredEndTimer(sessionId);
             this.#turns.delete(sessionId);
             this.#pendingFlockTurns.delete(sessionId);
             this.#sessionMeta.delete(sessionId);
+            this.#sessionRunning.delete(sessionId);
         }
         this.scheduleSessionsSnapshot();
     }
     onSessionArchived(payload) {
         const sessionId = extractEventSessionId(payload);
         if (sessionId !== undefined) {
+            this.#clearDeferredEndTimer(sessionId);
             this.#turns.delete(sessionId);
             this.#pendingFlockTurns.delete(sessionId);
             this.#sessionMeta.delete(sessionId);
+            this.#sessionRunning.delete(sessionId);
         }
         this.scheduleSessionsSnapshot();
     }
+    #clearDeferredEndTimer(sessionId) {
+        const existing = this.#deferredEndTimers.get(sessionId);
+        if (existing !== undefined) {
+            clearTimeout(existing);
+            this.#deferredEndTimers.delete(sessionId);
+        }
+    }
+    #finalizeTurn(sessionId) {
+        this.#clearDeferredEndTimer(sessionId);
+        const turn = this.#turns.get(sessionId);
+        const content = turn?.sentViaFlockSend ? '' : (turn?.buffer ?? '');
+        const roomId = turn?.roomId;
+        this.#turns.delete(sessionId);
+        if (roomId !== undefined) {
+            this.#wsClient.send({
+                type: 'turn_completed',
+                peer_id: this.#peerId,
+                session_id: sessionId,
+                room_id: roomId,
+                content,
+            });
+        }
+        this.#emitSessionState(sessionId, 'idle');
+    }
+    onSessionStatus(sessionIdRaw, isRunning) {
+        const sessionId = extractEventSessionId(sessionIdRaw);
+        if (sessionId === undefined || this.#isSubagentSession(sessionId))
+            return;
+        if (typeof isRunning !== 'boolean')
+            return;
+        if (isRunning) {
+            this.#sessionRunning.add(sessionId);
+            this.#clearDeferredEndTimer(sessionId);
+            const prev = this.#sessionMeta.get(sessionId);
+            if (prev?.runState !== 'waiting_approval') {
+                this.#emitSessionState(sessionId, 'busy');
+            }
+            return;
+        }
+        this.#sessionRunning.delete(sessionId);
+        if (this.#turns.has(sessionId)) {
+            this.#finalizeTurn(sessionId);
+        }
+        else {
+            this.#clearDeferredEndTimer(sessionId);
+            this.#emitSessionState(sessionId, 'idle');
+        }
+    }
     #abortActiveTurn(sessionId, reason) {
+        this.#clearDeferredEndTimer(sessionId);
+        this.#sessionRunning.delete(sessionId);
         const turn = this.#turns.get(sessionId);
         if (turn?.roomId !== undefined) {
             const trimmedReason = reason?.trim();
@@ -239,6 +304,14 @@ export class FlockRuntime {
             onFlockSendSuccess: (info) => {
                 if (info.sessionId) {
                     this.bindSessionToFlockRoom(info.sessionId, info.roomId, info.messageId);
+                }
+            },
+            onGoalReportSuccess: (sessionId) => {
+                if (sessionId) {
+                    const turn = this.#turns.get(sessionId);
+                    if (turn !== undefined) {
+                        turn.sentViaFlockSend = true;
+                    }
                 }
             },
         });
@@ -477,6 +550,8 @@ export class FlockRuntime {
             throw new Error('cancel_session requires session_id');
         }
         await this.#ctx.sessionController.cancel({ sessionId });
+        this.#clearDeferredEndTimer(sessionId);
+        this.#sessionRunning.delete(sessionId);
         this.#turns.delete(sessionId);
         this.#pendingFlockTurns.delete(sessionId);
         this.#emitSessionState(sessionId, 'idle');
@@ -501,6 +576,9 @@ export class FlockRuntime {
                 buffer: '',
                 ...(pending !== undefined ? { roomId: pending.roomId, messageId: pending.messageId } : {}),
                 toolNames: new Map(),
+                pendingToolCalls: new Set(),
+                stepHadToolCall: false,
+                sawEndFrame: false,
             };
             this.#turns.set(sessionId, turn);
         }
@@ -536,13 +614,23 @@ export class FlockRuntime {
         if (this.#isSubagentSession(sessionId))
             return;
         let turn = this.#turns.get(sessionId);
+        this.#clearDeferredEndTimer(sessionId);
         if (parsed.started) {
-            // Discard any stale active turn so we never reuse stale roomId/messageId/toolNames
-            // and always consume the next entry from the FIFO #pendingFlockTurns queue.
-            if (turn !== undefined) {
-                this.#turns.delete(sessionId);
+            // If the session is mid multi-step agent loop (api-session/status running OR continuing
+            // after a tool-calling step), keep the active turn & room binding intact across steps!
+            const continuingMultiStep = turn !== undefined &&
+                (this.#sessionRunning.has(sessionId) || (turn.sawEndFrame && turn.stepHadToolCall));
+            if (continuingMultiStep && turn !== undefined) {
+                turn.started = true;
+                turn.stepHadToolCall = false;
+                turn.sawEndFrame = false;
             }
-            this.#ensureTurn(sessionId);
+            else {
+                if (turn !== undefined) {
+                    this.#turns.delete(sessionId);
+                }
+                this.#ensureTurn(sessionId);
+            }
             this.#emitSessionState(sessionId, 'busy');
             return;
         }
@@ -554,19 +642,29 @@ export class FlockRuntime {
             return;
         }
         if (parsed.completed) {
-            const content = turn?.sentViaFlockSend ? '' : (turn?.buffer ?? '');
-            const roomId = turn?.roomId;
-            this.#turns.delete(sessionId);
-            if (roomId !== undefined) {
-                this.#wsClient.send({
-                    type: 'turn_completed',
-                    peer_id: this.#peerId,
-                    session_id: sessionId,
-                    room_id: roomId,
-                    content,
-                });
+            if (turn !== undefined) {
+                turn.sawEndFrame = true;
             }
-            this.#emitSessionState(sessionId, 'idle');
+            // Do NOT prematurely finalize turn_completed + idle while DSH's outer session loop is
+            // still running (`api-session/status`) or while tool calls from this step are in flight.
+            if (this.#sessionRunning.has(sessionId) ||
+                (turn !== undefined && turn.pendingToolCalls.size > 0)) {
+                return;
+            }
+            if (turn !== undefined && turn.stepHadToolCall && this.#toolStepEndFallbackMs > 0) {
+                const timer = setTimeout(() => {
+                    this.#deferredEndTimers.delete(sessionId);
+                    if (this.#stopped || this.#sessionRunning.has(sessionId))
+                        return;
+                    if (this.#turns.has(sessionId)) {
+                        this.#finalizeTurn(sessionId);
+                    }
+                }, this.#toolStepEndFallbackMs);
+                timer.unref?.();
+                this.#deferredEndTimers.set(sessionId, timer);
+                return;
+            }
+            this.#finalizeTurn(sessionId);
             return;
         }
         const ensureActiveTurn = () => {
@@ -586,8 +684,10 @@ export class FlockRuntime {
         }
         if (parsed.toolCall !== undefined) {
             const active = ensureActiveTurn();
+            active.stepHadToolCall = true;
             if (parsed.toolCall.callId !== undefined) {
                 active.toolNames.set(parsed.toolCall.callId, parsed.toolCall.name);
+                active.pendingToolCalls.add(parsed.toolCall.callId);
             }
             this.#sendStreamDelta(sessionId, active, {
                 kind: 'tool_call',
@@ -600,6 +700,7 @@ export class FlockRuntime {
         }
         if (parsed.toolInputDelta !== undefined) {
             const active = ensureActiveTurn();
+            active.stepHadToolCall = true;
             const toolName = parsed.toolInputDelta.callId !== undefined
                 ? active.toolNames.get(parsed.toolInputDelta.callId)
                 : undefined;
@@ -616,6 +717,10 @@ export class FlockRuntime {
         }
         if (parsed.toolResult !== undefined) {
             const active = ensureActiveTurn();
+            active.stepHadToolCall = true;
+            if (parsed.toolResult.callId !== undefined) {
+                active.pendingToolCalls.delete(parsed.toolResult.callId);
+            }
             const toolName = parsed.toolResult.name ??
                 (parsed.toolResult.callId !== undefined
                     ? active.toolNames.get(parsed.toolResult.callId)
@@ -633,6 +738,9 @@ export class FlockRuntime {
         if (parsed.text !== undefined) {
             const active = ensureActiveTurn();
             active.buffer += parsed.text;
+            if (active.pendingToolCalls.size === 0) {
+                active.stepHadToolCall = false;
+            }
             this.#sendStreamDelta(sessionId, active, {
                 kind: 'text',
                 delta: parsed.text,
@@ -779,6 +887,9 @@ export function apply(ctx, config = {}, internals = {}) {
         safeRegister(() => ctx.on('workspace/session-archived', (payload) => {
             runtime.onSessionArchived(payload);
         }, { global: true }), 'workspace/session-archived');
+        safeRegister(() => ctx.on('api-session/status', (sessionId, isRunning) => {
+            runtime.onSessionStatus(sessionId, isRunning);
+        }, { global: true }), 'api-session/status');
         safeRegister(() => ctx.on('api-session/error', (sessionId, err) => {
             runtime.onSessionError(sessionId, err);
         }, { global: true }), 'api-session/error');

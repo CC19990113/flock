@@ -609,6 +609,32 @@ impl HarnessRuntimeAdapter for DshRuntimeAdapter {
         })
     }
 
+    async fn cancel_session(&self, peer: &PeerProfile, session_id: &str) -> Result<()> {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return Ok(());
+        }
+        let dispatch_key = inflight_key(&peer.id, sid);
+        self.active_dispatches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&dispatch_key);
+
+        if self.ws.is_connected(&peer.id).await {
+            let _ = self
+                .ws
+                .send_rpc(
+                    &peer.id,
+                    "cancel_session",
+                    json!({ "session_id": sid }),
+                    Duration::from_secs(5),
+                )
+                .await;
+            self.invalidate_list_cache(&peer.id).await;
+        }
+        Ok(())
+    }
+
     async fn on_outbound_message(&self, peer_id: &str, message: &ChatMessage) {
         let mut active = self
             .active_dispatches
