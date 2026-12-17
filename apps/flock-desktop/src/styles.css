@@ -2661,6 +2661,8 @@ tr:last-child td {
   display: flex;
   flex-direction: column;
   gap: 7px;
+  min-width: 0;
+  overflow: hidden;
   padding: 11px 12px;
   border-radius: 9px;
   border: 1.5px solid var(--border-subtle);
@@ -2699,6 +2701,21 @@ tr:last-child td {
   display: flex;
   flex-wrap: wrap;
   gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.sg-workspace-pills .pill {
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.sg-workspace-pill-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .sg-zero-bar {

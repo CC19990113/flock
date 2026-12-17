@@ -654,12 +654,15 @@ export const SessionGraphWizard: React.FC<SessionGraphWizardProps> = ({
 
                       {src.workspaces_sample.length > 0 && (
                         <div className="sg-workspace-pills">
-                          {src.workspaces_sample.slice(0, 3).map((ws) => (
-                            <span key={ws} className="pill slate mono">
-                              <FolderGit2 size={10} />
-                              {ws.split(/[/\\]/).filter(Boolean).pop() || ws}
-                            </span>
-                          ))}
+                          {src.workspaces_sample.slice(0, 3).map((ws) => {
+                            const label = ws.split(/[/\\]/).filter(Boolean).pop() || ws;
+                            return (
+                              <span key={ws} className="pill slate mono" title={ws}>
+                                <FolderGit2 size={10} style={{ flexShrink: 0 }} />
+                                <span className="sg-workspace-pill-text">{label}</span>
+                              </span>
+                            );
+                          })}
                         </div>
                       )}
                     </button>
