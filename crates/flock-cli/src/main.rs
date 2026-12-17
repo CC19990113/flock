@@ -13,7 +13,7 @@ use flock_adapter_zcode::ZCodeInstallerAdapter;
 use flock_core::{
     flock_addr, flock_base_url, flock_home, launchd_plist_path, load_or_create_admin_token,
     load_or_create_auth_token, lock_path, logs_dir, pid_path, read_admin_token, read_auth_token,
-    GoalControlRequest, GoalDetail,
+    GoalControlRequest, GoalDetail, GoalTaskReportRequest,
     GoalTaskStatus, HarnessTarget, SendMessageRequest, SessionStrategy, TargetRoute,
 };
 use flock_installer::{InstallerAdapterRegistry, InstallerPaths};
@@ -208,16 +208,17 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum GoalAction {
-    /// List Goal DAGs
+    /// List Goal DAGs (stdout is UTF-8; Goal/room timestamps are Unix ms, session timestamps are Unix secs)
     List {
+        /// Optional status filter: pending_approval | active | paused | needs_attention | completed | failed | cancelled
         #[arg(long)]
         status: Option<String>,
     },
-    /// Show details and tasks for a Goal
+    /// Show details, locks, verify commands, summaries, and lease info for a Goal
     Get {
         goal_id: String,
     },
-    /// Approve a pending_approval Goal or a needs_review task
+    /// Approve a pending_approval Goal or a needs_review task (human/admin only)
     Approve {
         goal_id: String,
         #[arg(long)]
@@ -225,28 +226,70 @@ enum GoalAction {
         /// Reject/strip all pending verify_cmd commands and start the Goal without running them
         #[arg(long)]
         skip_verify: bool,
+        /// Optional human approval note saved as task summary when overriding a needs_review task
+        #[arg(long)]
+        note: Option<String>,
     },
-    /// Submit an answer to a needs_input task and resume it
+    /// Submit an answer to a needs_input task and resume it (supports positional text, --stdin, or --text-file)
     Answer {
         goal_id: String,
         task_id: String,
-        text: String,
+        /// Answer text (optional when --stdin or --text-file is used)
+        text: Option<String>,
+        /// Read UTF-8 answer text from stdin (recommended on Windows PowerShell/cmd for multi-line or quoted text)
+        #[arg(long)]
+        stdin: bool,
+        /// Read UTF-8 answer text from a file path
+        #[arg(long)]
+        text_file: Option<PathBuf>,
     },
-    /// Pause dispatching new tasks for a Goal
+    /// Retry a failed or needs_review task in a fresh worker session
+    Retry {
+        goal_id: String,
+        task_id: String,
+    },
+    /// Extend lease timeout for a running task (callable by assigned worker, origin, or human)
+    Renew {
+        goal_id: String,
+        task_id: String,
+        /// Extension duration in seconds (60..=7200; defaults to Goal's lease_timeout_secs)
+        #[arg(long)]
+        secs: Option<u64>,
+    },
+    /// Report worker task status (done | needs_input | failed)
+    Report {
+        task_id: String,
+        /// Task outcome: done | needs_input | failed
+        #[arg(long)]
+        status: String,
+        /// Delivery summary or failure reason
+        #[arg(long)]
+        summary: Option<String>,
+        /// Clarification question (for --status needs_input)
+        #[arg(long)]
+        question: Option<String>,
+        /// Optional worker session ID
+        #[arg(long)]
+        session_id: Option<String>,
+    },
+    /// Pause dispatching new tasks for a Goal (cascades to active child goals)
     Pause {
         goal_id: String,
     },
-    /// Resume a paused Goal
+    /// Resume a paused Goal (cascades to paused child goals)
     Resume {
         goal_id: String,
     },
-    /// Cancel a Goal and release all its locks
+    /// Cancel a Goal, abort running workers, release locks, and cascade to child goals
     Cancel {
         goal_id: String,
         #[arg(long)]
         reason: Option<String>,
+        /// Read UTF-8 cancellation reason from a file path
+        #[arg(long)]
+        reason_file: Option<PathBuf>,
     },
-    /// Delete a terminal (completed, failed, or cancelled) Goal record
+    /// Delete a terminal (completed, failed, or cancelled) Goal record and its dedicated room
     Delete {
         goal_id: String,
     },
@@ -1251,6 +1294,40 @@ async fn main() -> Result<()> {
     }
 }
 
+fn resolve_cli_text_input(
+    positional: Option<String>,
+    use_stdin: bool,
+    text_file: Option<PathBuf>,
+    label: &str,
+) -> Result<String> {
+    let sources = usize::from(positional.as_deref().is_some_and(|s| !s.trim().is_empty()))
+        + usize::from(use_stdin)
+        + usize::from(text_file.is_some());
+    if sources == 0 {
+        anyhow::bail!("{label} text required: pass positional <TEXT>, --stdin, or --text-file <PATH>");
+    }
+    if sources > 1 {
+        anyhow::bail!("specify only one of positional <TEXT>, --stdin, or --text-file");
+    }
+    let raw = if let Some(path) = text_file {
+        std::fs::read_to_string(&path)
+            .with_context(|| format!("failed to read --text-file {}", path.display()))?
+    } else if use_stdin {
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .context("failed to read UTF-8 text from stdin")?;
+        buf
+    } else {
+        positional.unwrap_or_default()
+    };
+    let trimmed = raw.trim().to_string();
+    if trimmed.is_empty() {
+        anyhow::bail!("{label} text cannot be empty");
+    }
+    Ok(trimmed)
+}
+
 async fn run_goal(
     action: GoalAction,
     client: &reqwest::Client,
@@ -1297,14 +1374,23 @@ async fn run_goal(
             print_output(&v, json_out, |val| {
                 if let Ok(d) = serde_json::from_value::<GoalDetail>(val.clone()) {
                     println!(
-                        "{} [{}] {}\nworkspace: {}\norigin: {} | room: {}",
+                        "{} [{}] {}\nworkspace: {}\norigin: {} | room: {} | lease_timeout: {}s",
                         d.goal.id,
                         d.goal.status,
                         d.goal.title,
                         d.goal.workspace_path,
                         d.goal.origin_peer,
-                        d.goal.room_id
+                        d.goal.room_id,
+                        d.goal.lease_timeout_secs
                     );
+                    if let Some(ref pgid) = d.goal.parent_goal_id {
+                        println!(
+                            "parent_goal: {} | parent_task: {} | depth: {}",
+                            pgid,
+                            d.goal.parent_task_id.as_deref().unwrap_or("-"),
+                            d.goal.depth
+                        );
+                    }
                     for t in &d.tasks {
                         println!(
                             "  - [{}] {} ({}) @{} deps=[{}]",
@@ -1314,6 +1400,39 @@ async fn run_goal(
                             t.assignee_peer,
                             t.blocked_by.join(",")
                         );
+                        if let Some(ref lk) = t.lock_key {
+                            println!("      lock_key: {lk}");
+                        }
+                        if let Some(ref holder) = t.blocked_by_lock_holder {
+                            println!("      blocked_by_lock_holder: {holder}");
+                        }
+                        if let Some(ref vc) = t.verify_cmd {
+                            println!("      verify_cmd: {vc}");
+                        }
+                        if let Some(ref src) = t.completion_source {
+                            println!(
+                                "      completion_source: {src}{}",
+                                t.approved_by
+                                    .as_deref()
+                                    .map(|a| format!(" (approved_by={a})"))
+                                    .unwrap_or_default()
+                            );
+                        }
+                        if let Some(ref sid) = t.worker_session_id {
+                            println!("      worker_session_id: {sid}");
+                        }
+                        if let Some(exp) = t.lease_expires_at {
+                            println!("      lease_expires_at_ms: {exp}");
+                        }
+                        if let Some(ref q) = t.question {
+                            println!("      question: {q}");
+                        }
+                        if let Some(ref s) = t.summary {
+                            println!("      summary: {s}");
+                        }
+                        if let Some(ref vo) = t.verify_output {
+                            println!("      verify_output: {}", vo.replace('\n', " | "));
+                        }
                     }
                 }
             });
@@ -1323,6 +1442,7 @@ async fn run_goal(
             goal_id,
             task,
             skip_verify,
+            note,
         } => {
             if skip_verify && task.is_some() {
                 anyhow::bail!("--skip-verify cannot be combined with --task");
@@ -1330,7 +1450,7 @@ async fn run_goal(
             let req = GoalControlRequest {
                 action: if skip_verify { "skip_verify" } else { "approve" }.to_string(),
                 task_id: task,
-                text: None,
+                text: note,
                 from_peer: cli_worker_peer(),
             };
             let url = format!(
@@ -1351,11 +1471,14 @@ async fn run_goal(
             goal_id,
             task_id,
             text,
+            stdin,
+            text_file,
         } => {
+            let resolved_text = resolve_cli_text_input(text, stdin, text_file, "answer")?;
             let req = GoalControlRequest {
                 action: "answer".to_string(),
                 task_id: Some(task_id),
-                text: Some(text),
+                text: Some(resolved_text),
                 from_peer: cli_worker_peer(),
             };
             let url = format!(
@@ -1367,6 +1490,87 @@ async fn run_goal(
                 println!(
                     "Goal {} answered; status={}",
                     val["goal"]["id"].as_str().unwrap_or(&goal_id),
+                    val["goal"]["status"].as_str().unwrap_or("")
+                );
+            });
+            Ok(())
+        }
+        GoalAction::Retry { goal_id, task_id } => {
+            let req = GoalControlRequest {
+                action: "retry".to_string(),
+                task_id: Some(task_id.clone()),
+                text: None,
+                from_peer: cli_worker_peer(),
+            };
+            let url = format!(
+                "{base_url}/api/v1/goals/{}/control",
+                urlencoding_simple(&goal_id)
+            );
+            let v: Value = post_json(client, &url, &req).await?;
+            print_output(&v, json_out, |val| {
+                println!(
+                    "Retried task {} in Goal {} (status={})",
+                    task_id,
+                    val["goal"]["id"].as_str().unwrap_or(&goal_id),
+                    val["goal"]["status"].as_str().unwrap_or("")
+                );
+            });
+            Ok(())
+        }
+        GoalAction::Renew {
+            goal_id,
+            task_id,
+            secs,
+        } => {
+            let req = GoalControlRequest {
+                action: "renew_lease".to_string(),
+                task_id: Some(task_id.clone()),
+                text: secs.map(|s| s.to_string()),
+                from_peer: cli_worker_peer(),
+            };
+            let url = format!(
+                "{base_url}/api/v1/goals/{}/control",
+                urlencoding_simple(&goal_id)
+            );
+            let v: Value = post_json(client, &url, &req).await?;
+            print_output(&v, json_out, |val| {
+                println!(
+                    "Renewed lease for task {} in Goal {} (status={})",
+                    task_id,
+                    val["goal"]["id"].as_str().unwrap_or(&goal_id),
+                    val["goal"]["status"].as_str().unwrap_or("")
+                );
+            });
+            Ok(())
+        }
+        GoalAction::Report {
+            task_id,
+            status,
+            summary,
+            question,
+            session_id,
+        } => {
+            let parsed_status = GoalTaskStatus::parse_str(&status).ok_or_else(|| {
+                anyhow::anyhow!("invalid --status '{status}'; expected done, needs_input, or failed")
+            })?;
+            let req = GoalTaskReportRequest {
+                status: parsed_status,
+                summary,
+                question,
+                session_id,
+                from_peer: cli_worker_peer(),
+            };
+            let url = format!(
+                "{base_url}/api/v1/goals/tasks/{}/report",
+                urlencoding_simple(&task_id)
+            );
+            let v: Value = post_json(client, &url, &req).await?;
+            print_output(&v, json_out, |val| {
+                println!(
+                    "Reported task {} as {}; goal {} status={}",
+                    task_id,
+                    parsed_status,
+                    val["goal"]["id"].as_str().unwrap_or(""),
                     val["goal"]["status"].as_str().unwrap_or("")
                 );
             });
@@ -1414,11 +1618,23 @@ async fn run_goal(
             });
             Ok(())
         }
-        GoalAction::Cancel { goal_id, reason } => {
+        GoalAction::Cancel {
+            goal_id,
+            reason,
+            reason_file,
+        } => {
+            let resolved_reason = if let Some(path) = reason_file {
+                let raw = std::fs::read_to_string(&path)
+                    .with_context(|| format!("failed to read --reason-file {}", path.display()))?;
+                let trimmed = raw.trim().to_string();
+                (!trimmed.is_empty()).then_some(trimmed)
+            } else {
+                reason
+            };
             let req = GoalControlRequest {
                 action: "cancel".to_string(),
                 task_id: None,
-                text: reason,
+                text: resolved_reason,
                 from_peer: cli_worker_peer(),
             };
             let url = format!(
@@ -2892,5 +3108,77 @@ mod tests {
         assert_eq!(flock_installer::HARNESS_REGISTRY.len(), 6);
         assert_eq!(reg.all().len(), 7);
         assert_eq!(reg.all().len(), flock_installer::HARNESS_REGISTRY.len() + 1);
+    }
+
+    #[test]
+    fn goal_cli_supports_retry_renew_report_and_file_text_input() {
+        let answer_path = std::env::temp_dir().join(format!(
+            "flock-cli-answer-test-{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&answer_path, "写中文：\"你好\" & $Flock\n第二行").unwrap();
+
+        let loaded = resolve_cli_text_input(None, false, Some(answer_path.clone()), "answer").unwrap();
+        assert_eq!(loaded, "写中文：\"你好\" & $Flock\n第二行");
+        assert!(resolve_cli_text_input(None, false, None, "answer").is_err());
+        assert!(resolve_cli_text_input(Some("a".into()), true, None, "answer").is_err());
+
+        let parsed_retry = Cli::try_parse_from(["flock", "goal", "retry", "goal-1", "gtask-1"]).unwrap();
+        assert!(matches!(
+            parsed_retry.command,
+            Commands::Goal {
+                action: GoalAction::Retry { .. }
+            }
+        ));
+
+        let parsed_renew =
+            Cli::try_parse_from(["flock", "goal", "renew", "goal-1", "gtask-1", "--secs", "600"])
+                .unwrap();
+        assert!(matches!(
+            parsed_renew.command,
+            Commands::Goal {
+                action: GoalAction::Renew { secs: Some(600), .. }
+            }
+        ));
+
+        let parsed_report = Cli::try_parse_from([
+            "flock",
+            "goal",
+            "report",
+            "gtask-1",
+            "--status",
+            "done",
+            "--summary",
+            "ok",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed_report.command,
+            Commands::Goal {
+                action: GoalAction::Report { .. }
+            }
+        ));
+
+        let parsed_answer = Cli::try_parse_from([
+            "flock",
+            "goal",
+            "answer",
+            "goal-1",
+            "gtask-1",
+            "--text-file",
+            answer_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed_answer.command,
+            Commands::Goal {
+                action: GoalAction::Answer {
+                    text: None,
+                    text_file: Some(_),
+                    ..
+                }
+            }
+        ));
+        let _ = std::fs::remove_file(&answer_path);
     }
 }
