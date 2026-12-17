@@ -303,6 +303,109 @@ impl FlockStore {
         Self::ensure_column_exists(&conn, "rooms", "archived", "INTEGER NOT NULL DEFAULT 0")?;
         Self::ensure_column_exists(&conn, "rooms", "goal_id", "TEXT")?;
         Self::ensure_column_exists(&conn, "deliveries", "next_retry_at", "INTEGER")?;
+        Self::migrate_legacy_windows_verbatim_goal_paths(&conn)?;
+        Ok(())
+    }
+
+    /// Migrates pre-0.2.7 Windows `\\?\` verbatim prefixes in `goals.canonical_workspace`,
+    /// `goal_tasks.lock_key`, and `goal_locks.lock_key` so legacy and new tasks share identical
+    /// canonical workspace and lock identities.
+    fn migrate_legacy_windows_verbatim_goal_paths(conn: &Connection) -> Result<()> {
+        let normalize_lock = |raw: &str| -> String {
+            if let Some(rest) = raw.strip_prefix("workspace:") {
+                if let Some((ws_part, suffix)) = rest.split_once("::") {
+                    let clean_ws = flock_core::strip_windows_verbatim_prefix(ws_part);
+                    return format!("workspace:{clean_ws}::{suffix}");
+                }
+                let clean_ws = flock_core::strip_windows_verbatim_prefix(rest);
+                return format!("workspace:{clean_ws}");
+            }
+            flock_core::strip_windows_verbatim_prefix(raw)
+        };
+
+        let legacy_goals: Vec<(String, String)> = {
+            let mut stmt = conn
+                .prepare("SELECT id, canonical_workspace FROM goals WHERE canonical_workspace LIKE '\\\\?\\%'")
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(|e| FlockError::Storage(e.to_string()))?);
+            }
+            out
+        };
+        for (goal_id, old_ws) in legacy_goals {
+            let clean = flock_core::strip_windows_verbatim_prefix(&old_ws);
+            if clean != old_ws {
+                conn.execute(
+                    "UPDATE goals SET canonical_workspace = ?2 WHERE id = ?1",
+                    params![goal_id, clean],
+                )
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+            }
+        }
+
+        let legacy_task_locks: Vec<(String, String)> = {
+            let mut stmt = conn
+                .prepare("SELECT id, lock_key FROM goal_tasks WHERE lock_key LIKE 'workspace:\\\\?\\%'")
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(|e| FlockError::Storage(e.to_string()))?);
+            }
+            out
+        };
+        for (task_id, old_lock) in legacy_task_locks {
+            let clean = normalize_lock(&old_lock);
+            if clean != old_lock {
+                conn.execute(
+                    "UPDATE goal_tasks SET lock_key = ?2 WHERE id = ?1",
+                    params![task_id, clean],
+                )
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+            }
+        }
+
+        let legacy_active_locks: Vec<(String, String, String, i64)> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT lock_key, goal_id, task_id, acquired_at FROM goal_locks WHERE lock_key LIKE 'workspace:\\\\?\\%'",
+                )
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                })
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(|e| FlockError::Storage(e.to_string()))?);
+            }
+            out
+        };
+        for (old_lock, goal_id, task_id, acquired_at) in legacy_active_locks {
+            let clean = normalize_lock(&old_lock);
+            if clean != old_lock {
+                conn.execute(
+                    "INSERT OR IGNORE INTO goal_locks (lock_key, goal_id, task_id, acquired_at) VALUES (?1, ?2, ?3, ?4)",
+                    params![clean, goal_id, task_id, acquired_at],
+                )
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+                conn.execute("DELETE FROM goal_locks WHERE lock_key = ?1", params![old_lock])
+                    .map_err(|e| FlockError::Storage(e.to_string()))?;
+            }
+        }
+
         Ok(())
     }
 

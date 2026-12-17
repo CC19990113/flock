@@ -1296,11 +1296,6 @@ impl FlockStore {
             )));
         }
 
-        tx.execute(
-            "UPDATE rooms SET goal_id = NULL WHERE goal_id = ?1",
-            params![goal_id],
-        )
-        .map_err(|e| FlockError::Storage(e.to_string()))?;
         tx.execute("DELETE FROM goal_locks WHERE goal_id = ?1", params![goal_id])
             .map_err(|e| FlockError::Storage(e.to_string()))?;
         tx.execute("DELETE FROM goal_events WHERE goal_id = ?1", params![goal_id])
@@ -1309,6 +1304,31 @@ impl FlockStore {
             .map_err(|e| FlockError::Storage(e.to_string()))?;
         tx.execute("DELETE FROM goals WHERE id = ?1", params![goal_id])
             .map_err(|e| FlockError::Storage(e.to_string()))?;
+
+        // Clean up the dedicated `[Goal]` room bound to this goal so deleted goals
+        // never leave orphan `goal_id = NULL` rooms behind in `flock rooms` or the UI.
+        let owned_room: Option<String> = tx
+            .query_row(
+                "SELECT id FROM rooms WHERE id = ?1 AND goal_id = ?2 LIMIT 1",
+                params![goal.room_id, goal_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        if let Some(ref rid) = owned_room {
+            tx.execute("DELETE FROM deliveries WHERE room_id = ?1", params![rid])
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+            tx.execute("DELETE FROM messages WHERE room_id = ?1", params![rid])
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+            tx.execute("DELETE FROM rooms WHERE id = ?1", params![rid])
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+        } else {
+            tx.execute(
+                "UPDATE rooms SET goal_id = NULL WHERE goal_id = ?1",
+                params![goal_id],
+            )
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        }
 
         tx.commit().map_err(|e| FlockError::Storage(e.to_string()))?;
         Ok(Some(goal.room_id))
@@ -1666,8 +1686,7 @@ mod tests {
         assert_eq!(deleted_room.as_deref(), Some("room-g-del"));
         assert!(store.get_goal_detail("g-del").unwrap().is_none());
 
-        let room = store.get_room("room-g-del").unwrap().unwrap();
-        assert_eq!(room.goal_id, None);
+        assert!(store.get_room("room-g-del").unwrap().is_none());
         assert_eq!(store.delete_goal("g-del").unwrap(), None);
     }
 
@@ -1852,5 +1871,49 @@ kind = "local"
         let ordered = store.list_room_messages(&room.id, 10).unwrap();
         let texts: Vec<&str> = ordered.iter().map(|m| m.content.as_str()).collect();
         assert_eq!(texts, vec!["first", "second", "third"]);
+    }
+
+    #[test]
+    fn migrates_legacy_windows_verbatim_workspace_and_lock_keys_on_reopen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = FlockStore::open(tmp.path()).unwrap();
+        let now = now_unix_ms();
+        let (r1, g1, t1, e1) = sample_goal_and_tasks(
+            "g-win-legacy",
+            "room-win-legacy",
+            r"\\?\C:\Users\cc\Desktop\smoke",
+            vec![(
+                "a",
+                "claude",
+                vec![],
+                Some(r"workspace:\\?\C:\Users\cc\Desktop\smoke"),
+            )],
+        );
+        store.create_goal_with_tasks(&r1, &g1, &t1, &e1).unwrap();
+        store.claim_next_ready_tasks(now + 1, 2).unwrap();
+        drop(store);
+
+        // Re-opening runs `migrate_legacy_windows_verbatim_goal_paths`
+        let reopened = FlockStore::open(tmp.path()).unwrap();
+        let detail = reopened.get_goal_detail("g-win-legacy").unwrap().unwrap();
+        assert_eq!(detail.goal.canonical_workspace, r"C:\Users\cc\Desktop\smoke");
+        assert_eq!(
+            detail.tasks[0].lock_key.as_deref(),
+            Some(r"workspace:C:\Users\cc\Desktop\smoke")
+        );
+
+        // A new goal with normalized lock key MUST collide with the migrated active lock
+        let (r2, g2, t2, e2) = sample_goal_and_tasks(
+            "g-win-new",
+            "room-win-new",
+            r"C:\Users\cc\Desktop\smoke",
+            vec![("b", "chatgpt", vec![], Some(r"workspace:C:\Users\cc\Desktop\smoke"))],
+        );
+        reopened.create_goal_with_tasks(&r2, &g2, &t2, &e2).unwrap();
+        let claimed = reopened.claim_next_ready_tasks(now + 2, 4).unwrap();
+        assert!(
+            claimed.is_empty(),
+            "new normalized task must wait on migrated legacy lock"
+        );
     }
 }

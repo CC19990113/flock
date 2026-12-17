@@ -4,8 +4,8 @@ use flock_core::{
     now_unix_ms, strip_windows_verbatim_prefix, ChatMessage, CreateGoalRequest, DeliveryRecord,
     DeliveryStatus, FlockError, Goal, GoalAttentionPayload, GoalCallbackMode, GoalControlRequest,
     GoalDeletedPayload, GoalDetail, GoalEvent, GoalStatus, GoalTask, GoalTaskReportRequest,
-    GoalTaskStatus, InboundMode, PeerEndpoint, PeerProfile, Result, Room, RunState,
-    SendMessageRequest, SessionStrategy, TargetRoute, WsAdapterTransport, WsUiEvent,
+    GoalTaskStatus, InboundMode, PeerEndpoint, PeerProfile, Result, Room, RoomDeletedPayload,
+    RunState, SendMessageRequest, SessionStrategy, TargetRoute, WsAdapterTransport, WsUiEvent,
     DEFAULT_GOAL_LEASE_SECS,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -83,23 +83,54 @@ fn truncate_utf8_tail(raw: &str, max_bytes: usize) -> String {
     format!("...(truncated)\n{}", &raw[start..])
 }
 
-fn sanitize_lock_segment(raw: &str) -> String {
-    raw.trim()
+fn fnv1a_32_hex(input: &str) -> String {
+    let mut hash: u32 = 0x811c_9dc5;
+    for b in input.as_bytes() {
+        hash ^= u32::from(*b);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    format!("{hash:08x}")
+}
+
+pub fn sanitize_lock_segment(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut replaced = false;
+    let cleaned: String = trimmed
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/') {
                 c
             } else {
+                replaced = true;
                 '_'
             }
         })
-        .collect()
+        .collect();
+    if replaced {
+        // Append a deterministic hash suffix so distinct non-ASCII or punctuation keys
+        // (e.g. `数据库` vs `构建锁`, `a:b` vs `a?b`) never collide into the same lock.
+        format!("{cleaned}-{}", fnv1a_32_hex(trimmed))
+    } else {
+        cleaned
+    }
 }
 
-fn normalize_lock_key(canonical_workspace: &str, raw: Option<&str>) -> String {
+pub fn normalize_lock_key(canonical_workspace: &str, raw: Option<&str>) -> String {
     match raw.map(str::trim).filter(|s| !s.is_empty()) {
         None => format!("workspace:{canonical_workspace}"),
         Some(custom) => {
+            if let Some(rest) = custom
+                .strip_prefix("global:")
+                .or_else(|| custom.strip_prefix("GLOBAL:"))
+            {
+                let cleaned = sanitize_lock_segment(rest);
+                if !cleaned.is_empty() {
+                    return format!("global::{cleaned}");
+                }
+            }
             let cleaned = sanitize_lock_segment(custom);
             if cleaned.is_empty() {
                 format!("workspace:{canonical_workspace}")
@@ -490,6 +521,11 @@ pub fn spawn_goal_worker(state: Arc<HubState>) {
     tokio::spawn(async move {
         loop {
             if let Ok(expired) = state.store.expire_stale_leases(now_unix_ms()) {
+                if !expired.is_empty() {
+                    let expired_tasks: Vec<GoalTask> =
+                        expired.iter().map(|(_, t)| t.clone()).collect();
+                    abort_and_cancel_running_tasks(&state, &expired_tasks).await;
+                }
                 for (detail, task) in expired {
                     emit_goal_attention(
                         &state,
@@ -1437,49 +1473,7 @@ pub async fn handle_goal_control(
 
             // Abort running CLI dispatch futures and send cancel_session RPCs to GUI/WS workers
             // BEFORE releasing workspace `goal_locks` so cancelled workers cannot race with new tasks.
-            let mut wait_receivers = Vec::new();
-            for running_task in &prev_running {
-                let active = state
-                    .active_goal_dispatches
-                    .lock()
-                    .ok()
-                    .and_then(|mut map| map.remove(&running_task.id));
-                if let Some(dispatch) = active {
-                    dispatch.abort_handle.abort();
-                    wait_receivers.push(dispatch.done_rx);
-                }
-
-                if let Some(sid) = running_task
-                    .worker_session_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    && let Ok(Some(peer)) = state.store.resolve_peer(&running_task.assignee_peer)
-                {
-                    if let Some(adapter) = state.runtime_adapter(peer.harness_kind) {
-                        let _ = tokio::time::timeout(
-                            Duration::from_secs(5),
-                            adapter.cancel_session(&peer, sid),
-                        )
-                        .await;
-                    } else if state.ws_bus.is_connected(&peer.id).await {
-                        let _ = state
-                            .ws_bus
-                            .send_rpc(
-                                &peer.id,
-                                "cancel_session",
-                                serde_json::json!({ "session_id": sid }),
-                                Duration::from_secs(5),
-                            )
-                            .await;
-                    }
-                }
-            }
-
-            for mut rx in wait_receivers {
-                let _ = tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|done| *done))
-                    .await;
-            }
+            abort_and_cancel_running_tasks(state, &prev_running).await;
 
             let _ = state.store.release_goal_locks(goal_id);
             let _ = insert_goal_room_message(
@@ -1499,6 +1493,51 @@ pub async fn handle_goal_control(
     }
 }
 
+async fn abort_and_cancel_running_tasks(state: &Arc<HubState>, running_tasks: &[GoalTask]) {
+    let mut wait_receivers = Vec::new();
+    for running_task in running_tasks {
+        let active = state
+            .active_goal_dispatches
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&running_task.id));
+        if let Some(dispatch) = active {
+            dispatch.abort_handle.abort();
+            wait_receivers.push(dispatch.done_rx);
+        }
+
+        if let Some(sid) = running_task
+            .worker_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && let Ok(Some(peer)) = state.store.resolve_peer(&running_task.assignee_peer)
+        {
+            if let Some(adapter) = state.runtime_adapter(peer.harness_kind) {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    adapter.cancel_session(&peer, sid),
+                )
+                .await;
+            } else if state.ws_bus.is_connected(&peer.id).await {
+                let _ = state
+                    .ws_bus
+                    .send_rpc(
+                        &peer.id,
+                        "cancel_session",
+                        serde_json::json!({ "session_id": sid }),
+                        Duration::from_secs(5),
+                    )
+                    .await;
+            }
+        }
+    }
+
+    for mut rx in wait_receivers {
+        let _ = tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|done| *done)).await;
+    }
+}
+
 pub async fn handle_delete_goal(
     state: &Arc<HubState>,
     caller: &CallerIdentity,
@@ -1513,12 +1552,17 @@ pub async fn handle_delete_goal(
     if state.store.get_goal_detail(goal_id)?.is_none() {
         return Err(FlockError::NotFound(format!("unknown goal '{goal_id}'")));
     }
-    if state.store.delete_goal(goal_id)?.is_none() {
+    let Some(deleted_room_id) = state.store.delete_goal(goal_id)? else {
         return Err(FlockError::NotFound(format!("unknown goal '{goal_id}'")));
-    }
+    };
     state.broadcast_ui(WsUiEvent::GoalDeleted(GoalDeletedPayload {
         id: goal_id.to_string(),
     }));
+    if state.store.get_room(&deleted_room_id)?.is_none() {
+        state.broadcast_ui(WsUiEvent::RoomDeleted(RoomDeletedPayload {
+            id: deleted_room_id,
+        }));
+    }
     Ok(())
 }
 

@@ -1203,3 +1203,21 @@ async fn test_late_worker_report_recovers_premature_turn_end_needs_review() {
         Some("Actual completed summary")
     );
 }
+
+#[test]
+fn lock_key_normalization_prevents_non_ascii_collisions_and_supports_global_locks() {
+    use flock_hub::goal::normalize_lock_key;
+
+    let k_db = normalize_lock_key("/repo/a", Some("数据库"));
+    let k_build = normalize_lock_key("/repo/a", Some("构建锁"));
+    assert_ne!(k_db, k_build, "distinct CJK lock keys must not collide");
+
+    let k_colon = normalize_lock_key("/repo/a", Some("a:b"));
+    let k_qmark = normalize_lock_key("/repo/a", Some("a?b"));
+    assert_ne!(k_colon, k_qmark, "distinct punctuation keys must not collide");
+
+    let g1 = normalize_lock_key("/repo/a", Some("global:gpu"));
+    let g2 = normalize_lock_key("/repo/b", Some("global:gpu"));
+    assert_eq!(g1, "global::gpu");
+    assert_eq!(g1, g2, "global: locks must be shared across workspaces");
+}
