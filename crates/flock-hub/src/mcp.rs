@@ -389,9 +389,15 @@ pub struct GoalParams {
     /// Optional callback mode ("notify" default, or "inject" for Idle push_gui origins; push_cli origins always use "notify").
     #[serde(default)]
     pub callback_mode: Option<String>,
-    /// Optional per-task lease timeout in seconds (default 900).
+    /// Optional per-task lease timeout in seconds (default 900; nested child goals inherit parent's timeout when omitted).
     #[serde(default)]
     pub lease_timeout_secs: Option<u64>,
+    /// Optional parent goal ID when creating a nested child goal.
+    #[serde(default)]
+    pub parent_goal_id: Option<String>,
+    /// Optional parent task ID when a running worker creates a nested child goal (automatically resolves parent_goal_id and guards against workspace lock deadlocks).
+    #[serde(default)]
+    pub parent_task_id: Option<String>,
     /// Inline DAG tasks (required for "create").
     #[serde(default)]
     pub tasks: Option<Vec<GoalTaskInputParam>>,
@@ -915,6 +921,8 @@ impl FlockMcpServer {
                     from_session: params.from_session,
                     callback_mode,
                     lease_timeout_secs: params.lease_timeout_secs,
+                    parent_goal_id: params.parent_goal_id,
+                    parent_task_id: params.parent_task_id,
                     tasks,
                 };
                 let detail = crate::goal::validate_and_create_goal(&self.state, &caller, req)
@@ -1010,6 +1018,11 @@ impl FlockMcpServer {
                             "status": d.goal.status,
                             "room_id": d.goal.room_id,
                             "origin_peer": d.goal.origin_peer,
+                            "origin_session": d.goal.origin_session,
+                            "parent_goal_id": d.goal.parent_goal_id,
+                            "parent_task_id": d.goal.parent_task_id,
+                            "root_goal_id": d.goal.root_goal_id,
+                            "depth": d.goal.depth,
                             "workspace_path": d.goal.workspace_path,
                             "done_tasks": done_count,
                             "total_tasks": d.tasks.len(),

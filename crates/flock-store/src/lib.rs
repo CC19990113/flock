@@ -303,6 +303,15 @@ impl FlockStore {
         Self::ensure_column_exists(&conn, "rooms", "archived", "INTEGER NOT NULL DEFAULT 0")?;
         Self::ensure_column_exists(&conn, "rooms", "goal_id", "TEXT")?;
         Self::ensure_column_exists(&conn, "deliveries", "next_retry_at", "INTEGER")?;
+        Self::ensure_column_exists(&conn, "goals", "parent_goal_id", "TEXT")?;
+        Self::ensure_column_exists(&conn, "goals", "parent_task_id", "TEXT")?;
+        Self::ensure_column_exists(&conn, "goals", "root_goal_id", "TEXT")?;
+        Self::ensure_column_exists(&conn, "goals", "depth", "INTEGER NOT NULL DEFAULT 0")?;
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_goals_parent ON goals (parent_goal_id);
+             CREATE INDEX IF NOT EXISTS idx_goals_root ON goals (root_goal_id);",
+        )
+        .map_err(|e| FlockError::Storage(e.to_string()))?;
         Self::migrate_legacy_windows_verbatim_goal_paths(&conn)?;
         Ok(())
     }

@@ -84,6 +84,8 @@ async fn dag_validation_rejects_cycles_self_loops_missing_deps_and_duplicates() 
             from_session: None,
             callback_mode: None,
             lease_timeout_secs: None,
+            parent_goal_id: None,
+            parent_task_id: None,
             tasks: vec![],
         },
     )
@@ -104,6 +106,8 @@ async fn dag_validation_rejects_cycles_self_loops_missing_deps_and_duplicates() 
             from_session: None,
             callback_mode: None,
             lease_timeout_secs: None,
+            parent_goal_id: None,
+            parent_task_id: None,
             tasks: vec![
                 task_in("a", "claude", vec![], None, None),
                 task_in("a", "chatgpt", vec![], None, None),
@@ -127,6 +131,8 @@ async fn dag_validation_rejects_cycles_self_loops_missing_deps_and_duplicates() 
             from_session: None,
             callback_mode: None,
             lease_timeout_secs: None,
+            parent_goal_id: None,
+            parent_task_id: None,
             tasks: vec![task_in("a", "claude", vec!["a"], None, None)],
         },
     )
@@ -147,6 +153,8 @@ async fn dag_validation_rejects_cycles_self_loops_missing_deps_and_duplicates() 
             from_session: None,
             callback_mode: None,
             lease_timeout_secs: None,
+            parent_goal_id: None,
+            parent_task_id: None,
             tasks: vec![task_in("a", "claude", vec!["ghost"], None, None)],
         },
     )
@@ -167,6 +175,8 @@ async fn dag_validation_rejects_cycles_self_loops_missing_deps_and_duplicates() 
             from_session: None,
             callback_mode: None,
             lease_timeout_secs: None,
+            parent_goal_id: None,
+            parent_task_id: None,
             tasks: vec![
                 task_in("a", "claude", vec!["b"], None, None),
                 task_in("b", "chatgpt", vec!["a"], None, None),
@@ -190,6 +200,8 @@ async fn dag_validation_rejects_cycles_self_loops_missing_deps_and_duplicates() 
             from_session: None,
             callback_mode: None,
             lease_timeout_secs: None,
+            parent_goal_id: None,
+            parent_task_id: None,
             tasks: vec![task_in("a", "claude", vec![], None, None)],
         },
     )
@@ -210,6 +222,8 @@ async fn dag_validation_rejects_cycles_self_loops_missing_deps_and_duplicates() 
             from_session: None,
             callback_mode: None,
             lease_timeout_secs: None,
+            parent_goal_id: None,
+            parent_task_id: None,
             tasks: vec![task_in("a", "nonexistent_peer", vec![], None, None)],
         },
     )
@@ -236,6 +250,8 @@ async fn verify_cmd_rce_gate_and_lock_free_execution() {
             from_session: Some("cc-sess-1".into()),
             callback_mode: Some(GoalCallbackMode::Inject), // push_cli must coerce to Notify!
             lease_timeout_secs: None,
+            parent_goal_id: None,
+            parent_task_id: None,
             tasks: vec![
                 task_in("pass_task", "chatgpt", vec![], None, Some("echo verified_ok")),
                 task_in("fail_task", "grok", vec!["pass_task"], None, Some("echo fail_msg >&2 && exit 1")),
@@ -364,6 +380,8 @@ async fn forget_to_report_fallback_and_authorization_guards() {
             from_session: None,
             callback_mode: None,
             lease_timeout_secs: None,
+            parent_goal_id: None,
+            parent_task_id: None,
             tasks: vec![
                 task_in("t1", "chatgpt", vec![], None, None),
                 task_in("t2", "dsh", vec!["t1"], None, None),
@@ -575,6 +593,8 @@ async fn skip_verify_strips_commands_and_completes_tasks_without_running_verify_
             from_session: None,
             callback_mode: None,
             lease_timeout_secs: None,
+            parent_goal_id: None,
+            parent_task_id: None,
             tasks: vec![task_in("t1", "chatgpt", vec![], None, Some("false"))],
         },
     )
@@ -655,6 +675,8 @@ async fn pending_approval_blocks_origin_peer_self_approve_and_delete_works() {
             from_session: None,
             callback_mode: None,
             lease_timeout_secs: None,
+            parent_goal_id: None,
+            parent_task_id: None,
             tasks: vec![task_in("t1", "chatgpt", vec![], None, Some("echo test"))],
         },
     )
@@ -746,6 +768,8 @@ async fn fast_answer_waits_for_inflight_dispatch_session_binding() {
             from_session: None,
             callback_mode: None,
             lease_timeout_secs: None,
+            parent_goal_id: None,
+            parent_task_id: None,
             tasks: vec![task_in("t1", "chatgpt", vec![], None, None)],
         },
     )
@@ -1041,6 +1065,8 @@ async fn push_gui_settle_window_cancel_aborts_worker_and_verify_renews_lease() {
             from_session: None,
             callback_mode: None,
             lease_timeout_secs: None,
+            parent_goal_id: None,
+            parent_task_id: None,
             tasks: vec![task_in("dsh_step", "dsh", vec![], None, None)],
         },
     )
@@ -1158,6 +1184,8 @@ async fn test_late_worker_report_recovers_premature_turn_end_needs_review() {
             from_session: None,
             callback_mode: None,
             lease_timeout_secs: None,
+            parent_goal_id: None,
+            parent_task_id: None,
             tasks: vec![GoalTaskInput {
                 key: "dsh_step".into(),
                 title: "DSH step".into(),
@@ -1220,4 +1248,167 @@ fn lock_key_normalization_prevents_non_ascii_collisions_and_supports_global_lock
     let g2 = normalize_lock_key("/repo/b", Some("global:gpu"));
     assert_eq!(g1, "global::gpu");
     assert_eq!(g1, g2, "global: locks must be shared across workspaces");
+}
+
+#[tokio::test]
+async fn nested_goal_lifecycle_deadlock_guard_parent_control_mirroring_and_cascade() {
+    let (state, dir) = make_state();
+    let ws = dir.path().to_string_lossy().to_string();
+
+    // 1. Parent goal created by antigravity with custom lease_timeout_secs = 1800
+    let parent = validate_and_create_goal(
+        &state,
+        &CallerIdentity::Peer("antigravity".into()),
+        CreateGoalRequest {
+            title: "Parent Goal".into(),
+            description: "Root orchestration".into(),
+            acceptance: None,
+            workspace_path: ws.clone(),
+            from_peer: None,
+            from_session: None,
+            callback_mode: None,
+            lease_timeout_secs: Some(1800),
+            parent_goal_id: None,
+            parent_task_id: None,
+            tasks: vec![task_in("probe", "claude", vec![], None, None)],
+        },
+    )
+    .await
+    .unwrap();
+    let claimed = state.store.claim_next_ready_tasks(now_unix_ms(), 4).unwrap();
+    assert_eq!(claimed.len(), 1);
+    let parent_task_id = claimed[0].1.id.clone();
+
+    // 2. Deadlock guard: child requesting same default workspace lock as running parent task is rejected
+    let deadlock_err = validate_and_create_goal(
+        &state,
+        &CallerIdentity::Peer("claude".into()),
+        CreateGoalRequest {
+            title: "Deadlocking Child".into(),
+            description: "Uses default workspace lock".into(),
+            acceptance: None,
+            workspace_path: ws.clone(),
+            from_peer: None,
+            from_session: None,
+            callback_mode: None,
+            lease_timeout_secs: None,
+            parent_goal_id: None,
+            parent_task_id: Some(parent_task_id.clone()),
+            tasks: vec![task_in("sub_a", "chatgpt", vec![], None, None)],
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(deadlock_err, FlockError::InvalidRequest(ref m) if m.contains("deadlock")),
+        "expected deadlock prevention error, got: {deadlock_err:?}"
+    );
+
+    // 3. Valid child with distinct lock_key inherits parent_goal_id, root_goal_id, depth=1, lease=1800
+    let child = validate_and_create_goal(
+        &state,
+        &CallerIdentity::Peer("claude".into()),
+        CreateGoalRequest {
+            title: "Valid Child".into(),
+            description: "Uses distinct lock".into(),
+            acceptance: None,
+            workspace_path: ws.clone(),
+            from_peer: None,
+            from_session: None,
+            callback_mode: None,
+            lease_timeout_secs: None,
+            parent_goal_id: None,
+            parent_task_id: Some(parent_task_id.clone()),
+            tasks: vec![task_in("sub_a", "chatgpt", vec![], Some("sub-1"), None)],
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(child.goal.parent_goal_id.as_deref(), Some(parent.goal.id.as_str()));
+    assert_eq!(child.goal.parent_task_id.as_deref(), Some(parent_task_id.as_str()));
+    assert_eq!(child.goal.root_goal_id.as_deref(), Some(parent.goal.id.as_str()));
+    assert_eq!(child.goal.depth, 1);
+    assert_eq!(child.goal.lease_timeout_secs, 1800);
+
+    // Mirror check: parent room received `[flock-goal:child:created]`
+    let parent_msgs = state.store.list_room_messages(&parent.goal.room_id, 20).unwrap();
+    assert!(
+        parent_msgs
+            .iter()
+            .any(|m| m.content.contains("[flock-goal:child:created]") && m.content.contains(&child.goal.id)),
+        "expected child creation mirrored to parent room"
+    );
+
+    // 4. Parent origin (`antigravity`) can pause and resume child goal created by `claude`
+    let paused_child = handle_goal_control(
+        &state,
+        &CallerIdentity::Peer("antigravity".into()),
+        &child.goal.id,
+        GoalControlRequest {
+            action: "pause".into(),
+            task_id: None,
+            text: None,
+            from_peer: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(paused_child.goal.status, GoalStatus::Paused);
+
+    let resumed_child = handle_goal_control(
+        &state,
+        &CallerIdentity::Peer("antigravity".into()),
+        &child.goal.id,
+        GoalControlRequest {
+            action: "resume".into(),
+            task_id: None,
+            text: None,
+            from_peer: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(resumed_child.goal.status, GoalStatus::Active);
+
+    // 5. Blocked-by-lock visibility: another goal waiting on parent's held lock exposes holder
+    let contender = validate_and_create_goal(
+        &state,
+        &CallerIdentity::Human,
+        CreateGoalRequest {
+            title: "Contender".into(),
+            description: "Contends for default workspace lock".into(),
+            acceptance: None,
+            workspace_path: ws.clone(),
+            from_peer: None,
+            from_session: None,
+            callback_mode: None,
+            lease_timeout_secs: None,
+            parent_goal_id: None,
+            parent_task_id: None,
+            tasks: vec![task_in("waiter", "dsh", vec![], None, None)],
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        contender.tasks[0].blocked_by_lock_holder.as_deref(),
+        Some(format!("{}:{parent_task_id}", parent.goal.id).as_str())
+    );
+
+    // 6. Cancelling parent cascades to active child goal
+    handle_goal_control(
+        &state,
+        &CallerIdentity::Peer("antigravity".into()),
+        &parent.goal.id,
+        GoalControlRequest {
+            action: "cancel".into(),
+            task_id: None,
+            text: Some("abort tree".into()),
+            from_peer: None,
+        },
+    )
+    .await
+    .unwrap();
+    let child_after = state.store.get_goal_detail(&child.goal.id).unwrap().unwrap();
+    assert_eq!(child_after.goal.status, GoalStatus::Cancelled);
 }

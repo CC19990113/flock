@@ -345,6 +345,10 @@ export interface Goal {
   status: GoalStatus;
   callback_mode: GoalCallbackMode;
   lease_timeout_secs: number;
+  parent_goal_id?: string | null;
+  parent_task_id?: string | null;
+  root_goal_id?: string | null;
+  depth?: number;
   created_at: number;
   updated_at: number;
 }
@@ -358,6 +362,7 @@ export interface GoalTask {
   assignee_peer: string;
   blocked_by: string[];
   lock_key?: string | null;
+  blocked_by_lock_holder?: string | null;
   verify_cmd?: string | null;
   status: GoalTaskStatus;
   summary?: string | null;

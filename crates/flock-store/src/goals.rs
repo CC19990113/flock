@@ -7,7 +7,7 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
-const GOAL_COLUMNS: &str = "id, title, description, acceptance, workspace_path, canonical_workspace, origin_peer, origin_session, room_id, status, callback_mode, lease_timeout_secs, created_at, updated_at";
+const GOAL_COLUMNS: &str = "id, title, description, acceptance, workspace_path, canonical_workspace, origin_peer, origin_session, room_id, status, callback_mode, lease_timeout_secs, created_at, updated_at, parent_goal_id, parent_task_id, root_goal_id, depth";
 const GOAL_TASK_COLUMNS: &str = "id, goal_id, key, title, instruction, assignee_peer, blocked_by_json, lock_key, verify_cmd, status, summary, question, pending_answer, verify_output, worker_session_id, dispatch_message_id, delivery_id, attempt, retry_count, started_at, lease_expires_at, created_at, updated_at";
 const GOAL_EVENT_COLUMNS: &str = "id, goal_id, task_id, kind, detail, created_at";
 
@@ -15,6 +15,7 @@ fn row_to_goal(row: &rusqlite::Row<'_>) -> rusqlite::Result<Goal> {
     let status_raw: String = row.get(9)?;
     let cb_raw: String = row.get(10)?;
     let lease_secs: i64 = row.get(11)?;
+    let depth_i64: i64 = row.get(17)?;
     Ok(Goal {
         id: row.get(0)?,
         title: row.get(1)?,
@@ -28,6 +29,10 @@ fn row_to_goal(row: &rusqlite::Row<'_>) -> rusqlite::Result<Goal> {
         status: GoalStatus::parse_str(&status_raw).unwrap_or(GoalStatus::Active),
         callback_mode: GoalCallbackMode::parse_str(&cb_raw).unwrap_or(GoalCallbackMode::Notify),
         lease_timeout_secs: lease_secs.max(60) as u64,
+        parent_goal_id: row.get(14)?,
+        parent_task_id: row.get(15)?,
+        root_goal_id: row.get(16)?,
+        depth: depth_i64.max(0) as u32,
         created_at: row.get(12)?,
         updated_at: row.get(13)?,
     })
@@ -48,6 +53,7 @@ fn row_to_goal_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<GoalTask> {
         assignee_peer: row.get(5)?,
         blocked_by,
         lock_key: row.get(7)?,
+        blocked_by_lock_holder: None,
         verify_cmd: row.get(8)?,
         status: GoalTaskStatus::parse_str(&status_raw).unwrap_or(GoalTaskStatus::Pending),
         summary: row.get(10)?,
@@ -118,11 +124,51 @@ fn load_goal_events_conn(conn: &Connection, goal_id: &str, limit: usize) -> Resu
     Ok(out)
 }
 
+fn load_active_locks_map_conn(conn: &Connection) -> Result<HashMap<String, (String, String)>> {
+    let mut stmt = conn
+        .prepare("SELECT lock_key, goal_id, task_id FROM goal_locks")
+        .map_err(|e| FlockError::Storage(e.to_string()))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(|e| FlockError::Storage(e.to_string()))?;
+    let mut map = HashMap::new();
+    for r in rows {
+        let (lk, gid, tid) = r.map_err(|e| FlockError::Storage(e.to_string()))?;
+        map.insert(lk, (gid, tid));
+    }
+    Ok(map)
+}
+
+fn annotate_blocked_lock_holders(
+    tasks: &mut [GoalTask],
+    locks: &HashMap<String, (String, String)>,
+) {
+    for task in tasks.iter_mut() {
+        if task.status == GoalTaskStatus::Pending
+            && let Some(ref lk) = task.lock_key
+            && let Some((holder_gid, holder_tid)) = locks.get(lk)
+            && holder_tid != &task.id
+        {
+            task.blocked_by_lock_holder = Some(format!("{holder_gid}:{holder_tid}"));
+        } else {
+            task.blocked_by_lock_holder = None;
+        }
+    }
+}
+
 fn load_goal_detail_conn(conn: &Connection, goal_id: &str) -> Result<Option<GoalDetail>> {
     let Some(goal) = load_goal_conn(conn, goal_id)? else {
         return Ok(None);
     };
-    let tasks = load_goal_tasks_conn(conn, goal_id)?;
+    let mut tasks = load_goal_tasks_conn(conn, goal_id)?;
+    let locks = load_active_locks_map_conn(conn)?;
+    annotate_blocked_lock_holders(&mut tasks, &locks);
     let recent_events = load_goal_events_conn(conn, goal_id, 30)?;
     Ok(Some(GoalDetail {
         goal,
@@ -293,8 +339,9 @@ impl FlockStore {
             "INSERT INTO goals (
                 id, title, description, acceptance, workspace_path, canonical_workspace,
                 origin_peer, origin_session, room_id, status, callback_mode,
-                lease_timeout_secs, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                lease_timeout_secs, created_at, updated_at,
+                parent_goal_id, parent_task_id, root_goal_id, depth
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
             params![
                 goal.id,
                 goal.title,
@@ -310,6 +357,10 @@ impl FlockStore {
                 goal.lease_timeout_secs as i64,
                 goal.created_at,
                 goal.updated_at,
+                goal.parent_goal_id,
+                goal.parent_task_id,
+                goal.root_goal_id,
+                goal.depth as i64,
             ],
         )
         .map_err(|e| FlockError::Storage(e.to_string()))?;
@@ -502,9 +553,11 @@ impl FlockStore {
             }
         }
 
+        let active_locks = load_active_locks_map_conn(&conn)?;
         let mut out = Vec::with_capacity(goals.len());
         for goal in goals {
-            let tasks = tasks_by_goal.remove(&goal.id).unwrap_or_default();
+            let mut tasks = tasks_by_goal.remove(&goal.id).unwrap_or_default();
+            annotate_blocked_lock_holders(&mut tasks, &active_locks);
             let recent_events = events_by_goal.remove(&goal.id).unwrap_or_default();
             out.push(GoalDetail {
                 goal,
@@ -513,6 +566,54 @@ impl FlockStore {
             });
         }
         Ok(out)
+    }
+
+    pub fn count_goals_under_root(&self, root_goal_id: &str) -> Result<usize> {
+        let conn = self.lock_conn()?;
+        let cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM goals WHERE root_goal_id = ?1",
+                params![root_goal_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(cnt.max(0) as usize)
+    }
+
+    pub fn list_descendant_goal_ids(&self, goal_id: &str) -> Result<Vec<String>> {
+        let conn = self.lock_conn()?;
+        let mut visited = HashSet::new();
+        visited.insert(goal_id.to_string());
+        let mut queue = std::collections::VecDeque::new();
+        queue.push_back(goal_id.to_string());
+        let mut descendants = Vec::new();
+        while let Some(curr) = queue.pop_front() {
+            let mut stmt = conn
+                .prepare("SELECT id FROM goals WHERE parent_goal_id = ?1 ORDER BY created_at ASC")
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![curr], |row| row.get::<_, String>(0))
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+            for r in rows {
+                let child_id = r.map_err(|e| FlockError::Storage(e.to_string()))?;
+                if visited.insert(child_id.clone()) {
+                    descendants.push(child_id.clone());
+                    queue.push_back(child_id);
+                }
+            }
+        }
+        Ok(descendants)
+    }
+
+    pub fn find_held_lock_by_task(&self, task_id: &str) -> Result<Option<String>> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT lock_key FROM goal_locks WHERE task_id = ?1 LIMIT 1",
+            params![task_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|e| FlockError::Storage(e.to_string()))
     }
 
     pub fn list_goal_events(
@@ -1295,6 +1396,21 @@ impl FlockStore {
                 goal_id, goal.status
             )));
         }
+        let active_child_count: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM goals
+                 WHERE parent_goal_id = ?1
+                   AND status NOT IN ('completed', 'failed', 'cancelled')",
+                params![goal_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        if active_child_count > 0 {
+            return Err(FlockError::InvalidRequest(format!(
+                "goal '{}' has {active_child_count} active child goal(s); cancel them first",
+                goal_id
+            )));
+        }
 
         tx.execute("DELETE FROM goal_locks WHERE goal_id = ?1", params![goal_id])
             .map_err(|e| FlockError::Storage(e.to_string()))?;
@@ -1456,6 +1572,10 @@ mod tests {
             status: GoalStatus::Active,
             callback_mode: GoalCallbackMode::Notify,
             lease_timeout_secs: DEFAULT_GOAL_LEASE_SECS,
+            parent_goal_id: None,
+            parent_task_id: None,
+            root_goal_id: None,
+            depth: 0,
             created_at: now,
             updated_at: now,
         };
@@ -1470,6 +1590,7 @@ mod tests {
                 assignee_peer: peer.to_string(),
                 blocked_by: deps.into_iter().map(str::to_string).collect(),
                 lock_key: lock_key.map(str::to_string),
+                blocked_by_lock_holder: None,
                 verify_cmd: None,
                 status: GoalTaskStatus::Pending,
                 summary: None,

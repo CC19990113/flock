@@ -48,6 +48,8 @@ impl CallerIdentity {
 
 pub const GOAL_SYSTEM_PEER: &str = "flock-goal";
 pub const MAX_TASKS_PER_GOAL: usize = 64;
+pub const MAX_GOAL_NESTING_DEPTH: u32 = 3;
+pub const MAX_CHILD_GOALS_PER_ROOT: usize = 16;
 pub const MAX_TEXT_FIELD_BYTES: usize = 8192;
 pub const MAX_VERIFY_OUTPUT_BYTES: usize = 4096;
 pub const DEFAULT_VERIFY_TIMEOUT_SECS: u64 = 120;
@@ -359,6 +361,82 @@ pub async fn validate_and_create_goal(
         ));
     }
 
+    let mut resolved_parent_task_id = req
+        .parent_task_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut resolved_parent_goal_id = req
+        .parent_goal_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if let Some(ref ptid) = resolved_parent_task_id {
+        let parent_task = state
+            .store
+            .get_goal_task(ptid)?
+            .ok_or_else(|| FlockError::NotFound(format!("unknown parent_task_id '{ptid}'")))?;
+        if let Some(ref pgid) = resolved_parent_goal_id {
+            if pgid != &parent_task.goal_id {
+                return Err(FlockError::InvalidRequest(format!(
+                    "parent_task_id '{ptid}' belongs to goal '{}', not '{pgid}'",
+                    parent_task.goal_id
+                )));
+            }
+        } else {
+            resolved_parent_goal_id = Some(parent_task.goal_id.clone());
+        }
+    }
+
+    let parent_goal_detail = if let Some(ref pgid) = resolved_parent_goal_id {
+        let parent = state
+            .store
+            .get_goal_detail(pgid)?
+            .ok_or_else(|| FlockError::NotFound(format!("unknown parent_goal_id '{pgid}'")))?;
+        if parent.goal.status.is_terminal() {
+            return Err(FlockError::InvalidRequest(format!(
+                "cannot attach child goal to terminal parent goal '{pgid}' (status={})",
+                parent.goal.status
+            )));
+        }
+        Some(parent)
+    } else {
+        resolved_parent_task_id = None;
+        None
+    };
+
+    let (depth, root_goal_id, inherited_lease_secs) = if let Some(ref parent) = parent_goal_detail {
+        let next_depth = parent.goal.depth.saturating_add(1);
+        if next_depth > MAX_GOAL_NESTING_DEPTH {
+            return Err(FlockError::InvalidRequest(format!(
+                "goal nesting depth {next_depth} exceeds maximum allowed depth {MAX_GOAL_NESTING_DEPTH}"
+            )));
+        }
+        let root_id = parent
+            .goal
+            .root_goal_id
+            .clone()
+            .unwrap_or_else(|| parent.goal.id.clone());
+        let existing_children = state.store.count_goals_under_root(&root_id)?;
+        if existing_children >= MAX_CHILD_GOALS_PER_ROOT {
+            return Err(FlockError::InvalidRequest(format!(
+                "root goal '{root_id}' already has {existing_children} child goals (max {MAX_CHILD_GOALS_PER_ROOT})"
+            )));
+        }
+        (next_depth, Some(root_id), Some(parent.goal.lease_timeout_secs))
+    } else {
+        (0, None, None)
+    };
+
+    let parent_held_lock = if let Some(ref ptid) = resolved_parent_task_id {
+        state.store.find_held_lock_by_task(ptid)?
+    } else {
+        None
+    };
+
     let has_verify_cmd = req
         .tasks
         .iter()
@@ -374,6 +452,7 @@ pub async fn validate_and_create_goal(
     let room_id = format!("room-{}", Uuid::new_v4());
     let lease_timeout_secs = req
         .lease_timeout_secs
+        .or(inherited_lease_secs)
         .unwrap_or(DEFAULT_GOAL_LEASE_SECS)
         .clamp(60, 86_400);
 
@@ -409,6 +488,10 @@ pub async fn validate_and_create_goal(
         status: initial_status,
         callback_mode: effective_cb,
         lease_timeout_secs,
+        parent_goal_id: resolved_parent_goal_id.clone(),
+        parent_task_id: resolved_parent_task_id.clone(),
+        root_goal_id,
+        depth,
         created_at: now,
         updated_at: now,
     };
@@ -422,6 +505,14 @@ pub async fn validate_and_create_goal(
             .filter(|s| !s.is_empty())
             .map(|s| truncate_utf8_head(s, 2048));
         let task_key = t.key.trim().to_string();
+        let normalized_lock = normalize_lock_key(&canonical_workspace, t.lock_key.as_deref());
+        if let (Some(held), Some(ptid)) = (parent_held_lock.as_deref(), resolved_parent_task_id.as_deref())
+            && normalized_lock == held
+        {
+            return Err(FlockError::InvalidRequest(format!(
+                "deadlock prevented: child task '{task_key}' requires lock '{normalized_lock}', which is already held by running parent task '{ptid}'; pass a distinct lock_key (e.g. 'sub-{task_key}') on child tasks"
+            )));
+        }
         let task_title = {
             let trimmed = t.title.trim();
             if trimmed.is_empty() {
@@ -438,10 +529,8 @@ pub async fn validate_and_create_goal(
             instruction: truncate_utf8_head(t.instruction.trim(), MAX_TEXT_FIELD_BYTES),
             assignee_peer: resolved_assignees[idx].clone(),
             blocked_by: normalized_deps[idx].clone(),
-            lock_key: Some(normalize_lock_key(
-                &canonical_workspace,
-                t.lock_key.as_deref(),
-            )),
+            lock_key: Some(normalized_lock),
+            blocked_by_lock_holder: None,
             verify_cmd,
             status: GoalTaskStatus::Pending,
             summary: None,
@@ -493,6 +582,24 @@ pub async fn validate_and_create_goal(
     );
     state.hub_inbox.notify_room(&room_id).await;
     state.broadcast_ui(WsUiEvent::GoalUpdated(detail.clone()));
+
+    if let Some(ref parent) = parent_goal_detail {
+        let _ = insert_goal_room_message(
+            state,
+            &parent.goal.room_id,
+            format!(
+                "[flock-goal:child:created] Child goal \"{}\" ({}) created by @{} ({} tasks, status={}, room={}).",
+                detail.goal.title,
+                detail.goal.id,
+                detail.goal.origin_peer,
+                detail.tasks.len(),
+                detail.goal.status,
+                detail.goal.room_id
+            ),
+            GOAL_SYSTEM_PEER,
+        );
+        state.hub_inbox.notify_room(&parent.goal.room_id).await;
+    }
 
     if detail.goal.status == GoalStatus::PendingApproval {
         let cmds: Vec<String> = detail
@@ -566,10 +673,20 @@ pub fn spawn_goal_worker(state: Arc<HubState>) {
 }
 
 fn format_task_dispatch_prompt(goal: &Goal, task: &GoalTask, upstream: &[GoalTask]) -> String {
-    let mut out = format!(
-        "[Flock Goal Task]\ngoal_id: {}\ntask_id: {}\ntask_key: {}\ntitle: {}\nworkspace: {}\n\n## Goal\n{}",
-        goal.id, task.id, task.key, task.title, goal.workspace_path, goal.description
+    let mut header = format!(
+        "[Flock Goal Task]\ngoal_id: {}\ntask_id: {}\ntask_key: {}\ntitle: {}\nworkspace: `{}`",
+        goal.id, task.id, task.key, task.title, goal.workspace_path
     );
+    if let Some(ref pgid) = goal.parent_goal_id {
+        header.push_str(&format!("\nparent_goal_id: {pgid}"));
+    }
+    if let Some(ref ptid) = goal.parent_task_id {
+        header.push_str(&format!("\nparent_task_id: {ptid}"));
+    }
+    if let Some(ref sid) = task.worker_session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        header.push_str(&format!("\nworker_session_id: {sid}"));
+    }
+    let mut out = format!("{header}\n\n## Goal\n{}", goal.description);
     if let Some(ref acc) = goal.acceptance {
         out.push_str(&format!("\n\n## Acceptance Criteria\n{acc}"));
     }
@@ -1325,7 +1442,27 @@ pub async fn handle_goal_control(
             None => String::new(),
         }
     };
-    if !is_human && canonical_caller != existing.goal.origin_peer {
+    let has_ancestor_origin_access = if !is_human && canonical_caller != existing.goal.origin_peer {
+        let mut allowed = false;
+        for ancestor_id in [
+            existing.goal.parent_goal_id.as_deref(),
+            existing.goal.root_goal_id.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Ok(Some(anc)) = state.store.get_goal_detail(ancestor_id)
+                && anc.goal.origin_peer == canonical_caller
+            {
+                allowed = true;
+                break;
+            }
+        }
+        allowed
+    } else {
+        false
+    };
+    if !is_human && canonical_caller != existing.goal.origin_peer && !has_ancestor_origin_access {
         return Err(FlockError::PermissionDenied(format!(
             "only human or origin_peer '{}' may control goal '{}' (got '{}')",
             existing.goal.origin_peer, goal_id, canonical_caller
@@ -1457,11 +1594,34 @@ pub async fn handle_goal_control(
         "pause" => {
             let detail = state.store.set_goal_pause_state(goal_id, true, now)?;
             state.broadcast_ui(WsUiEvent::GoalUpdated(detail.clone()));
+            if let Ok(descendants) = state.store.list_descendant_goal_ids(goal_id) {
+                for child_id in descendants {
+                    if let Ok(Some(child)) = state.store.get_goal_detail(&child_id)
+                        && !child.goal.status.is_terminal()
+                        && child.goal.status != GoalStatus::Paused
+                        && let Ok(paused_child) =
+                            state.store.set_goal_pause_state(&child_id, true, now)
+                    {
+                        state.broadcast_ui(WsUiEvent::GoalUpdated(paused_child));
+                    }
+                }
+            }
             Ok(detail)
         }
         "resume" => {
             let detail = state.store.set_goal_pause_state(goal_id, false, now)?;
             state.broadcast_ui(WsUiEvent::GoalUpdated(detail.clone()));
+            if let Ok(descendants) = state.store.list_descendant_goal_ids(goal_id) {
+                for child_id in descendants {
+                    if let Ok(Some(child)) = state.store.get_goal_detail(&child_id)
+                        && child.goal.status == GoalStatus::Paused
+                        && let Ok(resumed_child) =
+                            state.store.set_goal_pause_state(&child_id, false, now)
+                    {
+                        state.broadcast_ui(WsUiEvent::GoalUpdated(resumed_child));
+                    }
+                }
+            }
             state.goal_notify.notify_one();
             Ok(detail)
         }
@@ -1484,6 +1644,50 @@ pub async fn handle_goal_control(
             );
             state.hub_inbox.notify_room(&detail.goal.room_id).await;
             state.broadcast_ui(WsUiEvent::GoalUpdated(detail.clone()));
+
+            // Cascade cancellation to all non-terminal descendant goals so sub-DAGs never
+            // keep running or writing to the workspace after their parent goal is cancelled.
+            if let Ok(descendants) = state.store.list_descendant_goal_ids(goal_id) {
+                let cascade_reason = format!("Cascaded from cancelled parent goal '{goal_id}'");
+                for child_id in descendants {
+                    if let Ok(Some(child)) = state.store.get_goal_detail(&child_id)
+                        && !child.goal.status.is_terminal()
+                        && let Ok((cancelled_child, child_running)) = state
+                            .store
+                            .cancel_goal_mark_only(&child_id, Some(&cascade_reason), now)
+                    {
+                        abort_and_cancel_running_tasks(state, &child_running).await;
+                        let _ = state.store.release_goal_locks(&child_id);
+                        let _ = insert_goal_room_message(
+                            state,
+                            &cancelled_child.goal.room_id,
+                            format!(
+                                "[flock-goal] Child goal \"{}\" cancelled ({cascade_reason}).",
+                                cancelled_child.goal.title
+                            ),
+                            GOAL_SYSTEM_PEER,
+                        );
+                        state.hub_inbox.notify_room(&cancelled_child.goal.room_id).await;
+                        state.broadcast_ui(WsUiEvent::GoalUpdated(cancelled_child));
+                    }
+                }
+            }
+
+            if let Some(ref pgid) = detail.goal.parent_goal_id
+                && let Ok(Some(parent)) = state.store.get_goal_detail(pgid)
+            {
+                let _ = insert_goal_room_message(
+                    state,
+                    &parent.goal.room_id,
+                    format!(
+                        "[flock-goal:child:cancelled] Child goal \"{}\" ({}) cancelled.",
+                        detail.goal.title, detail.goal.id
+                    ),
+                    GOAL_SYSTEM_PEER,
+                );
+                state.hub_inbox.notify_room(&parent.goal.room_id).await;
+            }
+
             state.goal_notify.notify_one();
             Ok(detail)
         }
@@ -1822,6 +2026,25 @@ pub async fn emit_goal_attention(
         GOAL_SYSTEM_PEER,
     );
     state.hub_inbox.notify_room(&detail.goal.room_id).await;
+
+    // Mirror nested child goal attention / completion events into the parent goal's room
+    // so the parent origin and observers have direct visibility without polling child rooms.
+    if let Some(ref parent_gid) = detail.goal.parent_goal_id
+        && let Ok(Some(parent)) = state.store.get_goal_detail(parent_gid)
+    {
+        let _ = insert_goal_room_message(
+            state,
+            &parent.goal.room_id,
+            format!(
+                "[flock-goal:child:{kind}] Child goal \"{}\" ({}) — {}",
+                detail.goal.title,
+                detail.goal.id,
+                truncate_utf8_head(message, 512)
+            ),
+            GOAL_SYSTEM_PEER,
+        );
+        state.hub_inbox.notify_room(&parent.goal.room_id).await;
+    }
 
     let payload = GoalAttentionPayload {
         goal_id: detail.goal.id.clone(),

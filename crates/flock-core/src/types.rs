@@ -1054,6 +1054,14 @@ pub struct Goal {
     pub callback_mode: GoalCallbackMode,
     #[serde(default = "default_goal_lease_secs")]
     pub lease_timeout_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_goal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_goal_id: Option<String>,
+    #[serde(default)]
+    pub depth: u32,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -1070,6 +1078,8 @@ pub struct GoalTask {
     pub blocked_by: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lock_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_by_lock_holder: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verify_cmd: Option<String>,
     pub status: GoalTaskStatus,
@@ -1158,6 +1168,10 @@ pub struct CreateGoalRequest {
     pub callback_mode: Option<GoalCallbackMode>,
     #[serde(default)]
     pub lease_timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub parent_goal_id: Option<String>,
+    #[serde(default)]
+    pub parent_task_id: Option<String>,
     pub tasks: Vec<GoalTaskInput>,
 }
 
