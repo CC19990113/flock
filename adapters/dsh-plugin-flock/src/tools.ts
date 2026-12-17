@@ -838,7 +838,9 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
           enum: ['notify', 'inject'],
           description: 'Optional callback mode for push_gui origin (default notify).',
         },
-        lease_timeout_secs: { type: 'number', description: 'Optional lease timeout in seconds (default 900).' },
+        lease_timeout_secs: { type: 'number', description: 'Optional lease timeout in seconds (default 900; nested child goals inherit parent timeout).' },
+        parent_goal_id: { type: 'string', description: 'Optional parent goal ID when creating a nested child goal.' },
+        parent_task_id: { type: 'string', description: 'Optional parent task ID when creating a nested child goal (auto-resolves parent_goal_id and guards against lock deadlocks).' },
         tasks: {
           type: 'array',
           description: 'Inline DAG tasks array (for create).',
@@ -849,8 +851,8 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
         status_filter: { type: 'string', description: 'Optional goal status filter (for list/get).' },
         action: {
           type: 'string',
-          enum: ['approve', 'skip_verify', 'answer', 'retry', 'pause', 'resume', 'cancel'],
-          description: 'Control action (for control; approve and skip_verify require human/admin).',
+          enum: ['approve', 'skip_verify', 'answer', 'retry', 'pause', 'resume', 'cancel', 'renew_lease'],
+          description: 'Control action (for control; approve/skip_verify require human/admin; renew_lease allowed for worker/origin/human).',
         },
         text: { type: 'string', description: 'Answer text or cancellation reason (for control).' },
         task_id: { type: 'string', description: 'Task ID (for report, control answer/retry, or task approve).' },
@@ -901,6 +903,12 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
             : {}),
           ...(typeof args.lease_timeout_secs === 'number'
             ? { lease_timeout_secs: Math.floor(args.lease_timeout_secs) }
+            : {}),
+          ...(readOptionalTrimmedString(args.parent_goal_id) !== undefined
+            ? { parent_goal_id: readOptionalTrimmedString(args.parent_goal_id) }
+            : {}),
+          ...(readOptionalTrimmedString(args.parent_task_id) !== undefined
+            ? { parent_task_id: readOptionalTrimmedString(args.parent_task_id) }
             : {}),
           tasks: args.tasks,
         }

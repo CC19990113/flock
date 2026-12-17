@@ -1535,3 +1535,142 @@ async fn completion_source_audit_human_override_summary_and_worker_lease_renewal
         "human override must not leave generic fallback warning as final summary"
     );
 }
+
+#[tokio::test]
+async fn mcp_goal_rejects_unknown_fields_and_returns_compact_report_receipt() {
+    let (state, dir) = make_state();
+    let ws = dir.path().to_string_lossy().to_string();
+    let addr = start_http_hub(Arc::clone(&state)).await;
+    let client = reqwest::Client::new();
+    let mcp_url = format!("http://{addr}/mcp?peer=claude");
+
+    // 1. Initialize MCP session
+    let init_resp = client
+        .post(&mcp_url)
+        .header("Accept", "application/json, text/event-stream")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "test", "version": "1.0" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    let session_hdr = init_resp
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+
+    if let Some(ref sid) = session_hdr {
+        let notif_resp = client
+            .post(&mcp_url)
+            .header("Accept", "application/json, text/event-stream")
+            .header("mcp-session-id", sid)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(notif_resp.status().is_success());
+    }
+
+    let call_mcp = |id: u64, method: &'static str, params: Value| {
+        let client = client.clone();
+        let url = mcp_url.clone();
+        let sid = session_hdr.clone();
+        async move {
+            let mut req = client
+                .post(&url)
+                .header("Accept", "application/json, text/event-stream")
+                .json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": method,
+                    "params": params
+                }));
+            if let Some(s) = sid {
+                req = req.header("mcp-session-id", s);
+            }
+            let resp = req.send().await.unwrap();
+            parse_mcp_json_or_sse(resp).await
+        }
+    };
+
+    // 2. Unknown field `typo_field` must be rejected (-32602) instead of silently ignored
+    let typo_res = call_mcp(
+        2,
+        "tools/call",
+        json!({
+            "name": "flock_goal",
+            "arguments": {
+                "operation": "get",
+                "typo_field": "should-be-rejected"
+            }
+        }),
+    )
+    .await;
+    let rejected = typo_res.get("error").is_some()
+        || typo_res["result"]["isError"].as_bool() == Some(true);
+    assert!(
+        rejected,
+        "unknown field typo_field must be rejected by strict schema, got: {typo_res}"
+    );
+    assert!(
+        typo_res.to_string().contains("typo_field"),
+        "rejection message should name offending field, got: {typo_res}"
+    );
+
+    // 3. Create goal, claim, report via MCP, and verify compact receipt
+    let created = validate_and_create_goal(
+        &state,
+        &CallerIdentity::Peer("antigravity".into()),
+        CreateGoalRequest {
+            title: "Compact Receipt".into(),
+            description: "Verify compact MCP report receipt".into(),
+            acceptance: None,
+            workspace_path: ws,
+            from_peer: None,
+            from_session: None,
+            callback_mode: None,
+            lease_timeout_secs: None,
+            parent_goal_id: None,
+            parent_task_id: None,
+            tasks: vec![task_in("step1", "claude", vec![], None, None)],
+        },
+    )
+    .await
+    .unwrap();
+    let _ = state.store.claim_next_ready_tasks(now_unix_ms(), 2).unwrap();
+    let tid = created.tasks[0].id.clone();
+
+    let rep_res = call_mcp(
+        3,
+        "tools/call",
+        json!({
+            "name": "flock_goal",
+            "arguments": {
+                "operation": "report",
+                "task_id": tid,
+                "status": "done",
+                "summary": "Compact ok"
+            }
+        }),
+    )
+    .await;
+    let content_text = rep_res["result"]["content"][0]["text"]
+        .as_str()
+        .expect("expected text content in MCP report response");
+    let receipt: Value = serde_json::from_str(content_text).unwrap();
+    assert_eq!(receipt["ok"], true);
+    assert_eq!(receipt["goal"]["status"], "completed");
+    assert_eq!(receipt["task"]["completion_source"], "reported");
+    assert!(receipt.get("recent_events").is_none(), "report receipt should be compact");
+}

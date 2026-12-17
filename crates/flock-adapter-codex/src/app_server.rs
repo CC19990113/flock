@@ -1018,6 +1018,7 @@ pub async fn run_codex_app_server(
     cmd.args(&spawn_args)
         .stdin(Stdio::piped())
         .env_remove("FLOCK_ADMIN_TOKEN")
+        .env("FLOCK_WORKER_PEER", "chatgpt")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);

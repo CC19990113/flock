@@ -888,10 +888,37 @@ fn clip_utf16(text: &str, max_units: usize) -> (String, bool) {
 }
 
 pub fn fallback_title_from_text(text: &str) -> Option<String> {
+    // Prefer explicit `title: ...` from `[Flock Goal Task]` dispatches so Codex sessions
+    // display the human task title instead of the `[Flock room=...]` transport envelope.
+    if text.contains("[Flock Goal Task]")
+        && let Some(task_title) = text
+            .lines()
+            .map(str::trim)
+            .find_map(|l| l.strip_prefix("title:").map(str::trim))
+            .filter(|s| !s.is_empty())
+    {
+        let label = format!("[Goal] {task_title}");
+        let (clipped, was_clipped) = clip_utf16(&label, 80);
+        return Some(if was_clipped {
+            format!("{clipped}…")
+        } else {
+            clipped
+        });
+    }
     let first_line = text
         .lines()
         .map(str::trim)
-        .find(|line| !line.is_empty() && !line.starts_with('<'))?;
+        .find(|line| {
+            !line.is_empty()
+                && !line.starts_with('<')
+                && !line.starts_with("[Flock room")
+                && !line.starts_with("From flock-goal")
+        })
+        .or_else(|| {
+            text.lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty() && !line.starts_with('<'))
+        })?;
     let (clipped, was_clipped) = clip_utf16(first_line, 80);
     if was_clipped {
         Some(format!("{clipped}…"))

@@ -453,6 +453,8 @@ pub async fn run_zcode_cli(
     };
 
     cmd.env("ZCODE_HOME", &layout.zcode_home);
+    cmd.env_remove("FLOCK_ADMIN_TOKEN");
+    cmd.env("FLOCK_WORKER_PEER", "zcode");
     let personal_cfg = layout.provider_config_path();
     if personal_cfg.is_file() {
         cmd.env("ZCODE_PERSONAL_PROVIDER_CONFIG_FILE", personal_cfg);

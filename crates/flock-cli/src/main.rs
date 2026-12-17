@@ -646,6 +646,13 @@ fn init_logging(is_daemon: bool) {
         .try_init();
 }
 
+fn cli_worker_peer() -> Option<String> {
+    std::env::var("FLOCK_WORKER_PEER")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("human"))
+}
+
 fn resolve_cli_auth_token() -> Option<String> {
     if let Ok(tok) = std::env::var("FLOCK_ADMIN_TOKEN") {
         let trimmed = tok.trim();
@@ -654,7 +661,11 @@ fn resolve_cli_auth_token() -> Option<String> {
         }
     }
     let home = flock_home();
-    if let Some(admin) = read_admin_token(&home) {
+    // Spawned Flock peer workers inherit FLOCK_WORKER_PEER=<peer_id> and must NEVER
+    // silently elevate to local human admin privileges via admin.token.
+    if cli_worker_peer().is_none()
+        && let Some(admin) = read_admin_token(&home)
+    {
         return Some(admin);
     }
     if let Ok(tok) = std::env::var("FLOCK_AUTH_TOKEN") {
@@ -672,6 +683,14 @@ fn build_http_client() -> Result<reqwest::Client> {
         let header_val = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
             .context("invalid auth token characters for HTTP header")?;
         default_headers.insert(reqwest::header::AUTHORIZATION, header_val);
+    }
+    if let Some(worker_peer) = cli_worker_peer() {
+        if let Ok(peer_val) = reqwest::header::HeaderValue::from_str(&worker_peer) {
+            default_headers.insert(
+                reqwest::header::HeaderName::from_static("x-flock-peer"),
+                peer_val,
+            );
+        }
     }
     Ok(reqwest::Client::builder()
         .default_headers(default_headers)
@@ -1312,7 +1331,7 @@ async fn run_goal(
                 action: if skip_verify { "skip_verify" } else { "approve" }.to_string(),
                 task_id: task,
                 text: None,
-                from_peer: Some("human".to_string()),
+                from_peer: cli_worker_peer(),
             };
             let url = format!(
                 "{base_url}/api/v1/goals/{}/control",
@@ -1337,7 +1356,7 @@ async fn run_goal(
                 action: "answer".to_string(),
                 task_id: Some(task_id),
                 text: Some(text),
-                from_peer: Some("human".to_string()),
+                from_peer: cli_worker_peer(),
             };
             let url = format!(
                 "{base_url}/api/v1/goals/{}/control",
@@ -1358,7 +1377,7 @@ async fn run_goal(
                 action: "pause".to_string(),
                 task_id: None,
                 text: None,
-                from_peer: Some("human".to_string()),
+                from_peer: cli_worker_peer(),
             };
             let url = format!(
                 "{base_url}/api/v1/goals/{}/control",
@@ -1379,7 +1398,7 @@ async fn run_goal(
                 action: "resume".to_string(),
                 task_id: None,
                 text: None,
-                from_peer: Some("human".to_string()),
+                from_peer: cli_worker_peer(),
             };
             let url = format!(
                 "{base_url}/api/v1/goals/{}/control",
@@ -1400,7 +1419,7 @@ async fn run_goal(
                 action: "cancel".to_string(),
                 task_id: None,
                 text: reason,
-                from_peer: Some("human".to_string()),
+                from_peer: cli_worker_peer(),
             };
             let url = format!(
                 "{base_url}/api/v1/goals/{}/control",

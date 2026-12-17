@@ -129,10 +129,22 @@ fn json_result(val: Value) -> Result<CallToolResult, ErrorData> {
 
 fn map_flock_err(err: flock_core::FlockError) -> ErrorData {
     match err {
-        flock_core::FlockError::InvalidRequest(msg)
-        | flock_core::FlockError::PermissionDenied(msg)
-        | flock_core::FlockError::NotFound(msg) => ErrorData::invalid_params(msg, None),
-        other => ErrorData::internal_error(other.to_string(), None),
+        flock_core::FlockError::InvalidRequest(msg) => ErrorData::invalid_params(
+            msg,
+            Some(json!({ "code": "invalid_request" })),
+        ),
+        flock_core::FlockError::PermissionDenied(msg) => ErrorData::invalid_params(
+            msg,
+            Some(json!({ "code": "permission_denied" })),
+        ),
+        flock_core::FlockError::NotFound(msg) => ErrorData::invalid_params(
+            msg,
+            Some(json!({ "code": "not_found" })),
+        ),
+        other => ErrorData::internal_error(
+            other.to_string(),
+            Some(json!({ "code": "internal_error" })),
+        ),
     }
 }
 
@@ -345,7 +357,106 @@ pub struct McpCallParams {
     pub arguments: Option<serde_json::Map<String, Value>>,
 }
 
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalOperationParam {
+    Create,
+    Get,
+    List,
+    Report,
+    Control,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalControlActionParam {
+    Approve,
+    SkipVerify,
+    Answer,
+    Retry,
+    Pause,
+    Resume,
+    Cancel,
+    RenewLease,
+}
+
+impl GoalControlActionParam {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Approve => "approve",
+            Self::SkipVerify => "skip_verify",
+            Self::Answer => "answer",
+            Self::Retry => "retry",
+            Self::Pause => "pause",
+            Self::Resume => "resume",
+            Self::Cancel => "cancel",
+            Self::RenewLease => "renew_lease",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalReportStatusParam {
+    Done,
+    NeedsInput,
+    Failed,
+}
+
+impl GoalReportStatusParam {
+    fn into_task_status(self) -> GoalTaskStatus {
+        match self {
+            Self::Done => GoalTaskStatus::Done,
+            Self::NeedsInput => GoalTaskStatus::NeedsInput,
+            Self::Failed => GoalTaskStatus::Failed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalCallbackModeParam {
+    Notify,
+    Inject,
+}
+
+impl GoalCallbackModeParam {
+    fn into_mode(self) -> GoalCallbackMode {
+        match self {
+            Self::Notify => GoalCallbackMode::Notify,
+            Self::Inject => GoalCallbackMode::Inject,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalStatusFilterParam {
+    PendingApproval,
+    Active,
+    Paused,
+    NeedsAttention,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl GoalStatusFilterParam {
+    fn into_status(self) -> GoalStatus {
+        match self {
+            Self::PendingApproval => GoalStatus::PendingApproval,
+            Self::Active => GoalStatus::Active,
+            Self::Paused => GoalStatus::Paused,
+            Self::NeedsAttention => GoalStatus::NeedsAttention,
+            Self::Completed => GoalStatus::Completed,
+            Self::Failed => GoalStatus::Failed,
+            Self::Cancelled => GoalStatus::Cancelled,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct GoalTaskInputParam {
     /// Short unique key within the goal (e.g. "db", "api", "ui"), used in blocked_by.
     pub key: String,
@@ -359,7 +470,7 @@ pub struct GoalTaskInputParam {
     /// Optional keys of upstream tasks in this goal that must finish (`done`) before dispatching this task.
     #[serde(default)]
     pub blocked_by: Vec<String>,
-    /// Optional resource lock key (defaults to canonical workspace_path; tasks with the same normalized lock_key run serially).
+    /// Optional resource lock key (defaults to workspace-wide exclusive lock; use distinct keys for parallel tasks, or "global:<name>" for cross-workspace locks).
     #[serde(default)]
     pub lock_key: Option<String>,
     /// Optional shell verification command run in workspace_path (goals submitted by peers with verify_cmd start in `pending_approval` until approved by human).
@@ -368,9 +479,10 @@ pub struct GoalTaskInputParam {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct GoalParams {
-    /// Operation: "create", "get" (omit goal_id/room_id to list), "report" (worker only), or "control" (origin/human only).
-    pub operation: String,
+    /// Operation: "create", "get" (or "list"; omit goal_id/room_id to list), "report" (worker only), or "control" (origin/human/worker renew_lease).
+    pub operation: GoalOperationParam,
     /// Goal title (required for "create").
     #[serde(default)]
     pub title: Option<String>,
@@ -388,7 +500,7 @@ pub struct GoalParams {
     pub from_session: Option<String>,
     /// Optional callback mode ("notify" default, or "inject" for Idle push_gui origins; push_cli origins always use "notify").
     #[serde(default)]
-    pub callback_mode: Option<String>,
+    pub callback_mode: Option<GoalCallbackModeParam>,
     /// Optional per-task lease timeout in seconds (default 900; nested child goals inherit parent's timeout when omitted).
     #[serde(default)]
     pub lease_timeout_secs: Option<u64>,
@@ -407,21 +519,24 @@ pub struct GoalParams {
     /// Room ID filter (for "get").
     #[serde(default)]
     pub room_id: Option<String>,
+    /// When true on "get" with goal_id/room_id, omits full task instructions and recent_events to minimize context size.
+    #[serde(default)]
+    pub compact: Option<bool>,
     /// Optional status filter when listing goals in "get".
     #[serde(default)]
-    pub status_filter: Option<String>,
-    /// Control action (for "control"): "approve", "skip_verify", "answer", "retry", "pause", "resume", or "cancel".
+    pub status_filter: Option<GoalStatusFilterParam>,
+    /// Control action (for "control"): "approve", "skip_verify", "answer", "retry", "pause", "resume", "cancel", or "renew_lease".
     #[serde(default)]
-    pub action: Option<String>,
-    /// Answer text (for control "answer") or cancellation reason (for "cancel").
+    pub action: Option<GoalControlActionParam>,
+    /// Answer text (for "answer"), approval note (for "approve"), cancellation reason (for "cancel"), or extension seconds (for "renew_lease").
     #[serde(default)]
     pub text: Option<String>,
-    /// Task ID (required for "report", control "answer"/"retry", and task-level "approve").
+    /// Task ID (required for "report", control "answer"/"retry"/"renew_lease", and task-level "approve").
     #[serde(default)]
     pub task_id: Option<String>,
     /// Worker report status (for "report"): "done", "needs_input", or "failed".
     #[serde(default)]
-    pub status: Option<String>,
+    pub status: Option<GoalReportStatusParam>,
     /// Concise delivery summary (for "report").
     #[serde(default)]
     pub summary: Option<String>,
@@ -446,7 +561,7 @@ impl FlockMcpServer {
         }))
     }
 
-    #[tool(description = "List known sessions/conversations and their Idle/Busy state for a given Flock peer ID or alias (enriched with SessionGraph history), with optional workspace_path, query, run_state, limit, and offset filters.")]
+    #[tool(description = "List known sessions/conversations and their Idle/Busy state for a given Flock peer ID or alias (enriched with SessionGraph history; `updated_at` is Unix seconds), with optional workspace_path, query, run_state, limit, and offset filters.")]
     pub async fn flock_list_sessions(
         &self,
         Parameters(params): Parameters<ListSessionsParams>,
@@ -853,16 +968,14 @@ impl FlockMcpServer {
         json_result(res)
     }
 
-    #[tool(description = "Manage multi-peer Goal DAGs: operation='create' (submit flat DAG of tasks with blocked_by, optional lock_key & verify_cmd), 'get' (inspect a goal by goal_id/room_id or list compact status), 'report' (assigned worker reports done/needs_input/failed), or 'control' (origin/human runs approve/skip_verify/answer/retry/pause/resume/cancel; approve and skip_verify require human/admin).")]
+    #[tool(description = "Manage multi-peer Goal DAGs (timestamps in Unix ms): operation='create' (submit DAG with blocked_by, optional parent_goal_id/parent_task_id, lock_key, verify_cmd), 'get'/'list' (inspect by goal_id/room_id with optional compact=true, or list summaries), 'report' (assigned worker reports done/needs_input/failed and gets a compact receipt), or 'control' (approve/skip_verify [human only], answer/retry/pause/resume/cancel [origin/parent-origin/human], or renew_lease [worker/origin/human]).")]
     pub async fn flock_goal(
         &self,
         ctx: RequestContext<RoleServer>,
         Parameters(params): Parameters<GoalParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let op = params.operation.trim().to_ascii_lowercase();
-
-        match op.as_str() {
-            "create" => {
+        match params.operation {
+            GoalOperationParam::Create => {
                 let caller = goal_caller_from_mcp_ctx(&self.state, &ctx)?;
                 let title = params
                     .title
@@ -876,20 +989,7 @@ impl FlockMcpServer {
                 let raw_tasks = params
                     .tasks
                     .ok_or_else(|| ErrorData::invalid_params("create requires tasks array", None))?;
-                let callback_mode = match params
-                    .callback_mode
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    None => None,
-                    Some(raw) => Some(GoalCallbackMode::parse_str(raw).ok_or_else(|| {
-                        ErrorData::invalid_params(
-                            format!("invalid callback_mode '{raw}'; expected 'notify' or 'inject'"),
-                            None,
-                        )
-                    })?),
-                };
+                let callback_mode = params.callback_mode.map(GoalCallbackModeParam::into_mode);
                 let tasks = raw_tasks
                     .into_iter()
                     .map(|t| {
@@ -930,7 +1030,8 @@ impl FlockMcpServer {
                     .map_err(map_flock_err)?;
                 json_result(serde_json::to_value(detail).unwrap_or(Value::Null))
             }
-            "get" | "list" => {
+            GoalOperationParam::Get | GoalOperationParam::List => {
+                let compact_view = params.compact.unwrap_or(false);
                 if let Some(gid) = params
                     .goal_id
                     .as_deref()
@@ -943,9 +1044,16 @@ impl FlockMcpServer {
                         .get_goal_detail(gid)
                         .map_err(map_flock_err)?
                         .ok_or_else(|| {
-                            ErrorData::invalid_params(format!("unknown goal '{gid}'"), None)
+                            ErrorData::invalid_params(
+                                format!("unknown goal '{gid}'"),
+                                Some(json!({ "code": "not_found" })),
+                            )
                         })?;
-                    return json_result(serde_json::to_value(detail).unwrap_or(Value::Null));
+                    return if compact_view {
+                        json_result(compact_goal_detail_json(&detail))
+                    } else {
+                        json_result(serde_json::to_value(detail).unwrap_or(Value::Null))
+                    };
                 }
                 if let Some(rid) = params
                     .room_id
@@ -961,22 +1069,16 @@ impl FlockMcpServer {
                         .ok_or_else(|| {
                             ErrorData::invalid_params(
                                 format!("no goal associated with room '{rid}'"),
-                                None,
+                                Some(json!({ "code": "not_found" })),
                             )
                         })?;
-                    return json_result(serde_json::to_value(detail).unwrap_or(Value::Null));
+                    return if compact_view {
+                        json_result(compact_goal_detail_json(&detail))
+                    } else {
+                        json_result(serde_json::to_value(detail).unwrap_or(Value::Null))
+                    };
                 }
-                let filter = match params
-                    .status_filter
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    Some(raw) => Some(GoalStatus::parse_str(raw).ok_or_else(|| {
-                        ErrorData::invalid_params(format!("invalid status_filter '{raw}'"), None)
-                    })?),
-                    None => None,
-                };
+                let filter = params.status_filter.map(GoalStatusFilterParam::into_status);
                 let details = self
                     .state
                     .store
@@ -1033,7 +1135,7 @@ impl FlockMcpServer {
                     .collect();
                 json_result(json!({ "goals": compact }))
             }
-            "report" => {
+            GoalOperationParam::Report => {
                 let caller = goal_caller_from_mcp_ctx(&self.state, &ctx)?;
                 let task_id = params
                     .task_id
@@ -1041,18 +1143,10 @@ impl FlockMcpServer {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| ErrorData::invalid_params("report requires task_id", None))?;
-                let raw_status = params
+                let status = params
                     .status
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| ErrorData::invalid_params("report requires status", None))?;
-                let status = GoalTaskStatus::parse_str(raw_status).ok_or_else(|| {
-                    ErrorData::invalid_params(
-                        format!("invalid report status '{raw_status}'; expected done, needs_input, or failed"),
-                        None,
-                    )
-                })?;
+                    .ok_or_else(|| ErrorData::invalid_params("report requires status", None))?
+                    .into_task_status();
                 let req = GoalTaskReportRequest {
                     status,
                     summary: params.summary,
@@ -1064,9 +1158,33 @@ impl FlockMcpServer {
                     crate::goal::handle_task_report(&self.state, &caller, task_id, req)
                         .await
                         .map_err(map_flock_err)?;
-                json_result(serde_json::to_value(detail).unwrap_or(Value::Null))
+                let done_count = detail
+                    .tasks
+                    .iter()
+                    .filter(|t| t.status == GoalTaskStatus::Done)
+                    .count();
+                let reported_task = detail.tasks.iter().find(|t| t.id == task_id);
+                json_result(json!({
+                    "ok": true,
+                    "goal": {
+                        "id": detail.goal.id,
+                        "title": detail.goal.title,
+                        "status": detail.goal.status,
+                        "room_id": detail.goal.room_id,
+                    },
+                    "task": reported_task.map(|t| json!({
+                        "id": t.id,
+                        "key": t.key,
+                        "status": t.status,
+                        "completion_source": t.completion_source,
+                        "summary": t.summary,
+                        "verify_output": t.verify_output,
+                    })),
+                    "done_tasks": done_count,
+                    "total_tasks": detail.tasks.len(),
+                }))
             }
-            "control" => {
+            GoalOperationParam::Control => {
                 let caller = goal_caller_from_mcp_ctx(&self.state, &ctx)?;
                 let goal_id = params
                     .goal_id
@@ -1076,10 +1194,8 @@ impl FlockMcpServer {
                     .ok_or_else(|| ErrorData::invalid_params("control requires goal_id", None))?;
                 let action = params
                     .action
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
                     .ok_or_else(|| ErrorData::invalid_params("control requires action", None))?
+                    .as_str()
                     .to_string();
                 let req = GoalControlRequest {
                     action,
@@ -1093,12 +1209,39 @@ impl FlockMcpServer {
                         .map_err(map_flock_err)?;
                 json_result(serde_json::to_value(detail).unwrap_or(Value::Null))
             }
-            other => Err(ErrorData::invalid_params(
-                format!("unsupported flock_goal operation '{other}'; expected create, get, report, or control"),
-                None,
-            )),
         }
     }
+}
+
+fn compact_goal_detail_json(detail: &flock_core::GoalDetail) -> Value {
+    let tasks: Vec<Value> = detail
+        .tasks
+        .iter()
+        .map(|t| {
+            json!({
+                "id": t.id,
+                "key": t.key,
+                "title": t.title,
+                "assignee_peer": t.assignee_peer,
+                "status": t.status,
+                "completion_source": t.completion_source,
+                "approved_by": t.approved_by,
+                "blocked_by": t.blocked_by,
+                "lock_key": t.lock_key,
+                "blocked_by_lock_holder": t.blocked_by_lock_holder,
+                "summary": t.summary,
+                "question": t.question,
+                "worker_session_id": t.worker_session_id,
+                "lease_expires_at": t.lease_expires_at,
+                "updated_at": t.updated_at,
+            })
+        })
+        .collect();
+    json!({
+        "goal": detail.goal,
+        "tasks": tasks,
+        "recent_events_count": detail.recent_events.len(),
+    })
 }
 
 #[tool_handler(

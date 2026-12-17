@@ -452,6 +452,7 @@ pub async fn run_grok_cli(
             Stdio::null()
         })
         .env_remove("FLOCK_ADMIN_TOKEN")
+        .env("FLOCK_WORKER_PEER", "grok")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);

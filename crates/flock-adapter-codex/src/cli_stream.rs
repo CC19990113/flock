@@ -461,6 +461,7 @@ pub async fn run_codex_cli(
             Stdio::null()
         })
         .env_remove("FLOCK_ADMIN_TOKEN")
+        .env("FLOCK_WORKER_PEER", "chatgpt")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -693,6 +694,7 @@ pub(crate) async fn run_codex_queue_fallback(
     cmd.args(&spawn_args)
         .stdin(Stdio::null())
         .env_remove("FLOCK_ADMIN_TOKEN")
+        .env("FLOCK_WORKER_PEER", "chatgpt")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);

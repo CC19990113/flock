@@ -545,6 +545,7 @@ pub async fn run_claude_cli(
             Stdio::null()
         })
         .env_remove("FLOCK_ADMIN_TOKEN")
+        .env("FLOCK_WORKER_PEER", "claude")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
