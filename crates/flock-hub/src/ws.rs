@@ -519,12 +519,21 @@ async fn process_adapter_message(
                 adapter.on_ws_message(peer_id, &msg).await?;
             }
         }
-        WsAdapterMessage::TurnCompleted { session_id, .. } => {
+        WsAdapterMessage::TurnCompleted {
+            session_id,
+            room_id,
+            content,
+            ..
+        } => {
+            let pid = peer_id.to_string();
+            let sid = session_id.clone();
+            let rid = room_id.clone();
+            let body = content.clone();
             if let Some(ref adapter) = runtime_adapter {
                 adapter.on_ws_message(peer_id, &msg).await?;
             } else {
                 // Fallback for custom WS peers without a registered HarnessRuntimeAdapter.
-                if let Ok(Some(mut existing)) = state.store.get_session(peer_id, session_id) {
+                if let Ok(Some(mut existing)) = state.store.get_session(peer_id, &sid) {
                     existing.run_state = RunState::Idle;
                     existing.updated_at = normalize_ws_timestamp_secs(now_unix_secs());
                     let _ = state.store.upsert_session(&existing);
@@ -532,6 +541,11 @@ async fn process_adapter_message(
                 }
                 state.queue_notify.notify_one();
             }
+            let st = Arc::clone(state);
+            tokio::spawn(async move {
+                crate::goal::on_session_turn_completed(st, &pid, &sid, rid.as_deref(), &body)
+                    .await;
+            });
         }
         WsAdapterMessage::ApprovalBlocked {
             session_id,
@@ -568,10 +582,19 @@ async fn process_adapter_message(
                     },
                 ));
             }
+            let pid = peer_id.to_string();
+            let sid = session_id.clone();
+            let rid = room_id.clone();
+            let rsn = reason.clone();
             if let Some(ref adapter) = runtime_adapter {
                 adapter.on_ws_message(peer_id, &msg).await?;
             }
             state.queue_notify.notify_one();
+            let st = Arc::clone(state);
+            tokio::spawn(async move {
+                crate::goal::on_session_approval_blocked(st, &pid, &sid, rid.as_deref(), &rsn)
+                    .await;
+            });
         }
         WsAdapterMessage::RpcResponse {
             id,
@@ -672,5 +695,6 @@ async fn build_ui_snapshot(state: &Arc<HubState>) -> Result<UiSnapshotPayload> {
         sessions,
         rooms: state.store.list_rooms()?,
         deliveries: state.store.list_deliveries(None, 200)?,
+        goals: state.store.list_goal_details(None)?,
     })
 }

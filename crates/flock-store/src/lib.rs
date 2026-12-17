@@ -1,3 +1,5 @@
+mod goals;
+
 use flock_core::{
     default_peers, normalize_peer_alias, now_unix_ms, now_unix_secs, validate_peer_aliases,
     Attachment, ChatMessage, DeliveryRecord, DeliveryStatus, FlockError, HarnessKind,
@@ -10,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
-const ROOM_COLUMNS: &str = "id, title, archived, created_at, updated_at";
+const ROOM_COLUMNS: &str = "id, title, archived, created_at, updated_at, goal_id";
 const DELIVERY_COLUMNS: &str = "id, message_id, room_id, from_peer, target_peer, target_session, session_strategy_json, status, attempts, last_error, debounce_until, created_at, updated_at, delivered_at, next_retry_at";
 const DEPRECATED_PEER_IDS: [&str; 9] = [
     "workbuddy",
@@ -199,12 +201,92 @@ impl FlockStore {
                 ON deliveries (status, target_peer, created_at);
             CREATE INDEX IF NOT EXISTS idx_deliveries_room
                 ON deliveries (room_id, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS goals (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                description TEXT NOT NULL,
+                acceptance TEXT,
+                workspace_path TEXT NOT NULL,
+                canonical_workspace TEXT NOT NULL,
+                origin_peer TEXT NOT NULL,
+                origin_session TEXT,
+                room_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                callback_mode TEXT NOT NULL DEFAULT 'notify',
+                lease_timeout_secs INTEGER NOT NULL DEFAULT 900,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_goals_status_updated
+                ON goals (status, updated_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_goals_room
+                ON goals (room_id);
+
+            CREATE TABLE IF NOT EXISTS goal_tasks (
+                id TEXT PRIMARY KEY,
+                goal_id TEXT NOT NULL,
+                key TEXT NOT NULL,
+                title TEXT NOT NULL,
+                instruction TEXT NOT NULL,
+                assignee_peer TEXT NOT NULL,
+                blocked_by_json TEXT NOT NULL DEFAULT '[]',
+                lock_key TEXT,
+                verify_cmd TEXT,
+                status TEXT NOT NULL,
+                summary TEXT,
+                question TEXT,
+                pending_answer TEXT,
+                verify_output TEXT,
+                worker_session_id TEXT,
+                dispatch_message_id TEXT,
+                delivery_id TEXT,
+                attempt INTEGER NOT NULL DEFAULT 0,
+                retry_count INTEGER NOT NULL DEFAULT 0,
+                started_at INTEGER,
+                lease_expires_at INTEGER,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                UNIQUE (goal_id, key),
+                FOREIGN KEY (goal_id) REFERENCES goals(id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_goal_tasks_goal_status
+                ON goal_tasks (goal_id, status);
+            CREATE INDEX IF NOT EXISTS idx_goal_tasks_worker
+                ON goal_tasks (assignee_peer, worker_session_id);
+            CREATE INDEX IF NOT EXISTS idx_goal_tasks_lock
+                ON goal_tasks (lock_key, status);
+
+            CREATE TABLE IF NOT EXISTS goal_locks (
+                lock_key TEXT PRIMARY KEY,
+                goal_id TEXT NOT NULL,
+                task_id TEXT NOT NULL,
+                acquired_at INTEGER NOT NULL,
+                FOREIGN KEY (goal_id) REFERENCES goals(id) ON DELETE CASCADE,
+                FOREIGN KEY (task_id) REFERENCES goal_tasks(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS goal_events (
+                id TEXT PRIMARY KEY,
+                goal_id TEXT NOT NULL,
+                task_id TEXT,
+                kind TEXT NOT NULL,
+                detail TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                FOREIGN KEY (goal_id) REFERENCES goals(id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_goal_events_goal_created
+                ON goal_events (goal_id, created_at DESC);
             "#,
         )
         .map_err(|e| FlockError::Storage(e.to_string()))?;
 
         Self::ensure_column_exists(&conn, "peers", "aliases_json", "TEXT NOT NULL DEFAULT '[]'")?;
         Self::ensure_column_exists(&conn, "rooms", "archived", "INTEGER NOT NULL DEFAULT 0")?;
+        Self::ensure_column_exists(&conn, "rooms", "goal_id", "TEXT")?;
         Self::ensure_column_exists(&conn, "deliveries", "next_retry_at", "INTEGER")?;
         Ok(())
     }
@@ -713,6 +795,7 @@ impl FlockStore {
             archived: false,
             created_at: now,
             updated_at: now,
+            goal_id: None,
         })
     }
 
@@ -1347,6 +1430,7 @@ fn row_to_room(row: &rusqlite::Row<'_>) -> rusqlite::Result<Room> {
         archived: archived_int != 0,
         created_at: row.get(3)?,
         updated_at: row.get(4)?,
+        goal_id: row.get(5)?,
     })
 }
 

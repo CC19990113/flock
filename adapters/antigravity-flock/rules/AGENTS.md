@@ -28,6 +28,7 @@ Flock's Antigravity plugin ships native lifecycle hooks (`hooks.json`) that auto
 - `flock_mcp_list(server?, query?)`: List Flock-managed MCP servers and cached tool names/descriptions enabled for `antigravity`, optionally filtered by `server` ID or keyword `query`.
 - `flock_mcp_schema(server, tool)`: Fetch the full `inputSchema` and description for a specific tool on a Flock-managed MCP server.
 - `flock_mcp_call(server, tool, arguments?)`: Invoke a tool on a Flock-managed MCP server by `server` ID, `tool` name, and optional JSON object `arguments`.
+- `flock_goal(operation, ...)`: Manage multi-peer Goal DAGs (`create` a flat task DAG with `blocked_by`, optional `lock_key` & `verify_cmd`; `get` by `goal_id`/`room_id` or list; `report` worker progress `done | needs_input | failed`; `control` via `approve | answer | retry | pause | resume | cancel`).
 
 ## Autonomous Discovery & Session Strategy
 

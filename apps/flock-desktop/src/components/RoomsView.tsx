@@ -11,6 +11,7 @@ import {
   RotateCcw,
   Search,
   Sparkles,
+  Target,
   Trash2,
   X,
 } from "lucide-react";
@@ -33,6 +34,7 @@ import type {
   ChatMessage,
   DeliveryRecord,
   DeliveryStatus,
+  GoalDetail,
   LiveStreamState,
   MessageSearchHit,
   PeerStatusSummary,
@@ -92,6 +94,8 @@ interface RoomsViewProps {
   onCancelDelivery?: (id: string) => Promise<void>;
   onRetryDelivery?: (id: string) => Promise<void>;
   peerAvatars?: Record<string, string>;
+  goalDetail?: GoalDetail | null;
+  onOpenGoal?: (goalId: string) => void;
 }
 
 const CANCELLABLE_DELIVERY_STATUSES = new Set<DeliveryStatus>([
@@ -133,6 +137,8 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
   onCancelDelivery,
   onRetryDelivery,
   peerAvatars,
+  goalDetail,
+  onOpenGoal,
 }) => {
   const { t, resolvedLocale } = usePreferences();
   const [showArchived, setShowArchived] = useState(false);
@@ -800,6 +806,46 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
             </button>
           )}
         </form>
+
+        {goalDetail && (
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 10,
+              padding: "7px 18px",
+              background: "var(--accent-soft)",
+              borderBottom: "1px solid var(--border-subtle)",
+              fontSize: "var(--text-xs)",
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+              <Target size={13} />
+              <span style={{ fontWeight: 600 }}>
+                {goalDetail.goal.title}
+              </span>
+              <span className="pill slate">
+                {t.goals.statuses[goalDetail.goal.status] ?? goalDetail.goal.status}
+              </span>
+              <span style={{ color: "var(--text-secondary)" }}>
+                {fmt(t.goals.roomBannerProgress, {
+                  done: goalDetail.tasks.filter((tk) => tk.status === "done").length,
+                  total: goalDetail.tasks.length,
+                })}
+              </span>
+            </div>
+            {onOpenGoal && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => onOpenGoal(goalDetail.goal.id)}
+              >
+                {t.goals.roomBannerViewGoal}
+              </button>
+            )}
+          </div>
+        )}
 
         {searchHits !== null && (
           <div

@@ -1,0 +1,1459 @@
+use crate::FlockStore;
+use flock_core::{
+    FlockError, Goal, GoalCallbackMode, GoalDetail, GoalEvent, GoalStatus, GoalTask,
+    GoalTaskStatus, Result, Room,
+};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use std::collections::{HashMap, HashSet};
+use uuid::Uuid;
+
+const GOAL_COLUMNS: &str = "id, title, description, acceptance, workspace_path, canonical_workspace, origin_peer, origin_session, room_id, status, callback_mode, lease_timeout_secs, created_at, updated_at";
+const GOAL_TASK_COLUMNS: &str = "id, goal_id, key, title, instruction, assignee_peer, blocked_by_json, lock_key, verify_cmd, status, summary, question, pending_answer, verify_output, worker_session_id, dispatch_message_id, delivery_id, attempt, retry_count, started_at, lease_expires_at, created_at, updated_at";
+const GOAL_EVENT_COLUMNS: &str = "id, goal_id, task_id, kind, detail, created_at";
+
+fn row_to_goal(row: &rusqlite::Row<'_>) -> rusqlite::Result<Goal> {
+    let status_raw: String = row.get(9)?;
+    let cb_raw: String = row.get(10)?;
+    let lease_secs: i64 = row.get(11)?;
+    Ok(Goal {
+        id: row.get(0)?,
+        title: row.get(1)?,
+        description: row.get(2)?,
+        acceptance: row.get(3)?,
+        workspace_path: row.get(4)?,
+        canonical_workspace: row.get(5)?,
+        origin_peer: row.get(6)?,
+        origin_session: row.get(7)?,
+        room_id: row.get(8)?,
+        status: GoalStatus::parse_str(&status_raw).unwrap_or(GoalStatus::Active),
+        callback_mode: GoalCallbackMode::parse_str(&cb_raw).unwrap_or(GoalCallbackMode::Notify),
+        lease_timeout_secs: lease_secs.max(60) as u64,
+        created_at: row.get(12)?,
+        updated_at: row.get(13)?,
+    })
+}
+
+fn row_to_goal_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<GoalTask> {
+    let blocked_raw: String = row.get(6)?;
+    let status_raw: String = row.get(9)?;
+    let blocked_by: Vec<String> = serde_json::from_str(&blocked_raw).unwrap_or_default();
+    let attempt_i64: i64 = row.get(17)?;
+    let retry_i64: i64 = row.get(18)?;
+    Ok(GoalTask {
+        id: row.get(0)?,
+        goal_id: row.get(1)?,
+        key: row.get(2)?,
+        title: row.get(3)?,
+        instruction: row.get(4)?,
+        assignee_peer: row.get(5)?,
+        blocked_by,
+        lock_key: row.get(7)?,
+        verify_cmd: row.get(8)?,
+        status: GoalTaskStatus::parse_str(&status_raw).unwrap_or(GoalTaskStatus::Pending),
+        summary: row.get(10)?,
+        question: row.get(11)?,
+        pending_answer: row.get(12)?,
+        verify_output: row.get(13)?,
+        worker_session_id: row.get(14)?,
+        dispatch_message_id: row.get(15)?,
+        delivery_id: row.get(16)?,
+        attempt: attempt_i64.max(0) as u32,
+        retry_count: retry_i64.max(0) as u32,
+        started_at: row.get(19)?,
+        lease_expires_at: row.get(20)?,
+        created_at: row.get(21)?,
+        updated_at: row.get(22)?,
+    })
+}
+
+fn row_to_goal_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<GoalEvent> {
+    Ok(GoalEvent {
+        id: row.get(0)?,
+        goal_id: row.get(1)?,
+        task_id: row.get(2)?,
+        kind: row.get(3)?,
+        detail: row.get(4)?,
+        created_at: row.get(5)?,
+    })
+}
+
+fn load_goal_conn(conn: &Connection, goal_id: &str) -> Result<Option<Goal>> {
+    let sql = format!("SELECT {GOAL_COLUMNS} FROM goals WHERE id = ?1");
+    conn.query_row(&sql, params![goal_id], row_to_goal)
+        .optional()
+        .map_err(|e| FlockError::Storage(e.to_string()))
+}
+
+fn load_goal_tasks_conn(conn: &Connection, goal_id: &str) -> Result<Vec<GoalTask>> {
+    let sql = format!(
+        "SELECT {GOAL_TASK_COLUMNS} FROM goal_tasks WHERE goal_id = ?1 ORDER BY created_at ASC, rowid ASC"
+    );
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| FlockError::Storage(e.to_string()))?;
+    let rows = stmt
+        .query_map(params![goal_id], row_to_goal_task)
+        .map_err(|e| FlockError::Storage(e.to_string()))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|e| FlockError::Storage(e.to_string()))?);
+    }
+    Ok(out)
+}
+
+fn load_goal_events_conn(conn: &Connection, goal_id: &str, limit: usize) -> Result<Vec<GoalEvent>> {
+    let sql = format!(
+        "SELECT {GOAL_EVENT_COLUMNS} FROM goal_events WHERE goal_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT ?2"
+    );
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| FlockError::Storage(e.to_string()))?;
+    let rows = stmt
+        .query_map(params![goal_id, limit as i64], row_to_goal_event)
+        .map_err(|e| FlockError::Storage(e.to_string()))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|e| FlockError::Storage(e.to_string()))?);
+    }
+    Ok(out)
+}
+
+fn load_goal_detail_conn(conn: &Connection, goal_id: &str) -> Result<Option<GoalDetail>> {
+    let Some(goal) = load_goal_conn(conn, goal_id)? else {
+        return Ok(None);
+    };
+    let tasks = load_goal_tasks_conn(conn, goal_id)?;
+    let recent_events = load_goal_events_conn(conn, goal_id, 30)?;
+    Ok(Some(GoalDetail {
+        goal,
+        tasks,
+        recent_events,
+    }))
+}
+
+fn insert_goal_event_conn(
+    conn: &Connection,
+    goal_id: &str,
+    task_id: Option<&str>,
+    kind: &str,
+    detail: &str,
+    created_at: i64,
+) -> Result<()> {
+    let id = format!("gevt-{}", Uuid::new_v4());
+    conn.execute(
+        "INSERT INTO goal_events (id, goal_id, task_id, kind, detail, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![id, goal_id, task_id, kind, detail, created_at],
+    )
+    .map_err(|e| FlockError::Storage(e.to_string()))?;
+    Ok(())
+}
+
+fn compute_goal_status(current: GoalStatus, tasks: &[GoalTask]) -> GoalStatus {
+    if matches!(
+        current,
+        GoalStatus::Cancelled | GoalStatus::Paused | GoalStatus::PendingApproval
+    ) {
+        return current;
+    }
+    let non_cancelled: Vec<&GoalTask> = tasks
+        .iter()
+        .filter(|t| t.status != GoalTaskStatus::Cancelled)
+        .collect();
+    if non_cancelled.is_empty() {
+        return GoalStatus::Cancelled;
+    }
+    if non_cancelled
+        .iter()
+        .all(|t| t.status == GoalTaskStatus::Done)
+    {
+        return GoalStatus::Completed;
+    }
+    if non_cancelled.iter().any(|t| {
+        matches!(
+            t.status,
+            GoalTaskStatus::NeedsInput | GoalTaskStatus::NeedsReview | GoalTaskStatus::Failed
+        )
+    }) {
+        return GoalStatus::NeedsAttention;
+    }
+    GoalStatus::Active
+}
+
+fn recompute_and_update_goal_status_conn(
+    conn: &Connection,
+    goal_id: &str,
+    now_ms: i64,
+) -> Result<bool> {
+    let Some(goal) = load_goal_conn(conn, goal_id)? else {
+        return Ok(false);
+    };
+    let tasks = load_goal_tasks_conn(conn, goal_id)?;
+    let next_status = compute_goal_status(goal.status, &tasks);
+    let changed = next_status != goal.status;
+    conn.execute(
+        "UPDATE goals SET status = ?2, updated_at = ?3 WHERE id = ?1",
+        params![goal_id, next_status.as_str(), now_ms],
+    )
+    .map_err(|e| FlockError::Storage(e.to_string()))?;
+    Ok(changed)
+}
+
+fn effective_lock_key(goal: &Goal, task: &GoalTask) -> String {
+    task.lock_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("workspace:{}", goal.canonical_workspace))
+}
+
+impl FlockStore {
+    /// Atomically creates the dedicated room, goal, tasks, and initial event in one transaction.
+    pub fn create_goal_with_tasks(
+        &self,
+        room: &Room,
+        goal: &Goal,
+        tasks: &[GoalTask],
+        initial_event: &GoalEvent,
+    ) -> Result<GoalDetail> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+
+        tx.execute(
+            "INSERT INTO rooms (id, title, archived, created_at, updated_at, goal_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                room.id,
+                room.title,
+                if room.archived { 1 } else { 0 },
+                room.created_at,
+                room.updated_at,
+                Some(&goal.id),
+            ],
+        )
+        .map_err(|e| FlockError::Storage(e.to_string()))?;
+
+        tx.execute(
+            "INSERT INTO goals (
+                id, title, description, acceptance, workspace_path, canonical_workspace,
+                origin_peer, origin_session, room_id, status, callback_mode,
+                lease_timeout_secs, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![
+                goal.id,
+                goal.title,
+                goal.description,
+                goal.acceptance,
+                goal.workspace_path,
+                goal.canonical_workspace,
+                goal.origin_peer,
+                goal.origin_session,
+                goal.room_id,
+                goal.status.as_str(),
+                goal.callback_mode.as_str(),
+                goal.lease_timeout_secs as i64,
+                goal.created_at,
+                goal.updated_at,
+            ],
+        )
+        .map_err(|e| FlockError::Storage(e.to_string()))?;
+
+        for t in tasks {
+            let blocked_json = serde_json::to_string(&t.blocked_by)?;
+            tx.execute(
+                "INSERT INTO goal_tasks (
+                    id, goal_id, key, title, instruction, assignee_peer,
+                    blocked_by_json, lock_key, verify_cmd, status,
+                    summary, question, pending_answer, verify_output,
+                    worker_session_id, dispatch_message_id, delivery_id,
+                    attempt, retry_count, started_at, lease_expires_at,
+                    created_at, updated_at
+                 ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
+                    ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20,
+                    ?21, ?22, ?23
+                 )",
+                params![
+                    t.id,
+                    t.goal_id,
+                    t.key,
+                    t.title,
+                    t.instruction,
+                    t.assignee_peer,
+                    blocked_json,
+                    t.lock_key,
+                    t.verify_cmd,
+                    t.status.as_str(),
+                    t.summary,
+                    t.question,
+                    t.pending_answer,
+                    t.verify_output,
+                    t.worker_session_id,
+                    t.dispatch_message_id,
+                    t.delivery_id,
+                    t.attempt as i64,
+                    t.retry_count as i64,
+                    t.started_at,
+                    t.lease_expires_at,
+                    t.created_at,
+                    t.updated_at,
+                ],
+            )
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        }
+
+        tx.execute(
+            "INSERT INTO goal_events (id, goal_id, task_id, kind, detail, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                initial_event.id,
+                initial_event.goal_id,
+                initial_event.task_id,
+                initial_event.kind,
+                initial_event.detail,
+                initial_event.created_at,
+            ],
+        )
+        .map_err(|e| FlockError::Storage(e.to_string()))?;
+
+        tx.commit().map_err(|e| FlockError::Storage(e.to_string()))?;
+        load_goal_detail_conn(&conn, &goal.id)?
+            .ok_or_else(|| FlockError::Storage("newly created goal missing".to_string()))
+    }
+
+    pub fn get_goal_detail(&self, goal_id: &str) -> Result<Option<GoalDetail>> {
+        let conn = self.lock_conn()?;
+        load_goal_detail_conn(&conn, goal_id)
+    }
+
+    pub fn get_goal_by_room(&self, room_id: &str) -> Result<Option<GoalDetail>> {
+        let conn = self.lock_conn()?;
+        let goal_id: Option<String> = conn
+            .query_row(
+                "SELECT id FROM goals WHERE room_id = ?1 LIMIT 1",
+                params![room_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        match goal_id {
+            Some(gid) => load_goal_detail_conn(&conn, &gid),
+            None => Ok(None),
+        }
+    }
+
+    pub fn list_goal_details(&self, status_filter: Option<GoalStatus>) -> Result<Vec<GoalDetail>> {
+        let conn = self.lock_conn()?;
+        let mut goal_ids = Vec::new();
+        if let Some(st) = status_filter {
+            let mut stmt = conn
+                .prepare("SELECT id FROM goals WHERE status = ?1 ORDER BY updated_at DESC")
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![st.as_str()], |row| row.get::<_, String>(0))
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+            for r in rows {
+                goal_ids.push(r.map_err(|e| FlockError::Storage(e.to_string()))?);
+            }
+        } else {
+            let mut stmt = conn
+                .prepare("SELECT id FROM goals ORDER BY updated_at DESC")
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+            for r in rows {
+                goal_ids.push(r.map_err(|e| FlockError::Storage(e.to_string()))?);
+            }
+        }
+        let mut out = Vec::with_capacity(goal_ids.len());
+        for gid in goal_ids {
+            if let Some(detail) = load_goal_detail_conn(&conn, &gid)? {
+                out.push(detail);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get_goal_task(&self, task_id: &str) -> Result<Option<GoalTask>> {
+        let conn = self.lock_conn()?;
+        let sql = format!("SELECT {GOAL_TASK_COLUMNS} FROM goal_tasks WHERE id = ?1");
+        conn.query_row(&sql, params![task_id], row_to_goal_task)
+            .optional()
+            .map_err(|e| FlockError::Storage(e.to_string()))
+    }
+
+    pub fn find_running_task_by_worker_session(
+        &self,
+        peer_id: &str,
+        session_id: &str,
+        room_id: Option<&str>,
+    ) -> Result<Option<(Goal, GoalTask)>> {
+        let conn = self.lock_conn()?;
+        let sql = format!(
+            "SELECT {GOAL_TASK_COLUMNS} FROM goal_tasks
+             WHERE assignee_peer = ?1 AND worker_session_id = ?2 AND status = 'running'
+             ORDER BY updated_at DESC LIMIT 1"
+        );
+        let Some(task) = conn
+            .query_row(&sql, params![peer_id, session_id], row_to_goal_task)
+            .optional()
+            .map_err(|e| FlockError::Storage(e.to_string()))?
+        else {
+            return Ok(None);
+        };
+        let Some(goal) = load_goal_conn(&conn, &task.goal_id)? else {
+            return Ok(None);
+        };
+        if let Some(rid) = room_id.map(str::trim).filter(|s| !s.is_empty())
+            && goal.room_id != rid
+        {
+            return Ok(None);
+        }
+        Ok(Some((goal, task)))
+    }
+
+    /// Atomically scans active goals, verifies `blocked_by`, acquires cross-goal `goal_locks`,
+    /// and transitions eligible `pending` tasks to `running`.
+    pub fn claim_next_ready_tasks(
+        &self,
+        now_ms: i64,
+        max_claims: usize,
+    ) -> Result<Vec<(Goal, GoalTask, Vec<GoalTask>)>> {
+        if max_claims == 0 {
+            return Ok(Vec::new());
+        }
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+
+        let goal_sql = format!(
+            "SELECT {GOAL_COLUMNS} FROM goals WHERE status IN ('active', 'needs_attention') ORDER BY created_at ASC"
+        );
+        let mut active_goals = Vec::new();
+        {
+            let mut stmt = tx
+                .prepare(&goal_sql)
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map([], row_to_goal)
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+            for r in rows {
+                active_goals.push(r.map_err(|e| FlockError::Storage(e.to_string()))?);
+            }
+        }
+
+        let mut claimed = Vec::new();
+        let mut claimed_locks = HashSet::new();
+
+        'outer: for goal in active_goals {
+            let tasks = load_goal_tasks_conn(&tx, &goal.id)?;
+            let by_key: HashMap<String, &GoalTask> =
+                tasks.iter().map(|t| (t.key.clone(), t)).collect();
+
+            for task in &tasks {
+                if claimed.len() >= max_claims {
+                    break 'outer;
+                }
+                if task.status != GoalTaskStatus::Pending {
+                    continue;
+                }
+                let deps_done = task.blocked_by.iter().all(|dep_key| {
+                    by_key
+                        .get(dep_key)
+                        .is_some_and(|dep| dep.status == GoalTaskStatus::Done)
+                });
+                if !deps_done {
+                    continue;
+                }
+
+                let lock_key = effective_lock_key(&goal, task);
+                if claimed_locks.contains(&lock_key) {
+                    continue;
+                }
+
+                let inserted = tx
+                    .execute(
+                        "INSERT OR IGNORE INTO goal_locks (lock_key, goal_id, task_id, acquired_at)
+                         VALUES (?1, ?2, ?3, ?4)",
+                        params![lock_key, goal.id, task.id, now_ms],
+                    )
+                    .map_err(|e| FlockError::Storage(e.to_string()))?;
+                if inserted == 0 {
+                    continue;
+                }
+                claimed_locks.insert(lock_key.clone());
+
+                let next_attempt = task.attempt.saturating_add(1);
+                let lease_ms = (goal.lease_timeout_secs as i64).saturating_mul(1000);
+                let lease_expires_at = now_ms.saturating_add(lease_ms);
+
+                tx.execute(
+                    "UPDATE goal_tasks
+                     SET status = 'running', attempt = ?2, started_at = ?3, lease_expires_at = ?4, updated_at = ?3
+                     WHERE id = ?1",
+                    params![task.id, next_attempt as i64, now_ms, lease_expires_at],
+                )
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+
+                insert_goal_event_conn(
+                    &tx,
+                    &goal.id,
+                    Some(&task.id),
+                    "dispatched",
+                    &format!(
+                        "Task '{}' claimed lock '{}' (attempt #{})",
+                        task.key, lock_key, next_attempt
+                    ),
+                    now_ms,
+                )?;
+
+                let mut updated_task = task.clone();
+                updated_task.status = GoalTaskStatus::Running;
+                updated_task.attempt = next_attempt;
+                updated_task.started_at = Some(now_ms);
+                updated_task.lease_expires_at = Some(lease_expires_at);
+                updated_task.updated_at = now_ms;
+
+                let upstream: Vec<GoalTask> = task
+                    .blocked_by
+                    .iter()
+                    .filter_map(|k| by_key.get(k).map(|t| (*t).clone()))
+                    .collect();
+
+                claimed.push((goal.clone(), updated_task, upstream));
+            }
+        }
+
+        tx.commit().map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(claimed)
+    }
+
+    pub fn record_task_dispatch_binding(
+        &self,
+        task_id: &str,
+        worker_session_id: Option<&str>,
+        dispatch_message_id: Option<&str>,
+        delivery_id: Option<&str>,
+    ) -> Result<Option<GoalTask>> {
+        let conn = self.lock_conn()?;
+        let sql = format!("SELECT {GOAL_TASK_COLUMNS} FROM goal_tasks WHERE id = ?1");
+        let Some(existing) = conn
+            .query_row(&sql, params![task_id], row_to_goal_task)
+            .optional()
+            .map_err(|e| FlockError::Storage(e.to_string()))?
+        else {
+            return Ok(None);
+        };
+        let next_wsid = worker_session_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or(existing.worker_session_id);
+        let next_msg = dispatch_message_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or(existing.dispatch_message_id);
+        let next_del = delivery_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or(existing.delivery_id);
+        let now_ms = flock_core::now_unix_ms();
+
+        conn.execute(
+            "UPDATE goal_tasks
+             SET worker_session_id = ?2, dispatch_message_id = ?3, delivery_id = ?4, updated_at = ?5
+             WHERE id = ?1",
+            params![task_id, next_wsid, next_msg, next_del, now_ms],
+        )
+        .map_err(|e| FlockError::Storage(e.to_string()))?;
+
+        conn.query_row(&sql, params![task_id], row_to_goal_task)
+            .optional()
+            .map_err(|e| FlockError::Storage(e.to_string()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn transition_task_and_release_lock(
+        &self,
+        task_id: &str,
+        expected_statuses: &[GoalTaskStatus],
+        new_status: GoalTaskStatus,
+        summary: Option<String>,
+        question: Option<String>,
+        verify_output: Option<String>,
+        clear_pending_answer: bool,
+        event_kind: &str,
+        event_detail: &str,
+        now_ms: i64,
+    ) -> Result<Option<(GoalDetail, GoalTask, bool)>> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+
+        let sql = format!("SELECT {GOAL_TASK_COLUMNS} FROM goal_tasks WHERE id = ?1");
+        let Some(mut task) = tx
+            .query_row(&sql, params![task_id], row_to_goal_task)
+            .optional()
+            .map_err(|e| FlockError::Storage(e.to_string()))?
+        else {
+            return Ok(None);
+        };
+
+        if !expected_statuses.contains(&task.status) {
+            return Ok(None);
+        }
+
+        if let Some(s) = summary {
+            task.summary = Some(s);
+        }
+        if let Some(q) = question {
+            task.question = Some(q);
+        } else if new_status != GoalTaskStatus::NeedsInput {
+            task.question = None;
+        }
+        if let Some(vo) = verify_output {
+            task.verify_output = Some(vo);
+        }
+        if clear_pending_answer {
+            task.pending_answer = None;
+        }
+        task.status = new_status;
+        task.lease_expires_at = None;
+        task.updated_at = now_ms;
+
+        tx.execute(
+            "UPDATE goal_tasks
+             SET status = ?2, summary = ?3, question = ?4, pending_answer = ?5,
+                 verify_output = ?6, lease_expires_at = NULL, updated_at = ?7
+             WHERE id = ?1",
+            params![
+                task.id,
+                task.status.as_str(),
+                task.summary,
+                task.question,
+                task.pending_answer,
+                task.verify_output,
+                now_ms,
+            ],
+        )
+        .map_err(|e| FlockError::Storage(e.to_string()))?;
+
+        tx.execute("DELETE FROM goal_locks WHERE task_id = ?1", params![task.id])
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+
+        insert_goal_event_conn(
+            &tx,
+            &task.goal_id,
+            Some(&task.id),
+            event_kind,
+            event_detail,
+            now_ms,
+        )?;
+
+        let goal_changed = recompute_and_update_goal_status_conn(&tx, &task.goal_id, now_ms)?;
+        tx.commit().map_err(|e| FlockError::Storage(e.to_string()))?;
+
+        let detail = load_goal_detail_conn(&conn, &task.goal_id)?
+            .ok_or_else(|| FlockError::Storage("goal missing after task transition".to_string()))?;
+        Ok(Some((detail, task, goal_changed)))
+    }
+
+    pub fn answer_needs_input_task(
+        &self,
+        goal_id: &str,
+        task_id: &str,
+        answer: &str,
+        now_ms: i64,
+    ) -> Result<(GoalDetail, GoalTask, bool)> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+
+        let Some(goal) = load_goal_conn(&tx, goal_id)? else {
+            return Err(FlockError::NotFound(format!("unknown goal '{goal_id}'")));
+        };
+        if goal.status.is_terminal() {
+            return Err(FlockError::InvalidRequest(format!(
+                "goal '{goal_id}' is already {}",
+                goal.status
+            )));
+        }
+
+        let sql = format!("SELECT {GOAL_TASK_COLUMNS} FROM goal_tasks WHERE id = ?1 AND goal_id = ?2");
+        let Some(mut task) = tx
+            .query_row(&sql, params![task_id, goal_id], row_to_goal_task)
+            .optional()
+            .map_err(|e| FlockError::Storage(e.to_string()))?
+        else {
+            return Err(FlockError::NotFound(format!(
+                "unknown task '{task_id}' in goal '{goal_id}'"
+            )));
+        };
+
+        if task.status != GoalTaskStatus::NeedsInput {
+            return Err(FlockError::InvalidRequest(format!(
+                "task '{}' is '{}' (expected 'needs_input')",
+                task.key, task.status
+            )));
+        }
+
+        let lock_key = effective_lock_key(&goal, &task);
+        let can_claim_now = goal.status != GoalStatus::Paused
+            && tx
+                .execute(
+                    "INSERT OR IGNORE INTO goal_locks (lock_key, goal_id, task_id, acquired_at)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![lock_key, goal.id, task.id, now_ms],
+                )
+                .map_err(|e| FlockError::Storage(e.to_string()))?
+                > 0;
+
+        task.pending_answer = Some(answer.to_string());
+        task.question = None;
+        task.updated_at = now_ms;
+
+        if can_claim_now {
+            task.status = GoalTaskStatus::Running;
+            task.attempt = task.attempt.saturating_add(1);
+            task.started_at = Some(now_ms);
+            let lease_ms = (goal.lease_timeout_secs as i64).saturating_mul(1000);
+            task.lease_expires_at = Some(now_ms.saturating_add(lease_ms));
+        } else {
+            task.status = GoalTaskStatus::Pending;
+            task.lease_expires_at = None;
+        }
+
+        tx.execute(
+            "UPDATE goal_tasks
+             SET status = ?2, question = NULL, pending_answer = ?3, attempt = ?4,
+                 started_at = ?5, lease_expires_at = ?6, updated_at = ?7
+             WHERE id = ?1",
+            params![
+                task.id,
+                task.status.as_str(),
+                task.pending_answer,
+                task.attempt as i64,
+                task.started_at,
+                task.lease_expires_at,
+                now_ms,
+            ],
+        )
+        .map_err(|e| FlockError::Storage(e.to_string()))?;
+
+        insert_goal_event_conn(
+            &tx,
+            &goal.id,
+            Some(&task.id),
+            "answered",
+            &format!(
+                "Answer submitted for task '{}' ({})",
+                task.key,
+                if can_claim_now {
+                    "resuming immediately"
+                } else {
+                    "queued waiting for lock/resume"
+                }
+            ),
+            now_ms,
+        )?;
+
+        recompute_and_update_goal_status_conn(&tx, &goal.id, now_ms)?;
+        tx.commit().map_err(|e| FlockError::Storage(e.to_string()))?;
+
+        let detail = load_goal_detail_conn(&conn, goal_id)?
+            .ok_or_else(|| FlockError::Storage("goal missing after answer".to_string()))?;
+        Ok((detail, task, can_claim_now))
+    }
+
+    pub fn retry_task(&self, goal_id: &str, task_id: &str, now_ms: i64) -> Result<GoalDetail> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+
+        let Some(goal) = load_goal_conn(&tx, goal_id)? else {
+            return Err(FlockError::NotFound(format!("unknown goal '{goal_id}'")));
+        };
+        if goal.status.is_terminal() {
+            return Err(FlockError::InvalidRequest(format!(
+                "goal '{goal_id}' is already {}",
+                goal.status
+            )));
+        }
+
+        let sql = format!("SELECT {GOAL_TASK_COLUMNS} FROM goal_tasks WHERE id = ?1 AND goal_id = ?2");
+        let Some(task) = tx
+            .query_row(&sql, params![task_id, goal_id], row_to_goal_task)
+            .optional()
+            .map_err(|e| FlockError::Storage(e.to_string()))?
+        else {
+            return Err(FlockError::NotFound(format!(
+                "unknown task '{task_id}' in goal '{goal_id}'"
+            )));
+        };
+
+        if !matches!(
+            task.status,
+            GoalTaskStatus::Failed | GoalTaskStatus::NeedsReview
+        ) {
+            return Err(FlockError::InvalidRequest(format!(
+                "task '{}' is '{}' and cannot be retried",
+                task.key, task.status
+            )));
+        }
+
+        let next_retry = task.retry_count.saturating_add(1);
+        tx.execute(
+            "UPDATE goal_tasks
+             SET status = 'pending', retry_count = ?2, question = NULL, verify_output = NULL,
+                 lease_expires_at = NULL, updated_at = ?3
+             WHERE id = ?1",
+            params![task.id, next_retry as i64, now_ms],
+        )
+        .map_err(|e| FlockError::Storage(e.to_string()))?;
+        tx.execute("DELETE FROM goal_locks WHERE task_id = ?1", params![task.id])
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+
+        insert_goal_event_conn(
+            &tx,
+            goal_id,
+            Some(&task.id),
+            "retried",
+            &format!("Task '{}' queued for retry (#{next_retry})", task.key),
+            now_ms,
+        )?;
+        recompute_and_update_goal_status_conn(&tx, goal_id, now_ms)?;
+        tx.commit().map_err(|e| FlockError::Storage(e.to_string()))?;
+
+        load_goal_detail_conn(&conn, goal_id)?
+            .ok_or_else(|| FlockError::Storage("goal missing after retry".to_string()))
+    }
+
+    pub fn approve_goal_or_task(
+        &self,
+        goal_id: &str,
+        task_id: Option<&str>,
+        now_ms: i64,
+    ) -> Result<GoalDetail> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+
+        let Some(goal) = load_goal_conn(&tx, goal_id)? else {
+            return Err(FlockError::NotFound(format!("unknown goal '{goal_id}'")));
+        };
+        if goal.status.is_terminal() {
+            return Err(FlockError::InvalidRequest(format!(
+                "goal '{goal_id}' is already {}",
+                goal.status
+            )));
+        }
+
+        if let Some(tid) = task_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let sql = format!(
+                "SELECT {GOAL_TASK_COLUMNS} FROM goal_tasks WHERE id = ?1 AND goal_id = ?2"
+            );
+            let Some(task) = tx
+                .query_row(&sql, params![tid, goal_id], row_to_goal_task)
+                .optional()
+                .map_err(|e| FlockError::Storage(e.to_string()))?
+            else {
+                return Err(FlockError::NotFound(format!(
+                    "unknown task '{tid}' in goal '{goal_id}'"
+                )));
+            };
+            if task.status != GoalTaskStatus::NeedsReview {
+                return Err(FlockError::InvalidRequest(format!(
+                    "task '{}' is '{}' (expected 'needs_review')",
+                    task.key, task.status
+                )));
+            }
+            tx.execute(
+                "UPDATE goal_tasks SET status = 'done', lease_expires_at = NULL, updated_at = ?2 WHERE id = ?1",
+                params![task.id, now_ms],
+            )
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+            tx.execute("DELETE FROM goal_locks WHERE task_id = ?1", params![task.id])
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+            insert_goal_event_conn(
+                &tx,
+                goal_id,
+                Some(&task.id),
+                "approved",
+                &format!("Task '{}' manually approved as done", task.key),
+                now_ms,
+            )?;
+            recompute_and_update_goal_status_conn(&tx, goal_id, now_ms)?;
+        } else if goal.status == GoalStatus::PendingApproval {
+            tx.execute(
+                "UPDATE goals SET status = 'active', updated_at = ?2 WHERE id = ?1",
+                params![goal_id, now_ms],
+            )
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+            insert_goal_event_conn(
+                &tx,
+                goal_id,
+                None,
+                "approved",
+                "Goal verification commands approved; execution started",
+                now_ms,
+            )?;
+        } else {
+            return Err(FlockError::InvalidRequest(
+                "approve requires goal in 'pending_approval' or a 'task_id' in 'needs_review'"
+                    .to_string(),
+            ));
+        }
+
+        tx.commit().map_err(|e| FlockError::Storage(e.to_string()))?;
+        load_goal_detail_conn(&conn, goal_id)?
+            .ok_or_else(|| FlockError::Storage("goal missing after approve".to_string()))
+    }
+
+    pub fn approve_goal_without_verify(&self, goal_id: &str, now_ms: i64) -> Result<GoalDetail> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+
+        let Some(goal) = load_goal_conn(&tx, goal_id)? else {
+            return Err(FlockError::NotFound(format!("unknown goal '{goal_id}'")));
+        };
+        if goal.status != GoalStatus::PendingApproval {
+            return Err(FlockError::InvalidRequest(format!(
+                "goal '{goal_id}' is '{}' (expected 'pending_approval')",
+                goal.status
+            )));
+        }
+
+        tx.execute(
+            "UPDATE goal_tasks SET verify_cmd = NULL, updated_at = ?2 WHERE goal_id = ?1 AND verify_cmd IS NOT NULL",
+            params![goal_id, now_ms],
+        )
+        .map_err(|e| FlockError::Storage(e.to_string()))?;
+        tx.execute(
+            "UPDATE goals SET status = 'active', updated_at = ?2 WHERE id = ?1",
+            params![goal_id, now_ms],
+        )
+        .map_err(|e| FlockError::Storage(e.to_string()))?;
+        insert_goal_event_conn(
+            &tx,
+            goal_id,
+            None,
+            "approved_without_verify",
+            "Verification commands rejected/skipped; starting tasks without verify_cmd",
+            now_ms,
+        )?;
+
+        tx.commit().map_err(|e| FlockError::Storage(e.to_string()))?;
+        load_goal_detail_conn(&conn, goal_id)?
+            .ok_or_else(|| FlockError::Storage("goal missing after skip_verify".to_string()))
+    }
+
+    pub fn set_goal_pause_state(
+        &self,
+        goal_id: &str,
+        paused: bool,
+        now_ms: i64,
+    ) -> Result<GoalDetail> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+
+        let Some(goal) = load_goal_conn(&tx, goal_id)? else {
+            return Err(FlockError::NotFound(format!("unknown goal '{goal_id}'")));
+        };
+        if goal.status.is_terminal() {
+            return Err(FlockError::InvalidRequest(format!(
+                "goal '{goal_id}' is already {}",
+                goal.status
+            )));
+        }
+        if goal.status == GoalStatus::PendingApproval {
+            return Err(FlockError::InvalidRequest(
+                "goal is pending_approval; approve or cancel it first".to_string(),
+            ));
+        }
+
+        if paused {
+            tx.execute(
+                "UPDATE goals SET status = 'paused', updated_at = ?2 WHERE id = ?1",
+                params![goal_id, now_ms],
+            )
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+            insert_goal_event_conn(&tx, goal_id, None, "paused", "Goal paused", now_ms)?;
+        } else if goal.status == GoalStatus::Paused {
+            let tasks = load_goal_tasks_conn(&tx, goal_id)?;
+            let next_status = compute_goal_status(GoalStatus::Active, &tasks);
+            tx.execute(
+                "UPDATE goals SET status = ?2, updated_at = ?3 WHERE id = ?1",
+                params![goal_id, next_status.as_str(), now_ms],
+            )
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+            insert_goal_event_conn(&tx, goal_id, None, "resumed", "Goal resumed", now_ms)?;
+        }
+
+        tx.commit().map_err(|e| FlockError::Storage(e.to_string()))?;
+        load_goal_detail_conn(&conn, goal_id)?
+            .ok_or_else(|| FlockError::Storage("goal missing after pause/resume".to_string()))
+    }
+
+    pub fn cancel_goal(
+        &self,
+        goal_id: &str,
+        reason: Option<&str>,
+        now_ms: i64,
+    ) -> Result<(GoalDetail, Vec<GoalTask>)> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+
+        let Some(goal) = load_goal_conn(&tx, goal_id)? else {
+            return Err(FlockError::NotFound(format!("unknown goal '{goal_id}'")));
+        };
+        if goal.status == GoalStatus::Cancelled {
+            tx.commit().map_err(|e| FlockError::Storage(e.to_string()))?;
+            let detail = load_goal_detail_conn(&conn, goal_id)?
+                .ok_or_else(|| FlockError::Storage("goal missing".to_string()))?;
+            return Ok((detail, Vec::new()));
+        }
+
+        let tasks = load_goal_tasks_conn(&tx, goal_id)?;
+        let previously_running: Vec<GoalTask> = tasks
+            .into_iter()
+            .filter(|t| t.status == GoalTaskStatus::Running)
+            .collect();
+
+        tx.execute(
+            "UPDATE goals SET status = 'cancelled', updated_at = ?2 WHERE id = ?1",
+            params![goal_id, now_ms],
+        )
+        .map_err(|e| FlockError::Storage(e.to_string()))?;
+
+        tx.execute(
+            "UPDATE goal_tasks
+             SET status = 'cancelled', lease_expires_at = NULL, updated_at = ?2
+             WHERE goal_id = ?1 AND status IN ('pending', 'running', 'needs_input', 'needs_review')",
+            params![goal_id, now_ms],
+        )
+        .map_err(|e| FlockError::Storage(e.to_string()))?;
+
+        tx.execute("DELETE FROM goal_locks WHERE goal_id = ?1", params![goal_id])
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+
+        let detail_text = reason
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|r| format!("Goal cancelled: {r}"))
+            .unwrap_or_else(|| "Goal cancelled".to_string());
+        insert_goal_event_conn(&tx, goal_id, None, "cancelled", &detail_text, now_ms)?;
+        tx.commit().map_err(|e| FlockError::Storage(e.to_string()))?;
+
+        let detail = load_goal_detail_conn(&conn, goal_id)?
+            .ok_or_else(|| FlockError::Storage("goal missing after cancel".to_string()))?;
+        Ok((detail, previously_running))
+    }
+
+    pub fn delete_goal(&self, goal_id: &str) -> Result<Option<String>> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+
+        let Some(goal) = load_goal_conn(&tx, goal_id)? else {
+            return Ok(None);
+        };
+        if !goal.status.is_terminal() {
+            return Err(FlockError::InvalidRequest(format!(
+                "goal '{}' is '{}' and cannot be deleted; cancel it first",
+                goal_id, goal.status
+            )));
+        }
+
+        tx.execute(
+            "UPDATE rooms SET goal_id = NULL WHERE goal_id = ?1",
+            params![goal_id],
+        )
+        .map_err(|e| FlockError::Storage(e.to_string()))?;
+        tx.execute("DELETE FROM goal_locks WHERE goal_id = ?1", params![goal_id])
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        tx.execute("DELETE FROM goal_events WHERE goal_id = ?1", params![goal_id])
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        tx.execute("DELETE FROM goal_tasks WHERE goal_id = ?1", params![goal_id])
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        tx.execute("DELETE FROM goals WHERE id = ?1", params![goal_id])
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+
+        tx.commit().map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(Some(goal.room_id))
+    }
+
+    pub fn expire_stale_leases(&self, now_ms: i64) -> Result<Vec<(GoalDetail, GoalTask)>> {
+        let stale_ids: Vec<String> = {
+            let conn = self.lock_conn()?;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id FROM goal_tasks
+                     WHERE status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?1",
+                )
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![now_ms], |row| row.get::<_, String>(0))
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+            let mut ids = Vec::new();
+            for r in rows {
+                ids.push(r.map_err(|e| FlockError::Storage(e.to_string()))?);
+            }
+            ids
+        };
+
+        let mut expired = Vec::new();
+        for task_id in stale_ids {
+            if let Some((detail, task, _)) = self.transition_task_and_release_lock(
+                &task_id,
+                &[GoalTaskStatus::Running],
+                GoalTaskStatus::NeedsReview,
+                Some("Task lease expired without explicit flock_goal(report).".to_string()),
+                None,
+                None,
+                false,
+                "lease_expired",
+                "Task lease expired; moved to needs_review and released lock",
+                now_ms,
+            )? {
+                expired.push((detail, task));
+            }
+        }
+        Ok(expired)
+    }
+
+    /// Reconciles any in-flight `running` tasks left over from an unexpected daemon stop/restart.
+    pub fn reconcile_running_tasks_on_boot(&self, now_ms: i64) -> Result<Vec<(GoalDetail, GoalTask)>> {
+        let running_ids: Vec<String> = {
+            let conn = self.lock_conn()?;
+            let mut stmt = conn
+                .prepare("SELECT id FROM goal_tasks WHERE status = 'running'")
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+            let mut ids = Vec::new();
+            for r in rows {
+                ids.push(r.map_err(|e| FlockError::Storage(e.to_string()))?);
+            }
+            ids
+        };
+
+        let mut reconciled = Vec::new();
+        for task_id in running_ids {
+            if let Some((detail, task, _)) = self.transition_task_and_release_lock(
+                &task_id,
+                &[GoalTaskStatus::Running],
+                GoalTaskStatus::NeedsReview,
+                Some(
+                    "Interrupted by daemon restart; inspect workspace state before approving or retrying."
+                        .to_string(),
+                ),
+                None,
+                None,
+                false,
+                "needs_review",
+                "Interrupted by daemon restart; reconciled to needs_review and released lock",
+                now_ms,
+            )? {
+                reconciled.push((detail, task));
+            }
+        }
+
+        // Belt-and-suspenders cleanup of any orphan locks without a running task
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "DELETE FROM goal_locks WHERE task_id NOT IN (SELECT id FROM goal_tasks WHERE status = 'running')",
+            [],
+        )
+        .map_err(|e| FlockError::Storage(e.to_string()))?;
+
+        Ok(reconciled)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flock_core::{now_unix_ms, DEFAULT_GOAL_LEASE_SECS};
+
+    fn sample_goal_and_tasks(
+        goal_id: &str,
+        room_id: &str,
+        workspace: &str,
+        tasks_spec: Vec<(&str, &str, Vec<&str>, Option<&str>)>,
+    ) -> (Room, Goal, Vec<GoalTask>, GoalEvent) {
+        let now = now_unix_ms();
+        let room = Room {
+            id: room_id.to_string(),
+            title: format!("Goal: {goal_id}"),
+            archived: false,
+            created_at: now,
+            updated_at: now,
+            goal_id: Some(goal_id.to_string()),
+        };
+        let goal = Goal {
+            id: goal_id.to_string(),
+            title: format!("Goal {goal_id}"),
+            description: "Test goal".to_string(),
+            acceptance: None,
+            workspace_path: workspace.to_string(),
+            canonical_workspace: workspace.to_string(),
+            origin_peer: "claude".to_string(),
+            origin_session: Some("sess-origin".to_string()),
+            room_id: room_id.to_string(),
+            status: GoalStatus::Active,
+            callback_mode: GoalCallbackMode::Notify,
+            lease_timeout_secs: DEFAULT_GOAL_LEASE_SECS,
+            created_at: now,
+            updated_at: now,
+        };
+        let tasks = tasks_spec
+            .into_iter()
+            .map(|(key, peer, deps, lock_key)| GoalTask {
+                id: format!("{goal_id}-{key}"),
+                goal_id: goal_id.to_string(),
+                key: key.to_string(),
+                title: format!("Task {key}"),
+                instruction: format!("Do {key}"),
+                assignee_peer: peer.to_string(),
+                blocked_by: deps.into_iter().map(str::to_string).collect(),
+                lock_key: lock_key.map(str::to_string),
+                verify_cmd: None,
+                status: GoalTaskStatus::Pending,
+                summary: None,
+                question: None,
+                pending_answer: None,
+                verify_output: None,
+                worker_session_id: None,
+                dispatch_message_id: None,
+                delivery_id: None,
+                attempt: 0,
+                retry_count: 0,
+                started_at: None,
+                lease_expires_at: None,
+                created_at: now,
+                updated_at: now,
+            })
+            .collect();
+        let ev = GoalEvent {
+            id: format!("gevt-{goal_id}-init"),
+            goal_id: goal_id.to_string(),
+            task_id: None,
+            kind: "created".to_string(),
+            detail: "created".to_string(),
+            created_at: now,
+        };
+        (room, goal, tasks, ev)
+    }
+
+    #[test]
+    fn cross_goal_locks_serialize_same_workspace_and_parallelize_distinct_locks() {
+        let store = FlockStore::open_in_memory().unwrap();
+        let now = now_unix_ms();
+
+        let (r1, g1, t1, e1) = sample_goal_and_tasks(
+            "g1",
+            "room-g1",
+            "/repo/a",
+            vec![
+                ("a", "claude", vec![], Some("workspace:/repo/a")),
+                ("b", "chatgpt", vec!["a"], Some("workspace:/repo/a")),
+            ],
+        );
+        store.create_goal_with_tasks(&r1, &g1, &t1, &e1).unwrap();
+
+        let (r2, g2, t2, e2) = sample_goal_and_tasks(
+            "g2",
+            "room-g2",
+            "/repo/a",
+            vec![
+                ("c", "grok", vec![], Some("workspace:/repo/a")),
+                ("d", "dsh", vec![], Some("workspace:/repo/a::docs")),
+            ],
+        );
+        store.create_goal_with_tasks(&r2, &g2, &t2, &e2).unwrap();
+
+        // First claim: g1-a holds workspace:/repo/a, so g2-c is blocked by cross-goal lock,
+        // while g2-d with distinct lock_key runs in parallel!
+        let claimed = store.claim_next_ready_tasks(now, 10).unwrap();
+        let claimed_ids: Vec<&str> = claimed.iter().map(|(_, t, _)| t.id.as_str()).collect();
+        assert_eq!(claimed_ids, vec!["g1-a", "g2-d"]);
+
+        // Transition g1-a to needs_input -> releases lock -> g2-c can now claim!
+        store
+            .transition_task_and_release_lock(
+                "g1-a",
+                &[GoalTaskStatus::Running],
+                GoalTaskStatus::NeedsInput,
+                None,
+                Some("Which port?".to_string()),
+                None,
+                false,
+                "needs_input",
+                "Asked question",
+                now + 10,
+            )
+            .unwrap()
+            .unwrap();
+
+        let claimed2 = store.claim_next_ready_tasks(now + 20, 10).unwrap();
+        assert_eq!(claimed2.len(), 1);
+        assert_eq!(claimed2[0].1.id, "g2-c");
+        // Downstream g1-b remains pending because g1-a is not Done
+        let g1_detail = store.get_goal_detail("g1").unwrap().unwrap();
+        assert_eq!(g1_detail.goal.status, GoalStatus::NeedsAttention);
+        assert_eq!(g1_detail.tasks[1].status, GoalTaskStatus::Pending);
+    }
+
+    #[test]
+    fn needs_review_releases_lock_keeps_downstream_blocked_until_approve() {
+        let store = FlockStore::open_in_memory().unwrap();
+        let now = now_unix_ms();
+        let (r1, g1, t1, e1) = sample_goal_and_tasks(
+            "g1",
+            "room-g1",
+            "/repo/a",
+            vec![
+                ("a", "claude", vec![], Some("workspace:/repo/a")),
+                ("b", "chatgpt", vec!["a"], Some("workspace:/repo/a")),
+            ],
+        );
+        store.create_goal_with_tasks(&r1, &g1, &t1, &e1).unwrap();
+        let claimed = store.claim_next_ready_tasks(now, 4).unwrap();
+        assert_eq!(claimed.len(), 1);
+
+        // Simulate lease expiration -> needs_review, lock released, downstream b still blocked
+        let expired = store.expire_stale_leases(now + 1_000_000).unwrap();
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].1.status, GoalTaskStatus::NeedsReview);
+        assert!(store.claim_next_ready_tasks(now + 1_000_100, 4).unwrap().is_empty());
+
+        // Approve a -> done -> downstream b claims!
+        let approved = store
+            .approve_goal_or_task("g1", Some("g1-a"), now + 1_000_200)
+            .unwrap();
+        assert_eq!(approved.goal.status, GoalStatus::Active);
+        assert_eq!(approved.tasks[0].status, GoalTaskStatus::Done);
+
+        let claimed_next = store.claim_next_ready_tasks(now + 1_000_300, 4).unwrap();
+        assert_eq!(claimed_next.len(), 1);
+        assert_eq!(claimed_next[0].1.id, "g1-b");
+        assert_eq!(claimed_next[0].2.len(), 1); // upstream summary passed
+        assert_eq!(claimed_next[0].2[0].id, "g1-a");
+    }
+
+    #[test]
+    fn boot_reconciliation_and_cancel_ignore_late_reports() {
+        let store = FlockStore::open_in_memory().unwrap();
+        let now = now_unix_ms();
+        let (r1, g1, t1, e1) = sample_goal_and_tasks(
+            "g1",
+            "room-g1",
+            "/repo/a",
+            vec![("a", "claude", vec![], Some("workspace:/repo/a"))],
+        );
+        store.create_goal_with_tasks(&r1, &g1, &t1, &e1).unwrap();
+        store.claim_next_ready_tasks(now, 4).unwrap();
+
+        // Daemon restart reconciliation
+        let reconciled = store.reconcile_running_tasks_on_boot(now + 50).unwrap();
+        assert_eq!(reconciled.len(), 1);
+        assert_eq!(reconciled[0].1.status, GoalTaskStatus::NeedsReview);
+
+        // Retry then cancel -> late report ignored
+        store.retry_task("g1", "g1-a", now + 60).unwrap();
+        store.claim_next_ready_tasks(now + 70, 4).unwrap();
+        let (cancelled_detail, prev_running) = store.cancel_goal("g1", Some("abort"), now + 80).unwrap();
+        assert_eq!(cancelled_detail.goal.status, GoalStatus::Cancelled);
+        assert_eq!(prev_running.len(), 1);
+
+        let late = store
+            .transition_task_and_release_lock(
+                "g1-a",
+                &[GoalTaskStatus::Running],
+                GoalTaskStatus::Done,
+                Some("late done".to_string()),
+                None,
+                None,
+                true,
+                "reported",
+                "late",
+                now + 90,
+            )
+            .unwrap();
+        assert!(late.is_none());
+    }
+
+    #[test]
+    fn approve_goal_without_verify_clears_verify_cmds_and_activates() {
+        let store = FlockStore::open_in_memory().unwrap();
+        let now = now_unix_ms();
+        let (r1, mut g1, mut t1, e1) = sample_goal_and_tasks(
+            "g-skip",
+            "room-g-skip",
+            "/repo/skip",
+            vec![("a", "claude", vec![], Some("workspace:/repo/skip"))],
+        );
+        g1.status = GoalStatus::PendingApproval;
+        t1[0].verify_cmd = Some("echo hi".to_string());
+        store.create_goal_with_tasks(&r1, &g1, &t1, &e1).unwrap();
+
+        let activated = store
+            .approve_goal_without_verify("g-skip", now + 10)
+            .unwrap();
+        assert_eq!(activated.goal.status, GoalStatus::Active);
+        assert_eq!(activated.tasks[0].verify_cmd, None);
+        assert!(activated
+            .recent_events
+            .iter()
+            .any(|ev| ev.kind == "approved_without_verify"));
+
+        let err = store
+            .approve_goal_without_verify("g-skip", now + 20)
+            .unwrap_err();
+        assert!(matches!(err, FlockError::InvalidRequest(_)));
+    }
+
+    #[test]
+    fn delete_goal_rejects_active_and_deletes_terminal() {
+        let store = FlockStore::open_in_memory().unwrap();
+        let now = now_unix_ms();
+        let (r1, g1, t1, e1) = sample_goal_and_tasks(
+            "g-del",
+            "room-g-del",
+            "/repo/del",
+            vec![("a", "claude", vec![], Some("workspace:/repo/del"))],
+        );
+        store.create_goal_with_tasks(&r1, &g1, &t1, &e1).unwrap();
+
+        let err = store.delete_goal("g-del").unwrap_err();
+        assert!(matches!(err, FlockError::InvalidRequest(_)));
+
+        store.cancel_goal("g-del", Some("done testing"), now + 10).unwrap();
+        let deleted_room = store.delete_goal("g-del").unwrap();
+        assert_eq!(deleted_room.as_deref(), Some("room-g-del"));
+        assert!(store.get_goal_detail("g-del").unwrap().is_none());
+
+        let room = store.get_room("room-g-del").unwrap().unwrap();
+        assert_eq!(room.goal_id, None);
+        assert_eq!(store.delete_goal("g-del").unwrap(), None);
+    }
+}

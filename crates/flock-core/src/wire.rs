@@ -1,7 +1,7 @@
 use crate::adapter::InboundMode;
 use crate::types::{
-    Attachment, ChatMessage, DeliveryRecord, HarnessTarget, PeerProfile, Room, RunState,
-    SessionRef, TargetRoute,
+    Attachment, ChatMessage, DeliveryRecord, GoalDetail, HarnessTarget, PeerProfile, Room,
+    RunState, SessionRef, TargetRoute,
 };
 use serde::{Deserialize, Serialize};
 
@@ -220,6 +220,21 @@ pub struct UiSnapshotPayload {
     pub sessions: Vec<SessionRef>,
     pub rooms: Vec<crate::types::Room>,
     pub deliveries: Vec<DeliveryRecord>,
+    #[serde(default)]
+    pub goals: Vec<GoalDetail>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalAttentionPayload {
+    pub goal_id: String,
+    pub goal_title: String,
+    pub room_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_title: Option<String>,
+    pub kind: String,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -273,6 +288,11 @@ pub struct SessionsBatchPayload {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoomDeletedPayload {
+    pub id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GoalDeletedPayload {
     pub id: String,
 }
 
@@ -368,6 +388,9 @@ pub enum WsUiEvent {
     ApprovalBlocked(ApprovalBlockedPayload),
     PauseChanged(PauseChangedPayload),
     SessionGraphProgress(SessionGraphProgressPayload),
+    GoalUpdated(GoalDetail),
+    GoalAttention(GoalAttentionPayload),
+    GoalDeleted(GoalDeletedPayload),
 }
 
 #[cfg(test)]
@@ -455,5 +478,34 @@ mod tests {
         let encoded_work = serde_json::to_string(&work).unwrap();
         let decoded_work: MessageWorkRecordResponse = serde_json::from_str(&encoded_work).unwrap();
         assert_eq!(decoded_work, work);
+
+        let legacy_snap = r#"{
+            "paused": false,
+            "peers": [],
+            "sessions": [],
+            "rooms": [{"id":"r1","title":"Main","created_at":1,"updated_at":2}],
+            "deliveries": []
+        }"#;
+        let snap: UiSnapshotPayload = serde_json::from_str(legacy_snap).unwrap();
+        assert!(snap.goals.is_empty());
+        assert_eq!(snap.rooms[0].goal_id, None);
+
+        let attn = GoalAttentionPayload {
+            goal_id: "goal-1".to_string(),
+            goal_title: "Ship Goal DAG".to_string(),
+            room_id: "room-1".to_string(),
+            task_id: Some("task-1".to_string()),
+            task_title: Some("Schema".to_string()),
+            kind: "needs_input".to_string(),
+            message: "Which port?".to_string(),
+        };
+        let ev = WsUiEvent::GoalAttention(attn.clone());
+        let ev_json = serde_json::to_string(&ev).unwrap();
+        assert!(ev_json.contains("\"type\":\"goal_attention\""));
+        let decoded_ev: WsUiEvent = serde_json::from_str(&ev_json).unwrap();
+        match decoded_ev {
+            WsUiEvent::GoalAttention(p) => assert_eq!(p, attn),
+            other => panic!("unexpected variant: {other:?}"),
+        }
     }
 }

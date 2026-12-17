@@ -1074,7 +1074,7 @@ async fn dispatch_batch(
     }
 }
 
-async fn dispatch_ws_adapter(
+pub(crate) async fn dispatch_ws_adapter(
     state: &Arc<HubState>,
     peer_id: &str,
     session_key: &str,
@@ -1134,6 +1134,26 @@ async fn dispatch_runtime_adapter(
     first_delivery: &DeliveryRecord,
     messages: &[ChatMessage],
 ) -> Result<Option<String>> {
+    let (delivered_session, _channel) = dispatch_runtime_adapter_detailed(
+        state,
+        adapter,
+        peer,
+        session_key,
+        first_delivery,
+        messages,
+    )
+    .await?;
+    Ok(delivered_session)
+}
+
+pub(crate) async fn dispatch_runtime_adapter_detailed(
+    state: &Arc<HubState>,
+    adapter: &Arc<dyn HarnessRuntimeAdapter>,
+    peer: &PeerProfile,
+    session_key: &str,
+    first_delivery: &DeliveryRecord,
+    messages: &[ChatMessage],
+) -> Result<(Option<String>, String)> {
     let first_msg = &messages[0];
     let caller_workspace =
         resolve_caller_workspace(state, &first_msg.from_peer, first_msg.from_session.as_deref())
@@ -1223,7 +1243,7 @@ async fn dispatch_runtime_adapter(
         }
     }
 
-    Ok(delivered_session)
+    Ok((delivered_session, outcome.channel))
 }
 
 fn derive_room_title_from_content(content: &str) -> Option<String> {

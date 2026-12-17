@@ -367,6 +367,56 @@ async function startMockFlockServer(expectedToken?: string) {
       return
     }
 
+    if (req.method === 'POST' && req.url === '/api/v1/goals') {
+      res.end(
+        JSON.stringify({
+          goal: {
+            id: 'goal-1',
+            title: (parsedBody as Record<string, unknown> | null)?.title ?? 'Goal',
+            status: 'active',
+            room_id: 'room-goal-1',
+            origin_peer: 'dsh',
+          },
+          tasks: [{ id: 'gtask-1', key: 't1', status: 'pending' }],
+          recent_events: [],
+        }),
+      )
+      return
+    }
+
+    if (req.method === 'GET' && req.url === '/api/v1/goals/goal-1') {
+      res.end(
+        JSON.stringify({
+          goal: { id: 'goal-1', title: 'Goal', status: 'active', room_id: 'room-goal-1' },
+          tasks: [{ id: 'gtask-1', key: 't1', status: 'running' }],
+          recent_events: [],
+        }),
+      )
+      return
+    }
+
+    if (req.method === 'POST' && req.url === '/api/v1/goals/tasks/gtask-1/report') {
+      res.end(
+        JSON.stringify({
+          goal: { id: 'goal-1', title: 'Goal', status: 'completed', room_id: 'room-goal-1' },
+          tasks: [{ id: 'gtask-1', key: 't1', status: 'done' }],
+          recent_events: [],
+        }),
+      )
+      return
+    }
+
+    if (req.method === 'POST' && req.url === '/api/v1/goals/goal-1/control') {
+      res.end(
+        JSON.stringify({
+          goal: { id: 'goal-1', title: 'Goal', status: 'paused', room_id: 'room-goal-1' },
+          tasks: [{ id: 'gtask-1', key: 't1', status: 'pending' }],
+          recent_events: [],
+        }),
+      )
+      return
+    }
+
     if (req.method === 'GET' && req.url?.startsWith('/api/v1/rooms/room-9/wait')) {
       res.end(
         JSON.stringify({
@@ -605,6 +655,56 @@ test('connects with exponential backoff when flockd starts later, handles RPCs, 
       )
       return
     }
+    if (req.method === 'POST' && req.url === '/api/v1/goals') {
+      res.end(
+        JSON.stringify({
+          goal: {
+            id: 'goal-1',
+            title: (parsedBody as Record<string, unknown> | null)?.title ?? 'Goal',
+            status: 'active',
+            room_id: 'room-goal-1',
+            origin_peer: 'dsh',
+          },
+          tasks: [{ id: 'gtask-1', key: 't1', status: 'pending' }],
+          recent_events: [],
+        }),
+      )
+      return
+    }
+
+    if (req.method === 'GET' && req.url === '/api/v1/goals/goal-1') {
+      res.end(
+        JSON.stringify({
+          goal: { id: 'goal-1', title: 'Goal', status: 'active', room_id: 'room-goal-1' },
+          tasks: [{ id: 'gtask-1', key: 't1', status: 'running' }],
+          recent_events: [],
+        }),
+      )
+      return
+    }
+
+    if (req.method === 'POST' && req.url === '/api/v1/goals/tasks/gtask-1/report') {
+      res.end(
+        JSON.stringify({
+          goal: { id: 'goal-1', title: 'Goal', status: 'completed', room_id: 'room-goal-1' },
+          tasks: [{ id: 'gtask-1', key: 't1', status: 'done' }],
+          recent_events: [],
+        }),
+      )
+      return
+    }
+
+    if (req.method === 'POST' && req.url === '/api/v1/goals/goal-1/control') {
+      res.end(
+        JSON.stringify({
+          goal: { id: 'goal-1', title: 'Goal', status: 'paused', room_id: 'room-goal-1' },
+          tasks: [{ id: 'gtask-1', key: 't1', status: 'pending' }],
+          recent_events: [],
+        }),
+      )
+      return
+    }
+
     if (req.method === 'GET' && req.url?.startsWith('/api/v1/rooms/room-9/wait')) {
       res.end(
         JSON.stringify({
@@ -884,6 +984,7 @@ test('connects with exponential backoff when flockd starts later, handles RPCs, 
 
     // 9) Native DSH tools via ctx.tools.register
     assert.deepEqual([...host.registeredTools.keys()].sort(), [
+      'flock_goal',
       'flock_list_sessions',
       'flock_mcp_call',
       'flock_mcp_list',
@@ -2410,6 +2511,60 @@ test('flock_wait_inbox tool long-polls room wait endpoint with after_message_id 
       ),
       true,
     )
+  } finally {
+    host.disposeAll()
+    await server.close()
+  }
+})
+
+test('flock_goal tool forwards create, get, report, and control with DSH peer/session context', async () => {
+  const server = await startMockFlockServer()
+  const host = createMockHost()
+  apply(host.ctx, { wsUrl: server.wsUrl, httpUrl: server.httpUrl })
+  try {
+    const goalTool = host.registeredTools.get('flock_goal')?.def
+    assert.ok(goalTool, 'flock_goal must be registered on DSH tools')
+
+    const created = (await goalTool.execute(
+      {
+        operation: 'create',
+        title: 'Ship Goal DAG',
+        description: 'End-to-end test',
+        workspace_path: '/Users/admin/www/flock',
+        tasks: [
+          {
+            key: 't1',
+            title: 'Task 1',
+            instruction: 'Do 1',
+            assignee_peer: 'claude',
+          },
+        ],
+      },
+      { agent: { session: { id: 'dsh-origin-7' } } },
+    )) as Record<string, unknown>
+    assert.equal((created.goal as Record<string, unknown>).id, 'goal-1')
+    const postCreate = server.httpRequests.find((r) => r.method === 'POST' && r.url === '/api/v1/goals')
+    assert.ok(postCreate)
+    assert.equal((postCreate.body as Record<string, unknown>).from_peer, 'dsh')
+    assert.equal((postCreate.body as Record<string, unknown>).from_session, 'dsh-origin-7')
+
+    const fetched = (await goalTool.execute(
+      { operation: 'get', goal_id: 'goal-1' },
+      {},
+    )) as Record<string, unknown>
+    assert.equal((fetched.goal as Record<string, unknown>).id, 'goal-1')
+
+    const reported = (await goalTool.execute(
+      { operation: 'report', task_id: 'gtask-1', status: 'done', summary: 'All done' },
+      { agent: { session: { id: 'dsh-worker-9' } } },
+    )) as Record<string, unknown>
+    assert.equal((reported.goal as Record<string, unknown>).status, 'completed')
+
+    const controlled = (await goalTool.execute(
+      { operation: 'control', goal_id: 'goal-1', action: 'pause' },
+      {},
+    )) as Record<string, unknown>
+    assert.equal((controlled.goal as Record<string, unknown>).status, 'paused')
   } finally {
     host.disposeAll()
     await server.close()

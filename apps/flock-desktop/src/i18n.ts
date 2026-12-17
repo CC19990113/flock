@@ -20,6 +20,7 @@ export interface Messages {
     navPreferences: string;
     tabs: {
       rooms: { nav: string; title: string; subtitle: string };
+      goals: { nav: string; title: string; subtitle: string };
       sessiongraph: { nav: string; title: string; subtitle: string };
       roster: { nav: string; title: string; subtitle: string };
       harnesses: { nav: string; title: string; subtitle: string };
@@ -372,6 +373,29 @@ export interface Messages {
     sessiongraphTitle: string;
     sessiongraphDesc: string;
     setupSourcesBtn: string;
+    update: {
+      title: string;
+      desc: string;
+      currentVersionLabel: string;
+      latestVersionLabel: string;
+      upToDateBadge: string;
+      availableBadge: string;
+      checkBtn: string;
+      checkingBtn: string;
+      installBtn: string;
+      installingBtn: string;
+      openGithubBtn: string;
+      notesToggleShow: string;
+      notesToggleHide: string;
+      uncheckedHint: string;
+      upToDateHint: string;
+      desktopOnlyHint: string;
+      noAssetHint: string;
+      checkFailedToast: string;
+      installFailedToast: string;
+      upToDateToast: string;
+      availableToast: string;
+    };
   };
   mcp: {
     headerTitle: string;
@@ -590,6 +614,52 @@ export interface Messages {
     customBadge: string;
     linkedLibLabel: string;
   };
+  goals: {
+    attentionHeading: string;
+    attentionEmpty: string;
+    filterAll: string;
+    filterActive: string;
+    filterAttention: string;
+    emptyList: string;
+    selectPrompt: string;
+    progressLabel: string;
+    originLabel: string;
+    workspaceLabel: string;
+    objectiveLabel: string;
+    instructionLabel: string;
+    acceptanceLabel: string;
+    openRoomBtn: string;
+    pauseBtn: string;
+    resumeBtn: string;
+    cancelBtn: string;
+    approveGoalBtn: string;
+    skipVerifyBtn: string;
+    approveTaskBtn: string;
+    retryTaskBtn: string;
+    confirmCancelPrompt: string;
+    confirmCancelYes: string;
+    confirmCancelNo: string;
+    approvedGoalToast: string;
+    skippedVerifyToast: string;
+    cancelledGoalToast: string;
+    deleteBtn: string;
+    confirmDeletePrompt: string;
+    confirmDeleteYes: string;
+    deletedGoalToast: string;
+    answerPlaceholder: string;
+    answerBtn: string;
+    verifyHeading: string;
+    blockedByLabel: string;
+    lockLabel: string;
+    summaryLabel: string;
+    verifyOutputLabel: string;
+    eventsHeading: string;
+    roomBannerViewGoal: string;
+    roomBannerProgress: string;
+    statuses: Record<string, string>;
+    taskStatuses: Record<string, string>;
+    toastAction: string;
+  };
 }
 
 const EN_MESSAGES: Messages = {
@@ -602,6 +672,11 @@ const EN_MESSAGES: Messages = {
         nav: "Live Rooms",
         title: "Live Rooms",
         subtitle: "Real-time multi-agent routing, streaming & busy-aware delivery",
+      },
+      goals: {
+        nav: "Goal DAGs",
+        title: "Goal DAGs",
+        subtitle: "Deterministic dependency scheduling, cross-goal locks & verification gates",
       },
       sessiongraph: {
         nav: "Session History",
@@ -1143,6 +1218,29 @@ const EN_MESSAGES: Messages = {
     sessiongraphDesc:
       "Configure which local AI harness histories are indexed into Flock's isolated search database.",
     setupSourcesBtn: "Setup & Sync Sources",
+    update: {
+      title: "Software Update",
+      desc: "Check GitHub Releases, verify SHA-256 checksums, and update Flock Desktop & bundled CLI/adapters.",
+      currentVersionLabel: "Current",
+      latestVersionLabel: "Latest",
+      upToDateBadge: "Up to date",
+      availableBadge: "v{version} available",
+      checkBtn: "Check for Updates",
+      checkingBtn: "Checking...",
+      installBtn: "Download & Update",
+      installingBtn: "Updating...",
+      openGithubBtn: "View on GitHub",
+      notesToggleShow: "Show Release Notes",
+      notesToggleHide: "Hide Release Notes",
+      uncheckedHint: "Click \"Check for Updates\" to query GitHub Releases.",
+      upToDateHint: "You are running the latest version.",
+      desktopOnlyHint: "In-app updates are only available inside Flock Desktop.",
+      noAssetHint: "No prebuilt installer matched this platform; please download manually from GitHub.",
+      checkFailedToast: "Failed to check updates: {err}",
+      installFailedToast: "Update failed: {err}",
+      upToDateToast: "Flock v{version} is already up to date.",
+      availableToast: "New version Flock v{version} is available.",
+    },
   },
   mcp: {
     headerTitle: "Unified MCP Gateway & Discovery",
@@ -1383,6 +1481,68 @@ const EN_MESSAGES: Messages = {
     customBadge: "Custom",
     linkedLibLabel: "External Library",
   },
+  goals: {
+    attentionHeading: "Needs Your Attention",
+    attentionEmpty: "Everything is running quietly.",
+    filterAll: "All",
+    filterActive: "Active",
+    filterAttention: "Attention",
+    emptyList: "No Goal DAGs yet. Ask any connected peer (cc, codex, dsh, antigravity) to create one via flock_goal.",
+    selectPrompt: "Select a Goal DAG to inspect tasks and progress.",
+    progressLabel: "{done}/{total} done",
+    originLabel: "Origin",
+    workspaceLabel: "Workspace",
+    objectiveLabel: "Goal Objective",
+    instructionLabel: "Task Instruction",
+    acceptanceLabel: "Acceptance",
+    openRoomBtn: "Open Room",
+    pauseBtn: "Pause",
+    resumeBtn: "Resume",
+    cancelBtn: "Cancel Goal",
+    approveGoalBtn: "Approve Cmds & Start",
+    skipVerifyBtn: "Reject Cmds, Run Tasks",
+    approveTaskBtn: "Approve Done",
+    retryTaskBtn: "Retry",
+    confirmCancelPrompt: "Cancel entire goal?",
+    confirmCancelYes: "Confirm Cancel",
+    confirmCancelNo: "Keep",
+    approvedGoalToast: "Commands approved; Goal started.",
+    skippedVerifyToast: "Commands rejected; tasks started without verify_cmd.",
+    cancelledGoalToast: "Goal cancelled (kept in All list).",
+    deleteBtn: "Delete",
+    confirmDeletePrompt: "Delete this goal record?",
+    confirmDeleteYes: "Confirm Delete",
+    deletedGoalToast: "Goal deleted.",
+    answerPlaceholder: "Type your answer (click Submit or press ⌘/Ctrl+Enter)...",
+    answerBtn: "Submit Answer",
+    verifyHeading: "Verification Commands Requiring Approval",
+    blockedByLabel: "Blocked by",
+    lockLabel: "Lock",
+    summaryLabel: "Delivery Summary",
+    verifyOutputLabel: "Verify Output",
+    eventsHeading: "Recent Events",
+    roomBannerViewGoal: "View Goal",
+    roomBannerProgress: "Goal Progress: {done}/{total} done",
+    statuses: {
+      pending_approval: "Pending Approval",
+      active: "Active",
+      paused: "Paused",
+      needs_attention: "Needs Attention",
+      completed: "Completed",
+      failed: "Failed",
+      cancelled: "Cancelled",
+    },
+    taskStatuses: {
+      pending: "Pending",
+      running: "Running",
+      needs_input: "Needs Input",
+      needs_review: "Needs Review",
+      done: "Done",
+      failed: "Failed",
+      cancelled: "Cancelled",
+    },
+    toastAction: "Open Goals",
+  },
 };
 
 const ZH_MESSAGES: Messages = {
@@ -1395,6 +1555,11 @@ const ZH_MESSAGES: Messages = {
         nav: "实时房间",
         title: "实时房间",
         subtitle: "跨 harness 实时路由、流式输出与空闲防抖投递",
+      },
+      goals: {
+        nav: "长期目标",
+        title: "长期目标 (Goal DAG)",
+        subtitle: "确定性依赖调度、跨目标事务锁与人工审批门禁",
       },
       sessiongraph: {
         nav: "跨端历史检索",
@@ -1929,6 +2094,29 @@ const ZH_MESSAGES: Messages = {
     sessiongraphDesc:
       "配置需要索引到 Flock 独立检索库的本机 AI 协作历史来源（只读扫描，零侵入）。",
     setupSourcesBtn: "配置同步源",
+    update: {
+      title: "应用更新",
+      desc: "直连 GitHub Releases 检查新版，下载后严格校验 SHA256SUMS.txt 并一键更新桌面端与内置 CLI / 适配器。",
+      currentVersionLabel: "当前版本",
+      latestVersionLabel: "最新版本",
+      upToDateBadge: "已是最新",
+      availableBadge: "发现新版本 v{version}",
+      checkBtn: "检查更新",
+      checkingBtn: "正在检查...",
+      installBtn: "下载并更新",
+      installingBtn: "正在更新...",
+      openGithubBtn: "在 GitHub 查看",
+      notesToggleShow: "查看更新说明",
+      notesToggleHide: "收起更新说明",
+      uncheckedHint: "点击「检查更新」查询 GitHub 最新正式版本。",
+      upToDateHint: "当前已是最新版本。",
+      desktopOnlyHint: "应用内自更新仅在 Flock Desktop 桌面客户端中可用。",
+      noAssetHint: "未匹配到当前平台的预编译安装包，请前往 GitHub Releases 手动下载。",
+      checkFailedToast: "检查更新失败：{err}",
+      installFailedToast: "应用内更新失败：{err}",
+      upToDateToast: "Flock v{version} 已是最新版本。",
+      availableToast: "发现新版本 Flock v{version}。",
+    },
   },
   mcp: {
     headerTitle: "MCP 统一网关与本机发现",
@@ -2168,6 +2356,68 @@ const ZH_MESSAGES: Messages = {
     autoBadge: "自动",
     customBadge: "自定义",
     linkedLibLabel: "外链技能库",
+  },
+  goals: {
+    attentionHeading: "待你处理",
+    attentionEmpty: "当前一切平稳运行。",
+    filterAll: "全部",
+    filterActive: "进行中",
+    filterAttention: "待处理",
+    emptyList: "暂无长期目标。在任意已接入端（cc / codex / dsh / antigravity）对话即可通过 flock_goal 发起。",
+    selectPrompt: "选择左侧长期目标查看工单进度。",
+    progressLabel: "已完成 {done}/{total}",
+    originLabel: "发起端",
+    workspaceLabel: "工作区",
+    objectiveLabel: "任务总目标",
+    instructionLabel: "子任务目标",
+    acceptanceLabel: "验收标准",
+    openRoomBtn: "进入房间",
+    pauseBtn: "暂停",
+    resumeBtn: "恢复",
+    cancelBtn: "取消目标",
+    approveGoalBtn: "批准命令并启动",
+    skipVerifyBtn: "拒绝命令，仅启动任务",
+    approveTaskBtn: "批准通过",
+    retryTaskBtn: "重试",
+    confirmCancelPrompt: "确认作废整个目标？",
+    confirmCancelYes: "确认取消",
+    confirmCancelNo: "保留",
+    approvedGoalToast: "已批准验证命令并启动执行",
+    skippedVerifyToast: "已拒绝验证命令，任务照常启动（不执行命令）",
+    cancelledGoalToast: "目标已取消（可在「全部」列表查看）",
+    deleteBtn: "删除记录",
+    confirmDeletePrompt: "确认删除该目标记录？",
+    confirmDeleteYes: "确认删除",
+    deletedGoalToast: "目标记录已删除",
+    answerPlaceholder: "输入回答（点击「提交回答」或按 ⌘/Ctrl+Enter 提交）...",
+    answerBtn: "提交回答",
+    verifyHeading: "以下验证命令需你确认后才会启动执行",
+    blockedByLabel: "前置依赖",
+    lockLabel: "资源锁",
+    summaryLabel: "交付摘要",
+    verifyOutputLabel: "验证输出",
+    eventsHeading: "最近事件",
+    roomBannerViewGoal: "查看目标",
+    roomBannerProgress: "目标进度：{done}/{total} 已完成",
+    statuses: {
+      pending_approval: "待审批启动",
+      active: "执行中",
+      paused: "已暂停",
+      needs_attention: "待人工处理",
+      completed: "已完成",
+      failed: "已失败",
+      cancelled: "已取消",
+    },
+    taskStatuses: {
+      pending: "排队等待",
+      running: "执行中",
+      needs_input: "待回答",
+      needs_review: "待验收",
+      done: "已完成",
+      failed: "已失败",
+      cancelled: "已取消",
+    },
+    toastAction: "查看目标",
   },
 };
 

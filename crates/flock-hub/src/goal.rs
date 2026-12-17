@@ -1,0 +1,1483 @@
+use crate::queue::{dispatch_runtime_adapter_detailed, dispatch_ws_adapter};
+use crate::state::HubState;
+use flock_core::{
+    now_unix_ms, ChatMessage, CreateGoalRequest, DeliveryRecord, DeliveryStatus, FlockError, Goal,
+    GoalAttentionPayload, GoalCallbackMode, GoalControlRequest, GoalDeletedPayload, GoalDetail,
+    GoalEvent, GoalStatus, GoalTask, GoalTaskReportRequest, GoalTaskStatus, InboundMode,
+    PeerEndpoint, PeerProfile, Result, Room, RunState, SendMessageRequest, SessionStrategy,
+    TargetRoute, WsAdapterTransport, WsUiEvent, DEFAULT_GOAL_LEASE_SECS,
+};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::process::Command;
+use uuid::Uuid;
+
+pub const GOAL_SYSTEM_PEER: &str = "flock-goal";
+pub const MAX_TASKS_PER_GOAL: usize = 64;
+pub const MAX_TEXT_FIELD_BYTES: usize = 8192;
+pub const MAX_VERIFY_OUTPUT_BYTES: usize = 4096;
+pub const DEFAULT_VERIFY_TIMEOUT_SECS: u64 = 120;
+pub const MAX_VERIFY_TIMEOUT_SECS: u64 = 600;
+
+#[derive(Debug, Clone)]
+pub struct VerifyOutcome {
+    pub passed: bool,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub output_tail: String,
+}
+
+fn truncate_utf8_head(raw: &str, max_bytes: usize) -> String {
+    if raw.len() <= max_bytes {
+        return raw.to_string();
+    }
+    let mut end = max_bytes.min(raw.len());
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...(truncated)", &raw[..end])
+}
+
+fn truncate_utf8_tail(raw: &str, max_bytes: usize) -> String {
+    if raw.len() <= max_bytes {
+        return raw.to_string();
+    }
+    let mut start = raw.len().saturating_sub(max_bytes);
+    while start < raw.len() && !raw.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("...(truncated)\n{}", &raw[start..])
+}
+
+fn sanitize_lock_segment(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn normalize_lock_key(canonical_workspace: &str, raw: Option<&str>) -> String {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => format!("workspace:{canonical_workspace}"),
+        Some(custom) => {
+            let cleaned = sanitize_lock_segment(custom);
+            if cleaned.is_empty() {
+                format!("workspace:{canonical_workspace}")
+            } else {
+                format!("workspace:{canonical_workspace}::{cleaned}")
+            }
+        }
+    }
+}
+
+async fn resolve_peer_inbound_mode(state: &HubState, peer: &PeerProfile) -> InboundMode {
+    state.peer_inbound_capabilities(peer).await.0
+}
+
+fn insert_goal_room_message(
+    state: &Arc<HubState>,
+    room_id: &str,
+    content: String,
+    from_peer: &str,
+) -> Result<ChatMessage> {
+    let msg = ChatMessage {
+        id: format!("msg-{}", Uuid::new_v4()),
+        room_id: room_id.to_string(),
+        from_peer: from_peer.to_string(),
+        from_session: None,
+        content,
+        reply_to: None,
+        hop_count: 0,
+        attachments: Vec::new(),
+        created_at: now_unix_ms(),
+    };
+    state.store.insert_message(&msg)?;
+    state.broadcast_ui(WsUiEvent::MessageCreated(msg.clone()));
+    Ok(msg)
+}
+
+pub async fn validate_and_create_goal(
+    state: &Arc<HubState>,
+    caller_peer: &str,
+    req: CreateGoalRequest,
+) -> Result<GoalDetail> {
+    let title = req.title.trim().to_string();
+    if title.is_empty() {
+        return Err(FlockError::InvalidRequest(
+            "goal title cannot be empty".to_string(),
+        ));
+    }
+    let description = req.description.trim().to_string();
+    if description.is_empty() {
+        return Err(FlockError::InvalidRequest(
+            "goal description cannot be empty".to_string(),
+        ));
+    }
+    let raw_ws = req.workspace_path.trim().to_string();
+    if raw_ws.is_empty() {
+        return Err(FlockError::InvalidRequest(
+            "workspace_path cannot be empty".to_string(),
+        ));
+    }
+    let canonical_ws_path = std::fs::canonicalize(&raw_ws).map_err(|e| {
+        FlockError::InvalidRequest(format!("invalid workspace_path '{raw_ws}': {e}"))
+    })?;
+    if !canonical_ws_path.is_dir() {
+        return Err(FlockError::InvalidRequest(format!(
+            "workspace_path '{raw_ws}' is not a directory"
+        )));
+    }
+    let canonical_workspace = canonical_ws_path.to_string_lossy().to_string();
+
+    if req.tasks.is_empty() {
+        return Err(FlockError::InvalidRequest(
+            "goal must contain at least one task".to_string(),
+        ));
+    }
+    if req.tasks.len() > MAX_TASKS_PER_GOAL {
+        return Err(FlockError::InvalidRequest(format!(
+            "goal cannot exceed {MAX_TASKS_PER_GOAL} tasks (got {})",
+            req.tasks.len()
+        )));
+    }
+
+    let raw_origin = req
+        .from_peer
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(caller_peer);
+    let is_human = raw_origin.eq_ignore_ascii_case("human");
+    let origin_peer = if is_human {
+        "human".to_string()
+    } else {
+        state
+            .store
+            .resolve_peer(raw_origin)?
+            .map(|p| p.id)
+            .ok_or_else(|| FlockError::NotFound(format!("unknown origin peer '{raw_origin}'")))?
+    };
+
+    let requested_cb = req.callback_mode.unwrap_or(GoalCallbackMode::Notify);
+    let effective_cb = if is_human {
+        GoalCallbackMode::Notify
+    } else if let Some(origin_profile) = state.store.resolve_peer(&origin_peer)? {
+        let mode = resolve_peer_inbound_mode(state, &origin_profile).await;
+        match mode {
+            InboundMode::PushGui => requested_cb,
+            InboundMode::PushCli | InboundMode::PullInbox => GoalCallbackMode::Notify,
+        }
+    } else {
+        GoalCallbackMode::Notify
+    };
+
+    // Pass 1: validate keys & assignees
+    let mut keys_seen = HashSet::new();
+    let mut key_to_idx = HashMap::new();
+    let mut resolved_assignees = Vec::with_capacity(req.tasks.len());
+    for (idx, t) in req.tasks.iter().enumerate() {
+        let key = t.key.trim();
+        if key.is_empty() {
+            return Err(FlockError::InvalidRequest(
+                "task key cannot be empty".to_string(),
+            ));
+        }
+        if !keys_seen.insert(key.to_string()) {
+            return Err(FlockError::InvalidRequest(format!(
+                "duplicate task key '{key}'"
+            )));
+        }
+        if t.title.trim().is_empty() || t.instruction.trim().is_empty() {
+            return Err(FlockError::InvalidRequest(format!(
+                "task '{key}' title and instruction cannot be empty"
+            )));
+        }
+        let assignee = state
+            .store
+            .resolve_peer(t.assignee_peer.trim())?
+            .ok_or_else(|| {
+                FlockError::NotFound(format!(
+                    "unknown assignee_peer '{}' on task '{key}'",
+                    t.assignee_peer
+                ))
+            })?;
+        if !assignee.permissions.can_be_called {
+            return Err(FlockError::PermissionDenied(format!(
+                "assignee_peer '{}' has can_be_called=false",
+                assignee.id
+            )));
+        }
+        key_to_idx.insert(key.to_string(), idx);
+        resolved_assignees.push(assignee.id);
+    }
+
+    // Pass 2: validate blocked_by references, deduplicate, and run Kahn cycle detection
+    let n = req.tasks.len();
+    let mut indegree = vec![0usize; n];
+    let mut adj = vec![Vec::<usize>::new(); n];
+    let mut normalized_deps: Vec<Vec<String>> = Vec::with_capacity(n);
+
+    for (idx, t) in req.tasks.iter().enumerate() {
+        let key = t.key.trim();
+        let mut seen_dep = HashSet::new();
+        let mut deps = Vec::new();
+        for dep_raw in &t.blocked_by {
+            let dep = dep_raw.trim();
+            if dep.is_empty() {
+                continue;
+            }
+            if dep == key {
+                return Err(FlockError::InvalidRequest(format!(
+                    "task '{key}' cannot block on itself"
+                )));
+            }
+            let Some(&dep_idx) = key_to_idx.get(dep) else {
+                return Err(FlockError::InvalidRequest(format!(
+                    "task '{key}' references unknown blocked_by key '{dep}'"
+                )));
+            };
+            if seen_dep.insert(dep.to_string()) {
+                deps.push(dep.to_string());
+                adj[dep_idx].push(idx);
+                indegree[idx] += 1;
+            }
+        }
+        normalized_deps.push(deps);
+    }
+
+    let mut queue: VecDeque<usize> = indegree
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &deg)| (deg == 0).then_some(i))
+        .collect();
+    let mut visited = 0usize;
+    while let Some(u) = queue.pop_front() {
+        visited += 1;
+        for &v in &adj[u] {
+            indegree[v] -= 1;
+            if indegree[v] == 0 {
+                queue.push_back(v);
+            }
+        }
+    }
+    if visited != n {
+        return Err(FlockError::InvalidRequest(
+            "goal task dependency graph contains a cycle".to_string(),
+        ));
+    }
+
+    let has_verify_cmd = req
+        .tasks
+        .iter()
+        .any(|t| t.verify_cmd.as_deref().is_some_and(|c| !c.trim().is_empty()));
+    let initial_status = if !is_human && has_verify_cmd {
+        GoalStatus::PendingApproval
+    } else {
+        GoalStatus::Active
+    };
+
+    let now = now_unix_ms();
+    let goal_id = format!("goal-{}", Uuid::new_v4());
+    let room_id = format!("room-{}", Uuid::new_v4());
+    let lease_timeout_secs = req
+        .lease_timeout_secs
+        .unwrap_or(DEFAULT_GOAL_LEASE_SECS)
+        .clamp(60, 86_400);
+
+    let room = Room {
+        id: room_id.clone(),
+        title: format!("[Goal] {title}"),
+        archived: false,
+        created_at: now,
+        updated_at: now,
+        goal_id: Some(goal_id.clone()),
+    };
+
+    let goal = Goal {
+        id: goal_id.clone(),
+        title: truncate_utf8_head(&title, 256),
+        description: truncate_utf8_head(&description, MAX_TEXT_FIELD_BYTES),
+        acceptance: req
+            .acceptance
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| truncate_utf8_head(s, MAX_TEXT_FIELD_BYTES)),
+        workspace_path: raw_ws,
+        canonical_workspace: canonical_workspace.clone(),
+        origin_peer: origin_peer.clone(),
+        origin_session: req
+            .from_session
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        room_id: room_id.clone(),
+        status: initial_status,
+        callback_mode: effective_cb,
+        lease_timeout_secs,
+        created_at: now,
+        updated_at: now,
+    };
+
+    let mut tasks = Vec::with_capacity(n);
+    for (idx, t) in req.tasks.into_iter().enumerate() {
+        let verify_cmd = t
+            .verify_cmd
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| truncate_utf8_head(s, 2048));
+        tasks.push(GoalTask {
+            id: format!("gtask-{}", Uuid::new_v4()),
+            goal_id: goal_id.clone(),
+            key: t.key.trim().to_string(),
+            title: truncate_utf8_head(t.title.trim(), 256),
+            instruction: truncate_utf8_head(t.instruction.trim(), MAX_TEXT_FIELD_BYTES),
+            assignee_peer: resolved_assignees[idx].clone(),
+            blocked_by: normalized_deps[idx].clone(),
+            lock_key: Some(normalize_lock_key(
+                &canonical_workspace,
+                t.lock_key.as_deref(),
+            )),
+            verify_cmd,
+            status: GoalTaskStatus::Pending,
+            summary: None,
+            question: None,
+            pending_answer: None,
+            verify_output: None,
+            worker_session_id: None,
+            dispatch_message_id: None,
+            delivery_id: None,
+            attempt: 0,
+            retry_count: 0,
+            started_at: None,
+            lease_expires_at: None,
+            created_at: now,
+            updated_at: now,
+        });
+    }
+
+    let initial_event = GoalEvent {
+        id: format!("gevt-{}", Uuid::new_v4()),
+        goal_id: goal_id.clone(),
+        task_id: None,
+        kind: "created".to_string(),
+        detail: format!(
+            "Created by '{}' with {} tasks (status={})",
+            origin_peer,
+            tasks.len(),
+            initial_status
+        ),
+        created_at: now,
+    };
+
+    let detail = state
+        .store
+        .create_goal_with_tasks(&room, &goal, &tasks, &initial_event)?;
+
+    state.broadcast_ui(WsUiEvent::RoomUpdated(room));
+    let _ = insert_goal_room_message(
+        state,
+        &room_id,
+        format!(
+            "[flock-goal] Goal \"{}\" created by @{} ({} tasks, status={}).",
+            detail.goal.title,
+            detail.goal.origin_peer,
+            detail.tasks.len(),
+            detail.goal.status
+        ),
+        GOAL_SYSTEM_PEER,
+    );
+    state.hub_inbox.notify_room(&room_id).await;
+    state.broadcast_ui(WsUiEvent::GoalUpdated(detail.clone()));
+
+    if detail.goal.status == GoalStatus::PendingApproval {
+        let cmds: Vec<String> = detail
+            .tasks
+            .iter()
+            .filter_map(|t| {
+                t.verify_cmd
+                    .as_ref()
+                    .map(|c| format!("• [{}] `{}`", t.key, c))
+            })
+            .collect();
+        let msg = format!(
+            "Goal requires user approval before running verify_cmd in {}:\n{}",
+            detail.goal.canonical_workspace,
+            cmds.join("\n")
+        );
+        emit_goal_attention(state, &detail, None, "pending_approval", &msg).await;
+    } else {
+        state.goal_notify.notify_one();
+    }
+
+    Ok(detail)
+}
+
+pub fn spawn_goal_worker(state: Arc<HubState>) {
+    tokio::spawn(async move {
+        loop {
+            if let Ok(expired) = state.store.expire_stale_leases(now_unix_ms()) {
+                for (detail, task) in expired {
+                    emit_goal_attention(
+                        &state,
+                        &detail,
+                        Some(&task),
+                        "needs_review",
+                        &format!(
+                            "Task [{}] \"{}\" lease expired without flock_goal(report); awaiting review.",
+                            task.key, task.title
+                        ),
+                    )
+                    .await;
+                }
+            }
+
+            if !state.store.is_paused().unwrap_or(false) {
+                match state.store.claim_next_ready_tasks(now_unix_ms(), 4) {
+                    Ok(claimed) => {
+                        for (goal, task, upstream) in claimed {
+                            if let Ok(Some(detail)) = state.store.get_goal_detail(&goal.id) {
+                                state.broadcast_ui(WsUiEvent::GoalUpdated(detail));
+                            }
+                            let st = Arc::clone(&state);
+                            tokio::spawn(async move {
+                                dispatch_claimed_task(st, goal, task, upstream).await;
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!("goal worker claim_next_ready_tasks failed: {e}");
+                    }
+                }
+            }
+
+            tokio::select! {
+                _ = state.goal_notify.notified() => {},
+                _ = tokio::time::sleep(Duration::from_secs(5)) => {},
+            }
+        }
+    });
+}
+
+fn format_task_dispatch_prompt(goal: &Goal, task: &GoalTask, upstream: &[GoalTask]) -> String {
+    let mut out = format!(
+        "[Flock Goal Task]\ngoal_id: {}\ntask_id: {}\ntask_key: {}\ntitle: {}\nworkspace: {}\n\n## Goal\n{}",
+        goal.id, task.id, task.key, task.title, goal.workspace_path, goal.description
+    );
+    if let Some(ref acc) = goal.acceptance {
+        out.push_str(&format!("\n\n## Acceptance Criteria\n{acc}"));
+    }
+    if !upstream.is_empty() {
+        out.push_str("\n\n## Completed Upstream Dependencies");
+        for dep in upstream {
+            let sum = dep
+                .summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("(no summary recorded)");
+            out.push_str(&format!("\n- [{}] {}: {}", dep.key, dep.title, sum));
+        }
+    }
+    if let Some(ref ans) = task.pending_answer {
+        out.push_str(&format!("\n\n## Answer to Your Previous Question\n{ans}"));
+    }
+    out.push_str(&format!("\n\n## Your Task Instruction\n{}", task.instruction));
+    out.push_str(&format!(
+        "\n\n## Mandatory Reporting Protocol\nWhen finished (or if blocked needing clarification), you MUST call:\n`flock_goal(operation=\"report\", task_id=\"{}\", status=\"done\" | \"needs_input\" | \"failed\", summary=\"...\" or question=\"...\")`",
+        task.id
+    ));
+    out
+}
+
+async fn dispatch_claimed_task(
+    state: Arc<HubState>,
+    goal: Goal,
+    task: GoalTask,
+    upstream: Vec<GoalTask>,
+) {
+    let Some(peer) = state.store.resolve_peer(&task.assignee_peer).ok().flatten() else {
+        let _ = fail_dispatched_task(&state, &task.id, "assignee peer disappeared").await;
+        return;
+    };
+
+    let prompt_text = format_task_dispatch_prompt(&goal, &task, &upstream);
+    let msg = match insert_goal_room_message(
+        &state,
+        &goal.room_id,
+        format!(
+            "[flock-goal] Dispatching task [{}] \"{}\" → @{} (attempt #{}):\n\n{}",
+            task.key, task.title, peer.id, task.attempt, prompt_text
+        ),
+        GOAL_SYSTEM_PEER,
+    ) {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = fail_dispatched_task(&state, &task.id, &format!("failed to insert room message: {e}")).await;
+            return;
+        }
+    };
+    state.hub_inbox.notify_room(&goal.room_id).await;
+
+    let strategy = match task.worker_session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sid) if task.pending_answer.is_some() || task.retry_count > 0 => {
+            SessionStrategy::Existing {
+                session_id: sid.to_string(),
+            }
+        }
+        _ => SessionStrategy::New {
+            title: Some(format!("[Goal] {}", task.title)),
+            cwd: Some(goal.workspace_path.clone()),
+        },
+    };
+
+    let session_key = match &strategy {
+        SessionStrategy::Existing { session_id } => session_id.clone(),
+        _ => format!("__new__:{}:{}", goal.room_id, task.id),
+    };
+
+    let now = now_unix_ms();
+    let ephemeral_delivery = DeliveryRecord {
+        id: format!("gdel-{}", Uuid::new_v4()),
+        message_id: msg.id.clone(),
+        room_id: goal.room_id.clone(),
+        from_peer: GOAL_SYSTEM_PEER.to_string(),
+        target_peer: peer.id.clone(),
+        target_session: match &strategy {
+            SessionStrategy::Existing { session_id } => Some(session_id.clone()),
+            _ => None,
+        },
+        session_strategy: strategy,
+        status: DeliveryStatus::Dispatched,
+        attempts: 1,
+        last_error: None,
+        debounce_until: None,
+        created_at: now,
+        updated_at: now,
+        delivered_at: None,
+        next_retry_at: None,
+    };
+
+    let _ = state.store.record_task_dispatch_binding(
+        &task.id,
+        ephemeral_delivery.target_session.as_deref(),
+        Some(&msg.id),
+        Some(&ephemeral_delivery.id),
+    );
+
+    struct InflightTaskGuard {
+        state: Arc<HubState>,
+        task_id: String,
+        tx: tokio::sync::watch::Sender<bool>,
+        rx: tokio::sync::watch::Receiver<bool>,
+    }
+
+    impl InflightTaskGuard {
+        fn new(state: Arc<HubState>, task_id: String) -> Self {
+            let (tx, rx) = tokio::sync::watch::channel(false);
+            if let Ok(mut map) = state.inflight_goal_tasks.lock() {
+                map.insert(task_id.clone(), rx.clone());
+            }
+            Self {
+                state,
+                task_id,
+                tx,
+                rx,
+            }
+        }
+    }
+
+    impl Drop for InflightTaskGuard {
+        fn drop(&mut self) {
+            if let Ok(mut map) = self.state.inflight_goal_tasks.lock()
+                && let Some(existing) = map.get(&self.task_id)
+                && existing.same_channel(&self.rx)
+            {
+                map.remove(&self.task_id);
+            }
+            let _ = self.tx.send(true);
+        }
+    }
+
+    let inflight_guard = InflightTaskGuard::new(Arc::clone(&state), task.id.clone());
+
+    let dispatch_res: Result<(Option<String>, String)> = match &peer.endpoint {
+        PeerEndpoint::Remote { url, .. } => {
+            let endpoint = format!("{}/api/v1/messages", url.trim_end_matches('/'));
+            let req_body = serde_json::json!({
+                "from_peer": GOAL_SYSTEM_PEER,
+                "room_id": goal.room_id,
+                "targets": [{
+                    "peer_id": peer.id,
+                    "session_strategy": ephemeral_delivery.session_strategy,
+                }],
+                "content": prompt_text,
+            });
+            match state
+                .http_client
+                .post(&endpoint)
+                .json(&req_body)
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await
+            {
+                Ok(r) if r.status().is_success() => {
+                    Ok((ephemeral_delivery.target_session.clone(), "remote".to_string()))
+                }
+                Ok(r) => Err(FlockError::Internal(format!(
+                    "remote peer HTTP {}",
+                    r.status()
+                ))),
+                Err(e) => Err(FlockError::Internal(format!("remote peer failed: {e}"))),
+            }
+        }
+        PeerEndpoint::Local => {
+            if let Some(adapter) = state.runtime_adapter(peer.harness_kind) {
+                dispatch_runtime_adapter_detailed(
+                    &state,
+                    &adapter,
+                    &peer,
+                    &session_key,
+                    &ephemeral_delivery,
+                    std::slice::from_ref(&msg),
+                )
+                .await
+            } else if state.ws_bus.is_connected(&peer.id).await {
+                dispatch_ws_adapter(
+                    &state,
+                    &peer.id,
+                    &session_key,
+                    &ephemeral_delivery,
+                    &msg,
+                    &prompt_text,
+                )
+                .await
+                .map(|sid| (sid, "ws".to_string()))
+            } else {
+                Err(FlockError::Internal(format!(
+                    "peer '{}' has no active runtime adapter or WebSocket channel",
+                    peer.id
+                )))
+            }
+        }
+    };
+
+    match dispatch_res {
+        Ok((delivered_session, channel)) => {
+            let _ = state.store.record_task_dispatch_binding(
+                &task.id,
+                delivered_session.as_deref(),
+                Some(&msg.id),
+                Some(&ephemeral_delivery.id),
+            );
+            drop(inflight_guard);
+            if let Ok(Some(detail)) = state.store.get_goal_detail(&goal.id) {
+                state.broadcast_ui(WsUiEvent::GoalUpdated(detail));
+            }
+            if channel == "cli"
+                // Synchronous CLI process exited; check if worker forgot to call flock_goal(report)
+                && let Ok(Some(latest_task)) = state.store.get_goal_task(&task.id)
+                && latest_task.status == GoalTaskStatus::Running
+            {
+                let trailing = state
+                    .store
+                    .list_room_messages(&goal.room_id, 5)
+                    .ok()
+                    .and_then(|msgs| {
+                        msgs.into_iter()
+                            .rev()
+                            .find(|m| m.from_peer == peer.id)
+                            .map(|m| m.content)
+                    })
+                    .unwrap_or_default();
+                handle_task_turn_finished(&state, &task.id, &trailing).await;
+            }
+        }
+        Err(e) => {
+            drop(inflight_guard);
+            let _ = fail_dispatched_task(&state, &task.id, &e.to_string()).await;
+        }
+    }
+}
+
+async fn fail_dispatched_task(state: &Arc<HubState>, task_id: &str, err_msg: &str) -> Result<()> {
+    let summary = truncate_utf8_head(err_msg, MAX_TEXT_FIELD_BYTES);
+    if let Some((detail, task, _)) = state.store.transition_task_and_release_lock(
+        task_id,
+        &[GoalTaskStatus::Running],
+        GoalTaskStatus::Failed,
+        Some(summary.clone()),
+        None,
+        None,
+        false,
+        "failed",
+        &format!("Dispatch failed: {summary}"),
+        now_unix_ms(),
+    )? {
+        emit_goal_attention(
+            state,
+            &detail,
+            Some(&task),
+            "failed",
+            &format!("Task [{}] \"{}\" failed: {summary}", task.key, task.title),
+        )
+        .await;
+    }
+    Ok(())
+}
+
+pub async fn handle_task_report(
+    state: &Arc<HubState>,
+    caller_peer: &str,
+    task_id: &str,
+    req: GoalTaskReportRequest,
+) -> Result<GoalDetail> {
+    let task_id = task_id.trim();
+    if task_id.is_empty() {
+        return Err(FlockError::InvalidRequest("task_id cannot be empty".to_string()));
+    }
+    let Some(task) = state.store.get_goal_task(task_id)? else {
+        return Err(FlockError::NotFound(format!("unknown goal task '{task_id}'")));
+    };
+    let Some(goal_detail) = state.store.get_goal_detail(&task.goal_id)? else {
+        return Err(FlockError::NotFound(format!("unknown goal '{}'", task.goal_id)));
+    };
+
+    let canonical_caller = if caller_peer.eq_ignore_ascii_case("human") {
+        "human".to_string()
+    } else {
+        state
+            .store
+            .resolve_peer(caller_peer)?
+            .map(|p| p.id)
+            .unwrap_or_else(|| caller_peer.to_string())
+    };
+    if canonical_caller != "human" && canonical_caller != task.assignee_peer {
+        return Err(FlockError::PermissionDenied(format!(
+            "peer '{canonical_caller}' cannot report task '{}' assigned to '{}'",
+            task.key, task.assignee_peer
+        )));
+    }
+
+    if !matches!(
+        req.status,
+        GoalTaskStatus::Done | GoalTaskStatus::NeedsInput | GoalTaskStatus::Failed
+    ) {
+        return Err(FlockError::InvalidRequest(
+            "report status must be 'done', 'needs_input', or 'failed'".to_string(),
+        ));
+    }
+
+    if let Some(sid) = req.session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let _ = state
+            .store
+            .record_task_dispatch_binding(&task.id, Some(sid), None, None);
+    }
+
+    if task.status == GoalTaskStatus::Cancelled || goal_detail.goal.status == GoalStatus::Cancelled {
+        return Err(FlockError::InvalidRequest(format!(
+            "task '{}' is cancelled and no longer accepts reports",
+            task.key
+        )));
+    }
+
+    // Idempotent return if already transitioned to the same status (or already Done)
+    if task.status == req.status || task.status == GoalTaskStatus::Done {
+        return Ok(goal_detail);
+    }
+    if task.status != GoalTaskStatus::Running {
+        return Err(FlockError::InvalidRequest(format!(
+            "task '{}' is '{}' (expected 'running')",
+            task.key, task.status
+        )));
+    }
+
+    let summary_opt = req
+        .summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_utf8_head(s, MAX_TEXT_FIELD_BYTES));
+    let question_opt = req
+        .question
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_utf8_head(s, MAX_TEXT_FIELD_BYTES));
+
+    match req.status {
+        GoalTaskStatus::NeedsInput => {
+            let q = question_opt.or_else(|| summary_opt.clone()).ok_or_else(|| {
+                FlockError::InvalidRequest(
+                    "question cannot be empty when reporting needs_input".to_string(),
+                )
+            })?;
+            if let Some((detail, updated_task, _)) = state.store.transition_task_and_release_lock(
+                &task.id,
+                &[GoalTaskStatus::Running],
+                GoalTaskStatus::NeedsInput,
+                summary_opt,
+                Some(q.clone()),
+                None,
+                false,
+                "needs_input",
+                &format!("Worker '{}' asked: {}", task.assignee_peer, truncate_utf8_head(&q, 240)),
+                now_unix_ms(),
+            )? {
+                emit_goal_attention(
+                    state,
+                    &detail,
+                    Some(&updated_task),
+                    "needs_input",
+                    &format!("Task [{}] \"{}\" needs input: {q}", updated_task.key, updated_task.title),
+                )
+                .await;
+                state.goal_notify.notify_one();
+                return Ok(detail);
+            }
+        }
+        GoalTaskStatus::Failed => {
+            let err_summary = summary_opt.unwrap_or_else(|| "Reported failed without summary".to_string());
+            if let Some((detail, updated_task, _)) = state.store.transition_task_and_release_lock(
+                &task.id,
+                &[GoalTaskStatus::Running],
+                GoalTaskStatus::Failed,
+                Some(err_summary.clone()),
+                None,
+                None,
+                true,
+                "failed",
+                &format!("Worker '{}' reported failed", task.assignee_peer),
+                now_unix_ms(),
+            )? {
+                emit_goal_attention(
+                    state,
+                    &detail,
+                    Some(&updated_task),
+                    "failed",
+                    &format!("Task [{}] \"{}\" failed: {err_summary}", updated_task.key, updated_task.title),
+                )
+                .await;
+                return Ok(detail);
+            }
+        }
+        GoalTaskStatus::Done => {
+            if let Some(ref cmd) = task.verify_cmd {
+                let verify = run_verify_cmd(
+                    &goal_detail.goal.canonical_workspace,
+                    cmd,
+                    DEFAULT_VERIFY_TIMEOUT_SECS,
+                )
+                .await;
+                let verify_note = format!(
+                    "verify_cmd `{}` => passed={} exit={:?} timed_out={}\n{}",
+                    cmd, verify.passed, verify.exit_code, verify.timed_out, verify.output_tail
+                );
+                let verify_tail = truncate_utf8_tail(&verify_note, MAX_VERIFY_OUTPUT_BYTES);
+                if verify.passed {
+                    if let Some((detail, updated_task, _)) = state.store.transition_task_and_release_lock(
+                        &task.id,
+                        &[GoalTaskStatus::Running],
+                        GoalTaskStatus::Done,
+                        summary_opt,
+                        None,
+                        Some(verify_tail),
+                        true,
+                        "verified",
+                        &format!("Task [{}] reported done and passed verify_cmd", task.key),
+                        now_unix_ms(),
+                    )? {
+                        after_task_done(state, &detail, &updated_task).await;
+                        return Ok(detail);
+                    }
+                } else if let Some((detail, updated_task, _)) = state.store.transition_task_and_release_lock(
+                    &task.id,
+                    &[GoalTaskStatus::Running],
+                    GoalTaskStatus::NeedsReview,
+                    summary_opt,
+                    None,
+                    Some(verify_tail.clone()),
+                    true,
+                    "needs_review",
+                    &format!("Task [{}] failed verify_cmd; moved to needs_review", task.key),
+                    now_unix_ms(),
+                )? {
+                    emit_goal_attention(
+                        state,
+                        &detail,
+                        Some(&updated_task),
+                        "needs_review",
+                        &format!(
+                            "Task [{}] \"{}\" verify_cmd failed:\n{}",
+                            updated_task.key, updated_task.title, verify_tail
+                        ),
+                    )
+                    .await;
+                    return Ok(detail);
+                }
+            } else if let Some((detail, updated_task, _)) = state.store.transition_task_and_release_lock(
+                &task.id,
+                &[GoalTaskStatus::Running],
+                GoalTaskStatus::Done,
+                summary_opt,
+                None,
+                None,
+                true,
+                "reported",
+                &format!("Task [{}] reported done by '{}'", task.key, task.assignee_peer),
+                now_unix_ms(),
+            )? {
+                after_task_done(state, &detail, &updated_task).await;
+                return Ok(detail);
+            }
+        }
+        _ => {}
+    }
+
+    state
+        .store
+        .get_goal_detail(&task.goal_id)?
+        .ok_or_else(|| FlockError::NotFound(format!("goal '{}' disappeared", task.goal_id)))
+}
+
+async fn after_task_done(state: &Arc<HubState>, detail: &GoalDetail, task: &GoalTask) {
+    state.broadcast_ui(WsUiEvent::GoalUpdated(detail.clone()));
+    if detail.goal.status == GoalStatus::Completed {
+        emit_goal_attention(
+            state,
+            detail,
+            Some(task),
+            "completed",
+            &format!("Goal \"{}\" completed ({} tasks done).", detail.goal.title, detail.tasks.len()),
+        )
+        .await;
+    } else {
+        let _ = insert_goal_room_message(
+            state,
+            &detail.goal.room_id,
+            format!(
+                "[flock-goal] Task [{}] \"{}\" done. Checking downstream tasks...",
+                task.key, task.title
+            ),
+            GOAL_SYSTEM_PEER,
+        );
+        state.hub_inbox.notify_room(&detail.goal.room_id).await;
+        state.goal_notify.notify_one();
+    }
+}
+
+pub async fn handle_task_turn_finished(
+    state: &Arc<HubState>,
+    task_id: &str,
+    trailing_output: &str,
+) {
+    let Ok(Some(task)) = state.store.get_goal_task(task_id) else {
+        return;
+    };
+    if task.status != GoalTaskStatus::Running {
+        return;
+    }
+    let Ok(Some(goal_detail)) = state.store.get_goal_detail(&task.goal_id) else {
+        return;
+    };
+    let trailing_trimmed = trailing_output.trim();
+    let snippet = (!trailing_trimmed.is_empty())
+        .then(|| truncate_utf8_tail(trailing_trimmed, MAX_VERIFY_OUTPUT_BYTES));
+
+    if let Some(ref cmd) = task.verify_cmd {
+        let verify = run_verify_cmd(
+            &goal_detail.goal.canonical_workspace,
+            cmd,
+            DEFAULT_VERIFY_TIMEOUT_SECS,
+        )
+        .await;
+        let verify_note = format!(
+            "Auto-verified after turn end (worker omitted flock_goal report):\nverify_cmd `{}` => passed={} exit={:?} timed_out={}\n{}",
+            cmd, verify.passed, verify.exit_code, verify.timed_out, verify.output_tail
+        );
+        let verify_tail = truncate_utf8_tail(&verify_note, MAX_VERIFY_OUTPUT_BYTES);
+        if verify.passed {
+            if let Ok(Some((detail, updated_task, _))) = state.store.transition_task_and_release_lock(
+                &task.id,
+                &[GoalTaskStatus::Running],
+                GoalTaskStatus::Done,
+                snippet.or_else(|| Some("Verified by verify_cmd after turn completion.".to_string())),
+                None,
+                Some(verify_tail),
+                true,
+                "verified",
+                &format!("Task [{}] passed verify_cmd on turn end fallback", task.key),
+                now_unix_ms(),
+            ) {
+                after_task_done(state, &detail, &updated_task).await;
+            }
+        } else if let Ok(Some((detail, updated_task, _))) = state.store.transition_task_and_release_lock(
+            &task.id,
+            &[GoalTaskStatus::Running],
+            GoalTaskStatus::NeedsReview,
+            snippet,
+            None,
+            Some(verify_tail.clone()),
+            true,
+            "needs_review",
+            &format!("Task [{}] turn ended without report and verify_cmd failed", task.key),
+            now_unix_ms(),
+        ) {
+            emit_goal_attention(
+                state,
+                &detail,
+                Some(&updated_task),
+                "needs_review",
+                &format!(
+                    "Task [{}] \"{}\" ended without flock_goal(report) and failed verify_cmd:\n{}",
+                    updated_task.key, updated_task.title, verify_tail
+                ),
+            )
+            .await;
+        }
+        return;
+    }
+
+    let summary_text = snippet.unwrap_or_else(|| {
+        "Worker turn completed without calling flock_goal(report); review output before approving."
+            .to_string()
+    });
+    if let Ok(Some((detail, updated_task, _))) = state.store.transition_task_and_release_lock(
+        &task.id,
+        &[GoalTaskStatus::Running],
+        GoalTaskStatus::NeedsReview,
+        Some(summary_text.clone()),
+        None,
+        None,
+        false,
+        "needs_review",
+        &format!("Task [{}] turn ended without flock_goal(report); awaiting approval", task.key),
+        now_unix_ms(),
+    ) {
+        emit_goal_attention(
+            state,
+            &detail,
+            Some(&updated_task),
+            "needs_review",
+            &format!(
+                "Task [{}] \"{}\" finished turn without flock_goal(report); review and approve to unlock downstream.",
+                updated_task.key, updated_task.title
+            ),
+        )
+        .await;
+    }
+}
+
+pub async fn on_session_turn_completed(
+    state: Arc<HubState>,
+    peer_id: &str,
+    session_id: &str,
+    room_id: Option<&str>,
+    content: &str,
+) {
+    let Ok(Some((_goal, task))) =
+        state
+            .store
+            .find_running_task_by_worker_session(peer_id, session_id, room_id)
+    else {
+        return;
+    };
+    handle_task_turn_finished(&state, &task.id, content).await;
+}
+
+pub async fn on_session_approval_blocked(
+    state: Arc<HubState>,
+    peer_id: &str,
+    session_id: &str,
+    room_id: Option<&str>,
+    reason: &str,
+) {
+    let Ok(Some((goal, task))) =
+        state
+            .store
+            .find_running_task_by_worker_session(peer_id, session_id, room_id)
+    else {
+        return;
+    };
+    let Ok(Some(detail)) = state.store.get_goal_detail(&goal.id) else {
+        return;
+    };
+    emit_goal_attention(
+        &state,
+        &detail,
+        Some(&task),
+        "needs_review",
+        &format!(
+            "Task [{}] \"{}\" is blocked waiting for host approval in {}: {}",
+            task.key, task.title, peer_id, reason
+        ),
+    )
+    .await;
+}
+
+fn resolve_goal_control_caller(
+    state: &HubState,
+    caller_peer: &str,
+    from_peer_override: Option<&str>,
+) -> Result<String> {
+    let trimmed_header = caller_peer.trim();
+    let caller_is_peer = !trimmed_header.is_empty() && !trimmed_header.eq_ignore_ascii_case("human");
+    let raw_caller = if caller_is_peer {
+        trimmed_header
+    } else {
+        from_peer_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("human")
+    };
+    if raw_caller.eq_ignore_ascii_case("human") {
+        Ok("human".to_string())
+    } else {
+        Ok(state
+            .store
+            .resolve_peer(raw_caller)?
+            .map(|p| p.id)
+            .unwrap_or_else(|| raw_caller.to_string()))
+    }
+}
+
+pub async fn handle_goal_control(
+    state: &Arc<HubState>,
+    caller_peer: &str,
+    goal_id: &str,
+    req: GoalControlRequest,
+) -> Result<GoalDetail> {
+    let goal_id = goal_id.trim();
+    let Some(existing) = state.store.get_goal_detail(goal_id)? else {
+        return Err(FlockError::NotFound(format!("unknown goal '{goal_id}'")));
+    };
+
+    let canonical_caller =
+        resolve_goal_control_caller(state, caller_peer, req.from_peer.as_deref())?;
+    if canonical_caller != "human" && canonical_caller != existing.goal.origin_peer {
+        return Err(FlockError::PermissionDenied(format!(
+            "only human or origin_peer '{}' may control goal '{}' (got '{}')",
+            existing.goal.origin_peer, goal_id, canonical_caller
+        )));
+    }
+
+    let action = req.action.trim().to_ascii_lowercase();
+    let now = now_unix_ms();
+
+    match action.as_str() {
+        "approve" => {
+            let task_id_opt = req
+                .task_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if task_id_opt.is_none()
+                && existing.goal.status == GoalStatus::PendingApproval
+                && canonical_caller != "human"
+            {
+                return Err(FlockError::PermissionDenied(
+                    "only human may approve pending_approval verification commands".to_string(),
+                ));
+            }
+            let detail = state
+                .store
+                .approve_goal_or_task(goal_id, task_id_opt, now)?;
+            state.broadcast_ui(WsUiEvent::GoalUpdated(detail.clone()));
+            if detail.goal.status == GoalStatus::Completed {
+                emit_goal_attention(
+                    state,
+                    &detail,
+                    None,
+                    "completed",
+                    &format!("Goal \"{}\" completed.", detail.goal.title),
+                )
+                .await;
+            } else {
+                let _ = insert_goal_room_message(
+                    state,
+                    &detail.goal.room_id,
+                    "[flock-goal] Approved; continuing execution.".to_string(),
+                    GOAL_SYSTEM_PEER,
+                );
+                state.hub_inbox.notify_room(&detail.goal.room_id).await;
+                state.goal_notify.notify_one();
+            }
+            Ok(detail)
+        }
+        "skip_verify" => {
+            let detail = state.store.approve_goal_without_verify(goal_id, now)?;
+            let _ = insert_goal_room_message(
+                state,
+                &detail.goal.room_id,
+                "[flock-goal] Verification commands skipped; continuing task execution without verify_cmd."
+                    .to_string(),
+                GOAL_SYSTEM_PEER,
+            );
+            state.hub_inbox.notify_room(&detail.goal.room_id).await;
+            state.broadcast_ui(WsUiEvent::GoalUpdated(detail.clone()));
+            state.goal_notify.notify_one();
+            Ok(detail)
+        }
+        "answer" => {
+            let task_id = req
+                .task_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| FlockError::InvalidRequest("answer requires task_id".to_string()))?;
+            let answer_text = req
+                .text
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| truncate_utf8_head(s, MAX_TEXT_FIELD_BYTES))
+                .ok_or_else(|| FlockError::InvalidRequest("answer requires non-empty text".to_string()))?;
+
+            // If the first turn called flock_goal(report, needs_input) over MCP while its CLI
+            // subprocess is still exiting, wait briefly so worker_session_id persists first.
+            let inflight_rx = state
+                .inflight_goal_tasks
+                .lock()
+                .ok()
+                .and_then(|map| map.get(task_id).cloned());
+            if let Some(mut rx) = inflight_rx {
+                let _ = tokio::time::timeout(Duration::from_secs(15), rx.wait_for(|done| *done)).await;
+            }
+
+            let (detail, claimed_task, claimed_now) =
+                state
+                    .store
+                    .answer_needs_input_task(goal_id, task_id, &answer_text, now)?;
+            state.broadcast_ui(WsUiEvent::GoalUpdated(detail.clone()));
+
+            if claimed_now {
+                let upstream: Vec<GoalTask> = detail
+                    .tasks
+                    .iter()
+                    .filter(|t| claimed_task.blocked_by.contains(&t.key))
+                    .cloned()
+                    .collect();
+                let goal_clone = detail.goal.clone();
+                let st = Arc::clone(state);
+                tokio::spawn(async move {
+                    dispatch_claimed_task(st, goal_clone, claimed_task, upstream).await;
+                });
+            } else {
+                state.goal_notify.notify_one();
+            }
+            Ok(detail)
+        }
+        "retry" => {
+            let task_id = req
+                .task_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| FlockError::InvalidRequest("retry requires task_id".to_string()))?;
+            let detail = state.store.retry_task(goal_id, task_id, now)?;
+            state.broadcast_ui(WsUiEvent::GoalUpdated(detail.clone()));
+            state.goal_notify.notify_one();
+            Ok(detail)
+        }
+        "pause" => {
+            let detail = state.store.set_goal_pause_state(goal_id, true, now)?;
+            state.broadcast_ui(WsUiEvent::GoalUpdated(detail.clone()));
+            Ok(detail)
+        }
+        "resume" => {
+            let detail = state.store.set_goal_pause_state(goal_id, false, now)?;
+            state.broadcast_ui(WsUiEvent::GoalUpdated(detail.clone()));
+            state.goal_notify.notify_one();
+            Ok(detail)
+        }
+        "cancel" => {
+            let (detail, _prev_running) =
+                state.store.cancel_goal(goal_id, req.text.as_deref(), now)?;
+            let _ = insert_goal_room_message(
+                state,
+                &detail.goal.room_id,
+                format!("[flock-goal] Goal \"{}\" cancelled.", detail.goal.title),
+                GOAL_SYSTEM_PEER,
+            );
+            state.hub_inbox.notify_room(&detail.goal.room_id).await;
+            state.broadcast_ui(WsUiEvent::GoalUpdated(detail.clone()));
+            Ok(detail)
+        }
+        other => Err(FlockError::InvalidRequest(format!(
+            "unsupported goal control action '{other}'; expected approve | skip_verify | answer | retry | pause | resume | cancel"
+        ))),
+    }
+}
+
+pub async fn handle_delete_goal(
+    state: &Arc<HubState>,
+    caller_peer: &str,
+    goal_id: &str,
+) -> Result<()> {
+    let goal_id = goal_id.trim();
+    let Some(existing) = state.store.get_goal_detail(goal_id)? else {
+        return Err(FlockError::NotFound(format!("unknown goal '{goal_id}'")));
+    };
+    let canonical_caller = resolve_goal_control_caller(state, caller_peer, None)?;
+    if canonical_caller != "human" && canonical_caller != existing.goal.origin_peer {
+        return Err(FlockError::PermissionDenied(format!(
+            "only human or origin_peer '{}' may delete goal '{}' (got '{}')",
+            existing.goal.origin_peer, goal_id, canonical_caller
+        )));
+    }
+    if state.store.delete_goal(goal_id)?.is_none() {
+        return Err(FlockError::NotFound(format!("unknown goal '{goal_id}'")));
+    }
+    state.broadcast_ui(WsUiEvent::GoalDeleted(GoalDeletedPayload {
+        id: goal_id.to_string(),
+    }));
+    Ok(())
+}
+
+pub async fn run_verify_cmd(
+    canonical_workspace: &str,
+    cmd: &str,
+    timeout_secs: u64,
+) -> VerifyOutcome {
+    let clamped_secs = timeout_secs.clamp(5, MAX_VERIFY_TIMEOUT_SECS);
+    let mut command = if cfg!(windows) {
+        let mut c = Command::new("cmd");
+        c.args(["/C", cmd]);
+        c
+    } else {
+        let mut c = Command::new("sh");
+        c.args(["-c", cmd]);
+        c
+    };
+    command
+        .current_dir(canonical_workspace)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let child = match command.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return VerifyOutcome {
+                passed: false,
+                exit_code: None,
+                timed_out: false,
+                output_tail: format!("failed to spawn verify_cmd: {e}"),
+            };
+        }
+    };
+
+    match tokio::time::timeout(Duration::from_secs(clamped_secs), child.wait_with_output()).await {
+        Ok(Ok(out)) => {
+            let mut combined = String::new();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if !stdout.is_empty() {
+                combined.push_str(&stdout);
+            }
+            if !stderr.is_empty() {
+                if !combined.is_empty() && !combined.ends_with('\n') {
+                    combined.push('\n');
+                }
+                combined.push_str(&stderr);
+            }
+            VerifyOutcome {
+                passed: out.status.success(),
+                exit_code: out.status.code(),
+                timed_out: false,
+                output_tail: truncate_utf8_tail(combined.trim(), MAX_VERIFY_OUTPUT_BYTES),
+            }
+        }
+        Ok(Err(e)) => VerifyOutcome {
+            passed: false,
+            exit_code: None,
+            timed_out: false,
+            output_tail: format!("verify_cmd wait failed: {e}"),
+        },
+        Err(_) => VerifyOutcome {
+            passed: false,
+            exit_code: None,
+            timed_out: true,
+            output_tail: format!("verify_cmd timed out after {clamped_secs}s"),
+        },
+    }
+}
+
+pub async fn emit_goal_attention(
+    state: &Arc<HubState>,
+    detail: &GoalDetail,
+    task: Option<&GoalTask>,
+    kind: &str,
+    message: &str,
+) {
+    let _ = insert_goal_room_message(
+        state,
+        &detail.goal.room_id,
+        format!("[flock-goal:{kind}] {message}"),
+        GOAL_SYSTEM_PEER,
+    );
+    state.hub_inbox.notify_room(&detail.goal.room_id).await;
+
+    let payload = GoalAttentionPayload {
+        goal_id: detail.goal.id.clone(),
+        goal_title: detail.goal.title.clone(),
+        room_id: detail.goal.room_id.clone(),
+        task_id: task.map(|t| t.id.clone()),
+        task_title: task.map(|t| t.title.clone()),
+        kind: kind.to_string(),
+        message: truncate_utf8_head(message, 1024),
+    };
+    state.broadcast_ui(WsUiEvent::GoalUpdated(detail.clone()));
+    state.broadcast_ui(WsUiEvent::GoalAttention(payload));
+
+    // Only inject back into origin_session for push_gui origins when callback_mode=inject AND session is Idle.
+    // push_cli (cc/codex/grok/codebuddy_cn/zcode) NEVER auto-injects/resumes interactive user sessions.
+    if detail.goal.callback_mode == GoalCallbackMode::Inject
+        && detail.goal.origin_peer != "human"
+        && let Some(ref origin_sid) = detail.goal.origin_session
+        && let Ok(Some(origin_profile)) = state.store.resolve_peer(&detail.goal.origin_peer)
+        && resolve_peer_inbound_mode(state, &origin_profile).await == InboundMode::PushGui
+    {
+        let is_idle = state
+            .store
+            .get_session(&origin_profile.id, origin_sid)
+            .ok()
+            .flatten()
+            .is_some_and(|s| s.run_state == RunState::Idle);
+        if is_idle {
+            let req = SendMessageRequest {
+                from_peer: Some("human".to_string()),
+                from_session: None,
+                room_id: Some(detail.goal.room_id.clone()),
+                room_title: None,
+                targets: vec![TargetRoute {
+                    peer_id: origin_profile.id,
+                    session_strategy: SessionStrategy::Existing {
+                        session_id: origin_sid.clone(),
+                    },
+                }],
+                content: format!(
+                    "[Goal Attention: {kind}] {} (goal_id={}, room_id={})\nUse `flock_goal(operation=\"get\", goal_id=\"{}\")` or `flock_goal(operation=\"control\", ...)` to respond.",
+                    truncate_utf8_head(message, 512),
+                    detail.goal.id,
+                    detail.goal.room_id,
+                    detail.goal.id
+                ),
+                reply_to: None,
+                attachments: None,
+            };
+            let _ = crate::queue::validate_and_enqueue(state, req).await;
+        }
+    }
+}

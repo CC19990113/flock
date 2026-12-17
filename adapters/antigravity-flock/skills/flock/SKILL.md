@@ -61,3 +61,9 @@ If you expect a reply back from the peer in this conversation:
 - Call `flock_room_history(room_id)` if you need fuller thread context before answering.
 - When answering a `@human` room message, reply via `flock_send` with `targets: [{"peer_id": "human"}]`, `room_id`, `reply_to`, `from_peer: "antigravity"`, and `from_session`.
 - Follow anti-echo etiquette: only call `flock_send` back when you have substantive results, data, or a concrete follow-up — never send empty acknowledgments.
+
+## Goal DAGs (`flock_goal`)
+
+- **Create**: `flock_goal(operation="create", title=..., description=..., workspace_path=..., tasks=[{key, title, instruction, assignee_peer, blocked_by?, lock_key?, verify_cmd?}])`. Goals submitted by peers with `verify_cmd` start in `pending_approval` until the human approves them in Flock Desktop/CLI.
+- **Worker reporting**: When executing a `[Flock Goal Task]`, always finish by calling `flock_goal(operation="report", task_id="<id>", status="done" | "needs_input" | "failed", summary="..." | question="...")` (never `control`).
+- **Control & inspect**: Origin/human uses `flock_goal(operation="get", ...)` and `flock_goal(operation="control", goal_id=..., action="approve" | "answer" | "retry" | "pause" | "resume" | "cancel", ...)`.

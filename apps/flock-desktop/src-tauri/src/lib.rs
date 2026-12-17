@@ -14,6 +14,8 @@ use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent, Wry};
 use tauri_plugin_notification::NotificationExt;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
+mod updater;
+
 fn flock_base_addr() -> String {
     std::env::var("FLOCK_ADDR")
         .ok()
@@ -2611,6 +2613,38 @@ fn handle_ws_event(app: &AppHandle, raw: &str, client: &reqwest::Client) {
             };
             notify_user(app, &title, reason);
         }
+        "goal_attention" => {
+            let kind = payload
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("attention");
+            let goal_title = payload
+                .get("goal_title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Goal");
+            let task_title = payload
+                .get("task_title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let msg = payload
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Goal requires your attention.");
+            let prefix = match kind {
+                "pending_approval" => "Goal Approval Required",
+                "needs_input" => "Goal Needs Input",
+                "needs_review" => "Goal Needs Review",
+                "failed" => "Goal Task Failed",
+                "completed" => "Goal Completed",
+                _ => "Goal Attention",
+            };
+            let title = if task_title.is_empty() {
+                format!("{prefix} — {goal_title}")
+            } else {
+                format!("{prefix} — {goal_title} · {task_title}")
+            };
+            notify_user(app, &title, msg);
+        }
         _ => {}
     }
 }
@@ -2672,7 +2706,10 @@ pub fn run() {
             hide_to_tray,
             open_in_harness,
             show_console,
-            sync_app_preferences
+            sync_app_preferences,
+            updater::check_app_update,
+            updater::download_and_install_update,
+            updater::open_external_url
         ])
         .setup(|app| {
             let status_item = MenuItem::with_id(

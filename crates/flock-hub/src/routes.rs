@@ -16,7 +16,8 @@ use flock_assets::{
     RollbackMcpRequest, RollbackSkillRequest,
 };
 use flock_core::{
-    ApplyResult, DeliveryRecord, DeliveryStatus, DoctorReport, FlockError, HarnessActionRequest,
+    ApplyResult, CreateGoalRequest, DeliveryRecord, DeliveryStatus, DoctorReport, FlockError,
+    GoalControlRequest, GoalDetail, GoalStatus, GoalTaskReportRequest, HarnessActionRequest,
     HarnessDetection, HealthResponse, MessageSearchHit, MessageWorkRecordResponse, PeerProfile,
     PeerStatusSummary, Room, RoomDeletedPayload, RunState, SendMessageRequest,
     SendMessageResponse, SessionFilter, SessionGraphSetupResponse, SessionGraphSourceDiscovery,
@@ -1126,4 +1127,134 @@ pub async fn assets_remove_source(
         return Err(FlockError::NotFound(format!("custom {kind} source `{id}` not found")).into());
     }
     Ok(Json(json!({ "deleted": true, "kind": kind, "id": id })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ListGoalsQuery {
+    #[serde(default)]
+    pub status: Option<String>,
+}
+
+fn caller_peer_from_headers(state: &HubState, headers: &HeaderMap) -> String {
+    if let Some(raw) = headers.get("x-flock-peer").and_then(|v| v.to_str().ok()) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            if trimmed.eq_ignore_ascii_case("human") {
+                return "human".to_string();
+            }
+            if let Ok(Some(p)) = state.store.resolve_peer(trimmed) {
+                return p.id;
+            }
+            return trimmed.to_string();
+        }
+    }
+    "human".to_string()
+}
+
+pub async fn list_goals(
+    Query(q): Query<ListGoalsQuery>,
+    State(state): State<Arc<HubState>>,
+) -> ApiResult<Vec<GoalDetail>> {
+    let filter = match q.status.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(GoalStatus::parse_str(raw).ok_or_else(|| {
+            FlockError::InvalidRequest(format!("invalid goal status filter '{raw}'"))
+        })?),
+        None => None,
+    };
+    let goals = state.store.list_goal_details(filter)?;
+    Ok(Json(goals))
+}
+
+pub async fn get_goal(
+    Path(id): Path<String>,
+    State(state): State<Arc<HubState>>,
+) -> ApiResult<GoalDetail> {
+    let detail = state
+        .store
+        .get_goal_detail(&id)?
+        .ok_or_else(|| FlockError::NotFound(format!("unknown goal '{id}'")))?;
+    Ok(Json(detail))
+}
+
+pub async fn create_goal(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Json(req): Json<CreateGoalRequest>,
+) -> ApiResult<GoalDetail> {
+    let caller = caller_peer_from_headers(&state, &headers);
+    let detail = crate::goal::validate_and_create_goal(&state, &caller, req).await?;
+    Ok(Json(detail))
+}
+
+pub async fn control_goal(
+    Path(id): Path<String>,
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Json(req): Json<GoalControlRequest>,
+) -> ApiResult<GoalDetail> {
+    let caller = caller_peer_from_headers(&state, &headers);
+    let detail = crate::goal::handle_goal_control(&state, &caller, &id, req).await?;
+    Ok(Json(detail))
+}
+
+pub async fn delete_goal(
+    Path(id): Path<String>,
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+) -> ApiResult<serde_json::Value> {
+    let caller = caller_peer_from_headers(&state, &headers);
+    crate::goal::handle_delete_goal(&state, &caller, &id).await?;
+    Ok(Json(serde_json::json!({ "deleted": true, "id": id })))
+}
+
+pub async fn report_goal_task(
+    Path(task_id): Path<String>,
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Json(req): Json<GoalTaskReportRequest>,
+) -> ApiResult<GoalDetail> {
+    let header_caller = caller_peer_from_headers(&state, &headers);
+    let caller = if header_caller != "human" {
+        header_caller
+    } else {
+        req.from_peer
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or(header_caller)
+    };
+    let detail = crate::goal::handle_task_report(&state, &caller, &task_id, req).await?;
+    Ok(Json(detail))
+}
+
+pub async fn report_goal_task_with_goal(
+    Path((goal_id, task_id)): Path<(String, String)>,
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Json(req): Json<GoalTaskReportRequest>,
+) -> ApiResult<GoalDetail> {
+    let task = state
+        .store
+        .get_goal_task(&task_id)?
+        .ok_or_else(|| FlockError::NotFound(format!("unknown goal task '{task_id}'")))?;
+    if task.goal_id != goal_id {
+        return Err(FlockError::InvalidRequest(format!(
+            "task '{task_id}' does not belong to goal '{goal_id}'"
+        ))
+        .into());
+    }
+    let header_caller = caller_peer_from_headers(&state, &headers);
+    let caller = if header_caller != "human" {
+        header_caller
+    } else {
+        req.from_peer
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or(header_caller)
+    };
+    let detail = crate::goal::handle_task_report(&state, &caller, &task_id, req).await?;
+    Ok(Json(detail))
 }

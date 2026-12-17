@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod error;
+pub mod goal;
 pub mod inbox;
 pub mod mcp;
 pub mod mcp_hub;
@@ -176,6 +177,36 @@ async fn antigravity_adapter_hook_bridge(
     let rebuilt = Request::from_parts(parts, Body::from(body_bytes));
     let resp = next.run(rebuilt).await;
 
+    if let Some(ref hook_req) = parsed_req {
+        let event = if !hook_req.event.trim().is_empty() {
+            hook_req.event.trim()
+        } else {
+            hook_req
+                .payload
+                .hook_event_name
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+        };
+        let is_stop = matches!(event, "Stop" | "stop");
+        let continuation_active = hook_req.payload.continuation_active.unwrap_or(false);
+        let conv_id = hook_req
+            .payload
+            .conversation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if is_stop && !continuation_active && staged_deliveries.is_empty() {
+            if let Some(cid) = conv_id {
+                let st = Arc::clone(&state);
+                tokio::spawn(async move {
+                    goal::on_session_turn_completed(st, "antigravity", &cid, None, "").await;
+                });
+            }
+        }
+    }
+
     if staged_deliveries.is_empty() {
         if resp.status().is_success() {
             state.broadcast_peer_update("antigravity").await;
@@ -333,6 +364,17 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             "/api/v1/assets/sources/{kind}/{id}",
             axum::routing::delete(routes::assets_remove_source),
         )
+        .route("/api/v1/goals", get(routes::list_goals).post(routes::create_goal))
+        .route("/api/v1/goals/{id}", get(routes::get_goal).delete(routes::delete_goal))
+        .route("/api/v1/goals/{id}/control", post(routes::control_goal))
+        .route(
+            "/api/v1/goals/{id}/tasks/{task_id}/report",
+            post(routes::report_goal_task_with_goal),
+        )
+        .route(
+            "/api/v1/goals/tasks/{task_id}/report",
+            post(routes::report_goal_task),
+        )
         .route("/ws/adapter/{peer_id}", get(ws::ws_adapter_handler))
         .route("/ws/ui", get(ws::ws_ui_handler))
         .with_state(Arc::clone(&state))
@@ -347,7 +389,23 @@ pub fn build_router(state: Arc<HubState>) -> Router {
 }
 
 pub async fn serve(listener: TcpListener, state: Arc<HubState>) -> std::io::Result<()> {
+    if let Ok(reconciled) = state.store.reconcile_running_tasks_on_boot(now_unix_ms()) {
+        for (detail, task) in reconciled {
+            goal::emit_goal_attention(
+                &state,
+                &detail,
+                Some(&task),
+                "needs_review",
+                &format!(
+                    "Task [{}] \"{}\" was interrupted by daemon restart; review and approve or retry.",
+                    task.key, task.title
+                ),
+            )
+            .await;
+        }
+    }
     spawn_queue_worker(Arc::clone(&state));
+    goal::spawn_goal_worker(Arc::clone(&state));
     let router = build_router(state);
     axum::serve(listener, router).await
 }

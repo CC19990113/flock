@@ -4,8 +4,9 @@ use crate::inbox::{
 use crate::queue::validate_and_enqueue;
 use crate::state::HubState;
 use flock_core::{
-    now_unix_secs, Attachment, RunState, SendMessageRequest, SessionFilter,
-    SessionRef, SessionStrategy, TargetRoute, WsUiEvent,
+    now_unix_secs, Attachment, CreateGoalRequest, GoalCallbackMode, GoalControlRequest,
+    GoalStatus, GoalTaskInput, GoalTaskReportRequest, GoalTaskStatus, RunState,
+    SendMessageRequest, SessionFilter, SessionRef, SessionStrategy, TargetRoute, WsUiEvent,
 };
 use flock_sessiongraph::{IndexRequest, SessionGraphError, SessionGraphQuery};
 use axum::http;
@@ -309,6 +310,84 @@ pub struct McpCallParams {
     /// Optional JSON object arguments matching the tool's inputSchema.
     #[serde(default)]
     pub arguments: Option<serde_json::Map<String, Value>>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GoalTaskInputParam {
+    /// Short unique key within the goal (e.g. "db", "api", "ui"), used in blocked_by.
+    pub key: String,
+    /// Concise task title.
+    pub title: String,
+    /// Detailed execution instruction for the assigned peer.
+    pub instruction: String,
+    /// Target peer ID or alias (e.g. "claude", "cc", "chatgpt", "dsh", "antigravity", "grok", "codebuddy_cn", "zcode").
+    pub assignee_peer: String,
+    /// Optional keys of upstream tasks in this goal that must finish (`done`) before dispatching this task.
+    #[serde(default)]
+    pub blocked_by: Vec<String>,
+    /// Optional resource lock key (defaults to canonical workspace_path; tasks with the same normalized lock_key run serially).
+    #[serde(default)]
+    pub lock_key: Option<String>,
+    /// Optional shell verification command run in workspace_path (goals submitted by peers with verify_cmd start in `pending_approval` until approved by human).
+    #[serde(default)]
+    pub verify_cmd: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GoalParams {
+    /// Operation: "create", "get" (omit goal_id/room_id to list), "report" (worker only), or "control" (origin/human only).
+    pub operation: String,
+    /// Goal title (required for "create").
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Goal description (required for "create").
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Optional overall acceptance criteria (for "create").
+    #[serde(default)]
+    pub acceptance: Option<String>,
+    /// Absolute workspace directory path (required for "create").
+    #[serde(default)]
+    pub workspace_path: Option<String>,
+    /// Optional calling session/conversation ID (recorded as origin_session on "create" or worker session on "report").
+    #[serde(default)]
+    pub from_session: Option<String>,
+    /// Optional callback mode ("notify" default, or "inject" for Idle push_gui origins; push_cli origins always use "notify").
+    #[serde(default)]
+    pub callback_mode: Option<String>,
+    /// Optional per-task lease timeout in seconds (default 900).
+    #[serde(default)]
+    pub lease_timeout_secs: Option<u64>,
+    /// Inline DAG tasks (required for "create").
+    #[serde(default)]
+    pub tasks: Option<Vec<GoalTaskInputParam>>,
+    /// Goal ID (for "get" or "control").
+    #[serde(default)]
+    pub goal_id: Option<String>,
+    /// Room ID filter (for "get").
+    #[serde(default)]
+    pub room_id: Option<String>,
+    /// Optional status filter when listing goals in "get".
+    #[serde(default)]
+    pub status_filter: Option<String>,
+    /// Control action (for "control"): "approve", "skip_verify", "answer", "retry", "pause", "resume", or "cancel".
+    #[serde(default)]
+    pub action: Option<String>,
+    /// Answer text (for control "answer") or cancellation reason (for "cancel").
+    #[serde(default)]
+    pub text: Option<String>,
+    /// Task ID (required for "report", control "answer"/"retry", and task-level "approve").
+    #[serde(default)]
+    pub task_id: Option<String>,
+    /// Worker report status (for "report"): "done", "needs_input", or "failed".
+    #[serde(default)]
+    pub status: Option<String>,
+    /// Concise delivery summary (for "report").
+    #[serde(default)]
+    pub summary: Option<String>,
+    /// Clarification question (for "report" with status="needs_input").
+    #[serde(default)]
+    pub question: Option<String>,
 }
 
 #[tool_router]
@@ -733,11 +812,240 @@ impl FlockMcpServer {
             .map_err(map_flock_err)?;
         json_result(res)
     }
+
+    #[tool(description = "Manage multi-peer Goal DAGs: operation='create' (submit flat DAG of tasks with blocked_by, optional lock_key & verify_cmd), 'get' (inspect a goal by goal_id/room_id or list compact status), 'report' (assigned worker reports done/needs_input/failed), or 'control' (origin/human runs approve/answer/retry/pause/resume/cancel).")]
+    pub async fn flock_goal(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<GoalParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let caller_peer = caller_peer_from_ctx(&self.state, &ctx).unwrap_or_else(|| "human".to_string());
+        let op = params.operation.trim().to_ascii_lowercase();
+
+        match op.as_str() {
+            "create" => {
+                let title = params
+                    .title
+                    .ok_or_else(|| ErrorData::invalid_params("create requires title", None))?;
+                let description = params
+                    .description
+                    .ok_or_else(|| ErrorData::invalid_params("create requires description", None))?;
+                let workspace_path = params
+                    .workspace_path
+                    .ok_or_else(|| ErrorData::invalid_params("create requires workspace_path", None))?;
+                let raw_tasks = params
+                    .tasks
+                    .ok_or_else(|| ErrorData::invalid_params("create requires tasks array", None))?;
+                let callback_mode = match params
+                    .callback_mode
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    None => None,
+                    Some(raw) => Some(GoalCallbackMode::parse_str(raw).ok_or_else(|| {
+                        ErrorData::invalid_params(
+                            format!("invalid callback_mode '{raw}'; expected 'notify' or 'inject'"),
+                            None,
+                        )
+                    })?),
+                };
+                let tasks = raw_tasks
+                    .into_iter()
+                    .map(|t| GoalTaskInput {
+                        key: t.key,
+                        title: t.title,
+                        instruction: t.instruction,
+                        assignee_peer: t.assignee_peer,
+                        blocked_by: t.blocked_by,
+                        lock_key: t.lock_key,
+                        verify_cmd: t.verify_cmd,
+                    })
+                    .collect();
+
+                let req = CreateGoalRequest {
+                    title,
+                    description,
+                    acceptance: params.acceptance,
+                    workspace_path,
+                    from_peer: Some(caller_peer.clone()),
+                    from_session: params.from_session,
+                    callback_mode,
+                    lease_timeout_secs: params.lease_timeout_secs,
+                    tasks,
+                };
+                let detail = crate::goal::validate_and_create_goal(&self.state, &caller_peer, req)
+                    .await
+                    .map_err(map_flock_err)?;
+                json_result(serde_json::to_value(detail).unwrap_or(Value::Null))
+            }
+            "get" | "list" => {
+                if let Some(gid) = params
+                    .goal_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let detail = self
+                        .state
+                        .store
+                        .get_goal_detail(gid)
+                        .map_err(map_flock_err)?
+                        .ok_or_else(|| {
+                            ErrorData::invalid_params(format!("unknown goal '{gid}'"), None)
+                        })?;
+                    return json_result(serde_json::to_value(detail).unwrap_or(Value::Null));
+                }
+                if let Some(rid) = params
+                    .room_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let detail = self
+                        .state
+                        .store
+                        .get_goal_by_room(rid)
+                        .map_err(map_flock_err)?
+                        .ok_or_else(|| {
+                            ErrorData::invalid_params(
+                                format!("no goal associated with room '{rid}'"),
+                                None,
+                            )
+                        })?;
+                    return json_result(serde_json::to_value(detail).unwrap_or(Value::Null));
+                }
+                let filter = match params
+                    .status_filter
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(raw) => Some(GoalStatus::parse_str(raw).ok_or_else(|| {
+                        ErrorData::invalid_params(format!("invalid status_filter '{raw}'"), None)
+                    })?),
+                    None => None,
+                };
+                let details = self
+                    .state
+                    .store
+                    .list_goal_details(filter)
+                    .map_err(map_flock_err)?;
+                let compact: Vec<Value> = details
+                    .into_iter()
+                    .map(|d| {
+                        let done_count = d
+                            .tasks
+                            .iter()
+                            .filter(|t| t.status == GoalTaskStatus::Done)
+                            .count();
+                        let attention: Vec<Value> = d
+                            .tasks
+                            .iter()
+                            .filter(|t| {
+                                matches!(
+                                    t.status,
+                                    GoalTaskStatus::NeedsInput
+                                        | GoalTaskStatus::NeedsReview
+                                        | GoalTaskStatus::Failed
+                                )
+                            })
+                            .map(|t| {
+                                json!({
+                                    "task_id": t.id,
+                                    "key": t.key,
+                                    "title": t.title,
+                                    "status": t.status,
+                                    "assignee_peer": t.assignee_peer,
+                                    "question": t.question,
+                                })
+                            })
+                            .collect();
+                        json!({
+                            "goal_id": d.goal.id,
+                            "title": d.goal.title,
+                            "status": d.goal.status,
+                            "room_id": d.goal.room_id,
+                            "origin_peer": d.goal.origin_peer,
+                            "workspace_path": d.goal.workspace_path,
+                            "done_tasks": done_count,
+                            "total_tasks": d.tasks.len(),
+                            "attention_tasks": attention,
+                            "updated_at": d.goal.updated_at,
+                        })
+                    })
+                    .collect();
+                json_result(json!({ "goals": compact }))
+            }
+            "report" => {
+                let task_id = params
+                    .task_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| ErrorData::invalid_params("report requires task_id", None))?;
+                let raw_status = params
+                    .status
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| ErrorData::invalid_params("report requires status", None))?;
+                let status = GoalTaskStatus::parse_str(raw_status).ok_or_else(|| {
+                    ErrorData::invalid_params(
+                        format!("invalid report status '{raw_status}'; expected done, needs_input, or failed"),
+                        None,
+                    )
+                })?;
+                let req = GoalTaskReportRequest {
+                    status,
+                    summary: params.summary,
+                    question: params.question,
+                    session_id: params.from_session,
+                    from_peer: Some(caller_peer.clone()),
+                };
+                let detail =
+                    crate::goal::handle_task_report(&self.state, &caller_peer, task_id, req)
+                        .await
+                        .map_err(map_flock_err)?;
+                json_result(serde_json::to_value(detail).unwrap_or(Value::Null))
+            }
+            "control" => {
+                let goal_id = params
+                    .goal_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| ErrorData::invalid_params("control requires goal_id", None))?;
+                let action = params
+                    .action
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| ErrorData::invalid_params("control requires action", None))?
+                    .to_string();
+                let req = GoalControlRequest {
+                    action,
+                    task_id: params.task_id,
+                    text: params.text,
+                    from_peer: Some(caller_peer.clone()),
+                };
+                let detail =
+                    crate::goal::handle_goal_control(&self.state, &caller_peer, goal_id, req)
+                        .await
+                        .map_err(map_flock_err)?;
+                json_result(serde_json::to_value(detail).unwrap_or(Value::Null))
+            }
+            other => Err(ErrorData::invalid_params(
+                format!("unsupported flock_goal operation '{other}'; expected create, get, report, or control"),
+                None,
+            )),
+        }
+    }
 }
 
 #[tool_handler(
     name = "flock",
-    instructions = "Flock multi-harness communication hub & unified MCP gateway. Use flock_roster (check inbound_mode: push_gui | push_cli | pull_inbox), flock_list_sessions, flock_send, flock_wait_inbox (supports Antigravity session_id or any peer via room_id + after_message_id), flock_room_history, flock_report_status, and flock_sessiongraph for multi-agent collaboration, and flock_mcp_list / flock_mcp_schema / flock_mcp_call to discover and call managed MCP tools."
+    instructions = "Flock multi-harness communication hub & unified MCP gateway. Use flock_roster (check inbound_mode: push_gui | push_cli | pull_inbox), flock_list_sessions, flock_send, flock_wait_inbox (supports Antigravity session_id or any peer via room_id + after_message_id), flock_room_history, flock_report_status, flock_sessiongraph, and flock_goal (create/get/report/control Goal DAGs) for multi-agent collaboration, and flock_mcp_list / flock_mcp_schema / flock_mcp_call to discover and call managed MCP tools."
 )]
 impl rmcp::ServerHandler for FlockMcpServer {}
 

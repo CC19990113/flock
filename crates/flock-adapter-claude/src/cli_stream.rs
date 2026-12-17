@@ -26,7 +26,7 @@ pub const DEFAULT_CLAUDE_CLI_TIMEOUT: Duration = Duration::from_secs(300);
 /// Zero-Interference Invariant: strictly grants Flock's own 10 communication/gateway/discovery
 /// tools (`mcp__flock__*`) plus read-only built-ins (`Read,Glob,Grep`), and never alters
 /// model, provider, preset, permission-mode, or workspace edit/bash permissions.
-pub const CLAUDE_FLOCK_MCP_ALLOWED_TOOLS: &str = "mcp__flock__flock_roster,mcp__flock__flock_list_sessions,mcp__flock__flock_sessiongraph,mcp__flock__flock_send,mcp__flock__flock_wait_inbox,mcp__flock__flock_room_history,mcp__flock__flock_report_status,mcp__flock__flock_mcp_list,mcp__flock__flock_mcp_schema,mcp__flock__flock_mcp_call";
+pub const CLAUDE_FLOCK_MCP_ALLOWED_TOOLS: &str = "mcp__flock__flock_roster,mcp__flock__flock_list_sessions,mcp__flock__flock_sessiongraph,mcp__flock__flock_send,mcp__flock__flock_wait_inbox,mcp__flock__flock_room_history,mcp__flock__flock_report_status,mcp__flock__flock_mcp_list,mcp__flock__flock_mcp_schema,mcp__flock__flock_mcp_call,mcp__flock__flock_goal";
 
 /// Safe read-only built-in tools additionally allowed in headless Claude Code runs.
 pub const CLAUDE_READONLY_BUILTIN_TOOLS: &str = "Read,Glob,Grep";

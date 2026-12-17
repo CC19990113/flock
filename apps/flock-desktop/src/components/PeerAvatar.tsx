@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { User } from "lucide-react";
+import { Target, User } from "lucide-react";
 import { getHarnessMeta } from "../harnesses";
 import type { HarnessKind } from "../types";
 
@@ -61,6 +61,19 @@ export const PeerAvatar: React.FC<PeerAvatarProps> = ({
         aria-hidden="true"
       >
         <User size={Math.max(11, Math.round(size * 0.56))} />
+      </span>
+    );
+  }
+
+  if (peerId === "flock-goal") {
+    return (
+      <span
+        className="peer-avatar tone-accent"
+        style={{ width: size, height: size }}
+        title="Flock Goal"
+        aria-hidden="true"
+      >
+        <Target size={Math.max(11, Math.round(size * 0.56))} />
       </span>
     );
   }

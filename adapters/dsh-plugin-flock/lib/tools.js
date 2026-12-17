@@ -11,6 +11,7 @@
  * - `flock_mcp_list`
  * - `flock_mcp_schema`
  * - `flock_mcp_call`
+ * - `flock_goal`
  *
  * @module dsh-plugin-flock/tools
  */
@@ -719,6 +720,171 @@ export function createFlockToolDefinitions(options = {}) {
             return await postMcpGateway('/api/v1/mcp/tools/call', { server, tool, arguments: toolArgs }, exec.signal);
         },
     };
+    const goalTool = {
+        name: 'flock_goal',
+        description: 'Manage multi-peer Goal DAGs: operation="create" (submit flat DAG of tasks with blocked_by, optional lock_key & verify_cmd), "get" (inspect a goal by goal_id/room_id or list compact status), "report" (assigned worker reports done/needs_input/failed), or "control" (origin/human runs approve/answer/retry/pause/resume/cancel).',
+        parameters: {
+            type: 'object',
+            properties: {
+                operation: {
+                    type: 'string',
+                    enum: ['create', 'get', 'list', 'report', 'control'],
+                    description: 'Goal operation: create, get (or list), report, or control.',
+                },
+                title: { type: 'string', description: 'Goal title (for create).' },
+                description: { type: 'string', description: 'Goal description (for create).' },
+                acceptance: { type: 'string', description: 'Optional overall acceptance criteria (for create).' },
+                workspace_path: { type: 'string', description: 'Absolute workspace directory path (for create).' },
+                callback_mode: {
+                    type: 'string',
+                    enum: ['notify', 'inject'],
+                    description: 'Optional callback mode for push_gui origin (default notify).',
+                },
+                lease_timeout_secs: { type: 'number', description: 'Optional lease timeout in seconds (default 900).' },
+                tasks: {
+                    type: 'array',
+                    description: 'Inline DAG tasks array (for create).',
+                    items: { type: 'object', additionalProperties: true },
+                },
+                goal_id: { type: 'string', description: 'Goal ID (for get or control).' },
+                room_id: { type: 'string', description: 'Room ID filter (for get).' },
+                status_filter: { type: 'string', description: 'Optional goal status filter (for list/get).' },
+                action: {
+                    type: 'string',
+                    enum: ['approve', 'answer', 'retry', 'pause', 'resume', 'cancel'],
+                    description: 'Control action (for control).',
+                },
+                text: { type: 'string', description: 'Answer text or cancellation reason (for control).' },
+                task_id: { type: 'string', description: 'Task ID (for report, control answer/retry, or task approve).' },
+                status: {
+                    type: 'string',
+                    enum: ['done', 'needs_input', 'failed'],
+                    description: 'Worker report status (for report).',
+                },
+                summary: { type: 'string', description: 'Concise delivery summary (for report).' },
+                question: { type: 'string', description: 'Clarification question (for report needs_input).' },
+            },
+            required: ['operation'],
+            additionalProperties: false,
+        },
+        output: {
+            schema: {
+                type: 'object',
+                additionalProperties: true,
+            },
+            render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+        },
+        execute: async (args, exec) => {
+            const op = readRequiredString(args.operation, 'operation').toLowerCase();
+            const fromSession = sessionIdOf(exec.agent);
+            const peerHeaders = {
+                'content-type': 'application/json',
+                'x-flock-peer': peerId,
+            };
+            if (op === 'create') {
+                const title = readRequiredString(args.title, 'title');
+                const description = readRequiredString(args.description, 'description');
+                const workspacePath = readRequiredString(args.workspace_path, 'workspace_path');
+                if (!Array.isArray(args.tasks) || args.tasks.length === 0) {
+                    throw new Error('tasks must be a non-empty array');
+                }
+                const payload = {
+                    title,
+                    description,
+                    workspace_path: workspacePath,
+                    from_peer: peerId,
+                    ...(fromSession !== undefined ? { from_session: fromSession } : {}),
+                    ...(readOptionalTrimmedString(args.acceptance) !== undefined
+                        ? { acceptance: readOptionalTrimmedString(args.acceptance) }
+                        : {}),
+                    ...(readOptionalTrimmedString(args.callback_mode) !== undefined
+                        ? { callback_mode: readOptionalTrimmedString(args.callback_mode) }
+                        : {}),
+                    ...(typeof args.lease_timeout_secs === 'number'
+                        ? { lease_timeout_secs: Math.floor(args.lease_timeout_secs) }
+                        : {}),
+                    tasks: args.tasks,
+                };
+                return await fetchJson(`${httpUrl}/api/v1/goals`, {
+                    method: 'POST',
+                    headers: peerHeaders,
+                    body: JSON.stringify(payload),
+                    signal: exec.signal,
+                });
+            }
+            if (op === 'get' || op === 'list') {
+                const goalId = readOptionalTrimmedString(args.goal_id);
+                if (goalId !== undefined) {
+                    return await fetchJson(`${httpUrl}/api/v1/goals/${encodeURIComponent(goalId)}`, {
+                        method: 'GET',
+                        headers: { 'x-flock-peer': peerId },
+                        signal: exec.signal,
+                    });
+                }
+                const statusFilter = readOptionalTrimmedString(args.status_filter);
+                const roomId = readOptionalTrimmedString(args.room_id);
+                const qs = new URLSearchParams();
+                if (statusFilter !== undefined)
+                    qs.set('status', statusFilter);
+                const url = `${httpUrl}/api/v1/goals${qs.size > 0 ? `?${qs.toString()}` : ''}`;
+                const list = (await fetchJson(url, {
+                    method: 'GET',
+                    headers: { 'x-flock-peer': peerId },
+                    signal: exec.signal,
+                }));
+                if (roomId !== undefined && Array.isArray(list)) {
+                    const matched = list.find((d) => d.goal?.room_id === roomId);
+                    if (!matched) {
+                        throw new Error(`no goal associated with room '${roomId}'`);
+                    }
+                    return matched;
+                }
+                return { goals: Array.isArray(list) ? list : [] };
+            }
+            if (op === 'report') {
+                const taskId = readRequiredString(args.task_id, 'task_id');
+                const status = readRequiredString(args.status, 'status');
+                const payload = {
+                    status,
+                    from_peer: peerId,
+                    ...(fromSession !== undefined ? { session_id: fromSession } : {}),
+                    ...(readOptionalTrimmedString(args.summary) !== undefined
+                        ? { summary: readOptionalTrimmedString(args.summary) }
+                        : {}),
+                    ...(readOptionalTrimmedString(args.question) !== undefined
+                        ? { question: readOptionalTrimmedString(args.question) }
+                        : {}),
+                };
+                return await fetchJson(`${httpUrl}/api/v1/goals/tasks/${encodeURIComponent(taskId)}/report`, {
+                    method: 'POST',
+                    headers: peerHeaders,
+                    body: JSON.stringify(payload),
+                    signal: exec.signal,
+                });
+            }
+            if (op === 'control') {
+                const goalId = readRequiredString(args.goal_id, 'goal_id');
+                const action = readRequiredString(args.action, 'action');
+                const payload = {
+                    action,
+                    from_peer: peerId,
+                    ...(readOptionalTrimmedString(args.task_id) !== undefined
+                        ? { task_id: readOptionalTrimmedString(args.task_id) }
+                        : {}),
+                    ...(readOptionalTrimmedString(args.text) !== undefined
+                        ? { text: readOptionalTrimmedString(args.text) }
+                        : {}),
+                };
+                return await fetchJson(`${httpUrl}/api/v1/goals/${encodeURIComponent(goalId)}/control`, {
+                    method: 'POST',
+                    headers: peerHeaders,
+                    body: JSON.stringify(payload),
+                    signal: exec.signal,
+                });
+            }
+            throw new Error(`unsupported flock_goal operation '${op}'`);
+        },
+    };
     return [
         rosterTool,
         listSessionsTool,
@@ -729,6 +895,7 @@ export function createFlockToolDefinitions(options = {}) {
         mcpListTool,
         mcpSchemaTool,
         mcpCallTool,
+        goalTool,
     ];
 }
 export function registerFlockTools(tools, options = {}) {

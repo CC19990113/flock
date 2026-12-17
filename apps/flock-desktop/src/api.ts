@@ -5,9 +5,13 @@ import type {
   ApplyResult,
   AssetMutationResult,
   ChatMessage,
+  CreateGoalRequest,
   DeliveryRecord,
   DoctorReport,
   ExternalSourceInfo,
+  GoalControlRequest,
+  GoalDetail,
+  GoalStatus,
   HarnessDetection,
   HarnessTarget,
   HealthResponse,
@@ -409,6 +413,27 @@ export const api = {
       `/api/v1/assets/sources/${encodeURIComponent(kind)}/${encodeURIComponent(id)}`,
       { method: "DELETE" }
     ),
+
+  listGoals: (status?: GoalStatus) => {
+    const qs = status ? `?status=${encodeURIComponent(status)}` : "";
+    return request<GoalDetail[]>(`/api/v1/goals${qs}`);
+  },
+  getGoal: (id: string) =>
+    request<GoalDetail>(`/api/v1/goals/${encodeURIComponent(id)}`),
+  createGoal: (body: CreateGoalRequest) =>
+    request<GoalDetail>("/api/v1/goals", {
+      method: "POST",
+      body: JSON.stringify({ from_peer: "human", ...body }),
+    }),
+  controlGoal: (id: string, body: GoalControlRequest) =>
+    request<GoalDetail>(`/api/v1/goals/${encodeURIComponent(id)}/control`, {
+      method: "POST",
+      body: JSON.stringify({ from_peer: "human", ...body }),
+    }),
+  deleteGoal: (id: string) =>
+    request<{ deleted: boolean; id: string }>(`/api/v1/goals/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
 };
 
 export function formatTimestamp(ts: number, locale?: string): string {

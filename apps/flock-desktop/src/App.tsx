@@ -21,6 +21,7 @@ import {
   Settings,
   ShieldAlert,
   Sparkles,
+  Target,
   Users,
   WifiOff,
 } from "lucide-react";
@@ -38,6 +39,7 @@ import { usePreferences } from "./PreferencesContext";
 import { fmt } from "./i18n";
 import { getHarnessLabel, getHarnessMeta } from "./harnesses";
 import { HarnessesView } from "./components/HarnessesView";
+import { GoalsView } from "./components/GoalsView";
 import { McpHubView } from "./components/McpHubView";
 import { RoomsView } from "./components/RoomsView";
 import { RosterView } from "./components/RosterView";
@@ -50,6 +52,8 @@ import type {
   ApprovalBlockedPayload,
   ChatMessage,
   DeliveryRecord,
+  GoalControlRequest,
+  GoalDetail,
   HarnessDetection,
   HarnessKind,
   HealthResponse,
@@ -61,6 +65,8 @@ import type {
   SessionGraphSetupResponse,
   SessionRef,
   StreamDeltaPayload,
+  UpdateCheckResult,
+  UpdateProgressPayload,
   UpdateRoomRequest,
   WorkRecordStep,
   WsUiEvent,
@@ -192,6 +198,7 @@ function mergeStreamDelta(
 
 type NavTab =
   | "rooms"
+  | "goals"
   | "sessiongraph"
   | "roster"
   | "harnesses"
@@ -201,6 +208,7 @@ type NavTab =
 
 const TAB_ORDER: NavTab[] = [
   "rooms",
+  "goals",
   "sessiongraph",
   "roster",
   "harnesses",
@@ -213,6 +221,8 @@ const SIDEBAR_COLLAPSED_KEY = "flock.desktop.sidebarCollapsed.v1";
 
 export const App: React.FC = () => {
   const { t, resolvedTheme } = usePreferences();
+  const tRef = useRef(t);
+  tRef.current = t;
   const [activeTab, setActiveTab] = useState<NavTab>("rooms");
   const [tabDirection, setTabDirection] = useState<"down" | "up">("down");
   const navRailRef = useRef<HTMLDivElement | null>(null);
@@ -243,6 +253,8 @@ export const App: React.FC = () => {
   const [selectedRoomId, setSelectedRoomId] = useState<string>("");
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [deliveries, setDeliveries] = useState<DeliveryRecord[]>([]);
+  const [goals, setGoals] = useState<GoalDetail[]>([]);
+  const [selectedGoalId, setSelectedGoalId] = useState<string>("");
   const [liveStreams, setLiveStreams] = useState<Record<string, LiveStreamState>>({});
   const [recentWorkRecords, setRecentWorkRecords] = useState<Record<string, WorkRecordStep[]>>({});
   const [approvalAlerts, setApprovalAlerts] = useState<ApprovalBlockedPayload[]>([]);
@@ -257,6 +269,10 @@ export const App: React.FC = () => {
   const [sgProgress, setSgProgress] = useState<SessionGraphProgressPayload | null>(null);
   const [wizardOpen, setWizardOpen] = useState(false);
   const [wizardDismissed, setWizardDismissed] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgressPayload | null>(null);
   const [peerAvatars, setPeerAvatars] = useState<Record<string, string>>({});
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
     if (typeof window === "undefined") return false;
@@ -515,11 +531,12 @@ export const App: React.FC = () => {
 
   const refreshAll = useCallback(async () => {
     try {
-      const [h, st, rms, delivs] = await Promise.all([
+      const [h, st, rms, delivs, gls] = await Promise.all([
         api.healthz(),
         api.status(),
         api.listRooms(),
         api.listDeliveries(),
+        api.listGoals().catch(() => [] as GoalDetail[]),
       ]);
       setHealth(h);
       setPaused(st.paused);
@@ -527,6 +544,7 @@ export const App: React.FC = () => {
       setPeers(st.peers);
       setRooms(rms);
       setDeliveries(delivs);
+      setGoals(gls);
       setOnline(true);
       setReconnecting(false);
 
@@ -616,6 +634,9 @@ export const App: React.FC = () => {
               setSessions(snap.sessions);
               setRooms(snap.rooms);
               setDeliveries(snap.deliveries);
+              if (snap.goals) {
+                setGoals(snap.goals);
+              }
               if (snap.rooms.length === 0) {
                 if (selectedRoomRef.current !== "") {
                   setSelectedRoomId("");
@@ -818,6 +839,44 @@ export const App: React.FC = () => {
               }
               break;
             }
+            case "goal_updated": {
+              const detail = parsed.payload;
+              setGoals((prev) => {
+                const idx = prev.findIndex((g) => g.goal.id === detail.goal.id);
+                if (idx === -1) return [detail, ...prev];
+                const next = [...prev];
+                next[idx] = detail;
+                return next;
+              });
+              break;
+            }
+            case "goal_deleted": {
+              const deletedId = parsed.payload.id;
+              setGoals((prev) => prev.filter((g) => g.goal.id !== deletedId));
+              setSelectedGoalId((prev) => (prev === deletedId ? "" : prev));
+              break;
+            }
+            case "goal_attention": {
+              const attn = parsed.payload;
+              const toastFn =
+                attn.kind === "failed"
+                  ? toast.error
+                  : attn.kind === "completed"
+                    ? toast.success
+                    : toast.info;
+              toastFn(`${attn.goal_title}${attn.task_title ? ` · ${attn.task_title}` : ""}`, {
+                description: attn.message,
+                duration: 8000,
+                action: {
+                  label: tRef.current.goals.toastAction,
+                  onClick: () => {
+                    setSelectedGoalId(attn.goal_id);
+                    setActiveTab("goals");
+                  },
+                },
+              });
+              break;
+            }
           }
         } catch {
           // Ignore malformed frame
@@ -862,6 +921,111 @@ export const App: React.FC = () => {
       ws?.close();
     };
   }, [refreshAll]);
+
+  const handleCheckUpdate = useCallback(async (silent = false) => {
+    if (!isTauriEnv()) return;
+    setCheckingUpdate(true);
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      const res = await invoke<UpdateCheckResult>("check_app_update");
+      setUpdateInfo(res);
+      if (!silent) {
+        if (res.hasUpdate) {
+          toast.info(fmt(tRef.current.settings.update.availableToast, { version: res.latestVersion }));
+        } else {
+          toast.success(fmt(tRef.current.settings.update.upToDateToast, { version: res.currentVersion }));
+        }
+      }
+    } catch (err) {
+      if (!silent) {
+        toast.error(
+          fmt(tRef.current.settings.update.checkFailedToast, {
+            err: err instanceof Error ? err.message : String(err),
+          })
+        );
+      }
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }, []);
+
+  const handleInstallUpdate = useCallback(async () => {
+    if (!isTauriEnv() || !updateInfo?.downloadUrl || !updateInfo?.assetName) return;
+    setInstallingUpdate(true);
+    setUpdateProgress({
+      stage: "downloading",
+      downloadedBytes: 0,
+      totalBytes: updateInfo.assetSize ?? null,
+      percent: 0,
+      message: "Preparing download...",
+    });
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      const res = await invoke<{ action: string; message: string }>("download_and_install_update", {
+        downloadUrl: updateInfo.downloadUrl,
+        assetName: updateInfo.assetName,
+        sha256Url: updateInfo.sha256Url ?? null,
+      });
+      toast.success(res.message);
+      if (res.action !== "restarting") {
+        setInstallingUpdate(false);
+      }
+    } catch (err) {
+      setInstallingUpdate(false);
+      setUpdateProgress(null);
+      toast.error(
+        fmt(tRef.current.settings.update.installFailedToast, {
+          err: err instanceof Error ? err.message : String(err),
+        })
+      );
+    }
+  }, [updateInfo]);
+
+  const handleOpenExternalUrl = useCallback(async (url: string) => {
+    if (!url) return;
+    if (isTauriEnv()) {
+      try {
+        const { invoke } = await import("@tauri-apps/api/core");
+        await invoke("open_external_url", { url });
+        return;
+      } catch {
+        // fallback below
+      }
+    }
+    window.open(url, "_blank", "noopener,noreferrer");
+  }, []);
+
+  useEffect(() => {
+    if (!isTauriEnv()) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+
+    void import("@tauri-apps/api/event").then(({ listen }) =>
+      listen<UpdateProgressPayload>("app-update-progress", (event) => {
+        if (!disposed) {
+          setUpdateProgress(event.payload);
+        }
+      }).then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+    );
+
+    const startupTimer = window.setTimeout(() => {
+      if (!disposed) {
+        void handleCheckUpdate(true);
+      }
+    }, 3000);
+
+    return () => {
+      disposed = true;
+      window.clearTimeout(startupTimer);
+      if (unlisten) unlisten();
+    };
+  }, [handleCheckUpdate]);
 
   // Refresh harness detection once when daemon comes online (instead of every 10s poll)
   useEffect(() => {
@@ -1013,6 +1177,46 @@ export const App: React.FC = () => {
     [rooms]
   );
 
+  const goalsAttentionCount = useMemo(() => {
+    let count = 0;
+    for (const d of goals) {
+      if (d.goal.status === "pending_approval") count += 1;
+      for (const tk of d.tasks) {
+        if (
+          tk.status === "needs_input" ||
+          tk.status === "needs_review" ||
+          tk.status === "failed"
+        ) {
+          count += 1;
+        }
+      }
+    }
+    return count;
+  }, [goals]);
+
+  const currentRoomGoal = useMemo(() => {
+    const rm = rooms.find((r) => r.id === selectedRoomId);
+    if (!rm?.goal_id) return null;
+    return goals.find((g) => g.goal.id === rm.goal_id) ?? null;
+  }, [rooms, selectedRoomId, goals]);
+
+  const handleControlGoal = async (goalId: string, req: GoalControlRequest) => {
+    const updated = await api.controlGoal(goalId, req);
+    setGoals((prev) => {
+      const idx = prev.findIndex((g) => g.goal.id === updated.goal.id);
+      if (idx === -1) return [updated, ...prev];
+      const next = [...prev];
+      next[idx] = updated;
+      return next;
+    });
+  };
+
+  const handleDeleteGoal = async (goalId: string) => {
+    await api.deleteGoal(goalId);
+    setGoals((prev) => prev.filter((g) => g.goal.id !== goalId));
+    setSelectedGoalId((prev) => (prev === goalId ? "" : prev));
+  };
+
   useLayoutEffect(() => {
     const updateIndicator = () => {
       const rail = navRailRef.current;
@@ -1041,7 +1245,7 @@ export const App: React.FC = () => {
       window.removeEventListener("resize", updateIndicator);
       ro?.disconnect();
     };
-  }, [activeTab, t, activeRoomsCount, pendingDeliveriesCount, visiblePeers.length, sidebarCollapsed, navAnimPhase]);
+  }, [activeTab, t, activeRoomsCount, goalsAttentionCount, pendingDeliveriesCount, visiblePeers.length, sidebarCollapsed, navAnimPhase]);
 
   const handleTogglePause = async () => {
     setTogglingPause(true);
@@ -1132,6 +1336,12 @@ export const App: React.FC = () => {
       label: t.app.tabs.rooms.nav,
       icon: <MessageSquare size={14} />,
       badge: activeRoomsCount > 0 ? activeRoomsCount : null,
+    },
+    {
+      id: "goals",
+      label: t.app.tabs.goals.nav,
+      icon: <Target size={14} />,
+      badge: goalsAttentionCount > 0 ? goalsAttentionCount : null,
     },
     {
       id: "sessiongraph",
@@ -1459,6 +1669,23 @@ export const App: React.FC = () => {
 
             <button
               ref={(el) => {
+                navItemRefs.current.goals = el;
+              }}
+              type="button"
+              className={`nav-item ${activeTab === "goals" ? "active" : ""}`}
+              onClick={() => switchTab("goals")}
+            >
+              <span className="nav-item-left">
+                <Target size={15} />
+                {t.app.tabs.goals.nav}
+              </span>
+              {goalsAttentionCount > 0 && (
+                <span className="nav-badge">{goalsAttentionCount}</span>
+              )}
+            </button>
+
+            <button
+              ref={(el) => {
                 navItemRefs.current.sessiongraph = el;
               }}
               type="button"
@@ -1563,6 +1790,11 @@ export const App: React.FC = () => {
               <Settings size={15} />
               {t.app.tabs.settings.nav}
             </span>
+            {updateInfo?.hasUpdate && (
+              <span className="nav-badge" style={{ background: "var(--green)", color: "#fff" }}>
+                v{updateInfo.latestVersion}
+              </span>
+            )}
           </button>
         </div>
         </div>
@@ -1635,6 +1867,27 @@ export const App: React.FC = () => {
                 onCancelDelivery={handleCancelDelivery}
                 onRetryDelivery={handleRetryDelivery}
                 peerAvatars={peerAvatars}
+                goalDetail={currentRoomGoal}
+                onOpenGoal={(gid) => {
+                  setSelectedGoalId(gid);
+                  switchTab("goals");
+                }}
+              />
+            )}
+
+            {activeTab === "goals" && (
+              <GoalsView
+                goals={goals}
+                selectedGoalId={selectedGoalId}
+                onSelectGoal={setSelectedGoalId}
+                onControlGoal={handleControlGoal}
+                onDeleteGoal={handleDeleteGoal}
+                onOpenRoom={(rid) => {
+                  setSelectedRoomId(rid);
+                  switchTab("rooms");
+                }}
+                peers={peers}
+                peerAvatars={peerAvatars}
               />
             )}
 
@@ -1680,7 +1933,18 @@ export const App: React.FC = () => {
               <SkillsView online={online} peerAvatars={peerAvatars} />
             )}
 
-            {activeTab === "settings" && <SettingsView />}
+            {activeTab === "settings" && (
+              <SettingsView
+                currentVersion={updateInfo?.currentVersion ?? health?.version}
+                updateInfo={updateInfo}
+                checkingUpdate={checkingUpdate}
+                installingUpdate={installingUpdate}
+                updateProgress={updateProgress}
+                onCheckUpdate={() => void handleCheckUpdate(false)}
+                onInstallUpdate={() => void handleInstallUpdate()}
+                onOpenReleaseUrl={(url) => void handleOpenExternalUrl(url)}
+              />
+            )}
           </div>
         </main>
       </div>

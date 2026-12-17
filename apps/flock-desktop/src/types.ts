@@ -100,6 +100,7 @@ export interface Room {
   archived?: boolean;
   created_at: number;
   updated_at: number;
+  goal_id?: string | null;
 }
 
 export interface UpdateRoomRequest {
@@ -232,6 +233,7 @@ export interface UiSnapshotPayload {
   sessions: SessionRef[];
   rooms: Room[];
   deliveries: DeliveryRecord[];
+  goals?: GoalDetail[];
 }
 
 export type StreamDeltaKind =
@@ -310,6 +312,148 @@ export interface PauseChangedPayload {
   paused: boolean;
 }
 
+export type GoalStatus =
+  | "pending_approval"
+  | "active"
+  | "paused"
+  | "needs_attention"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export type GoalTaskStatus =
+  | "pending"
+  | "running"
+  | "needs_input"
+  | "needs_review"
+  | "done"
+  | "failed"
+  | "cancelled";
+
+export type GoalCallbackMode = "notify" | "inject";
+
+export interface Goal {
+  id: string;
+  title: string;
+  description: string;
+  acceptance?: string | null;
+  workspace_path: string;
+  canonical_workspace: string;
+  origin_peer: string;
+  origin_session?: string | null;
+  room_id: string;
+  status: GoalStatus;
+  callback_mode: GoalCallbackMode;
+  lease_timeout_secs: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface GoalTask {
+  id: string;
+  goal_id: string;
+  key: string;
+  title: string;
+  instruction: string;
+  assignee_peer: string;
+  blocked_by: string[];
+  lock_key?: string | null;
+  verify_cmd?: string | null;
+  status: GoalTaskStatus;
+  summary?: string | null;
+  question?: string | null;
+  pending_answer?: string | null;
+  verify_output?: string | null;
+  worker_session_id?: string | null;
+  dispatch_message_id?: string | null;
+  delivery_id?: string | null;
+  attempt: number;
+  retry_count: number;
+  started_at?: number | null;
+  lease_expires_at?: number | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface GoalEvent {
+  id: string;
+  goal_id: string;
+  task_id?: string | null;
+  kind: string;
+  detail: string;
+  created_at: number;
+}
+
+export interface GoalDetail {
+  goal: Goal;
+  tasks: GoalTask[];
+  recent_events: GoalEvent[];
+}
+
+export interface GoalAttentionPayload {
+  goal_id: string;
+  goal_title: string;
+  room_id: string;
+  task_id?: string | null;
+  task_title?: string | null;
+  kind: string;
+  message: string;
+}
+
+export interface GoalTaskInput {
+  key: string;
+  title: string;
+  instruction: string;
+  assignee_peer: string;
+  blocked_by?: string[];
+  lock_key?: string | null;
+  verify_cmd?: string | null;
+}
+
+export interface CreateGoalRequest {
+  title: string;
+  description: string;
+  acceptance?: string;
+  workspace_path: string;
+  from_peer?: string;
+  callback_mode?: GoalCallbackMode;
+  tasks: GoalTaskInput[];
+}
+
+export interface GoalControlRequest {
+  action: "approve" | "skip_verify" | "answer" | "retry" | "pause" | "resume" | "cancel";
+  task_id?: string;
+  text?: string;
+  from_peer?: string;
+}
+
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  releaseUrl: string;
+  publishedAt?: string | null;
+  notes?: string | null;
+  assetName?: string | null;
+  assetSize?: number | null;
+  downloadUrl?: string | null;
+  sha256Url?: string | null;
+  canInstallInApp: boolean;
+}
+
+export interface UpdateProgressPayload {
+  stage: "downloading" | "verifying" | "installing" | "restarting" | string;
+  downloadedBytes: number;
+  totalBytes?: number | null;
+  percent?: number | null;
+  message: string;
+}
+
+export interface InstallUpdateResult {
+  action: "restarting" | "opened_installer" | "launched_installer" | string;
+  message: string;
+}
+
 export type WsUiEvent =
   | { type: "snapshot"; payload: UiSnapshotPayload }
   | { type: "peer_updated"; payload: PeerStatusSummary }
@@ -322,7 +466,10 @@ export type WsUiEvent =
   | { type: "stream_delta"; payload: StreamDeltaPayload }
   | { type: "approval_blocked"; payload: ApprovalBlockedPayload }
   | { type: "pause_changed"; payload: PauseChangedPayload }
-  | { type: "session_graph_progress"; payload: SessionGraphProgressPayload };
+  | { type: "session_graph_progress"; payload: SessionGraphProgressPayload }
+  | { type: "goal_updated"; payload: GoalDetail }
+  | { type: "goal_attention"; payload: GoalAttentionPayload }
+  | { type: "goal_deleted"; payload: { id: string } };
 
 export type SessionGraphSource =
   | "dsh"

@@ -686,6 +686,8 @@ pub struct Room {
     pub archived: bool,
     pub created_at: i64,
     pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -895,6 +897,281 @@ pub struct SessionGraphUserConfig {
     pub enabled_sources: Vec<String>,
     #[serde(default)]
     pub updated_at: i64,
+}
+
+pub const DEFAULT_GOAL_LEASE_SECS: u64 = 900;
+
+fn default_goal_lease_secs() -> u64 {
+    DEFAULT_GOAL_LEASE_SECS
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalStatus {
+    PendingApproval,
+    #[default]
+    Active,
+    Paused,
+    NeedsAttention,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl GoalStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PendingApproval => "pending_approval",
+            Self::Active => "active",
+            Self::Paused => "paused",
+            Self::NeedsAttention => "needs_attention",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "pending_approval" => Some(Self::PendingApproval),
+            "active" => Some(Self::Active),
+            "paused" => Some(Self::Paused),
+            "needs_attention" => Some(Self::NeedsAttention),
+            "completed" => Some(Self::Completed),
+            "failed" => Some(Self::Failed),
+            "cancelled" | "canceled" => Some(Self::Cancelled),
+            _ => None,
+        }
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+    }
+}
+
+impl fmt::Display for GoalStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalTaskStatus {
+    #[default]
+    Pending,
+    Running,
+    NeedsInput,
+    NeedsReview,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+impl GoalTaskStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Running => "running",
+            Self::NeedsInput => "needs_input",
+            Self::NeedsReview => "needs_review",
+            Self::Done => "done",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "pending" => Some(Self::Pending),
+            "running" => Some(Self::Running),
+            "needs_input" => Some(Self::NeedsInput),
+            "needs_review" => Some(Self::NeedsReview),
+            "done" => Some(Self::Done),
+            "failed" => Some(Self::Failed),
+            "cancelled" | "canceled" => Some(Self::Cancelled),
+            _ => None,
+        }
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Done | Self::Failed | Self::Cancelled)
+    }
+}
+
+impl fmt::Display for GoalTaskStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalCallbackMode {
+    #[default]
+    Notify,
+    Inject,
+}
+
+impl GoalCallbackMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Notify => "notify",
+            Self::Inject => "inject",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "notify" => Some(Self::Notify),
+            "inject" => Some(Self::Inject),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for GoalCallbackMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Goal {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acceptance: Option<String>,
+    pub workspace_path: String,
+    pub canonical_workspace: String,
+    pub origin_peer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_session: Option<String>,
+    pub room_id: String,
+    pub status: GoalStatus,
+    #[serde(default)]
+    pub callback_mode: GoalCallbackMode,
+    #[serde(default = "default_goal_lease_secs")]
+    pub lease_timeout_secs: u64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalTask {
+    pub id: String,
+    pub goal_id: String,
+    pub key: String,
+    pub title: String,
+    pub instruction: String,
+    pub assignee_peer: String,
+    #[serde(default)]
+    pub blocked_by: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_cmd: Option<String>,
+    pub status: GoalTaskStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_answer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_output: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_id: Option<String>,
+    #[serde(default)]
+    pub attempt: u32,
+    #[serde(default)]
+    pub retry_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_expires_at: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalEvent {
+    pub id: String,
+    pub goal_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    pub kind: String,
+    pub detail: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalDetail {
+    pub goal: Goal,
+    pub tasks: Vec<GoalTask>,
+    #[serde(default)]
+    pub recent_events: Vec<GoalEvent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalTaskInput {
+    pub key: String,
+    pub title: String,
+    pub instruction: String,
+    pub assignee_peer: String,
+    #[serde(default)]
+    pub blocked_by: Vec<String>,
+    #[serde(default)]
+    pub lock_key: Option<String>,
+    #[serde(default)]
+    pub verify_cmd: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateGoalRequest {
+    pub title: String,
+    pub description: String,
+    #[serde(default)]
+    pub acceptance: Option<String>,
+    pub workspace_path: String,
+    #[serde(default)]
+    pub from_peer: Option<String>,
+    #[serde(default)]
+    pub from_session: Option<String>,
+    #[serde(default)]
+    pub callback_mode: Option<GoalCallbackMode>,
+    #[serde(default)]
+    pub lease_timeout_secs: Option<u64>,
+    pub tasks: Vec<GoalTaskInput>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalControlRequest {
+    pub action: String,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub from_peer: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalTaskReportRequest {
+    pub status: GoalTaskStatus,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub question: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub from_peer: Option<String>,
 }
 
 #[cfg(test)]

@@ -45,7 +45,7 @@ const CODEBUDDY_SHARED_STASH_KEY: &str = "codebuddy";
 const CODEBUDDY_MCP_KEY_PATH: [&str; 2] = ["mcpServers", "flock"];
 const CODEBUDDY_PERMISSIONS_ARRAY_PATH: [&str; 2] = ["permissions", "allow"];
 
-/// Canonical 10 Flock MCP tool permission entries registered in `~/.codebuddy/settings.json`
+/// Canonical 11 Flock MCP tool permission entries registered in `~/.codebuddy/settings.json`
 /// (`permissions.allow`).
 pub const CODEBUDDY_FLOCK_MCP_PERMISSION_ENTRIES: &[&str] = &[
     "mcp__flock__flock_roster",
@@ -58,6 +58,7 @@ pub const CODEBUDDY_FLOCK_MCP_PERMISSION_ENTRIES: &[&str] = &[
     "mcp__flock__flock_mcp_list",
     "mcp__flock__flock_mcp_schema",
     "mcp__flock__flock_mcp_call",
+    "mcp__flock__flock_goal",
 ];
 
 /// Per-file lossless backup & existence metadata stored inside [`CodeBuddySharedStash`].
@@ -316,7 +317,7 @@ impl HarnessInstallerAdapter for CodeBuddyInstallerAdapter {
                 backup_path: None,
                 needs_restart: false,
                 message: format!(
-                    "Dry-run: would configure mcpServers.flock in {} and pre-authorize 10 mcp__flock__* tools in {} for {}",
+                    "Dry-run: would configure mcpServers.flock in {} and pre-authorize 11 mcp__flock__* tools in {} for {}",
                     mcp_json_path.display(),
                     settings_path.display(),
                     self.variant.display_name()
@@ -402,7 +403,7 @@ impl HarnessInstallerAdapter for CodeBuddyInstallerAdapter {
             backup_path: first_backup,
             needs_restart: false,
             message: format!(
-                "Configured {} MCP in {} and pre-authorized 10 mcp__flock__* tools in {} (env/language/plugins untouched).",
+                "Configured {} MCP in {} and pre-authorized 11 mcp__flock__* tools in {} (env/language/plugins untouched).",
                 self.variant.display_name(),
                 mcp_json_path.display(),
                 settings_path.display()
@@ -1044,7 +1045,7 @@ fn check_codebuddy_settings_doctor(
 
     let msg = if ok {
         format!(
-            "permissions_allowed=true (all 10 mcp__flock__* tools pre-authorized, env/language/plugins untouched) in {}",
+            "permissions_allowed=true (all 11 mcp__flock__* tools pre-authorized, env/language/plugins untouched) in {}",
             path.display()
         )
     } else if !zi_ok {
@@ -1054,7 +1055,7 @@ fn check_codebuddy_settings_doctor(
         )
     } else {
         format!(
-            "permissions_drift=true (missing one or more of 10 mcp__flock__* entries) in {} (run `flock apply {peer_id}`)",
+            "permissions_drift=true (missing one or more of 11 mcp__flock__* entries) in {} (run `flock apply {peer_id}`)",
             path.display()
         )
     };

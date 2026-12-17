@@ -124,6 +124,8 @@ pub struct HubState {
     codebuddy_adapters: HashMap<CodeBuddyVariant, Arc<CodeBuddyRuntimeAdapter>>,
     zcode_adapter: Arc<ZCodeRuntimeAdapter>,
     pub queue_notify: Arc<Notify>,
+    pub goal_notify: Arc<Notify>,
+    pub inflight_goal_tasks: std::sync::Mutex<HashMap<String, tokio::sync::watch::Receiver<bool>>>,
     pub hub_inbox: Arc<HubInbox>,
     pub harness_manager: Arc<dyn HarnessManager>,
     pub auth_token: Option<String>,
@@ -460,6 +462,7 @@ impl HubState {
         let (ui_tx, _) = broadcast::channel(512);
         let http_client = reqwest::Client::new();
         let queue_notify = Arc::new(Notify::new());
+        let goal_notify = Arc::new(Notify::new());
         let hub_inbox = Arc::new(HubInbox::new());
         let ws_bus = Arc::new(WsAdapterBus::new());
         let antigravity_adapter = Arc::new(
@@ -584,6 +587,8 @@ impl HubState {
             codebuddy_adapters,
             zcode_adapter,
             queue_notify,
+            goal_notify,
+            inflight_goal_tasks: std::sync::Mutex::new(HashMap::new()),
             hub_inbox,
             harness_manager,
             auth_token,
@@ -972,7 +977,10 @@ impl HubState {
         self.ws_bus.is_connected(&peer.id).await
     }
 
-    async fn peer_inbound_capabilities(&self, peer: &PeerProfile) -> (InboundMode, bool, bool) {
+    pub(crate) async fn peer_inbound_capabilities(
+        &self,
+        peer: &PeerProfile,
+    ) -> (InboundMode, bool, bool) {
         if matches!(peer.endpoint, PeerEndpoint::Remote { .. })
             || peer.harness_kind == HarnessKind::Remote
         {

@@ -12,8 +12,8 @@ use flock_adapter_grok::GrokInstallerAdapter;
 use flock_adapter_zcode::ZCodeInstallerAdapter;
 use flock_core::{
     flock_addr, flock_base_url, flock_home, launchd_plist_path, load_or_create_auth_token,
-    lock_path, logs_dir, pid_path, read_auth_token, HarnessTarget, SendMessageRequest,
-    SessionStrategy, TargetRoute,
+    lock_path, logs_dir, pid_path, read_auth_token, GoalControlRequest, GoalDetail,
+    GoalTaskStatus, HarnessTarget, SendMessageRequest, SessionStrategy, TargetRoute,
 };
 use flock_installer::{InstallerAdapterRegistry, InstallerPaths};
 use flock_store::FlockStore;
@@ -197,6 +197,57 @@ enum Commands {
     Skill {
         #[command(subcommand)]
         action: SkillAction,
+    },
+    /// Inspect and control multi-peer Goal DAGs
+    Goal {
+        #[command(subcommand)]
+        action: GoalAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum GoalAction {
+    /// List Goal DAGs
+    List {
+        #[arg(long)]
+        status: Option<String>,
+    },
+    /// Show details and tasks for a Goal
+    Get {
+        goal_id: String,
+    },
+    /// Approve a pending_approval Goal or a needs_review task
+    Approve {
+        goal_id: String,
+        #[arg(long)]
+        task: Option<String>,
+        /// Reject/strip all pending verify_cmd commands and start the Goal without running them
+        #[arg(long)]
+        skip_verify: bool,
+    },
+    /// Submit an answer to a needs_input task and resume it
+    Answer {
+        goal_id: String,
+        task_id: String,
+        text: String,
+    },
+    /// Pause dispatching new tasks for a Goal
+    Pause {
+        goal_id: String,
+    },
+    /// Resume a paused Goal
+    Resume {
+        goal_id: String,
+    },
+    /// Cancel a Goal and release all its locks
+    Cancel {
+        goal_id: String,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Delete a terminal (completed, failed, or cancelled) Goal record
+    Delete {
+        goal_id: String,
     },
 }
 
@@ -1166,6 +1217,205 @@ async fn main() -> Result<()> {
         }
         Commands::Mcp { action } => run_mcp(action, &client, &base_url, cli.json).await,
         Commands::Skill { action } => run_skill(action, &client, &base_url, cli.json).await,
+        Commands::Goal { action } => run_goal(action, &client, &base_url, cli.json).await,
+    }
+}
+
+async fn run_goal(
+    action: GoalAction,
+    client: &reqwest::Client,
+    base_url: &str,
+    json_out: bool,
+) -> Result<()> {
+    match action {
+        GoalAction::List { status } => {
+            let mut url = format!("{base_url}/api/v1/goals");
+            if let Some(st) = status.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                url.push_str(&format!("?status={}", urlencoding_simple(st)));
+            }
+            let v: Value = get_json(client, &url).await?;
+            print_output(&v, json_out, |val| {
+                let list: Vec<GoalDetail> =
+                    serde_json::from_value(val.clone()).unwrap_or_default();
+                if list.is_empty() {
+                    println!("No goals found.");
+                } else {
+                    for d in &list {
+                        let done = d
+                            .tasks
+                            .iter()
+                            .filter(|t| t.status == GoalTaskStatus::Done)
+                            .count();
+                        println!(
+                            "{} [{}] {} ({}/{} done) origin={} room={}",
+                            d.goal.id,
+                            d.goal.status,
+                            d.goal.title,
+                            done,
+                            d.tasks.len(),
+                            d.goal.origin_peer,
+                            d.goal.room_id
+                        );
+                    }
+                }
+            });
+            Ok(())
+        }
+        GoalAction::Get { goal_id } => {
+            let url = format!("{base_url}/api/v1/goals/{}", urlencoding_simple(&goal_id));
+            let v: Value = get_json(client, &url).await?;
+            print_output(&v, json_out, |val| {
+                if let Ok(d) = serde_json::from_value::<GoalDetail>(val.clone()) {
+                    println!(
+                        "{} [{}] {}\nworkspace: {}\norigin: {} | room: {}",
+                        d.goal.id,
+                        d.goal.status,
+                        d.goal.title,
+                        d.goal.workspace_path,
+                        d.goal.origin_peer,
+                        d.goal.room_id
+                    );
+                    for t in &d.tasks {
+                        println!(
+                            "  - [{}] {} ({}) @{} deps=[{}]",
+                            t.status,
+                            t.key,
+                            t.id,
+                            t.assignee_peer,
+                            t.blocked_by.join(",")
+                        );
+                    }
+                }
+            });
+            Ok(())
+        }
+        GoalAction::Approve {
+            goal_id,
+            task,
+            skip_verify,
+        } => {
+            if skip_verify && task.is_some() {
+                anyhow::bail!("--skip-verify cannot be combined with --task");
+            }
+            let req = GoalControlRequest {
+                action: if skip_verify { "skip_verify" } else { "approve" }.to_string(),
+                task_id: task,
+                text: None,
+                from_peer: Some("human".to_string()),
+            };
+            let url = format!(
+                "{base_url}/api/v1/goals/{}/control",
+                urlencoding_simple(&goal_id)
+            );
+            let v: Value = post_json(client, &url, &req).await?;
+            print_output(&v, json_out, |val| {
+                println!(
+                    "Goal {} status={}",
+                    val["goal"]["id"].as_str().unwrap_or(&goal_id),
+                    val["goal"]["status"].as_str().unwrap_or("")
+                );
+            });
+            Ok(())
+        }
+        GoalAction::Answer {
+            goal_id,
+            task_id,
+            text,
+        } => {
+            let req = GoalControlRequest {
+                action: "answer".to_string(),
+                task_id: Some(task_id),
+                text: Some(text),
+                from_peer: Some("human".to_string()),
+            };
+            let url = format!(
+                "{base_url}/api/v1/goals/{}/control",
+                urlencoding_simple(&goal_id)
+            );
+            let v: Value = post_json(client, &url, &req).await?;
+            print_output(&v, json_out, |val| {
+                println!(
+                    "Goal {} answered; status={}",
+                    val["goal"]["id"].as_str().unwrap_or(&goal_id),
+                    val["goal"]["status"].as_str().unwrap_or("")
+                );
+            });
+            Ok(())
+        }
+        GoalAction::Pause { goal_id } => {
+            let req = GoalControlRequest {
+                action: "pause".to_string(),
+                task_id: None,
+                text: None,
+                from_peer: Some("human".to_string()),
+            };
+            let url = format!(
+                "{base_url}/api/v1/goals/{}/control",
+                urlencoding_simple(&goal_id)
+            );
+            let v: Value = post_json(client, &url, &req).await?;
+            print_output(&v, json_out, |val| {
+                println!(
+                    "Goal {} status={}",
+                    val["goal"]["id"].as_str().unwrap_or(&goal_id),
+                    val["goal"]["status"].as_str().unwrap_or("")
+                );
+            });
+            Ok(())
+        }
+        GoalAction::Resume { goal_id } => {
+            let req = GoalControlRequest {
+                action: "resume".to_string(),
+                task_id: None,
+                text: None,
+                from_peer: Some("human".to_string()),
+            };
+            let url = format!(
+                "{base_url}/api/v1/goals/{}/control",
+                urlencoding_simple(&goal_id)
+            );
+            let v: Value = post_json(client, &url, &req).await?;
+            print_output(&v, json_out, |val| {
+                println!(
+                    "Goal {} status={}",
+                    val["goal"]["id"].as_str().unwrap_or(&goal_id),
+                    val["goal"]["status"].as_str().unwrap_or("")
+                );
+            });
+            Ok(())
+        }
+        GoalAction::Cancel { goal_id, reason } => {
+            let req = GoalControlRequest {
+                action: "cancel".to_string(),
+                task_id: None,
+                text: reason,
+                from_peer: Some("human".to_string()),
+            };
+            let url = format!(
+                "{base_url}/api/v1/goals/{}/control",
+                urlencoding_simple(&goal_id)
+            );
+            let v: Value = post_json(client, &url, &req).await?;
+            print_output(&v, json_out, |val| {
+                println!(
+                    "Goal {} status={}",
+                    val["goal"]["id"].as_str().unwrap_or(&goal_id),
+                    val["goal"]["status"].as_str().unwrap_or("")
+                );
+            });
+            Ok(())
+        }
+        GoalAction::Delete { goal_id } => {
+            let url = format!("{base_url}/api/v1/goals/{}", urlencoding_simple(&goal_id));
+            let v: Value = send_json(client, reqwest::Method::DELETE, &url, Option::<&()>::None).await?;
+            print_output(&v, json_out, |val| {
+                println!(
+                    "Deleted Goal {}",
+                    val["id"].as_str().unwrap_or(&goal_id)
+                );
+            });
+            Ok(())
+        }
     }
 }
 

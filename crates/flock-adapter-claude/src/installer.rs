@@ -44,7 +44,7 @@ const CLAUDE_PERMISSIONS_ARRAY_PATH: [&str; 2] = ["permissions", "allow"];
 const EMBEDDED_FLOCK_MCP_BRIDGE_MJS: &str =
     include_str!("../../../adapters/antigravity-flock/scripts/flock-mcp-bridge.mjs");
 
-/// Canonical 10 Flock MCP tool permission entries registered in Claude Code's
+/// Canonical 11 Flock MCP tool permission entries registered in Claude Code's
 /// `~/.claude/settings.json` (`permissions.allow`).
 pub const CLAUDE_FLOCK_MCP_PERMISSION_ENTRIES: &[&str] = &[
     "mcp__flock__flock_roster",
@@ -57,6 +57,7 @@ pub const CLAUDE_FLOCK_MCP_PERMISSION_ENTRIES: &[&str] = &[
     "mcp__flock__flock_mcp_list",
     "mcp__flock__flock_mcp_schema",
     "mcp__flock__flock_mcp_call",
+    "mcp__flock__flock_goal",
 ];
 
 /// Per-file lossless backup & existence metadata stored inside [`ClaudeAdapterStash`].
@@ -251,7 +252,7 @@ impl HarnessInstallerAdapter for ClaudeInstallerAdapter {
             desktop_entry,
         )?;
 
-        // 3. Prepare ~/.claude/settings.json (`permissions.allow` -> 10 mcp__flock__* entries)
+        // 3. Prepare ~/.claude/settings.json (`permissions.allow` -> 11 mcp__flock__* entries)
         let settings_plan = prepare_json_allowlist_patch(
             &settings_path,
             "settings.json",
@@ -291,7 +292,7 @@ impl HarnessInstallerAdapter for ClaudeInstallerAdapter {
                 backup_path: None,
                 needs_restart: false,
                 message: format!(
-                    "Dry-run: would configure mcpServers.flock in {} and {}, and pre-authorize 10 mcp__flock__* tools in {}",
+                    "Dry-run: would configure mcpServers.flock in {} and {}, and pre-authorize 11 mcp__flock__* tools in {}",
                     claude_json_path.display(),
                     desktop_config_path.display(),
                     settings_path.display()
@@ -392,7 +393,7 @@ impl HarnessInstallerAdapter for ClaudeInstallerAdapter {
             backup_path: first_backup,
             needs_restart: false,
             message: format!(
-                "Configured Claude MCP in {} & {} and pre-authorized 10 mcp__flock__* tools in {} (env/model/theme/plugins untouched).",
+                "Configured Claude MCP in {} & {} and pre-authorized 11 mcp__flock__* tools in {} (env/model/theme/plugins untouched).",
                 claude_json_path.display(),
                 desktop_config_path.display(),
                 settings_path.display()
@@ -949,7 +950,7 @@ fn check_claude_settings_doctor(path: &Path, installed: bool) -> (DoctorCheck, b
 
     let msg = if ok {
         format!(
-            "permissions_allowed=true (all 10 mcp__flock__* tools pre-authorized, env untouched) in {}",
+            "permissions_allowed=true (all 11 mcp__flock__* tools pre-authorized, env untouched) in {}",
             path.display()
         )
     } else if !zi_ok {
@@ -959,7 +960,7 @@ fn check_claude_settings_doctor(path: &Path, installed: bool) -> (DoctorCheck, b
         )
     } else {
         format!(
-            "permissions_drift=true (missing one or more of 10 mcp__flock__* entries) in {} (run `flock apply claude`)",
+            "permissions_drift=true (missing one or more of 11 mcp__flock__* entries) in {} (run `flock apply claude`)",
             path.display()
         )
     };
