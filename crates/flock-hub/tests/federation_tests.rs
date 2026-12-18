@@ -3496,3 +3496,1012 @@ async fn push_event_rpc_acks_when_outbound_disabled_and_remote_rpc_error_not_rep
         "rpc_to_hub must NOT fall back to HTTP after explicit remote RPC failure"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tailscale_magicdns_host_allowed_on_federation_routes_and_blocked_on_local_routes() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let node = start_federated_node("ts-host", None).await;
+    let http = reqwest::Client::new();
+
+    // 1. In LoopbackOnly mode without external_url/allowed_hosts, *.ts.net must be rejected (403)
+    enable_federation(
+        &http,
+        &node,
+        FederationListenMode::LoopbackOnly,
+        false,
+        None,
+        vec![],
+        false,
+        false,
+    )
+    .await;
+
+    let tok_resp: Value = http
+        .post(format!("{}/api/v1/federation/tokens", node.base_url))
+        .bearer_auth(&node.admin_token)
+        .json(&json!({ "label": "ts-peer" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let fed_token = tok_resp["token"].as_str().unwrap().to_string();
+
+    let loopback_deny = http
+        .get(format!("{}/api/v1/federation/info", node.base_url))
+        .header("Host", "desktop-qkg023t.tail1edcfb.ts.net:47200")
+        .bearer_auth(&fed_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(loopback_deny.status().as_u16(), 403);
+
+    // 2. Switch to LanAllInterfaces (no external_url / allowed_hosts / allow_any_tunnel_host)
+    enable_federation(
+        &http,
+        &node,
+        FederationListenMode::LanAllInterfaces,
+        false,
+        None,
+        vec![],
+        false,
+        false,
+    )
+    .await;
+
+    for ts_host in [
+        "desktop-qkg023t.tail1edcfb.ts.net:47200",
+        "node.tailnet.ts.net",
+    ] {
+        let r_health = http
+            .get(format!("{}/healthz", node.base_url))
+            .header("Host", ts_host)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_health.status().as_u16(), 200, "GET /healthz for {ts_host}");
+
+        let r_info = http
+            .get(format!("{}/api/v1/federation/info", node.base_url))
+            .header("Host", ts_host)
+            .bearer_auth(&fed_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            r_info.status().as_u16(),
+            200,
+            "GET /api/v1/federation/info for {ts_host}"
+        );
+
+        let r_sg = http
+            .post(format!("{}/api/v1/federation/sessiongraph/query", node.base_url))
+            .header("Host", ts_host)
+            .bearer_auth(&fed_token)
+            .json(&json!({ "operation": "status" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            r_sg.status().as_u16(),
+            200,
+            "POST /api/v1/federation/sessiongraph/query for {ts_host}"
+        );
+
+        // Unauthenticated federation route must still return 401
+        let r_unauth = http
+            .get(format!("{}/api/v1/federation/info", node.base_url))
+            .header("Host", ts_host)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_unauth.status().as_u16(), 401);
+    }
+
+    // WS upgrade on /ws/federation with Tailscale Host header succeeds
+    let ws_url = format!("ws://127.0.0.1:{}/ws/federation", node.addr.port());
+    let mut ws_req = ws_url.into_client_request().unwrap();
+    ws_req.headers_mut().insert(
+        "Host",
+        "desktop-qkg023t.tail1edcfb.ts.net:47200".parse().unwrap(),
+    );
+    ws_req
+        .headers_mut()
+        .insert("Authorization", format!("Bearer {fed_token}").parse().unwrap());
+    let (mut ws_stream, ws_resp) = connect_async(ws_req).await.expect("WS /ws/federation should accept *.ts.net Host");
+    assert_eq!(ws_resp.status().as_u16(), 101);
+    let _ = ws_stream.close(None).await;
+
+    // 3. Malformed / spoofed suffixes must be rejected (403)
+    for bad_host in [
+        "ts.net",
+        ".ts.net",
+        "evil..ts.net",
+        "evil.ts.net.attacker.com",
+    ] {
+        let r = http
+            .get(format!("{}/api/v1/federation/info", node.base_url))
+            .header("Host", bad_host)
+            .bearer_auth(&fed_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            r.status().as_u16(),
+            403,
+            "malformed Host '{bad_host}' must be rejected"
+        );
+    }
+
+    // 4. Security invariants: local admin/MCP/UI routes stay 403 and cross-origin stays 403
+    let _insecure_guard = ScopedEnvVar::set("FLOCK_ALLOW_INSECURE_LOCAL", "1");
+    let ts_host = "desktop-qkg023t.tail1edcfb.ts.net:47200";
+    for path in ["/api/v1/peers", "/api/v1/federation/config", "/ws/ui"] {
+        for tok in [None, Some(&node.admin_token), Some(&node.peer_token)] {
+            let mut req = http
+                .get(format!("{}{}", node.base_url, path))
+                .header("Host", ts_host);
+            if let Some(t) = tok {
+                req = req.bearer_auth(t);
+            }
+            let r = req.send().await.unwrap();
+            assert_eq!(
+                r.status().as_u16(),
+                403,
+                "non-loopback Host must remain 403 on GET {path}"
+            );
+        }
+    }
+    let r_mcp = http
+        .post(format!("{}/mcp", node.base_url))
+        .header("Host", ts_host)
+        .bearer_auth(&node.peer_token)
+        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_mcp.status().as_u16(), 403);
+
+    let r_cross_origin = http
+        .get(format!("{}/api/v1/federation/info", node.base_url))
+        .header("Host", ts_host)
+        .header("Origin", "http://desktop-qkg023t.tail1edcfb.ts.net:47200")
+        .bearer_auth(&fed_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_cross_origin.status().as_u16(), 403);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn federated_sessiongraph_ws_timeout_not_masked_by_http_fallback_and_succeeds_over_inbound_ws() {
+    use axum::{
+        extract::{ws::WebSocketUpgrade, State},
+        http::StatusCode,
+        response::IntoResponse,
+        routing::{any, post},
+        Json, Router,
+    };
+    use flock_core::FederationFrame;
+    use flock_sessiongraph::{SessionGraphError, SessionGraphQuery};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[derive(Clone)]
+    struct MockSgState {
+        http_hits: Arc<AtomicUsize>,
+        drop_on_rpc: Arc<AtomicBool>,
+        http_ok_on_fallback: Arc<AtomicBool>,
+    }
+
+    async fn mock_ws(
+        State(st): State<MockSgState>,
+        ws: WebSocketUpgrade,
+    ) -> impl IntoResponse {
+        ws.on_upgrade(move |mut socket| async move {
+            use axum::extract::ws::Message as AxumWsMsg;
+            if let Some(Ok(AxumWsMsg::Text(txt))) = socket.recv().await
+                && let Ok(FederationFrame::Hello { .. }) = serde_json::from_str(&txt)
+            {
+                let ack = FederationFrame::Hello {
+                    node_id: "mock-win-sg".into(),
+                    display_name: "MockWin".into(),
+                    os: "windows".into(),
+                    version: env!("CARGO_PKG_VERSION").into(),
+                    callback_url: None,
+                    local_peers: vec![],
+                };
+                let _ = socket
+                    .send(AxumWsMsg::Text(serde_json::to_string(&ack).unwrap().into()))
+                    .await;
+            }
+            while let Some(Ok(msg)) = socket.recv().await {
+                if let AxumWsMsg::Text(txt) = msg
+                    && let Ok(FederationFrame::RpcRequest { rpc_id, method, params }) =
+                        serde_json::from_str(&txt)
+                {
+                    if st.drop_on_rpc.load(Ordering::SeqCst) && method == "sessiongraph_query" {
+                        let _ = socket.close().await;
+                        break;
+                    }
+                    let resp = if method == "sessiongraph_query" {
+                        let op = params
+                            .get("operation")
+                            .and_then(Value::as_str)
+                            .unwrap_or("search");
+                        let sess = params.get("sessionId").and_then(Value::as_str);
+                        if op == "search" {
+                            // Exceeds old 6s timeout, succeeds within new 15s search budget
+                            tokio::time::sleep(Duration::from_millis(6500)).await;
+                            FederationFrame::RpcResponse {
+                                rpc_id,
+                                ok: true,
+                                result: Some(json!({
+                                    "operation": "search",
+                                    "hits": [{ "sessionId": "win-s1", "score": 1.5, "time": 123 }],
+                                    "total": 1,
+                                    "truncated": false
+                                })),
+                                error: None,
+                            }
+                        } else if op == "slow" {
+                            tokio::time::sleep(Duration::from_millis(400)).await;
+                            FederationFrame::RpcResponse {
+                                rpc_id,
+                                ok: true,
+                                result: Some(json!({ "operation": "slow" })),
+                                error: None,
+                            }
+                        } else if op == "status" {
+                            FederationFrame::RpcResponse {
+                                rpc_id,
+                                ok: true,
+                                result: Some(json!({
+                                    "operation": "status",
+                                    "sessions": 143,
+                                    "entries": 12410
+                                })),
+                                error: None,
+                            }
+                        } else if op == "touched" {
+                            FederationFrame::RpcResponse {
+                                rpc_id,
+                                ok: true,
+                                result: Some(json!({
+                                    "operation": "touched",
+                                    "files": [{
+                                        "path": "crates/flock-hub/src/auth.rs",
+                                        "count": 3,
+                                        "lastAt": 999,
+                                        "sessionIds": ["win-s1"],
+                                        "tools": ["edit_file"]
+                                    }],
+                                    "total": 1,
+                                    "truncated": false
+                                })),
+                                error: None,
+                            }
+                        } else if op == "session" && sess == Some("missing-sess") {
+                            FederationFrame::RpcResponse {
+                                rpc_id,
+                                ok: false,
+                                result: None,
+                                error: Some("not found: session 'missing-sess' not found".into()),
+                            }
+                        } else {
+                            FederationFrame::RpcResponse {
+                                rpc_id,
+                                ok: true,
+                                result: Some(json!({ "operation": op })),
+                                error: None,
+                            }
+                        }
+                    } else {
+                        FederationFrame::RpcResponse {
+                            rpc_id,
+                            ok: true,
+                            result: Some(json!({ "ok": true })),
+                            error: None,
+                        }
+                    };
+                    let _ = socket
+                        .send(AxumWsMsg::Text(serde_json::to_string(&resp).unwrap().into()))
+                        .await;
+                }
+            }
+        })
+    }
+
+    async fn mock_http_sg(State(st): State<MockSgState>) -> impl IntoResponse {
+        st.http_hits.fetch_add(1, Ordering::SeqCst);
+        if st.http_ok_on_fallback.load(Ordering::SeqCst) {
+            (
+                StatusCode::OK,
+                Json(json!({ "operation": "status", "via": "http-fallback" })),
+            )
+        } else {
+            (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "forbidden Host header" })),
+            )
+        }
+    }
+
+    let mock_state = MockSgState {
+        http_hits: Arc::new(AtomicUsize::new(0)),
+        drop_on_rpc: Arc::new(AtomicBool::new(false)),
+        http_ok_on_fallback: Arc::new(AtomicBool::new(false)),
+    };
+    let app = Router::new()
+        .route("/ws/federation", any(mock_ws))
+        .route("/api/v1/federation/sessiongraph/query", post(mock_http_sg))
+        .with_state(mock_state.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let sg_dir = tempfile::tempdir().unwrap();
+    let mac_agy_root = sg_dir.path().join("mac_agy_brain");
+    let mac_logs = mac_agy_root
+        .join("mac-sg-sess-1")
+        .join(".system_generated")
+        .join("logs");
+    std::fs::create_dir_all(&mac_logs).unwrap();
+    std::fs::write(
+        mac_logs.join("transcript.jsonl"),
+        r#"{"step_index":0,"type":"USER_INPUT","created_at":"2026-12-10T10:05:00Z","content":"local mac session"}"#,
+    )
+    .unwrap();
+
+    let node_mac = start_federated_node("mac-sg", Some(("antigravity", mac_agy_root))).await;
+    let http = reqwest::Client::new();
+    let idx_res = http
+        .post(format!("{}/api/v1/sessiongraph/query", node_mac.base_url))
+        .bearer_auth(&node_mac.admin_token)
+        .json(&json!({ "operation": "index", "force": true }))
+        .send()
+        .await
+        .unwrap();
+    assert!(idx_res.status().is_success());
+    let add_hub: Value = http
+        .post(format!("{}/api/v1/federation/hubs", node_mac.base_url))
+        .bearer_auth(&node_mac.admin_token)
+        .json(&json!({
+            "display_name": "MockWin",
+            "url": format!("http://127.0.0.1:{}", mock_addr.port()),
+            "auth_token": "flk_fed_mockwin",
+            "peer_prefix": "win",
+            "auto_sync_peers": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let hub_id = add_hub["id"].as_str().unwrap().to_string();
+
+    let ws_ready = wait_until(Duration::from_secs(5), || async {
+        let hub = node_mac.state.store.get_remote_hub(&hub_id).unwrap().unwrap();
+        node_mac.state.federation.get_active_conn_for_hub(&hub).await.is_some()
+    })
+    .await;
+    assert!(ws_ready);
+
+    // 1. status succeeds fast over WS
+    let status_res = node_mac
+        .state
+        .federation
+        .query_federated_sessiongraph(
+            &node_mac.state,
+            SessionGraphQuery {
+                operation: Some("status".into()),
+                ..Default::default()
+            },
+            Some("win"),
+        )
+        .await
+        .expect("status query should succeed over WS");
+    assert_eq!(status_res["sessions"], json!(143));
+    assert_eq!(mock_state.http_hits.load(Ordering::SeqCst), 0);
+
+    // 2. search delays 6.5s (> old 6s) and STILL succeeds over WS with 15s budget (0 HTTP hits)
+    let search_res = node_mac
+        .state
+        .federation
+        .query_federated_sessiongraph(
+            &node_mac.state,
+            SessionGraphQuery {
+                operation: Some("search".into()),
+                query: Some("v0.2.11".into()),
+                ..Default::default()
+            },
+            Some("win"),
+        )
+        .await
+        .expect("search query taking 6.5s should succeed over WS within 15s budget");
+    assert_eq!(search_res["total"], json!(1));
+    assert_eq!(
+        mock_state.http_hits.load(Ordering::SeqCst),
+        0,
+        "search must succeed over WS without falling back to HTTP"
+    );
+
+    // 3. touched without session_id fans out across nodes and merges `files`
+    let touched_res = node_mac
+        .state
+        .federation
+        .query_federated_sessiongraph(
+            &node_mac.state,
+            SessionGraphQuery {
+                operation: Some("touched".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("touched fan-out without session_id should succeed");
+    assert!(
+        touched_res["files"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|f| f["path"] == "crates/flock-hub/src/auth.rs")),
+        "expected touched fan-out to merge remote files: {touched_res:?}"
+    );
+    assert_eq!(mock_state.http_hits.load(Ordering::SeqCst), 0);
+
+    // 4. NotFound from remote WS RPC is preserved as SessionGraphError::NotFound
+    let nf_err = node_mac
+        .state
+        .federation
+        .query_federated_sessiongraph(
+            &node_mac.state,
+            SessionGraphQuery {
+                operation: Some("session".into()),
+                session_id: Some("missing-sess".into()),
+                ..Default::default()
+            },
+            Some("win"),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(nf_err, SessionGraphError::NotFound(_)),
+        "expected SessionGraphError::NotFound, got: {nf_err:?}"
+    );
+    assert_eq!(mock_state.http_hits.load(Ordering::SeqCst), 0);
+
+    // 5. Genuine WS timeout on a live WS returns Timeout directly (no HTTP fallback / 403 masking)
+    let hub = node_mac.state.store.get_remote_hub(&hub_id).unwrap().unwrap();
+    let timeout_err = node_mac
+        .state
+        .federation
+        .rpc_to_hub(
+            &node_mac.state,
+            &hub,
+            "sessiongraph_query",
+            "/api/v1/federation/sessiongraph/query",
+            &json!({ "operation": "slow" }),
+            Duration::from_millis(100),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        timeout_err.to_string().contains("timed out"),
+        "expected WS timeout error, got: {timeout_err}"
+    );
+    assert_eq!(
+        mock_state.http_hits.load(Ordering::SeqCst),
+        0,
+        "live WS timeout must NOT fall back to HTTP"
+    );
+    tokio::time::sleep(Duration::from_millis(450)).await;
+
+    // 6. WS disconnect classifies as Transport (`fail_all_pending`) and cleanly falls back to HTTP
+    mock_state.drop_on_rpc.store(true, Ordering::SeqCst);
+    mock_state.http_ok_on_fallback.store(true, Ordering::SeqCst);
+    let fb_val = node_mac
+        .state
+        .federation
+        .rpc_to_hub(
+            &node_mac.state,
+            &hub,
+            "sessiongraph_query",
+            "/api/v1/federation/sessiongraph/query",
+            &json!({ "operation": "status" }),
+            Duration::from_secs(3),
+        )
+        .await
+        .expect("WS disconnect must classify as Transport and fall back to HTTP");
+    assert_eq!(fb_val["via"], json!("http-fallback"));
+    assert_eq!(mock_state.http_hits.load(Ordering::SeqCst), 1);
+
+    // 7. get_active_conn_for_hub falls back to hub_runtime.remote_node_id when hub.remote_node_id is None
+    let node_srv = start_federated_node("srv-rt-lookup", None).await;
+    let node_cli = start_federated_node("cli-rt-lookup", None).await;
+    enable_federation(
+        &http,
+        &node_srv,
+        FederationListenMode::LoopbackOnly,
+        false,
+        None,
+        vec![],
+        false,
+        false,
+    )
+    .await;
+    let srv_tok: Value = http
+        .post(format!("{}/api/v1/federation/tokens", node_srv.base_url))
+        .bearer_auth(&node_srv.admin_token)
+        .json(&json!({ "label": "cli" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let srv_secret = srv_tok["token"].as_str().unwrap().to_string();
+    http.post(format!("{}/api/v1/federation/hubs", node_cli.base_url))
+        .bearer_auth(&node_cli.admin_token)
+        .json(&json!({
+            "display_name": "Srv",
+            "url": node_srv.base_url,
+            "auth_token": srv_secret,
+            "peer_prefix": "srv",
+            "auto_sync_peers": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    let cli_node_id = node_cli.state.federation.config_snapshot().await.node_id;
+    let in_ready = wait_until(Duration::from_secs(5), || async {
+        node_srv
+            .state
+            .federation
+            .get_active_conn_for_node(&cli_node_id, &node_srv.state)
+            .await
+            .is_some()
+    })
+    .await;
+    assert!(in_ready);
+    let hub_no_nid = flock_core::RemoteHubRecord {
+        id: "hub-no-nid".into(),
+        remote_node_id: None,
+        display_name: "Cli".into(),
+        os: None,
+        url: "http://127.0.0.1:9".into(),
+        fallback_urls: vec![],
+        auth_token: "flk_fed_unused".into(),
+        peer_prefix: "cli".into(),
+        mode: flock_core::RemoteHubMode::Manual,
+        enabled: true,
+        auto_sync_peers: false,
+        exposed_remote_peers: None,
+        last_seen_at: None,
+        last_error: None,
+        created_at: 0,
+        updated_at: 0,
+    };
+    {
+        let mut rt = node_srv.state.federation.hub_runtime.write().await;
+        rt.insert(
+            hub_no_nid.id.clone(),
+            flock_hub::federation::HubRuntimeState {
+                online: true,
+                remote_node_id: Some(cli_node_id),
+                ..Default::default()
+            },
+        );
+    }
+    assert!(
+        node_srv
+            .state
+            .federation
+            .get_active_conn_for_hub(&hub_no_nid)
+            .await
+            .is_some(),
+        "get_active_conn_for_hub should fall back to hub_runtime.remote_node_id"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordered_candidate_urls_skips_synthetic_ws_inbound_and_http_fallback_skips_host_403() {
+    use axum::{
+        http::StatusCode,
+        response::IntoResponse,
+        routing::{get, post},
+        Json, Router,
+    };
+
+    // Part A: probe_and_sync_hub over inbound WS stores "ws://inbound",
+    // and ordered_candidate_urls must NOT emit "ws://inbound".
+    let node_srv = start_federated_node("srv-cand", None).await;
+    let node_nat = start_federated_node("nat-cand", None).await;
+    let http = reqwest::Client::new();
+
+    enable_federation(
+        &http,
+        &node_srv,
+        FederationListenMode::LoopbackOnly,
+        false,
+        None,
+        vec![],
+        false,
+        false,
+    )
+    .await;
+    enable_federation(
+        &http,
+        &node_nat,
+        FederationListenMode::LoopbackOnly,
+        false,
+        None,
+        vec![],
+        false,
+        false,
+    )
+    .await;
+
+    let srv_tok: Value = http
+        .post(format!("{}/api/v1/federation/tokens", node_srv.base_url))
+        .bearer_auth(&node_srv.admin_token)
+        .json(&json!({ "label": "nat" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let srv_secret = srv_tok["token"].as_str().unwrap().to_string();
+    http.post(format!("{}/api/v1/federation/hubs", node_nat.base_url))
+        .bearer_auth(&node_nat.admin_token)
+        .json(&json!({
+            "display_name": "Srv",
+            "url": node_srv.base_url,
+            "auth_token": srv_secret,
+            "peer_prefix": "srv",
+            "auto_sync_peers": false
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    let nat_node_id = node_nat.state.federation.config_snapshot().await.node_id;
+    let now = flock_core::now_unix_ms();
+    let nat_hub = flock_core::RemoteHubRecord {
+        id: "hub-nat-inbound".into(),
+        remote_node_id: Some(nat_node_id.clone()),
+        display_name: "NatInbound".into(),
+        os: None,
+        url: "http://127.0.0.1:9".into(),
+        fallback_urls: vec!["http://100.64.0.2:47200".into()],
+        auth_token: "flk_fed_unused".into(),
+        peer_prefix: "nat".into(),
+        mode: flock_core::RemoteHubMode::Manual,
+        enabled: true,
+        auto_sync_peers: false,
+        exposed_remote_peers: None,
+        last_seen_at: None,
+        last_error: None,
+        created_at: now,
+        updated_at: now,
+    };
+    node_srv.state.store.upsert_remote_hub(&nat_hub).unwrap();
+    assert!(
+        wait_until(Duration::from_secs(5), || async {
+            node_srv
+                .state
+                .federation
+                .get_active_conn_for_node(&nat_node_id, &node_srv.state)
+                .await
+                .is_some()
+        })
+        .await
+    );
+
+    let probe = node_srv
+        .state
+        .federation
+        .probe_and_sync_hub(&node_srv.state, &nat_hub.id)
+        .await
+        .unwrap();
+    assert!(probe.ok);
+    assert_eq!(probe.connected_url.as_deref(), Some("ws://inbound"));
+    let candidates = node_srv
+        .state
+        .federation
+        .ordered_candidate_urls(&nat_hub)
+        .await;
+    assert!(
+        !candidates.iter().any(|u| u.starts_with("ws://")),
+        "ordered_candidate_urls must skip synthetic ws://inbound: {candidates:?}"
+    );
+    assert_eq!(
+        candidates,
+        vec![
+            "http://127.0.0.1:9".to_string(),
+            "http://100.64.0.2:47200".to_string()
+        ]
+    );
+
+    // Part B: http_post_hub and http_get_hub continue past 403 `forbidden Host header`
+    async fn bad_403() -> impl IntoResponse {
+        (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "forbidden Host header" })),
+        )
+    }
+    async fn good_200() -> impl IntoResponse {
+        (StatusCode::OK, Json(json!({ "ok": true, "via": "fallback" })))
+    }
+    let bad_app = Router::new()
+        .route("/test", post(bad_403))
+        .route("/test", get(bad_403));
+    let good_app = Router::new()
+        .route("/test", post(good_200))
+        .route("/test", get(good_200));
+
+    let bad_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bad_addr = bad_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(bad_listener, bad_app).await;
+    });
+    let good_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let good_addr = good_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(good_listener, good_app).await;
+    });
+
+    let fallback_hub = flock_core::RemoteHubRecord {
+        id: "hub-403-fb".into(),
+        remote_node_id: None,
+        display_name: "Fallback403".into(),
+        os: None,
+        url: format!("http://127.0.0.1:{}", bad_addr.port()),
+        fallback_urls: vec![format!("http://127.0.0.1:{}", good_addr.port())],
+        auth_token: String::new(),
+        peer_prefix: "fb".into(),
+        mode: flock_core::RemoteHubMode::Manual,
+        enabled: true,
+        auto_sync_peers: false,
+        exposed_remote_peers: None,
+        last_seen_at: None,
+        last_error: None,
+        created_at: now,
+        updated_at: now,
+    };
+
+    let post_val = node_srv
+        .state
+        .federation
+        .http_post_hub(&http, &fallback_hub, "/test", &json!({}), Duration::from_secs(3))
+        .await
+        .expect("http_post_hub should advance past 403 forbidden Host header");
+    assert_eq!(post_val["via"], json!("fallback"));
+
+    let (used_base, get_val) = node_srv
+        .state
+        .federation
+        .http_get_hub(&http, &fallback_hub, "/test", Duration::from_secs(3))
+        .await
+        .expect("http_get_hub should advance past 403 forbidden Host header");
+    assert_eq!(get_val["via"], json!("fallback"));
+    assert_eq!(used_base, format!("http://127.0.0.1:{}", good_addr.port()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn federated_dispatch_no_double_wrap_and_origin_room_id_flock_send_mirrors_back() {
+    let node_mac = start_federated_node("mac-wrap", None).await;
+    let node_win = start_federated_node("win-wrap", None).await;
+    let http = reqwest::Client::new();
+
+    enable_federation(
+        &http,
+        &node_mac,
+        FederationListenMode::LoopbackOnly,
+        false,
+        Some(&node_mac.base_url),
+        vec![],
+        false,
+        false,
+    )
+    .await;
+    enable_federation(
+        &http,
+        &node_win,
+        FederationListenMode::LoopbackOnly,
+        false,
+        Some(&node_win.base_url),
+        vec![],
+        false,
+        false,
+    )
+    .await;
+
+    let (_win_ws_tx, win_injected) = connect_mock_adapter_with_sessions(
+        &format!("ws://127.0.0.1:{}", node_win.addr.port()),
+        &node_win.peer_token,
+        "dsh",
+        vec![SessionRef {
+            peer_id: "dsh".into(),
+            session_id: "win-dsh-sess-1".into(),
+            title: Some("Win DSH".into()),
+            workspace_path: Some("C:\\repo".into()),
+            run_state: RunState::Idle,
+            summary: None,
+            updated_at: now_unix_secs(),
+        }],
+    )
+    .await;
+
+    let win_tok: Value = http
+        .post(format!("{}/api/v1/federation/tokens", node_win.base_url))
+        .bearer_auth(&node_win.admin_token)
+        .json(&json!({ "label": "mac" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let win_secret = win_tok["token"].as_str().unwrap().to_string();
+
+    let mac_tok: Value = http
+        .post(format!("{}/api/v1/federation/tokens", node_mac.base_url))
+        .bearer_auth(&node_mac.admin_token)
+        .json(&json!({ "label": "win" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mac_secret = mac_tok["token"].as_str().unwrap().to_string();
+
+    http.post(format!("{}/api/v1/federation/hubs", node_mac.base_url))
+        .bearer_auth(&node_mac.admin_token)
+        .json(&json!({
+            "display_name": "WinHub",
+            "url": node_win.base_url,
+            "auth_token": win_secret,
+            "peer_prefix": "win",
+            "auto_sync_peers": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    http.post(format!("{}/api/v1/federation/hubs", node_win.base_url))
+        .bearer_auth(&node_win.admin_token)
+        .json(&json!({
+            "display_name": "MacHub",
+            "url": node_mac.base_url,
+            "auth_token": mac_secret,
+            "peer_prefix": "mac",
+            "auto_sync_peers": true
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    assert!(
+        wait_until(Duration::from_secs(5), || async {
+            node_mac.state.store.get_peer("win:dsh").unwrap().is_some()
+        })
+        .await
+    );
+
+    // 1. Mac dispatches from `room-mac-1` to `win:dsh`
+    node_mac
+        .state
+        .store
+        .ensure_room(Some("room-mac-1"), Some("Mac Room"))
+        .unwrap();
+    let send_res = http
+        .post(format!("{}/api/v1/messages", node_mac.base_url))
+        .bearer_auth(&node_mac.admin_token)
+        .json(&SendMessageRequest {
+            from_peer: Some("human".into()),
+            from_session: None,
+            room_id: Some("room-mac-1".into()),
+            room_title: Some("Mac Room".into()),
+            targets: vec![TargetRoute {
+                peer_id: "win:dsh".into(),
+                session_strategy: SessionStrategy::Existing {
+                    session_id: "win-dsh-sess-1".into(),
+                },
+            }],
+            content: "hello windows peer".into(),
+            reply_to: None,
+            attachments: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(send_res.status().is_success());
+
+    assert!(
+        wait_until(Duration::from_secs(5), || async {
+            !win_injected.lock().unwrap().is_empty()
+        })
+        .await
+    );
+
+    // Windows mapped room exists and stores raw content without Mac's `[Flock message from ...]` wrapper
+    let links = node_win
+        .state
+        .store
+        .find_room_links_by_remote_room("room-mac-1")
+        .unwrap();
+    assert_eq!(links.len(), 1);
+    let win_room_id = links[0].local_room_id.clone();
+    assert_ne!(win_room_id, "room-mac-1");
+
+    let win_msgs = node_win
+        .state
+        .store
+        .list_room_messages(&win_room_id, 10)
+        .unwrap();
+    assert_eq!(win_msgs.len(), 1);
+    assert_eq!(win_msgs[0].content, "hello windows peer");
+    assert!(
+        !win_msgs[0].content.contains("[Flock message from")
+            && !win_msgs[0].content.contains("room-mac-1"),
+        "remote stored message must not contain origin room wrapper: {:?}",
+        win_msgs[0].content
+    );
+
+    let injected_prompt = {
+        let guard = win_injected.lock().unwrap();
+        guard[0].1["text"].as_str().unwrap_or("").to_string()
+    };
+    assert!(
+        injected_prompt.contains(&win_room_id) && !injected_prompt.contains("room-mac-1"),
+        "win:dsh prompt should contain Windows room ID only: {injected_prompt}"
+    );
+
+    // 2. Even if win:dsh passes origin `room-mac-1` in flock_send, it remaps to `win_room_id`,
+    // creates NO orphan `room-mac-1` on Windows, and mirrors `PeerReply` back to Mac's `room-mac-1`.
+    let manual_reply = http
+        .post(format!("{}/api/v1/messages", node_win.base_url))
+        .bearer_auth(&node_win.peer_token)
+        .json(&SendMessageRequest {
+            from_peer: Some("dsh".into()),
+            from_session: Some("win-dsh-sess-1".into()),
+            room_id: Some("room-mac-1".into()),
+            room_title: None,
+            targets: vec![TargetRoute {
+                peer_id: "human".into(),
+                session_strategy: SessionStrategy::Auto,
+            }],
+            content: "manual reply from win dsh".into(),
+            reply_to: None,
+            attachments: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(manual_reply.status().is_success());
+    let manual_resp: SendMessageResponse = manual_reply.json().await.unwrap();
+    assert_eq!(manual_resp.room_id, win_room_id);
+    assert!(
+        node_win.state.store.get_room("room-mac-1").unwrap().is_none(),
+        "must NOT create orphan room-mac-1 on Windows"
+    );
+
+    let mirrored_back = wait_until(Duration::from_secs(5), || async {
+        node_mac
+            .state
+            .store
+            .list_room_messages("room-mac-1", 10)
+            .unwrap()
+            .iter()
+            .any(|m| m.content == "manual reply from win dsh" && m.from_peer == "win:dsh")
+    })
+    .await;
+    assert!(
+        mirrored_back,
+        "reply remapped from origin room_id must mirror back to Mac's room-mac-1"
+    );
+}
