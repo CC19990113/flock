@@ -3332,6 +3332,16 @@ async fn push_event_rpc_acks_when_outbound_disabled_and_remote_rpc_error_not_rep
     })
     .await;
     assert!(synced);
+    let ws_ready = wait_until(Duration::from_secs(5), || async {
+        node_public
+            .state
+            .federation
+            .get_active_conn_for_node(&nat_node_id, &node_public.state)
+            .await
+            .is_some()
+    })
+    .await;
+    assert!(ws_ready, "NAT outbound WS + Hello should register on node_public");
 
     let room = node_nat
         .state
