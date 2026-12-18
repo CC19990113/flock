@@ -1516,6 +1516,8 @@ impl FlockStore {
             )));
         }
 
+        tx.execute("DELETE FROM federation_goal_links WHERE local_goal_id = ?1", params![goal_id])
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
         tx.execute("DELETE FROM goal_locks WHERE goal_id = ?1", params![goal_id])
             .map_err(|e| FlockError::Storage(e.to_string()))?;
         tx.execute("DELETE FROM goal_events WHERE goal_id = ?1", params![goal_id])

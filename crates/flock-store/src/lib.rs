@@ -1161,6 +1161,11 @@ impl FlockStore {
         let tx = conn
             .transaction()
             .map_err(|e| FlockError::Storage(e.to_string()))?;
+        tx.execute(
+            "DELETE FROM federation_room_links WHERE local_room_id = ?1",
+            params![id],
+        )
+        .map_err(|e| FlockError::Storage(e.to_string()))?;
         tx.execute("DELETE FROM deliveries WHERE room_id = ?1", params![id])
             .map_err(|e| FlockError::Storage(e.to_string()))?;
         tx.execute("DELETE FROM messages WHERE room_id = ?1", params![id])

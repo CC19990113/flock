@@ -191,10 +191,24 @@ impl FlockStore {
     }
 
     pub fn delete_remote_hub(&self, id: &str) -> Result<bool> {
-        let conn = self.lock_conn()?;
-        let affected = conn
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        tx.execute(
+            "DELETE FROM federation_room_links WHERE remote_hub_id = ?1",
+            params![id],
+        )
+        .map_err(|e| FlockError::Storage(e.to_string()))?;
+        tx.execute(
+            "DELETE FROM federation_goal_links WHERE remote_hub_id = ?1",
+            params![id],
+        )
+        .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let affected = tx
             .execute("DELETE FROM remote_hubs WHERE id = ?1", params![id])
             .map_err(|e| FlockError::Storage(e.to_string()))?;
+        tx.commit().map_err(|e| FlockError::Storage(e.to_string()))?;
         Ok(affected > 0)
     }
 
@@ -891,5 +905,46 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(found.workspace_path.as_deref(), Some("C:\\repo"));
+
+        // Cascade cleanup on delete_room and delete_remote_hub
+        let room = store.ensure_room(Some("room-link-1"), Some("Room Link 1")).unwrap();
+        store
+            .upsert_federation_room_link(&FederationRoomLink {
+                local_room_id: room.id.clone(),
+                remote_hub_id: "hub-win".to_string(),
+                remote_room_id: "remote-room-1".to_string(),
+                remote_peer_id: "claude".to_string(),
+                local_peer_id: "win:claude".to_string(),
+                updated_at: now,
+            })
+            .unwrap();
+        assert_eq!(store.find_room_links_by_local(&room.id).unwrap().len(), 1);
+        assert!(store.delete_room(&room.id).unwrap());
+        assert!(store.find_room_links_by_local(&room.id).unwrap().is_empty());
+
+        store
+            .upsert_federation_room_link(&FederationRoomLink {
+                local_room_id: "room-link-2".to_string(),
+                remote_hub_id: "hub-win".to_string(),
+                remote_room_id: "remote-room-2".to_string(),
+                remote_peer_id: "claude".to_string(),
+                local_peer_id: "win:claude".to_string(),
+                updated_at: now,
+            })
+            .unwrap();
+        store
+            .upsert_federation_goal_link(&FederationGoalLink {
+                local_task_id: "ltask-1".to_string(),
+                local_goal_id: "lgoal-1".to_string(),
+                remote_hub_id: "hub-win".to_string(),
+                remote_room_id: "remote-room-goal".to_string(),
+                remote_peer_id: "claude".to_string(),
+                local_peer_id: "win:claude".to_string(),
+                created_at: now,
+            })
+            .unwrap();
+        assert!(store.delete_remote_hub("hub-win").unwrap());
+        assert!(store.find_room_links_by_local("room-link-2").unwrap().is_empty());
+        assert!(store.get_federation_goal_link("ltask-1").unwrap().is_none());
     }
 }
