@@ -5849,3 +5849,82 @@ async fn test_zcode_work_record_and_session_enrichment() {
         wr.steps
     );
 }
+
+#[tokio::test]
+async fn test_mcp_service_disables_idle_kill_and_streams_sse() {
+    let (addr, _state, _dir) = start_test_hub().await;
+    let session_mgr = flock_hub::mcp::build_mcp_session_manager();
+    assert!(
+        session_mgr.session_config.keep_alive.is_none(),
+        "rmcp session keep_alive must be disabled so >=300s flock_wait_inbox calls are never silently killed"
+    );
+
+    let http = reqwest::Client::new();
+    let mcp_url = format!("http://{addr}/mcp?peer=antigravity");
+
+    let init_resp = http
+        .post(&mcp_url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "sse-test", "version": "0.2.0" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(init_resp.status().is_success());
+    let mcp_session = init_resp
+        .headers()
+        .get("mcp-session-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    http.post(&mcp_url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Mcp-Session-Id", &mcp_session)
+        .json(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
+        .send()
+        .await
+        .unwrap();
+
+    let call_resp = http
+        .post(&mcp_url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Mcp-Session-Id", &mcp_session)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "flock_roster",
+                "arguments": {}
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(call_resp.status().is_success());
+    let ct = call_resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    assert!(
+        ct.contains("text/event-stream"),
+        "MCP tool response must use text/event-stream for SSE keep-alive streaming, got: {ct}"
+    );
+    let parsed = parse_mcp_json_or_sse(call_resp).await;
+    assert!(parsed["result"]["content"][0]["text"].is_string());
+}

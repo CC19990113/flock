@@ -38,15 +38,24 @@ impl FlockMcpServer {
     }
 }
 
+/// Builds the local MCP session manager with idle-kill disabled so >=300s long-polls survive.
+pub fn build_mcp_session_manager() -> LocalSessionManager {
+    let mut session_manager = LocalSessionManager::default();
+    // SSE keep-alive pings do not reset rmcp's idle_deadline; disable it so >=300s long-polls aren't silently killed.
+    session_manager.session_config.keep_alive = None;
+    session_manager
+}
+
 pub fn build_mcp_service(
     state: Arc<HubState>,
 ) -> StreamableHttpService<FlockMcpServer, LocalSessionManager> {
     let config = StreamableHttpServerConfig::default()
-        .with_json_response(true)
+        .with_json_response(false)
         .with_legacy_session_mode(true);
+    let session_manager = build_mcp_session_manager();
     StreamableHttpService::new(
         move || Ok(FlockMcpServer::new(Arc::clone(&state))),
-        Arc::new(LocalSessionManager::default()),
+        Arc::new(session_manager),
         config,
     )
 }

@@ -56,15 +56,6 @@ function writeStdoutMessage(msg) {
   process.stdout.write(`${JSON.stringify(msg)}\n`);
 }
 
-function writeJsonRpcError(id, code, message) {
-  if (id === undefined || id === null) return;
-  writeStdoutMessage({
-    jsonrpc: '2.0',
-    id,
-    error: { code, message },
-  });
-}
-
 async function consumeSseResponse(response, onEvent) {
   if (!response.body) return;
   const decoder = new TextDecoder();
@@ -127,6 +118,7 @@ async function readHttpJsonRpcMessages(response, onMessage) {
 
 export class FlockMcpBridge {
   #mcpUrl;
+  #writeMessage;
   #sessionId;
   #lastInitialize;
   #sawInitialized = false;
@@ -138,6 +130,16 @@ export class FlockMcpBridge {
   constructor(options = {}) {
     const peerId = options.peerId || DEFAULT_PEER_ID;
     this.#mcpUrl = options.mcpUrl || resolveMcpUrl(peerId);
+    this.#writeMessage = typeof options.writeMessage === 'function' ? options.writeMessage : writeStdoutMessage;
+  }
+
+  #writeError(id, code, message) {
+    if (id === undefined || id === null) return;
+    this.#writeMessage({
+      jsonrpc: '2.0',
+      id,
+      error: { code, message },
+    });
   }
 
   async #postRaw(body, signal) {
@@ -215,6 +217,9 @@ export class FlockMcpBridge {
           if (this.#rehandshakePromise && msg.method !== 'initialize') {
             await this.#rehandshakePromise.catch(() => {});
           }
+          if (!this.#sessionId && msg.method !== 'initialize' && Boolean(this.#lastInitialize)) {
+            await this.#rehandshake();
+          }
 
           let res = await this.#postRaw(msg, this.#shutdownController.signal);
           const shouldRecover =
@@ -230,7 +235,7 @@ export class FlockMcpBridge {
 
           if (!res.ok) {
             const errBody = await res.text().catch(() => '');
-            writeJsonRpcError(
+            this.#writeError(
               reqId,
               res.status === 401 ? -32001 : -32000,
               `Flock MCP HTTP ${res.status} ${res.statusText}${errBody ? `: ${errBody}` : ''}`,
@@ -243,13 +248,40 @@ export class FlockMcpBridge {
             return;
           }
 
+          const expectsResponse = reqId !== undefined && reqId !== null;
+          let sawResponse = false;
           await readHttpJsonRpcMessages(res, (outMsg) => {
-            writeStdoutMessage(outMsg);
+            if (
+              expectsResponse &&
+              outMsg &&
+              typeof outMsg === 'object' &&
+              outMsg.id === reqId &&
+              ('result' in outMsg || 'error' in outMsg)
+            ) {
+              sawResponse = true;
+            }
+            this.#writeMessage(outMsg);
           });
+
+          if (expectsResponse && !sawResponse) {
+            this.#sessionId = undefined;
+            this.#writeError(
+              reqId,
+              -32002,
+              'Flock MCP stream closed before returning a response (flockd may have restarted or dropped the session); retry the call.',
+            );
+          }
         } catch (err) {
           if (this.#closed || this.#shutdownController.signal.aborted) return;
-          const reason = err instanceof Error ? err.message : String(err);
-          writeJsonRpcError(reqId, -32000, `Flock MCP bridge error: ${reason}`);
+          if (err?.name !== 'AbortError') {
+            this.#sessionId = undefined;
+          }
+          const baseReason = err instanceof Error ? err.message : String(err);
+          const causeCode = err?.cause?.code;
+          const causeMessage = err?.cause?.message;
+          const causeDetail = causeCode || causeMessage;
+          const reason = causeDetail ? `${baseReason} (${causeDetail})` : baseReason;
+          this.#writeError(reqId, -32000, `Flock MCP bridge error: ${reason}`);
         } finally {
           resolve();
         }
