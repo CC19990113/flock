@@ -77,8 +77,14 @@ enum PostUpdateSyncDecision {
     NeedsSync { previous_version: Option<String> },
 }
 
+fn default_health_ok() -> bool {
+    true
+}
+
 #[derive(Debug, Deserialize)]
 struct DaemonHealthPayload {
+    #[serde(default = "default_health_ok")]
+    ok: bool,
     #[serde(default)]
     version: String,
 }
@@ -162,6 +168,156 @@ fn write_last_synced_version(flock_home: &Path, version: &str) -> std::io::Resul
     }
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn health_matches_expected_version(payload: &DaemonHealthPayload, expected_version: &str) -> bool {
+    if !payload.ok {
+        return false;
+    }
+    let reported = strip_v_prefix(&payload.version);
+    let expected = strip_v_prefix(expected_version);
+    !reported.is_empty() && reported == expected
+}
+
+async fn wait_for_daemon_health(
+    client: &reqwest::Client,
+    health_url: &str,
+    expected_version: Option<&str>,
+    deadline: Instant,
+) -> bool {
+    while Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if let Ok(resp) = client
+            .get(health_url)
+            .timeout(Duration::from_millis(900))
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                match expected_version {
+                    Some(expected) => {
+                        if let Ok(payload) = resp.json::<DaemonHealthPayload>().await {
+                            if health_matches_expected_version(&payload, expected) {
+                                return true;
+                            }
+                        }
+                    }
+                    None => return true,
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "windows")]
+fn open_daemon_log_stdio() -> (Stdio, Stdio) {
+    let logs_dir = crate::flock_home_dir().join("logs");
+    let _ = std::fs::create_dir_all(&logs_dir);
+    let log_path = logs_dir.join("flockd-app.log");
+    match OpenOptions::new().create(true).append(true).open(&log_path) {
+        Ok(file) => match file.try_clone() {
+            Ok(err_file) => (Stdio::from(file), Stdio::from(err_file)),
+            Err(_) => (Stdio::from(file), Stdio::null()),
+        },
+        Err(_) => (Stdio::null(), Stdio::null()),
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) async fn restart_daemon_service_and_wait(
+    client: &reqwest::Client,
+    health_url: &str,
+    timeout: Duration,
+) -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+    let Some(bin) = crate::resolve_flock_binary() else {
+        return false;
+    };
+
+    let deadline = Instant::now() + timeout;
+    let image_name = bin
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("flock.exe")
+        .to_string();
+    let proc_stem = bin
+        .file_stem()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("flock")
+        .to_string();
+
+    // Windows has no `launchctl`-backed `flock.exe service restart`; stop any running
+    // daemon cleanly, wait briefly for the listening socket to release, then spawn a
+    // detached, windowless `flock.exe daemon`.
+    let _ = tokio::task::spawn_blocking(move || {
+        let taskkill_res = Command::new("taskkill")
+            .args(["/F", "/IM", &image_name])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+        if taskkill_res.is_err() {
+            let _ = Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-Command",
+                    "if ($env:FLOCK_PROC_NAME) { Get-Process -Name $env:FLOCK_PROC_NAME -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue }",
+                ])
+                .env("FLOCK_PROC_NAME", &proc_stem)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+        }
+    })
+    .await;
+
+    let stop_wait = timeout.min(Duration::from_secs(2));
+    let stop_deadline = Instant::now() + stop_wait;
+    while Instant::now() < stop_deadline {
+        let still_up = client
+            .get(health_url)
+            .timeout(Duration::from_millis(300))
+            .send()
+            .await
+            .is_ok_and(|r| r.status().is_success());
+        if !still_up {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let spawn_res = tokio::task::spawn_blocking(move || {
+        let (stdout_cfg, stderr_cfg) = open_daemon_log_stdio();
+        Command::new(&bin)
+            .arg("daemon")
+            .stdin(Stdio::null())
+            .stdout(stdout_cfg)
+            .stderr(stderr_cfg)
+            .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
+            .spawn()
+    })
+    .await;
+
+    if !matches!(spawn_res, Ok(Ok(_))) {
+        return false;
+    }
+
+    wait_for_daemon_health(client, health_url, Some(CURRENT_VERSION), deadline).await
+}
+
+#[cfg(not(target_os = "windows"))]
 pub(crate) async fn restart_daemon_service_and_wait(
     client: &reqwest::Client,
     health_url: &str,
@@ -171,17 +327,12 @@ pub(crate) async fn restart_daemon_service_and_wait(
         return false;
     };
     let spawn_res = tokio::task::spawn_blocking(move || {
-        let mut cmd = Command::new(&bin);
-        cmd.args(["service", "restart"])
+        Command::new(&bin)
+            .args(["service", "restart"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
-        }
-        cmd.status()
+            .stderr(Stdio::null())
+            .status()
     })
     .await;
 
@@ -190,16 +341,7 @@ pub(crate) async fn restart_daemon_service_and_wait(
         return false;
     }
 
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        if let Ok(resp) = client.get(health_url).send().await {
-            if resp.status().is_success() {
-                return true;
-            }
-        }
-    }
-    false
+    wait_for_daemon_health(client, health_url, None, Instant::now() + timeout).await
 }
 
 #[tauri::command]
@@ -922,28 +1064,15 @@ open "$TARGET_APP"
     })
 }
 
-#[cfg(target_os = "windows")]
-async fn install_platform_package(
-    app: AppHandle,
-    stage_dir: PathBuf,
-    installer_path: PathBuf,
-) -> Result<InstallUpdateResult, String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-    let pid_str = std::process::id().to_string();
-    let app_exe = std::env::current_exe().unwrap_or_default();
-    let cli_hint = app_exe
-        .parent()
-        .map(|d| d.join("flock.exe"))
-        .unwrap_or_default();
-
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn windows_silent_update_ps_script() -> &'static str {
     // All paths are passed strictly via environment variables (zero string interpolation)
     // so arbitrary characters in temp paths cannot inject into PowerShell.
     // Runs NSIS silently (`/S`) so no "Already Installed" wizard dialog pops up, stops
-    // any running `flock.exe` holding file locks beforehand, syncs daemon + adapters
-    // afterward, relaunches Flock Desktop, and always cleans up the temp staging dir.
-    let ps_script = r#"
+    // any running `flock.exe` (and lingering desktop processes) holding file locks
+    // beforehand, applies harness configs afterward, relaunches Flock Desktop (which
+    // spawns `flock.exe daemon`), and always cleans up the temp staging dir.
+    r#"
 $ErrorActionPreference = 'SilentlyContinue'
 try {
   $oldPid = [int]$env:FLOCK_OLD_PID
@@ -961,12 +1090,9 @@ try {
     $candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
   }
 
-  # Stop running flock.exe daemon before NSIS overwrites binaries in %LOCALAPPDATA%\Flock
-  $prevFlock = & $findFlockExe
-  if ($prevFlock) {
-    & $prevFlock service stop *> $null
-  }
+  # Stop running flock.exe daemon (and any lingering desktop processes) before NSIS overwrites binaries in %LOCALAPPDATA%\Flock
   Get-Process -Name 'flock' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+  Get-Process -Name 'flock-desktop','Flock' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
   Start-Sleep -Milliseconds 400
 
   $proc = Start-Process -FilePath $env:FLOCK_INSTALLER -ArgumentList '/S' -Wait -PassThru
@@ -976,12 +1102,8 @@ try {
       if ($env:FLOCK_LOG_DIR) {
         New-Item -ItemType Directory -Force -Path $env:FLOCK_LOG_DIR | Out-Null
         $logFile = Join-Path $env:FLOCK_LOG_DIR 'update-sync.log'
-        & $flockExe service restart *>> $logFile
-        Start-Sleep -Seconds 1
         & $flockExe apply all *>> $logFile
       } else {
-        & $flockExe service restart *> $null
-        Start-Sleep -Seconds 1
         & $flockExe apply all *> $null
       }
     }
@@ -1003,7 +1125,26 @@ try {
     Remove-Item -LiteralPath $env:FLOCK_STAGE_DIR -Recurse -Force -ErrorAction SilentlyContinue
   }
 }
-"#;
+"#
+}
+
+#[cfg(target_os = "windows")]
+async fn install_platform_package(
+    app: AppHandle,
+    stage_dir: PathBuf,
+    installer_path: PathBuf,
+) -> Result<InstallUpdateResult, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let pid_str = std::process::id().to_string();
+    let app_exe = std::env::current_exe().unwrap_or_default();
+    let cli_hint = app_exe
+        .parent()
+        .map(|d| d.join("flock.exe"))
+        .unwrap_or_default();
+
+    let ps_script = windows_silent_update_ps_script();
 
     let log_dir = crate::flock_home_dir().join("logs");
     Command::new("powershell.exe")
@@ -1258,5 +1399,88 @@ notavalidhash  Flock_0.2.6_x64-setup.exe
             evaluate_post_update_sync_action(home, "0.2.10"),
             PostUpdateSyncDecision::AlreadySynced
         );
+    }
+
+    #[test]
+    fn windows_update_ps_script_avoids_macos_service_commands_and_keeps_update_steps() {
+        let script = windows_silent_update_ps_script();
+
+        assert!(!script.contains("service stop"));
+        assert!(!script.contains("service restart"));
+        assert!(!script.contains("$prevFlock"));
+
+        assert!(script.contains("Get-Process -Name 'flock'"));
+        assert!(script.contains("'flock-desktop','Flock'"));
+        assert!(script.contains("Stop-Process -Force"));
+        assert!(script.contains("'/S'"));
+        assert!(script.contains("-Wait"));
+        assert!(script.contains("apply all"));
+        assert!(script.contains("update-sync.log"));
+        assert!(script.contains("flock-desktop.exe"));
+        assert!(script.contains("Start-Process -FilePath $flockApp"));
+    }
+
+    #[test]
+    fn health_matches_expected_version_checks_ok_and_version() {
+        let ready: DaemonHealthPayload =
+            serde_json::from_str(r#"{"ok":true,"version":"0.2.12"}"#).unwrap();
+        assert!(health_matches_expected_version(&ready, "0.2.12"));
+        assert!(health_matches_expected_version(&ready, "v0.2.12"));
+        assert!(!health_matches_expected_version(&ready, "0.2.11"));
+
+        let not_ok: DaemonHealthPayload =
+            serde_json::from_str(r#"{"ok":false,"version":"0.2.12"}"#).unwrap();
+        assert!(!health_matches_expected_version(&not_ok, "0.2.12"));
+
+        let omitted_ok: DaemonHealthPayload =
+            serde_json::from_str(r#"{"version":"v0.2.12"}"#).unwrap();
+        assert!(health_matches_expected_version(&omitted_ok, "0.2.12"));
+
+        let empty_ver: DaemonHealthPayload =
+            serde_json::from_str(r#"{"ok":true,"version":""}"#).unwrap();
+        assert!(!health_matches_expected_version(&empty_ver, "0.2.12"));
+    }
+
+    #[tokio::test]
+    async fn wait_for_daemon_health_waits_for_expected_version() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for idx in 0..3 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                let body = if idx == 0 {
+                    r#"{"ok":true,"version":"0.2.11"}"#
+                } else {
+                    r#"{"ok":true,"version":"0.2.12"}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let health_url = format!("http://{addr}/healthz");
+        let matched = wait_for_daemon_health(
+            &client,
+            &health_url,
+            Some("0.2.12"),
+            Instant::now() + Duration::from_secs(3),
+        )
+        .await;
+        assert!(matched);
+
+        server.abort();
     }
 }
