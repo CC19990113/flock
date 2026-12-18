@@ -1,0 +1,1160 @@
+import React, { useEffect, useState } from "react";
+import {
+  Activity,
+  Check,
+  Copy,
+  Globe,
+  KeyRound,
+  Link2,
+  Pencil,
+  Plus,
+  Radio,
+  RefreshCw,
+  ShieldCheck,
+  Trash2,
+  Wifi,
+  X,
+} from "lucide-react";
+import { toast } from "sonner";
+import { api, formatDateTime } from "../api";
+import { fmt } from "../i18n";
+import { usePreferences } from "../PreferencesContext";
+import type {
+  CreateFederationTokenResponse,
+  FederationListenMode,
+  FederationStatusResponse,
+  PairRequestsResponse,
+  RemoteHubSummary,
+} from "../types";
+import { SelectDropdown } from "./Dropdown";
+import { ConfirmDialog } from "./ui/AlertDialog";
+import { UiSwitch } from "./ui/Switch";
+
+interface FederationViewProps {
+  online: boolean;
+  status: FederationStatusResponse | null;
+  onRefresh: () => Promise<void>;
+}
+
+async function copyText(text: string): Promise<boolean> {
+  if (!text) return false;
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // fallback below
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+export const FederationView: React.FC<FederationViewProps> = ({
+  online,
+  status,
+  onRefresh,
+}) => {
+  const { t, resolvedLocale } = usePreferences();
+
+  // Local node settings form state
+  const [displayName, setDisplayName] = useState("");
+  const [enabled, setEnabled] = useState(false);
+  const [listenMode, setListenMode] = useState<FederationListenMode>("loopback_only");
+  const [discoverable, setDiscoverable] = useState(true);
+  const [allowLanPairing, setAllowLanPairing] = useState(true);
+  const [externalUrl, setExternalUrl] = useState("");
+  const [allowedHosts, setAllowedHosts] = useState("");
+  const [allowAnyTunnelHost, setAllowAnyTunnelHost] = useState(false);
+  const [allowRemoteVerifyCmd, setAllowRemoteVerifyCmd] = useState(false);
+  const [savingConfig, setSavingConfig] = useState(false);
+  const [listenChangedNotice, setListenChangedNotice] = useState(false);
+
+  // Inbound tokens state
+  const [newTokenLabel, setNewTokenLabel] = useState("");
+  const [creatingToken, setCreatingToken] = useState(false);
+  const [createdToken, setCreatedToken] = useState<CreateFederationTokenResponse | null>(null);
+  const [revokingTokenId, setRevokingTokenId] = useState<string | null>(null);
+
+  // LAN pairing state
+  const [pairRequests, setPairRequests] = useState<PairRequestsResponse>({
+    incoming: [],
+    outgoing: [],
+  });
+  const [manualPairUrl, setManualPairUrl] = useState("");
+  const [pairPrefixByTarget, setPairPrefixByTarget] = useState<Record<string, string>>({});
+  const [pairingTarget, setPairingTarget] = useState<string | null>(null);
+  const [pairActionId, setPairActionId] = useState<string | null>(null);
+
+  // Manual / edit hub modal state
+  const [hubModalOpen, setHubModalOpen] = useState(false);
+  const [editingHub, setEditingHub] = useState<RemoteHubSummary | null>(null);
+  const [hubName, setHubName] = useState("");
+  const [hubUrl, setHubUrl] = useState("");
+  const [hubFallbackUrls, setHubFallbackUrls] = useState("");
+  const [hubToken, setHubToken] = useState("");
+  const [hubPrefix, setHubPrefix] = useState("");
+  const [hubEnabled, setHubEnabled] = useState(true);
+  const [hubAutoSync, setHubAutoSync] = useState(true);
+  const [savingHub, setSavingHub] = useState(false);
+
+  const [testingHubId, setTestingHubId] = useState<string | null>(null);
+  const [syncingHubId, setSyncingHubId] = useState<string | null>(null);
+  const [confirmDeleteHub, setConfirmDeleteHub] = useState<RemoteHubSummary | null>(null);
+  const [deletingHub, setDeletingHub] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+
+  useEffect(() => {
+    if (!status) return;
+    const cfg = status.config;
+    setDisplayName(cfg.display_name);
+    setEnabled(cfg.enabled);
+    setListenMode(cfg.listen_mode);
+    setDiscoverable(cfg.discoverable);
+    setAllowLanPairing(cfg.allow_lan_pairing);
+    setExternalUrl(cfg.external_url ?? "");
+    setAllowedHosts(cfg.allowed_hosts.join(", "));
+    setAllowAnyTunnelHost(cfg.allow_any_tunnel_host);
+    setAllowRemoteVerifyCmd(cfg.allow_remote_verify_cmd);
+  }, [status]);
+
+  const refreshPairRequests = async () => {
+    if (!online) return;
+    try {
+      const res = await api.listPairRequests();
+      setPairRequests(res);
+    } catch {
+      // ignore transient poll error
+    }
+  };
+
+  useEffect(() => {
+    void refreshPairRequests();
+  }, [online, status]);
+
+  const handleRefreshAll = async () => {
+    setRefreshing(true);
+    try {
+      await Promise.all([onRefresh(), refreshPairRequests()]);
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  const handleSaveConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingConfig(true);
+    const prevListen = status?.config.listen_mode;
+    try {
+      const parsedHosts = allowedHosts
+        .split(",")
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0);
+      const trimmedExt = externalUrl.trim();
+      await api.updateFederationConfig({
+        display_name: displayName.trim() || undefined,
+        enabled,
+        listen_mode: listenMode,
+        discoverable,
+        allow_lan_pairing: allowLanPairing,
+        external_url: trimmedExt.length > 0 ? trimmedExt : null,
+        allowed_hosts: parsedHosts,
+        allow_any_tunnel_host: allowAnyTunnelHost,
+        allow_remote_verify_cmd: allowRemoteVerifyCmd,
+      });
+      if (prevListen && prevListen !== listenMode) {
+        setListenChangedNotice(true);
+      }
+      await onRefresh();
+      toast.success(t.federation.configSavedToast);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingConfig(false);
+    }
+  };
+
+  const handleCreateToken = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const label = newTokenLabel.trim() || "remote-node";
+    setCreatingToken(true);
+    try {
+      const res = await api.createFederationToken({ label });
+      setCreatedToken(res);
+      setNewTokenLabel("");
+      await onRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCreatingToken(false);
+    }
+  };
+
+  const handleRevokeToken = async (id: string) => {
+    setRevokingTokenId(id);
+    try {
+      await api.deleteFederationToken(id);
+      if (createdToken?.summary.id === id) {
+        setCreatedToken(null);
+      }
+      await onRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRevokingTokenId(null);
+    }
+  };
+
+  const handleInitiatePairing = async (targetUrl: string, prefixKey?: string) => {
+    const cleanUrl = targetUrl.trim();
+    if (!cleanUrl) return;
+    setPairingTarget(cleanUrl);
+    try {
+      const prefix = prefixKey ? pairPrefixByTarget[prefixKey]?.trim() || undefined : undefined;
+      const tracker = await api.initiatePairing({
+        target_url: cleanUrl,
+        ...(prefix ? { peer_prefix: prefix } : {}),
+      });
+      toast.success(
+        fmt(t.federation.pairStartedToast, { code: tracker.verification_code })
+      );
+      setManualPairUrl("");
+      await Promise.all([onRefresh(), refreshPairRequests()]);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPairingTarget(null);
+    }
+  };
+
+  const handleApprovePair = async (requestId: string, fromName: string) => {
+    setPairActionId(requestId);
+    try {
+      await api.approvePairRequest(requestId);
+      toast.success(fmt(t.federation.approvedToast, { name: fromName }));
+      await Promise.all([onRefresh(), refreshPairRequests()]);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPairActionId(null);
+    }
+  };
+
+  const handleRejectPair = async (requestId: string) => {
+    setPairActionId(requestId);
+    try {
+      await api.rejectPairRequest(requestId);
+      toast.info(t.federation.rejectedToast);
+      await Promise.all([onRefresh(), refreshPairRequests()]);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPairActionId(null);
+    }
+  };
+
+  const openAddHubModal = () => {
+    setEditingHub(null);
+    setHubName("");
+    setHubUrl("");
+    setHubFallbackUrls("");
+    setHubToken("");
+    setHubPrefix("");
+    setHubEnabled(true);
+    setHubAutoSync(true);
+    setHubModalOpen(true);
+  };
+
+  const openEditHubModal = (hub: RemoteHubSummary) => {
+    setEditingHub(hub);
+    setHubName(hub.display_name);
+    setHubUrl(hub.url);
+    setHubFallbackUrls(hub.fallback_urls.join("\n"));
+    setHubToken("");
+    setHubPrefix(hub.peer_prefix);
+    setHubEnabled(hub.enabled);
+    setHubAutoSync(hub.auto_sync_peers);
+    setHubModalOpen(true);
+  };
+
+  const handleSaveHub = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingHub(true);
+    try {
+      const fallbacks = hubFallbackUrls
+        .split(/[\n,]+/)
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0);
+      if (editingHub) {
+        await api.updateRemoteHub(editingHub.id, {
+          display_name: hubName.trim(),
+          url: hubUrl.trim(),
+          fallback_urls: fallbacks,
+          ...(hubToken.trim() ? { auth_token: hubToken.trim() } : {}),
+          peer_prefix: hubPrefix.trim() || undefined,
+          enabled: hubEnabled,
+          auto_sync_peers: hubAutoSync,
+        });
+      } else {
+        await api.createRemoteHub({
+          display_name: hubName.trim() || "Remote Hub",
+          url: hubUrl.trim(),
+          fallback_urls: fallbacks,
+          auth_token: hubToken.trim(),
+          peer_prefix: hubPrefix.trim() || undefined,
+          enabled: hubEnabled,
+          auto_sync_peers: hubAutoSync,
+        });
+      }
+      toast.success(t.federation.hubSavedToast);
+      setHubModalOpen(false);
+      await onRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingHub(false);
+    }
+  };
+
+  const handleTestHub = async (id: string) => {
+    setTestingHubId(id);
+    try {
+      const res = await api.testRemoteHub(id);
+      if (res.ok) {
+        toast.success(
+          fmt(t.federation.testSuccessToast, {
+            url: res.connected_url ?? "-",
+            ms: res.latency_ms ?? 0,
+            count: res.remote_peers.length,
+          })
+        );
+      } else {
+        toast.error(
+          fmt(t.federation.testFailedToast, { err: res.error ?? "unreachable" })
+        );
+      }
+      await onRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTestingHubId(null);
+    }
+  };
+
+  const handleSyncHub = async (id: string) => {
+    setSyncingHubId(id);
+    try {
+      await api.syncRemoteHub(id);
+      await onRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSyncingHubId(null);
+    }
+  };
+
+  const handleDeleteHub = async () => {
+    if (!confirmDeleteHub) return;
+    setDeletingHub(true);
+    try {
+      await api.deleteRemoteHub(confirmDeleteHub.id);
+      toast.info(t.federation.hubDeletedToast);
+      setConfirmDeleteHub(null);
+      await onRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDeletingHub(false);
+    }
+  };
+
+  const cfg = status?.config;
+  const hubs = status?.hubs ?? [];
+  const lanNodes = status?.discovered_lan_nodes ?? [];
+  const pendingIncoming = (status?.pending_pair_requests ?? []).filter(
+    (p) => p.status === "pending"
+  );
+  const outgoingTrackers = pairRequests.outgoing.slice(0, 6);
+  const suggestedConnectUrl =
+    cfg?.external_url ||
+    status?.lan_urls[0] ||
+    (status?.bind_addr ? `http://${status.bind_addr}` : "http://127.0.0.1:47200");
+
+  return (
+    <div className="page-scroll" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+      {/* Top Action Bar */}
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          {status && (
+            <>
+              <span className="pill slate mono">
+                {t.federation.nodeIdLabel}: {status.config.node_id.slice(0, 14)}
+              </span>
+              <span className="pill slate mono">
+                {t.federation.bindAddrLabel}: {status.bind_addr}
+              </span>
+              {status.lan_urls.slice(0, 2).map((u) => (
+                <button
+                  key={u}
+                  type="button"
+                  className="pill accent mono"
+                  style={{ cursor: "pointer", border: "none" }}
+                  onClick={async () => {
+                    if (await copyText(u)) toast.success(t.federation.copiedToast);
+                  }}
+                >
+                  <Copy size={11} />
+                  {u}
+                </button>
+              ))}
+            </>
+          )}
+        </div>
+        <div style={{ display: "flex", gap: 8 }}>
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={!online || refreshing}
+            onClick={() => void handleRefreshAll()}
+          >
+            <RefreshCw size={13} className={refreshing ? "spin" : ""} />
+            {t.federation.refreshBtn}
+          </button>
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            disabled={!online}
+            onClick={openAddHubModal}
+          >
+            <Plus size={13} />
+            {t.federation.addManualHubBtn}
+          </button>
+        </div>
+      </div>
+
+      {status?.bind_error && (
+        <div className="banner paused">
+          <div className="banner-left">
+            <span>{status.bind_error}</span>
+          </div>
+        </div>
+      )}
+
+      {/* 1. Local Node & Tunnel Exposure */}
+      <form className="card" onSubmit={handleSaveConfig} style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+        <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+          <div>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 650, fontSize: "var(--text-md)" }}>
+              <Globe size={16} />
+              <span>{t.federation.localCardTitle}</span>
+            </div>
+            <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)", marginTop: 3 }}>
+              {t.federation.localCardDesc}
+            </div>
+          </div>
+          <button
+            type="submit"
+            className="btn btn-primary btn-sm"
+            disabled={!online || savingConfig}
+          >
+            <ShieldCheck size={13} />
+            {savingConfig ? t.federation.savingConfigBtn : t.federation.saveConfigBtn}
+          </button>
+        </div>
+
+        <div className="toggle-grid">
+          <div className="toggle-row">
+            <label htmlFor="fed-enabled" style={{ flex: 1, cursor: "pointer" }}>
+              <div style={{ fontWeight: 600 }}>{t.federation.enabledLabel}</div>
+              <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                {t.federation.enabledDesc}
+              </div>
+            </label>
+            <UiSwitch id="fed-enabled" checked={enabled} onCheckedChange={setEnabled} />
+          </div>
+
+          <div className="toggle-row">
+            <label htmlFor="fed-discoverable" style={{ flex: 1, cursor: "pointer" }}>
+              <div style={{ fontWeight: 600 }}>{t.federation.discoverableLabel}</div>
+              <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                {t.federation.discoverableDesc}
+              </div>
+            </label>
+            <UiSwitch id="fed-discoverable" checked={discoverable} onCheckedChange={setDiscoverable} />
+          </div>
+
+          <div className="toggle-row">
+            <label htmlFor="fed-lan-pair" style={{ flex: 1, cursor: "pointer" }}>
+              <div style={{ fontWeight: 600 }}>{t.federation.allowLanPairingLabel}</div>
+              <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                {t.federation.allowLanPairingDesc}
+              </div>
+            </label>
+            <UiSwitch id="fed-lan-pair" checked={allowLanPairing} onCheckedChange={setAllowLanPairing} />
+          </div>
+
+          <div className="toggle-row">
+            <label htmlFor="fed-any-host" style={{ flex: 1, cursor: "pointer" }}>
+              <div style={{ fontWeight: 600 }}>{t.federation.allowAnyTunnelHostLabel}</div>
+              <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                {t.federation.allowAnyTunnelHostDesc}
+              </div>
+            </label>
+            <UiSwitch id="fed-any-host" checked={allowAnyTunnelHost} onCheckedChange={setAllowAnyTunnelHost} />
+          </div>
+
+          <div className="toggle-row">
+            <label htmlFor="fed-remote-verify" style={{ flex: 1, cursor: "pointer" }}>
+              <div style={{ fontWeight: 600 }}>{t.federation.allowRemoteVerifyLabel}</div>
+              <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                {t.federation.allowRemoteVerifyDesc}
+              </div>
+            </label>
+            <UiSwitch id="fed-remote-verify" checked={allowRemoteVerifyCmd} onCheckedChange={setAllowRemoteVerifyCmd} />
+          </div>
+        </div>
+
+        <div className="form-grid">
+          <label className="field">
+            <span className="field-label">{t.federation.displayNameLabel}</span>
+            <input
+              className="input"
+              value={displayName}
+              onChange={(e) => setDisplayName(e.target.value)}
+            />
+          </label>
+
+          <div className="field">
+            <span className="field-label">{t.federation.listenModeLabel}</span>
+            <SelectDropdown
+              value={listenMode}
+              options={[
+                { value: "loopback_only", label: t.federation.listenLoopback },
+                { value: "lan_all_interfaces", label: t.federation.listenLan },
+              ]}
+              onChange={(v) => setListenMode(v as FederationListenMode)}
+              ariaLabel={t.federation.listenModeLabel}
+            />
+            {listenChangedNotice && (
+              <span style={{ fontSize: "var(--text-xs)", color: "var(--amber)" }}>
+                {t.federation.restartRequiredHint}
+              </span>
+            )}
+          </div>
+
+          <label className="field">
+            <span className="field-label">{t.federation.externalUrlLabel}</span>
+            <input
+              className="input mono"
+              placeholder={t.federation.externalUrlPlaceholder}
+              value={externalUrl}
+              onChange={(e) => setExternalUrl(e.target.value)}
+            />
+          </label>
+
+          <label className="field">
+            <span className="field-label">{t.federation.allowedHostsLabel}</span>
+            <input
+              className="input mono"
+              placeholder={t.federation.allowedHostsPlaceholder}
+              value={allowedHosts}
+              onChange={(e) => setAllowedHosts(e.target.value)}
+            />
+          </label>
+        </div>
+
+        {/* Inbound Share Tokens */}
+        <div style={{ borderTop: "1px solid var(--border-subtle)", paddingTop: 12, display: "flex", flexDirection: "column", gap: 10 }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 600 }}>
+              <KeyRound size={14} />
+              <span>{t.federation.tokensTitle}</span>
+            </div>
+            <div style={{ display: "flex", gap: 8 }}>
+              <input
+                className="input"
+                style={{ width: 220 }}
+                placeholder={t.federation.tokenLabelPlaceholder}
+                value={newTokenLabel}
+                onChange={(e) => setNewTokenLabel(e.target.value)}
+              />
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={!online || creatingToken}
+                onClick={(e) => void handleCreateToken(e)}
+              >
+                <Plus size={12} />
+                {t.federation.createTokenBtn}
+              </button>
+            </div>
+          </div>
+
+          {createdToken && (
+            <div
+              style={{
+                padding: 10,
+                borderRadius: 8,
+                border: "1px solid var(--green)",
+                background: "var(--green-soft)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 6,
+              }}
+            >
+              <div style={{ fontWeight: 650, fontSize: "var(--text-sm)" }}>
+                {t.federation.tokenCreatedTitle} — {createdToken.summary.label}
+              </div>
+              <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                {t.federation.tokenCreatedHint}
+              </div>
+              <div className="mono" style={{ fontSize: "var(--text-xs)", wordBreak: "break-all" }}>
+                {createdToken.token}
+              </div>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={async () => {
+                    if (await copyText(createdToken.token)) {
+                      toast.success(t.federation.copiedToast);
+                    }
+                  }}
+                >
+                  <Copy size={11} />
+                  {t.federation.copyTokenBtn}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={async () => {
+                    const snippet = `flock federation add --name "${displayName || "Remote"}" --url "${suggestedConnectUrl}" --token "${createdToken.token}"`;
+                    if (await copyText(snippet)) {
+                      toast.success(t.federation.copiedToast);
+                    }
+                  }}
+                >
+                  <Copy size={11} />
+                  {t.federation.copyConnectSnippetBtn}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {(cfg?.inbound_tokens ?? []).length === 0 ? (
+            <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+              {t.federation.noTokensHint}
+            </div>
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              {(cfg?.inbound_tokens ?? []).map((tok) => (
+                <div
+                  key={tok.id}
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    padding: "6px 10px",
+                    borderRadius: 8,
+                    background: "var(--bg-subtle)",
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", minWidth: 0 }}>
+                    <span style={{ fontWeight: 600, fontSize: "var(--text-sm)" }}>{tok.label}</span>
+                    <span className="pill slate mono">{tok.token_preview}</span>
+                    <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                      {formatDateTime(tok.created_at, resolvedLocale)}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-danger btn-sm"
+                    disabled={revokingTokenId === tok.id}
+                    onClick={() => void handleRevokeToken(tok.id)}
+                  >
+                    <Trash2 size={11} />
+                    {t.federation.revokeTokenBtn}
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </form>
+
+      {/* 2. LAN Auto-Discovery & Consent Pairing */}
+      <section className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+        <div>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 650, fontSize: "var(--text-md)" }}>
+            <Radio size={16} />
+            <span>{t.federation.lanTitle}</span>
+          </div>
+          <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)", marginTop: 3 }}>
+            {t.federation.lanDesc}
+          </div>
+        </div>
+
+        {/* Incoming Pairing Approval Requests */}
+        {pendingIncoming.length > 0 && (
+          <div
+            style={{
+              padding: 10,
+              borderRadius: 8,
+              border: "1px solid var(--amber)",
+              background: "var(--amber-soft)",
+              display: "flex",
+              flexDirection: "column",
+              gap: 8,
+            }}
+          >
+            <div style={{ fontWeight: 650, fontSize: "var(--text-sm)" }}>
+              {fmt(t.federation.incomingPairTitle, { count: pendingIncoming.length })}
+            </div>
+            {pendingIncoming.map((req) => (
+              <div
+                key={req.request_id}
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 10,
+                  flexWrap: "wrap",
+                  padding: "8px 10px",
+                  borderRadius: 6,
+                  background: "var(--bg-surface)",
+                }}
+              >
+                <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <span style={{ fontWeight: 650 }}>{req.from_name}</span>
+                    <span className="pill slate">{req.from_os}</span>
+                    <span className="pill amber mono">
+                      {t.federation.verifyCodeLabel}: {req.verification_code}
+                    </span>
+                  </div>
+                  <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                    {req.from_ip} · {req.from_url}
+                  </div>
+                </div>
+                <div style={{ display: "flex", gap: 8 }}>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={pairActionId === req.request_id}
+                    onClick={() => void handleApprovePair(req.request_id, req.from_name)}
+                  >
+                    <Check size={12} />
+                    {t.federation.approveBtn}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-danger btn-sm"
+                    disabled={pairActionId === req.request_id}
+                    onClick={() => void handleRejectPair(req.request_id)}
+                  >
+                    <X size={12} />
+                    {t.federation.rejectBtn}
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* Discovered LAN Nodes */}
+        {lanNodes.length === 0 ? (
+          <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+            {t.federation.lanEmpty}
+          </div>
+        ) : (
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            {lanNodes.map((node) => (
+              <div
+                key={node.node_id}
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 10,
+                  flexWrap: "wrap",
+                  padding: "8px 12px",
+                  borderRadius: 8,
+                  border: "1px solid var(--border-subtle)",
+                  background: "var(--bg-elevated)",
+                }}
+              >
+                <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <Wifi size={14} />
+                    <span style={{ fontWeight: 650 }}>{node.display_name}</span>
+                    <span className="pill slate">{node.os}</span>
+                    <span className="pill slate">{node.peer_count} peers</span>
+                    {node.already_paired && (
+                      <span className="pill green">{t.federation.pairedBadge}</span>
+                    )}
+                    {!node.allow_pairing && (
+                      <span className="pill slate">{t.federation.pairingDisabledBadge}</span>
+                    )}
+                  </div>
+                  <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                    {node.url} · v{node.version}
+                  </div>
+                </div>
+                {!node.already_paired && node.allow_pairing && (
+                  <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                    <input
+                      className="input mono"
+                      style={{ width: 150 }}
+                      placeholder={t.federation.pairPromptPrefixLabel}
+                      value={pairPrefixByTarget[node.node_id] ?? ""}
+                      onChange={(e) =>
+                        setPairPrefixByTarget((prev) => ({
+                          ...prev,
+                          [node.node_id]: e.target.value,
+                        }))
+                      }
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      disabled={pairingTarget === node.url}
+                      onClick={() => void handleInitiatePairing(node.url, node.node_id)}
+                    >
+                      <Link2 size={12} />
+                      {pairingTarget === node.url ? t.federation.pairingBtn : t.federation.pairBtn}
+                    </button>
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* Manual LAN Pair URL */}
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+          <input
+            className="input mono"
+            style={{ flex: "1 1 260px" }}
+            placeholder={t.federation.manualPairUrlPlaceholder}
+            value={manualPairUrl}
+            onChange={(e) => setManualPairUrl(e.target.value)}
+          />
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={!online || !manualPairUrl.trim() || pairingTarget === manualPairUrl.trim()}
+            onClick={() => void handleInitiatePairing(manualPairUrl)}
+          >
+            <Link2 size={12} />
+            {t.federation.manualPairBtn}
+          </button>
+        </div>
+
+        {/* Outgoing Pair Trackers */}
+        {outgoingTrackers.length > 0 && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            <div style={{ fontSize: "var(--text-xs)", fontWeight: 600, color: "var(--text-muted)" }}>
+              {t.federation.outgoingPairTitle}
+            </div>
+            {outgoingTrackers.map((tr) => (
+              <div
+                key={tr.request_id}
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  padding: "6px 10px",
+                  borderRadius: 6,
+                  background: "var(--bg-subtle)",
+                  fontSize: "var(--text-xs)",
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  <span style={{ fontWeight: 600 }}>{tr.target_name}</span>
+                  <span className="mono">{tr.target_url}</span>
+                  <span className="pill amber mono">
+                    {t.federation.verifyCodeLabel}: {tr.verification_code}
+                  </span>
+                </div>
+                <span
+                  className={`pill ${
+                    tr.status === "approved"
+                      ? "green"
+                      : tr.status === "rejected" || tr.status === "expired"
+                        ? "red"
+                        : "blue"
+                  }`}
+                >
+                  {tr.status}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {/* 3. Connected Remote Nodes */}
+      <section className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 650, fontSize: "var(--text-md)" }}>
+            <Activity size={16} />
+            <span>{fmt(t.federation.remoteHubsTitle, { count: hubs.length })}</span>
+          </div>
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={!online}
+            onClick={openAddHubModal}
+          >
+            <Plus size={12} />
+            {t.federation.addManualHubBtn}
+          </button>
+        </div>
+
+        {hubs.length === 0 ? (
+          <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+            {t.federation.remoteHubsEmpty}
+          </div>
+        ) : (
+          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            {hubs.map((hub) => (
+              <div
+                key={hub.id}
+                style={{
+                  padding: 12,
+                  borderRadius: 10,
+                  border: "1px solid var(--border-subtle)",
+                  background: "var(--bg-elevated)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 8,
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <span className={`dot ${!hub.enabled ? "gray" : hub.online ? "green" : "red"}`} />
+                    <span style={{ fontWeight: 650 }}>{hub.display_name}</span>
+                    {hub.os && <span className="pill slate">{hub.os}</span>}
+                    <span className={`pill ${hub.mode === "paired" ? "teal" : "blue"}`}>
+                      {hub.mode === "paired" ? t.federation.hubModePaired : t.federation.hubModeManual}
+                    </span>
+                    <span className="pill slate mono">
+                      {t.federation.hubPrefixLabel}: {hub.peer_prefix}:*
+                    </span>
+                    <span className={`pill ${!hub.enabled ? "slate" : hub.online ? "green" : "red"}`}>
+                      {!hub.enabled
+                        ? t.federation.hubDisabled
+                        : hub.online
+                          ? t.federation.hubOnline
+                          : t.federation.hubOffline}
+                    </span>
+                    {hub.online && hub.latency_ms != null && (
+                      <span className="pill slate mono">
+                        {fmt(t.federation.hubLatency, { ms: hub.latency_ms })}
+                      </span>
+                    )}
+                  </div>
+
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={testingHubId === hub.id}
+                      onClick={() => void handleTestHub(hub.id)}
+                    >
+                      {t.federation.testBtn}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={syncingHubId === hub.id}
+                      onClick={() => void handleSyncHub(hub.id)}
+                    >
+                      {t.federation.syncBtn}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => openEditHubModal(hub)}
+                    >
+                      <Pencil size={11} />
+                      {t.federation.editHubBtn}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-danger btn-sm"
+                      onClick={() => setConfirmDeleteHub(hub)}
+                    >
+                      <Trash2 size={11} />
+                      {t.federation.deleteBtn}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)", wordBreak: "break-all" }}>
+                  {hub.connected_url || hub.url}
+                  {hub.fallback_urls.length > 0 ? ` (+${hub.fallback_urls.length} fallback)` : ""}
+                  {hub.token_preview ? ` · ${hub.token_preview}` : ""}
+                </div>
+
+                {hub.last_error && (
+                  <div style={{ fontSize: "var(--text-xs)", color: "var(--red)" }}>
+                    {hub.last_error}
+                  </div>
+                )}
+
+                {hub.remote_peers.length > 0 && (
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                    {hub.remote_peers.map((rp) => (
+                      <span key={rp.id} className="pill slate mono" style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                        <span className={`dot ${rp.online ? "green" : "gray"}`} />
+                        {hub.peer_prefix}:{rp.id}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {/* Manual / Edit Hub Modal */}
+      {hubModalOpen && (
+        <div className="modal-backdrop" role="dialog" aria-modal="true">
+          <div className="modal-panel" style={{ maxWidth: 520, width: "92%" }}>
+            <div className="modal-header">
+              <div className="modal-title-wrap">
+                <span style={{ fontWeight: 650, fontSize: "var(--text-md)" }}>
+                  {editingHub
+                    ? fmt(t.federation.hubModalEditTitle, { name: editingHub.display_name })
+                    : t.federation.hubModalAddTitle}
+                </span>
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => setHubModalOpen(false)}
+              >
+                <X size={14} />
+              </button>
+            </div>
+            <form onSubmit={handleSaveHub}>
+              <div className="modal-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                <label className="field">
+                  <span className="field-label">{t.federation.hubNameLabel}</span>
+                  <input
+                    className="input"
+                    required
+                    value={hubName}
+                    onChange={(e) => setHubName(e.target.value)}
+                    placeholder="Windows PC"
+                  />
+                </label>
+                <label className="field">
+                  <span className="field-label">{t.federation.hubUrlLabel}</span>
+                  <input
+                    className="input mono"
+                    required
+                    value={hubUrl}
+                    onChange={(e) => setHubUrl(e.target.value)}
+                    placeholder="https://win-flock.trycloudflare.com"
+                  />
+                </label>
+                <label className="field">
+                  <span className="field-label">{t.federation.hubFallbackUrlsLabel}</span>
+                  <textarea
+                    className="input mono"
+                    rows={2}
+                    value={hubFallbackUrls}
+                    onChange={(e) => setHubFallbackUrls(e.target.value)}
+                    placeholder={t.federation.hubFallbackUrlsPlaceholder}
+                  />
+                </label>
+                <label className="field">
+                  <span className="field-label">{t.federation.hubTokenLabel}</span>
+                  <input
+                    type="password"
+                    className="input mono"
+                    required={!editingHub}
+                    value={hubToken}
+                    onChange={(e) => setHubToken(e.target.value)}
+                    placeholder={editingHub ? t.federation.hubTokenKeepPlaceholder : "flk_fed_..."}
+                  />
+                </label>
+                <label className="field">
+                  <span className="field-label">{t.federation.hubPrefixLabel}</span>
+                  <input
+                    className="input mono"
+                    value={hubPrefix}
+                    onChange={(e) => setHubPrefix(e.target.value)}
+                    placeholder="win"
+                  />
+                </label>
+                <div className="toggle-row">
+                  <label htmlFor="hub-modal-enabled" style={{ flex: 1, cursor: "pointer" }}>
+                    <div style={{ fontWeight: 600 }}>{t.federation.hubOnline}</div>
+                  </label>
+                  <UiSwitch id="hub-modal-enabled" checked={hubEnabled} onCheckedChange={setHubEnabled} />
+                </div>
+                <div className="toggle-row">
+                  <label htmlFor="hub-modal-autosync" style={{ flex: 1, cursor: "pointer" }}>
+                    <div style={{ fontWeight: 600 }}>{t.federation.hubAutoSyncLabel}</div>
+                  </label>
+                  <UiSwitch id="hub-modal-autosync" checked={hubAutoSync} onCheckedChange={setHubAutoSync} />
+                </div>
+              </div>
+              <div className="modal-footer">
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setHubModalOpen(false)}
+                >
+                  {t.federation.cancelBtn}
+                </button>
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  disabled={savingHub || !hubUrl.trim() || (!editingHub && !hubToken.trim())}
+                >
+                  {t.federation.saveHubBtn}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      <ConfirmDialog
+        open={confirmDeleteHub !== null}
+        onOpenChange={(open) => {
+          if (!open) setConfirmDeleteHub(null);
+        }}
+        title={t.federation.confirmDeleteHubTitle}
+        description={
+          confirmDeleteHub
+            ? fmt(t.federation.confirmDeleteHubDesc, { name: confirmDeleteHub.display_name })
+            : ""
+        }
+        confirmLabel={t.federation.deleteBtn}
+        cancelLabel={t.federation.cancelBtn}
+        destructive
+        busy={deletingHub}
+        onConfirm={handleDeleteHub}
+      />
+    </div>
+  );
+};

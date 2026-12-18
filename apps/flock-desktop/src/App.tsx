@@ -8,6 +8,7 @@ import React, {
 } from "react";
 import {
   Ban,
+  Globe,
   History,
   MessageSquare,
   PanelLeftClose,
@@ -42,6 +43,7 @@ import { usePreferences } from "./PreferencesContext";
 import { fmt, type Messages } from "./i18n";
 import { getHarnessLabel, getHarnessMeta } from "./harnesses";
 import { HarnessesView } from "./components/HarnessesView";
+import { FederationView } from "./components/FederationView";
 import { GoalsView } from "./components/GoalsView";
 import { LogsView } from "./components/LogsView";
 import { McpHubView } from "./components/McpHubView";
@@ -57,6 +59,7 @@ import type {
   ChatMessage,
   CommandLogEntry,
   DeliveryRecord,
+  FederationStatusResponse,
   GoalAttentionPayload,
   GoalControlRequest,
   GoalDetail,
@@ -207,6 +210,7 @@ type NavTab =
   | "goals"
   | "sessiongraph"
   | "roster"
+  | "federation"
   | "harnesses"
   | "mcp"
   | "skills"
@@ -218,6 +222,7 @@ const TAB_ORDER: NavTab[] = [
   "goals",
   "sessiongraph",
   "roster",
+  "federation",
   "harnesses",
   "mcp",
   "skills",
@@ -320,6 +325,7 @@ export const App: React.FC = () => {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [deliveries, setDeliveries] = useState<DeliveryRecord[]>([]);
   const [goals, setGoals] = useState<GoalDetail[]>([]);
+  const [federationStatus, setFederationStatus] = useState<FederationStatusResponse | null>(null);
   const [selectedGoalId, setSelectedGoalId] = useState<string>("");
   const [liveCommandLog, setLiveCommandLog] = useState<CommandLogEntry | null>(null);
   const [commandLogsClearSeq, setCommandLogsClearSeq] = useState<number>(0);
@@ -612,14 +618,24 @@ export const App: React.FC = () => {
     [applyHarnessesSnapshot]
   );
 
+  const refreshFederation = useCallback(async () => {
+    try {
+      const fed = await api.getFederationStatus();
+      setFederationStatus(fed);
+    } catch {
+      // ignore when federation status unavailable
+    }
+  }, []);
+
   const refreshAll = useCallback(async () => {
     try {
-      const [h, st, rms, delivs, gls] = await Promise.all([
+      const [h, st, rms, delivs, gls, fed] = await Promise.all([
         api.healthz(),
         api.status(),
         api.listRooms(),
         api.listDeliveries(),
         api.listGoals().catch(() => [] as GoalDetail[]),
+        api.getFederationStatus().catch(() => null),
       ]);
       setHealth(h);
       setPaused(st.paused);
@@ -628,6 +644,7 @@ export const App: React.FC = () => {
       setRooms(rms);
       setDeliveries(delivs);
       setGoals(gls);
+      if (fed) setFederationStatus(fed);
       setOnline(true);
       setReconnecting(false);
       setAuthSyncing(false);
@@ -1039,6 +1056,35 @@ export const App: React.FC = () => {
               setCommandLogsClearSeq((c) => c + 1);
               break;
             }
+            case "federation_updated": {
+              void refreshFederation();
+              break;
+            }
+            case "federation_lan_updated": {
+              setFederationStatus((prev) =>
+                prev ? { ...prev, discovered_lan_nodes: parsed.payload } : prev
+              );
+              break;
+            }
+            case "federation_pair_requested": {
+              const req = parsed.payload;
+              void refreshFederation();
+              toast.info(
+                fmt(tRef.current.federation.pairToastTitle, { name: req.from_name }),
+                {
+                  description: fmt(tRef.current.federation.pairToastDesc, {
+                    code: req.verification_code,
+                    ip: req.from_ip || req.from_url,
+                  }),
+                  duration: 15000,
+                  action: {
+                    label: tRef.current.federation.viewFederationBtn,
+                    onClick: () => setActiveTab("federation"),
+                  },
+                }
+              );
+              break;
+            }
           }
         } catch {
           // Ignore malformed frame
@@ -1402,6 +1448,14 @@ export const App: React.FC = () => {
     return count;
   }, [goals]);
 
+  const pendingPairCount = useMemo(
+    () =>
+      (federationStatus?.pending_pair_requests ?? []).filter(
+        (r) => r.status === "pending"
+      ).length,
+    [federationStatus]
+  );
+
   const currentRoomGoal = useMemo(() => {
     const rm = rooms.find((r) => r.id === selectedRoomId);
     if (!rm?.goal_id) return null;
@@ -1561,6 +1615,12 @@ export const App: React.FC = () => {
       label: t.app.tabs.roster.nav,
       icon: <Users size={14} />,
       badge: visiblePeers.length,
+    },
+    {
+      id: "federation",
+      label: t.app.tabs.federation.nav,
+      icon: <Globe size={14} />,
+      badge: pendingPairCount > 0 ? pendingPairCount : null,
     },
     {
       id: "harnesses",
@@ -1928,6 +1988,23 @@ export const App: React.FC = () => {
 
             <button
               ref={(el) => {
+                navItemRefs.current.federation = el;
+              }}
+              type="button"
+              className={`nav-item ${activeTab === "federation" ? "active" : ""}`}
+              onClick={() => switchTab("federation")}
+            >
+              <span className="nav-item-left">
+                <Globe size={15} />
+                {t.app.tabs.federation.nav}
+              </span>
+              {pendingPairCount > 0 && (
+                <span className="nav-badge">{pendingPairCount}</span>
+              )}
+            </button>
+
+            <button
+              ref={(el) => {
                 navItemRefs.current.harnesses = el;
               }}
               type="button"
@@ -2129,6 +2206,7 @@ export const App: React.FC = () => {
                 online={online}
                 syncing={sgSyncing}
                 onOpenWizard={handleOpenWizard}
+                remoteHubs={federationStatus?.hubs}
               />
             )}
 
@@ -2139,6 +2217,14 @@ export const App: React.FC = () => {
                 onSavePeer={handleSavePeer}
                 onDeletePeer={handleDeletePeer}
                 peerAvatars={peerAvatars}
+              />
+            )}
+
+            {activeTab === "federation" && (
+              <FederationView
+                online={online}
+                status={federationStatus}
+                onRefresh={refreshFederation}
               />
             )}
 

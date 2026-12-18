@@ -23,6 +23,7 @@ export interface Messages {
       goals: { nav: string; title: string; subtitle: string };
       sessiongraph: { nav: string; title: string; subtitle: string };
       roster: { nav: string; title: string; subtitle: string };
+      federation: { nav: string; title: string; subtitle: string };
       harnesses: { nav: string; title: string; subtitle: string };
       mcp: { nav: string; title: string; subtitle: string };
       skills: { nav: string; title: string; subtitle: string };
@@ -186,6 +187,12 @@ export interface Messages {
     allowedCallersPlaceholder: string;
     allowedCallersEmpty: string;
     clearSelection: string;
+    remoteBadge: string;
+    remoteEndpointTitle: string;
+    remoteHubIdLabel: string;
+    remotePeerIdLabel: string;
+    remoteUrlLabel: string;
+    remoteAuthRefLabel: string;
   };
   harnesses: {
     headerTitle: string;
@@ -292,6 +299,9 @@ export interface Messages {
     setupSourcesBtn: string;
     copySessionTooltip: string;
     copiedBadge: string;
+    nodeLabel: string;
+    nodeLocal: string;
+    nodeAll: string;
   };
   wizard: {
     title: string;
@@ -630,6 +640,7 @@ export interface Messages {
     progressLabel: string;
     originLabel: string;
     workspaceLabel: string;
+    taskWorkspaceLabel: string;
     objectiveLabel: string;
     instructionLabel: string;
     acceptanceLabel: string;
@@ -729,6 +740,98 @@ export interface Messages {
     daemonCopyLine: string;
     daemonRepeatTooltip: string;
   };
+  federation: {
+    refreshBtn: string;
+    localCardTitle: string;
+    localCardDesc: string;
+    enabledLabel: string;
+    enabledDesc: string;
+    displayNameLabel: string;
+    listenModeLabel: string;
+    listenLoopback: string;
+    listenLan: string;
+    discoverableLabel: string;
+    discoverableDesc: string;
+    allowLanPairingLabel: string;
+    allowLanPairingDesc: string;
+    externalUrlLabel: string;
+    externalUrlPlaceholder: string;
+    allowedHostsLabel: string;
+    allowedHostsPlaceholder: string;
+    allowAnyTunnelHostLabel: string;
+    allowAnyTunnelHostDesc: string;
+    allowRemoteVerifyLabel: string;
+    allowRemoteVerifyDesc: string;
+    saveConfigBtn: string;
+    savingConfigBtn: string;
+    configSavedToast: string;
+    restartRequiredHint: string;
+    bindAddrLabel: string;
+    lanUrlsLabel: string;
+    nodeIdLabel: string;
+    tokensTitle: string;
+    tokenLabelPlaceholder: string;
+    createTokenBtn: string;
+    tokenCreatedTitle: string;
+    tokenCreatedHint: string;
+    copyTokenBtn: string;
+    copyConnectSnippetBtn: string;
+    copiedToast: string;
+    revokeTokenBtn: string;
+    noTokensHint: string;
+    lanTitle: string;
+    lanDesc: string;
+    lanEmpty: string;
+    pairBtn: string;
+    pairingBtn: string;
+    pairedBadge: string;
+    pairingDisabledBadge: string;
+    pairPromptPrefixLabel: string;
+    pairStartedToast: string;
+    manualPairUrlPlaceholder: string;
+    manualPairBtn: string;
+    incomingPairTitle: string;
+    outgoingPairTitle: string;
+    verifyCodeLabel: string;
+    approveBtn: string;
+    rejectBtn: string;
+    approvedToast: string;
+    rejectedToast: string;
+    remoteHubsTitle: string;
+    addManualHubBtn: string;
+    editHubBtn: string;
+    testBtn: string;
+    syncBtn: string;
+    deleteBtn: string;
+    remoteHubsEmpty: string;
+    hubOnline: string;
+    hubOffline: string;
+    hubDisabled: string;
+    hubLatency: string;
+    hubPrefixLabel: string;
+    hubModePaired: string;
+    hubModeManual: string;
+    hubUrlLabel: string;
+    hubFallbackUrlsLabel: string;
+    hubFallbackUrlsPlaceholder: string;
+    hubTokenLabel: string;
+    hubTokenKeepPlaceholder: string;
+    hubAutoSyncLabel: string;
+    hubNameLabel: string;
+    hubModalAddTitle: string;
+    hubModalEditTitle: string;
+    saveHubBtn: string;
+    cancelBtn: string;
+    testSuccessToast: string;
+    testFailedToast: string;
+    hubDeletedToast: string;
+    hubSavedToast: string;
+    confirmDeleteHubTitle: string;
+    confirmDeleteHubDesc: string;
+    pairToastTitle: string;
+    pairToastDesc: string;
+    viewFederationBtn: string;
+  };
 }
 
 const EN_MESSAGES: Messages = {
@@ -756,6 +859,11 @@ const EN_MESSAGES: Messages = {
         nav: "Roster & Profiles",
         title: "Roster & Profiles",
         subtitle: "Communication capabilities, session policies & hop guardrails",
+      },
+      federation: {
+        nav: "Federation",
+        title: "Cross-Machine Federation",
+        subtitle: "Mac ↔ Windows collaboration over LAN auto-pairing or NAT traversal tunnels",
       },
       harnesses: {
         nav: "Harnesses",
@@ -975,6 +1083,12 @@ const EN_MESSAGES: Messages = {
     allowedCallersPlaceholder: "Any peer (select peers to restrict callers)",
     allowedCallersEmpty: "No other peers available",
     clearSelection: "Clear",
+    remoteBadge: "Remote",
+    remoteEndpointTitle: "Federated Remote Endpoint",
+    remoteHubIdLabel: "Remote Hub",
+    remotePeerIdLabel: "Remote Peer",
+    remoteUrlLabel: "Endpoint URL",
+    remoteAuthRefLabel: "Auth Token",
   },
   harnesses: {
     headerTitle: "Harness Detection & Zero-Interference Installer",
@@ -1139,6 +1253,9 @@ const EN_MESSAGES: Messages = {
     setupSourcesBtn: "Setup & Sync Sources",
     copySessionTooltip: "Click to copy full session ID",
     copiedBadge: "Copied",
+    nodeLabel: "Node",
+    nodeLocal: "Local Node Only",
+    nodeAll: "All Nodes (Local + Remote)",
   },
   wizard: {
     title: "SessionGraph Setup & Live Sync",
@@ -1582,6 +1699,7 @@ const EN_MESSAGES: Messages = {
     progressLabel: "{done}/{total} done",
     originLabel: "Origin",
     workspaceLabel: "Workspace",
+    taskWorkspaceLabel: "Task Workspace",
     objectiveLabel: "Goal Objective",
     instructionLabel: "Task Instruction",
     acceptanceLabel: "Acceptance",
@@ -1697,6 +1815,99 @@ const EN_MESSAGES: Messages = {
     daemonCopyLine: "Copy line",
     daemonRepeatTooltip: "Repeated {count} times ({from} – {to})",
   },
+  federation: {
+    refreshBtn: "Refresh",
+    localCardTitle: "Local Node & Tunnel Exposure",
+    localCardDesc:
+      "Controls how remote Flock nodes connect to this machine over LAN or NAT traversal tunnels (frp, Cloudflare Tunnel, Tailscale, SSH -L).",
+    enabledLabel: "Enable Inbound Federation",
+    enabledDesc: "Allow paired or token-authenticated remote Flock nodes to connect and invoke peers here.",
+    displayNameLabel: "Node Display Name",
+    listenModeLabel: "Listen Interface",
+    listenLoopback: "127.0.0.1 Only (Loopback / Local Tunnel)",
+    listenLan: "0.0.0.0 All Interfaces (LAN Direct + Tunnel)",
+    discoverableLabel: "LAN UDP Auto-Discovery",
+    discoverableDesc: "Broadcast node presence on local subnet so nearby machines can discover and pair.",
+    allowLanPairingLabel: "Allow Consent Pairing Requests",
+    allowLanPairingDesc: "Accept incoming pairing requests that require your explicit 6-digit code approval.",
+    externalUrlLabel: "External Tunnel / Public URL",
+    externalUrlPlaceholder: "https://mac-flock.trycloudflare.com (optional)",
+    allowedHostsLabel: "Allowed Tunnel / Proxy Hostnames (comma-separated)",
+    allowedHostsPlaceholder: "*.trycloudflare.com, my-frp.example.com:47200",
+    allowAnyTunnelHostLabel: "Allow Any Reverse-Proxy Host Header",
+    allowAnyTunnelHostDesc: "Permit any Host header for Bearer-authenticated requests (useful behind dynamic tunnels; browser Origin remains strictly blocked).",
+    allowRemoteVerifyLabel: "Allow Remote Goal verify_cmd",
+    allowRemoteVerifyDesc: "Security gate: disabled by default so remote Goals cannot execute shell verify commands on this machine.",
+    saveConfigBtn: "Save Node Settings",
+    savingConfigBtn: "Saving...",
+    configSavedToast: "Federation settings saved.",
+    restartRequiredHint: "Listen interface changes take effect on daemon restart.",
+    bindAddrLabel: "Bound Address",
+    lanUrlsLabel: "LAN URLs",
+    nodeIdLabel: "Node ID",
+    tokensTitle: "Inbound Share Tokens (Manual Remote Add)",
+    tokenLabelPlaceholder: "Token label (e.g. Windows Work PC)",
+    createTokenBtn: "Generate Token",
+    tokenCreatedTitle: "New Federation Token (shown once)",
+    tokenCreatedHint: "Copy this token or the CLI command now — it will be masked afterwards.",
+    copyTokenBtn: "Copy Token",
+    copyConnectSnippetBtn: "Copy CLI Add Command",
+    copiedToast: "Copied to clipboard",
+    revokeTokenBtn: "Revoke",
+    noTokensHint: "No inbound share tokens yet.",
+    lanTitle: "LAN Auto-Discovery & Consent Pairing",
+    lanDesc: "Nearby machines running Flock appear here automatically. Pairing always requires recipient approval.",
+    lanEmpty: "No other Flock nodes discovered on the LAN yet.",
+    pairBtn: "Pair (Require Approval)",
+    pairingBtn: "Pairing...",
+    pairedBadge: "Paired",
+    pairingDisabledBadge: "Pairing Off",
+    pairPromptPrefixLabel: "Optional peer prefix (e.g. win)",
+    pairStartedToast: "Pairing request sent — verification code: {code}",
+    manualPairUrlPlaceholder: "Or enter target Flock URL (e.g. http://192.168.1.50:47200)",
+    manualPairBtn: "Send Pair Request",
+    incomingPairTitle: "Incoming Approval Requests ({count})",
+    outgoingPairTitle: "Outgoing Pairing Status",
+    verifyCodeLabel: "Verification Code",
+    approveBtn: "Approve",
+    rejectBtn: "Reject",
+    approvedToast: "Approved pairing request from {name}",
+    rejectedToast: "Rejected pairing request",
+    remoteHubsTitle: "Connected Remote Nodes ({count})",
+    addManualHubBtn: "Add Remote Node Manually",
+    editHubBtn: "Edit",
+    testBtn: "Test",
+    syncBtn: "Sync Peers",
+    deleteBtn: "Remove",
+    remoteHubsEmpty: "No remote nodes configured yet. Pair over LAN or add a tunnel/LAN node manually.",
+    hubOnline: "Online",
+    hubOffline: "Offline",
+    hubDisabled: "Disabled",
+    hubLatency: "{ms}ms",
+    hubPrefixLabel: "Prefix",
+    hubModePaired: "Paired",
+    hubModeManual: "Manual",
+    hubUrlLabel: "Primary URL (http/https)",
+    hubFallbackUrlsLabel: "Fallback URLs (one per line or comma-separated)",
+    hubFallbackUrlsPlaceholder: "http://192.168.1.88:47200",
+    hubTokenLabel: "Remote Federation Bearer Token",
+    hubTokenKeepPlaceholder: "Leave empty to keep existing token",
+    hubAutoSyncLabel: "Auto-sync remote peers into Roster (as prefix:peer)",
+    hubNameLabel: "Display Name",
+    hubModalAddTitle: "Manually Add Remote Flock Node",
+    hubModalEditTitle: "Edit Remote Node — {name}",
+    saveHubBtn: "Save Remote Node",
+    cancelBtn: "Cancel",
+    testSuccessToast: "Connected to {url} in {ms}ms ({count} peers)",
+    testFailedToast: "Connection test failed: {err}",
+    hubDeletedToast: "Removed remote node",
+    hubSavedToast: "Saved remote node",
+    confirmDeleteHubTitle: "Remove Remote Node",
+    confirmDeleteHubDesc: "Remove \"{name}\" and its synced remote peers from this node?",
+    pairToastTitle: "LAN Pairing Request from {name}",
+    pairToastDesc: "Code: {code} ({ip})",
+    viewFederationBtn: "Review",
+  },
 };
 
 const ZH_MESSAGES: Messages = {
@@ -1724,6 +1935,11 @@ const ZH_MESSAGES: Messages = {
         nav: "节点名录",
         title: "节点名录与配置",
         subtitle: "通信能力标签、会话策略与自治跳数护栏",
+      },
+      federation: {
+        nav: "跨机互联",
+        title: "跨机互联 (Remote Federation)",
+        subtitle: "支持 Mac ↔ Windows 局域网自动发现配对与内网穿透远程协同",
       },
       harnesses: {
         nav: "接入管理",
@@ -1940,6 +2156,12 @@ const ZH_MESSAGES: Messages = {
     allowedCallersPlaceholder: "不限（点击从节点中多选限制调用方）",
     allowedCallersEmpty: "暂无其他可选节点",
     clearSelection: "清空",
+    remoteBadge: "远程节点",
+    remoteEndpointTitle: "跨机联邦远端端点",
+    remoteHubIdLabel: "所属远端节点",
+    remotePeerIdLabel: "对端原始 Peer ID",
+    remoteUrlLabel: "对端地址",
+    remoteAuthRefLabel: "鉴权凭证",
   },
   harnesses: {
     headerTitle: "Harness 检测与零侵入安装器",
@@ -2103,6 +2325,9 @@ const ZH_MESSAGES: Messages = {
     setupSourcesBtn: "配置同步源",
     copySessionTooltip: "点击复制完整 Session ID",
     copiedBadge: "已复制",
+    nodeLabel: "检索节点",
+    nodeLocal: "仅本机",
+    nodeAll: "全部节点（本机 + 远端）",
   },
   wizard: {
     title: "SessionGraph 初始化与实时同步",
@@ -2543,6 +2768,7 @@ const ZH_MESSAGES: Messages = {
     progressLabel: "已完成 {done}/{total}",
     originLabel: "发起端",
     workspaceLabel: "工作区",
+    taskWorkspaceLabel: "子任务工作区",
     objectiveLabel: "任务总目标",
     instructionLabel: "子任务目标",
     acceptanceLabel: "验收标准",
@@ -2657,6 +2883,99 @@ const ZH_MESSAGES: Messages = {
     daemonCollapseDupes: "折叠重复",
     daemonCopyLine: "复制该行",
     daemonRepeatTooltip: "连续重复 {count} 次（{from} – {to}）",
+  },
+  federation: {
+    refreshBtn: "刷新状态",
+    localCardTitle: "本机节点暴露与内网穿透配置",
+    localCardDesc:
+      "配置远端机器如何通过局域网直连或内网穿透隧道（frp / Cloudflare Tunnel / Tailscale / SSH -L）连接本机 Flock。",
+    enabledLabel: "开启跨机互联入站服务",
+    enabledDesc: "允许已配对或持有授权 Token 的远端 Flock 节点连接并调用本机端。",
+    displayNameLabel: "本机节点名称",
+    listenModeLabel: "监听网卡模式",
+    listenLoopback: "仅 127.0.0.1（推荐配合本地隧道 / SSH -L）",
+    listenLan: "0.0.0.0 全网卡（允许局域网直接访问）",
+    discoverableLabel: "局域网 UDP 自动发现广播",
+    discoverableDesc: "在局域网内定期广播在线信号，便于同网段 Mac / Windows 互相发现。",
+    allowLanPairingLabel: "允许需要同意的配对请求",
+    allowLanPairingDesc: "接收其它机器发来的局域网配对请求（必须经您核对 6 位验证码批准后才建立信任）。",
+    externalUrlLabel: "外部穿透 / 公网回调 URL",
+    externalUrlPlaceholder: "例如 https://mac-flock.trycloudflare.com（可选）",
+    allowedHostsLabel: "允许的隧道 / 反向代理 Host 域名（逗号分隔，支持通配符）",
+    allowedHostsPlaceholder: "例如 *.trycloudflare.com, my-frp.example.com:47200",
+    allowAnyTunnelHostLabel: "允许任意反向代理 Host 头",
+    allowAnyTunnelHostDesc: "放行所有携带有效 Bearer Token 的隧道 Host（浏览器 Origin 依然严格拦截防 CSRF）。",
+    allowRemoteVerifyLabel: "允许远端 Goal 执行 verify_cmd",
+    allowRemoteVerifyDesc: "安全门禁：默认关闭，防止远端下发的 Goal 在本机执行任意 shell 校验命令。",
+    saveConfigBtn: "保存本机配置",
+    savingConfigBtn: "保存中...",
+    configSavedToast: "跨机互联配置已保存。",
+    restartRequiredHint: "修改监听网卡模式后需重启 flockd 守护进程生效。",
+    bindAddrLabel: "当前监听地址",
+    lanUrlsLabel: "局域网地址",
+    nodeIdLabel: "Node ID",
+    tokensTitle: "入站连接凭证（用于手动添加远端连接）",
+    tokenLabelPlaceholder: "凭证备注名（如 Windows 台式机）",
+    createTokenBtn: "生成新凭证",
+    tokenCreatedTitle: "新凭证已生成（仅完整展示一次）",
+    tokenCreatedHint: "请立即复制凭证或一键添加命令，之后列表仅保留脱敏预览。",
+    copyTokenBtn: "复制 Token",
+    copyConnectSnippetBtn: "复制 CLI 添加命令",
+    copiedToast: "已复制到剪贴板",
+    revokeTokenBtn: "吊销",
+    noTokensHint: "暂未生成入站凭证。",
+    lanTitle: "局域网自动发现与授权配对",
+    lanDesc: "同局域网内开启跨机发现的节点会自动出现在下方；发起配对必须经对方人工批准。",
+    lanEmpty: "暂未在局域网内发现其他 Flock 节点。",
+    pairBtn: "请求配对（需对方同意）",
+    pairingBtn: "请求中...",
+    pairedBadge: "已配对",
+    pairingDisabledBadge: "未开放配对",
+    pairPromptPrefixLabel: "远端节点前缀（可选，如 win）",
+    pairStartedToast: "配对请求已发送，请核对验证码：{code}",
+    manualPairUrlPlaceholder: "或直接输入对方局域网 URL（如 http://192.168.1.50:47200）",
+    manualPairBtn: "发起配对请求",
+    incomingPairTitle: "待您审批的入站配对请求 ({count})",
+    outgoingPairTitle: "已发起的配对状态",
+    verifyCodeLabel: "核对验证码",
+    approveBtn: "同意配对",
+    rejectBtn: "拒绝",
+    approvedToast: "已批准来自 {name} 的配对请求",
+    rejectedToast: "已拒绝配对请求",
+    remoteHubsTitle: "已连接的远端节点 ({count})",
+    addManualHubBtn: "手动添加远端节点",
+    editHubBtn: "编辑",
+    testBtn: "测速探活",
+    syncBtn: "同步节点",
+    deleteBtn: "移除",
+    remoteHubsEmpty: "暂无远端节点。可通过上方局域网自动配对，或点击「手动添加远端节点」填写隧道 URL 与 Token 直连（无需对方二次确认）。",
+    hubOnline: "在线",
+    hubOffline: "离线",
+    hubDisabled: "已停用",
+    hubLatency: "{ms}ms",
+    hubPrefixLabel: "前缀",
+    hubModePaired: "配对互联",
+    hubModeManual: "手动直连",
+    hubUrlLabel: "主连接 URL（支持 http:// 与 https://）",
+    hubFallbackUrlsLabel: "备用 URL（支持局域网与隧道地址混填，换行或逗号分隔）",
+    hubFallbackUrlsPlaceholder: "http://192.168.1.88:47200",
+    hubTokenLabel: "对端 Flock 联邦 Token (flk_fed_...)",
+    hubTokenKeepPlaceholder: "留空则保持原有凭证不变",
+    hubAutoSyncLabel: "自动同步远端可用 AI 端到本地节点名录（如 prefix:claude）",
+    hubNameLabel: "节点名称",
+    hubModalAddTitle: "手动添加远端 Flock 节点",
+    hubModalEditTitle: "编辑远端节点 — {name}",
+    saveHubBtn: "保存远端节点",
+    cancelBtn: "取消",
+    testSuccessToast: "已连通 {url}，延迟 {ms}ms（发现 {count} 个端）",
+    testFailedToast: "连接测试失败：{err}",
+    hubDeletedToast: "已移除远端节点",
+    hubSavedToast: "已保存远端节点",
+    confirmDeleteHubTitle: "移除远端节点",
+    confirmDeleteHubDesc: "确定移除「{name}」及其自动同步到本地名录的远端节点吗？",
+    pairToastTitle: "收到来自 {name} 的配对请求",
+    pairToastDesc: "验证码：{code}（IP: {ip}）",
+    viewFederationBtn: "去审批",
   },
 };
 

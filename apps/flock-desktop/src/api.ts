@@ -6,11 +6,19 @@ import type {
   AssetMutationResult,
   ChatMessage,
   CommandLogsResponse,
+  CreateFederationTokenRequest,
+  CreateFederationTokenResponse,
   CreateGoalRequest,
+  CreateRemoteHubRequest,
   DaemonLogsResponse,
   DeliveryRecord,
+  DiscoveredLanNode,
   DoctorReport,
   ExternalSourceInfo,
+  FederationConfigView,
+  FederationPairRequest,
+  FederationStatusResponse,
+  FederationTestResult,
   GoalControlRequest,
   GoalDetail,
   GoalEventsPage,
@@ -30,8 +38,11 @@ import type {
   McpToolsSchemaResponse,
   MessageSearchHit,
   MessageWorkRecordResponse,
+  OutboundPairTracker,
+  PairRequestsResponse,
   PeerProfile,
   PeerStatusSummary,
+  RemoteHubSummary,
   RollbackMcpRequest,
   RollbackSkillRequest,
   Room,
@@ -48,6 +59,8 @@ import type {
   SkillContentResponse,
   SkillsOverviewResponse,
   StatusResponse,
+  UpdateFederationConfigRequest,
+  UpdateRemoteHubRequest,
   UpdateRoomRequest,
   UpsertMcpServerRequest,
   UpsertSkillRequest,
@@ -494,6 +507,70 @@ export const api = {
     const qs = sp.toString();
     return request<DaemonLogsResponse>(`/api/v1/logs/daemon${qs ? `?${qs}` : ""}`);
   },
+
+  getFederationStatus: () =>
+    request<FederationStatusResponse>("/api/v1/federation/status"),
+  updateFederationConfig: (body: UpdateFederationConfigRequest) =>
+    request<FederationConfigView>("/api/v1/federation/config", {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
+  createFederationToken: (body: CreateFederationTokenRequest) =>
+    request<CreateFederationTokenResponse>("/api/v1/federation/tokens", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  deleteFederationToken: (id: string) =>
+    request<{ deleted: boolean; id: string }>(
+      `/api/v1/federation/tokens/${encodeURIComponent(id)}`,
+      { method: "DELETE" }
+    ),
+  listRemoteHubs: () =>
+    request<RemoteHubSummary[]>("/api/v1/federation/hubs"),
+  createRemoteHub: (body: CreateRemoteHubRequest) =>
+    request<RemoteHubSummary>("/api/v1/federation/hubs", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  updateRemoteHub: (id: string, body: UpdateRemoteHubRequest) =>
+    request<RemoteHubSummary>(`/api/v1/federation/hubs/${encodeURIComponent(id)}`, {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
+  deleteRemoteHub: (id: string) =>
+    request<{ deleted: boolean; id: string }>(
+      `/api/v1/federation/hubs/${encodeURIComponent(id)}`,
+      { method: "DELETE" }
+    ),
+  testRemoteHub: (id: string) =>
+    request<FederationTestResult>(
+      `/api/v1/federation/hubs/${encodeURIComponent(id)}/test`,
+      { method: "POST" }
+    ),
+  syncRemoteHub: (id: string) =>
+    request<FederationTestResult>(
+      `/api/v1/federation/hubs/${encodeURIComponent(id)}/sync`,
+      { method: "POST" }
+    ),
+  listLanNodes: () =>
+    request<DiscoveredLanNode[]>("/api/v1/federation/lan-nodes"),
+  initiatePairing: (body: { target_url: string; peer_prefix?: string }) =>
+    request<OutboundPairTracker>("/api/v1/federation/pair/initiate", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  listPairRequests: () =>
+    request<PairRequestsResponse>("/api/v1/federation/pair/requests"),
+  approvePairRequest: (id: string) =>
+    request<FederationPairRequest>(
+      `/api/v1/federation/pair/requests/${encodeURIComponent(id)}/approve`,
+      { method: "POST" }
+    ),
+  rejectPairRequest: (id: string) =>
+    request<FederationPairRequest>(
+      `/api/v1/federation/pair/requests/${encodeURIComponent(id)}/reject`,
+      { method: "POST" }
+    ),
 };
 
 export function formatTimestamp(ts: number, locale?: string): string {

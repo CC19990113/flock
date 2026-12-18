@@ -960,7 +960,8 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
                   : peers.find((p) => p.id === msg.from_peer);
                 const senderKind = isHuman
                   ? null
-                  : senderPeer?.harness_kind ?? resolvePeerHarnessKind(msg.from_peer, peers);
+                  : resolvePeerHarnessKind(msg.from_peer, peers);
+                const senderIsRemote = senderPeer?.endpoint.kind === "remote";
                 const senderCliOnly =
                   senderPeer?.permissions.dispatch_preference === "cli_only";
                 const senderMeta = senderKind ? getHarnessMeta(senderKind) : null;
@@ -986,6 +987,9 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
                                 {getHarnessShortLabel(t, senderKind)}
                               </span>
                             )}
+                            {senderIsRemote && (
+                              <span className="pill teal">{t.roster.remoteBadge}</span>
+                            )}
                             {msg.from_session && (
                               <button
                                 type="button"
@@ -1003,7 +1007,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
                             )}
                           </div>
                           <div className="msg-head-right">
-                            {!isHuman && (
+                            {!isHuman && !senderIsRemote && (
                               <button
                                 type="button"
                                 className="msg-open-btn"
@@ -1109,8 +1113,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
 
               {activeStreams.map((stream) => {
                 const streamPeer = peers.find((p) => p.id === stream.peer_id);
-                const streamKind =
-                  streamPeer?.harness_kind ?? resolvePeerHarnessKind(stream.peer_id, peers);
+                const streamKind = resolvePeerHarnessKind(stream.peer_id, peers);
                 const streamCliOnly =
                   streamPeer?.permissions.dispatch_preference === "cli_only";
                 return (

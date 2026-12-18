@@ -8,6 +8,7 @@ import {
   getHarnessMeta,
   getHarnessShortLabel,
   LOCAL_HARNESS_KINDS,
+  resolvePeerHarnessKind,
 } from "../harnesses";
 import { fmt } from "../i18n";
 import { MultiSelectDropdown, SelectDropdown, type DropdownOption } from "./Dropdown";
@@ -544,19 +545,22 @@ export const RosterView: React.FC<RosterViewProps> = ({
     () =>
       peers
         .filter((p) => !draft || p.id !== draft.id)
-        .map((p) => ({
-          value: p.id,
-          label: p.display_name,
-          description: `@${p.id}`,
-          icon: (
-            <PeerAvatar
-              peerId={p.id}
-              harnessKind={p.harness_kind}
-              avatarUrl={resolveAvatarUrl(p.id, p.harness_kind)}
-              size={18}
-            />
-          ),
-        })),
+        .map((p) => {
+          const visKind = resolvePeerHarnessKind(p.id, peers);
+          return {
+            value: p.id,
+            label: p.display_name,
+            description: `@${p.id}`,
+            icon: (
+              <PeerAvatar
+                peerId={p.id}
+                harnessKind={visKind}
+                avatarUrl={resolveAvatarUrl(p.id, visKind)}
+                size={18}
+              />
+            ),
+          };
+        }),
     [peers, draft?.id, peerAvatars]
   );
 
@@ -591,7 +595,8 @@ export const RosterView: React.FC<RosterViewProps> = ({
         </div>
         <div className="scroll-list">
           {peers.map((peer) => {
-            const meta = getHarnessMeta(peer.harness_kind);
+            const visualKind = resolvePeerHarnessKind(peer.id, peers);
+            const meta = getHarnessMeta(visualKind);
             return (
               <button
                 key={peer.id}
@@ -631,8 +636,13 @@ export const RosterView: React.FC<RosterViewProps> = ({
                         {t.roster.skipPermissionsBadge}
                       </span>
                     )}
+                    {peer.endpoint.kind === "remote" && (
+                      <span className="pill teal" style={{ fontSize: 10, padding: "1px 6px" }}>
+                        {t.roster.remoteBadge}
+                      </span>
+                    )}
                     <span className={`pill ${meta.tone}`}>
-                      {getHarnessShortLabel(t, peer.harness_kind)}
+                      {getHarnessShortLabel(t, visualKind)}
                     </span>
                   </div>
                 </div>
@@ -687,9 +697,12 @@ export const RosterView: React.FC<RosterViewProps> = ({
                     <span style={{ fontSize: "var(--text-lg)", fontWeight: 650 }}>
                       {isNew ? t.roster.newPeerTitle : draft.display_name}
                     </span>
-                    <span className={`pill ${getHarnessMeta(draft.harness_kind).tone}`}>
-                      {getHarnessLabel(t, draft.harness_kind)}
+                    <span className={`pill ${getHarnessMeta(draft.harness_kind === "remote" && draft.endpoint.kind === "remote" && draft.endpoint.remote_harness_kind ? draft.endpoint.remote_harness_kind : draft.harness_kind).tone}`}>
+                      {getHarnessLabel(t, draft.harness_kind === "remote" && draft.endpoint.kind === "remote" && draft.endpoint.remote_harness_kind ? draft.endpoint.remote_harness_kind : draft.harness_kind)}
                     </span>
+                    {draft.endpoint.kind === "remote" && (
+                      <span className="pill teal">{t.roster.remoteBadge}</span>
+                    )}
                   </div>
                   <div className="mono" style={{ color: "var(--text-muted)" }}>
                     @{draft.id || "new-peer"} · {draft.harness_kind}
@@ -717,6 +730,45 @@ export const RosterView: React.FC<RosterViewProps> = ({
                   </button>
                 </div>
               </div>
+
+              {!isNew && draft.endpoint.kind === "remote" && (
+                <div
+                  style={{
+                    marginBottom: 14,
+                    padding: 10,
+                    borderRadius: 8,
+                    background: "var(--bg-subtle)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 4,
+                    fontSize: "var(--text-xs)",
+                  }}
+                >
+                  <div style={{ fontWeight: 650, color: "var(--text-secondary)" }}>
+                    {t.roster.remoteEndpointTitle}
+                  </div>
+                  <div className="mono" style={{ display: "flex", flexWrap: "wrap", gap: 12 }}>
+                    {draft.endpoint.remote_hub_id && (
+                      <span>
+                        {t.roster.remoteHubIdLabel}: {draft.endpoint.remote_hub_id}
+                      </span>
+                    )}
+                    {draft.endpoint.remote_peer_id && (
+                      <span>
+                        {t.roster.remotePeerIdLabel}: {draft.endpoint.remote_peer_id}
+                      </span>
+                    )}
+                    <span>
+                      {t.roster.remoteUrlLabel}: {draft.endpoint.url}
+                    </span>
+                    {draft.endpoint.auth_ref && (
+                      <span>
+                        {t.roster.remoteAuthRefLabel}: {draft.endpoint.auth_ref}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              )}
 
               <div className="form-grid">
                 <label className="field">
@@ -942,6 +994,45 @@ export const RosterView: React.FC<RosterViewProps> = ({
                   );
                 })}
               </div>
+
+              {!isNew && draft.endpoint.kind === "remote" && (
+                <div
+                  style={{
+                    marginBottom: 14,
+                    padding: 10,
+                    borderRadius: 8,
+                    background: "var(--bg-subtle)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 4,
+                    fontSize: "var(--text-xs)",
+                  }}
+                >
+                  <div style={{ fontWeight: 650, color: "var(--text-secondary)" }}>
+                    {t.roster.remoteEndpointTitle}
+                  </div>
+                  <div className="mono" style={{ display: "flex", flexWrap: "wrap", gap: 12 }}>
+                    {draft.endpoint.remote_hub_id && (
+                      <span>
+                        {t.roster.remoteHubIdLabel}: {draft.endpoint.remote_hub_id}
+                      </span>
+                    )}
+                    {draft.endpoint.remote_peer_id && (
+                      <span>
+                        {t.roster.remotePeerIdLabel}: {draft.endpoint.remote_peer_id}
+                      </span>
+                    )}
+                    <span>
+                      {t.roster.remoteUrlLabel}: {draft.endpoint.url}
+                    </span>
+                    {draft.endpoint.auth_ref && (
+                      <span>
+                        {t.roster.remoteAuthRefLabel}: {draft.endpoint.auth_ref}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              )}
 
               <div className="form-grid">
                 <label className="field">

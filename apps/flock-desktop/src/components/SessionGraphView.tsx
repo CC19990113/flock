@@ -15,6 +15,7 @@ import { usePreferences } from "../PreferencesContext";
 import { fmt } from "../i18n";
 import { SelectDropdown, type DropdownOption } from "./Dropdown";
 import type {
+  RemoteHubSummary,
   SessionGraphHit,
   SessionGraphIndexResponse,
   SessionGraphSearchResponse,
@@ -29,6 +30,7 @@ interface SessionGraphViewProps {
   online: boolean;
   syncing?: boolean;
   onOpenWizard?: () => void;
+  remoteHubs?: RemoteHubSummary[];
 }
 
 const SOURCE_TONE: Record<string, string> = {
@@ -82,11 +84,13 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
   online,
   syncing,
   onOpenWizard,
+  remoteHubs = [],
 }) => {
   const { t, resolvedLocale } = usePreferences();
 
   const [query, setQuery] = useState("");
   const [sourceFilter, setSourceFilter] = useState<string>("");
+  const [nodeFilter, setNodeFilter] = useState<string>("local");
   const [workspaceFilter, setWorkspaceFilter] = useState("");
 
   const [status, setStatus] = useState<SessionGraphStatusResponse | null>(null);
@@ -172,6 +176,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
     async (overrideQuery?: string) => {
       const activeQ = (overrideQuery ?? query).trim();
       const activeSource = sourceFilter.trim() || undefined;
+      const activeNode = nodeFilter.trim() || undefined;
       const activeWorkspace = workspaceFilter.trim() || undefined;
 
       setSearching(true);
@@ -182,6 +187,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
             operation: "search",
             query: activeQ,
             source: activeSource,
+            node: activeNode,
             workspace: activeWorkspace,
             limit: 40,
             dedupe_by_session: true,
@@ -194,6 +200,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
           const res = await api.querySessionGraph<SessionGraphTimelineResponse>({
             operation: "timeline",
             source: activeSource,
+            node: activeNode,
             workspace: activeWorkspace,
             limit: 40,
           });
@@ -208,6 +215,9 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
             seq: 0,
             snippet: s.title || s.sessionId,
             length: (s.title || s.sessionId).length,
+            nodeId: (s as unknown as { nodeId?: string }).nodeId,
+            nodeName: (s as unknown as { nodeName?: string }).nodeName,
+            peerPrefix: (s as unknown as { peerPrefix?: string }).peerPrefix,
           }));
           setHits(mapped);
           setTotalHits(mapped.length);
@@ -223,7 +233,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
         setSearching(false);
       }
     },
-    [query, sourceFilter, workspaceFilter]
+    [query, sourceFilter, nodeFilter, workspaceFilter]
   );
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -277,6 +287,22 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
       })),
     ],
     [t.sessiongraph.sourceAll, t.sessiongraph.sources]
+  );
+
+  const nodeOptions: DropdownOption[] = useMemo(
+    () => [
+      { value: "local", label: t.sessiongraph.nodeLocal },
+      ...(remoteHubs.length > 0
+        ? [{ value: "all", label: t.sessiongraph.nodeAll }]
+        : []),
+      ...remoteHubs
+        .filter((h) => h.enabled)
+        .map((h) => ({
+          value: h.peer_prefix || h.id,
+          label: `${h.display_name} (${h.peer_prefix})`,
+        })),
+    ],
+    [remoteHubs, t.sessiongraph.nodeAll, t.sessiongraph.nodeLocal]
   );
 
   return (
@@ -370,6 +396,16 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
             ariaLabel={t.sessiongraph.sourceLabel}
             minWidth={146}
           />
+
+          {remoteHubs.length > 0 && (
+            <SelectDropdown
+              value={nodeFilter}
+              options={nodeOptions}
+              onChange={setNodeFilter}
+              ariaLabel={t.sessiongraph.nodeLabel}
+              minWidth={160}
+            />
+          )}
 
           <input
             type="text"
@@ -473,6 +509,12 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
                     <div className="sg-hit-head">
                       <div className="sg-hit-title-group">
                         <span className={`pill ${tone}`}>{sourceLabel(hit.source)}</span>
+                        {hit.nodeName && hit.nodeId !== "local" && (
+                          <span className="pill teal">
+                            {hit.nodeName}
+                            {hit.peerPrefix ? ` (${hit.peerPrefix})` : ""}
+                          </span>
+                        )}
                         <span className="sg-hit-title" title={titleText}>
                           {titleText}
                         </span>

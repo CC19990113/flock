@@ -214,6 +214,15 @@ export function resolvePeerHarnessKind(
   peers: PeerStatusSummary[]
 ): HarnessKind {
   const matched = peers.find((p) => p.id === peerId);
-  if (matched) return matched.harness_kind;
+  if (matched) {
+    if (
+      matched.harness_kind === "remote" &&
+      matched.endpoint.kind === "remote" &&
+      matched.endpoint.remote_harness_kind
+    ) {
+      return matched.endpoint.remote_harness_kind;
+    }
+    return matched.harness_kind;
+  }
   return normalizeHarnessKind(peerId);
 }

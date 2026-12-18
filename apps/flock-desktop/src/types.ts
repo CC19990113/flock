@@ -12,7 +12,14 @@ export type HarnessKind =
 
 export type PeerEndpoint =
   | { kind: "local" }
-  | { kind: "remote"; url: string; auth_ref?: string };
+  | {
+      kind: "remote";
+      url: string;
+      auth_ref?: string | null;
+      remote_hub_id?: string | null;
+      remote_peer_id?: string | null;
+      remote_harness_kind?: HarnessKind | null;
+    };
 
 export type DispatchPreference = "app_first" | "app_only" | "cli_only";
 
@@ -364,6 +371,7 @@ export interface GoalTask {
   title: string;
   instruction: string;
   assignee_peer: string;
+  workspace_path?: string | null;
   blocked_by: string[];
   lock_key?: string | null;
   blocked_by_lock_holder?: string | null;
@@ -425,6 +433,7 @@ export interface GoalTaskInput {
   title: string;
   instruction: string;
   assignee_peer: string;
+  workspace_path?: string | null;
   blocked_by?: string[];
   lock_key?: string | null;
   verify_cmd?: string | null;
@@ -528,7 +537,10 @@ export type WsUiEvent =
   | { type: "goal_attention"; payload: GoalAttentionPayload }
   | { type: "goal_deleted"; payload: { id: string } }
   | { type: "command_logged"; payload: CommandLogEntry }
-  | { type: "command_logs_cleared" };
+  | { type: "command_logs_cleared" }
+  | { type: "federation_updated" }
+  | { type: "federation_pair_requested"; payload: FederationPairRequest }
+  | { type: "federation_lan_updated"; payload: DiscoveredLanNode[] };
 
 export type SessionGraphSource =
   | "dsh"
@@ -571,6 +583,7 @@ export interface SessionGraphQueryRequest {
   dedupe_by_session?: boolean;
   max_snippet_chars?: number;
   force?: boolean;
+  node?: string;
 }
 
 export interface SessionGraphHit {
@@ -584,6 +597,9 @@ export interface SessionGraphHit {
   turn?: number;
   snippet: string;
   length: number;
+  nodeId?: string;
+  nodeName?: string;
+  peerPrefix?: string;
 }
 
 export interface SessionGraphSearchResponse {
@@ -952,4 +968,191 @@ export interface AddAssetSourceRequest {
   kind: "mcp" | "skill";
   label: string;
   path: string;
+}
+
+export type FederationListenMode = "loopback_only" | "lan_all_interfaces";
+
+export interface FederationInboundTokenSummary {
+  id: string;
+  label: string;
+  token_preview: string;
+  created_at: number;
+  remote_node_id?: string | null;
+  scopes: string[];
+}
+
+export interface FederationConfigView {
+  node_id: string;
+  display_name: string;
+  enabled: boolean;
+  listen_mode: FederationListenMode;
+  discoverable: boolean;
+  allow_lan_pairing: boolean;
+  external_url?: string | null;
+  allowed_hosts: string[];
+  allow_any_tunnel_host: boolean;
+  allow_remote_verify_cmd: boolean;
+  inbound_tokens: FederationInboundTokenSummary[];
+}
+
+export interface UpdateFederationConfigRequest {
+  display_name?: string;
+  enabled?: boolean;
+  listen_mode?: FederationListenMode;
+  discoverable?: boolean;
+  allow_lan_pairing?: boolean;
+  external_url?: string | null;
+  allowed_hosts?: string[];
+  allow_any_tunnel_host?: boolean;
+  allow_remote_verify_cmd?: boolean;
+}
+
+export interface CreateFederationTokenRequest {
+  label: string;
+  remote_node_id?: string;
+}
+
+export interface CreateFederationTokenResponse {
+  summary: FederationInboundTokenSummary;
+  token: string;
+}
+
+export interface RemotePeerDescriptor {
+  id: string;
+  display_name: string;
+  aliases: string[];
+  harness_kind: HarnessKind;
+  capabilities: string[];
+  description: string;
+  online: boolean;
+  inbound_mode: InboundMode;
+  can_be_called: boolean;
+  active_sessions: number;
+}
+
+export type RemoteHubMode = "paired" | "manual";
+
+export interface RemoteHubSummary {
+  id: string;
+  remote_node_id?: string | null;
+  display_name: string;
+  os?: string | null;
+  url: string;
+  fallback_urls: string[];
+  has_token: boolean;
+  token_preview: string;
+  peer_prefix: string;
+  mode: RemoteHubMode;
+  enabled: boolean;
+  auto_sync_peers: boolean;
+  exposed_remote_peers?: string[] | null;
+  online: boolean;
+  connected_url?: string | null;
+  latency_ms?: number | null;
+  remote_peers: RemotePeerDescriptor[];
+  last_seen_at?: number | null;
+  last_error?: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface CreateRemoteHubRequest {
+  display_name: string;
+  url: string;
+  fallback_urls?: string[];
+  auth_token: string;
+  peer_prefix?: string;
+  enabled?: boolean;
+  auto_sync_peers?: boolean;
+  exposed_remote_peers?: string[];
+}
+
+export interface UpdateRemoteHubRequest {
+  display_name?: string;
+  url?: string;
+  fallback_urls?: string[];
+  auth_token?: string;
+  peer_prefix?: string;
+  enabled?: boolean;
+  auto_sync_peers?: boolean;
+  exposed_remote_peers?: string[] | null;
+}
+
+export interface DiscoveredLanNode {
+  node_id: string;
+  display_name: string;
+  os: string;
+  version: string;
+  ip: string;
+  port: number;
+  url: string;
+  peer_count: number;
+  allow_pairing: boolean;
+  last_seen_at: number;
+  already_paired: boolean;
+}
+
+export type PairRequestStatus = "pending" | "approved" | "rejected" | "expired";
+
+export interface FederationPairRequest {
+  request_id: string;
+  from_node_id: string;
+  from_name: string;
+  from_os: string;
+  from_url: string;
+  from_ip: string;
+  verification_code: string;
+  status: PairRequestStatus;
+  created_at: number;
+  expires_at: number;
+}
+
+export interface OutboundPairTracker {
+  request_id: string;
+  target_url: string;
+  target_node_id: string;
+  target_name: string;
+  target_os: string;
+  verification_code: string;
+  status: PairRequestStatus;
+  created_at: number;
+  expires_at: number;
+  error?: string | null;
+}
+
+export interface PairRequestsResponse {
+  incoming: FederationPairRequest[];
+  outgoing: OutboundPairTracker[];
+}
+
+export interface FederationStatusResponse {
+  config: FederationConfigView;
+  bind_addr: string;
+  lan_urls: string[];
+  discovery_port: number;
+  hubs: RemoteHubSummary[];
+  discovered_lan_nodes: DiscoveredLanNode[];
+  pending_pair_requests: FederationPairRequest[];
+  bind_error?: string | null;
+}
+
+export interface FederationNodeInfo {
+  node_id: string;
+  display_name: string;
+  os: string;
+  version: string;
+  listen_mode: FederationListenMode;
+  allow_lan_pairing: boolean;
+  external_url?: string | null;
+  lan_urls: string[];
+  peer_count: number;
+}
+
+export interface FederationTestResult {
+  ok: boolean;
+  connected_url?: string | null;
+  latency_ms?: number | null;
+  node_info?: FederationNodeInfo | null;
+  remote_peers: RemotePeerDescriptor[];
+  error?: string | null;
 }

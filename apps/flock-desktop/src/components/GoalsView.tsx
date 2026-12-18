@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { api, formatDateTime } from "../api";
+import { resolvePeerHarnessKind } from "../harnesses";
 import { fmt } from "../i18n";
 import { usePreferences } from "../PreferencesContext";
 import type {
@@ -1101,7 +1102,6 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
               {/* Task Cards */}
               <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                 {selectedDetail.tasks.map((task) => {
-                  const assignee = peerHarnessMap.get(task.assignee_peer);
                   const hasOutput = Boolean(task.summary || task.verify_output);
                   const expanded = Boolean(expandedOutputs[task.id]);
                   return (
@@ -1129,7 +1129,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                         <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
                           <PeerAvatar
                             peerId={task.assignee_peer}
-                            harnessKind={assignee?.harness_kind}
+                            harnessKind={resolvePeerHarnessKind(task.assignee_peer, peers)}
                             avatarUrl={peerAvatars?.[task.assignee_peer]}
                             size={22}
                           />
@@ -1166,6 +1166,12 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                           <span>
                             {t.goals.lockLabel}:{" "}
                             <span className="mono">{formatDisplayLockKey(task.lock_key)}</span>
+                          </span>
+                        )}
+                        {task.workspace_path && (
+                          <span>
+                            {t.goals.taskWorkspaceLabel}:{" "}
+                            <span className="mono">{formatDisplayPath(task.workspace_path)}</span>
                           </span>
                         )}
                         {task.verify_cmd && (
