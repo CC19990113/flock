@@ -27,6 +27,22 @@ pub async fn validate_and_enqueue(
     state: &Arc<HubState>,
     req: SendMessageRequest,
 ) -> Result<SendMessageResponse> {
+    validate_and_enqueue_inner(state, req, None).await
+}
+
+pub(crate) async fn validate_and_enqueue_federated(
+    state: &Arc<HubState>,
+    req: SendMessageRequest,
+    inbound_hub_id: &str,
+) -> Result<SendMessageResponse> {
+    validate_and_enqueue_inner(state, req, Some(inbound_hub_id)).await
+}
+
+async fn validate_and_enqueue_inner(
+    state: &Arc<HubState>,
+    req: SendMessageRequest,
+    skip_mirror_hub_id: Option<&str>,
+) -> Result<SendMessageResponse> {
     if req.targets.is_empty() {
         return Err(FlockError::InvalidRequest(
             "targets must contain at least one TargetRoute".to_string(),
@@ -336,6 +352,25 @@ pub async fn validate_and_enqueue(
         }
     }
     state.broadcast_ui(WsUiEvent::MessageCreated(message.clone()));
+
+    let mut direct_remote_hubs: HashSet<String> = HashSet::new();
+    if let Some(skip_hid) = skip_mirror_hub_id {
+        direct_remote_hubs.insert(skip_hid.to_string());
+    }
+    for (_, peer_opt, _) in &validated_targets {
+        if let Some(tp) = peer_opt
+            && let PeerEndpoint::Remote {
+                remote_hub_id: Some(ref hid),
+                ..
+            } = tp.endpoint
+        {
+            direct_remote_hubs.insert(hid.clone());
+        }
+    }
+    state
+        .federation
+        .mirror_local_message_to_federation(state, &message, &direct_remote_hubs)
+        .await;
 
     let mut deliveries = Vec::with_capacity(validated_targets.len());
     let mut has_queued = false;
@@ -944,6 +979,13 @@ async fn is_target_idle(
     peer: &PeerProfile,
     session_key: &str,
 ) -> Result<bool> {
+    if let PeerEndpoint::Remote {
+        remote_hub_id: Some(_),
+        ..
+    } = peer.endpoint
+    {
+        return Ok(state.federation.is_remote_peer_online(peer).await);
+    }
     if matches!(peer.endpoint, PeerEndpoint::Remote { .. }) {
         return Ok(true);
     }
@@ -990,33 +1032,11 @@ async fn dispatch_batch(
     let first_delivery = &batch[0];
 
     let result: Result<Option<String>> = match &peer.endpoint {
-        PeerEndpoint::Remote { url, auth_ref: _ } => {
-            let endpoint = format!("{}/api/v1/messages", url.trim_end_matches('/'));
-            let req_body = json!({
-                "from_peer": first_msg.from_peer,
-                "from_session": first_msg.from_session,
-                "room_id": first_msg.room_id,
-                "targets": [{
-                    "peer_id": peer.id,
-                    "session_strategy": first_delivery.session_strategy,
-                }],
-                "content": prompt_text,
-            });
-            match state
-                .http_client
-                .post(&endpoint)
-                .json(&req_body)
-                .timeout(Duration::from_secs(10))
-                .send()
+        PeerEndpoint::Remote { .. } => {
+            state
+                .federation
+                .dispatch_message_to_remote(&state, &peer, first_msg, first_delivery, &prompt_text)
                 .await
-            {
-                Ok(r) if r.status().is_success() => Ok(first_delivery.target_session.clone()),
-                Ok(r) => Err(FlockError::Internal(format!(
-                    "remote peer HTTP {}",
-                    r.status()
-                ))),
-                Err(e) => Err(FlockError::Internal(format!("remote peer failed: {e}"))),
-            }
         }
         PeerEndpoint::Local => {
             if let Some(adapter) = state.runtime_adapter(peer.harness_kind) {
@@ -1231,6 +1251,10 @@ pub(crate) async fn dispatch_runtime_adapter_with_timeout(
             state.store.insert_message(&reply_msg)?;
             state.broadcast_ui(WsUiEvent::MessageCreated(reply_msg.clone()));
             state.hub_inbox.notify_room(&reply_msg.room_id).await;
+            state
+                .federation
+                .mirror_local_message_to_federation(state, &reply_msg, &HashSet::new())
+                .await;
             if !first_msg.from_peer.eq_ignore_ascii_case("human")
                 && first_msg.from_peer != peer.id
                 && state.hub_inbox.has_peer_waiter(&first_msg.from_peer)

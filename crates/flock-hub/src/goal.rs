@@ -192,16 +192,52 @@ pub async fn validate_and_create_goal(
             "workspace_path cannot be empty".to_string(),
         ));
     }
-    let canonical_ws_path = std::fs::canonicalize(&raw_ws).map_err(|e| {
-        FlockError::InvalidRequest(format!("invalid workspace_path '{raw_ws}': {e}"))
-    })?;
-    if !canonical_ws_path.is_dir() {
-        return Err(FlockError::InvalidRequest(format!(
-            "workspace_path '{raw_ws}' is not a directory"
-        )));
+
+    // Pass 1 prelude: inspect assignees first so all-remote Goals can specify a remote-OS workspace_path
+    let mut assignee_profiles: Vec<PeerProfile> = Vec::with_capacity(req.tasks.len());
+    let mut has_local_task_without_override = false;
+    for t in &req.tasks {
+        let key = t.key.trim();
+        let assignee = state
+            .store
+            .resolve_peer(t.assignee_peer.trim())?
+            .ok_or_else(|| {
+                FlockError::NotFound(format!(
+                    "unknown assignee_peer '{}' on task '{key}'",
+                    t.assignee_peer
+                ))
+            })?;
+        if !matches!(assignee.endpoint, PeerEndpoint::Remote { .. }) {
+            let has_task_ws = t
+                .workspace_path
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            if !has_task_ws {
+                has_local_task_without_override = true;
+            }
+        }
+        assignee_profiles.push(assignee);
     }
-    let canonical_workspace =
-        strip_windows_verbatim_prefix(&canonical_ws_path.to_string_lossy());
+
+    let canonical_workspace = match std::fs::canonicalize(&raw_ws) {
+        Ok(p) => {
+            if !p.is_dir() {
+                return Err(FlockError::InvalidRequest(format!(
+                    "workspace_path '{raw_ws}' is not a directory"
+                )));
+            }
+            strip_windows_verbatim_prefix(&p.to_string_lossy())
+        }
+        Err(e) => {
+            if has_local_task_without_override {
+                return Err(FlockError::InvalidRequest(format!(
+                    "invalid workspace_path '{raw_ws}': {e}"
+                )));
+            }
+            raw_ws.clone()
+        }
+    };
 
     if req.tasks.is_empty() {
         return Err(FlockError::InvalidRequest(
@@ -287,15 +323,7 @@ pub async fn validate_and_create_goal(
                 "task '{key}' instruction cannot be empty"
             )));
         }
-        let assignee = state
-            .store
-            .resolve_peer(t.assignee_peer.trim())?
-            .ok_or_else(|| {
-                FlockError::NotFound(format!(
-                    "unknown assignee_peer '{}' on task '{key}'",
-                    t.assignee_peer
-                ))
-            })?;
+        let assignee = &assignee_profiles[idx];
         if !assignee.permissions.can_be_called {
             return Err(FlockError::PermissionDenied(format!(
                 "assignee_peer '{}' has can_be_called=false",
@@ -303,7 +331,7 @@ pub async fn validate_and_create_goal(
             )));
         }
         key_to_idx.insert(key.to_string(), idx);
-        resolved_assignees.push(assignee.id);
+        resolved_assignees.push(assignee.id.clone());
     }
 
     // Pass 2: validate blocked_by references, deduplicate, and run Kahn cycle detection
@@ -505,7 +533,45 @@ pub async fn validate_and_create_goal(
             .filter(|s| !s.is_empty())
             .map(|s| truncate_utf8_head(s, 2048));
         let task_key = t.key.trim().to_string();
-        let normalized_lock = normalize_lock_key(&canonical_workspace, t.lock_key.as_deref());
+        let raw_task_ws = t
+            .workspace_path
+            .as_deref()
+            .map(|s| strip_windows_verbatim_prefix(s.trim()))
+            .filter(|s| !s.is_empty());
+        let assignee_profile = &assignee_profiles[idx];
+        let (task_workspace_path, lock_scope) = match &assignee_profile.endpoint {
+            PeerEndpoint::Remote {
+                remote_hub_id,
+                url,
+                ..
+            } => {
+                let hub_scope = remote_hub_id.as_deref().unwrap_or(url.as_str());
+                let lock_scope = {
+                    let eff_ws = raw_task_ws.as_deref().unwrap_or(&canonical_workspace);
+                    format!("remote:{hub_scope}:{eff_ws}")
+                };
+                (raw_task_ws, lock_scope)
+            }
+            PeerEndpoint::Local => {
+                if let Some(ref tws) = raw_task_ws {
+                    let canon = std::fs::canonicalize(tws).map_err(|e| {
+                        FlockError::InvalidRequest(format!(
+                            "invalid task workspace_path '{tws}' on task '{task_key}': {e}"
+                        ))
+                    })?;
+                    if !canon.is_dir() {
+                        return Err(FlockError::InvalidRequest(format!(
+                            "task workspace_path '{tws}' on task '{task_key}' is not a directory"
+                        )));
+                    }
+                    let canon_str = strip_windows_verbatim_prefix(&canon.to_string_lossy());
+                    (Some(canon_str.clone()), canon_str)
+                } else {
+                    (None, canonical_workspace.clone())
+                }
+            }
+        };
+        let normalized_lock = normalize_lock_key(&lock_scope, t.lock_key.as_deref());
         if let (Some(held), Some(ptid)) = (parent_held_lock.as_deref(), resolved_parent_task_id.as_deref())
             && normalized_lock == held
         {
@@ -529,6 +595,7 @@ pub async fn validate_and_create_goal(
             instruction: truncate_utf8_head(t.instruction.trim(), MAX_TEXT_FIELD_BYTES),
             assignee_peer: resolved_assignees[idx].clone(),
             blocked_by: normalized_deps[idx].clone(),
+            workspace_path: task_workspace_path,
             lock_key: Some(normalized_lock),
             blocked_by_lock_holder: None,
             verify_cmd,
@@ -675,9 +742,15 @@ pub fn spawn_goal_worker(state: Arc<HubState>) {
 }
 
 fn format_task_dispatch_prompt(goal: &Goal, task: &GoalTask, upstream: &[GoalTask]) -> String {
+    let effective_ws = task
+        .workspace_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&goal.workspace_path);
     let mut header = format!(
         "[Flock Goal Task]\ngoal_id: {}\ntask_id: {}\ntask_key: {}\ntitle: {}\nworkspace: `{}`",
-        goal.id, task.id, task.key, task.title, goal.workspace_path
+        goal.id, task.id, task.key, task.title, effective_ws
     );
     if let Some(ref pgid) = goal.parent_goal_id {
         header.push_str(&format!("\nparent_goal_id: {pgid}"));
@@ -810,17 +883,23 @@ async fn dispatch_claimed_task(
             session_id: sid.to_string(),
         },
         _ => {
-            let short_gid: String = goal
-                .id
-                .strip_prefix("goal-")
-                .unwrap_or(&goal.id)
-                .chars()
-                .take(8)
-                .collect();
-            SessionStrategy::New {
-                title: Some(format!("[Goal #{short_gid}/{}] {}", task.key, task.title)),
-                cwd: Some(goal.workspace_path.clone()),
-            }
+        let short_gid: String = goal
+            .id
+            .strip_prefix("goal-")
+            .unwrap_or(&goal.id)
+            .chars()
+            .take(8)
+            .collect();
+        let effective_ws = task
+            .workspace_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&goal.workspace_path);
+        SessionStrategy::New {
+            title: Some(format!("[Goal #{short_gid}/{}] {}", task.key, task.title)),
+            cwd: Some(effective_ws.to_string()),
+        }
         }
     };
 
@@ -859,33 +938,51 @@ async fn dispatch_claimed_task(
     );
 
     let dispatch_res: Result<(Option<String>, String)> = match &peer.endpoint {
-        PeerEndpoint::Remote { url, .. } => {
-            let endpoint = format!("{}/api/v1/messages", url.trim_end_matches('/'));
-            let req_body = serde_json::json!({
-                "from_peer": GOAL_SYSTEM_PEER,
-                "room_id": goal.room_id,
-                "targets": [{
-                    "peer_id": peer.id,
-                    "session_strategy": ephemeral_delivery.session_strategy,
-                }],
-                "content": prompt_text,
-            });
-            match state
-                .http_client
-                .post(&endpoint)
-                .json(&req_body)
-                .timeout(Duration::from_secs(10))
-                .send()
-                .await
-            {
-                Ok(r) if r.status().is_success() => {
-                    Ok((ephemeral_delivery.target_session.clone(), "remote".to_string()))
-                }
-                Ok(r) => Err(FlockError::Internal(format!(
-                    "remote peer HTTP {}",
-                    r.status()
-                ))),
-                Err(e) => Err(FlockError::Internal(format!("remote peer failed: {e}"))),
+        PeerEndpoint::Remote { .. } => {
+            let effective_ws = task
+                .workspace_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&goal.workspace_path);
+            let is_answer_resume = task.pending_answer.is_some()
+                && state
+                    .store
+                    .get_federation_goal_link(&task.id)
+                    .ok()
+                    .flatten()
+                    .is_some();
+            if is_answer_resume {
+                let ans = task.pending_answer.as_deref().unwrap_or("");
+                state
+                    .federation
+                    .answer_remote_goal_task(
+                        &state,
+                        &peer,
+                        &task.id,
+                        ans,
+                        task.worker_session_id.as_deref(),
+                    )
+                    .await
+                    .map(|()| (ephemeral_delivery.target_session.clone(), "remote".to_string()))
+            } else {
+                state
+                    .federation
+                    .dispatch_goal_task_to_remote(
+                        &state,
+                        &peer,
+                        &goal.id,
+                        &goal.room_id,
+                        &task.id,
+                        &task.key,
+                        &task.title,
+                        effective_ws,
+                        &prompt_text,
+                        goal.lease_timeout_secs,
+                        task.verify_cmd.clone(),
+                    )
+                    .await
+                    .map(|()| (ephemeral_delivery.target_session.clone(), "remote".to_string()))
             }
         }
         PeerEndpoint::Local => {
@@ -995,6 +1092,65 @@ pub async fn handle_task_report(
         return Err(FlockError::InvalidRequest("task_id cannot be empty".to_string()));
     }
     let Some(task) = state.store.get_goal_task(task_id)? else {
+        if let Some(inbound) = state.store.get_federation_inbound_task(task_id)? {
+            let status_reported = req.status;
+            let summary_reported = req.summary.clone();
+            let sid_reported = req.session_id.clone();
+            crate::federation::forward_inbound_goal_report(state, caller, &inbound, req).await?;
+            let now = now_unix_ms();
+            return Ok(GoalDetail {
+                goal: Goal {
+                    id: inbound.origin_goal_id.clone(),
+                    title: format!("Remote Goal {}", inbound.origin_goal_id),
+                    description: String::new(),
+                    acceptance: None,
+                    workspace_path: inbound.workspace_path.clone().unwrap_or_default(),
+                    canonical_workspace: inbound.workspace_path.clone().unwrap_or_default(),
+                    origin_peer: inbound.origin_node_id.clone(),
+                    origin_session: None,
+                    room_id: inbound.local_room_id.clone(),
+                    status: GoalStatus::Active,
+                    callback_mode: GoalCallbackMode::Notify,
+                    lease_timeout_secs: DEFAULT_GOAL_LEASE_SECS,
+                    parent_goal_id: None,
+                    parent_task_id: None,
+                    root_goal_id: None,
+                    depth: 0,
+                    created_at: inbound.created_at,
+                    updated_at: now,
+                },
+                tasks: vec![GoalTask {
+                    id: inbound.task_id,
+                    goal_id: inbound.origin_goal_id,
+                    key: "remote".to_string(),
+                    title: "Remote Task".to_string(),
+                    instruction: String::new(),
+                    assignee_peer: inbound.remote_peer_id,
+                    blocked_by: Vec::new(),
+                    workspace_path: inbound.workspace_path,
+                    lock_key: None,
+                    blocked_by_lock_holder: None,
+                    verify_cmd: inbound.verify_cmd,
+                    status: status_reported,
+                    completion_source: Some("remote_reported".to_string()),
+                    approved_by: None,
+                    summary: summary_reported,
+                    question: None,
+                    pending_answer: None,
+                    verify_output: None,
+                    worker_session_id: sid_reported.or(inbound.worker_session_id),
+                    dispatch_message_id: None,
+                    delivery_id: None,
+                    attempt: 1,
+                    retry_count: 0,
+                    started_at: Some(inbound.created_at),
+                    lease_expires_at: None,
+                    created_at: inbound.created_at,
+                    updated_at: now,
+                }],
+                recent_events: Vec::new(),
+            });
+        }
         return Err(FlockError::NotFound(format!("unknown goal task '{task_id}'")));
     };
     let Some(goal_detail) = state.store.get_goal_detail(&task.goal_id)? else {
@@ -1131,10 +1287,16 @@ pub async fn handle_task_report(
         }
         GoalTaskStatus::Done => {
             if let Some(ref cmd) = task.verify_cmd {
+                let verify_ws = task
+                    .workspace_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&goal_detail.goal.canonical_workspace);
                 let verify = run_verify_cmd_with_lease_renewal(
                     state,
                     &task.id,
-                    &goal_detail.goal.canonical_workspace,
+                    verify_ws,
                     cmd,
                     DEFAULT_VERIFY_TIMEOUT_SECS,
                 )
@@ -1255,10 +1417,16 @@ pub async fn handle_task_turn_finished(
         .then(|| truncate_utf8_tail(trailing_trimmed, MAX_VERIFY_OUTPUT_BYTES));
 
     if let Some(ref cmd) = task.verify_cmd {
+        let verify_ws = task
+            .workspace_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&goal_detail.goal.canonical_workspace);
         let verify = run_verify_cmd_with_lease_renewal(
             state,
             &task.id,
-            &goal_detail.goal.canonical_workspace,
+            verify_ws,
             cmd,
             DEFAULT_VERIFY_TIMEOUT_SECS,
         )
@@ -1347,13 +1515,24 @@ pub async fn on_session_turn_completed(
     room_id: Option<&str>,
     content: &str,
 ) {
-    let Ok(Some((_goal, task))) =
+    let local_match = state
+        .store
+        .find_running_task_by_worker_session(peer_id, session_id, room_id)
+        .ok()
+        .flatten();
+    let inbound_match = if local_match.is_none() {
         state
             .store
-            .find_running_task_by_worker_session(peer_id, session_id, room_id)
-    else {
-        return;
+            .find_federation_inbound_task_by_worker_session(peer_id, session_id, room_id)
+            .ok()
+            .flatten()
+    } else {
+        None
     };
+
+    if local_match.is_none() && inbound_match.is_none() {
+        return;
+    }
 
     // For interactive PushGui peers (e.g. DSH Desktop / Antigravity), a single assistant stream
     // `end` frame can occur between tool-calling steps while the agent continues working.
@@ -1365,15 +1544,6 @@ pub async fn on_session_turn_completed(
         && resolve_peer_inbound_mode(&state, &peer).await == InboundMode::PushGui
     {
         tokio::time::sleep(Duration::from_millis(settle_ms)).await;
-        let still_running = state
-            .store
-            .get_goal_task(&task.id)
-            .ok()
-            .flatten()
-            .is_some_and(|t| t.status == GoalTaskStatus::Running);
-        if !still_running {
-            return;
-        }
         let session_still_idle = state
             .store
             .get_session(&peer.id, session_id)
@@ -1384,14 +1554,39 @@ pub async fn on_session_turn_completed(
             tracing::debug!(
                 peer = %peer.id,
                 session_id = %session_id,
-                task_id = %task.id,
                 "skipping premature turn_completed fallback: GUI session resumed active work during settle window"
             );
             return;
         }
     }
 
-    handle_task_turn_finished(&state, &task.id, content).await;
+    if let Some((_goal, task)) = local_match {
+        let still_running = state
+            .store
+            .get_goal_task(&task.id)
+            .ok()
+            .flatten()
+            .is_some_and(|t| t.status == GoalTaskStatus::Running);
+        if still_running {
+            handle_task_turn_finished(&state, &task.id, content).await;
+        }
+    } else if let Some(inbound) = inbound_match {
+        let still_active = state
+            .store
+            .get_federation_inbound_task(&inbound.task_id)
+            .ok()
+            .flatten()
+            .is_some();
+        if still_active {
+            crate::federation::forward_inbound_goal_turn_finished(
+                &state,
+                &inbound,
+                Some(session_id),
+                content,
+            )
+            .await;
+        }
+    }
 }
 
 pub async fn on_session_approval_blocked(
@@ -1432,6 +1627,59 @@ pub async fn handle_goal_control(
 ) -> Result<GoalDetail> {
     let goal_id = goal_id.trim();
     let Some(existing) = state.store.get_goal_detail(goal_id)? else {
+        if req.action.trim().eq_ignore_ascii_case("renew_lease")
+            && let Some(tid) = req
+                .task_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            && let Some(inbound) = state.store.get_federation_inbound_task(tid)?
+        {
+            let extend_secs = req
+                .text
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|s| s.parse::<u64>().ok());
+            state
+                .federation
+                .push_event_to_node(
+                    state,
+                    &inbound.origin_node_id,
+                    inbound.origin_callback_url.as_deref(),
+                    inbound.origin_callback_token.as_deref(),
+                    flock_core::FederationPushEvent::GoalTaskLeaseRenew {
+                        task_id: tid.to_string(),
+                        extend_secs,
+                    },
+                )
+                .await?;
+            let now = now_unix_ms();
+            return Ok(GoalDetail {
+                goal: Goal {
+                    id: inbound.origin_goal_id,
+                    title: "Remote Goal".to_string(),
+                    description: String::new(),
+                    acceptance: None,
+                    workspace_path: inbound.workspace_path.clone().unwrap_or_default(),
+                    canonical_workspace: inbound.workspace_path.unwrap_or_default(),
+                    origin_peer: inbound.origin_node_id,
+                    origin_session: None,
+                    room_id: inbound.local_room_id,
+                    status: GoalStatus::Active,
+                    callback_mode: GoalCallbackMode::Notify,
+                    lease_timeout_secs: extend_secs.unwrap_or(DEFAULT_GOAL_LEASE_SECS),
+                    parent_goal_id: None,
+                    parent_task_id: None,
+                    root_goal_id: None,
+                    depth: 0,
+                    created_at: inbound.created_at,
+                    updated_at: now,
+                },
+                tasks: Vec::new(),
+                recent_events: Vec::new(),
+            });
+        }
         return Err(FlockError::NotFound(format!("unknown goal '{goal_id}'")));
     };
 
@@ -1776,29 +2024,41 @@ async fn abort_and_cancel_running_tasks(state: &Arc<HubState>, running_tasks: &[
             wait_receivers.push(dispatch.done_rx);
         }
 
-        if let Some(sid) = running_task
-            .worker_session_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            && let Ok(Some(peer)) = state.store.resolve_peer(&running_task.assignee_peer)
-        {
-            if let Some(adapter) = state.runtime_adapter(peer.harness_kind) {
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(5),
-                    adapter.cancel_session(&peer, sid),
-                )
-                .await;
-            } else if state.ws_bus.is_connected(&peer.id).await {
+        if let Ok(Some(peer)) = state.store.resolve_peer(&running_task.assignee_peer) {
+            if matches!(peer.endpoint, PeerEndpoint::Remote { .. }) {
                 let _ = state
-                    .ws_bus
-                    .send_rpc(
-                        &peer.id,
-                        "cancel_session",
-                        serde_json::json!({ "session_id": sid }),
-                        Duration::from_secs(5),
+                    .federation
+                    .cancel_remote_goal_task(
+                        state,
+                        &peer,
+                        &running_task.id,
+                        running_task.worker_session_id.as_deref(),
+                        Some("cancelled"),
                     )
                     .await;
+            } else if let Some(sid) = running_task
+                .worker_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Some(adapter) = state.runtime_adapter(peer.harness_kind) {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        adapter.cancel_session(&peer, sid),
+                    )
+                    .await;
+                } else if state.ws_bus.is_connected(&peer.id).await {
+                    let _ = state
+                        .ws_bus
+                        .send_rpc(
+                            &peer.id,
+                            "cancel_session",
+                            serde_json::json!({ "session_id": sid }),
+                            Duration::from_secs(5),
+                        )
+                        .await;
+                }
             }
         }
     }
@@ -2195,7 +2455,195 @@ pub async fn emit_goal_attention(
                 reply_to: None,
                 attachments: None,
             };
-            let _ = crate::queue::validate_and_enqueue(state, req).await;
+    let _ = crate::queue::validate_and_enqueue(state, req).await;
         }
     }
+}
+
+pub async fn handle_remote_task_report(
+    state: &Arc<HubState>,
+    task_id: &str,
+    status: GoalTaskStatus,
+    summary: Option<String>,
+    question: Option<String>,
+    verify_output: Option<String>,
+    session_id: Option<String>,
+) -> Result<()> {
+    let Some(task) = state.store.get_goal_task(task_id)? else {
+        return Err(FlockError::NotFound(format!("unknown goal task '{task_id}'")));
+    };
+    if let Some(sid) = session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let _ = state
+            .store
+            .record_task_dispatch_binding(&task.id, Some(sid), None, None);
+    }
+    if task.status == GoalTaskStatus::Cancelled || task.status == GoalTaskStatus::Done {
+        return Ok(());
+    }
+    let summary_opt = summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_utf8_head(s, MAX_TEXT_FIELD_BYTES));
+    let question_opt = question
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_utf8_head(s, MAX_TEXT_FIELD_BYTES));
+    let verify_opt = verify_output
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_utf8_tail(s, MAX_VERIFY_OUTPUT_BYTES));
+
+    let allowed_from = &[GoalTaskStatus::Running, GoalTaskStatus::NeedsReview];
+    match status {
+        GoalTaskStatus::Done => {
+            if let Some((detail, updated_task, _)) = state.store.transition_task_and_release_lock(
+                &task.id,
+                allowed_from,
+                GoalTaskStatus::Done,
+                summary_opt,
+                None,
+                verify_opt,
+                true,
+                if task.verify_cmd.is_some() {
+                    "verified"
+                } else {
+                    "reported"
+                },
+                &format!("Remote worker '{}' reported done", task.assignee_peer),
+                now_unix_ms(),
+            )? {
+                after_task_done(state, &detail, &updated_task).await;
+            }
+        }
+        GoalTaskStatus::NeedsInput => {
+            let q = question_opt
+                .or_else(|| summary_opt.clone())
+                .unwrap_or_else(|| "Remote worker requested input".to_string());
+            if let Some((detail, updated_task, _)) = state.store.transition_task_and_release_lock(
+                &task.id,
+                allowed_from,
+                GoalTaskStatus::NeedsInput,
+                summary_opt,
+                Some(q.clone()),
+                None,
+                false,
+                "needs_input",
+                &format!("Remote worker '{}' asked: {}", task.assignee_peer, truncate_utf8_head(&q, 240)),
+                now_unix_ms(),
+            )? {
+                emit_goal_attention(
+                    state,
+                    &detail,
+                    Some(&updated_task),
+                    "needs_input",
+                    &format!("Task [{}] \"{}\" needs input: {q}", updated_task.key, updated_task.title),
+                )
+                .await;
+            }
+        }
+        GoalTaskStatus::NeedsReview => {
+            if let Some((detail, updated_task, _)) = state.store.transition_task_and_release_lock(
+                &task.id,
+                allowed_from,
+                GoalTaskStatus::NeedsReview,
+                summary_opt,
+                None,
+                verify_opt.clone(),
+                true,
+                "needs_review",
+                &format!("Remote task [{}] moved to needs_review", task.key),
+                now_unix_ms(),
+            )? {
+                emit_goal_attention(
+                    state,
+                    &detail,
+                    Some(&updated_task),
+                    "needs_review",
+                    &format!(
+                        "Task [{}] \"{}\" awaiting review{}",
+                        updated_task.key,
+                        updated_task.title,
+                        verify_opt
+                            .as_deref()
+                            .map(|v| format!(":\n{v}"))
+                            .unwrap_or_default()
+                    ),
+                )
+                .await;
+            }
+        }
+        GoalTaskStatus::Failed => {
+            let err_summary = summary_opt.unwrap_or_else(|| "Remote worker reported failed".to_string());
+            if let Some((detail, updated_task, _)) = state.store.transition_task_and_release_lock(
+                &task.id,
+                allowed_from,
+                GoalTaskStatus::Failed,
+                Some(err_summary.clone()),
+                None,
+                verify_opt,
+                true,
+                "failed",
+                &format!("Remote worker '{}' reported failed", task.assignee_peer),
+                now_unix_ms(),
+            )? {
+                emit_goal_attention(
+                    state,
+                    &detail,
+                    Some(&updated_task),
+                    "failed",
+                    &format!("Task [{}] \"{}\" failed: {err_summary}", updated_task.key, updated_task.title),
+                )
+                .await;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+pub async fn handle_remote_task_lease_renew(
+    state: &Arc<HubState>,
+    task_id: &str,
+    extend_secs: Option<u64>,
+) -> Result<()> {
+    let Some(task) = state.store.get_goal_task(task_id)? else {
+        return Ok(());
+    };
+    let Some(detail) = state.store.get_goal_detail(&task.goal_id)? else {
+        return Ok(());
+    };
+    let secs = extend_secs
+        .unwrap_or(detail.goal.lease_timeout_secs)
+        .clamp(60, 7200);
+    let updated = state.store.renew_task_lease(
+        &task.goal_id,
+        task_id,
+        secs,
+        &task.assignee_peer,
+        now_unix_ms(),
+    )?;
+    state.broadcast_ui(WsUiEvent::GoalUpdated(updated));
+    Ok(())
+}
+
+pub async fn handle_remote_task_turn_finished(
+    state: &Arc<HubState>,
+    task_id: &str,
+    session_id: Option<&str>,
+    output_text: Option<&str>,
+    error_text: Option<&str>,
+) {
+    if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let _ = state
+            .store
+            .record_task_dispatch_binding(task_id, Some(sid), None, None);
+    }
+    if let Some(err) = error_text.map(str::trim).filter(|s| !s.is_empty()) {
+        let _ = fail_dispatched_task(state, task_id, err).await;
+        return;
+    }
+    handle_task_turn_finished(state, task_id, output_text.unwrap_or("")).await;
 }

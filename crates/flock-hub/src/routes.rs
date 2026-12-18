@@ -29,7 +29,7 @@ use flock_core::{
 };
 use flock_store::CommandLogFilter;
 use flock_sessiongraph::{
-    IndexRequest, SessionGraphError, SessionGraphQuery, WorkRecordRequest,
+    SessionGraphError, SessionGraphQuery, WorkRecordRequest,
     WorkStepKind as SgWorkStepKind,
 };
 use serde::Deserialize;
@@ -399,13 +399,14 @@ pub async fn post_room_message(
     Ok(Json(resp))
 }
 
-pub async fn get_message_work_record(
-    Path((room_id, message_id)): Path<(String, String)>,
-    State(state): State<Arc<HubState>>,
-) -> ApiResult<MessageWorkRecordResponse> {
+pub async fn compute_message_work_record(
+    state: &HubState,
+    room_id: &str,
+    message_id: &str,
+) -> flock_core::Result<MessageWorkRecordResponse> {
     let msg = state
         .store
-        .get_message(&message_id)?
+        .get_message(message_id)?
         .filter(|m| m.room_id == room_id)
         .ok_or_else(|| {
             FlockError::NotFound(format!(
@@ -420,25 +421,25 @@ pub async fn get_message_work_record(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
     else {
-        return Ok(Json(MessageWorkRecordResponse {
+        return Ok(MessageWorkRecordResponse {
             available: false,
             source: None,
             session_id: None,
             turn: None,
             steps: Vec::new(),
             note: Some("Message has no attached source session_id".to_string()),
-        }));
+        });
     };
 
     if msg.from_peer == "human" {
-        return Ok(Json(MessageWorkRecordResponse {
+        return Ok(MessageWorkRecordResponse {
             available: false,
             source: None,
             session_id: Some(session_id),
             turn: None,
             steps: Vec::new(),
             note: Some("Human messages have no model work record".to_string()),
-        }));
+        });
     }
 
     let source = if let Some(peer) = state.store.resolve_peer(&msg.from_peer)? {
@@ -488,14 +489,22 @@ pub async fn get_message_work_record(
         })
         .collect();
 
-    Ok(Json(MessageWorkRecordResponse {
+    Ok(MessageWorkRecordResponse {
         available: res.available,
         source: res.source,
         session_id: res.session_id,
         turn: res.turn,
         steps,
         note: res.note,
-    }))
+    })
+}
+
+pub async fn get_message_work_record(
+    Path((room_id, message_id)): Path<(String, String)>,
+    State(state): State<Arc<HubState>>,
+) -> ApiResult<MessageWorkRecordResponse> {
+    let wr = compute_message_work_record(&state, &room_id, &message_id).await?;
+    Ok(Json(wr))
 }
 
 pub async fn post_message(
@@ -597,6 +606,8 @@ pub struct SessionGraphQueryPayload {
     #[serde(alias = "max_snippet_chars")]
     pub max_snippet_chars: Option<usize>,
     pub force: Option<bool>,
+    #[serde(default)]
+    pub node: Option<String>,
 }
 
 impl From<SessionGraphQueryPayload> for SessionGraphQuery {
@@ -634,64 +645,31 @@ fn map_sg_error(err: SessionGraphError) -> HubHttpError {
 
 pub async fn sessiongraph_query(
     State(state): State<Arc<HubState>>,
-    Json(req): Json<SessionGraphQueryPayload>,
+    Json(mut req): Json<SessionGraphQueryPayload>,
 ) -> ApiResult<Value> {
-    let sg = Arc::clone(&state.sessiongraph);
+    let node = req.node.take();
     let query: SessionGraphQuery = req.into();
-    let is_index_without_source = query
-        .operation
-        .as_deref()
-        .map(str::trim)
-        == Some("index")
-        && query
-            .source
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .is_none();
-
-    if is_index_without_source {
-        let cfg = state.load_sessiongraph_user_config();
-        if cfg.initialized && !cfg.enabled_sources.is_empty() {
-            let res = tokio::task::spawn_blocking(move || -> std::result::Result<Value, SessionGraphError> {
-                let report = sg.index(IndexRequest {
-                    force: query.force.unwrap_or(false),
-                    workspace_filter: query.workspace,
-                    session_filter: query.session_id,
-                    sources: Some(cfg.enabled_sources),
-                })?;
-                let mut val = serde_json::to_value(&report)
-                    .map_err(|e| SessionGraphError::Io(format!("serialize index report: {e}")))?;
-                if let Some(obj) = val.as_object_mut() {
-                    obj.insert("operation".to_owned(), Value::String("index".to_owned()));
-                }
-                Ok(val)
-            })
-            .await
-            .map_err(|e| FlockError::Internal(format!("sessiongraph task join error: {e}")))?
-            .map_err(map_sg_error)?;
-            return Ok(Json(res));
-        }
-    }
-
-    let res = tokio::task::spawn_blocking(move || sg.query(query))
+    let res = state
+        .federation
+        .query_federated_sessiongraph(&state, query, node.as_deref())
         .await
-        .map_err(|e| FlockError::Internal(format!("sessiongraph task join error: {e}")))?
         .map_err(map_sg_error)?;
     Ok(Json(res))
 }
 
 pub async fn sessiongraph_status(State(state): State<Arc<HubState>>) -> ApiResult<Value> {
-    let sg = Arc::clone(&state.sessiongraph);
-    let res = tokio::task::spawn_blocking(move || {
-        sg.query(SessionGraphQuery {
-            operation: Some("status".to_string()),
-            ..Default::default()
-        })
-    })
-    .await
-    .map_err(|e| FlockError::Internal(format!("sessiongraph task join error: {e}")))?
-    .map_err(map_sg_error)?;
+    let res = state
+        .federation
+        .query_federated_sessiongraph(
+            &state,
+            SessionGraphQuery {
+                operation: Some("status".to_string()),
+                ..Default::default()
+            },
+            Some("all"),
+        )
+        .await
+        .map_err(map_sg_error)?;
     Ok(Json(res))
 }
 
@@ -1346,6 +1324,9 @@ fn extract_caller_identity(
                     .to_string(),
             ))
         }
+        AuthRole::Federation => Err(FlockError::PermissionDenied(
+            "federation credentials must use /api/v1/federation/* endpoints".to_string(),
+        )),
     }
 }
 

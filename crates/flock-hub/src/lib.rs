@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod error;
+pub mod federation;
 pub mod goal;
 pub mod inbox;
 pub mod mcp;
@@ -336,6 +337,58 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             get(routes::list_command_logs).delete(routes::clear_command_logs),
         )
         .route("/api/v1/logs/daemon", get(routes::get_daemon_logs))
+        .route(
+            "/api/v1/federation/status",
+            get(federation::get_federation_status),
+        )
+        .route(
+            "/api/v1/federation/config",
+            put(federation::update_federation_config_route),
+        )
+        .route(
+            "/api/v1/federation/tokens",
+            post(federation::create_federation_token_route),
+        )
+        .route(
+            "/api/v1/federation/tokens/{id}",
+            axum::routing::delete(federation::delete_federation_token_route),
+        )
+        .route(
+            "/api/v1/federation/hubs",
+            get(federation::list_remote_hubs_route).post(federation::create_remote_hub_route),
+        )
+        .route(
+            "/api/v1/federation/hubs/{id}",
+            put(federation::update_remote_hub_route).delete(federation::delete_remote_hub_route),
+        )
+        .route(
+            "/api/v1/federation/hubs/{id}/test",
+            post(federation::test_remote_hub_route),
+        )
+        .route(
+            "/api/v1/federation/hubs/{id}/sync",
+            post(federation::sync_remote_hub_route),
+        )
+        .route(
+            "/api/v1/federation/lan-nodes",
+            get(federation::list_lan_nodes_route),
+        )
+        .route(
+            "/api/v1/federation/pair/initiate",
+            post(federation::initiate_pairing_route),
+        )
+        .route(
+            "/api/v1/federation/pair/requests",
+            get(federation::list_pair_requests_route),
+        )
+        .route(
+            "/api/v1/federation/pair/requests/{id}/approve",
+            post(federation::approve_pair_request_route),
+        )
+        .route(
+            "/api/v1/federation/pair/requests/{id}/reject",
+            post(federation::reject_pair_request_route),
+        )
         .route("/ws/ui", get(ws::ws_ui_handler))
         .route_layer(middleware::from_fn(auth::require_admin_middleware))
         .with_state(Arc::clone(&state));
@@ -396,6 +449,49 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             post(routes::report_goal_task),
         )
         .route("/ws/adapter/{peer_id}", get(ws::ws_adapter_handler))
+        .route("/ws/federation", get(federation::ws_federation_handler))
+        .route("/api/v1/federation/info", get(federation::federation_info_route))
+        .route("/api/v1/federation/peers", get(federation::federation_peers_route))
+        .route(
+            "/api/v1/federation/sessions",
+            post(federation::federation_sessions_route),
+        )
+        .route(
+            "/api/v1/federation/sessiongraph/query",
+            post(federation::federation_sessiongraph_route),
+        )
+        .route(
+            "/api/v1/federation/work-record",
+            get(federation::federation_work_record_route),
+        )
+        .route(
+            "/api/v1/federation/dispatch",
+            post(federation::federation_dispatch_route),
+        )
+        .route(
+            "/api/v1/federation/push",
+            post(federation::federation_push_route),
+        )
+        .route(
+            "/api/v1/federation/goals/dispatch",
+            post(federation::federation_goal_dispatch_route),
+        )
+        .route(
+            "/api/v1/federation/goals/answer",
+            post(federation::federation_goal_answer_route),
+        )
+        .route(
+            "/api/v1/federation/goals/cancel",
+            post(federation::federation_goal_cancel_route),
+        )
+        .route(
+            "/api/v1/federation/pair/request",
+            post(federation::incoming_pair_request_route),
+        )
+        .route(
+            "/api/v1/federation/pair/status/{id}",
+            get(federation::poll_pair_status_route),
+        )
         .with_state(Arc::clone(&state))
         .merge(admin_router)
         .nest("/api/v1/adapters/antigravity", antigravity_router)
@@ -405,11 +501,14 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             log_tagged_tool_requests,
         ))
         .layer(middleware::from_fn_with_state(
-            state,
+            Arc::clone(&state),
             auth::bearer_auth_middleware,
         ))
         .layer(cors)
-        .layer(middleware::from_fn(auth::host_origin_middleware))
+        .layer(middleware::from_fn_with_state(
+            state,
+            auth::host_origin_middleware,
+        ))
 }
 
 /// Logs native harness tool calls (e.g. from `dsh-plugin-flock`) that tag requests with
@@ -522,6 +621,9 @@ async fn log_tagged_tool_requests(
 }
 
 pub async fn serve(listener: TcpListener, state: Arc<HubState>) -> std::io::Result<()> {
+    if let Ok(local_addr) = listener.local_addr() {
+        state.federation.set_live_bind_addr(local_addr).await;
+    }
     if let Ok(reconciled) = state.store.reconcile_running_tasks_on_boot(now_unix_ms()) {
         for (detail, task) in reconciled {
             goal::emit_goal_attention(
@@ -540,8 +642,13 @@ pub async fn serve(listener: TcpListener, state: Arc<HubState>) -> std::io::Resu
     spawn_queue_worker(Arc::clone(&state));
     goal::spawn_goal_worker(Arc::clone(&state));
     spawn_command_log_watcher(Arc::clone(&state));
+    federation::spawn_federation_workers(Arc::clone(&state));
     let router = build_router(state);
-    axum::serve(listener, router).await
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await
 }
 
 type LogFileStamp = (Option<(SystemTime, u64)>, Option<(SystemTime, u64)>);

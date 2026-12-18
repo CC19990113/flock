@@ -1,0 +1,1293 @@
+use flock_core::{
+    now_unix_secs, CreateGoalRequest, FederationListenMode, GoalControlRequest, GoalTaskInput,
+    GoalTaskReportRequest, GoalTaskStatus, RunState, SendMessageRequest, SendMessageResponse,
+    SessionRef, SessionStrategy, StreamDeltaKind, TargetRoute, WsAdapterMessage, WsUiEvent,
+};
+use flock_hub::{serve, HubState};
+use flock_sessiongraph::{SessionGraphConfig, SessionGraphEngine};
+use flock_store::FlockStore;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+use tokio_tungstenite::{connect_async, tungstenite::Message as WsMsg};
+
+struct TestNode {
+    addr: SocketAddr,
+    base_url: String,
+    state: Arc<HubState>,
+    peer_token: String,
+    admin_token: String,
+    _dir: tempfile::TempDir,
+}
+
+async fn start_federated_node(
+    node_name: &str,
+    extra_sg_root: Option<(&str, PathBuf)>,
+) -> TestNode {
+    let dir = tempfile::tempdir().unwrap();
+    let store = FlockStore::open(dir.path()).unwrap();
+    let peer_token = format!("peer-token-{node_name}");
+    let admin_token = format!("admin-token-{node_name}");
+
+    let state = if let Some((kind, root)) = extra_sg_root {
+        let mut cfg = SessionGraphConfig::isolated(dir.path().join("sessiongraph.db"));
+        if kind == "antigravity" {
+            cfg.antigravity_root = Some(root);
+        }
+        let sg = Arc::new(SessionGraphEngine::new(cfg));
+        let asset_paths = flock_assets::AssetPaths::for_sandbox(
+            dir.path().join("home"),
+            dir.path().join("flock"),
+            dir.path().join("dsh"),
+            dir.path().join("gemini"),
+            dir.path().join("repo"),
+        );
+        let agy_layout =
+            flock_adapter_antigravity::AntigravityLayout::from_installer_paths(&asset_paths.installer);
+        let agy_adapter = flock_adapter_antigravity::AntigravityRuntimeAdapter::with_layout(agy_layout)
+            .without_system_agy_probe();
+        HubState::with_all_options_and_tokens(
+            store,
+            Some(peer_token.clone()),
+            Some(admin_token.clone()),
+            0,
+            sg,
+            dir.path().join("sg-cfg.json"),
+            Arc::new(flock_hub::state::LiveHarnessManager),
+            asset_paths,
+            agy_adapter,
+        )
+    } else {
+        HubState::with_tokens(store, Some(peer_token.clone()), Some(admin_token.clone()))
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://127.0.0.1:{}", addr.port());
+
+    let state_bg = Arc::clone(&state);
+    tokio::spawn(async move {
+        let _ = serve(listener, state_bg).await;
+    });
+
+    // Wait briefly for serve() to register bind addr and spawn federation workers
+    let _ = wait_until(Duration::from_secs(2), || async {
+        !state.federation.lan_urls().is_empty()
+    })
+    .await;
+
+    TestNode {
+        addr,
+        base_url,
+        state,
+        peer_token,
+        admin_token,
+        _dir: dir,
+    }
+}
+
+async fn wait_until<F, Fut>(timeout: Duration, mut cond: F) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    while tokio::time::Instant::now() < deadline {
+        if cond().await {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(35)).await;
+    }
+    cond().await
+}
+
+async fn connect_mock_adapter_with_sessions(
+    base_ws: &str,
+    peer_token: &str,
+    peer_id: &str,
+    sessions: Vec<SessionRef>,
+) -> (
+    mpsc::Sender<WsAdapterMessage>,
+    Arc<StdMutex<Vec<(String, Value)>>>,
+) {
+    let url = format!("{base_ws}/ws/adapter/{peer_id}?token={peer_token}");
+    let (ws_stream, _) = connect_async(&url).await.unwrap();
+    let (mut write, mut read) = ws_stream.split();
+    let (out_tx, mut out_rx) = mpsc::channel::<WsAdapterMessage>(64);
+    let injected = Arc::new(StdMutex::new(Vec::<(String, Value)>::new()));
+    let injected_clone = Arc::clone(&injected);
+    let out_tx_clone = out_tx.clone();
+    let sessions_arc = Arc::new(sessions);
+
+    tokio::spawn(async move {
+        while let Some(msg) = out_rx.recv().await {
+            let txt = serde_json::to_string(&msg).unwrap();
+            if write.send(WsMsg::Text(txt.into())).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let peer_owned = peer_id.to_string();
+    let sessions_for_loop = Arc::clone(&sessions_arc);
+    tokio::spawn(async move {
+        while let Some(Ok(WsMsg::Text(txt))) = read.next().await {
+            if let Ok(msg) = serde_json::from_str::<WsAdapterMessage>(&txt)
+                && let WsAdapterMessage::RpcRequest { id, method, params } = msg
+            {
+                if method == "inject_prompt" {
+                    injected_clone.lock().unwrap().push((id.clone(), params.clone()));
+                    let _ = out_tx_clone
+                        .send(WsAdapterMessage::RpcResponse {
+                            id,
+                            ok: true,
+                            result: Some(json!({ "accepted": true })),
+                            error: None,
+                        })
+                        .await;
+                } else if method == "list_sessions" {
+                    let _ = out_tx_clone
+                        .send(WsAdapterMessage::RpcResponse {
+                            id,
+                            ok: true,
+                            result: Some(serde_json::to_value(&*sessions_for_loop).unwrap()),
+                            error: None,
+                        })
+                        .await;
+                } else if method == "create_session" {
+                    let _ = out_tx_clone
+                        .send(WsAdapterMessage::RpcResponse {
+                            id,
+                            ok: true,
+                            result: Some(json!({ "session_id": "win-goal-sess-1" })),
+                            error: None,
+                        })
+                        .await;
+                }
+            }
+        }
+    });
+
+    out_tx
+        .send(WsAdapterMessage::Hello {
+            peer_id: peer_owned.clone(),
+            adapter_version: Some("0.2.8".into()),
+            capabilities: vec!["chat".into()],
+        })
+        .await
+        .unwrap();
+    out_tx
+        .send(WsAdapterMessage::SessionsSnapshot {
+            peer_id: peer_owned,
+            sessions: (*sessions_arc).clone(),
+        })
+        .await
+        .unwrap();
+
+    (out_tx, injected)
+}
+
+async fn enable_federation(
+    http: &reqwest::Client,
+    node: &TestNode,
+    listen_mode: FederationListenMode,
+    allow_lan_pairing: bool,
+    external_url: Option<&str>,
+    allowed_hosts: Vec<&str>,
+    allow_any_tunnel_host: bool,
+    allow_remote_verify_cmd: bool,
+) {
+    let resp = http
+        .put(format!("{}/api/v1/federation/config", node.base_url))
+        .bearer_auth(&node.admin_token)
+        .json(&json!({
+            "display_name": if node.admin_token.contains("win") { "WinBox" } else { "MacBook" },
+            "enabled": true,
+            "listen_mode": listen_mode,
+            "discoverable": false,
+            "allow_lan_pairing": allow_lan_pairing,
+            "external_url": external_url,
+            "allowed_hosts": allowed_hosts,
+            "allow_any_tunnel_host": allow_any_tunnel_host,
+            "allow_remote_verify_cmd": allow_remote_verify_cmd,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+}
+
+#[tokio::test]
+async fn host_origin_and_federation_token_isolation_security() {
+    let node = start_federated_node("sec", None).await;
+    let http = reqwest::Client::new();
+
+    // 1. When federation is disabled, non-loopback Host headers are rejected (403)
+    let lan_rejected = http
+        .get(format!("{}/healthz", node.base_url))
+        .header("Host", "192.168.1.88:47200")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(lan_rejected.status().as_u16(), 403);
+
+    let tunnel_rejected = http
+        .get(format!("{}/healthz", node.base_url))
+        .header("Host", "flock-mac.trycloudflare.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tunnel_rejected.status().as_u16(), 403);
+
+    // Unauthenticated pair/request rejected when federation disabled
+    let pair_disabled = http
+        .post(format!("{}/api/v1/federation/pair/request", node.base_url))
+        .json(&json!({
+            "from_node_id": "node-x",
+            "from_name": "X",
+            "from_os": "windows",
+            "from_url": "http://192.168.1.90:47200",
+            "callback_token": "tok"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pair_disabled.status().as_u16(), 403);
+
+    // 2. Enable federation with LanAllInterfaces + wildcard tunnel allowed_hosts + allow_lan_pairing = false
+    enable_federation(
+        &http,
+        &node,
+        FederationListenMode::LanAllInterfaces,
+        false,
+        None,
+        vec!["*.trycloudflare.com"],
+        false,
+        false,
+    )
+    .await;
+
+    // LAN IP host and wildcard tunnel host now allowed
+    let lan_ok = http
+        .get(format!("{}/healthz", node.base_url))
+        .header("Host", "192.168.1.88:47200")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(lan_ok.status().as_u16(), 200);
+
+    let tunnel_ok = http
+        .get(format!("{}/healthz", node.base_url))
+        .header("Host", "abc-123.trycloudflare.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tunnel_ok.status().as_u16(), 200);
+
+    // Unlisted external domain is still rejected (403)
+    let evil_host = http
+        .get(format!("{}/healthz", node.base_url))
+        .header("Host", "evil.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(evil_host.status().as_u16(), 403);
+
+    // Browser CORS Origin remains strict even when tunnel hosts are allowed
+    let evil_origin = http
+        .get(format!("{}/healthz", node.base_url))
+        .header("Host", "abc-123.trycloudflare.com")
+        .header("Origin", "https://abc-123.trycloudflare.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(evil_origin.status().as_u16(), 403);
+
+    // Pairing remains blocked while allow_lan_pairing = false
+    let pair_blocked = http
+        .post(format!("{}/api/v1/federation/pair/request", node.base_url))
+        .json(&json!({
+            "from_node_id": "node-x",
+            "from_name": "X",
+            "from_os": "windows",
+            "from_url": "http://192.168.1.90:47200",
+            "callback_token": "tok"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pair_blocked.status().as_u16(), 403);
+
+    // 3. Create inbound federation token (AuthRole::Federation) and check strict scope isolation
+    let tok_resp: Value = http
+        .post(format!("{}/api/v1/federation/tokens", node.base_url))
+        .bearer_auth(&node.admin_token)
+        .json(&json!({ "label": "win-tunnel" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let fed_token = tok_resp["token"].as_str().unwrap().to_string();
+    assert!(fed_token.starts_with("flk_fed_"));
+
+    // Federation token CAN access peer-to-peer protocol endpoints
+    let info_resp = http
+        .get(format!("{}/api/v1/federation/info", node.base_url))
+        .bearer_auth(&fed_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(info_resp.status().as_u16(), 200);
+
+    let peers_fed = http
+        .get(format!("{}/api/v1/federation/peers", node.base_url))
+        .bearer_auth(&fed_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(peers_fed.status().as_u16(), 200);
+
+    // Federation token MUST NOT access local peer/admin/MCP/log routes (403)
+    for forbidden in [
+        "/api/v1/peers",
+        "/api/v1/mcp/overview",
+        "/api/v1/logs/commands",
+        "/api/v1/federation/status",
+    ] {
+        let r = http
+            .get(format!("{}{}", node.base_url, forbidden))
+            .bearer_auth(&fed_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            r.status().as_u16(),
+            403,
+            "federation token should be forbidden on {forbidden}"
+        );
+    }
+
+    // Peer token MUST NOT access federation protocol or admin endpoints (403)
+    for peer_forbidden in ["/api/v1/federation/info", "/api/v1/federation/status"] {
+        let r = http
+            .get(format!("{}{}", node.base_url, peer_forbidden))
+            .bearer_auth(&node.peer_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            r.status().as_u16(),
+            403,
+            "peer token should be forbidden on {peer_forbidden}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn lan_consent_pairing_flow_approve_reject_and_one_time_secret() {
+    let node_mac = start_federated_node("mac-pair", None).await;
+    let node_win = start_federated_node("win-pair", None).await;
+    let http = reqwest::Client::new();
+
+    enable_federation(
+        &http,
+        &node_mac,
+        FederationListenMode::LanAllInterfaces,
+        true,
+        Some(&node_mac.base_url),
+        vec![],
+        false,
+        false,
+    )
+    .await;
+    enable_federation(
+        &http,
+        &node_win,
+        FederationListenMode::LanAllInterfaces,
+        true,
+        Some(&node_win.base_url),
+        vec![],
+        false,
+        false,
+    )
+    .await;
+
+    // Connect a mock adapter on Win so peer sync populates win:<peer>
+    let _win_dsh = connect_mock_adapter_with_sessions(
+        &format!("ws://127.0.0.1:{}", node_win.addr.port()),
+        &node_win.peer_token,
+        "dsh",
+        vec![],
+    )
+    .await;
+
+    // 1. Rejection flow
+    let rej_init: Value = http
+        .post(format!("{}/api/v1/federation/pair/initiate", node_mac.base_url))
+        .bearer_auth(&node_mac.admin_token)
+        .json(&json!({ "target_url": node_win.base_url, "peer_prefix": "win" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rej_id = rej_init["request_id"].as_str().unwrap().to_string();
+    assert_eq!(rej_init["verification_code"].as_str().unwrap().len(), 6);
+
+    let rej_resp = http
+        .post(format!(
+            "{}/api/v1/federation/pair/requests/{}/reject",
+            node_win.base_url, rej_id
+        ))
+        .bearer_auth(&node_win.admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rej_resp.status().as_u16(), 200);
+
+    let rejected_observed = wait_until(Duration::from_secs(5), || async {
+        let val: Value = http
+            .get(format!("{}/api/v1/federation/pair/requests", node_mac.base_url))
+            .bearer_auth(&node_mac.admin_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        val["outgoing"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|r| r["request_id"] == rej_id && r["status"] == "rejected"))
+    })
+    .await;
+    assert!(rejected_observed, "mac should observe rejected pairing");
+    assert!(node_mac.state.store.list_remote_hubs().unwrap().is_empty());
+
+    // 2. Approval flow + wrong poll secret guard + one-time token consumption
+    let app_init: Value = http
+        .post(format!("{}/api/v1/federation/pair/initiate", node_mac.base_url))
+        .bearer_auth(&node_mac.admin_token)
+        .json(&json!({ "target_url": node_win.base_url, "peer_prefix": "win" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let app_id = app_init["request_id"].as_str().unwrap().to_string();
+
+    // Wrong poll secret rejected (403)
+    let bad_secret = http
+        .get(format!(
+            "{}/api/v1/federation/pair/status/{}",
+            node_win.base_url, app_id
+        ))
+        .header("x-flock-pair-secret", "wrong-secret")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_secret.status().as_u16(), 403);
+
+    // Win recipient approves request
+    let approve_resp = http
+        .post(format!(
+            "{}/api/v1/federation/pair/requests/{}/approve",
+            node_win.base_url, app_id
+        ))
+        .bearer_auth(&node_win.admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(approve_resp.status().as_u16(), 200);
+
+    // Wait for Mac's background poller to consume the issued token, register Win hub, and sync win:dsh
+    let paired_and_synced = wait_until(Duration::from_secs(6), || async {
+        let hubs = node_mac.state.store.list_remote_hubs().unwrap_or_default();
+        if hubs.is_empty() {
+            return false;
+        }
+        let peers: Vec<Value> = http
+            .get(format!("{}/api/v1/peers", node_mac.base_url))
+            .bearer_auth(&node_mac.admin_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        peers
+            .iter()
+            .any(|p| p["id"] == "win:dsh" && p["online"] == true)
+    })
+    .await;
+    assert!(paired_and_synced, "paired remote hub & win:dsh should sync and come online");
+
+    // Token must be marked consumed so cannot be replayed
+    let stored = node_win.state.store.get_pair_request(&app_id).unwrap().unwrap();
+    assert!(stored.token_consumed);
+    assert!(stored.issued_token.is_none());
+}
+
+#[tokio::test]
+async fn manual_hub_ws_messaging_streaming_sessions_and_sessiongraph() {
+    let sg_dir = tempfile::tempdir().unwrap();
+    let win_agy_root = sg_dir.path().join("win_agy_brain");
+    let win_logs = win_agy_root
+        .join("win-sg-sess-1")
+        .join(".system_generated")
+        .join("logs");
+    std::fs::create_dir_all(&win_logs).unwrap();
+    std::fs::write(
+        win_logs.join("transcript.jsonl"),
+        [
+            r#"{"step_index":0,"type":"USER_INPUT","created_at":"2026-12-10T10:00:00Z","content":"Windows Vulkan 渲染管线排查"}"#,
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-10T10:00:05Z","content":"已定位 Windows 端着色器编译问题。"}"#,
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+
+    let mac_sg_dir = tempfile::tempdir().unwrap();
+    let mac_agy_root = mac_sg_dir.path().join("mac_agy_brain");
+    let mac_logs = mac_agy_root
+        .join("mac-sg-sess-1")
+        .join(".system_generated")
+        .join("logs");
+    std::fs::create_dir_all(&mac_logs).unwrap();
+    std::fs::write(
+        mac_logs.join("transcript.jsonl"),
+        [
+            r#"{"step_index":0,"type":"USER_INPUT","created_at":"2026-12-10T10:05:00Z","content":"macOS Metal 窗口缩放修复"}"#,
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-10T10:05:05Z","content":"已完成 Metal DPI 自适应。"}"#,
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+
+    let node_mac = start_federated_node("mac-full", Some(("antigravity", mac_agy_root))).await;
+    let node_win = start_federated_node("win-full", Some(("antigravity", win_agy_root))).await;
+    let http = reqwest::Client::new();
+
+    // Index both SessionGraphs
+    let idx_mac: Value = http
+        .post(format!("{}/api/v1/sessiongraph/query", node_mac.base_url))
+        .bearer_auth(&node_mac.admin_token)
+        .json(&json!({ "operation": "index", "force": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(idx_mac["sessions"], 1);
+    let idx_win: Value = http
+        .post(format!("{}/api/v1/sessiongraph/query", node_win.base_url))
+        .bearer_auth(&node_win.admin_token)
+        .json(&json!({ "operation": "index", "force": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(idx_win["sessions"], 1);
+
+    enable_federation(
+        &http,
+        &node_mac,
+        FederationListenMode::LoopbackOnly,
+        false,
+        Some(&node_mac.base_url),
+        vec![],
+        false,
+        false,
+    )
+    .await;
+    enable_federation(
+        &http,
+        &node_win,
+        FederationListenMode::LoopbackOnly,
+        false,
+        Some(&node_win.base_url),
+        vec![],
+        false,
+        false,
+    )
+    .await;
+
+    // Generate inbound token on Win & manually add Win on Mac (no remote consent needed)
+    let tok_res: Value = http
+        .post(format!("{}/api/v1/federation/tokens", node_win.base_url))
+        .bearer_auth(&node_win.admin_token)
+        .json(&json!({ "label": "mac-manual" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let win_token = tok_res["token"].as_str().unwrap().to_string();
+
+    // Connect Win's mock `dsh` adapter with 2 workspace sessions
+    let now_s = now_unix_secs();
+    let (win_ws_tx, win_injected) = connect_mock_adapter_with_sessions(
+        &format!("ws://127.0.0.1:{}", node_win.addr.port()),
+        &node_win.peer_token,
+        "dsh",
+        vec![
+            SessionRef {
+                peer_id: "dsh".into(),
+                session_id: "win-sess-1".into(),
+                title: Some("Win Rust Workspace".into()),
+                workspace_path: Some("C:\\work\\alpha".into()),
+                run_state: RunState::Idle,
+                updated_at: now_s,
+                summary: None,
+            },
+            SessionRef {
+                peer_id: "dsh".into(),
+                session_id: "win-sess-2".into(),
+                title: Some("Win Other Repo".into()),
+                workspace_path: Some("C:\\work\\beta".into()),
+                run_state: RunState::Busy,
+                updated_at: now_s - 60,
+                summary: None,
+            },
+        ],
+    )
+    .await;
+
+    // Manual add Win hub on Mac
+    let add_hub_resp = http
+        .post(format!("{}/api/v1/federation/hubs", node_mac.base_url))
+        .bearer_auth(&node_mac.admin_token)
+        .json(&json!({
+            "display_name": "Windows Lab",
+            "url": node_win.base_url,
+            "auth_token": win_token,
+            "peer_prefix": "win",
+            "auto_sync_peers": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(add_hub_resp.status().as_u16(), 200);
+
+    // Wait for WS connection and synced peer win:dsh to report online with remote_harness_kind = dsh_desktop
+    let remote_online = wait_until(Duration::from_secs(5), || async {
+        let peers: Vec<Value> = http
+            .get(format!("{}/api/v1/peers", node_mac.base_url))
+            .bearer_auth(&node_mac.admin_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        peers.iter().any(|p| {
+            p["id"] == "win:dsh"
+                && p["online"] == true
+                && p["harness_kind"] == "remote"
+                && p["endpoint"]["remote_harness_kind"] == "dsh_desktop"
+        })
+    })
+    .await;
+    assert!(remote_online, "win:dsh should appear online with dsh_desktop remote_harness_kind");
+
+    // 1. Cross-machine list_sessions with workspace filter
+    let sessions_payload: Value = http
+        .get(format!(
+            "{}/api/v1/peers/win:dsh/sessions?workspace_path=alpha",
+            node_mac.base_url
+        ))
+        .bearer_auth(&node_mac.admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let remote_sessions: Vec<SessionRef> =
+        serde_json::from_value(sessions_payload["sessions"].clone()).unwrap();
+    assert_eq!(remote_sessions.len(), 1);
+    assert_eq!(remote_sessions[0].session_id, "win-sess-1");
+    assert_eq!(remote_sessions[0].peer_id, "win:dsh");
+
+    // 2. Subscribe to Mac UI WS to verify live StreamDelta mirroring
+    let ui_ws_url = format!(
+        "ws://127.0.0.1:{}/ws/ui?token={}",
+        node_mac.addr.port(),
+        node_mac.admin_token
+    );
+    let (ui_stream, _) = connect_async(&ui_ws_url).await.unwrap();
+    let (_, mut ui_read) = ui_stream.split();
+    let ui_events = Arc::new(StdMutex::new(Vec::<WsUiEvent>::new()));
+    let ui_events_bg = Arc::clone(&ui_events);
+    tokio::spawn(async move {
+        while let Some(Ok(WsMsg::Text(txt))) = ui_read.next().await {
+            if let Ok(ev) = serde_json::from_str::<WsUiEvent>(&txt) {
+                ui_events_bg.lock().unwrap().push(ev);
+            }
+        }
+    });
+
+    // 3. Send message Mac (antigravity) -> Win (win:dsh)
+    let send_resp: SendMessageResponse = http
+        .post(format!("{}/api/v1/messages", node_mac.base_url))
+        .bearer_auth(&node_mac.peer_token)
+        .json(&SendMessageRequest {
+            from_peer: Some("antigravity".into()),
+            from_session: Some("mac-agy-1".into()),
+            room_id: None,
+            room_title: Some("Cross-Machine Render Debug".into()),
+            targets: vec![TargetRoute {
+                peer_id: "win:dsh".into(),
+                session_strategy: SessionStrategy::Existing {
+                    session_id: "win-sess-1".into(),
+                },
+            }],
+            content: "Check Vulkan pipeline on Windows".into(),
+            reply_to: None,
+            attachments: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Wait for Win's mock adapter to receive inject_prompt
+    let win_got_prompt = wait_until(Duration::from_secs(6), || async {
+        !win_injected.lock().unwrap().is_empty()
+    })
+    .await;
+    assert!(win_got_prompt, "Win adapter should receive injected prompt");
+    let win_room_id = {
+        let guard = win_injected.lock().unwrap();
+        let params = &guard[0].1;
+        assert_eq!(params["session_id"], "win-sess-1");
+        params["room_id"].as_str().unwrap().to_string()
+    };
+
+    // Emit StreamDelta from Win adapter -> verify mirrored onto Mac's /ws/ui in Mac's original room!
+    win_ws_tx
+        .send(WsAdapterMessage::StreamDelta {
+            peer_id: "dsh".into(),
+            session_id: "win-sess-1".into(),
+            room_id: Some(win_room_id.clone()),
+            message_id: None,
+            kind: StreamDeltaKind::Text,
+            delta: "Inspecting vkCreateGraphicsPipelines...".into(),
+            call_id: None,
+            tool_name: None,
+            tool_input: None,
+            tool_output: None,
+            is_error: None,
+        })
+        .await
+        .unwrap();
+
+    let stream_mirrored = wait_until(Duration::from_secs(5), || async {
+        ui_events.lock().unwrap().iter().any(|ev| {
+            matches!(
+                ev,
+                WsUiEvent::StreamDelta(d)
+                    if d.room_id.as_deref() == Some(&send_resp.room_id)
+                        && d.peer_id == "win:dsh"
+                        && d.delta.contains("vkCreateGraphicsPipelines")
+            )
+        })
+    })
+    .await;
+    assert!(stream_mirrored, "Win StreamDelta should mirror into Mac room UI");
+
+    // 4. Win's `dsh` posts reply to `human` in Win's linked room -> verify Mac receives mirrored reply attributed to `win:dsh`
+    let reply_post = http
+        .post(format!("{}/api/v1/messages", node_win.base_url))
+        .bearer_auth(&node_win.peer_token)
+        .json(&SendMessageRequest {
+            from_peer: Some("dsh".into()),
+            from_session: Some("win-sess-1".into()),
+            room_id: Some(win_room_id.clone()),
+            room_title: None,
+            targets: vec![TargetRoute {
+                peer_id: "human".into(),
+                session_strategy: SessionStrategy::Auto,
+            }],
+            content: "Fixed missing SPIR-V stage flag on Windows.".into(),
+            reply_to: None,
+            attachments: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply_post.status().as_u16(), 200);
+
+    let reply_mirrored = wait_until(Duration::from_secs(5), || async {
+        let msgs: Value = http
+            .get(format!(
+                "{}/api/v1/rooms/{}/messages",
+                node_mac.base_url, send_resp.room_id
+            ))
+            .bearer_auth(&node_mac.admin_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        msgs["messages"].as_array().is_some_and(|arr| {
+            arr.iter().any(|m| {
+                m["from_peer"] == "win:dsh"
+                    && m["content"]
+                        .as_str()
+                        .is_some_and(|c| c.contains("SPIR-V stage flag"))
+            })
+        })
+    })
+    .await;
+    assert!(reply_mirrored, "Win reply to human should mirror back into Mac's room as win:dsh");
+
+    // Ensure no echo loop bounced back into Win
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(win_injected.lock().unwrap().len(), 1);
+
+    // 5. Cross-machine SessionGraph queries (`local`, `win`, `all`, and automatic `session` fallback)
+    let sg_local: Value = http
+        .post(format!("{}/api/v1/sessiongraph/query", node_mac.base_url))
+        .bearer_auth(&node_mac.admin_token)
+        .json(&json!({ "operation": "search", "query": "Vulkan", "node": "local" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sg_local["total"], 0);
+
+    let sg_all: Value = http
+        .post(format!("{}/api/v1/sessiongraph/query", node_mac.base_url))
+        .bearer_auth(&node_mac.admin_token)
+        .json(&json!({ "operation": "search", "query": "Vulkan", "node": "all" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sg_all["total"], 1);
+    assert_eq!(sg_all["hits"][0]["peerPrefix"], "win");
+
+    let sg_win_timeline: Value = http
+        .post(format!("{}/api/v1/sessiongraph/query", node_mac.base_url))
+        .bearer_auth(&node_mac.admin_token)
+        .json(&json!({ "operation": "timeline", "node": "win" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sg_win_timeline["sessions"][0]["sessionId"], "win-sg-sess-1");
+
+    // Session detail without explicit node cascades to Win on local NotFound
+    let sg_detail: Value = http
+        .post(format!("{}/api/v1/sessiongraph/query", node_mac.base_url))
+        .bearer_auth(&node_mac.admin_token)
+        .json(&json!({ "operation": "session", "session_id": "win-sg-sess-1" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sg_detail["session"]["sessionId"], "win-sg-sess-1");
+    assert_eq!(sg_detail["peerPrefix"], "win");
+}
+
+#[tokio::test]
+async fn cross_machine_goal_dag_lifecycle_needs_input_answer_cancel_and_verify_gate() {
+    let node_mac = start_federated_node("mac-goal", None).await;
+    let node_win = start_federated_node("win-goal", None).await;
+    let http = reqwest::Client::new();
+
+    enable_federation(
+        &http,
+        &node_mac,
+        FederationListenMode::LoopbackOnly,
+        false,
+        Some(&node_mac.base_url),
+        vec![],
+        false,
+        false,
+    )
+    .await;
+    enable_federation(
+        &http,
+        &node_win,
+        FederationListenMode::LoopbackOnly,
+        false,
+        Some(&node_win.base_url),
+        vec![],
+        false,
+        false, // allow_remote_verify_cmd starts disabled!
+    )
+    .await;
+
+    let tok_res: Value = http
+        .post(format!("{}/api/v1/federation/tokens", node_win.base_url))
+        .bearer_auth(&node_win.admin_token)
+        .json(&json!({ "label": "mac-goal" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let win_token = tok_res["token"].as_str().unwrap().to_string();
+
+    let (_win_ws_tx, win_injected) = connect_mock_adapter_with_sessions(
+        &format!("ws://127.0.0.1:{}", node_win.addr.port()),
+        &node_win.peer_token,
+        "dsh",
+        vec![],
+    )
+    .await;
+
+    http.post(format!("{}/api/v1/federation/hubs", node_mac.base_url))
+        .bearer_auth(&node_mac.admin_token)
+        .json(&json!({
+            "display_name": "WinGoal",
+            "url": node_win.base_url,
+            "auth_token": win_token,
+            "peer_prefix": "win",
+            "auto_sync_peers": true
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    let synced = wait_until(Duration::from_secs(5), || async {
+        let peers: Vec<Value> = http
+            .get(format!("{}/api/v1/peers", node_mac.base_url))
+            .bearer_auth(&node_mac.admin_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        peers.iter().any(|p| p["id"] == "win:dsh" && p["online"] == true)
+    })
+    .await;
+    assert!(synced);
+
+    // 1. Cross-machine Goal DAG: needs_input -> answer -> done
+    let mac_ws = node_mac._dir.path().to_string_lossy().to_string();
+    let win_ws_dir = node_win._dir.path().join("win_repo");
+    std::fs::create_dir_all(&win_ws_dir).unwrap();
+    let win_ws = win_ws_dir.to_string_lossy().to_string();
+    let goal_res: Value = http
+        .post(format!("{}/api/v1/goals", node_mac.base_url))
+        .bearer_auth(&node_mac.peer_token)
+        .json(&CreateGoalRequest {
+            title: "Cross-Machine Build".into(),
+            description: "Build on Windows and verify answer flow".into(),
+            acceptance: None,
+            workspace_path: mac_ws.clone(),
+            from_peer: Some("antigravity".into()),
+            from_session: Some("mac-agy-goal".into()),
+            callback_mode: Default::default(),
+            lease_timeout_secs: Some(300),
+            parent_goal_id: None,
+            parent_task_id: None,
+            tasks: vec![GoalTaskInput {
+                key: "build_win".into(),
+                title: "Build Windows binary".into(),
+                instruction: "Run build in remote win_repo".into(),
+                assignee_peer: "win:dsh".into(),
+                blocked_by: vec![],
+                workspace_path: Some(win_ws.clone()),
+                lock_key: None,
+                verify_cmd: None,
+            }],
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let goal_id = goal_res["goal"]["id"].as_str().unwrap().to_string();
+    let task_id = goal_res["tasks"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(goal_res["tasks"][0]["workspace_path"], win_ws);
+
+    // Wait for Win mock adapter to receive Goal task prompt
+    let got_task = wait_until(Duration::from_secs(6), || async {
+        !win_injected.lock().unwrap().is_empty()
+    })
+    .await;
+    assert!(got_task, "Win adapter should receive dispatched Goal task");
+    let first_prompt = win_injected.lock().unwrap()[0].1["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(first_prompt.contains(&task_id));
+
+    // Win worker reports needs_input
+    let rep1 = http
+        .post(format!(
+            "{}/api/v1/goals/tasks/{}/report",
+            node_win.base_url, task_id
+        ))
+        .bearer_auth(&node_win.peer_token)
+        .json(&GoalTaskReportRequest {
+            status: GoalTaskStatus::NeedsInput,
+            from_peer: Some("dsh".into()),
+            session_id: None,
+            summary: None,
+            question: Some("Which target arch?".into()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rep1.status().as_u16(), 200);
+
+    // Wait for Mac origin to transition task to needs_input
+    let mac_sees_needs_input = wait_until(Duration::from_secs(5), || async {
+        let g: Value = http
+            .get(format!("{}/api/v1/goals/{}", node_mac.base_url, goal_id))
+            .bearer_auth(&node_mac.admin_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        g["tasks"][0]["status"] == "needs_input" && g["tasks"][0]["question"] == "Which target arch?"
+    })
+    .await;
+    assert!(mac_sees_needs_input, "Mac Goal should reflect remote needs_input");
+
+    // Origin answers on Mac -> forwarded to Win -> second inject_prompt arrives
+    let ans_resp = http
+        .post(format!(
+            "{}/api/v1/goals/{}/control",
+            node_mac.base_url, goal_id
+        ))
+        .bearer_auth(&node_mac.admin_token)
+        .json(&GoalControlRequest {
+            action: "answer".into(),
+            task_id: Some(task_id.clone()),
+            text: Some("x86_64-pc-windows-msvc".into()),
+            from_peer: Some("human".into()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ans_resp.status().as_u16(), 200);
+
+    let got_answer_prompt = wait_until(Duration::from_secs(6), || async {
+        win_injected.lock().unwrap().len() >= 2
+    })
+    .await;
+    assert!(got_answer_prompt, "Win adapter should receive answer follow-up prompt");
+    let ans_text = win_injected.lock().unwrap()[1].1["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(ans_text.contains("x86_64-pc-windows-msvc"));
+
+    // Win worker reports done -> Mac goal completes
+    let rep2 = http
+        .post(format!(
+            "{}/api/v1/goals/tasks/{}/report",
+            node_win.base_url, task_id
+        ))
+        .bearer_auth(&node_win.peer_token)
+        .json(&GoalTaskReportRequest {
+            status: GoalTaskStatus::Done,
+            from_peer: Some("dsh".into()),
+            session_id: None,
+            summary: Some("Built x86_64 binary cleanly.".into()),
+            question: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rep2.status().as_u16(), 200);
+
+    let completed = wait_until(Duration::from_secs(5), || async {
+        let g: Value = http
+            .get(format!("{}/api/v1/goals/{}", node_mac.base_url, goal_id))
+            .bearer_auth(&node_mac.admin_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        g["goal"]["status"] == "completed" && g["tasks"][0]["status"] == "done"
+    })
+    .await;
+    assert!(completed, "Mac Goal should complete after Win reports done");
+
+    // 2. Security gate: remote verify_cmd rejected while allow_remote_verify_cmd = false
+    let verify_goal: Value = http
+        .post(format!("{}/api/v1/goals", node_mac.base_url))
+        .bearer_auth(&node_mac.admin_token)
+        .json(&CreateGoalRequest {
+            title: "Remote Verify Blocked".into(),
+            description: "Ensure allow_remote_verify_cmd blocks remote shell".into(),
+            acceptance: None,
+            workspace_path: mac_ws.clone(),
+            from_peer: Some("human".into()),
+            from_session: None,
+            callback_mode: Default::default(),
+            lease_timeout_secs: Some(120),
+            parent_goal_id: None,
+            parent_task_id: None,
+            tasks: vec![GoalTaskInput {
+                key: "vtask".into(),
+                title: "Verify remote".into(),
+                instruction: "Run".into(),
+                assignee_peer: "win:dsh".into(),
+                blocked_by: vec![],
+                workspace_path: Some(win_ws.clone()),
+                lock_key: None,
+                verify_cmd: Some("echo hacked".into()),
+            }],
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let v_goal_id = verify_goal["goal"]["id"].as_str().unwrap().to_string();
+    let v_task_id = verify_goal["tasks"][0]["id"].as_str().unwrap().to_string();
+    let v_prompt_count = win_injected.lock().unwrap().len();
+    // Approve on Mac (moves from pending_approval -> active & dispatches to Win)
+    http.post(format!(
+        "{}/api/v1/goals/{}/control",
+        node_mac.base_url, v_goal_id
+    ))
+    .bearer_auth(&node_mac.admin_token)
+    .json(&GoalControlRequest {
+        action: "approve".into(),
+        task_id: None,
+        text: None,
+        from_peer: Some("human".into()),
+    })
+    .send()
+    .await
+    .unwrap();
+
+    // Win sees verify_cmd != None & allow_remote_verify_cmd == false -> task dispatch fails immediately on Mac!
+    let verify_blocked_failed = wait_until(Duration::from_secs(5), || async {
+        let g: Value = http
+            .get(format!("{}/api/v1/goals/{}", node_mac.base_url, v_goal_id))
+            .bearer_auth(&node_mac.admin_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        g["tasks"][0]["status"] == "failed"
+    })
+    .await;
+    assert!(verify_blocked_failed, "Win should reject verify_cmd when allow_remote_verify_cmd=false");
+    assert!(
+        node_win
+            .state
+            .store
+            .get_federation_inbound_task(&v_task_id)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(win_injected.lock().unwrap().len(), v_prompt_count);
+
+    // 3. Cancellation propagation Mac -> Win
+    let cancel_goal: Value = http
+        .post(format!("{}/api/v1/goals", node_mac.base_url))
+        .bearer_auth(&node_mac.admin_token)
+        .json(&CreateGoalRequest {
+            title: "Cancel Propagation".into(),
+            description: "Cancel active remote task".into(),
+            acceptance: None,
+            workspace_path: mac_ws,
+            from_peer: Some("human".into()),
+            from_session: None,
+            callback_mode: Default::default(),
+            lease_timeout_secs: Some(300),
+            parent_goal_id: None,
+            parent_task_id: None,
+            tasks: vec![GoalTaskInput {
+                key: "ctask".into(),
+                title: "Long task".into(),
+                instruction: "Take time".into(),
+                assignee_peer: "win:dsh".into(),
+                blocked_by: vec![],
+                workspace_path: Some(win_ws),
+                lock_key: None,
+                verify_cmd: None,
+            }],
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let c_goal_id = cancel_goal["goal"]["id"].as_str().unwrap().to_string();
+    let c_task_id = cancel_goal["tasks"][0]["id"].as_str().unwrap().to_string();
+
+    let inbound_created = wait_until(Duration::from_secs(5), || async {
+        node_win
+            .state
+            .store
+            .get_federation_inbound_task(&c_task_id)
+            .unwrap()
+            .is_some()
+    })
+    .await;
+    assert!(inbound_created);
+
+    let cancel_resp = http
+        .post(format!(
+            "{}/api/v1/goals/{}/control",
+            node_mac.base_url, c_goal_id
+        ))
+        .bearer_auth(&node_mac.admin_token)
+        .json(&GoalControlRequest {
+            action: "cancel".into(),
+            task_id: None,
+            text: Some("No longer needed".into()),
+            from_peer: Some("human".into()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cancel_resp.status().as_u16(), 200);
+
+    let inbound_cleaned = wait_until(Duration::from_secs(5), || async {
+        node_win
+            .state
+            .store
+            .get_federation_inbound_task(&c_task_id)
+            .unwrap()
+            .is_none()
+    })
+    .await;
+    assert!(inbound_cleaned, "Win inbound task should be cleaned up on remote cancel");
+}

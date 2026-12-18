@@ -1,3 +1,4 @@
+use crate::federation::FederationManager;
 use crate::inbox::HubInbox;
 use crate::mcp_hub::McpHubRuntime;
 pub use crate::ws::{AdapterHandle, RpcResult, WsAdapterBus};
@@ -159,6 +160,7 @@ pub struct HubState {
     pub command_log_store: CommandLogStore,
     pub daemon_log_path: PathBuf,
     pub command_log_last_seq: Arc<AtomicI64>,
+    pub federation: Arc<FederationManager>,
 }
 
 /// Builds a [`SessionGraphEngine`] with first-class Antigravity, DSH, Codex, Claude, Grok Build,
@@ -746,6 +748,8 @@ impl HubState {
             Arc::clone(&kimi_adapter) as Arc<dyn HarnessRuntimeAdapter>,
         );
         let mcp_hub = McpHubRuntime::new(asset_paths.clone(), http_client.clone());
+        let federation =
+            FederationManager::new(asset_paths.installer.flock_home.join("federation.json"));
         Arc::new(Self {
             store,
             started_at: Instant::now(),
@@ -780,6 +784,7 @@ impl HubState {
             command_log_store,
             daemon_log_path,
             command_log_last_seq: Arc::new(AtomicI64::new(0)),
+            federation,
         })
     }
 
@@ -1170,8 +1175,10 @@ impl HubState {
     }
 
     pub async fn is_peer_online(&self, peer: &PeerProfile) -> bool {
-        if peer.harness_kind == HarnessKind::Remote {
-            return true;
+        if matches!(peer.endpoint, PeerEndpoint::Remote { .. })
+            || peer.harness_kind == HarnessKind::Remote
+        {
+            return self.federation.is_remote_peer_online(peer).await;
         }
         if let Some(adapter) = self.runtime_adapter(peer.harness_kind) {
             return adapter.is_online(peer).await;
@@ -1184,7 +1191,7 @@ impl HubState {
         if matches!(peer.endpoint, PeerEndpoint::Remote { .. })
             || peer.harness_kind == HarnessKind::Remote
         {
-            return true;
+            return self.federation.remote_peer_capabilities(peer).await.1;
         }
         if let Some(adapter) = self.runtime_adapter(peer.harness_kind) {
             return adapter.can_push_inbound(peer).await;
@@ -1199,7 +1206,9 @@ impl HubState {
         if matches!(peer.endpoint, PeerEndpoint::Remote { .. })
             || peer.harness_kind == HarnessKind::Remote
         {
-            return (InboundMode::PushCli, true, false);
+            let (mode, can_push, supports_pull, _) =
+                self.federation.remote_peer_capabilities(peer).await;
+            return (mode, can_push, supports_pull);
         }
         let can_push = self.can_peer_push_inbound(peer).await;
         let supports_pull_inbox = self
@@ -1238,11 +1247,15 @@ impl HubState {
             let online = self.is_peer_online(&profile).await;
             let (inbound_mode, can_push_inbound, supports_pull_inbox) =
                 self.peer_inbound_capabilities(&profile).await;
-            let sessions = self.store.list_sessions(Some(&profile.id))?;
-            let active_sessions = sessions
-                .iter()
-                .filter(|s| s.run_state != RunState::Offline)
-                .count();
+            let active_sessions = if matches!(profile.endpoint, PeerEndpoint::Remote { .. }) {
+                self.federation.remote_peer_capabilities(&profile).await.3
+            } else {
+                let sessions = self.store.list_sessions(Some(&profile.id))?;
+                sessions
+                    .iter()
+                    .filter(|s| s.run_state != RunState::Offline)
+                    .count()
+            };
             let queued_deliveries = self.store.count_queued_deliveries(Some(&profile.id))?;
             out.push(PeerStatusSummary {
                 profile,
@@ -1259,17 +1272,22 @@ impl HubState {
 
     pub async fn broadcast_peer_update(&self, peer_id: &str) {
         if let Ok(Some(profile)) = self.store.get_peer(peer_id) {
+            let is_remote = matches!(profile.endpoint, PeerEndpoint::Remote { .. });
             let online = self.is_peer_online(&profile).await;
             let (inbound_mode, can_push_inbound, supports_pull_inbox) =
                 self.peer_inbound_capabilities(&profile).await;
-            let sessions = self
-                .store
-                .list_sessions(Some(&profile.id))
-                .unwrap_or_default();
-            let active_sessions = sessions
-                .iter()
-                .filter(|s| s.run_state != RunState::Offline)
-                .count();
+            let active_sessions = if is_remote {
+                self.federation.remote_peer_capabilities(&profile).await.3
+            } else {
+                let sessions = self
+                    .store
+                    .list_sessions(Some(&profile.id))
+                    .unwrap_or_default();
+                sessions
+                    .iter()
+                    .filter(|s| s.run_state != RunState::Offline)
+                    .count()
+            };
             let queued_deliveries = self
                 .store
                 .count_queued_deliveries(Some(&profile.id))
@@ -1283,6 +1301,9 @@ impl HubState {
                 can_push_inbound,
                 supports_pull_inbox,
             }));
+            if !is_remote {
+                self.federation.notify_local_peers_changed();
+            }
         }
     }
 
@@ -1308,6 +1329,14 @@ impl HubState {
             .resolve_peer(peer_id)?
             .ok_or_else(|| FlockError::NotFound(format!("unknown peer '{peer_id}'")))?;
         let canonical_id = peer.id.as_str();
+
+        if matches!(peer.endpoint, PeerEndpoint::Remote { .. }) {
+            let remote_sessions = self
+                .federation
+                .list_remote_sessions(self, &peer, &SessionFilter::default())
+                .await?;
+            return Ok(apply_session_filter(remote_sessions, filter));
+        }
 
         if let Some(adapter) = self.runtime_adapter(peer.harness_kind) {
             let live_sessions = adapter

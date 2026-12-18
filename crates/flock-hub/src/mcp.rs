@@ -11,7 +11,7 @@ use flock_core::{
     GoalTaskReportRequest, GoalTaskStatus, RunState, SendMessageRequest, SessionFilter, SessionRef,
     SessionStrategy, TargetRoute, WsUiEvent, COMMAND_LOG_MAX_OUTPUT_BYTES,
 };
-use flock_sessiongraph::{IndexRequest, SessionGraphError, SessionGraphQuery};
+use flock_sessiongraph::{SessionGraphError, SessionGraphQuery};
 use axum::http;
 use rmcp::{
     handler::server::wrapper::Parameters,
@@ -243,6 +243,9 @@ pub struct SessionGraphParams {
     /// Force full index rebuild (for "index").
     #[serde(default)]
     pub force: Option<bool>,
+    /// Optional federation node scope: "all" (default for search/timeline/workspaces/status), "local", or a remote hub ID / peer_prefix / node_id.
+    #[serde(default)]
+    pub node: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -483,6 +486,9 @@ pub struct GoalTaskInputParam {
     /// Optional keys of upstream tasks in this goal that must finish (`done`) before dispatching this task.
     #[serde(default)]
     pub blocked_by: Vec<String>,
+    /// Optional workspace path override for this task (essential when assigning tasks to remote machines with different OS paths).
+    #[serde(default)]
+    pub workspace_path: Option<String>,
     /// Optional resource lock key (defaults to workspace-wide exclusive lock; use distinct keys for parallel tasks, or "global:<name>" for cross-workspace locks).
     #[serde(default)]
     pub lock_key: Option<String>,
@@ -740,11 +746,12 @@ impl FlockMcpServer {
         }))
     }
 
-    #[tool(description = "Query or index the cross-harness SessionGraph (dsh, antigravity, chatgpt, claude, grok, codebuddy, zcode, qoder, kimi, flock_rooms). Supports operations: search (default), session, event, trace, timeline, workspaces, status, touched, index.")]
+    #[tool(description = "Query or index the cross-harness SessionGraph across local and connected remote Flock machines (dsh, antigravity, chatgpt, claude, grok, codebuddy, zcode, qoder, kimi, flock_rooms). Supports operations: search (default), session, event, trace, timeline, workspaces, status, touched, index, and optional `node` ('all', 'local', or remote hub prefix/ID).")]
     pub async fn flock_sessiongraph(
         &self,
         Parameters(params): Parameters<SessionGraphParams>,
     ) -> Result<CallToolResult, ErrorData> {
+        let node = params.node;
         let req = SessionGraphQuery {
             operation: params.operation,
             query: params.query,
@@ -764,46 +771,11 @@ impl FlockMcpServer {
             max_snippet_chars: params.max_snippet_chars,
             force: params.force,
         };
-        let sg = Arc::clone(&self.state.sessiongraph);
-        let is_index_without_source = req
-            .operation
-            .as_deref()
-            .map(str::trim)
-            == Some("index")
-            && req
-                .source
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .is_none();
-
-        if is_index_without_source {
-            let cfg = self.state.load_sessiongraph_user_config();
-            if cfg.initialized && !cfg.enabled_sources.is_empty() {
-                let res = tokio::task::spawn_blocking(move || -> std::result::Result<Value, SessionGraphError> {
-                    let report = sg.index(IndexRequest {
-                        force: req.force.unwrap_or(false),
-                        workspace_filter: req.workspace,
-                        session_filter: req.session_id,
-                        sources: Some(cfg.enabled_sources),
-                    })?;
-                    let mut val = serde_json::to_value(&report)
-                        .map_err(|e| SessionGraphError::Io(format!("serialize index report: {e}")))?;
-                    if let Some(obj) = val.as_object_mut() {
-                        obj.insert("operation".to_owned(), Value::String("index".to_owned()));
-                    }
-                    Ok(val)
-                })
-                .await
-                .map_err(|e| ErrorData::internal_error(format!("sessiongraph task failed: {e}"), None))?
-                .map_err(map_sg_err)?;
-                return json_result(res);
-            }
-        }
-
-        let res = tokio::task::spawn_blocking(move || sg.query(req))
+        let res = self
+            .state
+            .federation
+            .query_federated_sessiongraph(&self.state, req, node.as_deref())
             .await
-            .map_err(|e| ErrorData::internal_error(format!("sessiongraph task failed: {e}"), None))?
             .map_err(map_sg_err)?;
         json_result(res)
     }
@@ -1140,6 +1112,7 @@ impl FlockMcpServer {
                             instruction: t.instruction,
                             assignee_peer: t.assignee_peer,
                             blocked_by: t.blocked_by,
+                            workspace_path: t.workspace_path,
                             lock_key: t.lock_key,
                             verify_cmd: t.verify_cmd,
                         }

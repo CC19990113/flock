@@ -9,7 +9,9 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
+use flock_core::{FederationConfig, FederationListenMode};
 use serde_json::json;
+use std::net::IpAddr;
 use std::sync::Arc;
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
@@ -20,6 +22,17 @@ pub enum AuthRole {
     Admin,
     /// Peer AI harness holding `auth.token` (MCP clients, DSH plugin, Antigravity hooks/bridge).
     Peer,
+    /// Remote federated Flock node holding a scoped `flk_fed_*` inbound token.
+    Federation,
+}
+
+/// Authenticated remote node metadata attached when `AuthRole::Federation` is used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FederationCallerIdentity {
+    pub token_id: String,
+    pub label: String,
+    pub remote_node_id: Option<String>,
+    pub scopes: Vec<String>,
 }
 
 fn is_valid_port(port: &str) -> bool {
@@ -55,6 +68,134 @@ pub fn is_allowed_host(host: &str) -> bool {
     false
 }
 
+fn split_host_and_port(raw: &str) -> Option<(String, Option<u16>)> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+        || trimmed.contains('/')
+        || trimmed.contains('@')
+    {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let close = rest.find(']')?;
+        let ip_part = &rest[..close];
+        if ip_part.is_empty() {
+            return None;
+        }
+        let after = &rest[close + 1..];
+        if after.is_empty() {
+            return Some((format!("[{ip_part}]"), None));
+        }
+        let port_str = after.strip_prefix(':')?;
+        if !is_valid_port(port_str) {
+            return None;
+        }
+        let port = port_str.parse::<u16>().ok()?;
+        return Some((format!("[{ip_part}]"), Some(port)));
+    }
+    if let Some((host, port_str)) = trimmed.rsplit_once(':') {
+        if host.contains(':') {
+            // Bare IPv6 without brackets
+            return Some((trimmed, None));
+        }
+        if host.is_empty() || !is_valid_port(port_str) {
+            return None;
+        }
+        let port = port_str.parse::<u16>().ok()?;
+        return Some((host.to_string(), Some(port)));
+    }
+    Some((trimmed, None))
+}
+
+fn is_lan_or_private_ip(host_no_brackets: &str) -> bool {
+    let unbracketed = host_no_brackets
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host_no_brackets);
+    let Ok(ip) = unbracketed.parse::<IpAddr>() else {
+        return false;
+    };
+    match ip {
+        IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                // Tailscale / CGNAT 100.64.0.0/10
+                || (oct[0] == 100 && (oct[1] & 0b1100_0000) == 64)
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unique_local()
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn host_matches_pattern(full_host: &str, host_only: &str, pattern_raw: &str) -> bool {
+    let pat = pattern_raw.trim().to_ascii_lowercase();
+    if pat.is_empty() {
+        return false;
+    }
+    if full_host == pat || host_only == pat {
+        return true;
+    }
+    if let Some(suffix) = pat.strip_prefix("*.") {
+        return host_only.len() > suffix.len() + 1
+            && host_only.ends_with(&format!(".{suffix}"));
+    }
+    false
+}
+
+/// Checks whether a Host header is permitted when Remote Federation is enabled.
+pub fn is_allowed_federation_host(host: &str, cfg: &FederationConfig) -> bool {
+    if !cfg.enabled {
+        return false;
+    }
+    let Some((host_only, port)) = split_host_and_port(host) else {
+        return false;
+    };
+    let full_host = match port {
+        Some(p) => format!("{host_only}:{p}"),
+        None => host_only.clone(),
+    };
+
+    if cfg.allow_any_tunnel_host {
+        return true;
+    }
+
+    if let Some(ref ext) = cfg.external_url
+        && let Ok(parsed) = url::Url::parse(ext.trim())
+        && let Some(ext_host) = parsed.host_str()
+    {
+        let ext_lower = ext_host.to_ascii_lowercase();
+        let ext_authority = match parsed.port() {
+            Some(p) => format!("{ext_lower}:{p}"),
+            None => ext_lower.clone(),
+        };
+        if host_only == ext_lower || full_host == ext_authority {
+            return true;
+        }
+    }
+
+    if cfg
+        .allowed_hosts
+        .iter()
+        .any(|pat| host_matches_pattern(&full_host, &host_only, pat))
+    {
+        return true;
+    }
+
+    if cfg.listen_mode == FederationListenMode::LanAllInterfaces {
+        if is_lan_or_private_ip(&host_only) || host_only.ends_with(".local") {
+            return true;
+        }
+    }
+
+    false
+}
+
 /// Builds the restricted CORS layer allowing only Tauri and loopback HTTP origins.
 pub fn build_cors_layer() -> CorsLayer {
     CorsLayer::new()
@@ -80,16 +221,24 @@ fn unauthorized(msg: &str) -> Response {
     (StatusCode::UNAUTHORIZED, Json(json!({ "error": msg }))).into_response()
 }
 
-/// Validates `Host` (must be `127.0.0.1`, `localhost`, or `[::1]`, optional port)
-/// and `Origin` (if present, must be in the allowed Tauri/loopback origin list).
-pub async fn host_origin_middleware(req: Request, next: Next) -> Response {
-    let host_ok = match req.headers().get(HOST) {
-        Some(val) => val.to_str().ok().is_some_and(is_allowed_host),
-        None => req
-            .uri()
-            .authority()
-            .map(|a| a.as_str())
-            .is_some_and(is_allowed_host),
+/// Validates `Host` (loopback or enabled federation LAN/tunnel hosts) and `Origin`
+/// (if present, must be in the allowed Tauri/loopback origin list).
+pub async fn host_origin_middleware(
+    State(state): State<Arc<HubState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let host_raw = match req.headers().get(HOST) {
+        Some(val) => val.to_str().ok(),
+        None => req.uri().authority().map(|a| a.as_str()),
+    };
+    let host_ok = match host_raw {
+        Some(h) if is_allowed_host(h) => true,
+        Some(h) => {
+            let cfg = state.federation.config_snapshot().await;
+            is_allowed_federation_host(h, &cfg)
+        }
+        None => false,
     };
     if !host_ok {
         return forbidden("forbidden Host header");
@@ -105,20 +254,93 @@ pub async fn host_origin_middleware(req: Request, next: Next) -> Response {
     next.run(req).await
 }
 
+fn is_public_lan_pairing_route(method: &Method, path: &str) -> bool {
+    (method == Method::POST && path == "/api/v1/federation/pair/request")
+        || (method == Method::GET && path.starts_with("/api/v1/federation/pair/status/"))
+}
+
+fn is_federation_protocol_route(path: &str) -> bool {
+    path == "/ws/federation"
+        || matches!(
+            path,
+            "/api/v1/federation/info"
+                | "/api/v1/federation/peers"
+                | "/api/v1/federation/sessions"
+                | "/api/v1/federation/sessiongraph/query"
+                | "/api/v1/federation/work-record"
+                | "/api/v1/federation/dispatch"
+                | "/api/v1/federation/push"
+                | "/api/v1/federation/goals/dispatch"
+                | "/api/v1/federation/goals/answer"
+                | "/api/v1/federation/goals/cancel"
+        )
+}
+
 /// Enforces Bearer token authentication (`Authorization: Bearer <token>` or `?token=<token>`)
-/// on all routes except `GET /healthz`, and injects [`AuthRole`] into request extensions:
+/// on all routes except `GET /healthz` and enabled LAN pairing handshakes, and injects [`AuthRole`]:
 /// - Matching `state.admin_token` -> [`AuthRole::Admin`]
-/// - Matching `state.auth_token`  -> [`AuthRole::Peer`]
-/// - When neither token is configured (unit tests) or `FLOCK_ALLOW_INSECURE_LOCAL=1`,
-///   requests with a non-human `x-flock-peer` header receive [`AuthRole::Peer`] and others
-///   receive [`AuthRole::Admin`].
+/// - Matching `state.auth_token`  -> [`AuthRole::Peer`] (blocked from `/api/v1/federation/*` and `/ws/federation`)
+/// - Matching `federation.inbound_tokens` (when `federation.enabled`) -> [`AuthRole::Federation`]
+///   (restricted strictly to federation protocol endpoints).
 pub async fn bearer_auth_middleware(
     State(state): State<Arc<HubState>>,
     mut req: Request,
     next: Next,
 ) -> Response {
-    if req.method() == Method::GET && req.uri().path() == "/healthz" {
+    let path = req.uri().path().to_string();
+    let method = req.method().clone();
+
+    if method == Method::GET && path == "/healthz" {
         return next.run(req).await;
+    }
+
+    if is_public_lan_pairing_route(&method, &path) {
+        let cfg = state.federation.config_snapshot().await;
+        if cfg.enabled && cfg.allow_lan_pairing {
+            return next.run(req).await;
+        }
+        return forbidden("LAN pairing is disabled on this node");
+    }
+
+    let provided = extract_bearer_token(&req).or_else(|| extract_query_token(&req));
+
+    if let Some(ref tok) = provided {
+        if let Some(ref admin_expected) = state.admin_token
+            && constant_time_eq(tok, admin_expected)
+        {
+            req.extensions_mut().insert(AuthRole::Admin);
+            return next.run(req).await;
+        }
+
+        if let Some(ref peer_expected) = state.auth_token
+            && constant_time_eq(tok, peer_expected)
+        {
+            if is_federation_protocol_route(&path) || path.starts_with("/api/v1/federation/") {
+                return forbidden("local peer token cannot access federation endpoints");
+            }
+            req.extensions_mut().insert(AuthRole::Peer);
+            return next.run(req).await;
+        }
+
+        let fed_cfg = state.federation.config_snapshot().await;
+        if fed_cfg.enabled
+            && let Some(matched) = fed_cfg
+                .inbound_tokens
+                .iter()
+                .find(|entry| constant_time_eq(tok, &entry.token))
+        {
+            if !is_federation_protocol_route(&path) {
+                return forbidden("federation token is restricted to federation endpoints");
+            }
+            req.extensions_mut().insert(AuthRole::Federation);
+            req.extensions_mut().insert(FederationCallerIdentity {
+                token_id: matched.id.clone(),
+                label: matched.label.clone(),
+                remote_node_id: matched.remote_node_id.clone(),
+                scopes: matched.scopes.clone(),
+            });
+            return next.run(req).await;
+        }
     }
 
     let insecure_local = std::env::var("FLOCK_ALLOW_INSECURE_LOCAL")
@@ -127,6 +349,11 @@ pub async fn bearer_auth_middleware(
         == Some("1");
 
     if insecure_local || (state.auth_token.is_none() && state.admin_token.is_none()) {
+        // If a caller explicitly presented an unrecognized Bearer token in a test hub, reject it
+        // unless no token was presented at all.
+        if provided.is_some() {
+            return unauthorized("missing or invalid bearer token");
+        }
         let has_peer_identity = req
             .headers()
             .get("x-flock-peer")
@@ -139,25 +366,6 @@ pub async fn bearer_auth_middleware(
             AuthRole::Admin
         };
         req.extensions_mut().insert(role);
-        return next.run(req).await;
-    }
-
-    let provided = extract_bearer_token(&req).or_else(|| extract_query_token(&req));
-    let Some(tok) = provided else {
-        return unauthorized("missing or invalid bearer token");
-    };
-
-    if let Some(ref admin_expected) = state.admin_token
-        && constant_time_eq(&tok, admin_expected)
-    {
-        req.extensions_mut().insert(AuthRole::Admin);
-        return next.run(req).await;
-    }
-
-    if let Some(ref peer_expected) = state.auth_token
-        && constant_time_eq(&tok, peer_expected)
-    {
-        req.extensions_mut().insert(AuthRole::Peer);
         return next.run(req).await;
     }
 

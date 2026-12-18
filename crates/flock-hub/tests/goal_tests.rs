@@ -34,6 +34,7 @@ fn task_in(
         instruction: format!("Execute {key}"),
         assignee_peer: peer.to_string(),
         blocked_by: deps.into_iter().map(str::to_string).collect(),
+        workspace_path: None,
         lock_key: lock_key.map(str::to_string),
         verify_cmd: verify_cmd.map(str::to_string),
     }
@@ -1192,6 +1193,7 @@ async fn test_late_worker_report_recovers_premature_turn_end_needs_review() {
                 instruction: "Write file then report".into(),
                 assignee_peer: "dsh".into(),
                 blocked_by: vec![],
+                workspace_path: None,
                 lock_key: None,
                 verify_cmd: None,
             }],

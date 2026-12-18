@@ -2353,6 +2353,9 @@ async fn test_multi_round_4_agent_hop_count_progression() {
                 endpoint: flock_core::PeerEndpoint::Remote {
                     url: format!("http://127.0.0.1:9999/{remote_id}"),
                     auth_ref: None,
+                    remote_hub_id: None,
+                    remote_peer_id: None,
+                    remote_harness_kind: None,
                 },
                 permissions: flock_core::PeerPermissions::default(),
             })
