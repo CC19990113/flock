@@ -138,8 +138,11 @@ impl AsyncWrite for MaybeTlsStream {
     }
 }
 
+pub type PendingFedRpcMap =
+    Arc<StdMutex<HashMap<String, oneshot::Sender<std::result::Result<Value, WsRpcError>>>>>;
+
 struct PendingRpcGuard {
-    pending: Arc<StdMutex<HashMap<String, oneshot::Sender<Result<Value>>>>>,
+    pending: PendingFedRpcMap,
     rpc_id: String,
 }
 
@@ -156,7 +159,7 @@ pub struct FederationLinkConn {
     pub conn_id: Uuid,
     pub token_id: Option<String>,
     pub tx: mpsc::Sender<FederationFrame>,
-    pub pending_rpcs: Arc<StdMutex<HashMap<String, oneshot::Sender<Result<Value>>>>>,
+    pub pending_rpcs: PendingFedRpcMap,
     pub disconnected: Arc<AtomicBool>,
     pub close_notify: Arc<Notify>,
     pub connected_url: Option<String>,
@@ -195,9 +198,9 @@ impl FederationLinkConn {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         for (_, sender) in guard.drain() {
-            let _ = sender.send(Err(FlockError::Internal(
+            let _ = sender.send(Err(WsRpcError::Transport(FlockError::Internal(
                 "federation WebSocket disconnected".to_string(),
-            )));
+            ))));
         }
     }
 
@@ -244,11 +247,11 @@ impl FederationLinkConn {
 
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(Ok(val))) => Ok(val),
-            Ok(Ok(Err(remote_err))) => Err(WsRpcError::Remote(remote_err)),
+            Ok(Ok(Err(ws_err))) => Err(ws_err),
             Ok(Err(_)) => Err(WsRpcError::Transport(FlockError::Internal(format!(
                 "federation RPC {method} failed: response channel closed"
             )))),
-            Err(_) => Err(WsRpcError::Transport(FlockError::Internal(format!(
+            Err(_) => Err(WsRpcError::Timeout(FlockError::Internal(format!(
                 "federation RPC {method} timed out after {}s",
                 timeout.as_secs()
             )))),
@@ -264,7 +267,9 @@ impl FederationLinkConn {
         self.send_rpc_classified(method, params, timeout)
             .await
             .map_err(|e| match e {
-                WsRpcError::Transport(err) | WsRpcError::Remote(err) => err,
+                WsRpcError::Transport(err) | WsRpcError::Timeout(err) | WsRpcError::Remote(err) => {
+                    err
+                }
             })
     }
 
@@ -281,9 +286,55 @@ impl FederationLinkConn {
     }
 }
 
-enum WsRpcError {
+#[derive(Debug)]
+pub enum WsRpcError {
     Transport(FlockError),
+    Timeout(FlockError),
     Remote(FlockError),
+}
+
+fn parse_remote_flock_error(raw: &str) -> FlockError {
+    if let Some(rest) = raw.strip_prefix("not found: ") {
+        FlockError::NotFound(rest.to_string())
+    } else if let Some(rest) = raw.strip_prefix("invalid request: ") {
+        FlockError::InvalidRequest(rest.to_string())
+    } else if let Some(rest) = raw.strip_prefix("permission denied: ") {
+        FlockError::PermissionDenied(rest.to_string())
+    } else if let Some(rest) = raw.strip_prefix("storage error: ") {
+        FlockError::Storage(rest.to_string())
+    } else if let Some(rest) = raw.strip_prefix("internal error: ") {
+        FlockError::Internal(rest.to_string())
+    } else {
+        FlockError::Internal(raw.to_string())
+    }
+}
+
+fn sessiongraph_err_to_flock_err(err: SessionGraphError) -> FlockError {
+    match err {
+        SessionGraphError::InvalidRequest(msg) => FlockError::InvalidRequest(msg),
+        SessionGraphError::NotFound(msg) => FlockError::NotFound(msg),
+        SessionGraphError::Corrupt(msg) => FlockError::Storage(msg),
+        SessionGraphError::Io(msg) => FlockError::Internal(msg),
+    }
+}
+
+fn flock_err_to_sessiongraph_err(err: FlockError) -> SessionGraphError {
+    match err {
+        FlockError::NotFound(msg) => SessionGraphError::NotFound(msg),
+        FlockError::InvalidRequest(msg) => SessionGraphError::InvalidRequest(msg),
+        FlockError::Storage(msg) => SessionGraphError::Corrupt(msg),
+        other => SessionGraphError::Io(other.to_string()),
+    }
+}
+
+fn sessiongraph_rpc_timeout(op: &str) -> Duration {
+    match op {
+        "status" => Duration::from_secs(8),
+        "search" | "timeline" | "workspaces" | "session" => Duration::from_secs(15),
+        "event" | "trace" | "touched" => Duration::from_secs(20),
+        "index" => Duration::from_secs(90),
+        _ => Duration::from_secs(15),
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -345,7 +396,7 @@ pub struct FederationManager {
     discovered_lan: RwLock<HashMap<String, DiscoveredLanNode>>,
     outbound_conns: RwLock<HashMap<String, Arc<FederationLinkConn>>>,
     inbound_conns: RwLock<HashMap<String, Arc<FederationLinkConn>>>,
-    hub_runtime: RwLock<HashMap<String, HubRuntimeState>>,
+    pub hub_runtime: RwLock<HashMap<String, HubRuntimeState>>,
     standalone_online: RwLock<HashMap<String, (bool, i64)>>,
     outbound_pairs: RwLock<HashMap<String, OutboundPairTracker>>,
     active_inbound_tasks: StdMutex<HashMap<String, tokio::task::AbortHandle>>,
@@ -947,7 +998,16 @@ impl FederationManager {
                 return Some(Arc::clone(c));
             }
         }
-        if let Some(ref node_id) = hub.remote_node_id {
+        let remote_node_id = match hub.remote_node_id.clone() {
+            Some(nid) => Some(nid),
+            None => self
+                .hub_runtime
+                .read()
+                .await
+                .get(&hub.id)
+                .and_then(|r| r.remote_node_id.clone()),
+        };
+        if let Some(ref node_id) = remote_node_id {
             let inbound = self.inbound_conns.read().await;
             if let Some(c) = inbound.get(node_id)
                 && !c.disconnected.load(Ordering::Acquire)
@@ -986,7 +1046,7 @@ impl FederationManager {
         None
     }
 
-    async fn rpc_to_hub(
+    pub async fn rpc_to_hub(
         &self,
         state: &HubState,
         hub: &RemoteHubRecord,
@@ -1001,6 +1061,7 @@ impl FederationManager {
                 hub.display_name
             )));
         }
+        let mut ws_transport_err: Option<FlockError> = None;
         if let Some(conn) = self.get_active_conn_for_hub(hub).await {
             match conn
                 .send_rpc_classified(method, payload.clone(), timeout)
@@ -1008,14 +1069,28 @@ impl FederationManager {
             {
                 Ok(val) => return Ok(val),
                 Err(WsRpcError::Remote(err)) => return Err(err),
-                Err(WsRpcError::Transport(_)) => {}
+                Err(WsRpcError::Timeout(err)) => {
+                    if !conn.disconnected.load(Ordering::Acquire) {
+                        return Err(err);
+                    }
+                    ws_transport_err = Some(err);
+                }
+                Err(WsRpcError::Transport(err)) => {
+                    ws_transport_err = Some(err);
+                }
             }
         }
         self.http_post_hub(&state.http_client, hub, http_path, payload, timeout)
             .await
+            .map_err(|http_err| match ws_transport_err {
+                Some(ws_err) => FlockError::Internal(format!(
+                    "WS RPC failed ({ws_err}); HTTP fallback failed ({http_err})"
+                )),
+                None => http_err,
+            })
     }
 
-    async fn http_post_hub(
+    pub async fn http_post_hub(
         &self,
         client: &reqwest::Client,
         hub: &RemoteHubRecord,
@@ -1042,12 +1117,17 @@ impl FederationManager {
                     let st = resp.status();
                     let body = resp.text().await.unwrap_or_default();
                     last_err = format!("HTTP {st} from {url}: {body}");
-                    if st == StatusCode::UNAUTHORIZED
-                        || st == StatusCode::FORBIDDEN
-                        || st == StatusCode::BAD_REQUEST
-                        || st == StatusCode::NOT_FOUND
-                    {
-                        return Err(FlockError::Internal(last_err));
+                    if st == StatusCode::FORBIDDEN && body.contains("forbidden Host header") {
+                        continue;
+                    }
+                    if st == StatusCode::NOT_FOUND {
+                        return Err(FlockError::NotFound(last_err));
+                    }
+                    if st == StatusCode::BAD_REQUEST {
+                        return Err(FlockError::InvalidRequest(last_err));
+                    }
+                    if st == StatusCode::UNAUTHORIZED || st == StatusCode::FORBIDDEN {
+                        return Err(FlockError::PermissionDenied(last_err));
                     }
                 }
                 Err(e) => {
@@ -1058,7 +1138,7 @@ impl FederationManager {
         Err(FlockError::Internal(last_err))
     }
 
-    async fn http_get_hub(
+    pub async fn http_get_hub(
         &self,
         client: &reqwest::Client,
         hub: &RemoteHubRecord,
@@ -1084,6 +1164,9 @@ impl FederationManager {
                     let st = resp.status();
                     let body = resp.text().await.unwrap_or_default();
                     last_err = format!("HTTP {st} from {url}: {body}");
+                    if st == StatusCode::FORBIDDEN && body.contains("forbidden Host header") {
+                        continue;
+                    }
                     if st == StatusCode::UNAUTHORIZED || st == StatusCode::FORBIDDEN {
                         return Err(FlockError::PermissionDenied(last_err));
                     }
@@ -1096,16 +1179,17 @@ impl FederationManager {
         Err(FlockError::Internal(last_err))
     }
 
-    async fn ordered_candidate_urls(&self, hub: &RemoteHubRecord) -> Vec<String> {
+    pub async fn ordered_candidate_urls(&self, hub: &RemoteHubRecord) -> Vec<String> {
         let mut urls = Vec::new();
         if let Some(rt) = self.hub_runtime.read().await.get(&hub.id)
             && let Some(ref conn_url) = rt.connected_url
+            && is_valid_federation_url(conn_url)
         {
             urls.push(normalize_federation_url(conn_url));
         }
         for raw in std::iter::once(&hub.url).chain(hub.fallback_urls.iter()) {
             let norm = normalize_federation_url(raw);
-            if !norm.is_empty() && !urls.contains(&norm) {
+            if is_valid_federation_url(&norm) && !urls.contains(&norm) {
                 urls.push(norm);
             }
         }
@@ -1121,29 +1205,33 @@ impl FederationManager {
             return Err(FlockError::NotFound(format!("unknown remote hub '{hub_id}'")));
         };
         let started = Instant::now();
-        let (connected_url, info_val, ws_peers_val) = match self
-            .http_get_hub(
-                &state.http_client,
-                &hub,
-                "/api/v1/federation/info",
-                Duration::from_secs(6),
-            )
-            .await
+        let mut ws_pair: Option<(String, Value, Value)> = None;
+        if let Some(conn) = self.get_active_conn_for_hub(&hub).await
+            && let Ok(info_val) = conn.send_rpc("info", json!({}), Duration::from_secs(6)).await
+            && let Ok(peers_val) = conn
+                .send_rpc("get_peers", json!({}), Duration::from_secs(6))
+                .await
         {
-            Ok((u, v)) => (u, v, None),
-            Err(http_err) => {
-                if let Some(conn) = self.get_active_conn_for_hub(&hub).await
-                    && let Ok(info_val) = conn.send_rpc("info", json!({}), Duration::from_secs(6)).await
-                    && let Ok(peers_val) = conn
-                        .send_rpc("get_peers", json!({}), Duration::from_secs(6))
-                        .await
-                {
-                    let conn_url = conn
-                        .connected_url
-                        .clone()
-                        .unwrap_or_else(|| "ws://inbound".to_string());
-                    (conn_url, info_val, Some(peers_val))
-                } else {
+            let conn_url = conn
+                .connected_url
+                .clone()
+                .unwrap_or_else(|| "ws://inbound".to_string());
+            ws_pair = Some((conn_url, info_val, peers_val));
+        }
+
+        let (connected_url, info_val, ws_peers_val) = match ws_pair {
+            Some((conn_url, info_val, peers_val)) => (conn_url, info_val, Some(peers_val)),
+            None => match self
+                .http_get_hub(
+                    &state.http_client,
+                    &hub,
+                    "/api/v1/federation/info",
+                    Duration::from_secs(6),
+                )
+                .await
+            {
+                Ok((u, v)) => (u, v, None),
+                Err(http_err) => {
                     let msg = http_err.to_string();
                     let _ = state.store.update_remote_hub_status(
                         &hub.id,
@@ -1168,7 +1256,7 @@ impl FederationManager {
                         error: Some(msg),
                     });
                 }
-            }
+            },
         };
 
         let latency_ms = started.elapsed().as_millis() as u64;
@@ -1935,13 +2023,30 @@ impl FederationManager {
             "target_time_ms": target_time_ms,
             "message_content": message_content,
         });
-        if let Some(conn) = self.get_active_conn_for_hub(&hub).await
-            && let Ok(val) = conn
-                .send_rpc("get_work_record", rpc_payload, Duration::from_secs(6))
+        let mut ws_transport_err: Option<FlockError> = None;
+        if let Some(conn) = self.get_active_conn_for_hub(&hub).await {
+            match conn
+                .send_rpc_classified("get_work_record", rpc_payload, Duration::from_secs(15))
                 .await
-            && let Ok(parsed) = serde_json::from_value::<MessageWorkRecordResponse>(val)
-        {
-            return Ok(parsed);
+            {
+                Ok(val) => {
+                    let parsed: MessageWorkRecordResponse =
+                        serde_json::from_value(val).map_err(|e| {
+                            FlockError::Internal(format!("invalid remote work_record JSON: {e}"))
+                        })?;
+                    return Ok(parsed);
+                }
+                Err(WsRpcError::Remote(err)) => return Err(err),
+                Err(WsRpcError::Timeout(err)) => {
+                    if !conn.disconnected.load(Ordering::Acquire) {
+                        return Err(err);
+                    }
+                    ws_transport_err = Some(err);
+                }
+                Err(WsRpcError::Transport(err)) => {
+                    ws_transport_err = Some(err);
+                }
+            }
         }
 
         let mut query_pairs = Vec::new();
@@ -1960,8 +2065,14 @@ impl FederationManager {
             .finish();
         let path = format!("/api/v1/federation/work-record?{encoded_query}");
         let (_, val) = self
-            .http_get_hub(&state.http_client, &hub, &path, Duration::from_secs(6))
-            .await?;
+            .http_get_hub(&state.http_client, &hub, &path, Duration::from_secs(15))
+            .await
+            .map_err(|http_err| match ws_transport_err {
+                Some(ws_err) => FlockError::Internal(format!(
+                    "WS RPC failed ({ws_err}); HTTP fallback failed ({http_err})"
+                )),
+                None => http_err,
+            })?;
         let parsed: MessageWorkRecordResponse = serde_json::from_value(val).map_err(|e| {
             FlockError::Internal(format!("invalid remote work_record JSON: {e}"))
         })?;
@@ -2305,9 +2416,16 @@ impl FederationManager {
         if msg.from_peer.starts_with("remote:") {
             return;
         }
-        let Ok(links) = state.store.find_room_links_by_local(&msg.room_id) else {
-            return;
+        let mut links = match state.store.find_room_links_by_local(&msg.room_id) {
+            Ok(links) => links,
+            Err(_) => return,
         };
+        if links.is_empty() {
+            links = state
+                .store
+                .find_room_links_by_remote_room(&msg.room_id)
+                .unwrap_or_default();
+        }
         if links.is_empty() {
             return;
         }
@@ -2429,7 +2547,7 @@ impl FederationManager {
                             return Err(err);
                         }
                     }
-                    Err(WsRpcError::Transport(_)) => {}
+                    Err(WsRpcError::Transport(_) | WsRpcError::Timeout(_)) => {}
                 }
             }
         }
@@ -2509,6 +2627,8 @@ impl FederationManager {
 
         let cfg = self.config.read().await.clone();
 
+        let rpc_timeout = sessiongraph_rpc_timeout(&op);
+
         // Specific remote hub selected
         if let Some(target) = specific_target
             && !target.eq_ignore_ascii_case(&cfg.node_id)
@@ -2532,10 +2652,10 @@ impl FederationManager {
                     "/api/v1/federation/sessiongraph/query",
                     &serde_json::to_value(&query)
                         .map_err(|e| SessionGraphError::Io(e.to_string()))?,
-                    Duration::from_secs(6),
+                    rpc_timeout,
                 )
                 .await
-                .map_err(|e| SessionGraphError::Io(e.to_string()))?;
+                .map_err(flock_err_to_sessiongraph_err)?;
             tag_sessiongraph_value(&mut val, &matched.id, &matched.display_name, &matched.peer_prefix);
             return Ok(val);
         }
@@ -2553,8 +2673,16 @@ impl FederationManager {
             return run_local_sessiongraph_query(state, query).await;
         }
 
-        // Single-session detail operations: try local first, then cascade to remote hubs on NotFound
-        if matches!(op.as_str(), "session" | "event" | "trace" | "touched") {
+        // Single-session detail operations: try local first, then cascade to remote hubs on NotFound.
+        // `touched` without `session_id` is a workspace/global query and must fan out across all nodes.
+        let has_session_id = query
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        if matches!(op.as_str(), "session" | "event" | "trace")
+            || (op == "touched" && has_session_id)
+        {
             match run_local_sessiongraph_query(state, query.clone()).await {
                 Ok(mut val) => {
                     tag_sessiongraph_value(&mut val, "local", &cfg.display_name, "local");
@@ -2571,7 +2699,7 @@ impl FederationManager {
                                 "sessiongraph_query",
                                 "/api/v1/federation/sessiongraph/query",
                                 &payload,
-                                Duration::from_secs(5),
+                                rpc_timeout,
                             )
                             .await
                         {
@@ -2593,7 +2721,7 @@ impl FederationManager {
             }
         }
 
-        // Fan-out operations: search, timeline, workspaces, status, index(node=all)
+        // Fan-out operations: search, timeline, workspaces, touched (without session_id), status, index(node=all)
         let local_fut = run_local_sessiongraph_query(state, query.clone());
         let remote_payload =
             serde_json::to_value(&query).map_err(|e| SessionGraphError::Io(e.to_string()))?;
@@ -2608,7 +2736,7 @@ impl FederationManager {
                         "sessiongraph_query",
                         "/api/v1/federation/sessiongraph/query",
                         &p,
-                        Duration::from_secs(5),
+                        rpc_timeout,
                     )
                     .await;
                 (hub, res)
@@ -2735,6 +2863,55 @@ impl FederationManager {
                     }
                 }
             }
+            "touched" => {
+                let mut all_files = base
+                    .get("files")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut total = base
+                    .get("total")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(all_files.len() as u64);
+                let mut truncated = base
+                    .get("truncated")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                for (_, val) in remote_ok {
+                    if let Some(arr) = val.get("files").and_then(Value::as_array) {
+                        all_files.extend(arr.iter().cloned());
+                    }
+                    total += val.get("total").and_then(Value::as_u64).unwrap_or(0);
+                    truncated |= val.get("truncated").and_then(Value::as_bool).unwrap_or(false);
+                }
+                all_files.sort_by(|a, b| {
+                    let tb = b.get("lastAt").and_then(Value::as_i64).unwrap_or(0);
+                    let ta = a.get("lastAt").and_then(Value::as_i64).unwrap_or(0);
+                    tb.cmp(&ta)
+                        .then_with(|| {
+                            let cb = b.get("count").and_then(Value::as_u64).unwrap_or(0);
+                            let ca = a.get("count").and_then(Value::as_u64).unwrap_or(0);
+                            cb.cmp(&ca)
+                        })
+                        .then_with(|| {
+                            let pa = a.get("path").and_then(Value::as_str).unwrap_or("");
+                            let pb = b.get("path").and_then(Value::as_str).unwrap_or("");
+                            pa.cmp(pb)
+                        })
+                });
+                if all_files.len() > limit {
+                    all_files.truncate(limit);
+                    truncated = true;
+                }
+                if let Some(obj) = base.as_object_mut() {
+                    obj.insert("files".to_string(), Value::Array(all_files));
+                    obj.insert("total".to_string(), json!(total));
+                    obj.insert("truncated".to_string(), json!(truncated));
+                    if !remote_errors.is_empty() {
+                        obj.insert("remoteErrors".to_string(), Value::Array(remote_errors));
+                    }
+                }
+            }
             "status" => {
                 let remote_nodes: Vec<Value> = remote_ok
                     .into_iter()
@@ -2844,7 +3021,7 @@ fn tag_sessiongraph_value(val: &mut Value, node_id: &str, node_name: &str, peer_
     obj.insert("nodeId".to_string(), json!(node_id));
     obj.insert("nodeName".to_string(), json!(node_name));
     obj.insert("peerPrefix".to_string(), json!(peer_prefix));
-    for array_key in ["hits", "sessions", "workspaces", "entries"] {
+    for array_key in ["hits", "sessions", "workspaces", "entries", "files"] {
         if let Some(arr) = obj.get_mut(array_key).and_then(Value::as_array_mut) {
             for item in arr {
                 if let Some(item_obj) = item.as_object_mut() {
@@ -3252,7 +3429,7 @@ pub async fn handle_federation_rpc(
                 .map_err(|e| FlockError::InvalidRequest(format!("invalid sessiongraph params: {e}")))?;
             run_local_sessiongraph_query(state, sg_query)
                 .await
-                .map_err(|e| FlockError::InvalidRequest(e.to_string()))
+                .map_err(sessiongraph_err_to_flock_err)
         }
         "get_work_record" => {
             #[derive(Deserialize)]
@@ -4554,9 +4731,8 @@ async fn process_federation_frame(
                 if ok {
                     let _ = tx.send(Ok(result.unwrap_or(Value::Null)));
                 } else {
-                    let _ = tx.send(Err(FlockError::Internal(
-                        error.unwrap_or_else(|| "remote RPC failed".to_string()),
-                    )));
+                    let err_msg = error.unwrap_or_else(|| "remote RPC failed".to_string());
+                    let _ = tx.send(Err(WsRpcError::Remote(parse_remote_flock_error(&err_msg))));
                 }
             }
         }

@@ -133,6 +133,30 @@ fn is_lan_or_private_ip(host_no_brackets: &str) -> bool {
     }
 }
 
+fn is_valid_dns_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 63
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn is_valid_dns_suffix_host(host_only: &str, suffix: &str) -> bool {
+    let host = host_only.strip_suffix('.').unwrap_or(host_only);
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    let Some(prefix) = host.strip_suffix(suffix) else {
+        return false;
+    };
+    if prefix.is_empty() {
+        return false;
+    }
+    prefix.split('.').all(is_valid_dns_label)
+}
+
 fn host_matches_pattern(full_host: &str, host_only: &str, pattern_raw: &str) -> bool {
     let pat = pattern_raw.trim().to_ascii_lowercase();
     if pat.is_empty() {
@@ -188,7 +212,9 @@ pub fn is_allowed_federation_host(host: &str, cfg: &FederationConfig) -> bool {
     }
 
     if cfg.listen_mode == FederationListenMode::LanAllInterfaces
-        && (is_lan_or_private_ip(&host_only) || host_only.ends_with(".local"))
+        && (is_lan_or_private_ip(&host_only)
+            || is_valid_dns_suffix_host(&host_only, ".local")
+            || is_valid_dns_suffix_host(&host_only, ".ts.net"))
     {
         return true;
     }
@@ -465,4 +491,78 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
         diff |= (x ^ y) as usize;
     }
     diff == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lan_cfg() -> FederationConfig {
+        FederationConfig {
+            enabled: true,
+            listen_mode: FederationListenMode::LanAllInterfaces,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn tailscale_magicdns_and_mdns_allowed_when_enabled_on_lan() {
+        let cfg = lan_cfg();
+        assert!(is_allowed_federation_host(
+            "desktop-qkg023t.tail1edcfb.ts.net:47200",
+            &cfg
+        ));
+        assert!(is_allowed_federation_host("node.tailnet.ts.net", &cfg));
+        assert!(is_allowed_federation_host("NODE.TAILNET.TS.NET.", &cfg));
+        assert!(is_allowed_federation_host("macbook.local:47200", &cfg));
+        assert!(is_allowed_federation_host("100.100.10.2:47200", &cfg));
+        assert!(is_allowed_federation_host("[fd7a:115c:a1e0::1]:47200", &cfg));
+    }
+
+    #[test]
+    fn tailscale_and_mdns_rejected_when_disabled_or_loopback_or_malformed() {
+        let mut disabled = lan_cfg();
+        disabled.enabled = false;
+        assert!(!is_allowed_federation_host(
+            "desktop-qkg023t.tail1edcfb.ts.net:47200",
+            &disabled
+        ));
+
+        let loopback = FederationConfig {
+            enabled: true,
+            listen_mode: FederationListenMode::LoopbackOnly,
+            ..Default::default()
+        };
+        assert!(!is_allowed_federation_host(
+            "desktop-qkg023t.tail1edcfb.ts.net:47200",
+            &loopback
+        ));
+        assert!(!is_allowed_federation_host("macbook.local:47200", &loopback));
+
+        let cfg = lan_cfg();
+        for bad in [
+            "ts.net",
+            ".ts.net",
+            ".ts.net:47200",
+            "evil..ts.net",
+            "evil..ts.net:47200",
+            "evil.ts.net.attacker.com",
+            "-bad.ts.net",
+            "bad-.ts.net",
+            "bad_host.ts.net",
+            "evil.local.attacker.com",
+            ".local",
+            "evil..local",
+            "attacker.com",
+        ] {
+            assert!(
+                !is_allowed_federation_host(bad, &cfg),
+                "host '{bad}' should be rejected"
+            );
+        }
+
+        // Loopback allowlist must remain strictly loopback
+        assert!(!is_allowed_host("desktop-qkg023t.tail1edcfb.ts.net:47200"));
+        assert!(!is_allowed_origin("http://desktop-qkg023t.tail1edcfb.ts.net:47200"));
+    }
 }
