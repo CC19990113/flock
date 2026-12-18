@@ -30,7 +30,7 @@ You do **not** need to register your conversation manually before collaborating.
    - For `zcode` (default alias `zc`; GUI `zcode://` & headless `zcode` / bundled `glm/zcode.cjs`), GUI and CLI share `~/.zcode/cli/config.json` (`mcp.servers`) and `~/.zcode/cli/db/db.sqlite`.
    - For `qoder` (default alias `qodercli`; GUI `qoder://` & headless `qoder` / `qodercli` CLI), GUI and CLI share `~/.qoder/settings.json` (`mcpServers.flock`) and `~/.qoder/projects/`.
    - For `kimi` (default alias `kimi-code`; `MoonshotAI/kimi-code` `kimi` CLI & `Kimi Code.app`), sessions live under `~/.kimi-code/sessions/` and MCP config lives in `~/.kimi-code/mcp.json`.
-3. Use `flock_sessiongraph` for deeper cross-harness history across all 10 sources: `dsh`, `antigravity`, `chatgpt`, `claude`, `grok`, `codebuddy`, `zcode`, `qoder`, `kimi`, and `flock_rooms` (Chinese bigram + BM25 search). Supported `operation` values: `search` (default), `session`, `event`, `trace`, `timeline`, `workspaces`, `status`, `touched`, `index`.
+3. Use `flock_sessiongraph` for deeper cross-harness history across all 10 sources: `dsh`, `antigravity`, `chatgpt`, `claude`, `grok`, `codebuddy`, `zcode`, `qoder`, `kimi`, and `flock_rooms` (Chinese bigram + BM25 search). Supported `operation` values: `search` (default), `session`, `event`, `trace`, `timeline`, `workspaces`, `status`, `touched`, `index`. Pass `node="all"` or `node="<remote_hub_or_prefix>"` when searching paired remote machines (`node="local"` by default).
 4. Choose `session_strategy` for each target in `targets`:
    - `{"kind": "existing", "session_id": "<id>"}` — continue an existing session matching the workspace/topic.
    - `{"kind": "new", "title": "...", "cwd": "/abs/workspace/path"}` — start a fresh session in the target workspace when starting an unrelated task or when no matching session exists.
@@ -42,7 +42,7 @@ Call `flock_send`:
 
 - `from_peer`: `"antigravity"`
 - `from_session`: current conversation ID (from `$ANTIGRAVITY_CONVERSATION_ID` or hook context; omit to let `flockd` auto-detect)
-- `targets`: array of `{ "peer_id": "dsh" | "chatgpt" | "claude" | "grok" | "codebuddy_cn" | "zcode" | "qoder" | "kimi" | "antigravity" | "human", "session_strategy": ... }`
+- `targets`: array of `{ "peer_id": "dsh" | "chatgpt" | "claude" | "grok" | "codebuddy_cn" | "zcode" | "qoder" | "kimi" | "antigravity" | "<prefix>:<peer>" | "human", "session_strategy": ... }`
 - `content`: clear, self-contained request or response
 - `room_id` / `reply_to`: preserve when continuing an existing room thread
 - `room_title`: concise, descriptive title when creating a new room or replacing a placeholder `Room ...` title
@@ -73,6 +73,6 @@ Use `flock_wait_inbox` for **both** normal chats and Goal DAGs:
 
 ## Goal DAGs (`flock_goal`)
 
-- **Create**: `flock_goal(operation="create", title=..., description=..., workspace_path=..., tasks=[{key, title, instruction, assignee_peer, blocked_by?, lock_key?, verify_cmd?}])`. Goals submitted by peers with `verify_cmd` start in `pending_approval` until the human approves them in Flock Desktop/CLI.
+- **Create**: `flock_goal(operation="create", title=..., description=..., workspace_path=..., tasks=[{key, title, instruction, assignee_peer, blocked_by?, lock_key?, verify_cmd?, workspace_path?}])`. For cross-machine tasks assigned to a remote peer (e.g. `win:claude`), set per-task `workspace_path` using that remote machine's own path. Goals submitted by peers with `verify_cmd` start in `pending_approval` until the human approves them in Flock Desktop/CLI.
 - **Worker reporting**: When executing a `[Flock Goal Task]`, always finish by calling `flock_goal(operation="report", task_id="<id>", status="done" | "needs_input" | "failed", summary="..." | question="...")` (never `control`).
 - **Control & inspect**: Origin/human uses `flock_goal(operation="get", ...)` and `flock_goal(operation="control", goal_id=..., action="approve" | "answer" | "retry" | "pause" | "resume" | "cancel", ...)`.

@@ -673,6 +673,11 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
           type: 'boolean',
           description: 'Force full index rebuild when operation="index".',
         },
+        node: {
+          type: 'string',
+          description:
+            'Optional federation node filter: "local" (default), "all" (merge local + online remote nodes), or a remote hub ID / peer prefix (e.g. "win").',
+        },
       },
       additionalProperties: false,
     },
@@ -703,6 +708,7 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
         'depth',
         'max_snippet_chars',
         'force',
+        'node',
       ] as const) {
         if (args[key] !== undefined) {
           payload[key] = args[key]
@@ -895,7 +901,8 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
         parent_task_id: { type: 'string', description: 'Optional parent task ID when creating a nested child goal (auto-resolves parent_goal_id and guards against lock deadlocks).' },
         tasks: {
           type: 'array',
-          description: 'Inline DAG tasks array (for create).',
+          description:
+            'Inline DAG tasks array (for create). Each item accepts key, title, instruction, assignee_peer, and optional blocked_by, lock_key, verify_cmd, and per-task workspace_path (recommended for cross-machine remote peers).',
           items: { type: 'object', additionalProperties: true },
         },
         goal_id: { type: 'string', description: 'Goal ID (for get or control).' },

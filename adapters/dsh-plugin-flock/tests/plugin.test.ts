@@ -2806,3 +2806,57 @@ test('list_sessions stays busy during api-session/status running and transient f
     await server.close()
   }
 })
+
+test('flock_sessiongraph forwards node filter and flock_goal forwards task workspace_path', async () => {
+  const captured: Array<{ url: string; body: Record<string, unknown> }> = []
+  const fakeFetch: typeof fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input.toString()
+    const body =
+      typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : {}
+    captured.push({ url, body })
+    return new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    })
+  }
+  const defs = createFlockToolDefinitions({
+    httpUrl: 'http://127.0.0.1:47200',
+    peerId: 'dsh',
+    authToken: 'test-token',
+    fetchImpl: fakeFetch,
+  })
+  const sg = defs.find((d) => d.name === 'flock_sessiongraph')!
+  const goal = defs.find((d) => d.name === 'flock_goal')!
+  assert.ok('node' in (sg.parameters as { properties: Record<string, unknown> }).properties)
+
+  await sg.execute(
+    { operation: 'search', query: 'federation', node: 'all' },
+    { agent: {} } as never,
+  )
+  await goal.execute(
+    {
+      operation: 'create',
+      title: 'Cross machine test',
+      description: 'Run on win',
+      workspace_path: '/Users/demo/repo',
+      tasks: [
+        {
+          key: 't1',
+          title: 'Win task',
+          instruction: 'Inspect repo',
+          assignee_peer: 'win:claude',
+          workspace_path: 'C:\\repo',
+        },
+      ],
+    },
+    { agent: {} } as never,
+  )
+
+  assert.equal(captured[0].url, 'http://127.0.0.1:47200/api/v1/sessiongraph/query')
+  assert.equal(captured[0].body.node, 'all')
+  assert.equal(captured[1].url, 'http://127.0.0.1:47200/api/v1/goals')
+  assert.equal(
+    ((captured[1].body.tasks as Array<Record<string, unknown>>)[0] ?? {}).workspace_path,
+    'C:\\repo',
+  )
+})
