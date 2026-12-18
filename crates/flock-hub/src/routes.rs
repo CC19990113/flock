@@ -22,7 +22,8 @@ use flock_core::{
     DaemonLogsResponse, DeliveryRecord, DeliveryStatus, DoctorReport, FlockError,
     GoalControlRequest, GoalDetail, GoalEventsPage, GoalStatus, GoalTaskReportRequest,
     HarnessActionRequest, HarnessDetection, HealthResponse, MessageSearchHit,
-    MessageWorkRecordResponse, PeerProfile, PeerStatusSummary, Room, RoomDeletedPayload, RunState,
+    MessageWorkRecordResponse, PeerEndpoint, PeerProfile, PeerStatusSummary, Room, RoomDeletedPayload,
+    RunState,
     SendMessageRequest, SendMessageResponse, SessionFilter, SessionGraphSetupResponse,
     SessionGraphSourceDiscovery, SessionGraphSyncRequest, StatusResponse, UpdateRoomRequest,
     WorkRecordStep, WorkStepKind, WsUiEvent,
@@ -442,6 +443,40 @@ pub async fn compute_message_work_record(
         });
     }
 
+    let remote_hub_meta = if let Some(peer) = state.store.resolve_peer(&msg.from_peer)? {
+        if let PeerEndpoint::Remote {
+            remote_hub_id: Some(ref hid),
+            remote_harness_kind,
+            ..
+        } = peer.endpoint
+        {
+            Some((
+                hid.clone(),
+                remote_harness_kind
+                    .and_then(sessiongraph_source_for_harness)
+                    .map(str::to_string),
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some((hub_id, remote_source)) = remote_hub_meta {
+        return state
+            .federation
+            .fetch_remote_work_record(
+                state,
+                &hub_id,
+                remote_source,
+                &session_id,
+                Some(msg.created_at),
+                Some(msg.content),
+            )
+            .await;
+    }
+
     let source = if let Some(peer) = state.store.resolve_peer(&msg.from_peer)? {
         sessiongraph_source_for_harness(peer.harness_kind).map(str::to_string)
     } else {
@@ -455,12 +490,29 @@ pub async fn compute_message_work_record(
         }
     };
 
+    compute_work_record_for_session(
+        state,
+        source,
+        session_id,
+        Some(msg.created_at),
+        Some(msg.content),
+    )
+    .await
+}
+
+pub async fn compute_work_record_for_session(
+    state: &HubState,
+    source: Option<String>,
+    session_id: String,
+    target_time_ms: Option<i64>,
+    message_content: Option<String>,
+) -> flock_core::Result<MessageWorkRecordResponse> {
     let sg = Arc::clone(&state.sessiongraph);
     let req = WorkRecordRequest {
         source,
         session_id,
-        target_time_ms: Some(msg.created_at),
-        message_content: Some(msg.content),
+        target_time_ms,
+        message_content,
         max_steps: Some(100),
     };
 

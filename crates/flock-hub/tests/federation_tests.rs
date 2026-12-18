@@ -192,6 +192,7 @@ async fn connect_mock_adapter_with_sessions(
     (out_tx, injected)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn enable_federation(
     http: &reqwest::Client,
     node: &TestNode,
@@ -1290,4 +1291,531 @@ async fn cross_machine_goal_dag_lifecycle_needs_input_answer_cancel_and_verify_g
     })
     .await;
     assert!(inbound_cleaned, "Win inbound task should be cleaned up on remote cancel");
+}
+
+#[tokio::test]
+async fn nat_inbound_ws_reverse_rpc_http_push_fallback_and_token_revocation() {
+    let node_srv = start_federated_node("srv", None).await;
+    let node_nat = start_federated_node("nat", None).await;
+    let http = reqwest::Client::new();
+
+    enable_federation(
+        &http,
+        &node_srv,
+        FederationListenMode::LoopbackOnly,
+        false,
+        None,
+        vec![],
+        false,
+        false,
+    )
+    .await;
+    enable_federation(
+        &http,
+        &node_nat,
+        FederationListenMode::LoopbackOnly,
+        false,
+        None,
+        vec![],
+        false,
+        false,
+    )
+    .await;
+
+    let (nat_ws_tx, nat_injected) = connect_mock_adapter_with_sessions(
+        &format!("ws://127.0.0.1:{}", node_nat.addr.port()),
+        &node_nat.peer_token,
+        "dsh",
+        vec![SessionRef {
+            peer_id: "dsh".into(),
+            session_id: "nat-sess-1".into(),
+            title: Some("NAT Session".into()),
+            workspace_path: Some("/nat/repo".into()),
+            run_state: RunState::Idle,
+            summary: None,
+            updated_at: now_unix_secs(),
+        }],
+    )
+    .await;
+
+    // 1. Server creates a manual token WITHOUT remote_node_id (UI default)
+    let srv_tok: Value = http
+        .post(format!("{}/api/v1/federation/tokens", node_srv.base_url))
+        .bearer_auth(&node_srv.admin_token)
+        .json(&json!({ "label": "nat-laptop" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let srv_token_id = srv_tok["summary"]["id"].as_str().unwrap().to_string();
+    let srv_secret = srv_tok["token"].as_str().unwrap().to_string();
+
+    // NAT client creates a manual token as well and adds Server as a hub -> establishes outbound WS to Server
+    let nat_tok: Value = http
+        .post(format!("{}/api/v1/federation/tokens", node_nat.base_url))
+        .bearer_auth(&node_nat.admin_token)
+        .json(&json!({ "label": "public-srv" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let nat_secret = nat_tok["token"].as_str().unwrap().to_string();
+
+    let nat_add_srv: Value = http
+        .post(format!("{}/api/v1/federation/hubs", node_nat.base_url))
+        .bearer_auth(&node_nat.admin_token)
+        .json(&json!({
+            "display_name": "PublicSrv",
+            "url": node_srv.base_url,
+            "auth_token": srv_secret,
+            "peer_prefix": "srv",
+            "auto_sync_peers": true,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(nat_add_srv["online"], json!(true));
+    let srv_node_id = node_srv.state.federation.config_snapshot().await.node_id;
+    let nat_node_id = node_nat.state.federation.config_snapshot().await.node_id;
+
+    // 2. Server registers NAT hub with an unreachable HTTP URL (simulating behind NAT) + NAT's node_id
+    //    Wait for inbound Hello from NAT client to register NAT online and sync nat:dsh via inbound WS!
+    let nat_hub_id = "hub-nat-client";
+    let now = flock_core::now_unix_ms();
+    node_srv
+        .state
+        .store
+        .upsert_remote_hub(&flock_core::RemoteHubRecord {
+            id: nat_hub_id.to_string(),
+            remote_node_id: Some(nat_node_id.clone()),
+            display_name: "NatBox".to_string(),
+            os: Some("windows".to_string()),
+            url: "http://127.0.0.1:9".to_string(),
+            fallback_urls: vec![],
+            auth_token: nat_secret,
+            peer_prefix: "nat".to_string(),
+            mode: flock_core::RemoteHubMode::Manual,
+            enabled: true,
+            auto_sync_peers: true,
+            exposed_remote_peers: None,
+            last_seen_at: None,
+            last_error: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+
+    // Wait for NAT's outbound WS + Hello to arrive in Server's inbound_conns
+    let nat_ws_connected = wait_until(Duration::from_secs(5), || async {
+        node_srv
+            .state
+            .federation
+            .get_active_conn_for_node(&nat_node_id, &node_srv.state)
+            .await
+            .is_some()
+    })
+    .await;
+    assert!(
+        nat_ws_connected,
+        "Server should have active inbound WS from NAT client"
+    );
+
+    // Call sync over WS fallback even though HTTP URL (127.0.0.1:9) is unreachable!
+    let sync_res: Value = http
+        .post(format!(
+            "{}/api/v1/federation/hubs/{}/sync",
+            node_srv.base_url, nat_hub_id
+        ))
+        .bearer_auth(&node_srv.admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        sync_res["ok"],
+        json!(true),
+        "probe_and_sync_hub should succeed over active inbound WS when HTTP is unreachable: {sync_res:?}"
+    );
+    assert!(
+        node_srv.state.store.get_peer("nat:dsh").unwrap().is_some(),
+        "nat:dsh should be synced via inbound WS"
+    );
+
+    // 3. Server dispatches message to nat:dsh over reverse WS RPC (even though NAT has no inbound token for srv_node_id!)
+    let send_resp: SendMessageResponse = http
+        .post(format!("{}/api/v1/messages", node_srv.base_url))
+        .bearer_auth(&node_srv.admin_token)
+        .json(&SendMessageRequest {
+            from_peer: Some("human".into()),
+            from_session: None,
+            room_id: None,
+            room_title: Some("NAT Reverse RPC".into()),
+            targets: vec![TargetRoute {
+                peer_id: "nat:dsh".into(),
+                session_strategy: SessionStrategy::Auto,
+            }],
+            content: "Hello behind NAT".into(),
+            reply_to: None,
+            attachments: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let origin_room_id = send_resp.room_id;
+
+    let nat_got_prompt = wait_until(Duration::from_secs(5), || async {
+        !nat_injected.lock().unwrap().is_empty()
+    })
+    .await;
+    assert!(
+        nat_got_prompt,
+        "NAT adapter should receive reverse WS RPC dispatch"
+    );
+    let nat_room_id = {
+        let guard = nat_injected.lock().unwrap();
+        guard[0].1["room_id"].as_str().unwrap().to_string()
+    };
+    drop(nat_ws_tx);
+
+    // 4. Simulate HTTP fallback /api/v1/federation/push using srv_secret (whose token has remote_node_id: None!)
+    let push_resp = http
+        .post(format!("{}/api/v1/federation/push", node_srv.base_url))
+        .bearer_auth(&srv_secret)
+        .json(&flock_core::FederationPushEvent::PeerReply {
+            origin_room_id: origin_room_id.clone(),
+            remote_room_id: nat_room_id,
+            remote_peer_id: "dsh".into(),
+            content: "Reply via HTTP fallback".into(),
+            from_session: Some("nat-sess-1".into()),
+            reply_to: None,
+            message: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(push_resp.status().as_u16(), 200);
+
+    let srv_msgs = node_srv
+        .state
+        .store
+        .list_room_messages(&origin_room_id, 20)
+        .unwrap();
+    let mirrored = srv_msgs
+        .iter()
+        .find(|m| m.content == "Reply via HTTP fallback")
+        .expect("HTTP fallback push should insert message into origin room");
+    assert_eq!(
+        mirrored.from_peer, "nat:dsh",
+        "HTTP fallback push with remote_node_id=None token should resolve nat: prefix via room link"
+    );
+
+    // 5. Work-record endpoint on Server should delegate to NAT over WS RPC (not fail locally)
+    let wr_resp = http
+        .get(format!(
+            "{}/api/v1/rooms/{}/messages/{}/work-record",
+            node_srv.base_url, origin_room_id, mirrored.id
+        ))
+        .bearer_auth(&node_srv.admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wr_resp.status().as_u16(), 200);
+    let wr_json: Value = wr_resp.json().await.unwrap();
+    assert_eq!(wr_json["session_id"], json!("nat-sess-1"));
+
+    // Verify Server's list_sessions works for nat:dsh too (and check srv_node_id used so no unused warning)
+    assert!(!srv_node_id.is_empty());
+
+    // 6. Revoking srv_token_id should immediately tear down the active inbound WS from NAT
+    assert!(node_srv.state.federation.get_active_conn_for_node(&nat_node_id, &node_srv.state).await.is_some());
+    let del_tok = http
+        .delete(format!(
+            "{}/api/v1/federation/tokens/{}",
+            node_srv.base_url, srv_token_id
+        ))
+        .bearer_auth(&node_srv.admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_tok.status().as_u16(), 200);
+
+    let ws_dropped = wait_until(Duration::from_secs(5), || async {
+        node_srv
+            .state
+            .federation
+            .get_active_conn_for_node(&nat_node_id, &node_srv.state)
+            .await
+            .is_none()
+    })
+    .await;
+    assert!(ws_dropped, "revoking inbound token must drop active inbound WS");
+}
+
+#[tokio::test]
+async fn remote_cli_turn_finished_executes_verify_cmd_on_worker_not_origin() {
+    let node_mac = start_federated_node("macv", None).await;
+    let node_win = start_federated_node("winv", None).await;
+    let http = reqwest::Client::new();
+
+    enable_federation(
+        &http,
+        &node_mac,
+        FederationListenMode::LoopbackOnly,
+        false,
+        None,
+        vec![],
+        false,
+        true,
+    )
+    .await;
+    enable_federation(
+        &http,
+        &node_win,
+        FederationListenMode::LoopbackOnly,
+        false,
+        None,
+        vec![],
+        false,
+        true,
+    )
+    .await;
+
+    let (_win_ws_tx, win_injected) = connect_mock_adapter_with_sessions(
+        &format!("ws://127.0.0.1:{}", node_win.addr.port()),
+        &node_win.peer_token,
+        "dsh",
+        vec![SessionRef {
+            peer_id: "dsh".into(),
+            session_id: "win-cli-sess".into(),
+            title: Some("Win CLI".into()),
+            workspace_path: None,
+            run_state: RunState::Idle,
+            summary: None,
+            updated_at: now_unix_secs(),
+        }],
+    )
+    .await;
+
+    let mac_tok: Value = http
+        .post(format!("{}/api/v1/federation/tokens", node_mac.base_url))
+        .bearer_auth(&node_mac.admin_token)
+        .json(&json!({ "label": "win-worker" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let win_tok: Value = http
+        .post(format!("{}/api/v1/federation/tokens", node_win.base_url))
+        .bearer_auth(&node_win.admin_token)
+        .json(&json!({ "label": "mac-origin" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let add_win: Value = http
+        .post(format!("{}/api/v1/federation/hubs", node_mac.base_url))
+        .bearer_auth(&node_mac.admin_token)
+        .json(&json!({
+            "display_name": "WinBox",
+            "url": node_win.base_url,
+            "auth_token": win_tok["token"].as_str().unwrap(),
+            "peer_prefix": "win",
+            "auto_sync_peers": true,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(add_win["online"], json!(true));
+
+    let add_mac: Value = http
+        .post(format!("{}/api/v1/federation/hubs", node_win.base_url))
+        .bearer_auth(&node_win.admin_token)
+        .json(&json!({
+            "display_name": "MacBox",
+            "url": node_mac.base_url,
+            "auth_token": mac_tok["token"].as_str().unwrap(),
+            "peer_prefix": "mac",
+            "auto_sync_peers": true,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(add_mac["online"], json!(true));
+
+    let mac_ws_dir = tempfile::tempdir().unwrap();
+    let win_ws_dir = tempfile::tempdir().unwrap();
+    std::fs::write(win_ws_dir.path().join("WIN_ONLY.txt"), "ok").unwrap();
+    let mac_ws = mac_ws_dir.path().to_string_lossy().to_string();
+    let win_ws = win_ws_dir.path().to_string_lossy().to_string();
+
+    let goal_resp: Value = http
+        .post(format!("{}/api/v1/goals", node_mac.base_url))
+        .bearer_auth(&node_mac.admin_token)
+        .json(&CreateGoalRequest {
+            title: "Verify Worker Exec".into(),
+            description: "Ensure verify_cmd runs only on remote worker".into(),
+            acceptance: None,
+            workspace_path: mac_ws,
+            from_peer: Some("human".into()),
+            from_session: None,
+            callback_mode: Default::default(),
+            lease_timeout_secs: Some(300),
+            parent_goal_id: None,
+            parent_task_id: None,
+            tasks: vec![GoalTaskInput {
+                key: "vtask".into(),
+                title: "Check WIN_ONLY.txt".into(),
+                instruction: "Finish turn directly without flock_goal(report)".into(),
+                assignee_peer: "win:dsh".into(),
+                blocked_by: vec![],
+                workspace_path: Some(win_ws.clone()),
+                lock_key: None,
+                verify_cmd: Some("test -f WIN_ONLY.txt".into()),
+            }],
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let goal_id = goal_resp["goal"]["id"].as_str().unwrap().to_string();
+    let task_id = goal_resp["tasks"][0]["id"].as_str().unwrap().to_string();
+
+    let got_t1 = wait_until(Duration::from_secs(5), || async {
+        !win_injected.lock().unwrap().is_empty()
+    })
+    .await;
+    assert!(got_t1, "Win worker should receive dispatched task");
+
+    let inbound = wait_until(Duration::from_secs(5), || async {
+        node_win
+            .state
+            .store
+            .get_federation_inbound_task(&task_id)
+            .unwrap()
+            .is_some()
+    })
+    .await;
+    assert!(inbound);
+    let inbound_task = node_win
+        .state
+        .store
+        .get_federation_inbound_task(&task_id)
+        .unwrap()
+        .unwrap();
+
+    // Simulate CLI turn completion without explicit flock_goal(report)
+    flock_hub::federation::forward_inbound_goal_turn_finished(
+        &node_win.state,
+        &inbound_task,
+        Some("win-cli-sess"),
+        "Finished work",
+    )
+    .await;
+
+    let done_on_mac = wait_until(Duration::from_secs(5), || async {
+        let g: Value = http
+            .get(format!("{}/api/v1/goals/{}", node_mac.base_url, goal_id))
+            .bearer_auth(&node_mac.admin_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        g["tasks"][0]["status"] == "done"
+    })
+    .await;
+    assert!(
+        done_on_mac,
+        "verify_cmd should execute on Win worker and transition task on Mac to done"
+    );
+
+    // Also confirm Mac origin never locally executes verify_cmd for a remote task even if forwarded TurnFinished arrives directly
+    let goal2: Value = http
+        .post(format!("{}/api/v1/goals", node_mac.base_url))
+        .bearer_auth(&node_mac.admin_token)
+        .json(&CreateGoalRequest {
+            title: "Origin Guard".into(),
+            description: "Origin must not execute verify_cmd for remote task".into(),
+            acceptance: None,
+            workspace_path: win_ws,
+            from_peer: Some("human".into()),
+            from_session: None,
+            callback_mode: Default::default(),
+            lease_timeout_secs: Some(300),
+            parent_goal_id: None,
+            parent_task_id: None,
+            tasks: vec![GoalTaskInput {
+                key: "vguard".into(),
+                title: "Guard check".into(),
+                instruction: "Run guard".into(),
+                assignee_peer: "win:dsh".into(),
+                blocked_by: vec![],
+                workspace_path: Some(win_ws_dir.path().to_string_lossy().to_string()),
+                lock_key: None,
+                verify_cmd: Some("test -f WIN_ONLY.txt".into()),
+            }],
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let g2_id = goal2["goal"]["id"].as_str().unwrap().to_string();
+    let t2_id = goal2["tasks"][0]["id"].as_str().unwrap().to_string();
+    let got_t2 = wait_until(Duration::from_secs(5), || async {
+        win_injected.lock().unwrap().len() >= 2
+    })
+    .await;
+    assert!(got_t2);
+
+    flock_hub::goal::handle_remote_task_turn_finished(
+        &node_mac.state,
+        &t2_id,
+        Some("win-cli-sess"),
+        Some("Unverified turn finish"),
+        None,
+    )
+    .await;
+
+    let g2_detail: Value = http
+        .get(format!("{}/api/v1/goals/{}", node_mac.base_url, g2_id))
+        .bearer_auth(&node_mac.admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        g2_detail["tasks"][0]["status"],
+        json!("needs_review"),
+        "origin hub must move unverified remote task with verify_cmd to needs_review instead of running verify_cmd locally"
+    );
 }

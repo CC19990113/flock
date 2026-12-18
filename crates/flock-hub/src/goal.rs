@@ -1416,7 +1416,49 @@ pub async fn handle_task_turn_finished(
     let snippet = (!trailing_trimmed.is_empty())
         .then(|| truncate_utf8_tail(trailing_trimmed, MAX_VERIFY_OUTPUT_BYTES));
 
+    let is_remote_assignee = state
+        .store
+        .resolve_peer(&task.assignee_peer)
+        .ok()
+        .flatten()
+        .is_some_and(|p| matches!(p.endpoint, PeerEndpoint::Remote { .. }));
+
     if let Some(ref cmd) = task.verify_cmd {
+        if is_remote_assignee {
+            let summary_text = snippet.unwrap_or_else(|| {
+                format!(
+                    "Remote worker finished turn without calling flock_goal(report); verify_cmd `{cmd}` was not auto-verified."
+                )
+            });
+            if let Ok(Some((detail, updated_task, _))) = state.store.transition_task_and_release_lock(
+                &task.id,
+                &[GoalTaskStatus::Running],
+                GoalTaskStatus::NeedsReview,
+                Some(summary_text),
+                None,
+                None,
+                false,
+                "needs_review",
+                &format!(
+                    "Remote task [{}] turn ended without report; awaiting review",
+                    task.key
+                ),
+                now_unix_ms(),
+            ) {
+                emit_goal_attention(
+                    state,
+                    &detail,
+                    Some(&updated_task),
+                    "needs_review",
+                    &format!(
+                        "Remote task [{}] \"{}\" finished turn without flock_goal(report); review before approving.",
+                        updated_task.key, updated_task.title
+                    ),
+                )
+                .await;
+            }
+            return;
+        }
         let verify_ws = task
             .workspace_path
             .as_deref()

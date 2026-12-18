@@ -154,6 +154,7 @@ impl Drop for PendingRpcGuard {
 
 pub struct FederationLinkConn {
     pub conn_id: Uuid,
+    pub token_id: Option<String>,
     pub tx: mpsc::Sender<FederationFrame>,
     pub pending_rpcs: Arc<StdMutex<HashMap<String, oneshot::Sender<Result<Value>>>>>,
     pub disconnected: Arc<AtomicBool>,
@@ -165,11 +166,15 @@ pub struct FederationLinkConn {
 }
 
 impl FederationLinkConn {
-    fn new(connected_url: Option<String>) -> (Self, mpsc::Receiver<FederationFrame>) {
+    fn new(
+        connected_url: Option<String>,
+        token_id: Option<String>,
+    ) -> (Self, mpsc::Receiver<FederationFrame>) {
         let (tx, rx) = mpsc::channel(256);
         (
             Self {
                 conn_id: Uuid::new_v4(),
+                token_id,
                 tx,
                 pending_rpcs: Arc::new(StdMutex::new(HashMap::new())),
                 disconnected: Arc::new(AtomicBool::new(false)),
@@ -393,60 +398,96 @@ impl FederationManager {
         &self,
         patch: UpdateFederationConfigRequest,
     ) -> Result<FederationConfigView> {
-        let mut cfg = self.config.write().await;
-        if let Some(name) = patch.display_name {
-            let trimmed = name.trim();
-            if trimmed.is_empty() {
-                return Err(FlockError::InvalidRequest(
-                    "display_name cannot be empty".to_string(),
-                ));
+        let (view, was_enabled, now_enabled) = {
+            let mut cfg = self.config.write().await;
+            let was_enabled = cfg.enabled;
+            if let Some(name) = patch.display_name {
+                let trimmed = name.trim();
+                if trimmed.is_empty() {
+                    return Err(FlockError::InvalidRequest(
+                        "display_name cannot be empty".to_string(),
+                    ));
+                }
+                cfg.display_name = trimmed.to_string();
             }
-            cfg.display_name = trimmed.to_string();
-        }
-        if let Some(enabled) = patch.enabled {
-            cfg.enabled = enabled;
-        }
-        if let Some(mode) = patch.listen_mode {
-            cfg.listen_mode = mode;
-        }
-        if let Some(disc) = patch.discoverable {
-            cfg.discoverable = disc;
-        }
-        if let Some(allow_pair) = patch.allow_lan_pairing {
-            cfg.allow_lan_pairing = allow_pair;
-        }
-        if let Some(ext_opt) = patch.external_url {
-            match ext_opt {
-                None => cfg.external_url = None,
-                Some(raw) => {
-                    let trimmed = raw.trim();
-                    if trimmed.is_empty() {
-                        cfg.external_url = None;
-                    } else if !is_valid_federation_url(trimmed) {
-                        return Err(FlockError::InvalidRequest(format!(
-                            "invalid external_url '{trimmed}'; expected http:// or https://"
-                        )));
-                    } else {
-                        cfg.external_url = Some(normalize_federation_url(trimmed));
+            if let Some(enabled) = patch.enabled {
+                cfg.enabled = enabled;
+            }
+            if let Some(mode) = patch.listen_mode {
+                cfg.listen_mode = mode;
+            }
+            if let Some(disc) = patch.discoverable {
+                cfg.discoverable = disc;
+            }
+            if let Some(allow_pair) = patch.allow_lan_pairing {
+                cfg.allow_lan_pairing = allow_pair;
+            }
+            if let Some(ext_opt) = patch.external_url {
+                match ext_opt {
+                    None => cfg.external_url = None,
+                    Some(raw) => {
+                        let trimmed = raw.trim();
+                        if trimmed.is_empty() {
+                            cfg.external_url = None;
+                        } else if !is_valid_federation_url(trimmed) {
+                            return Err(FlockError::InvalidRequest(format!(
+                                "invalid external_url '{trimmed}'; expected http:// or https://"
+                            )));
+                        } else {
+                            cfg.external_url = Some(normalize_federation_url(trimmed));
+                        }
                     }
                 }
             }
-        }
-        if let Some(hosts) = patch.allowed_hosts {
-            cfg.allowed_hosts = hosts
-                .into_iter()
-                .map(|h| h.trim().to_ascii_lowercase())
-                .filter(|h| !h.is_empty())
+            if let Some(hosts) = patch.allowed_hosts {
+                cfg.allowed_hosts = hosts
+                    .into_iter()
+                    .map(|h| h.trim().to_ascii_lowercase())
+                    .filter(|h| !h.is_empty())
+                    .collect();
+            }
+            if let Some(any_tunnel) = patch.allow_any_tunnel_host {
+                cfg.allow_any_tunnel_host = any_tunnel;
+            }
+            if let Some(allow_verify) = patch.allow_remote_verify_cmd {
+                cfg.allow_remote_verify_cmd = allow_verify;
+            }
+            save_federation_config(&self.config_path, &cfg)?;
+            (FederationConfigView::from(&*cfg), was_enabled, cfg.enabled)
+        };
+
+        if was_enabled && !now_enabled {
+            let out_drained: Vec<_> = self
+                .outbound_conns
+                .write()
+                .await
+                .drain()
+                .map(|(_, c)| c)
                 .collect();
+            for c in out_drained {
+                c.fail_all_pending();
+                c.close_notify.notify_one();
+            }
+            let in_drained: Vec<_> = self
+                .inbound_conns
+                .write()
+                .await
+                .drain()
+                .map(|(_, c)| c)
+                .collect();
+            for c in in_drained {
+                c.fail_all_pending();
+                c.close_notify.notify_one();
+            }
+            for entry in self.hub_runtime.write().await.values_mut() {
+                entry.online = false;
+            }
+            self.notify_supervisor();
+        } else if !was_enabled && now_enabled {
+            self.notify_supervisor();
         }
-        if let Some(any_tunnel) = patch.allow_any_tunnel_host {
-            cfg.allow_any_tunnel_host = any_tunnel;
-        }
-        if let Some(allow_verify) = patch.allow_remote_verify_cmd {
-            cfg.allow_remote_verify_cmd = allow_verify;
-        }
-        save_federation_config(&self.config_path, &cfg)?;
-        Ok(FederationConfigView::from(&*cfg))
+
+        Ok(view)
     }
 
     pub async fn create_inbound_token(
@@ -488,8 +529,10 @@ impl FederationManager {
     ) -> Result<()> {
         let mut cfg = self.config.write().await;
         if let Some(ref node_id) = remote_node_id {
-            cfg.inbound_tokens
-                .retain(|t| t.remote_node_id.as_deref() != Some(node_id.as_str()) || !t.label.starts_with("Paired:"));
+            cfg.inbound_tokens.retain(|t| {
+                t.remote_node_id.as_deref() != Some(node_id.as_str())
+                    || (!t.label.starts_with("Paired:") && !t.label.starts_with("Pending Pair:"))
+            });
         }
         cfg.inbound_tokens.push(FederationInboundToken {
             id: format!("ftok-{}", Uuid::new_v4().simple()),
@@ -502,13 +545,87 @@ impl FederationManager {
         save_federation_config(&self.config_path, &cfg)
     }
 
+    pub async fn remove_pending_pair_token(&self, token: &str) {
+        let removed_ids: Vec<String> = {
+            let mut cfg = self.config.write().await;
+            let mut ids = Vec::new();
+            cfg.inbound_tokens.retain(|t| {
+                if t.token == token && t.label.starts_with("Pending Pair:") {
+                    ids.push(t.id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            if !ids.is_empty() {
+                let _ = save_federation_config(&self.config_path, &cfg);
+            }
+            ids
+        };
+        if !removed_ids.is_empty() {
+            let mut inbound = self.inbound_conns.write().await;
+            let keys: Vec<String> = inbound
+                .iter()
+                .filter(|(_, c)| {
+                    c.token_id
+                        .as_deref()
+                        .is_some_and(|tid| removed_ids.iter().any(|r| r == tid))
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in keys {
+                if let Some(conn) = inbound.remove(&k) {
+                    conn.fail_all_pending();
+                    conn.close_notify.notify_one();
+                }
+            }
+        }
+    }
+
     pub async fn revoke_inbound_token(&self, token_id: &str) -> Result<bool> {
-        let mut cfg = self.config.write().await;
-        let before = cfg.inbound_tokens.len();
-        cfg.inbound_tokens.retain(|t| t.id != token_id);
-        let removed = cfg.inbound_tokens.len() < before;
+        let removed = {
+            let mut cfg = self.config.write().await;
+            let before = cfg.inbound_tokens.len();
+            cfg.inbound_tokens.retain(|t| t.id != token_id);
+            let removed = cfg.inbound_tokens.len() < before;
+            if removed {
+                save_federation_config(&self.config_path, &cfg)?;
+            }
+            removed
+        };
         if removed {
-            save_federation_config(&self.config_path, &cfg)?;
+            let mut dropped_nodes = Vec::new();
+            {
+                let mut inbound = self.inbound_conns.write().await;
+                let keys: Vec<String> = inbound
+                    .iter()
+                    .filter(|(_, c)| c.token_id.as_deref() == Some(token_id))
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for k in keys {
+                    if let Some(conn) = inbound.remove(&k) {
+                        conn.fail_all_pending();
+                        conn.close_notify.notify_one();
+                        dropped_nodes.push(k);
+                    }
+                }
+            }
+            if !dropped_nodes.is_empty() {
+                let out_conns = self.outbound_conns.read().await;
+                let mut rt = self.hub_runtime.write().await;
+                for (hub_id, entry) in rt.iter_mut() {
+                    if entry
+                        .remote_node_id
+                        .as_deref()
+                        .is_some_and(|nid| dropped_nodes.iter().any(|d| d == nid))
+                        && !out_conns
+                            .get(hub_id)
+                            .is_some_and(|c| !c.disconnected.load(Ordering::Acquire))
+                    {
+                        entry.online = false;
+                    }
+                }
+            }
         }
         Ok(removed)
     }
@@ -635,9 +752,19 @@ impl FederationManager {
         {
             let rt_map = self.hub_runtime.read().await;
             let out_conns = self.outbound_conns.read().await;
-            let ws_online = out_conns
+            let in_conns = self.inbound_conns.read().await;
+            let out_ws = out_conns
                 .get(hub_id)
                 .is_some_and(|c| !c.disconnected.load(Ordering::Acquire));
+            let in_ws = rt_map
+                .get(hub_id)
+                .and_then(|r| r.remote_node_id.as_deref())
+                .is_some_and(|nid| {
+                    in_conns
+                        .get(nid)
+                        .is_some_and(|c| !c.disconnected.load(Ordering::Acquire))
+                });
+            let ws_online = out_ws || in_ws;
             let Some(rt) = rt_map.get(hub_id) else {
                 return ws_online;
             };
@@ -674,9 +801,19 @@ impl FederationManager {
         {
             let rt_map = self.hub_runtime.read().await;
             let out_conns = self.outbound_conns.read().await;
-            let ws_online = out_conns
+            let in_conns = self.inbound_conns.read().await;
+            let out_ws = out_conns
                 .get(hub_id)
                 .is_some_and(|c| !c.disconnected.load(Ordering::Acquire));
+            let in_ws = rt_map
+                .get(hub_id)
+                .and_then(|r| r.remote_node_id.as_deref())
+                .is_some_and(|nid| {
+                    in_conns
+                        .get(nid)
+                        .is_some_and(|c| !c.disconnected.load(Ordering::Acquire))
+                });
+            let ws_online = out_ws || in_ws;
             if let Some(rt) = rt_map.get(hub_id) {
                 let target_rpid = remote_peer_id
                     .as_deref()
@@ -886,7 +1023,7 @@ impl FederationManager {
             return Err(FlockError::NotFound(format!("unknown remote hub '{hub_id}'")));
         };
         let started = Instant::now();
-        let (connected_url, info_val) = match self
+        let (connected_url, info_val, ws_peers_val) = match self
             .http_get_hub(
                 &state.http_client,
                 &hub,
@@ -895,31 +1032,44 @@ impl FederationManager {
             )
             .await
         {
-            Ok(res) => res,
-            Err(e) => {
-                let msg = e.to_string();
-                let _ = state.store.update_remote_hub_status(
-                    &hub.id,
-                    None,
-                    None,
-                    None,
-                    Some(&msg),
-                );
+            Ok((u, v)) => (u, v, None),
+            Err(http_err) => {
+                if let Some(conn) = self.get_active_conn_for_hub(&hub).await
+                    && let Ok(info_val) = conn.send_rpc("info", json!({}), Duration::from_secs(6)).await
+                    && let Ok(peers_val) = conn
+                        .send_rpc("get_peers", json!({}), Duration::from_secs(6))
+                        .await
                 {
-                    let mut rt = self.hub_runtime.write().await;
-                    let entry = rt.entry(hub.id.clone()).or_default();
-                    entry.online = false;
-                    entry.last_error = Some(msg.clone());
+                    let conn_url = conn
+                        .connected_url
+                        .clone()
+                        .unwrap_or_else(|| "ws://inbound".to_string());
+                    (conn_url, info_val, Some(peers_val))
+                } else {
+                    let msg = http_err.to_string();
+                    let _ = state.store.update_remote_hub_status(
+                        &hub.id,
+                        None,
+                        None,
+                        None,
+                        Some(&msg),
+                    );
+                    {
+                        let mut rt = self.hub_runtime.write().await;
+                        let entry = rt.entry(hub.id.clone()).or_default();
+                        entry.online = false;
+                        entry.last_error = Some(msg.clone());
+                    }
+                    state.broadcast_ui(WsUiEvent::FederationUpdated);
+                    return Ok(FederationTestResult {
+                        ok: false,
+                        connected_url: None,
+                        latency_ms: None,
+                        node_info: None,
+                        remote_peers: Vec::new(),
+                        error: Some(msg),
+                    });
                 }
-                state.broadcast_ui(WsUiEvent::FederationUpdated);
-                return Ok(FederationTestResult {
-                    ok: false,
-                    connected_url: None,
-                    latency_ms: None,
-                    node_info: None,
-                    remote_peers: Vec::new(),
-                    error: Some(msg),
-                });
             }
         };
 
@@ -928,14 +1078,19 @@ impl FederationManager {
             FlockError::Internal(format!("invalid node info payload from remote hub: {e}"))
         })?;
 
-        let (_, peers_val) = self
-            .http_get_hub(
-                &state.http_client,
-                &hub,
-                "/api/v1/federation/peers",
-                Duration::from_secs(6),
-            )
-            .await?;
+        let peers_val = match ws_peers_val {
+            Some(v) => v,
+            None => {
+                self.http_get_hub(
+                    &state.http_client,
+                    &hub,
+                    "/api/v1/federation/peers",
+                    Duration::from_secs(6),
+                )
+                .await?
+                .1
+            }
+        };
         let remote_peers: Vec<RemotePeerDescriptor> = peers_val
             .get("peers")
             .cloned()
@@ -1275,10 +1430,19 @@ impl FederationManager {
 
         let cfg = self.config.read().await.clone();
         let callback_token = generate_federation_token();
+        let live_bind = self.live_bind_addr().await;
+        let bind_is_loopback =
+            live_bind.starts_with("127.0.0.1:") || live_bind.starts_with("[::1]:");
         let from_url = cfg
             .external_url
             .clone()
-            .or_else(|| self.lan_urls().into_iter().next())
+            .or_else(|| {
+                if !bind_is_loopback {
+                    self.lan_urls().into_iter().next()
+                } else {
+                    None
+                }
+            })
             .unwrap_or_default();
 
         let payload = PairRequestPayload {
@@ -1308,6 +1472,16 @@ impl FederationManager {
         let ack: PairRequestAck = resp.json().await.map_err(|e| {
             FlockError::Internal(format!("invalid pair ack from {target_url}: {e}"))
         })?;
+
+        // Pre-authorize callback_token immediately so target's instant post-approval WS dial does not 401
+        // before the 1.5s poll detects Approved; removed automatically if Rejected or Expired.
+        let _ = self
+            .add_paired_inbound_token(
+                format!("Pending Pair: {}", ack.target_name),
+                callback_token.clone(),
+                Some(ack.target_node_id.clone()),
+            )
+            .await;
 
         let tracker = OutboundPairTracker {
             request_id: ack.request_id.clone(),
@@ -1612,6 +1786,75 @@ impl FederationManager {
             s.peer_id = peer.id.clone();
         }
         Ok(sessions)
+    }
+
+    pub async fn fetch_remote_work_record(
+        &self,
+        state: &HubState,
+        hub_id: &str,
+        source: Option<String>,
+        session_id: &str,
+        target_time_ms: Option<i64>,
+        message_content: Option<String>,
+    ) -> Result<MessageWorkRecordResponse> {
+        let Some(hub) = state.store.get_remote_hub(hub_id)? else {
+            return Ok(MessageWorkRecordResponse {
+                available: false,
+                source,
+                session_id: Some(session_id.to_string()),
+                turn: None,
+                steps: Vec::new(),
+                note: Some(format!("Remote hub '{hub_id}' not found")),
+            });
+        };
+        if !hub.enabled {
+            return Ok(MessageWorkRecordResponse {
+                available: false,
+                source,
+                session_id: Some(session_id.to_string()),
+                turn: None,
+                steps: Vec::new(),
+                note: Some(format!("Remote hub '{}' is disabled", hub.display_name)),
+            });
+        }
+
+        let rpc_payload = json!({
+            "source": source,
+            "session_id": session_id,
+            "target_time_ms": target_time_ms,
+            "message_content": message_content,
+        });
+        if let Some(conn) = self.get_active_conn_for_hub(&hub).await
+            && let Ok(val) = conn
+                .send_rpc("get_work_record", rpc_payload, Duration::from_secs(6))
+                .await
+            && let Ok(parsed) = serde_json::from_value::<MessageWorkRecordResponse>(val)
+        {
+            return Ok(parsed);
+        }
+
+        let mut query_pairs = Vec::new();
+        query_pairs.push(("session_id", session_id.to_string()));
+        if let Some(ref src) = source {
+            query_pairs.push(("source", src.clone()));
+        }
+        if let Some(ts) = target_time_ms {
+            query_pairs.push(("target_time_ms", ts.to_string()));
+        }
+        if let Some(ref mc) = message_content {
+            query_pairs.push(("message_content", mc.clone()));
+        }
+        let encoded_query = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(query_pairs)
+            .finish();
+        let path = format!("/api/v1/federation/work-record?{encoded_query}");
+        let (_, val) = self
+            .http_get_hub(&state.http_client, &hub, &path, Duration::from_secs(6))
+            .await?;
+        let parsed: MessageWorkRecordResponse = serde_json::from_value(val).map_err(|e| {
+            FlockError::Internal(format!("invalid remote work_record JSON: {e}"))
+        })?;
+        Ok(parsed)
     }
 
     pub async fn dispatch_message_to_remote(
@@ -2017,11 +2260,13 @@ impl FederationManager {
                 return Ok(());
             }
         }
-        if let Ok(Some(hub)) = state
+        let hub_opt = state
             .store
             .get_remote_hub_by_node_id(node_or_hub_id)
-            .or_else(|_| state.store.get_remote_hub(node_or_hub_id))
-        {
+            .ok()
+            .flatten()
+            .or_else(|| state.store.get_remote_hub(node_or_hub_id).ok().flatten());
+        if let Some(hub) = hub_opt {
             if hub.enabled {
                 let payload = serde_json::to_value(&event)?;
                 if self
@@ -2364,16 +2609,30 @@ impl FederationManager {
         let hubs = state.store.list_remote_hubs().unwrap_or_default();
         let rt_map = self.hub_runtime.read().await;
         let out_conns = self.outbound_conns.read().await;
+        let in_conns = self.inbound_conns.read().await;
         hubs.into_iter()
             .filter(|h| {
                 if !h.enabled {
                     return false;
                 }
-                let ws_ok = out_conns
+                let out_ws = out_conns
                     .get(&h.id)
                     .is_some_and(|c| !c.disconnected.load(Ordering::Acquire));
+                let in_ws = h
+                    .remote_node_id
+                    .as_deref()
+                    .or_else(|| {
+                        rt_map
+                            .get(&h.id)
+                            .and_then(|r| r.remote_node_id.as_deref())
+                    })
+                    .is_some_and(|nid| {
+                        in_conns
+                            .get(nid)
+                            .is_some_and(|c| !c.disconnected.load(Ordering::Acquire))
+                    });
                 let rt_ok = rt_map.get(&h.id).is_some_and(|r| r.online);
-                ws_ok || rt_ok
+                out_ws || in_ws || rt_ok
             })
             .collect()
     }
@@ -2607,6 +2866,10 @@ async fn poll_outbound_pairing(
         match poll.status {
             PairRequestStatus::Pending => continue,
             PairRequestStatus::Rejected | PairRequestStatus::Expired => {
+                state
+                    .federation
+                    .remove_pending_pair_token(&callback_token)
+                    .await;
                 if let Some(t) = state.federation.outbound_pairs.write().await.get_mut(&request_id) {
                     t.status = poll.status;
                 }
@@ -2676,6 +2939,7 @@ async fn poll_outbound_pairing(
         }
     }
 
+    state.federation.remove_pending_pair_token(&callback_token).await;
     if let Some(t) = state.federation.outbound_pairs.write().await.get_mut(&request_id) {
         if t.status == PairRequestStatus::Pending {
             t.status = PairRequestStatus::Expired;
@@ -2747,13 +3011,48 @@ pub async fn handle_federation_rpc(
         "get_work_record" => {
             #[derive(Deserialize)]
             struct WrReq {
-                room_id: String,
-                message_id: String,
+                #[serde(default)]
+                room_id: Option<String>,
+                #[serde(default)]
+                message_id: Option<String>,
+                #[serde(default)]
+                source: Option<String>,
+                #[serde(default)]
+                session_id: Option<String>,
+                #[serde(default)]
+                target_time_ms: Option<i64>,
+                #[serde(default)]
+                message_content: Option<String>,
             }
             let req: WrReq = serde_json::from_value(params)
                 .map_err(|e| FlockError::InvalidRequest(format!("invalid work_record params: {e}")))?;
-            let wr = crate::routes::compute_message_work_record(state, &req.room_id, &req.message_id)
-                .await?;
+            let wr = if let Some(sid) = req
+                .session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                crate::routes::compute_work_record_for_session(
+                    state,
+                    req.source,
+                    sid.to_string(),
+                    req.target_time_ms,
+                    req.message_content,
+                )
+                .await?
+            } else if let (Some(rid), Some(mid)) = (
+                req.room_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                req.message_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+            ) {
+                crate::routes::compute_message_work_record(state, rid, mid).await?
+            } else {
+                return Err(FlockError::InvalidRequest(
+                    "get_work_record requires session_id or (room_id and message_id)".to_string(),
+                ));
+            };
             Ok(serde_json::to_value(wr)?)
         }
         "dispatch_message" => {
@@ -3266,24 +3565,13 @@ fn spawn_inbound_goal_worker(
                                 .map(|m| m.content)
                         })
                         .unwrap_or_default();
-                    let _ = state
-                        .federation
-                        .push_event_to_node(
-                            &state,
-                            &still_active.origin_node_id,
-                            still_active.origin_callback_url.as_deref(),
-                            still_active.origin_callback_token.as_deref(),
-                            FederationPushEvent::GoalTaskTurnFinished {
-                                task_id: still_active.task_id.clone(),
-                                session_id: sid,
-                                output_text: (!trailing.is_empty()).then_some(trailing),
-                                error_text: None,
-                            },
-                        )
-                        .await;
-                    let _ = state
-                        .store
-                        .delete_federation_inbound_task(&still_active.task_id);
+                    finalize_inbound_goal_turn(
+                        &state,
+                        &still_active,
+                        sid.as_deref(),
+                        &trailing,
+                    )
+                    .await;
                 }
             }
             Err(e) => {
@@ -3366,6 +3654,19 @@ pub async fn forward_inbound_goal_report(
                     "missing workspace_path for remote verify_cmd".to_string(),
                 )
             })?;
+        let _ = state
+            .federation
+            .push_event_to_node(
+                state,
+                &inbound.origin_node_id,
+                inbound.origin_callback_url.as_deref(),
+                inbound.origin_callback_token.as_deref(),
+                FederationPushEvent::GoalTaskLeaseRenew {
+                    task_id: inbound.task_id.clone(),
+                    extend_secs: Some(goal::DEFAULT_VERIFY_TIMEOUT_SECS + 60),
+                },
+            )
+            .await;
         let verify = goal::run_verify_cmd(ws, cmd, goal::DEFAULT_VERIFY_TIMEOUT_SECS).await;
         let note = format!(
             "verify_cmd `{cmd}` (remote) => passed={} exit={:?} timed_out={}\n{}",
@@ -3404,12 +3705,85 @@ pub async fn forward_inbound_goal_report(
     Ok(())
 }
 
-pub async fn forward_inbound_goal_turn_finished(
+async fn finalize_inbound_goal_turn(
     state: &Arc<HubState>,
     inbound: &FederationInboundTask,
     session_id: Option<&str>,
     content: &str,
 ) {
+    let trimmed_content = content.trim();
+    let summary_opt = (!trimmed_content.is_empty()).then(|| content.to_string());
+
+    if let Some(ref cmd) = inbound.verify_cmd
+        && !cmd.trim().is_empty()
+    {
+        let cfg = state.federation.config_snapshot().await;
+        let (status, verify_note) = if !cfg.allow_remote_verify_cmd {
+            (
+                GoalTaskStatus::NeedsReview,
+                "remote verify_cmd execution is disabled on this worker node".to_string(),
+            )
+        } else if let Some(ws) = inbound
+            .workspace_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let _ = state
+                .federation
+                .push_event_to_node(
+                    state,
+                    &inbound.origin_node_id,
+                    inbound.origin_callback_url.as_deref(),
+                    inbound.origin_callback_token.as_deref(),
+                    FederationPushEvent::GoalTaskLeaseRenew {
+                        task_id: inbound.task_id.clone(),
+                        extend_secs: Some(goal::DEFAULT_VERIFY_TIMEOUT_SECS + 60),
+                    },
+                )
+                .await;
+            let verify = goal::run_verify_cmd(ws, cmd, goal::DEFAULT_VERIFY_TIMEOUT_SECS).await;
+            let note = format!(
+                "verify_cmd `{cmd}` (remote) => passed={} exit={:?} timed_out={}\n{}",
+                verify.passed, verify.exit_code, verify.timed_out, verify.output_tail
+            );
+            let st = if verify.passed {
+                GoalTaskStatus::Done
+            } else {
+                GoalTaskStatus::NeedsReview
+            };
+            (st, note)
+        } else {
+            (
+                GoalTaskStatus::NeedsReview,
+                "missing workspace_path for remote verify_cmd".to_string(),
+            )
+        };
+
+        let _ = state
+            .federation
+            .push_event_to_node(
+                state,
+                &inbound.origin_node_id,
+                inbound.origin_callback_url.as_deref(),
+                inbound.origin_callback_token.as_deref(),
+                FederationPushEvent::GoalTaskReport {
+                    task_id: inbound.task_id.clone(),
+                    status,
+                    summary: summary_opt,
+                    question: None,
+                    verify_output: Some(verify_note),
+                    session_id: session_id.map(str::to_string),
+                    from_peer: Some(inbound.remote_peer_id.clone()),
+                },
+            )
+            .await;
+        let _ = state
+            .store
+            .delete_federation_inbound_task(&inbound.task_id);
+        return;
+    }
+
     let _ = state
         .federation
         .push_event_to_node(
@@ -3420,7 +3794,7 @@ pub async fn forward_inbound_goal_turn_finished(
             FederationPushEvent::GoalTaskTurnFinished {
                 task_id: inbound.task_id.clone(),
                 session_id: session_id.map(str::to_string),
-                output_text: (!content.trim().is_empty()).then(|| content.to_string()),
+                output_text: summary_opt,
                 error_text: None,
             },
         )
@@ -3428,6 +3802,15 @@ pub async fn forward_inbound_goal_turn_finished(
     let _ = state
         .store
         .delete_federation_inbound_task(&inbound.task_id);
+}
+
+pub async fn forward_inbound_goal_turn_finished(
+    state: &Arc<HubState>,
+    inbound: &FederationInboundTask,
+    session_id: Option<&str>,
+    content: &str,
+) {
+    finalize_inbound_goal_turn(state, inbound, session_id, content).await;
 }
 
 // ============================================================================
@@ -3489,7 +3872,14 @@ pub async fn handle_federation_push_event(
                 return Ok(());
             }
 
-            let hub_opt = resolve_origin_hub(state, source_hub_id, source_node_id).await;
+            let hub_opt = resolve_origin_hub_for_room(
+                state,
+                source_hub_id,
+                source_node_id,
+                Some(&origin_room_id),
+                Some(&remote_peer_id),
+            )
+            .await;
             let mapped_from_peer = map_remote_peer_id_to_local(hub_opt.as_ref(), &remote_peer_id);
 
             let chat_msg = ChatMessage {
@@ -3507,13 +3897,16 @@ pub async fn handle_federation_push_event(
             state.broadcast_ui(WsUiEvent::MessageCreated(chat_msg.clone()));
             state.hub_inbox.notify_room(&origin_room_id).await;
 
-            // Wake Antigravity session if it sent the preceding message in this room and is waiting in session_id mode
+            // Wake Antigravity session or pull-inbox peer waiter if it sent a preceding message in this room
             if let Ok(recent) = state.store.list_room_messages(&origin_room_id, 6) {
+                let mut woke_agy = false;
+                let mut woke_pull = false;
                 for prev in recent.iter().rev() {
                     if prev.id == chat_msg.id {
                         continue;
                     }
-                    if prev.from_peer == "antigravity"
+                    if !woke_agy
+                        && prev.from_peer == "antigravity"
                         && let Some(ref sid) = prev.from_session
                         && state.antigravity_adapter().inbox().has_waiter(sid).await
                     {
@@ -3522,6 +3915,20 @@ pub async fn handle_federation_push_event(
                             .inbox()
                             .push_messages(sid, vec![chat_msg.clone()])
                             .await;
+                        woke_agy = true;
+                    } else if !woke_pull
+                        && prev.from_peer != "human"
+                        && prev.from_peer != "antigravity"
+                        && prev.from_peer != mapped_from_peer
+                        && state.hub_inbox.has_peer_waiter(&prev.from_peer)
+                    {
+                        state
+                            .hub_inbox
+                            .push_peer_messages(&prev.from_peer, vec![chat_msg.clone()])
+                            .await;
+                        woke_pull = true;
+                    }
+                    if woke_agy && woke_pull {
                         break;
                     }
                 }
@@ -3544,7 +3951,14 @@ pub async fn handle_federation_push_event(
             remote_peer_id,
             mut delta,
         } => {
-            let hub_opt = resolve_origin_hub(state, source_hub_id, source_node_id).await;
+            let hub_opt = resolve_origin_hub_for_room(
+                state,
+                source_hub_id,
+                source_node_id,
+                Some(&origin_room_id),
+                Some(&remote_peer_id),
+            )
+            .await;
             delta.room_id = Some(origin_room_id);
             delta.peer_id = map_remote_peer_id_to_local(hub_opt.as_ref(), &remote_peer_id);
             state.broadcast_ui(WsUiEvent::StreamDelta(delta));
@@ -3594,10 +4008,12 @@ pub async fn handle_federation_push_event(
     Ok(())
 }
 
-async fn resolve_origin_hub(
+async fn resolve_origin_hub_for_room(
     state: &HubState,
     source_hub_id: Option<&str>,
     source_node_id: Option<&str>,
+    origin_room_id: Option<&str>,
+    remote_peer_id: Option<&str>,
 ) -> Option<RemoteHubRecord> {
     if let Some(hid) = source_hub_id
         && let Ok(Some(hub)) = state.store.get_remote_hub(hid)
@@ -3608,6 +4024,18 @@ async fn resolve_origin_hub(
         && let Ok(Some(hub)) = state.store.get_remote_hub_by_node_id(nid)
     {
         return Some(hub);
+    }
+    if let Some(room_id) = origin_room_id
+        && let Ok(links) = state.store.find_room_links_by_local(room_id)
+    {
+        let chosen = remote_peer_id
+            .and_then(|rpid| links.iter().find(|l| l.remote_peer_id == rpid))
+            .or_else(|| if links.len() == 1 { links.first() } else { None });
+        if let Some(link) = chosen
+            && let Ok(Some(hub)) = state.store.get_remote_hub(&link.remote_hub_id)
+        {
+            return Some(hub);
+        }
     }
     None
 }
@@ -3637,7 +4065,7 @@ async fn handle_inbound_federation_ws(
     state: Arc<HubState>,
     caller: crate::auth::FederationCallerIdentity,
 ) {
-    let (conn_raw, mut rx) = FederationLinkConn::new(None);
+    let (conn_raw, mut rx) = FederationLinkConn::new(None, Some(caller.token_id.clone()));
     let conn = Arc::new(conn_raw);
     if let Some(ref nid) = caller.remote_node_id {
         *conn.remote_node_id.write().await = Some(nid.clone());
@@ -3730,9 +4158,30 @@ async fn handle_inbound_federation_ws(
 
     conn.fail_all_pending();
     if let Some(nid) = conn.remote_node_id.read().await.clone() {
-        let mut map = state.federation.inbound_conns.write().await;
-        if map.get(&nid).is_some_and(|c| c.conn_id == conn.conn_id) {
-            map.remove(&nid);
+        let removed_active = {
+            let mut map = state.federation.inbound_conns.write().await;
+            if map.get(&nid).is_some_and(|c| c.conn_id == conn.conn_id) {
+                map.remove(&nid);
+                true
+            } else {
+                false
+            }
+        };
+        if removed_active && let Ok(Some(hub)) = state.store.get_remote_hub_by_node_id(&nid) {
+            let has_out = state
+                .federation
+                .outbound_conns
+                .read()
+                .await
+                .get(&hub.id)
+                .is_some_and(|c| !c.disconnected.load(Ordering::Acquire));
+            if !has_out {
+                let mut rt = state.federation.hub_runtime.write().await;
+                if let Some(entry) = rt.get_mut(&hub.id) {
+                    entry.online = false;
+                }
+            }
+            state.broadcast_ui(WsUiEvent::FederationUpdated);
         }
     }
 }
@@ -3757,6 +4206,8 @@ async fn process_federation_frame(
             local_peers,
         } => {
             *conn.remote_node_id.write().await = Some(node_id.clone());
+            let mut resolved_hub = outbound_hub_id
+                .and_then(|hid| state.store.get_remote_hub(hid).ok().flatten());
             if is_inbound_socket {
                 let old = state
                     .federation
@@ -3770,11 +4221,19 @@ async fn process_federation_frame(
                     prev.fail_all_pending();
                     prev.close_notify.notify_one();
                 }
+                if resolved_hub.is_none() {
+                    resolved_hub = state
+                        .store
+                        .get_remote_hub_by_node_id(&node_id)
+                        .ok()
+                        .flatten();
+                }
             }
-            if let Some(hid) = outbound_hub_id {
+            if let Some(mut hub) = resolved_hub {
+                let hid = hub.id.clone();
                 {
                     let mut rt = state.federation.hub_runtime.write().await;
-                    let entry = rt.entry(hid.to_string()).or_default();
+                    let entry = rt.entry(hid.clone()).or_default();
                     entry.online = true;
                     entry.remote_node_id = Some(node_id.clone());
                     entry.os = Some(os.clone());
@@ -3782,28 +4241,26 @@ async fn process_federation_frame(
                     entry.last_seen_at = Some(now_unix_ms());
                     entry.last_error = None;
                 }
-                if let Ok(Some(mut hub)) = state.store.get_remote_hub(hid) {
-                    hub.remote_node_id = Some(node_id.clone());
-                    hub.os = Some(os.clone());
-                    let _ = state.store.update_remote_hub_status(
-                        hid,
-                        Some(&node_id),
-                        Some(&os),
-                        Some(now_unix_ms()),
-                        None,
-                    );
-                    if hub.auto_sync_peers {
-                        state
-                            .federation
-                            .sync_remote_peers_to_store(state, &hub, &local_peers)
-                            .await;
-                    }
+                hub.remote_node_id = Some(node_id.clone());
+                hub.os = Some(os.clone());
+                let _ = state.store.update_remote_hub_status(
+                    &hid,
+                    Some(&node_id),
+                    Some(&os),
+                    Some(now_unix_ms()),
+                    None,
+                );
+                if hub.auto_sync_peers {
+                    state
+                        .federation
+                        .sync_remote_peers_to_store(state, &hub, &local_peers)
+                        .await;
                 }
                 state.broadcast_ui(WsUiEvent::FederationUpdated);
             }
         }
         FederationFrame::Ping { ts } => {
-            let _ = conn.tx.send(FederationFrame::Pong { ts }).await;
+            let _ = conn.tx.try_send(FederationFrame::Pong { ts });
         }
         FederationFrame::Pong { ts } => {
             if ts > 0 {
@@ -3841,12 +4298,26 @@ async fn process_federation_frame(
         } => {
             let st = Arc::clone(state);
             let conn_clone = Arc::clone(conn);
+            let outbound_hub_id_owned = outbound_hub_id.map(str::to_string);
             tokio::spawn(async move {
                 let caller_nid = conn_clone.remote_node_id.read().await.clone();
                 let allow_exec = if is_inbound_socket {
                     st.federation.is_enabled().await
+                } else if !st.federation.is_enabled().await {
+                    false
                 } else if let Some(ref nid) = caller_nid {
-                    st.federation.is_remote_node_trusted(nid).await
+                    if st.federation.is_remote_node_trusted(nid).await {
+                        true
+                    } else if let Some(ref hid) = outbound_hub_id_owned {
+                        st.store.get_remote_hub(hid).ok().flatten().is_some_and(|h| {
+                            h.enabled
+                                && h.remote_node_id
+                                    .as_deref()
+                                    .is_some_and(|rn| rn == nid.as_str())
+                        })
+                    } else {
+                        false
+                    }
                 } else {
                     false
                 };
@@ -3926,16 +4397,21 @@ async fn connect_federation_ws(
     };
     let ws_url = format!("{ws_scheme}://{authority}{base_path}/ws/federation");
 
+    let dial_host = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
+
     let tcp = tokio::time::timeout(
         Duration::from_secs(7),
-        TcpStream::connect((host.as_str(), port)),
+        TcpStream::connect((dial_host.as_str(), port)),
     )
     .await
     .map_err(|_| FlockError::Internal(format!("TCP connect timeout to {host}:{port}")))?
     .map_err(|e| FlockError::Internal(format!("TCP connect to {host}:{port} failed: {e}")))?;
 
     let stream = if is_tls {
-        let server_name = ServerName::try_from(host.clone()).map_err(|e| {
+        let server_name = ServerName::try_from(dial_host.clone()).map_err(|e| {
             FlockError::InvalidRequest(format!("invalid TLS server name '{host}': {e}"))
         })?;
         let connector = TlsConnector::from(shared_tls_config());
@@ -4001,7 +4477,7 @@ async fn run_outbound_hub_worker(state: Arc<HubState>, hub_id: String) {
 
         if let Some((conn_url, ws_stream)) = connected {
             backoff_secs = 2;
-            let (conn_raw, mut rx) = FederationLinkConn::new(Some(conn_url.clone()));
+            let (conn_raw, mut rx) = FederationLinkConn::new(Some(conn_url.clone()), None);
             let conn = Arc::new(conn_raw);
             {
                 let old = state
@@ -4306,7 +4782,10 @@ fn spawn_lan_discovery(state: Arc<HubState>) {
             tokio::select! {
                 _ = tick.tick() => {
                     let cfg = state.federation.config_snapshot().await;
-                    if cfg.enabled && cfg.discoverable {
+                    let live_bind = state.federation.live_bind_addr().await;
+                    let bind_is_loopback =
+                        live_bind.starts_with("127.0.0.1:") || live_bind.starts_with("[::1]:");
+                    if cfg.enabled && cfg.discoverable && !bind_is_loopback {
                         let peer_count = state
                             .store
                             .list_peers()
@@ -4741,14 +5220,51 @@ pub async fn federation_goal_cancel_route(
 
 #[derive(Debug, Deserialize)]
 pub struct FederationWorkRecordQuery {
-    pub room_id: String,
-    pub message_id: String,
+    #[serde(default)]
+    pub room_id: Option<String>,
+    #[serde(default)]
+    pub message_id: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub target_time_ms: Option<i64>,
+    #[serde(default)]
+    pub message_content: Option<String>,
 }
 
 pub async fn federation_work_record_route(
     Query(q): Query<FederationWorkRecordQuery>,
     State(state): State<Arc<HubState>>,
 ) -> ApiResult<MessageWorkRecordResponse> {
-    let wr = crate::routes::compute_message_work_record(&state, &q.room_id, &q.message_id).await?;
+    let wr = if let Some(sid) = q
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        crate::routes::compute_work_record_for_session(
+            &state,
+            q.source,
+            sid.to_string(),
+            q.target_time_ms,
+            q.message_content,
+        )
+        .await?
+    } else if let (Some(rid), Some(mid)) = (
+        q.room_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        q.message_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ) {
+        crate::routes::compute_message_work_record(&state, rid, mid).await?
+    } else {
+        return Err(FlockError::InvalidRequest(
+            "work-record requires session_id or (room_id and message_id)".to_string(),
+        )
+        .into());
+    };
     Ok(Json(wr))
 }
