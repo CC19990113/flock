@@ -648,7 +648,7 @@ export const FederationView: React.FC<FederationViewProps> = ({
                   type="button"
                   className="btn btn-sm"
                   onClick={async () => {
-                    const snippet = `flock federation add --name "${displayName || "Remote"}" --url "${suggestedConnectUrl}" --token "${createdToken.token}"`;
+                    const snippet = `flock federation add --name "${displayName || "Remote"}" --hub-url "${suggestedConnectUrl}" --token "${createdToken.token}"`;
                     if (await copyText(snippet)) {
                       toast.success(t.federation.copiedToast);
                     }

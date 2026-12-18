@@ -322,8 +322,8 @@ enum FederationAction {
     Add {
         #[arg(long)]
         name: String,
-        #[arg(long)]
-        url: String,
+        #[arg(long = "hub-url", alias = "remote-url")]
+        hub_url: String,
         #[arg(long)]
         token: String,
         #[arg(long)]
@@ -2456,7 +2456,7 @@ async fn run_federation(
         }
         FederationAction::Add {
             name,
-            url,
+            hub_url,
             token,
             prefix,
             fallback_urls,
@@ -2464,7 +2464,7 @@ async fn run_federation(
         } => {
             let req = CreateRemoteHubRequest {
                 display_name: name,
-                url,
+                url: hub_url,
                 fallback_urls,
                 auth_token: token,
                 peer_prefix: prefix,
@@ -4322,7 +4322,7 @@ mod tests {
             "add",
             "--name",
             "Windows Box",
-            "--url",
+            "--hub-url",
             "https://win.example.com",
             "--token",
             "flk_fed_abc",
@@ -4332,12 +4332,16 @@ mod tests {
             "http://192.168.1.99:47200",
         ])
         .unwrap();
+        assert!(
+            add.url.is_none(),
+            "--hub-url must not collide with global --url"
+        );
         match add.command {
             Commands::Federation {
                 action:
                     FederationAction::Add {
                         name,
-                        url,
+                        hub_url,
                         token,
                         prefix,
                         fallback_urls,
@@ -4345,7 +4349,7 @@ mod tests {
                     },
             } => {
                 assert_eq!(name, "Windows Box");
-                assert_eq!(url, "https://win.example.com");
+                assert_eq!(hub_url, "https://win.example.com");
                 assert_eq!(token, "flk_fed_abc");
                 assert_eq!(prefix.as_deref(), Some("win"));
                 assert_eq!(fallback_urls, vec!["http://192.168.1.99:47200"]);
