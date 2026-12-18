@@ -1612,6 +1612,7 @@ test('registers flock_mcp_list, flock_mcp_schema, and flock_mcp_call forwarding 
     assert.ok(listReq)
     assert.equal(listReq.auth, `Bearer ${token}`)
     assert.equal(listReq.headers['x-flock-peer'], 'dsh')
+    assert.equal(listReq.headers['x-flock-tool'], 'flock_mcp_list')
     assert.deepEqual(listReq.body, { server: 'context7', query: 'docs' })
 
     const emptyListRes = (await mcpList.execute({}, {})) as Record<string, unknown>
@@ -1630,6 +1631,7 @@ test('registers flock_mcp_list, flock_mcp_schema, and flock_mcp_call forwarding 
     assert.ok(schemaReq)
     assert.equal(schemaReq.auth, `Bearer ${token}`)
     assert.equal(schemaReq.headers['x-flock-peer'], 'dsh')
+    assert.equal(schemaReq.headers['x-flock-tool'], 'flock_mcp_schema')
     assert.deepEqual(schemaReq.body, { server: 'context7', tool: 'query-docs' })
 
     const callRes = (await mcpCall.execute(

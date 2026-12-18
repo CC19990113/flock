@@ -13,11 +13,12 @@ use flock_adapter_kimi::KimiInstallerAdapter;
 use flock_adapter_qoder::QoderInstallerAdapter;
 use flock_adapter_zcode::ZCodeInstallerAdapter;
 use flock_core::{
-    flock_addr, flock_base_url, flock_home, launchd_plist_path, load_or_create_admin_token,
-    load_or_create_auth_token, lock_path, logs_dir, now_unix_ms, pid_path, read_admin_token,
-    read_auth_token, redact_secrets, truncate_utf8_bytes, CommandLogEntry, GoalControlRequest,
-    GoalDetail, GoalTaskReportRequest, GoalTaskStatus, HarnessTarget, SendMessageRequest,
-    SessionStrategy, TargetRoute, COMMAND_LOG_MAX_OUTPUT_BYTES,
+    command_log_db_path, flock_addr, flock_base_url, flock_home, launchd_plist_path,
+    load_or_create_admin_token, load_or_create_auth_token, lock_path, logs_dir, now_unix_ms,
+    pid_path, read_admin_token, read_auth_token, redact_secrets, sanitize_argv,
+    truncate_utf8_bytes, CommandLogEntry, GoalControlRequest, GoalDetail, GoalTaskReportRequest,
+    GoalTaskStatus, HarnessTarget, SendMessageRequest, SessionStrategy, TargetRoute,
+    COMMAND_LOG_MAX_COMMAND_LINE_BYTES, COMMAND_LOG_MAX_OUTPUT_BYTES,
 };
 use flock_installer::{InstallerAdapterRegistry, InstallerPaths};
 use flock_store::{CommandLogStore, FlockStore};
@@ -730,6 +731,18 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for RotatingMakeWriter {
     }
 }
 
+struct LocalChronoTimer;
+
+impl tracing_subscriber::fmt::time::FormatTime for LocalChronoTimer {
+    fn format_time(&self, w: &mut tracing_subscriber::fmt::format::Writer<'_>) -> std::fmt::Result {
+        write!(
+            w,
+            "{}",
+            chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%.3f%:z")
+        )
+    }
+}
+
 fn init_logging(is_daemon: bool) {
     let filter =
         std::env::var("RUST_LOG").unwrap_or_else(|_| "flock=info,flock_hub=info".to_string());
@@ -743,6 +756,7 @@ fn init_logging(is_daemon: bool) {
                 .with_env_filter(filter)
                 .with_target(false)
                 .with_ansi(false)
+                .with_timer(LocalChronoTimer)
                 .with_writer(std::io::stderr.and(file_maker))
                 .try_init();
             return;
@@ -751,6 +765,7 @@ fn init_logging(is_daemon: bool) {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
+        .with_timer(LocalChronoTimer)
         .try_init();
 }
 
@@ -927,23 +942,78 @@ async fn run_agy_hook_fail_open(base_url: &str, event: Option<&str>, raw_stdin: 
     serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string())
 }
 
-fn detect_cli_source(is_hook: bool, is_daemon: bool) -> String {
+fn detect_cli_source_from(
+    is_hook: bool,
+    is_daemon: bool,
+    worker_peer: Option<String>,
+    caller_env: Option<String>,
+) -> String {
     if is_hook {
         return "hook".to_string();
     }
     if is_daemon {
         return "daemon".to_string();
     }
-    if let Some(peer) = cli_worker_peer() {
+    if let Some(peer) = worker_peer {
         return format!("worker:{peer}");
     }
-    if let Ok(caller) = std::env::var("FLOCK_CALLER") {
-        let trimmed = caller.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
+    if let Some(caller) = caller_env {
+        let clean: String = caller
+            .trim()
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .take(48)
+            .collect();
+        if !clean.is_empty() {
+            return format!("caller:{clean}");
         }
     }
     "cli".to_string()
+}
+
+fn detect_cli_source(is_hook: bool, is_daemon: bool) -> String {
+    detect_cli_source_from(
+        is_hook,
+        is_daemon,
+        cli_worker_peer(),
+        std::env::var("FLOCK_CALLER").ok(),
+    )
+}
+
+fn infer_hook_event_label(event_flag: Option<&str>, raw_stdin: &str) -> String {
+    if let Some(ev) = event_flag.map(str::trim).filter(|s| !s.is_empty()) {
+        return format!("agy hook {ev}");
+    }
+    if let Ok(payload) = serde_json::from_str::<AntigravityHookPayload>(raw_stdin) {
+        if let Some(ev) = payload
+            .hook_event_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return format!("agy hook {ev}");
+        }
+    }
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw_stdin) {
+        for key in ["hookEventName", "hook_event_name", "event"] {
+            if let Some(ev) = map
+                .get(key)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return format!("agy hook {ev}");
+            }
+        }
+    }
+    "agy hook unknown".to_string()
 }
 
 fn command_label(cmd: &Commands) -> String {
@@ -1019,9 +1089,10 @@ fn command_label(cmd: &Commands) -> String {
 }
 
 fn format_command_line(raw_args: &[String]) -> String {
-    let mut parts = Vec::with_capacity(raw_args.len() + 1);
+    let clean_args = sanitize_argv(raw_args);
+    let mut parts = Vec::with_capacity(clean_args.len() + 1);
     parts.push("flock".to_string());
-    for arg in raw_args {
+    for arg in &clean_args {
         if arg.is_empty()
             || arg.chars().any(|c| {
                 c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '$' | '`' | '&' | '|' | ';')
@@ -1032,21 +1103,23 @@ fn format_command_line(raw_args: &[String]) -> String {
             parts.push(arg.clone());
         }
     }
-    redact_secrets(&parts.join(" "))
+    truncate_utf8_bytes(
+        &redact_secrets(&parts.join(" ")),
+        COMMAND_LOG_MAX_COMMAND_LINE_BYTES,
+    )
 }
 
 fn record_command_log_best_effort(
     store_path: Option<&Path>,
     entry: CommandLogEntry,
     busy_timeout_ms: u64,
+    allow_prune: bool,
 ) {
-    let store_res = match store_path {
-        Some(p) => CommandLogStore::open_at(p.to_path_buf()),
-        None => CommandLogStore::open_default(),
-    };
-    if let Ok(store) = store_res {
-        let _ = store.append(&entry, busy_timeout_ms);
-    }
+    let path = store_path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(command_log_db_path);
+    let store = CommandLogStore::open_at_lazy(path);
+    let _ = store.append_with_options(&entry, busy_timeout_ms, allow_prune);
 }
 
 #[tokio::main]
@@ -1079,8 +1152,8 @@ async fn main() -> Result<()> {
             seq: 0,
             id: format!("cmd-{}", Uuid::new_v4()),
             timestamp_ms,
-            command: command_label(&cli.command),
-            argv: raw_args.iter().map(|a| redact_secrets(a)).collect(),
+            command: infer_hook_event_label(event.as_deref(), &raw_stdin),
+            argv: sanitize_argv(&raw_args),
             command_line: format_command_line(&raw_args),
             cwd,
             source: detect_cli_source(true, false),
@@ -1091,7 +1164,7 @@ async fn main() -> Result<()> {
             output: truncate_utf8_bytes(&redact_secrets(&out), 4096),
             error: None,
         };
-        record_command_log_best_effort(None, entry, 150);
+        record_command_log_best_effort(None, entry, 100, false);
         return Ok(());
     }
 
@@ -1099,14 +1172,16 @@ async fn main() -> Result<()> {
     init_logging(is_daemon);
 
     if let Commands::Daemon { addr } = cli.command {
+        let cmd_line = format_command_line(&raw_args);
+        let clean_argv = sanitize_argv(&raw_args);
         let entry = CommandLogEntry {
             seq: 0,
             id: format!("cmd-{}", Uuid::new_v4()),
             timestamp_ms,
             command: "daemon".to_string(),
-            argv: raw_args.iter().map(|a| redact_secrets(a)).collect(),
-            command_line: format_command_line(&raw_args),
-            cwd,
+            argv: clean_argv.clone(),
+            command_line: cmd_line.clone(),
+            cwd: cwd.clone(),
             source: detect_cli_source(false, true),
             pid,
             exit_code: 0,
@@ -1115,8 +1190,31 @@ async fn main() -> Result<()> {
             output: format!("Starting flockd (addr={})", addr.as_deref().unwrap_or("default")),
             error: None,
         };
-        record_command_log_best_effort(None, entry, 500);
-        return run_daemon(addr).await;
+        record_command_log_best_effort(None, entry, 500, true);
+        let daemon_res = run_daemon(addr).await;
+        if let Err(ref err) = daemon_res {
+            let err_entry = CommandLogEntry {
+                seq: 0,
+                id: format!("cmd-{}", Uuid::new_v4()),
+                timestamp_ms: now_unix_ms(),
+                command: "daemon".to_string(),
+                argv: clean_argv,
+                command_line: cmd_line,
+                cwd,
+                source: detect_cli_source(false, true),
+                pid,
+                exit_code: 1,
+                ok: false,
+                duration_ms: started.elapsed().as_millis() as u64,
+                output: String::new(),
+                error: Some(truncate_utf8_bytes(
+                    &redact_secrets(&format!("{err:#}")),
+                    COMMAND_LOG_MAX_OUTPUT_BYTES,
+                )),
+            };
+            record_command_log_best_effort(None, err_entry, 500, true);
+        }
+        return daemon_res;
     }
 
     let cmd_label = command_label(&cli.command);
@@ -1143,7 +1241,7 @@ async fn main() -> Result<()> {
         id: format!("cmd-{}", Uuid::new_v4()),
         timestamp_ms,
         command: cmd_label,
-        argv: raw_args.iter().map(|a| redact_secrets(a)).collect(),
+        argv: sanitize_argv(&raw_args),
         command_line: format_command_line(&raw_args),
         cwd,
         source,
@@ -1154,7 +1252,7 @@ async fn main() -> Result<()> {
         output,
         error,
     };
-    record_command_log_best_effort(None, entry, 500);
+    record_command_log_best_effort(None, entry, 500, true);
 
     result
 }
@@ -3560,7 +3658,7 @@ mod tests {
             output: captured,
             error: None,
         };
-        record_command_log_best_effort(Some(&db_path), entry, 500);
+        record_command_log_best_effort(Some(&db_path), entry, 500, true);
 
         let store = CommandLogStore::open_at(db_path.clone()).unwrap();
         let res = store
@@ -3577,5 +3675,35 @@ mod tests {
         let _ = std::fs::remove_file(&db_path);
         let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
         let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+    }
+
+    #[test]
+    fn cli_command_line_redacts_csrf_token_and_prefixes_caller_source() {
+        let cmd_line = format_command_line(&[
+            "agy".to_string(),
+            "register-env".to_string(),
+            "--csrf-token".to_string(),
+            "csrf-secret-xyz".to_string(),
+        ]);
+        assert!(!cmd_line.contains("csrf-secret-xyz"));
+        assert!(cmd_line.contains("--csrf-token ***REDACTED***"));
+
+        // External FLOCK_CALLER must never spoof `hook` or `mcp` retention buckets.
+        assert_eq!(
+            detect_cli_source_from(false, false, None, Some("hook".to_string())),
+            "caller:hook"
+        );
+        assert_eq!(
+            detect_cli_source_from(true, false, None, Some("ignored".to_string())),
+            "hook"
+        );
+        assert_eq!(
+            infer_hook_event_label(None, r#"{"hookEventName":"PreInvocation"}"#),
+            "agy hook PreInvocation"
+        );
+        assert_eq!(
+            infer_hook_event_label(None, r#"{"hook_event_name":"Stop"}"#),
+            "agy hook Stop"
+        );
     }
 }

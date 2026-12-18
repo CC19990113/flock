@@ -36,22 +36,22 @@ use flock_adapter_zcode::{
 };
 use flock_assets::{AssetPaths, HarnessAssetProvider};
 use flock_core::{
-    now_unix_secs, sessiongraph_config_path, sessiongraph_db_path, ApplyResult,
-    DispatchPreference, DoctorReport, FlockError, HarnessDetection, HarnessKind,
-    HarnessRuntimeAdapter, HarnessTarget, InboundMode, PeerEndpoint, PeerProfile,
-    PeerStatusSummary, Result, RunState, SessionFilter, SessionGraphProgressPayload,
-    SessionGraphSourceProgress, SessionGraphSyncRequest, SessionGraphUserConfig, SessionRef,
-    WsAdapterTransport, WsUiEvent,
+    command_log_db_path, daemon_log_path, now_unix_secs, sessiongraph_config_path,
+    sessiongraph_db_path, ApplyResult, CommandLogEntry, DispatchPreference, DoctorReport,
+    FlockError, HarnessDetection, HarnessKind, HarnessRuntimeAdapter, HarnessTarget, InboundMode,
+    PeerEndpoint, PeerProfile, PeerStatusSummary, Result, RunState, SessionFilter,
+    SessionGraphProgressPayload, SessionGraphSourceProgress, SessionGraphSyncRequest,
+    SessionGraphUserConfig, SessionRef, WsAdapterTransport, WsUiEvent,
 };
 use flock_installer::{InstallerAdapterRegistry, InstallerPaths};
 use flock_sessiongraph::{
     IndexProgress, IndexRequest, SessionGraphConfig, SessionGraphEngine, SessionGraphQuery,
 };
-use flock_store::FlockStore;
+use flock_store::{CommandLogStore, FlockStore};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, Notify, RwLock};
@@ -156,6 +156,9 @@ pub struct HubState {
     pub sg_bg_scheduled: Arc<AtomicBool>,
     pub asset_paths: AssetPaths,
     pub mcp_hub: Arc<McpHubRuntime>,
+    pub command_log_store: CommandLogStore,
+    pub daemon_log_path: PathBuf,
+    pub command_log_last_seq: Arc<AtomicI64>,
 }
 
 /// Builds a [`SessionGraphEngine`] with first-class Antigravity, DSH, Codex, Claude, Grok Build,
@@ -443,7 +446,7 @@ impl HubState {
         for provider in CodeBuddyAssetProvider::all() {
             asset_paths.register_provider(Arc::new(provider));
         }
-        Self::with_all_options_and_tokens(
+        Self::with_all_options_internal(
             store,
             auth_token,
             admin_token,
@@ -463,6 +466,8 @@ impl HubState {
             Arc::new(LiveHarnessManager),
             asset_paths,
             AntigravityRuntimeAdapter::new(),
+            CommandLogStore::open_at_lazy(command_log_db_path()),
+            daemon_log_path(),
         )
     }
 
@@ -537,8 +542,39 @@ impl HubState {
         sessiongraph: Arc<SessionGraphEngine>,
         sessiongraph_config_path: PathBuf,
         harness_manager: Arc<dyn HarnessManager>,
+        asset_paths: AssetPaths,
+        agy_adapter: AntigravityRuntimeAdapter,
+    ) -> Arc<Self> {
+        let test_logs_dir =
+            std::env::temp_dir().join(format!("flock-logs-test-{}", Uuid::new_v4()));
+        Self::with_all_options_internal(
+            store,
+            auth_token,
+            admin_token,
+            gui_turn_settle_ms,
+            sessiongraph,
+            sessiongraph_config_path,
+            harness_manager,
+            asset_paths,
+            agy_adapter,
+            CommandLogStore::open_at_lazy(test_logs_dir.join("logs.db")),
+            test_logs_dir.join("flockd.log"),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_all_options_internal(
+        store: FlockStore,
+        auth_token: Option<String>,
+        admin_token: Option<String>,
+        gui_turn_settle_ms: u64,
+        sessiongraph: Arc<SessionGraphEngine>,
+        sessiongraph_config_path: PathBuf,
+        harness_manager: Arc<dyn HarnessManager>,
         mut asset_paths: AssetPaths,
         agy_adapter: AntigravityRuntimeAdapter,
+        command_log_store: CommandLogStore,
+        daemon_log_path: PathBuf,
     ) -> Arc<Self> {
         if asset_paths.provider_for("antigravity").is_none() {
             asset_paths.register_provider(Arc::new(AntigravityAssetProvider::new()));
@@ -741,7 +777,34 @@ impl HubState {
             sg_bg_scheduled: Arc::new(AtomicBool::new(false)),
             asset_paths,
             mcp_hub,
+            command_log_store,
+            daemon_log_path,
+            command_log_last_seq: Arc::new(AtomicI64::new(0)),
         })
+    }
+
+    /// Best-effort asynchronous command/tool log persistence and live UI broadcast.
+    /// Never blocks or fails the caller if SQLite is temporarily busy.
+    pub fn record_command_log(self: &Arc<Self>, mut entry: CommandLogEntry) {
+        let store = self.command_log_store.clone();
+        let state = Arc::clone(self);
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        handle.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                let seq = store.append_with_options(&entry, 500, true)?;
+                entry.seq = seq;
+                Ok::<CommandLogEntry, FlockError>(entry)
+            })
+            .await;
+            if let Ok(Ok(saved)) = res {
+                state
+                    .command_log_last_seq
+                    .fetch_max(saved.seq, Ordering::SeqCst);
+                state.broadcast_ui(WsUiEvent::CommandLogged(saved));
+            }
+        });
     }
 
     /// Returns the registered [`HarnessRuntimeAdapter`] for `kind`, if any.

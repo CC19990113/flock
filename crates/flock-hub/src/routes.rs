@@ -18,15 +18,16 @@ use flock_assets::{
     RollbackMcpRequest, RollbackSkillRequest,
 };
 use flock_core::{
-    read_daemon_log_tail, ApplyResult, CommandLogsResponse, CreateGoalRequest, DaemonLogsResponse,
-    DeliveryRecord, DeliveryStatus, DoctorReport, FlockError, GoalControlRequest, GoalDetail,
-    GoalEventsPage, GoalStatus, GoalTaskReportRequest, HarnessActionRequest, HarnessDetection,
-    HealthResponse, MessageSearchHit, MessageWorkRecordResponse, PeerProfile, PeerStatusSummary,
-    Room, RoomDeletedPayload, RunState, SendMessageRequest, SendMessageResponse, SessionFilter,
-    SessionGraphSetupResponse, SessionGraphSourceDiscovery, SessionGraphSyncRequest,
-    StatusResponse, UpdateRoomRequest, WorkRecordStep, WorkStepKind, WsUiEvent,
+    read_daemon_log_tail_at, ApplyResult, CommandLogsResponse, CreateGoalRequest,
+    DaemonLogsResponse, DeliveryRecord, DeliveryStatus, DoctorReport, FlockError,
+    GoalControlRequest, GoalDetail, GoalEventsPage, GoalStatus, GoalTaskReportRequest,
+    HarnessActionRequest, HarnessDetection, HealthResponse, MessageSearchHit,
+    MessageWorkRecordResponse, PeerProfile, PeerStatusSummary, Room, RoomDeletedPayload, RunState,
+    SendMessageRequest, SendMessageResponse, SessionFilter, SessionGraphSetupResponse,
+    SessionGraphSourceDiscovery, SessionGraphSyncRequest, StatusResponse, UpdateRoomRequest,
+    WorkRecordStep, WorkStepKind, WsUiEvent,
 };
-use flock_store::{CommandLogFilter, CommandLogStore};
+use flock_store::CommandLogFilter;
 use flock_sessiongraph::{
     IndexRequest, SessionGraphError, SessionGraphQuery, WorkRecordRequest,
     WorkStepKind as SgWorkStepKind,
@@ -1469,6 +1470,8 @@ pub struct CommandLogsQuery {
     #[serde(default)]
     pub limit: Option<usize>,
     #[serde(default)]
+    pub before_seq: Option<i64>,
+    #[serde(default)]
     pub query: Option<String>,
     #[serde(default)]
     pub command: Option<String>,
@@ -1479,27 +1482,31 @@ pub struct CommandLogsQuery {
 }
 
 pub async fn list_command_logs(
+    State(state): State<Arc<HubState>>,
     Query(q): Query<CommandLogsQuery>,
 ) -> ApiResult<CommandLogsResponse> {
     let filter = CommandLogFilter {
         limit: q.limit.unwrap_or(200),
+        before_seq: q.before_seq,
         query: q.query,
         command: q.command,
         source: q.source,
         ok: q.ok,
     };
-    let resp = tokio::task::spawn_blocking(move || {
-        CommandLogStore::open_default()?.list(&filter)
-    })
-    .await
-    .map_err(|e| FlockError::Internal(format!("command log task panicked: {e}")))??;
+    let store = state.command_log_store.clone();
+    let resp = tokio::task::spawn_blocking(move || store.list(&filter))
+        .await
+        .map_err(|e| FlockError::Internal(format!("command log task panicked: {e}")))??;
     Ok(Json(resp))
 }
 
-pub async fn clear_command_logs() -> ApiResult<Value> {
-    tokio::task::spawn_blocking(|| CommandLogStore::open_default()?.clear())
+pub async fn clear_command_logs(State(state): State<Arc<HubState>>) -> ApiResult<Value> {
+    let store = state.command_log_store.clone();
+    tokio::task::spawn_blocking(move || store.clear())
         .await
         .map_err(|e| FlockError::Internal(format!("command log clear task panicked: {e}")))??;
+    state.command_log_last_seq.store(0, Ordering::SeqCst);
+    state.broadcast_ui(WsUiEvent::CommandLogsCleared);
     Ok(Json(json!({ "cleared": true })))
 }
 
@@ -1512,12 +1519,14 @@ pub struct DaemonLogsQuery {
 }
 
 pub async fn get_daemon_logs(
+    State(state): State<Arc<HubState>>,
     Query(q): Query<DaemonLogsQuery>,
 ) -> ApiResult<DaemonLogsResponse> {
-    let lines = q.lines.unwrap_or(300);
+    let lines = q.lines.unwrap_or(200);
     let query = q.query;
+    let path = state.daemon_log_path.clone();
     let resp = tokio::task::spawn_blocking(move || {
-        read_daemon_log_tail(lines, query.as_deref())
+        read_daemon_log_tail_at(&path, lines, query.as_deref())
     })
     .await
     .map_err(|e| FlockError::Internal(format!("daemon log task panicked: {e}")))??;

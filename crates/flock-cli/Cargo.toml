@@ -23,6 +23,7 @@ flock-hub = { path = "../flock-hub" }
 flock-installer = { path = "../flock-installer" }
 flock-store = { path = "../flock-store" }
 anyhow = { workspace = true }
+chrono = { workspace = true }
 clap = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }

@@ -194,8 +194,16 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
   const requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS
   const fetchImpl = options.fetchImpl ?? globalThis.fetch
 
-  const fetchJson = (url: string, init: RequestInit): Promise<unknown> =>
-    requestJson(fetchImpl, url, init, authTokenOverride, requestTimeoutMs)
+  const fetchJson = (url: string, init: RequestInit, toolName?: string): Promise<unknown> => {
+    const headers = new Headers(init.headers)
+    if (toolName) {
+      headers.set('x-flock-tool', toolName)
+      if (!headers.has('x-flock-peer')) {
+        headers.set('x-flock-peer', peerId)
+      }
+    }
+    return requestJson(fetchImpl, url, { ...init, headers }, authTokenOverride, requestTimeoutMs)
+  }
 
   const rosterTool: ToolDefinition = {
     name: 'flock_roster',
@@ -219,10 +227,14 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
       render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
     },
     execute: async (_args, exec) => {
-      const data = (await fetchJson(`${httpUrl}/api/v1/status`, {
-        method: 'GET',
-        signal: exec.signal,
-      })) as Record<string, unknown> | null
+      const data = (await fetchJson(
+        `${httpUrl}/api/v1/status`,
+        {
+          method: 'GET',
+          signal: exec.signal,
+        },
+        'flock_roster',
+      )) as Record<string, unknown> | null
       const peers = Array.isArray(data?.peers) ? data.peers : []
       const globalPaused = Boolean(data?.paused)
       return { global_paused: globalPaused, peers }
@@ -293,10 +305,14 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
       const qs = params.toString()
       const url = `${httpUrl}/api/v1/peers/${encodeURIComponent(targetPeer)}/sessions${qs ? `?${qs}` : ''}`
 
-      const data = await fetchJson(url, {
-        method: 'GET',
-        signal: exec.signal,
-      })
+      const data = await fetchJson(
+        url,
+        {
+          method: 'GET',
+          signal: exec.signal,
+        },
+        'flock_list_sessions',
+      )
       const sessions = Array.isArray(data)
         ? data
         : Array.isArray((data as { sessions?: unknown } | null)?.sessions)
@@ -396,12 +412,16 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
         roomId !== undefined
           ? `${httpUrl}/api/v1/rooms/${encodeURIComponent(roomId)}/messages`
           : `${httpUrl}/api/v1/messages`
-      const res = (await fetchJson(targetUrl, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(payload),
-        signal: exec.signal,
-      })) as Record<string, unknown> | null
+      const res = (await fetchJson(
+        targetUrl,
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(payload),
+          signal: exec.signal,
+        },
+        'flock_send',
+      )) as Record<string, unknown> | null
 
       const messageId = typeof res?.message_id === 'string' ? res.message_id : ''
       const resolvedRoomId = typeof res?.room_id === 'string' ? res.room_id : (roomId ?? '')
@@ -485,6 +505,10 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
         endpoint,
         {
           method: 'GET',
+          headers: {
+            'x-flock-tool': 'flock_wait_inbox',
+            'x-flock-peer': peerId,
+          },
           signal: exec.signal,
         },
         authTokenOverride,
@@ -538,6 +562,7 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
           method: 'GET',
           signal: exec.signal,
         },
+        'flock_room_history',
       )
       const record =
         typeof data === 'object' && data !== null && !Array.isArray(data)
@@ -683,29 +708,38 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
           payload[key] = args[key]
         }
       }
-      return await fetchJson(`${httpUrl}/api/v1/sessiongraph/query`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(payload),
-        signal: exec.signal,
-      })
+      return await fetchJson(
+        `${httpUrl}/api/v1/sessiongraph/query`,
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(payload),
+          signal: exec.signal,
+        },
+        'flock_sessiongraph',
+      )
     },
   }
 
   const postMcpGateway = (
     path: string,
     payload: Record<string, unknown>,
+    toolName: string,
     signal?: AbortSignal,
   ): Promise<unknown> =>
-    fetchJson(`${httpUrl}${path}`, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        'X-Flock-Peer': peerId,
+    fetchJson(
+      `${httpUrl}${path}`,
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'X-Flock-Peer': peerId,
+        },
+        body: JSON.stringify(payload),
+        signal,
       },
-      body: JSON.stringify(payload),
-      signal,
-    })
+      toolName,
+    )
 
   const mcpListTool: ToolDefinition = {
     name: 'flock_mcp_list',
@@ -739,7 +773,7 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
         ...(server !== undefined ? { server } : {}),
         ...(query !== undefined ? { query } : {}),
       }
-      return await postMcpGateway('/api/v1/mcp/tools/list', payload, exec.signal)
+      return await postMcpGateway('/api/v1/mcp/tools/list', payload, 'flock_mcp_list', exec.signal)
     },
   }
 
@@ -772,7 +806,12 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
     execute: async (args, exec) => {
       const server = readRequiredString(args.server, 'server')
       const tool = readRequiredString(args.tool, 'tool')
-      return await postMcpGateway('/api/v1/mcp/tools/schema', { server, tool }, exec.signal)
+      return await postMcpGateway(
+        '/api/v1/mcp/tools/schema',
+        { server, tool },
+        'flock_mcp_schema',
+        exec.signal,
+      )
     },
   }
 
@@ -824,6 +863,7 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
       return await postMcpGateway(
         '/api/v1/mcp/tools/call',
         { server, tool, arguments: toolArgs },
+        'flock_mcp_call',
         exec.signal,
       )
     },
@@ -924,33 +964,45 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
             : {}),
           tasks: args.tasks,
         }
-        return await fetchJson(`${httpUrl}/api/v1/goals`, {
-          method: 'POST',
-          headers: peerHeaders,
-          body: JSON.stringify(payload),
-          signal: exec.signal,
-        })
+        return await fetchJson(
+          `${httpUrl}/api/v1/goals`,
+          {
+            method: 'POST',
+            headers: peerHeaders,
+            body: JSON.stringify(payload),
+            signal: exec.signal,
+          },
+          'flock_goal',
+        )
       }
 
       if (op === 'get' || op === 'list') {
         const goalId = readOptionalTrimmedString(args.goal_id)
         if (goalId !== undefined) {
-          return await fetchJson(`${httpUrl}/api/v1/goals/${encodeURIComponent(goalId)}`, {
-            method: 'GET',
-            headers: { 'x-flock-peer': peerId },
-            signal: exec.signal,
-          })
+          return await fetchJson(
+            `${httpUrl}/api/v1/goals/${encodeURIComponent(goalId)}`,
+            {
+              method: 'GET',
+              headers: { 'x-flock-peer': peerId },
+              signal: exec.signal,
+            },
+            'flock_goal',
+          )
         }
         const statusFilter = readOptionalTrimmedString(args.status_filter)
         const roomId = readOptionalTrimmedString(args.room_id)
         const qs = new URLSearchParams()
         if (statusFilter !== undefined) qs.set('status', statusFilter)
         const url = `${httpUrl}/api/v1/goals${qs.size > 0 ? `?${qs.toString()}` : ''}`
-        const list = (await fetchJson(url, {
-          method: 'GET',
-          headers: { 'x-flock-peer': peerId },
-          signal: exec.signal,
-        })) as Array<Record<string, unknown>>
+        const list = (await fetchJson(
+          url,
+          {
+            method: 'GET',
+            headers: { 'x-flock-peer': peerId },
+            signal: exec.signal,
+          },
+          'flock_goal',
+        )) as Array<Record<string, unknown>>
         if (roomId !== undefined && Array.isArray(list)) {
           const matched = list.find(
             (d) => (d.goal as Record<string, unknown> | undefined)?.room_id === roomId,
@@ -985,6 +1037,7 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
             body: JSON.stringify(payload),
             signal: exec.signal,
           },
+          'flock_goal',
         )
         options.onGoalReportSuccess?.(fromSession)
         return result
@@ -1011,6 +1064,7 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
             body: JSON.stringify(payload),
             signal: exec.signal,
           },
+          'flock_goal',
         )
       }
 

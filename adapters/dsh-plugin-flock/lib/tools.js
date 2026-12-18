@@ -153,7 +153,16 @@ export function createFlockToolDefinitions(options = {}) {
     const authTokenOverride = options.authToken;
     const requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
     const fetchImpl = options.fetchImpl ?? globalThis.fetch;
-    const fetchJson = (url, init) => requestJson(fetchImpl, url, init, authTokenOverride, requestTimeoutMs);
+    const fetchJson = (url, init, toolName) => {
+        const headers = new Headers(init.headers);
+        if (toolName) {
+            headers.set('x-flock-tool', toolName);
+            if (!headers.has('x-flock-peer')) {
+                headers.set('x-flock-peer', peerId);
+            }
+        }
+        return requestJson(fetchImpl, url, { ...init, headers }, authTokenOverride, requestTimeoutMs);
+    };
     const rosterTool = {
         name: 'flock_roster',
         description: 'List all peer harnesses registered in Flock (antigravity, dsh, chatgpt, claude, grok, codebuddy_cn, zcode, qoder, kimi, and any custom peers), their online state, capabilities, permissions, and whether Flock global pause is active.',
@@ -178,7 +187,7 @@ export function createFlockToolDefinitions(options = {}) {
             const data = (await fetchJson(`${httpUrl}/api/v1/status`, {
                 method: 'GET',
                 signal: exec.signal,
-            }));
+            }, 'flock_roster'));
             const peers = Array.isArray(data?.peers) ? data.peers : [];
             const globalPaused = Boolean(data?.paused);
             return { global_paused: globalPaused, peers };
@@ -248,7 +257,7 @@ export function createFlockToolDefinitions(options = {}) {
             const data = await fetchJson(url, {
                 method: 'GET',
                 signal: exec.signal,
-            });
+            }, 'flock_list_sessions');
             const sessions = Array.isArray(data)
                 ? data
                 : Array.isArray(data?.sessions)
@@ -343,7 +352,7 @@ export function createFlockToolDefinitions(options = {}) {
                 headers: { 'content-type': 'application/json' },
                 body: JSON.stringify(payload),
                 signal: exec.signal,
-            }));
+            }, 'flock_send'));
             const messageId = typeof res?.message_id === 'string' ? res.message_id : '';
             const resolvedRoomId = typeof res?.room_id === 'string' ? res.room_id : (roomId ?? '');
             if (resolvedRoomId) {
@@ -420,6 +429,10 @@ export function createFlockToolDefinitions(options = {}) {
                 : `${httpUrl}/api/v1/rooms/${encodeURIComponent(roomId)}/wait?${params.toString()}`;
             return await requestJson(fetchImpl, endpoint, {
                 method: 'GET',
+                headers: {
+                    'x-flock-tool': 'flock_wait_inbox',
+                    'x-flock-peer': peerId,
+                },
                 signal: exec.signal,
             }, authTokenOverride, httpTimeoutMs);
         },
@@ -466,7 +479,7 @@ export function createFlockToolDefinitions(options = {}) {
             const data = await fetchJson(`${httpUrl}/api/v1/rooms/${encodeURIComponent(roomId)}/messages${query}`, {
                 method: 'GET',
                 signal: exec.signal,
-            });
+            }, 'flock_room_history');
             const record = typeof data === 'object' && data !== null && !Array.isArray(data)
                 ? data
                 : null;
@@ -610,10 +623,10 @@ export function createFlockToolDefinitions(options = {}) {
                 headers: { 'content-type': 'application/json' },
                 body: JSON.stringify(payload),
                 signal: exec.signal,
-            });
+            }, 'flock_sessiongraph');
         },
     };
-    const postMcpGateway = (path, payload, signal) => fetchJson(`${httpUrl}${path}`, {
+    const postMcpGateway = (path, payload, toolName, signal) => fetchJson(`${httpUrl}${path}`, {
         method: 'POST',
         headers: {
             'content-type': 'application/json',
@@ -621,7 +634,7 @@ export function createFlockToolDefinitions(options = {}) {
         },
         body: JSON.stringify(payload),
         signal,
-    });
+    }, toolName);
     const mcpListTool = {
         name: 'flock_mcp_list',
         description: "List Flock-managed MCP servers and cached tool names/descriptions exposed to this DSH peer through Flock's unified MCP gateway.",
@@ -653,7 +666,7 @@ export function createFlockToolDefinitions(options = {}) {
                 ...(server !== undefined ? { server } : {}),
                 ...(query !== undefined ? { query } : {}),
             };
-            return await postMcpGateway('/api/v1/mcp/tools/list', payload, exec.signal);
+            return await postMcpGateway('/api/v1/mcp/tools/list', payload, 'flock_mcp_list', exec.signal);
         },
     };
     const mcpSchemaTool = {
@@ -684,7 +697,7 @@ export function createFlockToolDefinitions(options = {}) {
         execute: async (args, exec) => {
             const server = readRequiredString(args.server, 'server');
             const tool = readRequiredString(args.tool, 'tool');
-            return await postMcpGateway('/api/v1/mcp/tools/schema', { server, tool }, exec.signal);
+            return await postMcpGateway('/api/v1/mcp/tools/schema', { server, tool }, 'flock_mcp_schema', exec.signal);
         },
     };
     const mcpCallTool = {
@@ -729,7 +742,7 @@ export function createFlockToolDefinitions(options = {}) {
                 }
                 toolArgs = args.arguments;
             }
-            return await postMcpGateway('/api/v1/mcp/tools/call', { server, tool, arguments: toolArgs }, exec.signal);
+            return await postMcpGateway('/api/v1/mcp/tools/call', { server, tool, arguments: toolArgs }, 'flock_mcp_call', exec.signal);
         },
     };
     const goalTool = {
@@ -830,7 +843,7 @@ export function createFlockToolDefinitions(options = {}) {
                     headers: peerHeaders,
                     body: JSON.stringify(payload),
                     signal: exec.signal,
-                });
+                }, 'flock_goal');
             }
             if (op === 'get' || op === 'list') {
                 const goalId = readOptionalTrimmedString(args.goal_id);
@@ -839,7 +852,7 @@ export function createFlockToolDefinitions(options = {}) {
                         method: 'GET',
                         headers: { 'x-flock-peer': peerId },
                         signal: exec.signal,
-                    });
+                    }, 'flock_goal');
                 }
                 const statusFilter = readOptionalTrimmedString(args.status_filter);
                 const roomId = readOptionalTrimmedString(args.room_id);
@@ -851,7 +864,7 @@ export function createFlockToolDefinitions(options = {}) {
                     method: 'GET',
                     headers: { 'x-flock-peer': peerId },
                     signal: exec.signal,
-                }));
+                }, 'flock_goal'));
                 if (roomId !== undefined && Array.isArray(list)) {
                     const matched = list.find((d) => d.goal?.room_id === roomId);
                     if (!matched) {
@@ -880,7 +893,7 @@ export function createFlockToolDefinitions(options = {}) {
                     headers: peerHeaders,
                     body: JSON.stringify(payload),
                     signal: exec.signal,
-                });
+                }, 'flock_goal');
                 options.onGoalReportSuccess?.(fromSession);
                 return result;
             }
@@ -902,7 +915,7 @@ export function createFlockToolDefinitions(options = {}) {
                     headers: peerHeaders,
                     body: JSON.stringify(payload),
                     signal: exec.signal,
-                });
+                }, 'flock_goal');
             }
             throw new Error(`unsupported flock_goal operation '${op}'`);
         },

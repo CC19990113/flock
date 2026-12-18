@@ -399,6 +399,10 @@ pub struct CommandLogsResponse {
     pub db_path: String,
     pub db_bytes: u64,
     pub total_count: usize,
+    #[serde(default)]
+    pub filtered_count: usize,
+    #[serde(default)]
+    pub has_more: bool,
     pub retention_days: u32,
     pub max_cli_entries: usize,
     pub max_hook_entries: usize,
@@ -410,6 +414,10 @@ pub struct DaemonLogsResponse {
     pub log_path: String,
     pub lines: Vec<String>,
     pub total_lines: usize,
+    #[serde(default)]
+    pub matched_lines: usize,
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 /// WebSocket protocol for `/ws/ui`.
@@ -432,6 +440,7 @@ pub enum WsUiEvent {
     GoalAttention(GoalAttentionPayload),
     GoalDeleted(GoalDeletedPayload),
     CommandLogged(CommandLogEntry),
+    CommandLogsCleared,
 }
 
 #[cfg(test)]

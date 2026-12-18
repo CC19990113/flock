@@ -6319,14 +6319,31 @@ async fn hub_wires_qoder_and_kimi_across_installer_sessiongraph_assets_and_runti
 }
 
 #[tokio::test]
-async fn command_and_daemon_log_endpoints_require_admin_and_return_data() {
+async fn command_and_daemon_log_endpoints_require_admin_and_log_mcp_and_tools() {
     let store = FlockStore::open_in_memory().unwrap();
     let state = HubState::with_tokens(
         store,
         Some("peer-token-123".to_string()),
         Some("admin-token-456".to_string()),
     );
-    let app = flock_hub::build_router(state);
+    // Verify test state is strictly isolated in temp_dir (never ~/.config/flock).
+    let temp_dir = std::env::temp_dir();
+    assert!(
+        state.command_log_store.path().starts_with(&temp_dir),
+        "expected isolated temp logs.db, got {}",
+        state.command_log_store.path().display()
+    );
+    std::fs::create_dir_all(state.daemon_log_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &state.daemon_log_path,
+        "2026-12-18T15:01:00.000+08:00  INFO boot ok\n\
+         2026-12-18T15:02:00.000+08:00  WARN slow peer\n\
+         2026-12-18T15:03:00.000+08:00  INFO ready\n",
+    )
+    .unwrap();
+
+    let mut ui_rx = state.ui_tx.subscribe();
+    let app = flock_hub::build_router(Arc::clone(&state));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -6336,47 +6353,177 @@ async fn command_and_daemon_log_endpoints_require_admin_and_return_data() {
     let client = reqwest::Client::new();
     let base = format!("http://{addr}");
 
-    // 1. Peer token must be rejected with 403 Forbidden on all log endpoints.
+    // 1. Missing token (401) and Peer token (403) must be rejected on all log endpoints.
     for (method, path) in [
         (reqwest::Method::GET, "/api/v1/logs/commands"),
         (reqwest::Method::DELETE, "/api/v1/logs/commands"),
         (reqwest::Method::GET, "/api/v1/logs/daemon"),
     ] {
-        let resp = client
+        let no_auth = client
+            .request(method.clone(), format!("{base}{path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(no_auth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        let peer_resp = client
             .request(method.clone(), format!("{base}{path}"))
             .bearer_auth("peer-token-123")
             .send()
             .await
             .unwrap();
         assert_eq!(
-            resp.status(),
+            peer_resp.status(),
             reqwest::StatusCode::FORBIDDEN,
             "peer token must get 403 on {method} {path}"
         );
     }
 
-    // 2. Admin token succeeds on GET /api/v1/logs/commands & GET /api/v1/logs/daemon.
-    let cmd_resp = client
-        .get(format!("{base}/api/v1/logs/commands?limit=5"))
+    // 2. Call an MCP tool (`flock_roster`) over `/mcp?peer=antigravity` and verify auto-logging.
+    let init_resp = client
+        .post(format!("{base}/mcp?peer=antigravity"))
+        .bearer_auth("peer-token-123")
+        .header("Accept", "application/json, text/event-stream")
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "test", "version": "1.0" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(init_resp.status(), reqwest::StatusCode::OK);
+    let session_id = init_resp
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("mcp-session-id")
+        .to_string();
+
+    let call_resp = client
+        .post(format!("{base}/mcp?peer=antigravity"))
+        .bearer_auth("peer-token-123")
+        .header("Accept", "application/json, text/event-stream")
+        .header("mcp-session-id", &session_id)
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "flock_roster", "arguments": {} }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(call_resp.status(), reqwest::StatusCode::OK);
+
+    // 3. Call an HTTP endpoint tagged with `x-flock-tool` (simulating DSH native tool).
+    let dsh_resp = client
+        .get(format!("{base}/api/v1/status?check=1"))
+        .bearer_auth("peer-token-123")
+        .header("x-flock-tool", "flock_roster")
+        .header("x-flock-peer", "dsh")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dsh_resp.status(), reqwest::StatusCode::OK);
+
+    // Wait briefly for async log persistence and verify WS CommandLogged events.
+    let mut logged_commands = Vec::new();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while logged_commands.len() < 2 && tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(flock_core::WsUiEvent::CommandLogged(entry))) =
+            tokio::time::timeout(std::time::Duration::from_millis(500), ui_rx.recv()).await
+        {
+            logged_commands.push(entry);
+        }
+    }
+    assert!(
+        logged_commands.iter().any(|e| e.source == "mcp:antigravity" && e.command == "flock_roster"),
+        "expected mcp:antigravity CommandLogged event, got {logged_commands:?}"
+    );
+    assert!(
+        logged_commands.iter().any(|e| e.source == "mcp:dsh" && e.command == "flock_roster"),
+        "expected mcp:dsh CommandLogged event, got {logged_commands:?}"
+    );
+
+    // 4. Admin token succeeds on filtered GET /api/v1/logs/commands and pagination.
+    let mcp_list = client
+        .get(format!("{base}/api/v1/logs/commands?source=mcp&limit=1"))
         .bearer_auth("admin-token-456")
         .send()
         .await
         .unwrap();
-    assert_eq!(cmd_resp.status(), reqwest::StatusCode::OK);
-    let cmd_json: serde_json::Value = cmd_resp.json().await.unwrap();
-    assert_eq!(cmd_json["retention_days"], 3);
-    assert_eq!(cmd_json["max_cli_entries"], 2000);
-    assert_eq!(cmd_json["max_hook_entries"], 300);
+    assert_eq!(mcp_list.status(), reqwest::StatusCode::OK);
+    let page1: serde_json::Value = mcp_list.json().await.unwrap();
+    assert_eq!(page1["retention_days"], 3);
+    assert_eq!(page1["max_cli_entries"], 2000);
+    assert_eq!(page1["max_hook_entries"], 300);
+    assert_eq!(page1["filtered_count"], 2);
+    assert_eq!(page1["has_more"], true);
+    let first_seq = page1["entries"][0]["seq"].as_i64().unwrap();
 
+    let page2: serde_json::Value = client
+        .get(format!(
+            "{base}/api/v1/logs/commands?source=mcp&limit=5&before_seq={first_seq}"
+        ))
+        .bearer_auth("admin-token-456")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(page2["has_more"], false);
+    assert_eq!(page2["entries"].as_array().unwrap().len(), 1);
+
+    // 5. Daemon logs endpoint reads isolated temp file and supports query filter.
     let daemon_resp = client
-        .get(format!("{base}/api/v1/logs/daemon?lines=10"))
+        .get(format!("{base}/api/v1/logs/daemon?lines=10&query=warn"))
         .bearer_auth("admin-token-456")
         .send()
         .await
         .unwrap();
     assert_eq!(daemon_resp.status(), reqwest::StatusCode::OK);
     let daemon_json: serde_json::Value = daemon_resp.json().await.unwrap();
-    assert!(daemon_json["lines"].is_array());
+    assert_eq!(daemon_json["total_lines"], 3);
+    assert_eq!(daemon_json["matched_lines"], 1);
+    assert_eq!(daemon_json["lines"].as_array().unwrap().len(), 1);
+
+    // 6. DELETE /api/v1/logs/commands clears store and emits CommandLogsCleared WS event.
+    let del_resp = client
+        .delete(format!("{base}/api/v1/logs/commands"))
+        .bearer_auth("admin-token-456")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), reqwest::StatusCode::OK);
+
+    let mut saw_cleared = false;
+    let clear_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !saw_cleared && tokio::time::Instant::now() < clear_deadline {
+        if let Ok(Ok(flock_core::WsUiEvent::CommandLogsCleared)) =
+            tokio::time::timeout(std::time::Duration::from_millis(300), ui_rx.recv()).await
+        {
+            saw_cleared = true;
+        }
+    }
+    assert!(saw_cleared, "expected WsUiEvent::CommandLogsCleared");
+
+    let after_del: serde_json::Value = client
+        .get(format!("{base}/api/v1/logs/commands"))
+        .bearer_auth("admin-token-456")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(after_del["total_count"], 0);
 
     server.abort();
 }

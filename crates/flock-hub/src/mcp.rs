@@ -6,9 +6,10 @@ use crate::inbox::{
 use crate::queue::validate_and_enqueue;
 use crate::state::HubState;
 use flock_core::{
-    now_unix_secs, Attachment, CreateGoalRequest, GoalCallbackMode, GoalControlRequest,
-    GoalStatus, GoalTaskInput, GoalTaskReportRequest, GoalTaskStatus, RunState,
-    SendMessageRequest, SessionFilter, SessionRef, SessionStrategy, TargetRoute, WsUiEvent,
+    now_unix_ms, now_unix_secs, truncate_utf8_bytes, Attachment, CommandLogEntry,
+    CreateGoalRequest, GoalCallbackMode, GoalControlRequest, GoalStatus, GoalTaskInput,
+    GoalTaskReportRequest, GoalTaskStatus, RunState, SendMessageRequest, SessionFilter, SessionRef,
+    SessionStrategy, TargetRoute, WsUiEvent, COMMAND_LOG_MAX_OUTPUT_BYTES,
 };
 use flock_sessiongraph::{IndexRequest, SessionGraphError, SessionGraphQuery};
 use axum::http;
@@ -1406,7 +1407,97 @@ fn compact_goal_detail_json(detail: &flock_core::GoalDetail) -> Value {
     name = "flock",
     instructions = "Flock multi-harness communication hub & unified MCP gateway. Use flock_roster (check inbound_mode: push_gui | push_cli | pull_inbox), flock_list_sessions, flock_send, flock_wait_inbox (supports goal_id, room_id + after_message_id, or Antigravity session_id; includes status_snapshot on timeout), flock_room_history, flock_report_status, flock_sessiongraph, and flock_goal (create/get/report/control Goal DAGs) for multi-agent collaboration, and flock_mcp_list / flock_mcp_schema / flock_mcp_call to discover and call managed MCP tools."
 )]
-impl rmcp::ServerHandler for FlockMcpServer {}
+impl rmcp::ServerHandler for FlockMcpServer {
+    async fn call_tool(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::CallToolResponse, ErrorData> {
+        let started = std::time::Instant::now();
+        let timestamp_ms = now_unix_ms();
+        let tool_name = request.name.to_string();
+        let caller_peer = caller_peer_from_ctx(&self.state, &context);
+        let args_json = request
+            .arguments
+            .as_ref()
+            .and_then(|map| serde_json::to_string(map).ok())
+            .unwrap_or_default();
+
+        let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        let res = Self::tool_router().call(tcc).await;
+
+        let (ok, exit_code, output, error) = extract_mcp_tool_outcome(&res);
+        let source = caller_peer
+            .map(|p| format!("mcp:{p}"))
+            .unwrap_or_else(|| "mcp".to_string());
+        let command_line = if args_json.is_empty() || args_json == "{}" {
+            format!("mcp {tool_name}")
+        } else {
+            format!("mcp {tool_name} {args_json}")
+        };
+        let mut argv = vec!["mcp".to_string(), tool_name.clone()];
+        if !args_json.is_empty() && args_json != "{}" {
+            argv.push(args_json);
+        }
+
+        self.state.record_command_log(CommandLogEntry {
+            seq: 0,
+            id: format!("mcp-{}", uuid::Uuid::new_v4()),
+            timestamp_ms,
+            command: tool_name,
+            argv,
+            command_line,
+            cwd: None,
+            source,
+            pid: std::process::id(),
+            exit_code,
+            ok,
+            duration_ms: started.elapsed().as_millis() as u64,
+            output: truncate_utf8_bytes(&output, COMMAND_LOG_MAX_OUTPUT_BYTES),
+            error: error.map(|e| truncate_utf8_bytes(&e, COMMAND_LOG_MAX_OUTPUT_BYTES)),
+        });
+
+        res
+    }
+}
+
+fn extract_mcp_tool_outcome(
+    res: &Result<rmcp::model::CallToolResponse, ErrorData>,
+) -> (bool, i32, String, Option<String>) {
+    match res {
+        Ok(rmcp::model::CallToolResponse::Complete(result)) => {
+            let text = result
+                .content
+                .iter()
+                .filter_map(|c| c.as_text().map(|t| t.text.as_str()))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let body = if !text.is_empty() {
+                text
+            } else if result.content.is_empty() {
+                String::new()
+            } else {
+                serde_json::to_string(&result.content).unwrap_or_default()
+            };
+            if result.is_error.unwrap_or(false) {
+                (false, 1, String::new(), Some(body))
+            } else {
+                (true, 0, body, None)
+            }
+        }
+        Ok(rmcp::model::CallToolResponse::InputRequired(_)) => {
+            (true, 0, "[input_required]".to_string(), None)
+        }
+        Ok(rmcp::model::CallToolResponse::Task(task)) => (
+            true,
+            0,
+            serde_json::to_string(task).unwrap_or_default(),
+            None,
+        ),
+        Ok(_) => (true, 0, String::new(), None),
+        Err(err) => (false, 1, String::new(), Some(err.message.to_string())),
+    }
+}
 
 fn format_wait_messages(messages: &[flock_core::ChatMessage]) -> Vec<Value> {
     messages

@@ -21,10 +21,13 @@ use axum::{
 };
 use flock_adapter_antigravity::{AntigravityHookRequest, AntigravityHookResponse};
 use flock_core::{
-    now_unix_ms, DeliveryRecord, DeliveryStatus, DispatchPreference, HarnessKind, SessionStrategy,
-    WsUiEvent,
+    now_unix_ms, truncate_utf8_bytes, CommandLogEntry, DeliveryRecord, DeliveryStatus,
+    DispatchPreference, HarnessKind, SessionStrategy, WsUiEvent, COMMAND_LOG_MAX_OUTPUT_BYTES,
 };
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime};
 use tokio::net::TcpListener;
 
 pub use inbox::HubInbox;
@@ -398,11 +401,124 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         .nest("/api/v1/adapters/antigravity", antigravity_router)
         .merge(mcp_router)
         .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            log_tagged_tool_requests,
+        ))
+        .layer(middleware::from_fn_with_state(
             state,
             auth::bearer_auth_middleware,
         ))
         .layer(cors)
         .layer(middleware::from_fn(auth::host_origin_middleware))
+}
+
+/// Logs native harness tool calls (e.g. from `dsh-plugin-flock`) that tag requests with
+/// `x-flock-tool: <tool_name>` and `x-flock-peer: <peer_id>`. Untagged HTTP traffic (UI polling,
+/// health checks, etc.) incurs a single header lookup with zero body buffering.
+async fn log_tagged_tool_requests(
+    State(state): State<Arc<HubState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let Some(tool_name) = req
+        .headers()
+        .get("x-flock-tool")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    else {
+        return next.run(req).await;
+    };
+
+    let started = Instant::now();
+    let timestamp_ms = now_unix_ms();
+    let peer_raw = req
+        .headers()
+        .get("x-flock-peer")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("dsh")
+        .to_string();
+
+    const MAX_LOG_REQ_BYTES: usize = 8 * 1024 * 1024;
+    const MAX_LOG_RESP_BYTES: usize = 16 * 1024 * 1024;
+
+    let (parts, body) = req.into_parts();
+    let query_str = parts.uri.query().unwrap_or("").to_string();
+    let req_bytes = to_bytes(body, MAX_LOG_REQ_BYTES).await.unwrap_or_default();
+    let args_summary = if !req_bytes.is_empty() {
+        String::from_utf8_lossy(&req_bytes).to_string()
+    } else if !query_str.is_empty() {
+        format!("?{query_str}")
+    } else {
+        String::new()
+    };
+
+    let rebuilt = Request::from_parts(parts, Body::from(req_bytes));
+    let resp = next.run(rebuilt).await;
+    let status = resp.status();
+    let ok = status.is_success();
+
+    let content_len = resp
+        .headers()
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<usize>().ok());
+
+    let (resp_out, resp_rebuilt) = if content_len.is_some_and(|n| n > MAX_LOG_RESP_BYTES) {
+        ("[response > 16 MiB omitted]".to_string(), resp)
+    } else {
+        let (resp_parts, resp_body) = resp.into_parts();
+        match to_bytes(resp_body, MAX_LOG_RESP_BYTES).await {
+            Ok(resp_bytes) => {
+                let text = String::from_utf8_lossy(&resp_bytes).to_string();
+                (text, Response::from_parts(resp_parts, Body::from(resp_bytes)))
+            }
+            Err(_) => (
+                "[response > 16 MiB omitted]".to_string(),
+                Response::from_parts(resp_parts, Body::empty()),
+            ),
+        }
+    };
+
+    let command_line = if args_summary.is_empty() {
+        format!("mcp {tool_name}")
+    } else {
+        format!("mcp {tool_name} {args_summary}")
+    };
+    let mut argv = vec!["mcp".to_string(), tool_name.clone()];
+    if !args_summary.is_empty() {
+        argv.push(args_summary);
+    }
+
+    state.record_command_log(CommandLogEntry {
+        seq: 0,
+        id: format!("tool-{}", uuid::Uuid::new_v4()),
+        timestamp_ms,
+        command: tool_name,
+        argv,
+        command_line,
+        cwd: None,
+        source: format!("mcp:{peer_raw}"),
+        pid: std::process::id(),
+        exit_code: if ok { 0 } else { status.as_u16() as i32 },
+        ok,
+        duration_ms: started.elapsed().as_millis() as u64,
+        output: if ok {
+            truncate_utf8_bytes(&resp_out, COMMAND_LOG_MAX_OUTPUT_BYTES)
+        } else {
+            String::new()
+        },
+        error: if ok {
+            None
+        } else {
+            Some(truncate_utf8_bytes(&resp_out, COMMAND_LOG_MAX_OUTPUT_BYTES))
+        },
+    });
+
+    resp_rebuilt
 }
 
 pub async fn serve(listener: TcpListener, state: Arc<HubState>) -> std::io::Result<()> {
@@ -428,59 +544,113 @@ pub async fn serve(listener: TcpListener, state: Arc<HubState>) -> std::io::Resu
     axum::serve(listener, router).await
 }
 
+type LogFileStamp = (Option<(SystemTime, u64)>, Option<(SystemTime, u64)>);
+
+fn read_log_file_stamp(db_path: &Path) -> LogFileStamp {
+    let meta = |p: &Path| {
+        std::fs::metadata(p)
+            .ok()
+            .map(|m| (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len()))
+    };
+    let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
+    (meta(db_path), meta(&wal_path))
+}
+
 pub fn spawn_command_log_watcher(state: Arc<HubState>) {
     tokio::spawn(async move {
-        let mut last_seq = tokio::task::spawn_blocking(|| -> i64 {
-            let Ok(store) = flock_store::CommandLogStore::open_default() else {
-                return 0;
-            };
-            let _ = store.prune();
-            store.max_seq().unwrap_or(0)
-        })
-        .await
-        .unwrap_or(0);
-        let mut last_prune = std::time::Instant::now();
+        let store = state.command_log_store.clone();
+        let db_path = store.path().to_path_buf();
+        let conn_slot: Arc<Mutex<Option<flock_store::CommandLogWatcherConn>>> =
+            Arc::new(Mutex::new(None));
+
+        let init_seq = {
+            let store = store.clone();
+            let conn_slot = Arc::clone(&conn_slot);
+            tokio::task::spawn_blocking(move || -> i64 {
+                let Ok(conn) = store.open_watcher_conn(1000) else {
+                    return 0;
+                };
+                let _ = conn.prune();
+                let seq = conn.max_seq().unwrap_or(0);
+                if let Ok(mut guard) = conn_slot.lock() {
+                    *guard = Some(conn);
+                }
+                seq
+            })
+            .await
+            .unwrap_or(0)
+        };
+        state.command_log_last_seq.fetch_max(init_seq, Ordering::SeqCst);
+
+        let mut last_stamp: Option<LogFileStamp> = Some(read_log_file_stamp(&db_path));
+        let mut last_prune = Instant::now();
         let mut interval = tokio::time::interval(std::time::Duration::from_millis(800));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
         loop {
             interval.tick().await;
             let should_prune = last_prune.elapsed() >= std::time::Duration::from_secs(600);
-            let has_subscribers = state.ui_tx.receiver_count() > 0;
-            if !should_prune && !has_subscribers {
-                continue;
-            }
             if should_prune {
-                last_prune = std::time::Instant::now();
+                last_prune = Instant::now();
             }
 
-            let cur_seq = last_seq;
-            let res = tokio::task::spawn_blocking(move || {
-                let Ok(store) = flock_store::CommandLogStore::open_default() else {
-                    return (cur_seq, Vec::new());
-                };
+            let stamp = read_log_file_stamp(&db_path);
+            let stamp_changed = last_stamp.as_ref() != Some(&stamp);
+            if !should_prune && !stamp_changed {
+                continue;
+            }
+            last_stamp = Some(stamp);
+
+            let has_subscribers = state.ui_tx.receiver_count() > 0;
+            let cur_seq = state.command_log_last_seq.load(Ordering::SeqCst);
+            let store = store.clone();
+            let conn_slot = Arc::clone(&conn_slot);
+
+            let res = tokio::task::spawn_blocking(move || -> Option<(i64, Vec<flock_core::CommandLogEntry>)> {
+                let mut guard = conn_slot.lock().ok()?;
+                if guard.is_none() {
+                    *guard = store.open_watcher_conn(1000).ok();
+                }
+                let conn = guard.as_ref()?;
                 if should_prune {
-                    let _ = store.prune();
+                    let _ = conn.prune();
                 }
-                if !has_subscribers {
-                    return (cur_seq, Vec::new());
-                }
-                let max_seq = store.max_seq().unwrap_or(0);
+                let max_seq = match conn.max_seq() {
+                    Ok(s) => s,
+                    Err(_) => {
+                        // Drop cached connection on error so next tick reopens cleanly; never treat Err as 0.
+                        *guard = None;
+                        return None;
+                    }
+                };
                 if max_seq < cur_seq {
-                    // Database was cleared/reset; fetch any rows written since reset.
-                    let entries = store.list_after_seq(0, 100).unwrap_or_default();
+                    if !has_subscribers {
+                        return Some((max_seq, Vec::new()));
+                    }
+                    let entries = conn.list_after_seq(0, 100).unwrap_or_default();
                     let next_seq = entries.last().map(|e| e.seq).unwrap_or(max_seq);
-                    return (next_seq, entries);
+                    return Some((next_seq, entries));
                 }
                 if max_seq > cur_seq {
-                    let entries = store.list_after_seq(cur_seq, 100).unwrap_or_default();
+                    if !has_subscribers {
+                        // Always advance cursor when idle so reconnecting UIs avoid backlog replay storms.
+                        return Some((max_seq, Vec::new()));
+                    }
+                    let entries = conn.list_after_seq(cur_seq, 100).unwrap_or_default();
                     let next_seq = entries.last().map(|e| e.seq).unwrap_or(cur_seq);
-                    return (next_seq, entries);
+                    return Some((next_seq, entries));
                 }
-                (cur_seq, Vec::new())
+                Some((cur_seq, Vec::new()))
             })
             .await;
 
-            if let Ok((next_seq, entries)) = res {
-                last_seq = next_seq;
+            if let Ok(Some((next_seq, entries))) = res {
+                // Use atomic update; handle clear resets when next_seq < cur_seq.
+                if next_seq < cur_seq {
+                    state.command_log_last_seq.store(next_seq, Ordering::SeqCst);
+                } else {
+                    state.command_log_last_seq.fetch_max(next_seq, Ordering::SeqCst);
+                }
                 for entry in entries {
                     state.broadcast_ui(WsUiEvent::CommandLogged(entry));
                 }
