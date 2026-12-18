@@ -1181,6 +1181,7 @@ echo '{"type":"result","is_error":false,"result":"Reply from claude CLI","sessio
             messages: vec![msg.clone()],
             caller_workspace: Some("/work/repo-a".to_string()),
             is_new_session: false,
+            timeout_secs: None,
         })
         .await
         .unwrap();
@@ -1233,6 +1234,7 @@ echo '{"type":"result","is_error":false,"result":"Reply from claude CLI","sessio
             messages: vec![msg.clone()],
             caller_workspace: Some(sb.home.display().to_string()),
             is_new_session: true,
+            timeout_secs: None,
         })
         .await
         .unwrap();
@@ -1289,6 +1291,7 @@ echo '{"type":"result","is_error":false,"result":"Reply from claude CLI","sessio
             messages: vec![msg],
             caller_workspace: Some(sb.home.display().to_string()),
             is_new_session: false,
+            timeout_secs: None,
         })
         .await
         .unwrap();
@@ -1372,6 +1375,7 @@ echo '{{"type":"result","is_error":false,"result":"Finished","session_id":"claud
                 messages: vec![msg_task],
                 caller_workspace: None,
                 is_new_session: true,
+            timeout_secs: None,
             })
             .await
     });
@@ -1407,6 +1411,7 @@ echo '{{"type":"result","is_error":false,"result":"Finished","session_id":"claud
             messages: vec![msg.clone()],
             caller_workspace: None,
             is_new_session: false,
+            timeout_secs: None,
         })
         .await
         .unwrap();
@@ -1447,6 +1452,7 @@ echo '{{"type":"result","is_error":false,"result":"Finished","session_id":"claud
                 messages: vec![msg],
                 caller_workspace: None,
                 is_new_session: true,
+            timeout_secs: None,
             })
             .await
     });
@@ -1479,4 +1485,104 @@ echo '{{"type":"result","is_error":false,"result":"Finished","session_id":"claud
             .await
             .unwrap()
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn active_streaming_resets_idle_timeout_and_respects_dispatch_timeout_secs() {
+    let sb = Sandbox::new();
+    let store = FlockStore::open_in_memory().unwrap();
+    let bin_dir = sb.home.join("bin");
+    let fake_cli = make_executable_script(
+        &bin_dir,
+        "claude",
+        r#"#!/bin/sh
+case "$*" in
+  *stream_ok*)
+    echo '{"type":"system","subtype":"init","session_id":"claude-stream-ok"}'
+    sleep 0.25
+    echo '{"type":"assistant","message":{"content":[{"type":"text","text":"step1 "}]}}'
+    sleep 0.25
+    echo '{"type":"assistant","message":{"content":[{"type":"text","text":"step2 "}]}}'
+    sleep 0.25
+    echo '{"type":"assistant","message":{"content":[{"type":"text","text":"step3"}]}}'
+    sleep 0.25
+    echo '{"type":"result","is_error":false,"session_id":"claude-stream-ok","result":"finished stream"}'
+    exit 0
+    ;;
+  *silent_hang*)
+    echo '{"type":"system","subtype":"init","session_id":"claude-silent-hang"}'
+    sleep 2
+    exit 0
+    ;;
+  *slow_override*)
+    echo '{"type":"system","subtype":"init","session_id":"claude-override"}'
+    sleep 1.1
+    echo '{"type":"result","is_error":false,"session_id":"claude-override","result":"override ok"}'
+    exit 0
+    ;;
+esac
+exit 1
+"#,
+    );
+
+    let runtime = ClaudeRuntimeAdapter::new()
+        .with_layout(sb.layout.clone())
+        .with_store(store.clone())
+        .with_binary_override(Some(fake_cli), false)
+        .with_cli_timeout(std::time::Duration::from_millis(800));
+
+    let peer = claude_peer(DispatchPreference::CliOnly);
+    store.upsert_peer(&peer).unwrap();
+
+    let make_req = |room: &str, body: &str, timeout_secs: Option<u64>| AdapterDispatchRequest {
+        peer: peer.clone(),
+        room_id: room.to_string(),
+        session_key: format!("__new__:{room}"),
+        strategy: SessionStrategy::New {
+            cwd: Some(sb.home.display().to_string()),
+            title: None,
+        },
+        messages: vec![ChatMessage {
+            id: format!("msg-{room}"),
+            room_id: room.to_string(),
+            from_peer: "antigravity".to_string(),
+            from_session: Some("origin-1".to_string()),
+            content: body.to_string(),
+            reply_to: None,
+            hop_count: 0,
+            attachments: vec![],
+            created_at: now_unix_ms(),
+        }],
+        caller_workspace: None,
+        is_new_session: true,
+        timeout_secs,
+    };
+
+    // 1. Total runtime ~1.0s+ (> 800ms cli_timeout), but lines arrive every 250ms -> MUST SUCCEED
+    let ok_out = runtime
+        .dispatch(make_req("room-stream-ok", "run stream_ok", None))
+        .await
+        .expect("active streaming every 250ms must reset 800ms idle timeout");
+    assert_eq!(ok_out.actual_session_id, "claude-stream-ok");
+    assert_eq!(ok_out.direct_reply.as_deref(), Some("finished stream"));
+
+    // 2. Silent hang 2s > 800ms without output -> MUST FAIL with "without output"
+    let hang_err = runtime
+        .dispatch(make_req("room-silent-hang", "run silent_hang", None))
+        .await
+        .unwrap_err();
+    let hang_msg = hang_err.to_string();
+    assert!(
+        hang_msg.contains("claude CLI timed out after") && hang_msg.contains("without output"),
+        "expected idle timeout without output error, got: {hang_msg}"
+    );
+
+    // 3. Silent 1.1s pause > 800ms default, overridden by timeout_secs=Some(3) -> MUST SUCCEED
+    let override_out = runtime
+        .dispatch(make_req("room-override", "run slow_override", Some(3)))
+        .await
+        .expect("per-dispatch timeout_secs=Some(3) must override 800ms adapter timeout");
+    assert_eq!(override_out.actual_session_id, "claude-override");
+    assert_eq!(override_out.direct_reply.as_deref(), Some("override ok"));
 }

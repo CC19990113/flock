@@ -190,7 +190,7 @@ impl CodexRuntimeAdapter {
             binary_override: None,
             search_system_path: true,
             path_env: std::env::var("PATH").ok(),
-            cli_timeout: DEFAULT_CODEX_CLI_TIMEOUT,
+            cli_timeout: flock_core::resolve_cli_idle_timeout(DEFAULT_CODEX_CLI_TIMEOUT),
             transport_mode: CodexTransportMode::default(),
             app_server_handshake_timeout: DEFAULT_APP_SERVER_HANDSHAKE_TIMEOUT,
             elicitation_factory: None,
@@ -410,6 +410,7 @@ struct TurnInputs<'a> {
     message_id: Option<String>,
     on_session_discovered: &'a (dyn Fn(&str) + Send + Sync),
     elicitation_handler: &'a dyn ElicitationHandler,
+    timeout: Duration,
     skip_permissions: bool,
 }
 
@@ -426,7 +427,7 @@ impl CodexRuntimeAdapter {
             t.message_id.clone(),
             self.ui_tx.as_ref(),
             Some(t.on_session_discovered),
-            self.cli_timeout,
+            t.timeout,
             t.skip_permissions,
         )
         .await
@@ -451,7 +452,7 @@ impl CodexRuntimeAdapter {
             ui_tx: self.ui_tx.as_ref(),
             on_session_discovered: Some(t.on_session_discovered),
             elicitation_handler: Some(t.elicitation_handler),
-            timeout: self.cli_timeout,
+            timeout: t.timeout,
             handshake_timeout: self.app_server_handshake_timeout,
             skip_permissions: t.skip_permissions,
         })
@@ -768,6 +769,10 @@ impl HarnessRuntimeAdapter for CodexRuntimeAdapter {
             )),
         };
 
+        let effective_timeout = req
+            .timeout_secs
+            .map(Duration::from_secs)
+            .unwrap_or(self.cli_timeout);
         let turn_result = self
             .run_turn(TurnInputs {
                 codex_bin: &codex_bin,
@@ -780,6 +785,7 @@ impl HarnessRuntimeAdapter for CodexRuntimeAdapter {
                 message_id: first_msg.map(|m| m.id.clone()),
                 on_session_discovered: &on_session_discovered,
                 elicitation_handler: elicitation_handler.as_ref(),
+                timeout: effective_timeout,
                 skip_permissions: req.peer.permissions.skip_permissions,
             })
             .await;
@@ -810,6 +816,7 @@ impl HarnessRuntimeAdapter for CodexRuntimeAdapter {
                     message_id: first_msg.map(|m| m.id.clone()),
                     on_session_discovered: &on_session_discovered,
                     elicitation_handler: elicitation_handler.as_ref(),
+                    timeout: effective_timeout,
                     skip_permissions: req.peer.permissions.skip_permissions,
                 })
                 .await?

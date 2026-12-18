@@ -664,6 +664,7 @@ echo '{"sessionId":"sess_fake_100","type":"turn.completed","payload":{"response"
             caller_workspace: Some("/tmp/ws-alpha".to_string()),
             messages: vec![],
             is_new_session: false,
+            timeout_secs: None,
         })
         .await
         .unwrap();
@@ -685,6 +686,7 @@ echo '{"sessionId":"sess_fake_100","type":"turn.completed","payload":{"response"
                 caller_workspace: None,
                 messages: vec![],
                 is_new_session: true,
+            timeout_secs: None,
             })
             .await
             .unwrap();
@@ -723,6 +725,7 @@ echo '{"sessionId":"sess_fake_200","type":"turn.completed","payload":{"response"
                 caller_workspace: None,
                 messages: vec![],
                 is_new_session: true,
+            timeout_secs: None,
             })
             .await
             .unwrap();

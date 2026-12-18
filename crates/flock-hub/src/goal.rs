@@ -1,4 +1,4 @@
-use crate::queue::{dispatch_runtime_adapter_detailed, dispatch_ws_adapter};
+use crate::queue::{dispatch_runtime_adapter_with_timeout, dispatch_ws_adapter};
 use crate::state::{ActiveGoalDispatch, HubState};
 use flock_core::{
     now_unix_ms, strip_windows_verbatim_prefix, ChatMessage, CreateGoalRequest, DeliveryRecord,
@@ -890,13 +890,14 @@ async fn dispatch_claimed_task(
         }
         PeerEndpoint::Local => {
             if let Some(adapter) = state.runtime_adapter(peer.harness_kind) {
-                dispatch_runtime_adapter_detailed(
+                dispatch_runtime_adapter_with_timeout(
                     &state,
                     &adapter,
                     &peer,
                     &session_key,
                     &ephemeral_delivery,
                     std::slice::from_ref(&msg),
+                    Some(goal.lease_timeout_secs),
                 )
                 .await
             } else if state.ws_bus.is_connected(&peer.id).await {

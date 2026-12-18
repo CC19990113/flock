@@ -303,6 +303,7 @@ async fn runtime_inflight_guard_blocks_double_dispatch_and_releases_on_cancel() 
         messages: vec![sample_msg("m1", "room-1", "human", "first")],
         caller_workspace: Some("/repo/alpha".to_string()),
         is_new_session: false,
+        timeout_secs: None,
     };
     let req2 = req1.clone();
 
@@ -366,6 +367,7 @@ async fn runtime_create_session_inject_prompt_and_echo_safe_turn_completed() {
             messages: vec![sample_msg("m-in-1", &room.id, "human", "Audit crate")],
             caller_workspace: Some("/repo/alpha".to_string()),
             is_new_session: true,
+        timeout_secs: None,
         })
         .await
         .unwrap();
@@ -445,6 +447,7 @@ async fn runtime_create_session_inject_prompt_and_echo_safe_turn_completed() {
             messages: vec![sample_msg("m-in-2", &room.id, "human", "Second turn")],
             caller_workspace: Some("/repo/alpha".to_string()),
             is_new_session: false,
+        timeout_secs: None,
         })
         .await
         .unwrap();
@@ -507,6 +510,7 @@ async fn runtime_new_session_inflight_guard_blocks_duplicate_session_spawn() {
         messages: vec![sample_msg("m1", "room-new", "human", "spawn once")],
         caller_workspace: None,
         is_new_session: true,
+        timeout_secs: None,
     };
 
     let bg = Arc::clone(&adapter);
@@ -582,6 +586,7 @@ async fn runtime_turn_completed_ignores_human_initiated_turns_and_clears_stale_d
             messages: vec![sample_msg("m-a1", &room_a.id, "human", "Room A prompt")],
             caller_workspace: None,
             is_new_session: false,
+        timeout_secs: None,
         })
         .await
         .unwrap();
@@ -632,6 +637,7 @@ async fn runtime_turn_completed_ignores_human_initiated_turns_and_clears_stale_d
             messages: vec![sample_msg("m-a2", &room_a.id, "human", "Room A prompt 2")],
             caller_workspace: None,
             is_new_session: false,
+        timeout_secs: None,
         })
         .await
         .unwrap();
@@ -668,6 +674,7 @@ async fn runtime_turn_completed_ignores_human_initiated_turns_and_clears_stale_d
             messages: vec![sample_msg("m-cancel", "room-a", "human", "Cancel me")],
             caller_workspace: None,
             is_new_session: false,
+        timeout_secs: None,
         })
         .await
     });

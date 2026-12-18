@@ -573,26 +573,62 @@ pub async fn run_agy_cli(
     let mut parser = AgyStreamParser::new(peer_id, initial_session_id, room_id, message_id);
     let ui_tx_clone = ui_tx.cloned();
 
-    let stream_fut = async {
-        let mut lines = BufReader::new(stdout).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            let deltas = parser.parse_line(&line);
-            if let Some(ref tx) = ui_tx_clone {
-                for delta in deltas {
-                    let _ = tx.send(WsUiEvent::StreamDelta(delta));
+    let started = tokio::time::Instant::now();
+    let overall_cap = flock_core::cli_wall_cap(timeout);
+    let overall_deadline = started + overall_cap;
+    let mut idle_deadline = started + timeout;
+    let mut lines = BufReader::new(stdout).lines();
+
+    loop {
+        let step_deadline = idle_deadline.min(overall_deadline);
+        match tokio::time::timeout_at(step_deadline, lines.next_line()).await {
+            Ok(Ok(Some(line))) => {
+                idle_deadline = tokio::time::Instant::now() + timeout;
+                let deltas = parser.parse_line(&line);
+                if let Some(ref tx) = ui_tx_clone {
+                    for delta in deltas {
+                        let _ = tx.send(WsUiEvent::StreamDelta(delta));
+                    }
                 }
             }
+            Ok(Ok(None)) => break,
+            Ok(Err(e)) => {
+                let _ = child.kill().await;
+                stderr_task.abort();
+                return Err(FlockError::Internal(format!("agy process wait error: {e}")));
+            }
+            Err(_) => {
+                let _ = child.kill().await;
+                stderr_task.abort();
+                let now = tokio::time::Instant::now();
+                if now >= overall_deadline {
+                    return Err(FlockError::Internal(format!(
+                        "agy CLI timed out after {}s overall",
+                        overall_cap.as_secs()
+                    )));
+                }
+                return Err(FlockError::Internal(format!(
+                    "agy CLI timed out after {}s without output",
+                    timeout.as_secs()
+                )));
+            }
         }
-        child.wait().await
-    };
+    }
 
-    let status = match tokio::time::timeout(timeout, stream_fut).await {
-        Ok(res) => res.map_err(|e| FlockError::Internal(format!("agy process wait error: {e}")))?,
+    let wait_budget = timeout.min(Duration::from_secs(30));
+    let status = match tokio::time::timeout(wait_budget, child.wait()).await {
+        Ok(Ok(status)) => status,
+        Ok(Err(e)) => {
+            let _ = child.kill().await;
+            stderr_task.abort();
+            return Err(FlockError::Internal(format!("agy process wait error: {e}")));
+        }
         Err(_) => {
             let _ = child.kill().await;
+            stderr_task.abort();
             return Err(FlockError::Internal(format!(
-                "agy CLI timed out after {}s",
-                timeout.as_secs()
+                "agy CLI timed out after {}s waiting for exit",
+                wait_budget.as_secs()
             )));
         }
     };

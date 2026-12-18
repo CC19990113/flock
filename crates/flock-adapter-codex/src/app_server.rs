@@ -1140,7 +1140,9 @@ async fn drive_session(
     thread_id: &mut Option<String>,
 ) -> std::result::Result<TurnEnd, DriveError> {
     let started = Instant::now();
-    let overall_deadline = started + req.timeout;
+    let overall_cap = flock_core::cli_wall_cap(req.timeout);
+    let overall_deadline = started + overall_cap;
+    let mut idle_deadline = started + req.timeout;
     let handshake_deadline = (started + req.handshake_timeout).min(overall_deadline);
     let mut phase = Phase::Initializing;
     let mut turn_id: Option<String> = None;
@@ -1196,10 +1198,13 @@ async fn drive_session(
         let deadline = if phase == Phase::Initializing {
             handshake_deadline
         } else {
-            overall_deadline
+            idle_deadline.min(overall_deadline)
         };
         let line = match tokio::time::timeout_at(deadline, lines.next_line()).await {
-            Ok(Ok(Some(line))) => line,
+            Ok(Ok(Some(line))) => {
+                idle_deadline = Instant::now() + req.timeout;
+                line
+            }
             Ok(Ok(None)) => {
                 return Err(fail(
                     phase,
@@ -1219,10 +1224,15 @@ async fn drive_session(
                         "no `initialize` response within {}s",
                         req.handshake_timeout.as_secs()
                     ))
-                } else {
+                } else if Instant::now() >= overall_deadline {
                     // Overall timeout is fatal regardless of phase (no duplicate exec turn).
                     DriveError::MidTurn(format!(
-                        "codex app-server timed out after {}s",
+                        "codex app-server timed out after {}s overall",
+                        overall_cap.as_secs()
+                    ))
+                } else {
+                    DriveError::MidTurn(format!(
+                        "codex app-server timed out after {}s without output",
                         req.timeout.as_secs()
                     ))
                 });

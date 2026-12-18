@@ -613,32 +613,64 @@ pub async fn run_claude_cli(
     let mut last_notified_sid: Option<String> = None;
     let ui_tx_clone = ui_tx.cloned();
 
-    let stream_fut = async {
-        let mut lines = BufReader::new(stdout).lines();
-        while let Some(line) = lines.next_line().await? {
-            if !raw_stdout.is_empty() {
-                raw_stdout.push('\n');
-            }
-            raw_stdout.push_str(&line);
-            let deltas = parser.parse_line(&line);
-            if let Some(sid) = parser.discovered_session_id()
-                && last_notified_sid.as_deref() != Some(sid)
-            {
-                last_notified_sid = Some(sid.to_string());
-                if let Some(cb) = on_session_discovered {
-                    cb(sid);
+    let started = tokio::time::Instant::now();
+    let overall_cap = flock_core::cli_wall_cap(timeout);
+    let overall_deadline = started + overall_cap;
+    let mut idle_deadline = started + timeout;
+    let mut lines = BufReader::new(stdout).lines();
+
+    loop {
+        let step_deadline = idle_deadline.min(overall_deadline);
+        match tokio::time::timeout_at(step_deadline, lines.next_line()).await {
+            Ok(Ok(Some(line))) => {
+                idle_deadline = tokio::time::Instant::now() + timeout;
+                if !raw_stdout.is_empty() {
+                    raw_stdout.push('\n');
+                }
+                raw_stdout.push_str(&line);
+                let deltas = parser.parse_line(&line);
+                if let Some(sid) = parser.discovered_session_id()
+                    && last_notified_sid.as_deref() != Some(sid)
+                {
+                    last_notified_sid = Some(sid.to_string());
+                    if let Some(cb) = on_session_discovered {
+                        cb(sid);
+                    }
+                }
+                if let Some(ref tx) = ui_tx_clone {
+                    for delta in deltas {
+                        let _ = tx.send(WsUiEvent::StreamDelta(delta));
+                    }
                 }
             }
-            if let Some(ref tx) = ui_tx_clone {
-                for delta in deltas {
-                    let _ = tx.send(WsUiEvent::StreamDelta(delta));
+            Ok(Ok(None)) => break,
+            Ok(Err(e)) => {
+                let _ = child.kill().await;
+                stderr_task.abort();
+                return Err(FlockError::Internal(format!(
+                    "claude process wait error: {e}"
+                )));
+            }
+            Err(_) => {
+                let _ = child.kill().await;
+                stderr_task.abort();
+                let now = tokio::time::Instant::now();
+                if now >= overall_deadline {
+                    return Err(FlockError::Internal(format!(
+                        "claude CLI timed out after {}s overall",
+                        overall_cap.as_secs()
+                    )));
                 }
+                return Err(FlockError::Internal(format!(
+                    "claude CLI timed out after {}s without output",
+                    timeout.as_secs()
+                )));
             }
         }
-        child.wait().await
-    };
+    }
 
-    let status = match tokio::time::timeout(timeout, stream_fut).await {
+    let wait_budget = timeout.min(Duration::from_secs(30));
+    let status = match tokio::time::timeout(wait_budget, child.wait()).await {
         Ok(Ok(status)) => status,
         Ok(Err(e)) => {
             let _ = child.kill().await;
@@ -651,8 +683,8 @@ pub async fn run_claude_cli(
             let _ = child.kill().await;
             stderr_task.abort();
             return Err(FlockError::Internal(format!(
-                "claude CLI timed out after {}s",
-                timeout.as_secs()
+                "claude CLI timed out after {}s waiting for exit",
+                wait_budget.as_secs()
             )));
         }
     };

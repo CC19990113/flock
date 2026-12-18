@@ -487,7 +487,7 @@ impl AntigravityRuntimeAdapter {
             queue_notify: None,
             agy_bin_override: None,
             probe_system_agy: true,
-            cli_timeout: DEFAULT_AGY_CLI_TIMEOUT,
+            cli_timeout: flock_core::resolve_cli_idle_timeout(DEFAULT_AGY_CLI_TIMEOUT),
         }
     }
 
@@ -906,6 +906,10 @@ impl AntigravityRuntimeAdapter {
             }
         };
 
+        let effective_timeout = req
+            .timeout_secs
+            .map(Duration::from_secs)
+            .unwrap_or(self.cli_timeout);
         let first_msg = req.messages.first();
         let outcome = run_agy_cli(
             agy_bin,
@@ -916,7 +920,7 @@ impl AntigravityRuntimeAdapter {
             Some(req.room_id.clone()),
             first_msg.map(|m| m.id.clone()),
             self.ui_tx.as_ref(),
-            self.cli_timeout,
+            effective_timeout,
             req.peer.permissions.skip_permissions,
         )
         .await?;

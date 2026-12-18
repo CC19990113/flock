@@ -1327,6 +1327,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"Hello from
             }],
             caller_workspace: Some(ws_dir.display().to_string()),
             is_new_session: false,
+            timeout_secs: None,
         })
         .await
         .unwrap();
@@ -1362,6 +1363,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"Hello from
                 }],
                 caller_workspace: Some(ws_dir.display().to_string()),
                 is_new_session: true,
+            timeout_secs: None,
             })
             .await
             .unwrap();
@@ -1445,6 +1447,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"Stdout ech
                 }],
                 caller_workspace: Some(ws_dir.display().to_string()),
                 is_new_session: false,
+            timeout_secs: None,
             })
             .await
             .unwrap();
@@ -1490,6 +1493,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"wrapped o
                 }],
                 caller_workspace: Some(ws_dir.display().to_string()),
                 is_new_session: true,
+            timeout_secs: None,
             })
             .await
             .unwrap();

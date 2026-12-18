@@ -1012,6 +1012,7 @@ echo '{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"
             messages: vec![msg.clone()],
             caller_workspace: Some(sb.home.display().to_string()),
             is_new_session: true,
+            timeout_secs: None,
         })
         .await
         .unwrap();
@@ -1065,6 +1066,7 @@ echo '{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"
             messages: vec![msg.clone()],
             caller_workspace: Some(sb.home.display().to_string()),
             is_new_session: false,
+            timeout_secs: None,
         })
         .await
         .unwrap();
@@ -1083,6 +1085,7 @@ echo '{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"
             messages: vec![msg],
             caller_workspace: Some(sb.home.display().to_string()),
             is_new_session: false,
+            timeout_secs: None,
         })
         .await
         .unwrap();
@@ -1169,6 +1172,7 @@ echo '{{"type":"item.completed","item":{{"id":"m1","type":"agent_message","text"
                 messages: vec![msg_task],
                 caller_workspace: None,
                 is_new_session: true,
+            timeout_secs: None,
             })
             .await
     });
@@ -1205,6 +1209,7 @@ echo '{{"type":"item.completed","item":{{"id":"m1","type":"agent_message","text"
             messages: vec![msg.clone()],
             caller_workspace: None,
             is_new_session: false,
+            timeout_secs: None,
         })
         .await
         .unwrap();
@@ -1245,6 +1250,7 @@ echo '{{"type":"item.completed","item":{{"id":"m1","type":"agent_message","text"
                 messages: vec![msg],
                 caller_workspace: None,
                 is_new_session: true,
+            timeout_secs: None,
             })
             .await
     });

@@ -166,7 +166,7 @@ impl ClaudeRuntimeAdapter {
             binary_override: None,
             search_system_path: true,
             path_env: std::env::var("PATH").ok(),
-            cli_timeout: DEFAULT_CLAUDE_CLI_TIMEOUT,
+            cli_timeout: flock_core::resolve_cli_idle_timeout(DEFAULT_CLAUDE_CLI_TIMEOUT),
             active_sessions: Arc::new(StdMutex::new(HashSet::new())),
             sent_via_flock_send: StdMutex::new(HashMap::new()),
         }
@@ -624,6 +624,10 @@ impl HarnessRuntimeAdapter for ClaudeRuntimeAdapter {
             );
         };
 
+        let effective_timeout = req
+            .timeout_secs
+            .map(Duration::from_secs)
+            .unwrap_or(self.cli_timeout);
         let outcome = run_claude_cli(
             &claude_bin,
             &search_dirs,
@@ -635,7 +639,7 @@ impl HarnessRuntimeAdapter for ClaudeRuntimeAdapter {
             first_msg.map(|m| m.id.clone()),
             self.ui_tx.as_ref(),
             Some(&on_session_discovered),
-            self.cli_timeout,
+            effective_timeout,
             req.peer.permissions.skip_permissions,
         )
         .await?;

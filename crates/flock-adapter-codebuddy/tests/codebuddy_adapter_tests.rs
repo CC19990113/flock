@@ -1054,6 +1054,7 @@ async fn runtime_app_refusal_legacy_buddy_error_stream_busy_guard_and_anti_echo(
                 messages: vec![],
                 caller_workspace: None,
                 is_new_session: true,
+            timeout_secs: None,
             })
             .await
             .unwrap();
@@ -1140,6 +1141,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
             }],
             caller_workspace: Some(sb.home.to_string_lossy().into_owned()),
             is_new_session: true,
+            timeout_secs: None,
         };
 
         let rt_bg = Arc::clone(&rt);
@@ -1166,6 +1168,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
                 messages: vec![],
                 caller_workspace: None,
                 is_new_session: false,
+            timeout_secs: None,
             })
             .await
             .unwrap();
@@ -1231,6 +1234,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
                 messages: vec![],
                 caller_workspace: None,
                 is_new_session: false,
+            timeout_secs: None,
             })
             .await
             .unwrap();
@@ -1358,6 +1362,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"d
             messages: vec![],
             caller_workspace: None,
             is_new_session: true,
+            timeout_secs: None,
         };
 
         let rt_bg = Arc::clone(&rt);
@@ -1469,6 +1474,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
                 messages: vec![],
                 caller_workspace: None,
                 is_new_session: true,
+            timeout_secs: None,
             })
             .await
             .unwrap();
@@ -1531,6 +1537,7 @@ printf '%s\n' '{{"type":"result","subtype":"error_during_execution","is_error":t
                 messages: vec![],
                 caller_workspace: None,
                 is_new_session: true,
+            timeout_secs: None,
             })
             .await
             .unwrap_err();
@@ -1574,6 +1581,7 @@ exit 1
                 messages: vec![],
                 caller_workspace: None,
                 is_new_session: true,
+            timeout_secs: None,
             })
             .await
             .unwrap_err();

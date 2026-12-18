@@ -508,44 +508,82 @@ pub async fn run_zcode_cli(
     let mut plain_lines = Vec::new();
     let ui_tx_cloned = ui_tx.cloned();
 
-    let stream_fut = async {
-        let mut lines = BufReader::new(stdout).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let prev_parsed = parser.parsed_any_json();
-            let deltas = parser.parse_line(trimmed);
-            if !prev_parsed && !parser.parsed_any_json() {
-                plain_lines.push(trimmed.to_string());
-            }
-            if !notified_session
-                && let Some(sid) = parser.discovered_session_id()
-            {
-                notified_session = true;
-                if let Some(cb) = on_session_discovered {
-                    cb(sid);
+    let started = tokio::time::Instant::now();
+    let overall_cap = flock_core::cli_wall_cap(timeout);
+    let overall_deadline = started + overall_cap;
+    let mut idle_deadline = started + timeout;
+    let mut lines = BufReader::new(stdout).lines();
+
+    loop {
+        let step_deadline = idle_deadline.min(overall_deadline);
+        match tokio::time::timeout_at(step_deadline, lines.next_line()).await {
+            Ok(Ok(Some(line))) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                idle_deadline = tokio::time::Instant::now() + timeout;
+                let prev_parsed = parser.parsed_any_json();
+                let deltas = parser.parse_line(trimmed);
+                if !prev_parsed && !parser.parsed_any_json() {
+                    plain_lines.push(trimmed.to_string());
+                }
+                if !notified_session
+                    && let Some(sid) = parser.discovered_session_id()
+                {
+                    notified_session = true;
+                    if let Some(cb) = on_session_discovered {
+                        cb(sid);
+                    }
+                }
+                if let Some(ref tx) = ui_tx_cloned {
+                    for delta in deltas {
+                        let _ = tx.send(WsUiEvent::StreamDelta(delta));
+                    }
                 }
             }
-            if let Some(ref tx) = ui_tx_cloned {
-                for delta in deltas {
-                    let _ = tx.send(WsUiEvent::StreamDelta(delta));
+            Ok(Ok(None)) => break,
+            Ok(Err(e)) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                let _ = stderr_handle.await;
+                return Err(FlockError::Internal(format!("zcode wait failed: {e}")));
+            }
+            Err(_) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                let _ = stderr_handle.await;
+                let now = tokio::time::Instant::now();
+                if now >= overall_deadline {
+                    return Err(FlockError::Internal(format!(
+                        "zcode CLI timed out after {}s overall",
+                        overall_cap.as_secs()
+                    )));
                 }
+                return Err(FlockError::Internal(format!(
+                    "zcode CLI timed out after {}s without output",
+                    timeout.as_secs()
+                )));
             }
         }
-        child.wait().await
-    };
+    }
 
-    let status = match tokio::time::timeout(timeout, stream_fut).await {
-        Ok(res) => res.map_err(|e| FlockError::Internal(format!("zcode wait failed: {e}")))?,
+    let wait_budget = timeout.min(Duration::from_secs(30));
+    let status = match tokio::time::timeout(wait_budget, child.wait()).await {
+        Ok(Ok(status)) => status,
+        Ok(Err(e)) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let _ = stderr_handle.await;
+            return Err(FlockError::Internal(format!("zcode wait failed: {e}")));
+        }
         Err(_) => {
             let _ = child.kill().await;
             let _ = child.wait().await;
             let _ = stderr_handle.await;
             return Err(FlockError::Internal(format!(
-                "zcode CLI timed out after {}s",
-                timeout.as_secs()
+                "zcode CLI timed out after {}s waiting for exit",
+                wait_budget.as_secs()
             )));
         }
     };

@@ -299,6 +299,7 @@ async fn hook_lifecycle_tracks_state_and_stop_hook_drains_queued_messages() {
             messages: vec![make_msg("m1", "room-42", "dsh", "Please check clippy")],
             caller_workspace: Some("/Users/dev/flock".to_string()),
             is_new_session: false,
+            timeout_secs: None,
         })
         .await
         .unwrap();
@@ -483,6 +484,7 @@ async fn list_sessions_merges_all_sources_and_create_conversation_resolves_proje
             messages: vec![make_msg("m2", "room-1", "human", "Hello?")],
             caller_workspace: Some("/Users/dev/flock".to_string()),
             is_new_session: false,
+            timeout_secs: None,
         })
         .await
         .unwrap();
@@ -502,6 +504,7 @@ async fn list_sessions_merges_all_sources_and_create_conversation_resolves_proje
             messages: vec![make_msg("m3", "room-1", "human", "Start work")],
             caller_workspace: None,
             is_new_session: true,
+            timeout_secs: None,
         })
         .await
         .unwrap();
@@ -563,6 +566,7 @@ echo '{"type":"result","conversation_id":"conv-cli-77","status":"success","respo
             messages: vec![make_msg("m-cli", "room-cli", "human", "Ping CLI")],
             caller_workspace: Some(tmp.path().display().to_string()),
             is_new_session: false,
+            timeout_secs: None,
         })
         .await
         .unwrap();
@@ -772,6 +776,7 @@ async fn http_routes_serve_register_env_wait_inbox_and_hook() {
             messages: vec![make_msg("m-http", "room-http", "dsh", "Wake up!")],
             caller_workspace: Some("/Users/dev/flock".to_string()),
             is_new_session: false,
+            timeout_secs: None,
         })
         .await
         .unwrap();
@@ -820,6 +825,7 @@ async fn csrf_tokens_are_redacted_and_cli_only_preference_enforced() {
             messages: vec![make_msg("m1", "room-1", "human", "hi")],
             caller_workspace: None,
             is_new_session: false,
+            timeout_secs: None,
         })
         .await
         .unwrap();
@@ -1057,6 +1063,7 @@ async fn app_only_session_parks_waiting_idle_and_never_falls_back_to_agy_resume(
             messages: vec![make_msg("m-d1", "room-desktop", "chatgpt", "Check this")],
             caller_workspace: None,
             is_new_session: false,
+            timeout_secs: None,
         })
         .await
         .unwrap();
@@ -1084,6 +1091,7 @@ async fn app_only_session_parks_waiting_idle_and_never_falls_back_to_agy_resume(
             messages: vec![make_msg("m-d2", "room-desktop", "chatgpt", "Delivered on wake")],
             caller_workspace: None,
             is_new_session: false,
+            timeout_secs: None,
         })
         .await
         .unwrap();
@@ -1106,6 +1114,7 @@ async fn app_only_session_parks_waiting_idle_and_never_falls_back_to_agy_resume(
             messages: vec![make_msg("m-c1", "room-cli", "human", "Resume CLI")],
             caller_workspace: None,
             is_new_session: false,
+            timeout_secs: None,
         })
         .await
         .unwrap();

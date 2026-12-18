@@ -1154,6 +1154,27 @@ pub(crate) async fn dispatch_runtime_adapter_detailed(
     first_delivery: &DeliveryRecord,
     messages: &[ChatMessage],
 ) -> Result<(Option<String>, String)> {
+    dispatch_runtime_adapter_with_timeout(
+        state,
+        adapter,
+        peer,
+        session_key,
+        first_delivery,
+        messages,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn dispatch_runtime_adapter_with_timeout(
+    state: &Arc<HubState>,
+    adapter: &Arc<dyn HarnessRuntimeAdapter>,
+    peer: &PeerProfile,
+    session_key: &str,
+    first_delivery: &DeliveryRecord,
+    messages: &[ChatMessage],
+    timeout_secs: Option<u64>,
+) -> Result<(Option<String>, String)> {
     let first_msg = &messages[0];
     let caller_workspace =
         resolve_caller_workspace(state, &first_msg.from_peer, first_msg.from_session.as_deref())
@@ -1170,6 +1191,7 @@ pub(crate) async fn dispatch_runtime_adapter_detailed(
             messages: messages.to_vec(),
             caller_workspace,
             is_new_session,
+            timeout_secs,
         })
         .await?;
 

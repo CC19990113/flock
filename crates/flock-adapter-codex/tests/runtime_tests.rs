@@ -64,6 +64,7 @@ fn new_req(room: &str, ws: &Path) -> AdapterDispatchRequest {
         messages: vec![msg(room)],
         caller_workspace: Some(ws.display().to_string()),
         is_new_session: true,
+        timeout_secs: None,
     }
 }
 
@@ -78,6 +79,7 @@ fn existing_req(room: &str, sid: &str, ws: &Path) -> AdapterDispatchRequest {
         messages: vec![msg(room)],
         caller_workspace: Some(ws.display().to_string()),
         is_new_session: false,
+        timeout_secs: None,
     }
 }
 

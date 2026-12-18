@@ -77,6 +77,25 @@ pub struct AdapterDispatchRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caller_workspace: Option<String>,
     pub is_new_session: bool,
+    /// Optional per-dispatch CLI idle timeout override in seconds (e.g. Goal `lease_timeout_secs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+}
+
+/// Resolves the default headless CLI idle timeout from `FLOCK_CLI_TIMEOUT_SECS` (clamped `60..=86_400`),
+/// falling back to `default` when unset or invalid.
+pub fn resolve_cli_idle_timeout(default: std::time::Duration) -> std::time::Duration {
+    if let Ok(raw) = std::env::var("FLOCK_CLI_TIMEOUT_SECS")
+        && let Ok(secs) = raw.trim().parse::<u64>()
+    {
+        return std::time::Duration::from_secs(secs.clamp(60, 86_400));
+    }
+    default
+}
+
+/// Computes the overall safety wall-clock ceiling (`idle_timeout * 6`) for active streaming CLI turns.
+pub fn cli_wall_cap(idle_timeout: std::time::Duration) -> std::time::Duration {
+    idle_timeout.saturating_mul(6)
 }
 
 /// Outcome returned by [`HarnessRuntimeAdapter::dispatch`].
