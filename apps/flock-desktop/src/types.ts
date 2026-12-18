@@ -483,6 +483,18 @@ export interface InstallUpdateResult {
   message: string;
 }
 
+export interface PostUpdateSyncResult {
+  ran: boolean;
+  previousVersion?: string | null;
+  currentVersion: string;
+  daemonRestarted: boolean;
+  applyOk: boolean;
+  applyChanged: boolean;
+  applyError?: string | null;
+  doctorOk: boolean;
+  failedChecks: string[];
+}
+
 export interface CommandLogEntry {
   seq: number;
   id: string;

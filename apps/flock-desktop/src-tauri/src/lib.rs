@@ -24,7 +24,7 @@ fn flock_base_addr() -> String {
         .unwrap_or_else(|| "127.0.0.1:47200".to_string())
 }
 
-fn flock_http_url() -> String {
+pub(crate) fn flock_http_url() -> String {
     format!("http://{}", flock_base_addr())
 }
 
@@ -75,7 +75,7 @@ fn user_home_dir_fallback() -> Option<PathBuf> {
     )
 }
 
-fn flock_home_dir() -> PathBuf {
+pub(crate) fn flock_home_dir() -> PathBuf {
     if let Ok(val) = std::env::var("FLOCK_HOME") {
         let trimmed = val.trim();
         if !trimmed.is_empty() {
@@ -120,7 +120,7 @@ fn read_auth_token() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn with_auth(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+pub(crate) fn with_auth(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
     if let Some(token) = read_admin_token() {
         req.bearer_auth(token)
     } else {
@@ -2525,7 +2525,7 @@ fn update_tray_ui(app: &AppHandle) {
     let _ = handles.tray.set_tooltip(Some(&tooltip));
 }
 
-fn resolve_flock_binary() -> Option<PathBuf> {
+pub(crate) fn resolve_flock_binary() -> Option<PathBuf> {
     const FLOCK_BIN_NAME: &str = if cfg!(windows) { "flock.exe" } else { "flock" };
 
     if let Ok(env_bin) = std::env::var("FLOCK_BIN") {
@@ -2627,8 +2627,23 @@ async fn ensure_daemon_running(app: AppHandle) {
         .unwrap_or_default();
     let health_url = format!("{}/healthz", flock_http_url());
 
-    if client.get(&health_url).send().await.map(|r| r.status().is_success()).unwrap_or(false) {
-        return;
+    if let Ok(resp) = client.get(&health_url).send().await {
+        if resp.status().is_success() {
+            if let Ok(body) = resp.json::<Value>().await {
+                if body["version"]
+                    .as_str()
+                    .is_some_and(|v| updater::is_newer_version(v, env!("CARGO_PKG_VERSION")))
+                {
+                    let _ = updater::restart_daemon_service_and_wait(
+                        &client,
+                        &health_url,
+                        Duration::from_secs(6),
+                    )
+                    .await;
+                }
+            }
+            return;
+        }
     }
 
     let Some(bin) = resolve_flock_binary() else {
@@ -2935,7 +2950,8 @@ pub fn run() {
             sync_app_preferences,
             updater::check_app_update,
             updater::download_and_install_update,
-            updater::open_external_url
+            updater::open_external_url,
+            updater::run_post_update_sync
         ])
         .setup(|app| {
             let status_item = MenuItem::with_id(

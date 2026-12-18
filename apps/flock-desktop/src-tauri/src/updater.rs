@@ -2,11 +2,16 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter};
+
+static LAST_SYNC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+static POST_UPDATE_SYNC_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 
 const GITHUB_LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/CC19990113/flock/releases/latest";
@@ -49,6 +54,324 @@ pub struct UpdateProgressPayload {
 pub struct InstallUpdateResult {
     pub action: String,
     pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PostUpdateSyncResult {
+    pub ran: bool,
+    pub previous_version: Option<String>,
+    pub current_version: String,
+    pub daemon_restarted: bool,
+    pub apply_ok: bool,
+    pub apply_changed: bool,
+    pub apply_error: Option<String>,
+    pub doctor_ok: bool,
+    pub failed_checks: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PostUpdateSyncDecision {
+    AlreadySynced,
+    FirstInstallNeedsStamp,
+    NeedsSync { previous_version: Option<String> },
+}
+
+#[derive(Debug, Deserialize)]
+struct DaemonHealthPayload {
+    #[serde(default)]
+    version: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApplySummaryPayload {
+    #[serde(default)]
+    changed: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct DoctorCheckPayload {
+    name: String,
+    ok: bool,
+    message: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct DoctorSummaryPayload {
+    #[serde(default)]
+    checks: Vec<DoctorCheckPayload>,
+}
+
+fn evaluate_post_update_sync_action(
+    flock_home: &Path,
+    current_version: &str,
+) -> PostUpdateSyncDecision {
+    let marker_path = flock_home.join("last-synced-version");
+    match std::fs::read_to_string(&marker_path) {
+        Ok(raw) => {
+            let prev = raw.trim().to_string();
+            if prev == current_version {
+                PostUpdateSyncDecision::AlreadySynced
+            } else if prev.is_empty() {
+                if flock_home.join("stash.json").is_file() {
+                    PostUpdateSyncDecision::NeedsSync {
+                        previous_version: None,
+                    }
+                } else {
+                    PostUpdateSyncDecision::FirstInstallNeedsStamp
+                }
+            } else {
+                PostUpdateSyncDecision::NeedsSync {
+                    previous_version: Some(prev),
+                }
+            }
+        }
+        Err(_) => {
+            if flock_home.join("stash.json").is_file() {
+                PostUpdateSyncDecision::NeedsSync {
+                    previous_version: None,
+                }
+            } else {
+                PostUpdateSyncDecision::FirstInstallNeedsStamp
+            }
+        }
+    }
+}
+
+fn write_last_synced_version(flock_home: &Path, version: &str) -> std::io::Result<()> {
+    std::fs::create_dir_all(flock_home)?;
+    let dest = flock_home.join("last-synced-version");
+    let seq = LAST_SYNC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = flock_home.join(format!(
+        ".last-synced-version.tmp-{}-{seq}",
+        std::process::id()
+    ));
+    let payload = format!("{}\n", version.trim());
+    std::fs::write(&tmp, payload.as_bytes())?;
+    match std::fs::rename(&tmp, &dest) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp);
+            #[cfg(windows)]
+            if err.kind() == std::io::ErrorKind::PermissionDenied {
+                std::fs::write(&dest, payload.as_bytes())?;
+                return Ok(());
+            }
+            Err(err)
+        }
+    }
+}
+
+pub(crate) async fn restart_daemon_service_and_wait(
+    client: &reqwest::Client,
+    health_url: &str,
+    timeout: Duration,
+) -> bool {
+    let Some(bin) = crate::resolve_flock_binary() else {
+        return false;
+    };
+    let spawn_res = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(&bin);
+        cmd.args(["service", "restart"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        cmd.status()
+    })
+    .await;
+
+    let ok_exec = matches!(spawn_res, Ok(Ok(st)) if st.success());
+    if !ok_exec {
+        return false;
+    }
+
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if let Ok(resp) = client.get(health_url).send().await {
+            if resp.status().is_success() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[tauri::command]
+pub async fn run_post_update_sync() -> Result<PostUpdateSyncResult, String> {
+    let lock = POST_UPDATE_SYNC_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
+    let _guard = lock.lock().await;
+
+    let flock_home = crate::flock_home_dir();
+    let previous_version = match evaluate_post_update_sync_action(&flock_home, CURRENT_VERSION) {
+        PostUpdateSyncDecision::AlreadySynced => {
+            return Ok(PostUpdateSyncResult {
+                ran: false,
+                previous_version: Some(CURRENT_VERSION.to_string()),
+                current_version: CURRENT_VERSION.to_string(),
+                daemon_restarted: false,
+                apply_ok: true,
+                apply_changed: false,
+                apply_error: None,
+                doctor_ok: true,
+                failed_checks: Vec::new(),
+            });
+        }
+        PostUpdateSyncDecision::FirstInstallNeedsStamp => {
+            let _ = write_last_synced_version(&flock_home, CURRENT_VERSION);
+            return Ok(PostUpdateSyncResult {
+                ran: false,
+                previous_version: None,
+                current_version: CURRENT_VERSION.to_string(),
+                daemon_restarted: false,
+                apply_ok: true,
+                apply_changed: false,
+                apply_error: None,
+                doctor_ok: true,
+                failed_checks: Vec::new(),
+            });
+        }
+        PostUpdateSyncDecision::NeedsSync { previous_version } => previous_version,
+    };
+
+    let base_url = crate::flock_http_url();
+    let health_url = format!("{base_url}/healthz");
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| format!("Failed to initialize HTTP client: {e}"))?;
+
+    let mut health_version: Option<String> = None;
+    let health_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Ok(resp) = client
+            .get(&health_url)
+            .timeout(Duration::from_millis(900))
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                health_version = resp
+                    .json::<DaemonHealthPayload>()
+                    .await
+                    .ok()
+                    .map(|p| p.version);
+                break;
+            }
+        }
+        if Instant::now() >= health_deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+
+    let Some(daemon_ver) = health_version else {
+        return Ok(PostUpdateSyncResult {
+            ran: false,
+            previous_version,
+            current_version: CURRENT_VERSION.to_string(),
+            daemon_restarted: false,
+            apply_ok: false,
+            apply_changed: false,
+            apply_error: Some("flockd is not reachable yet".to_string()),
+            doctor_ok: false,
+            failed_checks: Vec::new(),
+        });
+    };
+
+    let mut daemon_restarted = false;
+    if !daemon_ver.is_empty() && is_newer_version(&daemon_ver, CURRENT_VERSION) {
+        daemon_restarted =
+            restart_daemon_service_and_wait(&client, &health_url, Duration::from_secs(8)).await;
+    }
+
+    let apply_url = format!("{base_url}/api/v1/harnesses/apply");
+    let mut apply_ok = false;
+    let mut apply_changed = false;
+    let mut apply_error: Option<String> = None;
+
+    match crate::with_auth(client.post(&apply_url))
+        .json(&serde_json::json!({ "target": "all", "dry_run": false }))
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => {
+            apply_ok = true;
+            if let Ok(summary) = resp.json::<ApplySummaryPayload>().await {
+                apply_changed = summary.changed;
+            }
+        }
+        Ok(resp) => {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            let detail = body.trim();
+            apply_error = Some(if detail.is_empty() {
+                format!("HTTP {status}")
+            } else {
+                format!("HTTP {status}: {detail}")
+            });
+        }
+        Err(err) => {
+            apply_error = Some(err.to_string());
+        }
+    }
+
+    let doctor_url = format!("{base_url}/api/v1/harnesses/doctor");
+    let mut failed_checks = Vec::new();
+    match crate::with_auth(client.get(&doctor_url))
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => match resp.json::<DoctorSummaryPayload>().await {
+            Ok(report) => {
+                for chk in report.checks {
+                    if !chk.ok {
+                        failed_checks.push(format!("{}: {}", chk.name, chk.message));
+                    }
+                }
+            }
+            Err(err) => {
+                failed_checks.push(format!("doctor_parse: {err}"));
+            }
+        },
+        Ok(resp) => {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            let detail = body.trim();
+            failed_checks.push(if detail.is_empty() {
+                format!("doctor_http: HTTP {status}")
+            } else {
+                format!("doctor_http: HTTP {status}: {detail}")
+            });
+        }
+        Err(err) => {
+            failed_checks.push(format!("doctor_request: {err}"));
+        }
+    }
+
+    let doctor_ok = failed_checks.is_empty();
+    if apply_ok {
+        let _ = write_last_synced_version(&flock_home, CURRENT_VERSION);
+    }
+
+    Ok(PostUpdateSyncResult {
+        ran: true,
+        previous_version,
+        current_version: CURRENT_VERSION.to_string(),
+        daemon_restarted,
+        apply_ok,
+        apply_changed,
+        apply_error,
+        doctor_ok,
+        failed_checks,
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -545,13 +868,22 @@ if [ -w "$HOME/.cargo/bin" ] && [ -x "$HOME/.cargo/bin/flock" ] && [ -x "$TARGET
   install -m 755 "$TARGET_APP/Contents/MacOS/flock" "$HOME/.cargo/bin/flock.update-new" && mv "$HOME/.cargo/bin/flock.update-new" "$HOME/.cargo/bin/flock"
 fi
 if [ -x "$TARGET_APP/Contents/MacOS/flock" ]; then
-  "$TARGET_APP/Contents/MacOS/flock" service restart >/dev/null 2>&1 || true
-  sleep 1
-  "$TARGET_APP/Contents/MacOS/flock" apply all >/dev/null 2>&1 || true
+  if [ -n "$FLOCK_LOG_DIR" ]; then
+    mkdir -p "$FLOCK_LOG_DIR" 2>/dev/null || true
+    LOG_FILE="$FLOCK_LOG_DIR/update-sync.log"
+    "$TARGET_APP/Contents/MacOS/flock" service restart >>"$LOG_FILE" 2>&1 || true
+    sleep 1
+    "$TARGET_APP/Contents/MacOS/flock" apply all >>"$LOG_FILE" 2>&1 || true
+  else
+    "$TARGET_APP/Contents/MacOS/flock" service restart >/dev/null 2>&1 || true
+    sleep 1
+    "$TARGET_APP/Contents/MacOS/flock" apply all >/dev/null 2>&1 || true
+  fi
 fi
 open "$TARGET_APP"
 "#;
 
+    let log_dir = crate::flock_home_dir().join("logs");
     Command::new("/bin/sh")
         .arg("-c")
         .arg(script)
@@ -560,6 +892,7 @@ open "$TARGET_APP"
         .env("NEW_APP", &new_app)
         .env("OLD_APP", &old_app)
         .env("TEMP_DIR", &stage_dir)
+        .env("FLOCK_LOG_DIR", &log_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -640,9 +973,17 @@ try {
   if ($proc -and $proc.ExitCode -eq 0) {
     $flockExe = & $findFlockExe
     if ($flockExe) {
-      & $flockExe service restart *> $null
-      Start-Sleep -Seconds 1
-      & $flockExe apply all *> $null
+      if ($env:FLOCK_LOG_DIR) {
+        New-Item -ItemType Directory -Force -Path $env:FLOCK_LOG_DIR | Out-Null
+        $logFile = Join-Path $env:FLOCK_LOG_DIR 'update-sync.log'
+        & $flockExe service restart *>> $logFile
+        Start-Sleep -Seconds 1
+        & $flockExe apply all *>> $logFile
+      } else {
+        & $flockExe service restart *> $null
+        Start-Sleep -Seconds 1
+        & $flockExe apply all *> $null
+      }
     }
 
     $appCandidates = @()
@@ -664,6 +1005,7 @@ try {
 }
 "#;
 
+    let log_dir = crate::flock_home_dir().join("logs");
     Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps_script])
         .env("FLOCK_OLD_PID", &pid_str)
@@ -671,6 +1013,7 @@ try {
         .env("FLOCK_STAGE_DIR", &stage_dir)
         .env("FLOCK_APP_EXE", &app_exe)
         .env("FLOCK_CLI_HINT", &cli_hint)
+        .env("FLOCK_LOG_DIR", &log_dir)
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -863,5 +1206,57 @@ notavalidhash  Flock_0.2.6_x64-setup.exe
         assert!(validate_external_https_url("javascript:alert(1)").is_err());
         assert!(validate_external_https_url("https://example.com\r\ncalc.exe").is_err());
         assert!(validate_external_https_url("https://example.com & calc.exe").is_err());
+    }
+
+    struct TempDirGuard(PathBuf);
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            let seq = LAST_SYNC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn post_update_sync_decision_handles_fresh_upgrade_and_same_version() {
+        let tmp = TempDirGuard::new("flock-post-update-sync");
+        let home = &tmp.0;
+
+        // Fresh install without stash.json -> stamp without forcing apply
+        assert_eq!(
+            evaluate_post_update_sync_action(home, "0.2.10"),
+            PostUpdateSyncDecision::FirstInstallNeedsStamp
+        );
+
+        // Pre-existing stash.json without marker -> upgrade sync needed (legacy version)
+        std::fs::write(home.join("stash.json"), "{}").unwrap();
+        assert_eq!(
+            evaluate_post_update_sync_action(home, "0.2.10"),
+            PostUpdateSyncDecision::NeedsSync {
+                previous_version: None
+            }
+        );
+
+        // Older synced version marker -> upgrade sync needed with previous version
+        write_last_synced_version(home, "0.2.9").unwrap();
+        assert_eq!(
+            evaluate_post_update_sync_action(home, "0.2.10"),
+            PostUpdateSyncDecision::NeedsSync {
+                previous_version: Some("0.2.9".to_string())
+            }
+        );
+
+        // Matching version marker -> skip sync
+        write_last_synced_version(home, "0.2.10").unwrap();
+        assert_eq!(
+            evaluate_post_update_sync_action(home, "0.2.10"),
+            PostUpdateSyncDecision::AlreadySynced
+        );
     }
 }

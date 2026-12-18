@@ -69,6 +69,7 @@ import type {
   LiveStreamState,
   PeerProfile,
   PeerStatusSummary,
+  PostUpdateSyncResult,
   Room,
   SessionGraphProgressPayload,
   SessionGraphSetupResponse,
@@ -1143,6 +1144,7 @@ export const App: React.FC = () => {
   }, [refreshAll]);
 
   const notifiedUpdateVersionRef = useRef<string | null>(null);
+  const postUpdateSyncTriggeredRef = useRef(false);
   const updateInfoRef = useRef<UpdateCheckResult | null>(null);
   updateInfoRef.current = updateInfo;
   const installingUpdateRef = useRef(false);
@@ -1279,10 +1281,63 @@ export const App: React.FC = () => {
   }, [handleCheckUpdate]);
 
   // Refresh harness detection once when daemon comes online (instead of every 10s poll)
+  // and run one-shot silent post-update `apply all` + `doctor` sync when app version changed.
   useEffect(() => {
     if (!online) return;
     lastWakeDetectAtRef.current = Date.now();
     void refreshHarnesses(true);
+
+    if (!isTauriEnv() || postUpdateSyncTriggeredRef.current) return;
+    postUpdateSyncTriggeredRef.current = true;
+
+    let cancelled = false;
+    void (async () => {
+      try {
+        const { invoke } = await import("@tauri-apps/api/core");
+        const res = await invoke<PostUpdateSyncResult>("run_post_update_sync");
+        if (cancelled || !res?.ran) return;
+        void refreshHarnesses(false);
+        if (!res.applyOk) {
+          toast.error(
+            fmt(tRef.current.settings.update.postUpdateApplyFailedTitle, {
+              version: res.currentVersion,
+            }),
+            {
+              description: res.applyError || tRef.current.settings.update.postUpdateCheckHint,
+              duration: 12000,
+              action: {
+                label: tRef.current.harnesses.goConfigure,
+                onClick: () => setActiveTab("harnesses"),
+              },
+            }
+          );
+        } else if (!res.doctorOk && res.failedChecks.length > 0) {
+          const preview = res.failedChecks.slice(0, 2).join(" · ");
+          toast.warning(
+            fmt(tRef.current.settings.update.postUpdateDoctorWarnTitle, {
+              version: res.currentVersion,
+              count: String(res.failedChecks.length),
+            }),
+            {
+              description: `${preview} — ${tRef.current.settings.update.postUpdateCheckHint}`,
+              duration: 12000,
+              action: {
+                label: tRef.current.harnesses.goConfigure,
+                onClick: () => setActiveTab("harnesses"),
+              },
+            }
+          );
+        }
+      } catch {
+        if (!cancelled) {
+          postUpdateSyncTriggeredRef.current = false;
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
   }, [online, refreshHarnesses]);
 
   // Re-detect harnesses whenever the window is brought back into focus / un-minimized

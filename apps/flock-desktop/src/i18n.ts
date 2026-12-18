@@ -417,6 +417,9 @@ export interface Messages {
       availableToast: string;
       updateNowAction: string;
       viewUpdateAction: string;
+      postUpdateApplyFailedTitle: string;
+      postUpdateDoctorWarnTitle: string;
+      postUpdateCheckHint: string;
     };
   };
   mcp: {
@@ -1461,6 +1464,9 @@ const EN_MESSAGES: Messages = {
       availableToast: "New version Flock v{version} is available.",
       updateNowAction: "Update Now",
       viewUpdateAction: "View Update",
+      postUpdateApplyFailedTitle: "Post-update plugin sync failed (v{version})",
+      postUpdateDoctorWarnTitle: "Post-update check for v{version} found {count} issue(s)",
+      postUpdateCheckHint: "Open Integrations to inspect and re-apply.",
     },
   },
   mcp: {
@@ -2537,6 +2543,9 @@ const ZH_MESSAGES: Messages = {
       availableToast: "发现新版本 Flock v{version}。",
       updateNowAction: "立即更新",
       viewUpdateAction: "查看更新",
+      postUpdateApplyFailedTitle: "升级至 v{version} 后自动同步插件失败",
+      postUpdateDoctorWarnTitle: "升级至 v{version} 后体检发现 {count} 项异常",
+      postUpdateCheckHint: "请前往「接入管理」查看详情并重新应用。",
     },
   },
   mcp: {
