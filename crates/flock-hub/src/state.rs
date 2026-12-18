@@ -145,6 +145,7 @@ pub struct HubState {
     pub queue_notify: Arc<Notify>,
     pub goal_notify: Arc<Notify>,
     pub active_goal_dispatches: std::sync::Mutex<HashMap<String, ActiveGoalDispatch>>,
+    pub active_room_peer_sessions: std::sync::Mutex<HashMap<(String, String), String>>,
     pub gui_turn_settle_ms: AtomicU64,
     pub hub_inbox: Arc<HubInbox>,
     pub harness_manager: Arc<dyn HarnessManager>,
@@ -777,6 +778,7 @@ impl HubState {
             queue_notify,
             goal_notify,
             active_goal_dispatches: std::sync::Mutex::new(HashMap::new()),
+            active_room_peer_sessions: std::sync::Mutex::new(HashMap::new()),
             gui_turn_settle_ms: AtomicU64::new(gui_turn_settle_ms),
             hub_inbox,
             harness_manager,
@@ -1178,7 +1180,40 @@ impl HubState {
         Ok(run_id)
     }
 
+    pub fn record_active_room_peer_session(&self, room_id: &str, peer_id: &str, session_id: &str) {
+        let rid = room_id.trim();
+        let pid = peer_id.trim();
+        let sid = session_id.trim();
+        if rid.is_empty() || pid.is_empty() || sid.is_empty() || sid.starts_with("__new__:") {
+            return;
+        }
+        let mut map = self
+            .active_room_peer_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map.len() > 512 && !map.contains_key(&(rid.to_string(), pid.to_string())) {
+            if let Some(first_key) = map.keys().next().cloned() {
+                map.remove(&first_key);
+            }
+        }
+        map.insert((rid.to_string(), pid.to_string()), sid.to_string());
+    }
+
+    pub fn latest_active_room_peer_session(&self, room_id: &str, peer_id: &str) -> Option<String> {
+        let map = self
+            .active_room_peer_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.get(&(room_id.trim().to_string(), peer_id.trim().to_string()))
+            .cloned()
+    }
+
     pub fn broadcast_ui(&self, event: WsUiEvent) {
+        if let WsUiEvent::StreamDelta(ref delta) = event
+            && let Some(ref rid) = delta.room_id
+        {
+            self.record_active_room_peer_session(rid, &delta.peer_id, &delta.session_id);
+        }
         let _ = self.ui_tx.send(event);
     }
 

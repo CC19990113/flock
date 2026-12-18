@@ -549,6 +549,21 @@ fn infer_sender_session_from_deliveries(
                 Some(candidate.to_string())
             }
         })
+        .or_else(|| {
+            let candidate = state.latest_active_room_peer_session(room_id, from_peer)?;
+            if is_session_owned_by_other_peer(
+                state,
+                from_peer,
+                &candidate,
+                room_id,
+                recent_msgs,
+                recent_deliveries,
+            ) {
+                None
+            } else {
+                Some(candidate)
+            }
+        })
 }
 
 fn sanitize_sender_session(
@@ -1824,5 +1839,62 @@ mod tests {
         .unwrap();
 
         assert_eq!(resolved.as_deref(), Some("codex-01a2"));
+    }
+
+    #[tokio::test]
+    async fn mid_turn_new_session_infers_from_session_from_stream_delta() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FlockStore::open(dir.path()).unwrap();
+        store.ensure_room(Some("room-mid"), Some("Mid-turn New Session")).unwrap();
+        store.insert_message(&ChatMessage {
+            id: "msg-req".to_string(),
+            room_id: "room-mid".to_string(),
+            from_peer: "antigravity".to_string(),
+            from_session: Some("agy-1".to_string()),
+            content: "run check".to_string(),
+            reply_to: None,
+            hop_count: 1,
+            attachments: Vec::new(),
+            created_at: 1_000,
+        }).unwrap();
+        store.insert_delivery(&DeliveryRecord {
+            id: "del-mid".to_string(),
+            message_id: "msg-req".to_string(),
+            room_id: "room-mid".to_string(),
+            from_peer: "antigravity".to_string(),
+            target_peer: "claude".to_string(),
+            target_session: Some("__new__:room-mid:msg-req".to_string()),
+            session_strategy: SessionStrategy::New {
+                title: Some("Mid".to_string()),
+                cwd: None,
+            },
+            status: DeliveryStatus::Dispatched,
+            attempts: 1,
+            last_error: None,
+            debounce_until: None,
+            next_retry_at: None,
+            created_at: 1_001,
+            updated_at: 1_001,
+            delivered_at: None,
+        }).unwrap();
+
+        let state = Arc::new(HubState::new(store));
+        state.broadcast_ui(WsUiEvent::StreamDelta(flock_core::StreamDeltaPayload {
+            peer_id: "claude".to_string(),
+            session_id: "claude-real-mid-1".to_string(),
+            room_id: Some("room-mid".to_string()),
+            message_id: Some("msg-req".to_string()),
+            kind: flock_core::StreamDeltaKind::Thinking,
+            delta: "checking...".to_string(),
+            call_id: None,
+            tool_name: None,
+            tool_input: None,
+            tool_output: None,
+            is_error: None,
+        }));
+
+        let recent = state.store.list_room_messages("room-mid", 20).unwrap();
+        let inferred = sanitize_sender_session(&state, "claude", None, "room-mid", &recent);
+        assert_eq!(inferred.as_deref(), Some("claude-real-mid-1"));
     }
 }

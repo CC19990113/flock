@@ -2334,6 +2334,7 @@ impl FederationManager {
                             .is_some_and(|s| !s.is_empty() && !s.starts_with("__new__:"))
                 })
                 .and_then(|d| d.target_session)
+                .or_else(|| state.latest_active_room_peer_session(&msg.room_id, &msg.from_peer))
         });
         let mut effective_msg = msg.clone();
         if effective_msg.from_session.is_none() {
@@ -4936,6 +4937,13 @@ fn spawn_stream_delta_mirror(state: Arc<HubState>) {
         loop {
             match rx.recv().await {
                 Ok(WsUiEvent::StreamDelta(delta)) => {
+                    if let Some(ref rid) = delta.room_id {
+                        state.record_active_room_peer_session(
+                            rid,
+                            &delta.peer_id,
+                            &delta.session_id,
+                        );
+                    }
                     state
                         .federation
                         .mirror_stream_delta_to_federation(&state, &delta)
