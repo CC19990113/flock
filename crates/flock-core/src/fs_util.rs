@@ -84,6 +84,38 @@ pub fn atomic_write_bytes(
     }
 
     if let Err(err) = fs::rename(&tmp_path, dest) {
+        #[cfg(windows)]
+        if err.kind() == std::io::ErrorKind::PermissionDenied {
+            let mut last_err = err;
+            let mut renamed = false;
+            for delay_ms in [25u64, 75, 150] {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                match fs::rename(&tmp_path, dest) {
+                    Ok(()) => {
+                        renamed = true;
+                        break;
+                    }
+                    Err(retry_err) => {
+                        last_err = retry_err;
+                    }
+                }
+            }
+            if renamed {
+                return Ok(());
+            }
+            let _ = fs::remove_file(&tmp_path);
+            if last_err.kind() == std::io::ErrorKind::PermissionDenied {
+                let mut file = fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(dest)?;
+                file.write_all(bytes)?;
+                file.sync_all()?;
+                return Ok(());
+            }
+            return Err(last_err.into());
+        }
         let _ = fs::remove_file(&tmp_path);
         return Err(err.into());
     }

@@ -477,10 +477,12 @@ impl HarnessInstallerAdapter for AntigravityInstallerAdapter {
                 bridge_path
             )
         } else {
+            let redacted_url =
+                flock_core::redact_secrets(mcp_inspect.legacy_url.as_deref().unwrap_or(""));
             format!(
                 "Antigravity Flock plugin valid at {} (mcp_url={})",
                 dest.display(),
-                mcp_inspect.legacy_url.as_deref().unwrap_or("")
+                redacted_url
             )
         };
         checks.push(DoctorCheck {
@@ -863,6 +865,11 @@ fn atomic_swap_directory(dest: &Path, files: &BTreeMap<PathBuf, FileEntry>) -> R
 
     let moved_prev = if dest.exists() {
         if let Err(err) = fs::rename(dest, &previous) {
+            #[cfg(windows)]
+            if err.kind() == std::io::ErrorKind::PermissionDenied {
+                let _ = fs::remove_dir_all(&staging);
+                return in_place_sync_directory(dest, files);
+            }
             let _ = fs::remove_dir_all(&staging);
             return Err(err.into());
         }
@@ -872,15 +879,61 @@ fn atomic_swap_directory(dest: &Path, files: &BTreeMap<PathBuf, FileEntry>) -> R
     };
 
     if let Err(err) = fs::rename(&staging, dest) {
-        if moved_prev {
-            let _ = fs::rename(&previous, dest);
-        }
+        let restored = if moved_prev {
+            fs::rename(&previous, dest).is_ok()
+        } else {
+            true
+        };
         let _ = fs::remove_dir_all(&staging);
+        #[cfg(windows)]
+        if err.kind() == std::io::ErrorKind::PermissionDenied && restored {
+            return in_place_sync_directory(dest, files);
+        }
+        let _ = restored;
         return Err(err.into());
     }
 
     if moved_prev {
         let _ = fs::remove_dir_all(&previous);
+    }
+    Ok(())
+}
+
+/// Fallback for Windows hosts where `antigravity` holds an open directory watcher handle on
+/// `dest`, making `fs::rename(dest, ...)` return `PermissionDenied` (`os error 5`).
+/// Syncs each target file in place via `atomic_write_bytes` and removes stale files no longer
+/// present in `files`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn in_place_sync_directory(dest: &Path, files: &BTreeMap<PathBuf, FileEntry>) -> Result<()> {
+    fs::create_dir_all(dest)?;
+    remove_stale_dir_files(dest, dest, files)?;
+    write_dir_files(files, dest)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn remove_stale_dir_files(
+    base: &Path,
+    dir: &Path,
+    expected: &BTreeMap<PathBuf, FileEntry>,
+) -> Result<()> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.is_dir() {
+            remove_stale_dir_files(base, &path, expected)?;
+            cleanup_empty_dir(&path);
+        } else {
+            let rel = path
+                .strip_prefix(base)
+                .map_err(|e| FlockError::Internal(e.to_string()))?;
+            if !expected.contains_key(rel) {
+                let _ = fs::remove_file(&path);
+            }
+        }
     }
     Ok(())
 }
@@ -1052,4 +1105,96 @@ pub fn classify_antigravity_processes(processes: &[String]) -> (bool, bool) {
     }
 
     (gui, cli)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn in_place_sync_directory_updates_adds_and_removes_stale_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("plugins").join("flock");
+        fs::create_dir_all(dest.join("stale_dir")).unwrap();
+        fs::write(dest.join("keep.txt"), b"old").unwrap();
+        fs::write(dest.join("stale.txt"), b"bye").unwrap();
+        fs::write(dest.join("stale_dir").join("nested.txt"), b"gone").unwrap();
+
+        let mut expected = BTreeMap::new();
+        expected.insert(
+            PathBuf::from("keep.txt"),
+            FileEntry {
+                bytes: b"new".to_vec(),
+                executable: false,
+            },
+        );
+        expected.insert(
+            PathBuf::from("sub/added.txt"),
+            FileEntry {
+                bytes: b"added".to_vec(),
+                executable: false,
+            },
+        );
+
+        in_place_sync_directory(&dest, &expected).unwrap();
+
+        assert_eq!(fs::read(dest.join("keep.txt")).unwrap(), b"new");
+        assert_eq!(fs::read(dest.join("sub/added.txt")).unwrap(), b"added");
+        assert!(!dest.join("stale.txt").exists());
+        assert!(!dest.join("stale_dir").exists());
+    }
+
+    #[test]
+    fn legacy_antigravity_doctor_redacts_token_query_param() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let flock_home = dir.path().join("flock");
+        let dsh_home = dir.path().join("dsh");
+        let gemini_home = dir.path().join("gemini");
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let paths = flock_assets::AssetPaths::for_sandbox(
+            home,
+            flock_home.clone(),
+            dsh_home,
+            gemini_home.clone(),
+            repo,
+        )
+        .installer;
+
+        let token = load_or_create_auth_token(&paths.flock_home).unwrap();
+        let dest = gemini_home.join("config/plugins/flock");
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(
+            dest.join("plugin.json"),
+            r#"{"name":"flock","version":"0.2.9"}"#,
+        )
+        .unwrap();
+        fs::write(dest.join("hooks.json"), r#"{"hooks":{}}"#).unwrap();
+        fs::write(
+            dest.join("mcp_config.json"),
+            format!(
+                r#"{{"mcpServers":{{"flock":{{"url":"http://127.0.0.1:47200/mcp?peer=antigravity&token={token}"}}}}}}"#
+            ),
+        )
+        .unwrap();
+
+        let adapter = AntigravityInstallerAdapter::new();
+        let checks = adapter.doctor(&paths).unwrap();
+        let plugin_chk = checks
+            .iter()
+            .find(|c| c.name == "antigravity_plugin")
+            .unwrap();
+        assert!(plugin_chk.ok, "expected ok: {plugin_chk:?}");
+        assert!(
+            !plugin_chk.message.contains(&token),
+            "doctor message leaked token: {}",
+            plugin_chk.message
+        );
+        assert!(
+            plugin_chk.message.contains("token=***REDACTED***"),
+            "expected redacted token in message: {}",
+            plugin_chk.message
+        );
+    }
 }
