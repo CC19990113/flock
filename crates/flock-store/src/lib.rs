@@ -1,4 +1,5 @@
 pub mod command_log;
+mod federation;
 mod goals;
 
 pub use command_log::*;
@@ -298,6 +299,87 @@ impl FlockStore {
 
             CREATE INDEX IF NOT EXISTS idx_goal_events_goal_created
                 ON goal_events (goal_id, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS remote_hubs (
+                id TEXT PRIMARY KEY,
+                remote_node_id TEXT,
+                display_name TEXT NOT NULL,
+                os TEXT,
+                url TEXT NOT NULL,
+                fallback_urls_json TEXT NOT NULL DEFAULT '[]',
+                auth_token TEXT NOT NULL,
+                peer_prefix TEXT NOT NULL,
+                mode TEXT NOT NULL DEFAULT 'manual',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                auto_sync_peers INTEGER NOT NULL DEFAULT 1,
+                exposed_remote_peers_json TEXT,
+                last_seen_at INTEGER,
+                last_error TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_remote_hubs_node
+                ON remote_hubs (remote_node_id);
+
+            CREATE TABLE IF NOT EXISTS federation_pair_requests (
+                request_id TEXT PRIMARY KEY,
+                from_node_id TEXT NOT NULL,
+                from_name TEXT NOT NULL,
+                from_os TEXT NOT NULL,
+                from_url TEXT NOT NULL,
+                from_ip TEXT NOT NULL,
+                verification_code TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                callback_token TEXT NOT NULL,
+                poll_secret TEXT NOT NULL,
+                issued_token TEXT,
+                token_consumed INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS federation_room_links (
+                local_room_id TEXT NOT NULL,
+                remote_hub_id TEXT NOT NULL,
+                remote_room_id TEXT NOT NULL,
+                remote_peer_id TEXT NOT NULL,
+                local_peer_id TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (local_room_id, remote_hub_id, local_peer_id)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_fed_room_links_remote
+                ON federation_room_links (remote_hub_id, remote_room_id);
+
+            CREATE TABLE IF NOT EXISTS federation_goal_links (
+                local_task_id TEXT PRIMARY KEY,
+                local_goal_id TEXT NOT NULL,
+                remote_hub_id TEXT NOT NULL,
+                remote_room_id TEXT NOT NULL,
+                remote_peer_id TEXT NOT NULL,
+                local_peer_id TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_fed_goal_links_goal
+                ON federation_goal_links (local_goal_id);
+
+            CREATE TABLE IF NOT EXISTS federation_inbound_tasks (
+                task_id TEXT PRIMARY KEY,
+                origin_node_id TEXT NOT NULL,
+                origin_goal_id TEXT NOT NULL,
+                origin_room_id TEXT NOT NULL,
+                origin_callback_url TEXT,
+                origin_callback_token TEXT,
+                remote_peer_id TEXT NOT NULL,
+                local_room_id TEXT NOT NULL,
+                worker_session_id TEXT,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_fed_inbound_room
+                ON federation_inbound_tasks (local_room_id);
             "#,
         )
         .map_err(|e| FlockError::Storage(e.to_string()))?;
@@ -312,6 +394,9 @@ impl FlockStore {
         Self::ensure_column_exists(&conn, "goals", "depth", "INTEGER NOT NULL DEFAULT 0")?;
         Self::ensure_column_exists(&conn, "goal_tasks", "completion_source", "TEXT")?;
         Self::ensure_column_exists(&conn, "goal_tasks", "approved_by", "TEXT")?;
+        Self::ensure_column_exists(&conn, "goal_tasks", "workspace_path", "TEXT")?;
+        Self::ensure_column_exists(&conn, "federation_inbound_tasks", "workspace_path", "TEXT")?;
+        Self::ensure_column_exists(&conn, "federation_inbound_tasks", "verify_cmd", "TEXT")?;
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_goals_parent ON goals (parent_goal_id);
              CREATE INDEX IF NOT EXISTS idx_goals_root ON goals (root_goal_id);",
