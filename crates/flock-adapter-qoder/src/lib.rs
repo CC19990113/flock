@@ -28,7 +28,7 @@ pub use assets::QoderAssetProvider;
 pub use cli_stream::{
     DEFAULT_QODER_CLI_TIMEOUT, QODER_FLOCK_MCP_ALLOWED_TOOLS, QoderCliMode, QoderCliRunOutcome,
     QoderStreamParser, QoderStreamSummary, build_qoder_args, is_flock_send_tool_name,
-    run_qoder_cli,
+    run_qoder_cli, run_qoder_command,
 };
 pub use flock_installer::guard::verify_json_zero_interference;
 pub use installer::{
@@ -38,9 +38,9 @@ pub use installer::{
 pub use layout::{
     QODER_CLI_BINARY, QODER_CLI_BINARY_ALIASES, QODER_DISPLAY_NAME, QODER_HARNESS_ID,
     QODER_MACOS_BUNDLE_IDS, QODER_PEER_ID, QODER_SESSIONGRAPH_DISPLAY_NAME,
-    QODER_SESSIONGRAPH_SOURCE_ID, QoderLayout, collect_nvm_node_bin_dirs, expand_tilde_with_home,
-    find_binary_in_dirs, is_executable_file, is_forbidden_path, is_windows_batch_file,
-    unwrap_windows_cmd_shim, validate_session_id,
+    QODER_SESSIONGRAPH_SOURCE_ID, QoderCliCommand, QoderLayout, collect_nvm_node_bin_dirs,
+    expand_tilde_with_home, find_binary_in_dirs, is_executable_file, is_forbidden_path,
+    is_windows_batch_file, unwrap_windows_cmd_shim, validate_session_id,
 };
 pub use runtime::{BusySessionGuard, QoderRuntimeAdapter};
 pub use session_log::{

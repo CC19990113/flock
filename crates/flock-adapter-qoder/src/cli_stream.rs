@@ -4,11 +4,11 @@
 //! Strictly Zero-Interference:
 //! - NEVER passes `--allowed-mcp-server-names` (so user's other MCP servers remain visible).
 //! - NEVER passes `--model`, `--provider`, `--api-key`, `--base-url`, or proxy flags.
-//! - Uses `-p <prompt> --output-format stream-json [-w <cwd>] [-r <session_id>] [--yolo]
-//!   --allowed-tools <11 mcp__flock__flock_* tools>`.
-//! - Only emits `--yolo` when `skip_permissions == true`.
+//! - Uses `-p <prompt> --output-format stream-json [-w <cwd>] [-r <session_id>]
+//!   [--dangerously-skip-permissions] --allowed-tools <11 mcp__flock__flock_* tools>`.
+//! - Only emits `--dangerously-skip-permissions` when `skip_permissions == true`.
 
-use crate::layout::{is_windows_batch_file, unwrap_windows_cmd_shim};
+use crate::layout::{QoderCliCommand, is_windows_batch_file, unwrap_windows_cmd_shim};
 use flock_core::{FlockError, Result, StreamDeltaKind, StreamDeltaPayload, WsUiEvent};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -56,7 +56,7 @@ impl QoderCliMode {
 /// Zero-Interference Invariant:
 /// - NEVER emits `--allowed-mcp-server-names` (would mask user's other MCP servers).
 /// - NEVER emits `--model`, `--provider`, `--api-key`, `--base-url`, or proxy flags.
-/// - Emits `--yolo` ONLY when `skip_permissions` is `true`.
+/// - Emits `--dangerously-skip-permissions` ONLY when `skip_permissions` is `true`.
 pub fn build_qoder_args(mode: &QoderCliMode, prompt: &str, skip_permissions: bool) -> Vec<String> {
     let mut args = vec![
         "-p".to_string(),
@@ -76,7 +76,7 @@ pub fn build_qoder_args(mode: &QoderCliMode, prompt: &str, skip_permissions: boo
     }
 
     if skip_permissions {
-        args.push("--yolo".to_string());
+        args.push("--dangerously-skip-permissions".to_string());
     }
 
     args.push("--allowed-tools".to_string());
@@ -617,20 +617,69 @@ pub async fn run_qoder_cli(
     timeout: Duration,
     skip_permissions: bool,
 ) -> Result<QoderCliRunOutcome> {
-    let is_batch = is_windows_batch_file(qoder_bin);
-    let unwrapped = if is_batch {
-        unwrap_windows_cmd_shim(qoder_bin, search_dirs, cfg!(windows))
-    } else {
-        None
+    let cli_cmd = QoderCliCommand::Standalone {
+        executable: qoder_bin.to_path_buf(),
     };
+    run_qoder_command(
+        &cli_cmd,
+        search_dirs,
+        mode,
+        prompt,
+        peer_id,
+        initial_session_id,
+        room_id,
+        message_id,
+        ui_tx,
+        on_session_discovered,
+        timeout,
+        skip_permissions,
+    )
+    .await
+}
 
+/// Executes a resolved [`QoderCliCommand`] (`Standalone` or `BundledElectron`) with
+/// activity-resetting idle timeout and `FLOCK_ADMIN_TOKEN` scrubbed.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_qoder_command(
+    cli_cmd: &QoderCliCommand,
+    search_dirs: &[PathBuf],
+    mode: &QoderCliMode,
+    prompt: &str,
+    peer_id: &str,
+    initial_session_id: &str,
+    room_id: Option<String>,
+    message_id: Option<String>,
+    ui_tx: Option<&broadcast::Sender<WsUiEvent>>,
+    on_session_discovered: Option<&(dyn Fn(&str) + Send + Sync)>,
+    timeout: Duration,
+    skip_permissions: bool,
+) -> Result<QoderCliRunOutcome> {
     let raw_args = build_qoder_args(mode, prompt, skip_permissions);
-    let (program, spawn_args) = match unwrapped {
-        Some((prog, mut prefix_args)) => {
-            prefix_args.extend(raw_args);
-            (prog, prefix_args)
+    let (program, spawn_args, bundled_electron) = match cli_cmd {
+        QoderCliCommand::Standalone { executable } => {
+            let is_batch = is_windows_batch_file(executable);
+            let unwrapped = if is_batch {
+                unwrap_windows_cmd_shim(executable, search_dirs, cfg!(windows))
+            } else {
+                None
+            };
+            match unwrapped {
+                Some((prog, mut prefix_args)) => {
+                    prefix_args.extend(raw_args);
+                    (prog, prefix_args, false)
+                }
+                None => (executable.clone(), raw_args, false),
+            }
         }
-        None => (qoder_bin.to_path_buf(), raw_args),
+        QoderCliCommand::BundledElectron {
+            executable,
+            worker_mjs,
+        } => {
+            let mut full_args = Vec::with_capacity(raw_args.len() + 1);
+            full_args.push(worker_mjs.to_string_lossy().into_owned());
+            full_args.extend(raw_args);
+            (executable.clone(), full_args, true)
+        }
     };
 
     let mut cmd = Command::new(&program);
@@ -640,6 +689,9 @@ pub async fn run_qoder_cli(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    if bundled_electron {
+        cmd.env("ELECTRON_RUN_AS_NODE", "1");
+    }
 
     #[cfg(windows)]
     {
@@ -695,35 +747,72 @@ pub async fn run_qoder_cli(
     let mut last_notified_sid: Option<String> = None;
     let ui_tx_clone = ui_tx.cloned();
 
-    let stream_fut = async {
-        let mut lines = BufReader::new(stdout).lines();
-        while let Some(line) = lines.next_line().await? {
-            if !raw_stdout.is_empty() {
-                raw_stdout.push('\n');
-            }
-            raw_stdout.push_str(&line);
-            let deltas = parser.parse_line(&line);
-            if let Some(sid) = parser.discovered_session_id()
-                && last_notified_sid.as_deref() != Some(sid)
-            {
-                last_notified_sid = Some(sid.to_string());
-                if let Some(cb) = on_session_discovered {
-                    cb(sid);
+    let started = tokio::time::Instant::now();
+    let overall_cap = flock_core::cli_wall_cap(timeout);
+    let overall_deadline = started + overall_cap;
+    let mut idle_deadline = started + timeout;
+    let mut lines = BufReader::new(stdout).lines();
+
+    loop {
+        let step_deadline = idle_deadline.min(overall_deadline);
+        match tokio::time::timeout_at(step_deadline, lines.next_line()).await {
+            Ok(Ok(Some(line))) => {
+                if !line.trim().is_empty() {
+                    idle_deadline = tokio::time::Instant::now() + timeout;
+                }
+                if !raw_stdout.is_empty() {
+                    raw_stdout.push('\n');
+                }
+                raw_stdout.push_str(&line);
+                let deltas = parser.parse_line(&line);
+                if let Some(sid) = parser.discovered_session_id()
+                    && last_notified_sid.as_deref() != Some(sid)
+                {
+                    last_notified_sid = Some(sid.to_string());
+                    if let Some(cb) = on_session_discovered {
+                        cb(sid);
+                    }
+                }
+                if let Some(ref tx) = ui_tx_clone {
+                    for delta in deltas {
+                        let _ = tx.send(WsUiEvent::StreamDelta(delta));
+                    }
                 }
             }
-            if let Some(ref tx) = ui_tx_clone {
-                for delta in deltas {
-                    let _ = tx.send(WsUiEvent::StreamDelta(delta));
+            Ok(Ok(None)) => break,
+            Ok(Err(e)) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                stderr_task.abort();
+                return Err(FlockError::Internal(format!(
+                    "qoder process wait error: {e}"
+                )));
+            }
+            Err(_) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                stderr_task.abort();
+                let now = tokio::time::Instant::now();
+                if now >= overall_deadline {
+                    return Err(FlockError::Internal(format!(
+                        "qoder CLI timed out after {}s overall",
+                        overall_cap.as_secs()
+                    )));
                 }
+                return Err(FlockError::Internal(format!(
+                    "qoder CLI timed out after {}s without output",
+                    timeout.as_secs()
+                )));
             }
         }
-        child.wait().await
-    };
+    }
 
-    let status = match tokio::time::timeout(timeout, stream_fut).await {
+    let wait_budget = timeout.min(Duration::from_secs(30));
+    let status = match tokio::time::timeout(wait_budget, child.wait()).await {
         Ok(Ok(status)) => status,
         Ok(Err(e)) => {
             let _ = child.kill().await;
+            let _ = child.wait().await;
             stderr_task.abort();
             return Err(FlockError::Internal(format!(
                 "qoder process wait error: {e}"
@@ -731,10 +820,11 @@ pub async fn run_qoder_cli(
         }
         Err(_) => {
             let _ = child.kill().await;
+            let _ = child.wait().await;
             stderr_task.abort();
             return Err(FlockError::Internal(format!(
-                "qoder CLI timed out after {}s",
-                timeout.as_secs()
+                "qoder CLI timed out after {}s waiting for exit",
+                wait_budget.as_secs()
             )));
         }
     };

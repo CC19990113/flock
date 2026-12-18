@@ -13,8 +13,8 @@
 //!   `outcome.sent_via_flock_send` is true OR `on_outbound_message`/`FlockStore` shows a
 //!   `flock_send` post during the turn.
 
-use crate::cli_stream::{DEFAULT_QODER_CLI_TIMEOUT, QoderCliMode, run_qoder_cli};
-use crate::layout::{QODER_PEER_ID, QoderLayout};
+use crate::cli_stream::{DEFAULT_QODER_CLI_TIMEOUT, QoderCliMode, run_qoder_command};
+use crate::layout::{QODER_PEER_ID, QoderCliCommand, QoderLayout, is_executable_file};
 use crate::session_log::{fallback_title_from_text, parse_qoder_log_file, qoder_fallback_id};
 use crate::sessiongraph::{locate_qoder_session_log_with_layout, scan_qoder_sessions_with_layout};
 use async_trait::async_trait;
@@ -165,7 +165,7 @@ impl QoderRuntimeAdapter {
             binary_override: None,
             search_system_path: true,
             path_env: std::env::var("PATH").ok(),
-            cli_timeout: DEFAULT_QODER_CLI_TIMEOUT,
+            cli_timeout: flock_core::resolve_cli_idle_timeout(DEFAULT_QODER_CLI_TIMEOUT),
             active_sessions: Arc::new(StdMutex::new(HashSet::new())),
             sent_via_flock_send: StdMutex::new(HashMap::new()),
         }
@@ -221,17 +221,25 @@ impl QoderRuntimeAdapter {
         self.layout.cli_bin_search_dirs()
     }
 
-    /// Resolves the Qoder CLI executable path, honoring `binary_override` first.
-    pub fn resolve_qoder_binary(&self) -> Option<PathBuf> {
+    /// Resolves the Qoder CLI command (`Standalone` first, then `BundledElectron`), honoring `binary_override`.
+    pub fn resolve_qoder_cli(&self) -> Option<QoderCliCommand> {
         if let Some(ref bin) = self.binary_override {
-            return crate::layout::is_executable_file(bin).then(|| bin.clone());
+            return is_executable_file(bin).then(|| QoderCliCommand::Standalone {
+                executable: bin.clone(),
+            });
         }
         if !self.search_system_path {
             return None;
         }
         let extra_bin_dirs = self.effective_extra_bin_dirs();
         self.layout
-            .find_cli(self.path_env.as_deref(), &extra_bin_dirs, true)
+            .find_qoder_cli(self.path_env.as_deref(), &extra_bin_dirs, true)
+    }
+
+    /// Resolves the Qoder CLI executable path, honoring `binary_override` first.
+    pub fn resolve_qoder_binary(&self) -> Option<PathBuf> {
+        self.resolve_qoder_cli()
+            .map(|cmd| cmd.executable().to_path_buf())
     }
 
     fn search_dirs(&self) -> Vec<PathBuf> {
@@ -521,13 +529,14 @@ impl HarnessRuntimeAdapter for QoderRuntimeAdapter {
             });
         }
 
-        let Some(qoder_bin) = self.resolve_qoder_binary() else {
+        let Some(qoder_cmd) = self.resolve_qoder_cli() else {
             return Ok(AdapterDispatchOutcome {
                 actual_session_id: req.session_key,
                 channel: "cli".to_string(),
                 delivered: false,
                 defer_reason: Some(
-                    "Qoder CLI (`qoder` / `qodercli` / `qoderclicn`) binary not found".to_string(),
+                    "Qoder CLI (`qoder` / `qodercli` / `qoderclicn` or bundled Qoder.app worker) not found"
+                        .to_string(),
                 ),
                 direct_reply: None,
             });
@@ -605,8 +614,13 @@ impl HarnessRuntimeAdapter for QoderRuntimeAdapter {
             );
         };
 
-        let outcome = run_qoder_cli(
-            &qoder_bin,
+        let effective_timeout = req
+            .timeout_secs
+            .map(Duration::from_secs)
+            .unwrap_or(self.cli_timeout);
+
+        let outcome = run_qoder_command(
+            &qoder_cmd,
             &search_dirs,
             &mode,
             &prompt,
@@ -616,7 +630,7 @@ impl HarnessRuntimeAdapter for QoderRuntimeAdapter {
             first_msg.map(|m| m.id.clone()),
             self.ui_tx.as_ref(),
             Some(&on_session_discovered),
-            self.cli_timeout,
+            effective_timeout,
             req.peer.permissions.skip_permissions,
         )
         .await?;

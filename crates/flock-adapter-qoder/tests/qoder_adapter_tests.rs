@@ -660,6 +660,7 @@ fn cli_stream_args_zero_interference_and_skip_permissions() {
             QODER_FLOCK_MCP_ALLOWED_TOOLS,
         ]
     );
+    assert!(!args_guarded.iter().any(|a| a == "--dangerously-skip-permissions"));
     assert!(!args_guarded.iter().any(|a| a == "--yolo"));
     assert!(!args_guarded.iter().any(|a| a == "--allowed-mcp-server-names"));
     for forbidden in ["--model", "--provider", "--api-key", "--base-url", "--proxy"] {
@@ -674,7 +675,8 @@ fn cli_stream_args_zero_interference_and_skip_permissions() {
         cwd: Some("/work/my-repo".to_string()),
     };
     let args_yolo = build_qoder_args(&mode_resume, "continue", true);
-    assert!(args_yolo.contains(&"--yolo".to_string()));
+    assert!(args_yolo.contains(&"--dangerously-skip-permissions".to_string()));
+    assert!(!args_yolo.contains(&"--yolo".to_string()));
     assert!(args_yolo.windows(2).any(|w| w == ["-r", "sess-42"]));
     assert!(!args_yolo.iter().any(|a| a == "--allowed-mcp-server-names"));
     assert!(!args_yolo.iter().any(|a| a == "--model"));
@@ -874,13 +876,14 @@ async fn runtime_dispatch_streaming_busy_guard_and_dual_echo_suppression() {
             },
             messages: vec![make_chat_msg("m1", "room-1", "human", "ping", now_unix_ms())],
             caller_workspace: Some(work_dir.to_string_lossy().into_owned()),
+            timeout_secs: None,
         })
         .await
         .unwrap();
     assert!(!deferred.delivered);
     assert_eq!(deferred.channel, "app");
 
-    // 1. Normal dispatch with skip_permissions=true -> verifies --yolo, cwd, stream deltas, direct_reply
+    // 1. Normal dispatch with skip_permissions=true -> verifies --dangerously-skip-permissions, cwd, stream deltas, direct_reply
     let peer_yolo = make_qoder_peer(true, DispatchPreference::CliOnly);
     assert!(runtime.is_online(&peer_yolo).await);
     let out = runtime
@@ -895,6 +898,7 @@ async fn runtime_dispatch_streaming_busy_guard_and_dual_echo_suppression() {
             },
             messages: vec![make_chat_msg("m2", "room-1", "human", "say hello", now_unix_ms())],
             caller_workspace: Some(work_dir.to_string_lossy().into_owned()),
+            timeout_secs: None,
         })
         .await
         .unwrap();
@@ -903,7 +907,8 @@ async fn runtime_dispatch_streaming_busy_guard_and_dual_echo_suppression() {
     assert_eq!(out.direct_reply.as_deref(), Some("Hello from Qoder"));
 
     let recorded_args = fs::read_to_string(&args_log).unwrap();
-    assert!(recorded_args.contains("--yolo"));
+    assert!(recorded_args.contains("--dangerously-skip-permissions"));
+    assert!(!recorded_args.contains("--yolo"));
     assert!(!recorded_args.contains("--allowed-mcp-server-names"));
     let recorded_pwd = fs::canonicalize(fs::read_to_string(&pwd_log).unwrap().trim()).unwrap();
     assert_eq!(recorded_pwd, fs::canonicalize(&work_dir).unwrap());
@@ -937,6 +942,7 @@ async fn runtime_dispatch_streaming_busy_guard_and_dual_echo_suppression() {
             },
             messages: vec![make_chat_msg("m3", "room-echo", "human", "reply via mcp", now_unix_ms())],
             caller_workspace: Some(work_dir.to_string_lossy().into_owned()),
+            timeout_secs: None,
         })
         .await
         .unwrap();
@@ -973,6 +979,7 @@ async fn runtime_dispatch_streaming_busy_guard_and_dual_echo_suppression() {
         },
         messages: vec![make_chat_msg(msg_id, "room-busy", "human", "go", now_unix_ms())],
         caller_workspace: Some(ws_str.clone()),
+        timeout_secs: None,
     };
 
     let req1 = req_template("m-busy-1");
@@ -988,4 +995,50 @@ async fn runtime_dispatch_streaming_busy_guard_and_dual_echo_suppression() {
     assert!(out1.delivered);
     assert_eq!(out1.direct_reply, None);
     assert!(runtime_send.is_session_idle(&make_qoder_peer(false, DispatchPreference::CliOnly), "q-live-2").await.unwrap());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn bundled_qoder_app_worker_discovery_and_standalone_precedence() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let qoder_home = home.join(".qoder");
+    let app = tmp.path().join("Qoder.app");
+    let exe = app.join("Contents").join("MacOS").join("Qoder");
+    let worker = app
+        .join("Contents")
+        .join("Resources")
+        .join("app.asar.unpacked")
+        .join("node_modules")
+        .join("@qoder-ai")
+        .join("qoder-agent-sdk")
+        .join("dist")
+        .join("_worker")
+        .join("qoder-worker-runtime.obf.mjs");
+    fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    fs::create_dir_all(worker.parent().unwrap()).unwrap();
+    write_executable(&exe, "#!/bin/sh\necho bundled\n");
+    fs::write(&worker, "// bundled worker").unwrap();
+
+    let mut layout = QoderLayout::from_roots(&home, &qoder_home);
+    layout.app_bundle_dir = Some(app.clone());
+
+    assert_eq!(
+        layout.find_qoder_cli(None, &[], true),
+        Some(flock_adapter_qoder::QoderCliCommand::BundledElectron {
+            executable: exe.clone(),
+            worker_mjs: worker.clone(),
+        })
+    );
+
+    // Standalone CLI takes precedence over BundledElectron
+    let bin_dir = tmp.path().join("bin");
+    let standalone = bin_dir.join("qoder");
+    write_executable(&standalone, "#!/bin/sh\necho standalone\n");
+    assert_eq!(
+        layout.find_qoder_cli(None, &[bin_dir], true),
+        Some(flock_adapter_qoder::QoderCliCommand::Standalone {
+            executable: standalone,
+        })
+    );
 }

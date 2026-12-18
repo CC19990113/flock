@@ -831,7 +831,10 @@ fn process_chat_message(
                 .map(extract_content_text)
                 .unwrap_or_default();
             let trimmed = text.trim();
-            if trimmed.is_empty() {
+            if trimmed.is_empty()
+                || (trimmed.starts_with("<system-reminder>")
+                    && trimmed.ends_with("</system-reminder>"))
+            {
                 return;
             }
             // Deduplicate if `turn.prompt` immediately preceded `context.append_message` with the same text.

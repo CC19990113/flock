@@ -134,16 +134,17 @@ impl HarnessInstallerAdapter for QoderInstallerAdapter {
         let desc = Self::harness_descriptor();
 
         let include_system_dirs = paths.path_env.is_some();
-        let cli_bin = layout.find_cli(
+        let cli_cmd = layout.find_qoder_cli(
             paths.path_env.as_deref(),
             &paths.extra_bin_dirs,
             include_system_dirs,
         );
+        let cli_bin = cli_cmd.as_ref().map(|c| c.executable().to_path_buf());
         let app_exists = paths.probe_processes && layout.has_app_bundle();
         let data_exists = layout.has_qoder_data_dir();
 
         // Anti-false-positive: installed ONLY if CLI, Desktop App, or ~/.qoder / ~/.qoder-cn exists.
-        let installed = data_exists || cli_bin.is_some() || app_exists;
+        let installed = data_exists || cli_cmd.is_some() || app_exists;
 
         let settings_path = layout.settings_path();
         let current_token = read_auth_token(&paths.flock_home);
@@ -161,7 +162,7 @@ impl HarnessInstallerAdapter for QoderInstallerAdapter {
             (false, false)
         };
         let running_gui = desc.supports_gui && proc_gui;
-        let running_cli = desc.supports_cli && (cli_bin.is_some() || proc_cli);
+        let running_cli = desc.supports_cli && (cli_cmd.is_some() || proc_cli);
 
         let mut details = format!(
             "qoder_home={} (exists={}), settings={} (applied={}), app_bundle={}",

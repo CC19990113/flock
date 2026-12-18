@@ -914,6 +914,7 @@ async fn runtime_app_only_defers_and_missing_cli_defers_cleanly() {
         is_new_session: true,
         caller_workspace: None,
         messages: vec![],
+        timeout_secs: None,
     };
     let out_app = adapter.dispatch(req_app).await.unwrap();
     assert!(!out_app.delivered);
@@ -931,6 +932,7 @@ async fn runtime_app_only_defers_and_missing_cli_defers_cleanly() {
         is_new_session: true,
         caller_workspace: None,
         messages: vec![],
+        timeout_secs: None,
     };
     let out_cli = adapter.dispatch(req_cli).await.unwrap();
     assert!(!out_cli.delivered);
@@ -1061,6 +1063,7 @@ echo '{"role":"meta","type":"session.resume_hint","session_id":"kimi-live-1"}'
             is_new_session: true,
             caller_workspace: Some(workdir.to_string_lossy().into_owned()),
             messages: vec![msg.clone()],
+            timeout_secs: None,
         })
         .await
         .unwrap();
@@ -1099,6 +1102,7 @@ echo '{"role":"tool","tool_call_id":"c1","content":"ok"}'
             is_new_session: false,
             caller_workspace: Some(workdir.to_string_lossy().into_owned()),
             messages: vec![msg.clone()],
+            timeout_secs: None,
         })
         .await
         .unwrap();
@@ -1149,6 +1153,7 @@ echo '{"role":"assistant","content":"Duplicate stdout summary"}'
             is_new_session: false,
             caller_workspace: Some(workdir.to_string_lossy().into_owned()),
             messages: vec![msg],
+            timeout_secs: None,
         })
         .await
         .unwrap();
@@ -1162,4 +1167,23 @@ echo '{"role":"assistant","content":"Duplicate stdout summary"}'
         "Bearer tok123"
     );
     assert_eq!(KIMI_MCP_KEY_PATH, ["mcpServers", "flock"]);
+}
+
+#[test]
+fn wire_jsonl_parser_ignores_injected_system_reminder_user_messages() {
+    let raw = [
+        r#"{"type":"metadata","protocol_version":"1.5","created_at":1797565432412}"#,
+        r#"{"type":"turn.prompt","agentId":"main","input":[{"type":"text","text":"Reply with exactly: KIMI_LIVE_OK"}],"turnId":0}"#,
+        r#"{"type":"context.append_message","agentId":"main","message":{"role":"user","content":[{"type":"text","text":"Reply with exactly: KIMI_LIVE_OK"}]}}"#,
+        r#"{"type":"context.append_message","agentId":"main","message":{"role":"user","content":[{"type":"text","text":"<system-reminder>\nToday's date is 2026-12-18\n</system-reminder>"}]}}"#,
+        r#"{"type":"context.append_loop_event","agentId":"main","event":{"type":"content.part","turnId":"0","step":1,"part":{"type":"text","text":"KIMI_LIVE_OK"}},"time":1797565433020}"#,
+        r#"{"type":"turn.ended","agentId":"main","turnId":0,"reason":"completed","time":1797565433025}"#,
+    ]
+    .join("\n");
+
+    let parsed = parse_kimi_jsonl(&raw);
+    assert_eq!(parsed.turn_count, 1);
+    assert_eq!(parsed.first_user_text.as_deref(), Some("Reply with exactly: KIMI_LIVE_OK"));
+    assert_eq!(parsed.last_assistant_text.as_deref(), Some("KIMI_LIVE_OK"));
+    assert_eq!(parsed.entries.len(), 2);
 }

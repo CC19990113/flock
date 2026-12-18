@@ -54,6 +54,34 @@ const QODER_DESKTOP_SENSITIVE_ENTRIES: &[&str] = &[
     "network persistent state",
 ];
 
+/// Resolved headless Qoder CLI execution command.
+///
+/// Prefers standalone `qoder`/`qodercli`/`qoderclicn` binary first, then falls back to
+/// `Qoder.app` / `QoderCN.app`'s bundled `qoder-worker-runtime.obf.mjs` executed via
+/// `ELECTRON_RUN_AS_NODE=1 <executable> <worker_mjs>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QoderCliCommand {
+    Standalone {
+        executable: PathBuf,
+    },
+    BundledElectron {
+        executable: PathBuf,
+        worker_mjs: PathBuf,
+    },
+}
+
+impl QoderCliCommand {
+    pub fn executable(&self) -> &Path {
+        match self {
+            Self::Standalone { executable } | Self::BundledElectron { executable, .. } => executable,
+        }
+    }
+
+    pub fn is_bundled(&self) -> bool {
+        matches!(self, Self::BundledElectron { .. })
+    }
+}
+
 /// Resolved filesystem layout rooted at `$HOME`, `$QODER_CONFIG_DIR` / `$QODER_HOME` / `~/.qoder`
 /// (with graceful fallback to `~/.qoder-cn` when `~/.qoder` is absent and CN artifacts or
 /// `qoderclicn` are present), `$FLOCK_HOME`, and optional desktop app bundle (`Qoder.app` /
@@ -377,6 +405,7 @@ impl QoderLayout {
     pub fn cli_bin_search_dirs(&self) -> Vec<PathBuf> {
         let mut dirs = vec![
             self.home_dir.join(".local").join("bin"),
+            self.qoder_home.join("entry"),
             self.qoder_home.join("bin"),
         ];
 
@@ -482,6 +511,76 @@ impl QoderLayout {
 
         find_binary_in_dirs(&search_dirs, QODER_CLI_BINARY_ALIASES, cfg!(windows))
     }
+
+    /// Discovers bundled `Qoder.app` / `QoderCN.app` resources (`executable`, `qoder-worker-runtime.obf.mjs`).
+    pub fn find_app_bundle_resources(&self) -> Option<(PathBuf, PathBuf)> {
+        if let Some(ref custom) = self.app_bundle_dir
+            && let Some(res) = resolve_bundle_resources_from_root(custom)
+        {
+            return Some(res);
+        }
+        None
+    }
+
+    /// Finds the best available headless Qoder CLI command (`Standalone` first, then `BundledElectron`).
+    pub fn find_qoder_cli(
+        &self,
+        path_env: Option<&str>,
+        extra_bin_dirs: &[PathBuf],
+        include_system_dirs: bool,
+    ) -> Option<QoderCliCommand> {
+        if let Some(executable) = self.find_cli(path_env, extra_bin_dirs, include_system_dirs) {
+            return Some(QoderCliCommand::Standalone { executable });
+        }
+        if include_system_dirs
+            && let Some((executable, worker_mjs)) = self.find_app_bundle_resources()
+        {
+            return Some(QoderCliCommand::BundledElectron {
+                executable,
+                worker_mjs,
+            });
+        }
+        None
+    }
+}
+
+fn resolve_bundle_resources_from_root(root: &Path) -> Option<(PathBuf, PathBuf)> {
+    const WORKER_REL: &str =
+        "app.asar.unpacked/node_modules/@qoder-ai/qoder-agent-sdk/dist/_worker/qoder-worker-runtime.obf.mjs";
+    if root
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+    {
+        let contents = root.join("Contents");
+        let worker = contents.join("Resources").join(WORKER_REL);
+        if !worker.is_file() {
+            return None;
+        }
+        for exe_name in ["Qoder", "QoderCN"] {
+            let exe = contents.join("MacOS").join(exe_name);
+            if is_executable_file(&exe) {
+                return Some((exe, worker));
+            }
+        }
+        return None;
+    }
+
+    let base_dir = if root.is_file() { root.parent()? } else { root };
+    let worker = base_dir.join("resources").join(WORKER_REL);
+    if !worker.is_file() {
+        return None;
+    }
+    if root.is_file() {
+        return Some((root.to_path_buf(), worker));
+    }
+    for exe_name in ["Qoder.exe", "QoderCN.exe"] {
+        let exe = base_dir.join(exe_name);
+        if exe.is_file() {
+            return Some((exe, worker));
+        }
+    }
+    None
 }
 
 fn resolve_default_or_cn_home(
