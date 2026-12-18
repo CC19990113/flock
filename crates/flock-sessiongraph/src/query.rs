@@ -106,6 +106,7 @@ pub(crate) fn open_index(index_path: &Path) -> QResult<Connection> {
             index_path.display()
         ))
     })?;
+    let _ = connection.execute_batch("PRAGMA busy_timeout=5000;");
     let version: Option<String> = connection
         .query_row(
             "SELECT value FROM meta WHERE key = ?1",
