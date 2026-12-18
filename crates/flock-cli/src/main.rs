@@ -13,12 +13,15 @@ use flock_adapter_kimi::KimiInstallerAdapter;
 use flock_adapter_qoder::QoderInstallerAdapter;
 use flock_adapter_zcode::ZCodeInstallerAdapter;
 use flock_core::{
-    command_log_db_path, flock_addr, flock_base_url, flock_home, launchd_plist_path,
-    load_or_create_admin_token, load_or_create_auth_token, lock_path, logs_dir, now_unix_ms,
-    pid_path, read_admin_token, read_auth_token, redact_secrets, sanitize_argv,
-    truncate_utf8_bytes, CommandLogEntry, GoalControlRequest, GoalDetail, GoalTaskReportRequest,
-    GoalTaskStatus, HarnessTarget, SendMessageRequest, SessionStrategy, TargetRoute,
-    COMMAND_LOG_MAX_COMMAND_LINE_BYTES, COMMAND_LOG_MAX_OUTPUT_BYTES,
+    command_log_db_path, federation_config_path, flock_addr, flock_base_url, flock_home,
+    launchd_plist_path, load_federation_config, load_or_create_admin_token,
+    load_or_create_auth_token, lock_path, logs_dir, now_unix_ms, pid_path, read_admin_token,
+    read_auth_token, redact_secrets, sanitize_argv, truncate_utf8_bytes, CommandLogEntry,
+    CreateFederationTokenRequest, CreateRemoteHubRequest, FederationListenMode,
+    GoalControlRequest, GoalDetail, GoalTaskReportRequest, GoalTaskStatus, HarnessTarget,
+    PairInitiateRequest, SendMessageRequest, SessionStrategy, TargetRoute,
+    UpdateFederationConfigRequest, COMMAND_LOG_MAX_COMMAND_LINE_BYTES,
+    COMMAND_LOG_MAX_OUTPUT_BYTES, DEFAULT_FLOCK_ADDR,
 };
 use flock_installer::{InstallerAdapterRegistry, InstallerPaths};
 use flock_store::{CommandLogStore, FlockStore};
@@ -270,6 +273,100 @@ enum Commands {
         #[command(subcommand)]
         action: GoalAction,
     },
+    /// Manage Remote Federation (LAN auto-discovery + pairing + tunnel hubs)
+    Federation {
+        #[command(subcommand)]
+        action: FederationAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum FederationAction {
+    /// Show federation status, listen mode, LAN URLs, tokens, hubs, and pairing state
+    Status,
+    /// Enable inbound Remote Federation
+    Enable,
+    /// Disable inbound Remote Federation
+    Disable,
+    /// Update local federation configuration
+    Config {
+        #[arg(long)]
+        name: Option<String>,
+        /// Listen mode: loopback | lan
+        #[arg(long)]
+        listen: Option<String>,
+        #[arg(long)]
+        discoverable: Option<bool>,
+        #[arg(long)]
+        allow_lan_pairing: Option<bool>,
+        #[arg(long)]
+        external_url: Option<String>,
+        #[arg(long)]
+        clear_external_url: bool,
+        #[arg(long)]
+        allow_any_tunnel_host: Option<bool>,
+        #[arg(long)]
+        allow_remote_verify_cmd: Option<bool>,
+        /// Comma-separated allowed Host headers (replaces existing list when provided)
+        #[arg(long)]
+        allowed_hosts: Option<String>,
+    },
+    /// Manage inbound federation bearer tokens
+    Token {
+        #[command(subcommand)]
+        action: FederationTokenAction,
+    },
+    /// List configured remote hubs
+    Hubs,
+    /// Manually add a remote hub (tunnel or LAN URL + bearer token)
+    Add {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        url: String,
+        #[arg(long)]
+        token: String,
+        #[arg(long)]
+        prefix: Option<String>,
+        #[arg(long = "fallback-url")]
+        fallback_urls: Vec<String>,
+        #[arg(long)]
+        no_auto_sync: bool,
+    },
+    /// Remove a remote hub
+    Remove { id: String },
+    /// Test connectivity and latency to a remote hub
+    Test { id: String },
+    /// Sync remote peers from a remote hub
+    Sync { id: String },
+    /// List discovered LAN Flock nodes
+    Discover,
+    /// Initiate consent-based LAN pairing with a target URL or discovered node_id
+    Pair {
+        target: String,
+        #[arg(long)]
+        prefix: Option<String>,
+    },
+    /// List incoming and outgoing pairing requests
+    Requests,
+    /// Approve an incoming LAN pairing request
+    Approve { request_id: String },
+    /// Reject an incoming LAN pairing request
+    Reject { request_id: String },
+}
+
+#[derive(Subcommand)]
+enum FederationTokenAction {
+    /// List issued inbound tokens (masked)
+    List,
+    /// Create a new inbound federation token (printed once)
+    Create {
+        label: String,
+        #[arg(long)]
+        node_id: Option<String>,
+    },
+    /// Revoke an inbound federation token by ID
+    Revoke { id: String },
 }
 
 #[derive(Subcommand)]
@@ -427,6 +524,9 @@ struct SessiongraphArgs {
     /// Force full re-index (when --op index)
     #[arg(long)]
     force: bool,
+    /// Federation node scope ("all", "local", or hub prefix/ID)
+    #[arg(long)]
+    node: Option<String>,
 }
 
 #[derive(Args)]
@@ -1085,6 +1185,23 @@ fn command_label(cmd: &Commands) -> String {
             GoalAction::Cancel { .. } => "goal cancel".to_string(),
             GoalAction::Delete { .. } => "goal delete".to_string(),
         },
+        Commands::Federation { action } => match action {
+            FederationAction::Status => "federation status".to_string(),
+            FederationAction::Enable => "federation enable".to_string(),
+            FederationAction::Disable => "federation disable".to_string(),
+            FederationAction::Config { .. } => "federation config".to_string(),
+            FederationAction::Token { .. } => "federation token".to_string(),
+            FederationAction::Hubs => "federation hubs".to_string(),
+            FederationAction::Add { .. } => "federation add".to_string(),
+            FederationAction::Remove { .. } => "federation remove".to_string(),
+            FederationAction::Test { .. } => "federation test".to_string(),
+            FederationAction::Sync { .. } => "federation sync".to_string(),
+            FederationAction::Discover => "federation discover".to_string(),
+            FederationAction::Pair { .. } => "federation pair".to_string(),
+            FederationAction::Requests => "federation requests".to_string(),
+            FederationAction::Approve { .. } => "federation approve".to_string(),
+            FederationAction::Reject { .. } => "federation reject".to_string(),
+        },
     }
 }
 
@@ -1479,6 +1596,7 @@ async fn execute_command(
                 "limit": args.limit,
                 "seq": args.seq,
                 "force": args.force,
+                "node": args.node,
             });
             let v: Value =
                 post_json(client, &format!("{base_url}/api/v1/sessiongraph/query"), &payload)
@@ -1724,6 +1842,7 @@ async fn execute_command(
         Commands::Mcp { action } => run_mcp(action, client, base_url, json_out).await,
         Commands::Skill { action } => run_skill(action, client, base_url, json_out).await,
         Commands::Goal { action } => run_goal(action, client, base_url, json_out).await,
+        Commands::Federation { action } => run_federation(action, client, base_url, json_out).await,
     }
 }
 
@@ -2098,6 +2217,413 @@ async fn run_goal(
     }
 }
 
+async fn run_federation(
+    action: FederationAction,
+    client: &reqwest::Client,
+    base_url: &str,
+    json_out: bool,
+) -> Result<()> {
+    match action {
+        FederationAction::Status => {
+            let v: Value = get_json(client, &format!("{base_url}/api/v1/federation/status")).await?;
+            print_output(&v, json_out, |val| {
+                let cfg = &val["config"];
+                println!(
+                    "node_id={} name=\"{}\" enabled={} listen_mode={} bind={} discovery_port={}",
+                    cfg["node_id"].as_str().unwrap_or(""),
+                    cfg["display_name"].as_str().unwrap_or(""),
+                    cfg["enabled"],
+                    cfg["listen_mode"].as_str().unwrap_or(""),
+                    val["bind_addr"].as_str().unwrap_or(""),
+                    val["discovery_port"],
+                );
+                if let Some(ext) = cfg["external_url"].as_str() {
+                    println!("external_url: {ext}");
+                }
+                if let Some(urls) = val["lan_urls"].as_array()
+                    && !urls.is_empty()
+                {
+                    let joined: Vec<&str> = urls.iter().filter_map(|u| u.as_str()).collect();
+                    println!("lan_urls: {}", joined.join(", "));
+                }
+                if let Some(hubs) = val["hubs"].as_array() {
+                    println!("remote_hubs ({}):", hubs.len());
+                    for h in hubs {
+                        println!(
+                            "  - {} [{}] prefix={} online={} url={} peers={}",
+                            h["id"].as_str().unwrap_or(""),
+                            h["display_name"].as_str().unwrap_or(""),
+                            h["peer_prefix"].as_str().unwrap_or(""),
+                            h["online"],
+                            h["url"].as_str().unwrap_or(""),
+                            h["remote_peers"].as_array().map_or(0, |a| a.len()),
+                        );
+                    }
+                }
+                if let Some(lan) = val["discovered_lan_nodes"].as_array()
+                    && !lan.is_empty()
+                {
+                    println!("discovered_lan_nodes ({}):", lan.len());
+                    for n in lan {
+                        println!(
+                            "  - {} \"{}\" ({}) url={} peers={} paired={}",
+                            n["node_id"].as_str().unwrap_or(""),
+                            n["display_name"].as_str().unwrap_or(""),
+                            n["os"].as_str().unwrap_or(""),
+                            n["url"].as_str().unwrap_or(""),
+                            n["peer_count"],
+                            n["already_paired"],
+                        );
+                    }
+                }
+                if let Some(reqs) = val["pending_pair_requests"].as_array()
+                    && !reqs.is_empty()
+                {
+                    println!("pending_pair_requests ({}):", reqs.len());
+                    for r in reqs {
+                        println!(
+                            "  - {} from \"{}\" ({}) code={} url={}",
+                            r["request_id"].as_str().unwrap_or(""),
+                            r["from_name"].as_str().unwrap_or(""),
+                            r["from_ip"].as_str().unwrap_or(""),
+                            r["verification_code"].as_str().unwrap_or(""),
+                            r["from_url"].as_str().unwrap_or(""),
+                        );
+                    }
+                }
+            });
+            Ok(())
+        }
+        FederationAction::Enable | FederationAction::Disable => {
+            let enabled = matches!(action, FederationAction::Enable);
+            let req = UpdateFederationConfigRequest {
+                enabled: Some(enabled),
+                ..Default::default()
+            };
+            let v: Value =
+                put_json(client, &format!("{base_url}/api/v1/federation/config"), &req).await?;
+            print_output(&v, json_out, |val| {
+                println!(
+                    "Federation enabled={} (listen_mode={})",
+                    val["enabled"],
+                    val["listen_mode"].as_str().unwrap_or("")
+                );
+            });
+            Ok(())
+        }
+        FederationAction::Config {
+            name,
+            listen,
+            discoverable,
+            allow_lan_pairing,
+            external_url,
+            clear_external_url,
+            allow_any_tunnel_host,
+            allow_remote_verify_cmd,
+            allowed_hosts,
+        } => {
+            let listen_mode = match listen.as_deref().map(str::trim) {
+                None => None,
+                Some("loopback") | Some("loopback_only") => {
+                    Some(FederationListenMode::LoopbackOnly)
+                }
+                Some("lan") | Some("lan_all_interfaces") | Some("all") => {
+                    Some(FederationListenMode::LanAllInterfaces)
+                }
+                Some(other) => {
+                    anyhow::bail!("invalid --listen '{other}'; expected loopback | lan")
+                }
+            };
+            let ext_patch = if clear_external_url {
+                Some(None)
+            } else {
+                external_url.map(Some)
+            };
+            let hosts_patch = allowed_hosts.map(|raw| {
+                raw.split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+            });
+            let req = UpdateFederationConfigRequest {
+                display_name: name,
+                enabled: None,
+                listen_mode,
+                discoverable,
+                allow_lan_pairing,
+                external_url: ext_patch,
+                allowed_hosts: hosts_patch,
+                allow_any_tunnel_host,
+                allow_remote_verify_cmd,
+            };
+            let v: Value =
+                put_json(client, &format!("{base_url}/api/v1/federation/config"), &req).await?;
+            print_output(&v, json_out, |val| {
+                println!("{}", serde_json::to_string_pretty(val).unwrap_or_default());
+                if listen_mode.is_some() {
+                    println!("Note: changing listen_mode takes effect after `flock service restart` (or restarting flockd).");
+                }
+            });
+            Ok(())
+        }
+        FederationAction::Token { action } => match action {
+            FederationTokenAction::List => {
+                let v: Value =
+                    get_json(client, &format!("{base_url}/api/v1/federation/status")).await?;
+                let tokens = v["config"]["inbound_tokens"].clone();
+                print_output(&tokens, json_out, |val| {
+                    if let Some(arr) = val.as_array() {
+                        if arr.is_empty() {
+                            println!("No federation tokens configured.");
+                        } else {
+                            for t in arr {
+                                println!(
+                                    "{}  {}  {}  node={}",
+                                    t["id"].as_str().unwrap_or(""),
+                                    t["label"].as_str().unwrap_or(""),
+                                    t["token_preview"].as_str().unwrap_or(""),
+                                    t["remote_node_id"].as_str().unwrap_or("-"),
+                                );
+                            }
+                        }
+                    }
+                });
+                Ok(())
+            }
+            FederationTokenAction::Create { label, node_id } => {
+                let req = CreateFederationTokenRequest {
+                    label,
+                    remote_node_id: node_id,
+                };
+                let v: Value =
+                    post_json(client, &format!("{base_url}/api/v1/federation/tokens"), &req)
+                        .await?;
+                print_output(&v, json_out, |val| {
+                    println!(
+                        "Created token id={} label=\"{}\"\nToken (save now, shown once): {}",
+                        val["summary"]["id"].as_str().unwrap_or(""),
+                        val["summary"]["label"].as_str().unwrap_or(""),
+                        val["token"].as_str().unwrap_or(""),
+                    );
+                });
+                Ok(())
+            }
+            FederationTokenAction::Revoke { id } => {
+                let url = format!(
+                    "{base_url}/api/v1/federation/tokens/{}",
+                    urlencoding_simple(&id)
+                );
+                let v: Value =
+                    send_json(client, reqwest::Method::DELETE, &url, Option::<&()>::None).await?;
+                print_output(&v, json_out, |_| println!("Revoked token {id}"));
+                Ok(())
+            }
+        },
+        FederationAction::Hubs => {
+            let v: Value =
+                get_json(client, &format!("{base_url}/api/v1/federation/hubs")).await?;
+            print_output(&v, json_out, |val| {
+                if let Some(arr) = val.as_array() {
+                    if arr.is_empty() {
+                        println!("No remote hubs configured.");
+                    } else {
+                        for h in arr {
+                            println!(
+                                "{}  {}  prefix={}  online={}  latency={:?}ms  url={}",
+                                h["id"].as_str().unwrap_or(""),
+                                h["display_name"].as_str().unwrap_or(""),
+                                h["peer_prefix"].as_str().unwrap_or(""),
+                                h["online"],
+                                h["latency_ms"].as_u64(),
+                                h["url"].as_str().unwrap_or(""),
+                            );
+                        }
+                    }
+                }
+            });
+            Ok(())
+        }
+        FederationAction::Add {
+            name,
+            url,
+            token,
+            prefix,
+            fallback_urls,
+            no_auto_sync,
+        } => {
+            let req = CreateRemoteHubRequest {
+                display_name: name,
+                url,
+                fallback_urls,
+                auth_token: token,
+                peer_prefix: prefix,
+                enabled: true,
+                auto_sync_peers: !no_auto_sync,
+                exposed_remote_peers: None,
+            };
+            let v: Value =
+                post_json(client, &format!("{base_url}/api/v1/federation/hubs"), &req).await?;
+            print_output(&v, json_out, |val| {
+                println!(
+                    "Added remote hub {} ({}) prefix={} online={}",
+                    val["id"].as_str().unwrap_or(""),
+                    val["display_name"].as_str().unwrap_or(""),
+                    val["peer_prefix"].as_str().unwrap_or(""),
+                    val["online"],
+                );
+            });
+            Ok(())
+        }
+        FederationAction::Remove { id } => {
+            let url = format!(
+                "{base_url}/api/v1/federation/hubs/{}",
+                urlencoding_simple(&id)
+            );
+            let v: Value =
+                send_json(client, reqwest::Method::DELETE, &url, Option::<&()>::None).await?;
+            print_output(&v, json_out, |_| println!("Removed remote hub {id}"));
+            Ok(())
+        }
+        FederationAction::Test { id } => {
+            let url = format!(
+                "{base_url}/api/v1/federation/hubs/{}/test",
+                urlencoding_simple(&id)
+            );
+            let v: Value = post_json(client, &url, &json!({})).await?;
+            print_output(&v, json_out, |val| {
+                println!(
+                    "ok={} connected_url={} latency={}ms peers={}",
+                    val["ok"],
+                    val["connected_url"].as_str().unwrap_or("-"),
+                    val["latency_ms"],
+                    val["remote_peers"].as_array().map_or(0, |a| a.len()),
+                );
+                if let Some(err) = val["error"].as_str() {
+                    println!("error: {err}");
+                }
+            });
+            Ok(())
+        }
+        FederationAction::Sync { id } => {
+            let url = format!(
+                "{base_url}/api/v1/federation/hubs/{}/sync",
+                urlencoding_simple(&id)
+            );
+            let v: Value = post_json(client, &url, &json!({})).await?;
+            print_output(&v, json_out, |val| {
+                println!(
+                    "synced ok={} peers={}",
+                    val["ok"],
+                    val["remote_peers"].as_array().map_or(0, |a| a.len()),
+                );
+            });
+            Ok(())
+        }
+        FederationAction::Discover => {
+            let v: Value =
+                get_json(client, &format!("{base_url}/api/v1/federation/lan-nodes")).await?;
+            print_output(&v, json_out, |val| {
+                if let Some(arr) = val.as_array() {
+                    if arr.is_empty() {
+                        println!("No LAN Flock nodes discovered yet.");
+                    } else {
+                        for n in arr {
+                            println!(
+                                "{}  \"{}\"  ({})  {}  peers={}  paired={}",
+                                n["node_id"].as_str().unwrap_or(""),
+                                n["display_name"].as_str().unwrap_or(""),
+                                n["os"].as_str().unwrap_or(""),
+                                n["url"].as_str().unwrap_or(""),
+                                n["peer_count"],
+                                n["already_paired"],
+                            );
+                        }
+                    }
+                }
+            });
+            Ok(())
+        }
+        FederationAction::Pair { target, prefix } => {
+            let target_url = if target.starts_with("http://") || target.starts_with("https://") {
+                target
+            } else {
+                let nodes: Value =
+                    get_json(client, &format!("{base_url}/api/v1/federation/lan-nodes")).await?;
+                nodes
+                    .as_array()
+                    .and_then(|arr| {
+                        arr.iter().find(|n| {
+                            n["node_id"].as_str() == Some(target.as_str())
+                                || n["display_name"].as_str() == Some(target.as_str())
+                        })
+                    })
+                    .and_then(|n| n["url"].as_str())
+                    .map(str::to_string)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("no discovered LAN node matching '{target}' (or pass http://ip:port)")
+                    })?
+            };
+            let req = PairInitiateRequest {
+                target_url,
+                peer_prefix: prefix,
+            };
+            let v: Value = post_json(
+                client,
+                &format!("{base_url}/api/v1/federation/pair/initiate"),
+                &req,
+            )
+            .await?;
+            print_output(&v, json_out, |val| {
+                println!(
+                    "Pairing requested to \"{}\" ({})\nVerification code: {}\nRequest ID: {}",
+                    val["target_name"].as_str().unwrap_or(""),
+                    val["target_url"].as_str().unwrap_or(""),
+                    val["verification_code"].as_str().unwrap_or(""),
+                    val["request_id"].as_str().unwrap_or(""),
+                );
+            });
+            Ok(())
+        }
+        FederationAction::Requests => {
+            let v: Value =
+                get_json(client, &format!("{base_url}/api/v1/federation/pair/requests")).await?;
+            print_output(&v, json_out, |val| {
+                println!("{}", serde_json::to_string_pretty(val).unwrap_or_default());
+            });
+            Ok(())
+        }
+        FederationAction::Approve { request_id } => {
+            let url = format!(
+                "{base_url}/api/v1/federation/pair/requests/{}/approve",
+                urlencoding_simple(&request_id)
+            );
+            let v: Value = post_json(client, &url, &json!({})).await?;
+            print_output(&v, json_out, |val| {
+                println!(
+                    "Approved pairing request {} from \"{}\"",
+                    val["request_id"].as_str().unwrap_or(&request_id),
+                    val["from_name"].as_str().unwrap_or(""),
+                );
+            });
+            Ok(())
+        }
+        FederationAction::Reject { request_id } => {
+            let url = format!(
+                "{base_url}/api/v1/federation/pair/requests/{}/reject",
+                urlencoding_simple(&request_id)
+            );
+            let v: Value = post_json(client, &url, &json!({})).await?;
+            print_output(&v, json_out, |val| {
+                println!(
+                    "Rejected pairing request {}",
+                    val["request_id"].as_str().unwrap_or(&request_id),
+                );
+            });
+            Ok(())
+        }
+    }
+}
+
 async fn run_daemon(addr_override: Option<String>) -> Result<()> {
     let home = flock_home();
     std::fs::create_dir_all(&home)?;
@@ -2125,7 +2651,29 @@ async fn run_daemon(addr_override: Option<String>) -> Result<()> {
     state.spawn_background_index();
     state.mcp_hub.spawn_idle_reaper();
 
-    let addr = addr_override.unwrap_or_else(flock_addr);
+    let addr = match addr_override {
+        Some(a) => a,
+        None => {
+            let env_set = std::env::var("FLOCK_ADDR")
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty());
+            if env_set {
+                flock_addr()
+            } else {
+                let fed_cfg = load_federation_config(&federation_config_path());
+                if fed_cfg.enabled && fed_cfg.listen_mode == FederationListenMode::LanAllInterfaces
+                {
+                    let port = DEFAULT_FLOCK_ADDR
+                        .rsplit_once(':')
+                        .and_then(|(_, p)| p.parse::<u16>().ok())
+                        .unwrap_or(47200);
+                    format!("0.0.0.0:{port}")
+                } else {
+                    flock_addr()
+                }
+            }
+        }
+    };
     let listener = TcpListener::bind(&addr)
         .await
         .with_context(|| format!("failed to bind flockd on {addr}"))?;
@@ -3705,5 +4253,109 @@ mod tests {
             infer_hook_event_label(None, r#"{"hook_event_name":"Stop"}"#),
             "agy hook Stop"
         );
+    }
+
+    #[test]
+    fn cli_federation_and_sessiongraph_node_parse_all_variants() {
+        let cfg = Cli::try_parse_from([
+            "flock",
+            "federation",
+            "config",
+            "--listen",
+            "lan",
+            "--external-url",
+            "https://mac.trycloudflare.com",
+            "--allowed-hosts",
+            "*.trycloudflare.com,100.64.0.2:47200",
+            "--allow-any-tunnel-host",
+            "false",
+        ])
+        .unwrap();
+        match cfg.command {
+            Commands::Federation {
+                action:
+                    FederationAction::Config {
+                        listen,
+                        external_url,
+                        allowed_hosts,
+                        allow_any_tunnel_host,
+                        ..
+                    },
+            } => {
+                assert_eq!(listen.as_deref(), Some("lan"));
+                assert_eq!(external_url.as_deref(), Some("https://mac.trycloudflare.com"));
+                assert_eq!(
+                    allowed_hosts.as_deref(),
+                    Some("*.trycloudflare.com,100.64.0.2:47200")
+                );
+                assert_eq!(allow_any_tunnel_host, Some(false));
+            }
+            _ => panic!("expected Federation Config"),
+        }
+
+        let add = Cli::try_parse_from([
+            "flock",
+            "federation",
+            "add",
+            "--name",
+            "Windows Box",
+            "--url",
+            "https://win.example.com",
+            "--token",
+            "flk_fed_abc",
+            "--prefix",
+            "win",
+            "--fallback-url",
+            "http://192.168.1.99:47200",
+        ])
+        .unwrap();
+        match add.command {
+            Commands::Federation {
+                action:
+                    FederationAction::Add {
+                        name,
+                        url,
+                        token,
+                        prefix,
+                        fallback_urls,
+                        no_auto_sync,
+                    },
+            } => {
+                assert_eq!(name, "Windows Box");
+                assert_eq!(url, "https://win.example.com");
+                assert_eq!(token, "flk_fed_abc");
+                assert_eq!(prefix.as_deref(), Some("win"));
+                assert_eq!(fallback_urls, vec!["http://192.168.1.99:47200"]);
+                assert!(!no_auto_sync);
+            }
+            _ => panic!("expected Federation Add"),
+        }
+
+        let pair = Cli::try_parse_from(["flock", "federation", "pair", "http://192.168.1.50:47200", "--prefix", "win"]).unwrap();
+        assert!(matches!(
+            pair.command,
+            Commands::Federation {
+                action: FederationAction::Pair { .. }
+            }
+        ));
+
+        let sg = Cli::try_parse_from([
+            "flock",
+            "sessiongraph",
+            "--node",
+            "all",
+            "--source",
+            "claude",
+            "Vulkan",
+        ])
+        .unwrap();
+        match sg.command {
+            Commands::Sessiongraph(args) => {
+                assert_eq!(args.node.as_deref(), Some("all"));
+                assert_eq!(args.source.as_deref(), Some("claude"));
+                assert_eq!(args.query.as_deref(), Some("Vulkan"));
+            }
+            _ => panic!("expected Commands::Sessiongraph"),
+        }
     }
 }
