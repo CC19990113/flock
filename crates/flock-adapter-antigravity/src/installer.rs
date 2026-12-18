@@ -866,7 +866,7 @@ fn atomic_swap_directory(dest: &Path, files: &BTreeMap<PathBuf, FileEntry>) -> R
     let moved_prev = if dest.exists() {
         if let Err(err) = fs::rename(dest, &previous) {
             #[cfg(windows)]
-            if err.kind() == std::io::ErrorKind::PermissionDenied {
+            if flock_core::fs_util::is_windows_file_lock_error(&err) {
                 let _ = fs::remove_dir_all(&staging);
                 return in_place_sync_directory(dest, files);
             }
@@ -886,7 +886,7 @@ fn atomic_swap_directory(dest: &Path, files: &BTreeMap<PathBuf, FileEntry>) -> R
         };
         let _ = fs::remove_dir_all(&staging);
         #[cfg(windows)]
-        if err.kind() == std::io::ErrorKind::PermissionDenied && restored {
+        if flock_core::fs_util::is_windows_file_lock_error(&err) && restored {
             return in_place_sync_directory(dest, files);
         }
         let _ = restored;
@@ -899,15 +899,33 @@ fn atomic_swap_directory(dest: &Path, files: &BTreeMap<PathBuf, FileEntry>) -> R
     Ok(())
 }
 
-/// Fallback for Windows hosts where `antigravity` holds an open directory watcher handle on
-/// `dest`, making `fs::rename(dest, ...)` return `PermissionDenied` (`os error 5`).
-/// Syncs each target file in place via `atomic_write_bytes` and removes stale files no longer
-/// present in `files`.
+/// Fallback for Windows hosts where `antigravity` or `flock-mcp-bridge.mjs` holds open handles
+/// inside `dest`, making `fs::rename(dest, ...)` fail with `PermissionDenied` (`os error 5`) or
+/// `ERROR_SHARING_VIOLATION` (`os error 32`). Removes stale files and writes only missing or
+/// modified files in place via `atomic_write_bytes`.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn in_place_sync_directory(dest: &Path, files: &BTreeMap<PathBuf, FileEntry>) -> Result<()> {
     fs::create_dir_all(dest)?;
     remove_stale_dir_files(dest, dest, files)?;
-    write_dir_files(files, dest)
+    write_changed_dir_files(files, dest)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn write_changed_dir_files(files: &BTreeMap<PathBuf, FileEntry>, dest: &Path) -> Result<()> {
+    fs::create_dir_all(dest)?;
+    for (rel, entry) in files {
+        let target = dest.join(rel);
+        if target.is_file() && fs::read(&target).ok().as_deref() == Some(entry.bytes.as_slice()) {
+            continue;
+        }
+        atomic_write_bytes(&target, &entry.bytes, None, false)?;
+        #[cfg(unix)]
+        if entry.executable {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&target, fs::Permissions::from_mode(0o755));
+        }
+    }
+    Ok(())
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -1116,7 +1134,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("plugins").join("flock");
         fs::create_dir_all(dest.join("stale_dir")).unwrap();
+        fs::create_dir_all(dest.join("scripts")).unwrap();
         fs::write(dest.join("keep.txt"), b"old").unwrap();
+        fs::write(dest.join("scripts").join("unchanged.mjs"), b"same-content").unwrap();
+        let mut ro_perms = fs::metadata(dest.join("scripts").join("unchanged.mjs"))
+            .unwrap()
+            .permissions();
+        ro_perms.set_readonly(true);
+        fs::set_permissions(dest.join("scripts").join("unchanged.mjs"), ro_perms).unwrap();
         fs::write(dest.join("stale.txt"), b"bye").unwrap();
         fs::write(dest.join("stale_dir").join("nested.txt"), b"gone").unwrap();
 
@@ -1125,6 +1150,13 @@ mod tests {
             PathBuf::from("keep.txt"),
             FileEntry {
                 bytes: b"new".to_vec(),
+                executable: false,
+            },
+        );
+        expected.insert(
+            PathBuf::from("scripts/unchanged.mjs"),
+            FileEntry {
+                bytes: b"same-content".to_vec(),
                 executable: false,
             },
         );
@@ -1139,6 +1171,10 @@ mod tests {
         in_place_sync_directory(&dest, &expected).unwrap();
 
         assert_eq!(fs::read(dest.join("keep.txt")).unwrap(), b"new");
+        assert_eq!(
+            fs::read(dest.join("scripts/unchanged.mjs")).unwrap(),
+            b"same-content"
+        );
         assert_eq!(fs::read(dest.join("sub/added.txt")).unwrap(), b"added");
         assert!(!dest.join("stale.txt").exists());
         assert!(!dest.join("stale_dir").exists());

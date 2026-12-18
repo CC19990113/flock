@@ -85,7 +85,7 @@ pub fn atomic_write_bytes(
 
     if let Err(err) = fs::rename(&tmp_path, dest) {
         #[cfg(windows)]
-        if err.kind() == std::io::ErrorKind::PermissionDenied {
+        if is_windows_file_lock_error(&err) {
             let mut last_err = err;
             let mut renamed = false;
             for delay_ms in [25u64, 75, 150] {
@@ -104,7 +104,10 @@ pub fn atomic_write_bytes(
                 return Ok(());
             }
             let _ = fs::remove_file(&tmp_path);
-            if last_err.kind() == std::io::ErrorKind::PermissionDenied {
+            if is_windows_file_lock_error(&last_err) {
+                if !secret_0600 && dest.is_file() && fs::read(dest).ok().as_deref() == Some(bytes) {
+                    return Ok(());
+                }
                 let mut file = fs::OpenOptions::new()
                     .create(true)
                     .write(true)
@@ -121,6 +124,22 @@ pub fn atomic_write_bytes(
     }
 
     Ok(())
+}
+
+/// Returns `true` on Windows when `err` represents an access-denied or file-in-use lock
+/// (`PermissionDenied`, `ERROR_ACCESS_DENIED` 5, `ERROR_SHARING_VIOLATION` 32, or
+/// `ERROR_LOCK_VIOLATION` 33). Always returns `false` on non-Windows platforms.
+pub fn is_windows_file_lock_error(err: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        err.kind() == std::io::ErrorKind::PermissionDenied
+            || matches!(err.raw_os_error(), Some(5 | 32 | 33))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = err;
+        false
+    }
 }
 
 /// Returns `true` if `meta` is a symbolic link or a Windows NTFS reparse point / directory junction.
