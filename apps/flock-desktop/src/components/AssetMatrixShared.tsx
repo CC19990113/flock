@@ -29,6 +29,8 @@ export function formatSourceHarnessLabel(
   if (s === "external:codebuddy") return "CodeBuddy CN";
   if (s === "external:codebuddy-cn") return "CodeBuddy CN";
   if (s === "external:zcode") return "ZCode";
+  if (s === "external:qoder") return "Qoder";
+  if (s === "external:kimi") return "Kimi Code";
   if (s === "external:vscode") return "VS Code";
   if (s === "external:magpie") return "Magpie";
   if (s === "external:agents") return "~/.agents/skills";

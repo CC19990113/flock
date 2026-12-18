@@ -47,6 +47,10 @@ const SOURCE_COLOR: Record<string, string> = {
   codebuddy: "var(--teal)",
   codebuddy_cn: "var(--teal)",
   zcode: "var(--purple)",
+  qoder: "var(--green)",
+  qodercli: "var(--green)",
+  kimi: "var(--blue)",
+  kimi_code: "var(--blue)",
   flock_rooms: "var(--text-secondary)",
 };
 
@@ -63,19 +67,28 @@ const SOURCE_SHORT: Record<string, string> = {
   codebuddy: "CodeBuddy CN",
   codebuddy_cn: "CodeBuddy CN",
   zcode: "ZCode",
+  qoder: "Qoder",
+  qodercli: "Qoder",
+  kimi: "Kimi Code",
+  kimi_code: "Kimi Code",
   flock_rooms: "Rooms",
 };
 
-const ORBIT_COORDS: Array<{ x: number; y: number }> = [
-  { x: 260, y: 24 },
-  { x: 132, y: 46 },
-  { x: 388, y: 46 },
-  { x: 76, y: 124 },
-  { x: 444, y: 124 },
-  { x: 132, y: 202 },
-  { x: 388, y: 202 },
-  { x: 260, y: 224 },
-];
+const ORBIT_CENTER_X = 260;
+const ORBIT_CENTER_Y = 124;
+const ORBIT_RADIUS_X = 186;
+const ORBIT_RADIUS_Y = 100;
+
+function computeOrbitCoords(count: number): Array<{ x: number; y: number }> {
+  if (count <= 0) return [];
+  return Array.from({ length: count }, (_, idx) => {
+    const angle = -Math.PI / 2 + (idx / count) * Math.PI * 2;
+    return {
+      x: Math.round(ORBIT_CENTER_X + ORBIT_RADIUS_X * Math.cos(angle)),
+      y: Math.round(ORBIT_CENTER_Y + ORBIT_RADIUS_Y * Math.sin(angle)),
+    };
+  });
+}
 
 interface FeedEntry {
   seq: number;
@@ -433,6 +446,8 @@ export const SessionGraphWizard: React.FC<SessionGraphWizardProps> = ({
   const ringRadius = 40;
   const ringCircumference = 2 * Math.PI * ringRadius;
   const ringOffset = ringCircumference * (1 - pct / 100);
+  const orbitCoords = computeOrbitCoords(activePerSource.length);
+  const compactOrbit = activePerSource.length > 8;
 
   return (
     <ModalDialog
@@ -767,10 +782,10 @@ export const SessionGraphWizard: React.FC<SessionGraphWizardProps> = ({
 
                     <circle cx="260" cy="124" r="82" fill="url(#sgCoreGlow)" />
 
-                    {activePerSource.slice(0, ORBIT_COORDS.length).map((sp, idx) => {
-                      const pos = ORBIT_COORDS[idx % ORBIT_COORDS.length];
-                      const cx = 260;
-                      const cy = 124;
+                    {activePerSource.map((sp, idx) => {
+                      const pos = orbitCoords[idx];
+                      const cx = ORBIT_CENTER_X;
+                      const cy = ORBIT_CENTER_Y;
                       const midX = (pos.x + cx) / 2;
                       const midY = (pos.y + cy) / 2 - (pos.y < cy ? 16 : -16);
                       const pathD = `M ${pos.x} ${pos.y} Q ${midX} ${midY} ${cx} ${cy}`;
@@ -860,8 +875,8 @@ export const SessionGraphWizard: React.FC<SessionGraphWizardProps> = ({
                     </g>
 
                     {/* Radial Source Nodes */}
-                    {activePerSource.slice(0, ORBIT_COORDS.length).map((sp, idx) => {
-                      const pos = ORBIT_COORDS[idx % ORBIT_COORDS.length];
+                    {activePerSource.map((sp, idx) => {
+                      const pos = orbitCoords[idx];
                       const isSourceActive =
                         sp.status === "parsing" || sp.status === "scanning";
                       const isSourceDone = sp.status === "done" || isDone;
@@ -870,38 +885,44 @@ export const SessionGraphWizard: React.FC<SessionGraphWizardProps> = ({
                         : SOURCE_COLOR[sp.source] ?? "var(--accent)";
                       const label = SOURCE_SHORT[sp.source] ?? sp.source;
                       const countText = `${sp.processed}/${sp.discovered}`;
-                      const estTextWidth = Math.max(label.length * 6.8, countText.length * 6.4);
-                      const pillW = Math.max(110, Math.min(152, Math.ceil(estTextWidth + 42)));
+                      const estTextWidth = compactOrbit
+                        ? Math.max(label.length * 5.8, countText.length * 5.4)
+                        : Math.max(label.length * 6.8, countText.length * 6.4);
+                      const pillW = compactOrbit
+                        ? Math.max(88, Math.min(118, Math.ceil(estTextWidth + 32)))
+                        : Math.max(110, Math.min(152, Math.ceil(estTextWidth + 42)));
+                      const pillH = compactOrbit ? 32 : 38;
+                      const halfH = pillH / 2;
                       const halfW = pillW / 2;
-                      const dotX = -halfW + 15;
-                      const textX = -halfW + 26;
+                      const dotX = -halfW + (compactOrbit ? 12 : 15);
+                      const textX = -halfW + (compactOrbit ? 21 : 26);
                       return (
                         <g key={sp.source} transform={`translate(${pos.x}, ${pos.y})`}>
                           <rect
                             x={-halfW}
-                            y="-19"
+                            y={-halfH}
                             width={pillW}
-                            height="38"
-                            rx="19"
+                            height={pillH}
+                            rx={halfH}
                             fill="var(--bg-surface)"
                             stroke={isSourceActive || isSourceDone ? nodeColor : "var(--border-strong)"}
                             strokeWidth={isSourceActive ? 2 : 1.2}
                           />
-                          <circle cx={dotX} cy="0" r="4.5" fill={nodeColor} />
+                          <circle cx={dotX} cy="0" r={compactOrbit ? 3.8 : 4.5} fill={nodeColor} />
                           <text
                             x={textX}
-                            y="-2"
+                            y={compactOrbit ? "-1.5" : "-2"}
                             fill="var(--text-primary)"
-                            fontSize="10.5"
+                            fontSize={compactOrbit ? "9.5" : "10.5"}
                             fontWeight="650"
                           >
                             {label}
                           </text>
                           <text
                             x={textX}
-                            y="11"
+                            y={compactOrbit ? "9.5" : "11"}
                             fill="var(--text-muted)"
-                            fontSize="9"
+                            fontSize={compactOrbit ? "8.2" : "9"}
                             className="mono"
                           >
                             {countText}

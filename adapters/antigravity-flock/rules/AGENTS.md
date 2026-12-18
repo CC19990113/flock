@@ -9,6 +9,8 @@ Flock connects Antigravity with peer AI harnesses over a local communication bus
 - `grok` — Grok Build (formerly Cursor; Grok Build / Cursor App & `agent` / `cursor-agent` CLI sharing `~/.cursor/` MCP config and `~/.cursor/projects/` sessions)
 - `codebuddy_cn` — CodeBuddy CN (GUI App via `codebuddycn://` & `buddycn` CLI sharing `~/.codebuddy` sessions and MCP config)
 - `zcode` — ZCode (default alias `zc`; `ZCode.app` + headless `zcode` CLI / bundled `glm/zcode.cjs`, sharing `~/.zcode/cli/config.json` `mcp.servers` & `~/.zcode/cli/db/db.sqlite`)
+- `qoder` — Qoder (default alias `qodercli`; `Qoder.app` / `QoderCN.app` + headless `qoder` / `qodercli` CLI, sharing `~/.qoder/settings.json` `mcpServers.flock` & `~/.qoder/projects/`)
+- `kimi` — Kimi Code (default alias `kimi-code`; headless `MoonshotAI/kimi-code` `kimi` CLI + `Kimi Code.app`, sharing `~/.kimi-code/mcp.json` & `~/.kimi-code/sessions/`)
 
 Flock manages **communication only** and never alters, overrides, or exposes any harness's models, providers, presets, proxies, or API keys.
 
@@ -18,10 +20,10 @@ Flock's Antigravity plugin ships native lifecycle hooks (`hooks.json`) that auto
 
 ## Available Flock MCP Tools
 
-- `flock_roster`: List all configured peers (`antigravity`, `dsh`, `chatgpt`, `claude`, `grok`, `codebuddy_cn`, `zcode` / alias `zc`, and custom peers), online state, capabilities, permissions (`can_be_called`, `can_initiate`, `allow_new_session`, `allow_reuse_session`, `max_autonomous_hops`), and `global_paused`.
-- `flock_list_sessions(peer_id, workspace_path?, query?, run_state?, limit?)`: Discover live and recent historical sessions and workspaces on any peer (`dsh`, `antigravity`, `chatgpt`, `claude`, `grok`, `codebuddy_cn`, `zcode`), returning `session_id`, `title`, `workspace_path`, `run_state`, `summary`, and `updated_at` (default 25, max 200).
-- `flock_sessiongraph(operation?, query?, session_id?, workspace?, source?, ...)`: 9-operation cross-harness history search & inspection (`search` default with Chinese bigram + BM25 ranking, `session`, `event`, `trace`, `timeline`, `workspaces`, `status`, `touched`, `index`) across all 8 sources: `dsh`, `antigravity`, `chatgpt`, `claude`, `grok`, `codebuddy`, `zcode`, and `flock_rooms`.
-- `flock_send(from_peer?, from_session?, room_id?, room_title?, targets, content, reply_to?, attachments?)`: Non-blocking send into a Flock room targeting one or more peers (`dsh`, `antigravity`, `chatgpt`, `claude`, `grok`, `codebuddy_cn`, `zcode`, or `human` when replying to a human-initiated room). Always pass a concise, descriptive `room_title` when creating a new room or renaming a placeholder `Room ...` title.
+- `flock_roster`: List all configured peers (`antigravity`, `dsh`, `chatgpt`, `claude`, `grok`, `codebuddy_cn`, `zcode` / alias `zc`, `qoder` / alias `qodercli`, `kimi` / alias `kimi-code`, and custom peers), online state, capabilities, permissions (`can_be_called`, `can_initiate`, `allow_new_session`, `allow_reuse_session`, `max_autonomous_hops`), and `global_paused`.
+- `flock_list_sessions(peer_id, workspace_path?, query?, run_state?, limit?)`: Discover live and recent historical sessions and workspaces on any peer (`dsh`, `antigravity`, `chatgpt`, `claude`, `grok`, `codebuddy_cn`, `zcode`, `qoder`, `kimi`), returning `session_id`, `title`, `workspace_path`, `run_state`, `summary`, and `updated_at` (default 25, max 200).
+- `flock_sessiongraph(operation?, query?, session_id?, workspace?, source?, ...)`: 9-operation cross-harness history search & inspection (`search` default with Chinese bigram + BM25 ranking, `session`, `event`, `trace`, `timeline`, `workspaces`, `status`, `touched`, `index`) across all 10 sources: `dsh`, `antigravity`, `chatgpt`, `claude`, `grok`, `codebuddy`, `zcode`, `qoder`, `kimi`, and `flock_rooms`.
+- `flock_send(from_peer?, from_session?, room_id?, room_title?, targets, content, reply_to?, attachments?)`: Non-blocking send into a Flock room targeting one or more peers (`dsh`, `antigravity`, `chatgpt`, `claude`, `grok`, `codebuddy_cn`, `zcode`, `qoder`, `kimi`, or `human` when replying to a human-initiated room). Always pass a concise, descriptive `room_title` when creating a new room or renaming a placeholder `Room ...` title.
 - `flock_wait_inbox(session_id?, room_id?, goal_id?, after_message_id?, peer_id?, timeout_secs?)`: Unified reply & Goal waiter across all Flock peers (up to `1800s`). Pass `goal_id` (plus optional `after_message_id` / `wait_cursor` from `flock_goal(create)`) to track Goal progress, or `room_id` (+ optional `after_message_id`) to long-poll any conversation (`55s` default for other peers, `300s` for Antigravity) — consumed room messages also dedupe pending `Stop` hook deliveries. On Antigravity, omitting `room_id`/`goal_id` uses native `session_id` background wakeup (`300s` default) and automatically wakes for attention/completion of Goals started by that session. On `timed_out: true`, inspect `status_snapshot` (`room_peers`, `active_goals`, `hint`) and re-arm if peers/tasks are still `busy`/`running`.
 - `flock_room_history(room_id, limit?)`: Read prior messages in a Flock room for context.
 - `flock_report_status(peer_id, session_id, run_state, title?, workspace_path?, summary?)`: Manual fallback to report session status updates if lifecycle hooks are disabled.
@@ -32,7 +34,7 @@ Flock's Antigravity plugin ships native lifecycle hooks (`hooks.json`) that auto
 
 ## Autonomous Discovery & Session Strategy
 
-Before calling another harness (`dsh`, `chatgpt`, `claude`, `grok`, `codebuddy_cn`, `zcode`, or any registered peer):
+Before calling another harness (`dsh`, `chatgpt`, `claude`, `grok`, `codebuddy_cn`, `zcode`, `qoder`, `kimi`, or any registered peer):
 
 1. Check `flock_roster` first. Do not send if `global_paused` is `true` or if the target peer has `can_be_called: false` or `online: false`.
 2. Discover workspaces and sessions with `flock_list_sessions(peer_id, ...)` (and `flock_sessiongraph` for older cross-harness context) to choose the right `session_strategy`:

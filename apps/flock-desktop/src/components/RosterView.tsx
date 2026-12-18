@@ -149,6 +149,7 @@ export const RosterView: React.FC<RosterViewProps> = ({
   const draftSupportsElicitationPolicy =
     draft !== null && getHarnessMeta(draft.harness_kind).kind === "chatgpt";
 
+  // Note: kimi is intentionally excluded because --prompt and --yolo/--auto are mutually exclusive
   const draftSupportsSkipPermissions =
     draft !== null &&
     [
@@ -158,6 +159,7 @@ export const RosterView: React.FC<RosterViewProps> = ({
       "grok",
       "codebuddy_cn",
       "zcode",
+      "qoder",
     ].includes(getHarnessMeta(draft.harness_kind).kind);
 
   const resolveAvatarUrl = (peerId: string, kind: HarnessKind) => {

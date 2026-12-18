@@ -1,7 +1,7 @@
 ---
 name: flock
 description: >-
-  Coordinate with peer AI harnesses (DSH Desktop, ChatGPT / Codex CLI, Claude App & Claude Code CLI, Grok Build / Cursor, CodeBuddy CN App & CLI, ZCode App & CLI, and Antigravity)
+  Coordinate with peer AI harnesses (DSH Desktop, ChatGPT / Codex CLI, Claude App & Claude Code CLI, Grok Build / Cursor, CodeBuddy CN App & CLI, ZCode App & CLI, Qoder, Kimi Code, and Antigravity)
   through Flock: discover peers, workspaces, and sessions via MCP, invoke peers
   with Existing or New session strategies, and wait asynchronously for replies
   using Flock's native background MCP tool.
@@ -9,7 +9,7 @@ description: >-
 
 # Flock Cross-Harness Protocol
 
-Use this workflow whenever discovering peer workspaces/sessions, sending a message to another harness (`dsh`, `chatgpt`, `claude`, `grok`, `codebuddy_cn`, `zcode`, or any registered peer) via Flock, or waiting for replies back in the current Antigravity conversation.
+Use this workflow whenever discovering peer workspaces/sessions, sending a message to another harness (`dsh`, `chatgpt`, `claude`, `grok`, `codebuddy_cn`, `zcode`, `qoder`, `kimi`, or any registered peer) via Flock, or waiting for replies back in the current Antigravity conversation.
 
 > **Zero-Interference Rule**: Flock manages communication only. Never request or pass model, provider, preset, proxy, or API key overrides when calling peer harnesses — each harness runs with its own configured defaults.
 
@@ -21,14 +21,16 @@ You do **not** need to register your conversation manually before collaborating.
 
 ## Step 1: Discover Peers, Workspaces, and Target Sessions
 
-1. Call `flock_roster` to verify `global_paused` is `false` and check which peer harnesses (`dsh`, `chatgpt`, `claude`, `grok`, `codebuddy_cn`, `zcode` / alias `zc`, `antigravity`, or custom peers) are `online` along with their permissions (`can_be_called`, `allow_new_session`, `allow_reuse_session`).
-2. Call `flock_list_sessions` with the target `peer_id` (`"dsh"`, `"chatgpt"`, `"claude"`, `"grok"`, `"codebuddy_cn"`, `"zcode"`, or `"antigravity"`), optionally filtering by `workspace_path`, `query`, `run_state`, and `limit` (default 25, max 200).
-   - Desktop and CLI peers (`dsh`, `chatgpt`, `claude`, `grok`, `codebuddy_cn`, `zcode`, `antigravity`) return live and recent historical sessions and their workspaces.
+1. Call `flock_roster` to verify `global_paused` is `false` and check which peer harnesses (`dsh`, `chatgpt`, `claude`, `grok`, `codebuddy_cn`, `zcode` / alias `zc`, `qoder` / alias `qodercli`, `kimi` / alias `kimi-code`, `antigravity`, or custom peers) are `online` along with their permissions (`can_be_called`, `allow_new_session`, `allow_reuse_session`).
+2. Call `flock_list_sessions` with the target `peer_id` (`"dsh"`, `"chatgpt"`, `"claude"`, `"grok"`, `"codebuddy_cn"`, `"zcode"`, `"qoder"`, `"kimi"`, or `"antigravity"`), optionally filtering by `workspace_path`, `query`, `run_state`, and `limit` (default 25, max 200).
+   - Desktop and CLI peers (`dsh`, `chatgpt`, `claude`, `grok`, `codebuddy_cn`, `zcode`, `qoder`, `kimi`, `antigravity`) return live and recent historical sessions and their workspaces.
    - For `claude`, Claude App can call out via MCP and deep-link via `claude://`, while inbound Flock calls run via `claude` CLI sharing `~/.claude/projects/` sessions.
    - For `grok` (Grok Build / Cursor), GUI and CLI sessions share `~/.cursor/mcp.json` and `~/.cursor/projects/`; inbound Flock calls run via `agent` / `cursor-agent` CLI.
    - For `codebuddy_cn` (GUI `codebuddycn://` & `buddycn` CLI), GUI and CLI sessions share `~/.codebuddy` sessions and MCP config.
    - For `zcode` (default alias `zc`; GUI `zcode://` & headless `zcode` / bundled `glm/zcode.cjs`), GUI and CLI share `~/.zcode/cli/config.json` (`mcp.servers`) and `~/.zcode/cli/db/db.sqlite`.
-3. Use `flock_sessiongraph` for deeper cross-harness history across all 8 sources: `dsh`, `antigravity`, `chatgpt`, `claude`, `grok`, `codebuddy`, `zcode`, and `flock_rooms` (Chinese bigram + BM25 search). Supported `operation` values: `search` (default), `session`, `event`, `trace`, `timeline`, `workspaces`, `status`, `touched`, `index`.
+   - For `qoder` (default alias `qodercli`; GUI `qoder://` & headless `qoder` / `qodercli` CLI), GUI and CLI share `~/.qoder/settings.json` (`mcpServers.flock`) and `~/.qoder/projects/`.
+   - For `kimi` (default alias `kimi-code`; `MoonshotAI/kimi-code` `kimi` CLI & `Kimi Code.app`), sessions live under `~/.kimi-code/sessions/` and MCP config lives in `~/.kimi-code/mcp.json`.
+3. Use `flock_sessiongraph` for deeper cross-harness history across all 10 sources: `dsh`, `antigravity`, `chatgpt`, `claude`, `grok`, `codebuddy`, `zcode`, `qoder`, `kimi`, and `flock_rooms` (Chinese bigram + BM25 search). Supported `operation` values: `search` (default), `session`, `event`, `trace`, `timeline`, `workspaces`, `status`, `touched`, `index`.
 4. Choose `session_strategy` for each target in `targets`:
    - `{"kind": "existing", "session_id": "<id>"}` — continue an existing session matching the workspace/topic.
    - `{"kind": "new", "title": "...", "cwd": "/abs/workspace/path"}` — start a fresh session in the target workspace when starting an unrelated task or when no matching session exists.
@@ -40,7 +42,7 @@ Call `flock_send`:
 
 - `from_peer`: `"antigravity"`
 - `from_session`: current conversation ID (from `$ANTIGRAVITY_CONVERSATION_ID` or hook context; omit to let `flockd` auto-detect)
-- `targets`: array of `{ "peer_id": "dsh" | "chatgpt" | "claude" | "grok" | "codebuddy_cn" | "zcode" | "antigravity" | "human", "session_strategy": ... }`
+- `targets`: array of `{ "peer_id": "dsh" | "chatgpt" | "claude" | "grok" | "codebuddy_cn" | "zcode" | "qoder" | "kimi" | "antigravity" | "human", "session_strategy": ... }`
 - `content`: clear, self-contained request or response
 - `room_id` / `reply_to`: preserve when continuing an existing room thread
 - `room_title`: concise, descriptive title when creating a new room or replacing a placeholder `Room ...` title

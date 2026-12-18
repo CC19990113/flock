@@ -362,21 +362,57 @@ fn resolve_macos_app_icns_path(app: &std::path::Path) -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "macos")]
+fn resolve_macos_app_bundle_by_ids(bundle_ids: &[&str]) -> Option<PathBuf> {
+    for bundle_id in bundle_ids {
+        let query = format!("kMDItemCFBundleIdentifier == '{bundle_id}'");
+        let Ok(output) = Command::new("/usr/bin/mdfind")
+            .arg(&query)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        else {
+            continue;
+        };
+        if !output.status.success() {
+            continue;
+        }
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let p = PathBuf::from(trimmed);
+            if p.is_dir() && p.extension().and_then(|e| e.to_str()) == Some("app") {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
 fn resolve_macos_app_icon(flock_home: &std::path::Path, key: &str) -> Option<String> {
-    let app_names: &[&str] = match key {
-        "antigravity" => &["Antigravity.app"],
-        "dsh" => &["DeepSeek Harness.app"],
-        "chatgpt" | "codex" => &["ChatGPT.app", "Codex.app"],
-        "claude" | "claude_code" | "claude_desktop" => &["Claude.app"],
+    let (app_names, bundle_ids): (&[&str], &[&str]) = match key {
+        "antigravity" => (&["Antigravity.app"], &[]),
+        "dsh" => (&["DeepSeek Harness.app"], &[]),
+        "chatgpt" | "codex" => (&["ChatGPT.app", "Codex.app"], &[]),
+        "claude" | "claude_code" | "claude_desktop" => (&["Claude.app"], &[]),
         "grok" | "grok_build" | "grok-build" | "grokbuild" | "cursor" | "cursor_agent"
-        | "cursor-agent" => &["Grok Build.app", "Cursor.app"],
+        | "cursor-agent" => (&["Grok Build.app", "Cursor.app"], &[]),
         "codebuddy_cn" | "codebuddy-cn" | "codebuddy_cn_cli" | "codebuddy-cn-cli"
-        | "buddycn" => &["CodeBuddy CN.app"],
-        "zcode" | "zc" | "z-code" | "z_code" | "zcode_cli" | "zcode-cli" => &["ZCode.app"],
-        _ => &[],
+        | "buddycn" => (&["CodeBuddy CN.app"], &[]),
+        "zcode" | "zc" | "z-code" | "z_code" | "zcode_cli" | "zcode-cli" => (&["ZCode.app"], &[]),
+        "qoder" | "qodercli" | "qoder_cli" | "qoder-cli" | "qoderclicn" => (
+            &["Qoder.app", "QoderCN.app"],
+            &["com.qoder.qoder", "com.qoder.app", "com.aliyun.lingma.ide"],
+        ),
+        "kimi" | "kimi_code" | "kimi-code" | "kimicode" | "kimi_cli" | "kimi-cli" | "moonshot" => {
+            (&["Kimi Code.app", "Kimi.app"], &[])
+        }
+        _ => (&[], &[]),
     };
 
-    let mut candidate_apps: Vec<PathBuf> = Vec::with_capacity(app_names.len() * 2);
+    let mut candidate_apps: Vec<PathBuf> = Vec::with_capacity(app_names.len() * 2 + 1);
     let user_apps = user_home_dir_fallback().map(|h| h.join("Applications"));
     for name in app_names {
         candidate_apps.push(PathBuf::from("/Applications").join(name));
@@ -387,7 +423,15 @@ fn resolve_macos_app_icon(flock_home: &std::path::Path, key: &str) -> Option<Str
 
     let icns = candidate_apps
         .iter()
-        .find_map(|app| resolve_macos_app_icns_path(app))?;
+        .find_map(|app| resolve_macos_app_icns_path(app))
+        .or_else(|| {
+            if bundle_ids.is_empty() {
+                None
+            } else {
+                resolve_macos_app_bundle_by_ids(bundle_ids)
+                    .and_then(|app| resolve_macos_app_icns_path(&app))
+            }
+        })?;
     let cache_dir = flock_home.join("cache").join("avatars");
     let _ = std::fs::create_dir_all(&cache_dir);
     let cache_png = cache_dir.join(format!("{key}.png"));
@@ -667,6 +711,34 @@ function Resolve-Source([string]$key) {
         if ($p -and (Test-Path -LiteralPath $p -PathType Leaf)) { return @{ Path = $p; Index = 0 } }
       }
     }
+    '^qoder$|^qodercli$|^qoder_cli$|^qoder-cli$|^qoderclicn$' {
+      $reg = Find-RegIcon 'Qoder' @('Qoder.exe', 'QoderCN.exe')
+      if ($reg) { return $reg }
+      foreach ($p in @(
+        "$env:LOCALAPPDATA\Programs\Qoder\Qoder.exe",
+        "$env:LOCALAPPDATA\Qoder\Qoder.exe",
+        "$env:ProgramFiles\Qoder\Qoder.exe",
+        "$env:LOCALAPPDATA\Programs\QoderCN\QoderCN.exe",
+        "$env:LOCALAPPDATA\QoderCN\QoderCN.exe",
+        "$env:ProgramFiles\QoderCN\QoderCN.exe"
+      )) {
+        if ($p -and (Test-Path -LiteralPath $p -PathType Leaf)) { return @{ Path = $p; Index = 0 } }
+      }
+    }
+    '^kimi$|^kimi_code$|^kimi-code$|^kimicode$|^kimi_cli$|^kimi-cli$|^moonshot$' {
+      $reg = Find-RegIcon 'Kimi' @('Kimi Code.exe', 'Kimi.exe')
+      if ($reg) { return $reg }
+      foreach ($p in @(
+        "$env:LOCALAPPDATA\Programs\Kimi Code\Kimi Code.exe",
+        "$env:LOCALAPPDATA\Kimi Code\Kimi Code.exe",
+        "$env:ProgramFiles\Kimi Code\Kimi Code.exe",
+        "$env:LOCALAPPDATA\Programs\Kimi\Kimi.exe",
+        "$env:LOCALAPPDATA\Kimi\Kimi.exe",
+        "$env:ProgramFiles\Kimi\Kimi.exe"
+      )) {
+        if ($p -and (Test-Path -LiteralPath $p -PathType Leaf)) { return @{ Path = $p; Index = 0 } }
+      }
+    }
   }
   return $null
 }
@@ -759,6 +831,8 @@ async fn get_peer_avatars() -> std::collections::HashMap<String, String> {
             "grok",
             "codebuddy_cn",
             "zcode",
+            "qoder",
+            "kimi",
             "human",
         ] {
             if let Some(url) = resolve_custom_avatar(&home, key) {
@@ -849,6 +923,10 @@ fn normalize_open_kind(raw: &str) -> &str {
             "codebuddy_cn"
         }
         "zcode" | "zc" | "z-code" | "z_code" | "zcode_cli" | "zcode-cli" => "zcode",
+        "qoder" | "qodercli" | "qoder_cli" | "qoder-cli" | "qoderclicn" => "qoder",
+        "kimi" | "kimi_code" | "kimi-code" | "kimicode" | "kimi_cli" | "kimi-cli" | "moonshot" => {
+            "kimi"
+        }
         _ => "",
     }
 }
@@ -957,6 +1035,31 @@ fn build_cli_resume_command_with_bin_and_home(
                     parts.push(shell_single_quote(id));
                 }
                 parts.join(" ")
+            }
+        }
+        "qoder" => {
+            let bin = bin_cmd("qoder");
+            let mut parts = vec![bin];
+            if let Some(dir) = workspace_path
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .filter(|s| std::path::Path::new(s).is_dir())
+            {
+                parts.push("-w".to_string());
+                parts.push(shell_single_quote(dir));
+            }
+            if let Some(id) = sid {
+                parts.push("-r".to_string());
+                parts.push(shell_single_quote(id));
+            }
+            parts.join(" ")
+        }
+        "kimi" => {
+            // Kimi Code uses `-w` for git worktree, NOT work-dir; working directory is set via trailing `cd <cwd> && ...`
+            let bin = bin_cmd("kimi");
+            match sid {
+                Some(id) => format!("{bin} --session {}", shell_single_quote(id)),
+                None => bin,
             }
         }
         _ => return None,
@@ -1175,6 +1278,30 @@ fn windows_app_exe_candidates(
                 candidates.push(pf.join("ZCode").join("ZCode.exe"));
             }
         }
+        "qoder" => {
+            if let Some(la) = local_appdata {
+                candidates.push(la.join("Programs").join("Qoder").join("Qoder.exe"));
+                candidates.push(la.join("Qoder").join("Qoder.exe"));
+                candidates.push(la.join("Programs").join("QoderCN").join("QoderCN.exe"));
+                candidates.push(la.join("QoderCN").join("QoderCN.exe"));
+            }
+            if let Some(pf) = program_files {
+                candidates.push(pf.join("Qoder").join("Qoder.exe"));
+                candidates.push(pf.join("QoderCN").join("QoderCN.exe"));
+            }
+        }
+        "kimi" => {
+            if let Some(la) = local_appdata {
+                candidates.push(la.join("Programs").join("Kimi Code").join("Kimi Code.exe"));
+                candidates.push(la.join("Kimi Code").join("Kimi Code.exe"));
+                candidates.push(la.join("Programs").join("Kimi").join("Kimi.exe"));
+                candidates.push(la.join("Kimi").join("Kimi.exe"));
+            }
+            if let Some(pf) = program_files {
+                candidates.push(pf.join("Kimi Code").join("Kimi Code.exe"));
+                candidates.push(pf.join("Kimi").join("Kimi.exe"));
+            }
+        }
         _ => {}
     }
     candidates
@@ -1225,9 +1352,15 @@ fn cli_binary_search_dirs(
             dirs.push(h.join(".local").join("bin"));
             dirs.push(h.join(".codebuddy").join("bin"));
             dirs.push(h.join(".zcode").join("bin"));
+            dirs.push(h.join(".qoder").join("entry"));
+            dirs.push(h.join(".qoder").join("bin"));
+            dirs.push(h.join(".kimi-code").join("bin"));
             dirs.push(h.join(".cursor").join("bin"));
             dirs.push(h.join(".antigravity").join("antigravity").join("bin"));
             dirs.push(h.join(".claude").join("local"));
+            dirs.push(h.join(".volta").join("bin"));
+            dirs.push(h.join(".bun").join("bin"));
+            dirs.push(h.join("AppData").join("Roaming").join("npm"));
         }
         if let Some(la) = local_appdata {
             dirs.push(la.join("Programs").join("Antigravity").join("bin"));
@@ -1257,9 +1390,14 @@ fn cli_binary_search_dirs(
             dirs.push(h.join(".local").join("bin"));
             dirs.push(h.join(".codebuddy").join("bin"));
             dirs.push(h.join(".zcode").join("bin"));
+            dirs.push(h.join(".qoder").join("entry"));
+            dirs.push(h.join(".qoder").join("bin"));
+            dirs.push(h.join(".kimi-code").join("bin"));
             dirs.push(h.join(".cursor").join("bin"));
             dirs.push(h.join(".antigravity").join("antigravity").join("bin"));
             dirs.push(h.join(".claude").join("local"));
+            dirs.push(h.join(".npm-global").join("bin"));
+            dirs.push(h.join(".volta").join("bin"));
             dirs.push(h.join(".cargo").join("bin"));
             dirs.push(h.join(".bun").join("bin"));
         }
@@ -1417,6 +1555,13 @@ fn resolve_cli_binary_for_kind(kind: &str) -> Option<PathBuf> {
         "zcode" => find_cli_binary("zcode")
             .or_else(|| find_cli_binary("zc"))
             .or_else(find_bundled_zcode_binary),
+        "qoder" => std::env::var_os("QODERCLI_PATH")
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .or_else(|| find_cli_binary("qoder"))
+            .or_else(|| find_cli_binary("qodercli"))
+            .or_else(|| find_cli_binary("qoderclicn")),
+        "kimi" => find_cli_binary("kimi"),
         _ => None,
     }
 }
@@ -1436,6 +1581,9 @@ fn resolve_deep_link_url(kind: &str, session_id: Option<&str>) -> Option<String>
     }
     if normalized == "zcode" {
         return Some("zcode://".to_string());
+    }
+    if normalized == "qoder" {
+        return Some("qoder://".to_string());
     }
     let sid = session_id.map(str::trim).filter(|s| !s.is_empty())?;
     match normalized {
@@ -1915,6 +2063,42 @@ fn open_in_harness(
                 |bin, sid, ws| open_cli_in_macos_terminal(kind, bin, sid, ws),
             )
         }
+        "qoder" => {
+            let mut app_candidates = macos_app_bundle_candidates("Qoder.app", home.as_deref());
+            app_candidates.extend(macos_app_bundle_candidates("QoderCN.app", home.as_deref()));
+            let cli_bin = resolve_cli_binary_for_kind(kind);
+            open_dual_mode_macos_with(
+                kind,
+                "Qoder",
+                "Opened session in Qoder.",
+                "Qoder.app and qoder CLI were not found; resume command ready to copy.",
+                &app_candidates,
+                cli_bin,
+                dispatch_preference.as_deref(),
+                session_id,
+                workspace_path,
+                |args| run_macos_open("Qoder", args),
+                |bin, sid, ws| open_cli_in_macos_terminal(kind, bin, sid, ws),
+            )
+        }
+        "kimi" => {
+            let mut app_candidates = macos_app_bundle_candidates("Kimi Code.app", home.as_deref());
+            app_candidates.extend(macos_app_bundle_candidates("Kimi.app", home.as_deref()));
+            let cli_bin = resolve_cli_binary_for_kind(kind);
+            open_dual_mode_macos_with(
+                kind,
+                "Kimi Code",
+                "Opened session in Kimi Code.",
+                "Kimi Code.app and kimi CLI were not found; resume command ready to copy.",
+                &app_candidates,
+                cli_bin,
+                dispatch_preference.as_deref(),
+                session_id,
+                workspace_path,
+                |args| run_macos_open("Kimi Code", args),
+                |bin, sid, ws| open_cli_in_macos_terminal(kind, bin, sid, ws),
+            )
+        }
         _ => Ok(OpenInHarnessResult {
             mode: "copied_fallback".to_string(),
             target: harness_kind.trim().to_string(),
@@ -2108,6 +2292,8 @@ fn resolve_windows_app_exe(kind: &str) -> Option<PathBuf> {
             find_windows_uninstall_registry_exe(r"CodeBuddy\s*CN", &["CodeBuddy CN.exe"])
         }
         "zcode" => find_windows_uninstall_registry_exe("^ZCode", &["ZCode.exe"]),
+        "qoder" => find_windows_uninstall_registry_exe("^Qoder", &["Qoder.exe", "QoderCN.exe"]),
+        "kimi" => find_windows_uninstall_registry_exe("^Kimi", &["Kimi Code.exe", "Kimi.exe"]),
         _ => None,
     }
 }
@@ -2133,7 +2319,7 @@ fn open_in_harness(
 
     match kind {
         "antigravity" | "dsh_desktop" | "chatgpt" | "claude" | "grok" | "codebuddy_cn"
-        | "zcode" => {
+        | "zcode" | "qoder" | "kimi" => {
             let target = match kind {
                 "antigravity" => "Antigravity",
                 "chatgpt" => "ChatGPT",
@@ -2141,6 +2327,8 @@ fn open_in_harness(
                 "grok" => "Grok Build",
                 "codebuddy_cn" => "CodeBuddy CN",
                 "zcode" => "ZCode",
+                "qoder" => "Qoder",
+                "kimi" => "Kimi Code",
                 _ => "DeepSeek Harness",
             };
             if !force_cli {
@@ -2181,6 +2369,10 @@ fn open_in_harness(
                 "CodeBuddy CN CLI resume command ready to copy.".to_string()
             } else if kind == "zcode" && cli_bin.is_some() {
                 "ZCode CLI resume command ready to copy.".to_string()
+            } else if kind == "qoder" && cli_bin.is_some() {
+                "Qoder CLI resume command ready to copy.".to_string()
+            } else if kind == "kimi" && cli_bin.is_some() {
+                "Kimi Code CLI resume command ready to copy.".to_string()
             } else {
                 format!("{target} was not found; command or session ID ready to copy.")
             };
@@ -4438,6 +4630,100 @@ mod tests {
             windows_app_exe_candidates("zcode", Some(&local), Some(&pf))
                 .contains(&local.join("Programs").join("ZCode").join("ZCode.exe"))
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn qoder_and_kimi_normalize_deep_link_resume_and_candidates() {
+        for alias in ["qoder", "qodercli", "qoder_cli", "qoder-cli", "qoderclicn"] {
+            assert_eq!(normalize_open_kind(alias), "qoder");
+        }
+        for alias in [
+            "kimi",
+            "kimi_code",
+            "kimi-code",
+            "kimicode",
+            "kimi_cli",
+            "kimi-cli",
+            "moonshot",
+        ] {
+            assert_eq!(normalize_open_kind(alias), "kimi");
+        }
+
+        assert_eq!(
+            resolve_deep_link_url("qoder", None),
+            Some("qoder://".to_string())
+        );
+        assert_eq!(resolve_deep_link_url("kimi", Some("s1")), None);
+
+        let tmp = std::env::temp_dir().join(format!(
+            "flock_qoder_kimi_resume_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let ws = tmp.join("project");
+        std::fs::create_dir_all(&ws).expect("create temp workspace");
+        let ws_str = ws.to_string_lossy().to_string();
+
+        // Qoder: `qoder -w <cwd> -r <sid>` when cwd is present, `qoder -r <sid>` without cwd
+        let qoder_bin = tmp.join(".local").join("bin").join("qoder");
+        let qoder_cmd_ws = build_cli_resume_command_with_bin_and_home(
+            "qoder",
+            Some(&qoder_bin),
+            Some("qoder_sess_1"),
+            Some(&ws_str),
+            Some(&tmp),
+        )
+        .unwrap();
+        assert!(qoder_cmd_ws.starts_with(&format!("cd {} && ", shell_single_quote(&ws_str))));
+        assert!(qoder_cmd_ws.contains(&format!("-w {}", shell_single_quote(&ws_str))));
+        assert!(qoder_cmd_ws.contains("-r 'qoder_sess_1'"));
+
+        let qoder_cmd_no_ws = build_cli_resume_command_with_bin_and_home(
+            "qodercli",
+            None,
+            Some("qoder_sess_2"),
+            None,
+            Some(&tmp),
+        )
+        .unwrap();
+        assert_eq!(qoder_cmd_no_ws, "qoder -r 'qoder_sess_2'");
+
+        // Kimi: `cd <cwd> && kimi --session <sid>` (NO -w flag!)
+        let kimi_bin = tmp.join(".kimi-code").join("bin").join("kimi");
+        let kimi_cmd = build_cli_resume_command_with_bin_and_home(
+            "kimi-code",
+            Some(&kimi_bin),
+            Some("kimi_sess_1"),
+            Some(&ws_str),
+            Some(&tmp),
+        )
+        .unwrap();
+        assert!(kimi_cmd.starts_with(&format!("cd {} && ", shell_single_quote(&ws_str))));
+        assert!(kimi_cmd.contains("--session 'kimi_sess_1'"));
+        assert!(!kimi_cmd.contains(" -w "));
+        assert!(!kimi_cmd.contains("--cwd"));
+
+        // CLI binary search dirs
+        let unix_dirs = cli_binary_search_dirs(false, None, Some(&tmp), None);
+        assert!(unix_dirs.contains(&tmp.join(".qoder").join("bin")));
+        assert!(unix_dirs.contains(&tmp.join(".kimi-code").join("bin")));
+
+        let local = PathBuf::from(r"C:\Users\alice\AppData\Local");
+        let pf = PathBuf::from(r"C:\Program Files");
+        let win_dirs = cli_binary_search_dirs(true, None, Some(&tmp), Some(&local));
+        assert!(win_dirs.contains(&tmp.join(".qoder").join("bin")));
+        assert!(win_dirs.contains(&tmp.join(".kimi-code").join("bin")));
+
+        // Windows exe candidates
+        let qoder_win = windows_app_exe_candidates("qoder", Some(&local), Some(&pf));
+        assert!(qoder_win.contains(&local.join("Programs").join("Qoder").join("Qoder.exe")));
+        assert!(qoder_win.contains(&pf.join("QoderCN").join("QoderCN.exe")));
+
+        let kimi_win = windows_app_exe_candidates("kimi", Some(&local), Some(&pf));
+        assert!(kimi_win.contains(&local.join("Programs").join("Kimi Code").join("Kimi Code.exe")));
+        assert!(kimi_win.contains(&pf.join("Kimi").join("Kimi.exe")));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

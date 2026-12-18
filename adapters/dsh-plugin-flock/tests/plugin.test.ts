@@ -1385,6 +1385,8 @@ test('supports target strategies (Auto / Existing / New { cwd }) and preserves z
       'grok',
       'codebuddy_cn',
       'zcode',
+      'qoder',
+      'kimi',
     ]
     const obsoleteCliPeers =
       /\b(?:workbuddy|workbuddy_ai|workbuddy_cli|workbuddy_ai_cli|codebuddy_cn_cli|codebuddy_cli|codebuddy)\b/i
@@ -2131,7 +2133,7 @@ test('resolves FLOCK_ADDR fallback and custom peerId WS path with proper precede
   }
 })
 
-test('flock_sessiongraph tool description and source schema list all 8 sources', () => {
+test('flock_sessiongraph tool description and source schema list all 10 sources', () => {
   const tools = createFlockToolDefinitions({ httpUrl: 'http://127.0.0.1:47200' })
   const sgTool = tools.find((t) => t.name === 'flock_sessiongraph')!
   assert.ok(sgTool)
@@ -2144,6 +2146,8 @@ test('flock_sessiongraph tool description and source schema list all 8 sources',
     'grok',
     'codebuddy',
     'zcode',
+    'qoder',
+    'kimi',
     'flock_rooms',
   ]
   const sourceProp = sgTool.parameters.properties.source as {

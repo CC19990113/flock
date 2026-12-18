@@ -200,7 +200,7 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
   const rosterTool: ToolDefinition = {
     name: 'flock_roster',
     description:
-      'List all peer harnesses registered in Flock (antigravity, dsh, chatgpt, claude, grok, codebuddy_cn, zcode, and any custom peers), their online state, capabilities, permissions, and whether Flock global pause is active.',
+      'List all peer harnesses registered in Flock (antigravity, dsh, chatgpt, claude, grok, codebuddy_cn, zcode, qoder, kimi, and any custom peers), their online state, capabilities, permissions, and whether Flock global pause is active.',
     parameters: {
       type: 'object',
       properties: {},
@@ -232,14 +232,14 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
   const listSessionsTool: ToolDefinition = {
     name: 'flock_list_sessions',
     description:
-      'List live and recent historical sessions and workspaces for any Flock peer (antigravity, dsh, chatgpt, claude, grok, codebuddy_cn, zcode) to decide between Existing vs New session strategies, with optional workspace_path, query, run_state, and limit filters.',
+      'List live and recent historical sessions and workspaces for any Flock peer (antigravity, dsh, chatgpt, claude, grok, codebuddy_cn, zcode, qoder, kimi) to decide between Existing vs New session strategies, with optional workspace_path, query, run_state, and limit filters.',
     parameters: {
       type: 'object',
       properties: {
         peer_id: {
           type: 'string',
           description:
-            'Target peer identifier (e.g. "antigravity", "dsh", "chatgpt", "claude", "grok", "codebuddy_cn", or "zcode").',
+            'Target peer identifier (e.g. "antigravity", "dsh", "chatgpt", "claude", "grok", "codebuddy_cn", "zcode", "qoder", or "kimi").',
         },
         workspace_path: {
           type: 'string',
@@ -309,7 +309,7 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
   const sendTool: ToolDefinition = {
     name: 'flock_send',
     description:
-      'Send a non-blocking message to one or more Flock peer targets (antigravity, dsh, chatgpt, claude, grok, codebuddy_cn, zcode, or "human" when replying directly in a Flock room) using Auto, Existing { session_id }, or New { title, cwd } session strategies. Automatically attaches this DSH session ID so replies route back to this window. Note: calling flock_send suppresses automatic turn_completed fallback text for that turn to prevent closing-chatter echo; call flock_send again if you have additional updates in the same turn. Subagent sessions are isolated and excluded from Flock room streaming.',
+      'Send a non-blocking message to one or more Flock peer targets (antigravity, dsh, chatgpt, claude, grok, codebuddy_cn, zcode, qoder, kimi, or "human" when replying directly in a Flock room) using Auto, Existing { session_id }, or New { title, cwd } session strategies. Automatically attaches this DSH session ID so replies route back to this window. Note: calling flock_send suppresses automatic turn_completed fallback text for that turn to prevent closing-chatter echo; call flock_send again if you have additional updates in the same turn. Subagent sessions are isolated and excluded from Flock room streaming.',
     parameters: {
       type: 'object',
       properties: {
@@ -561,7 +561,7 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
   const sessionGraphTool: ToolDefinition = {
     name: 'flock_sessiongraph',
     description:
-      'Search and inspect cross-harness session history (dsh, antigravity, chatgpt, claude, grok, codebuddy, zcode, flock_rooms) with Chinese bigram + BM25 search. Supports 9 operations: search, session, event, trace, timeline, workspaces, status, touched, index.',
+      'Search and inspect cross-harness session history (dsh, antigravity, chatgpt, claude, grok, codebuddy, zcode, qoder, kimi, flock_rooms) with Chinese bigram + BM25 search. Supports 9 operations: search, session, event, trace, timeline, workspaces, status, touched, index.',
     parameters: {
       type: 'object',
       properties: {
@@ -592,10 +592,12 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
             'grok',
             'codebuddy',
             'zcode',
+            'qoder',
+            'kimi',
             'flock_rooms',
           ],
           description:
-            'Filter by source harness: dsh, antigravity, chatgpt, claude, grok, codebuddy, zcode, or flock_rooms.',
+            'Filter by source harness: dsh, antigravity, chatgpt, claude, grok, codebuddy, zcode, qoder, kimi, or flock_rooms.',
         },
         since: {
           type: 'number',

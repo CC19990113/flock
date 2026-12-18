@@ -691,7 +691,7 @@ const EN_MESSAGES: Messages = {
       sessiongraph: {
         nav: "Session History",
         title: "Cross-Harness History",
-        subtitle: "Chinese bigram & BM25 search across DSH, Antigravity, ChatGPT, Claude, Grok Build & Flock Rooms",
+        subtitle: "Chinese bigram & BM25 search across all 9 AI harnesses & Flock Rooms",
       },
       roster: {
         nav: "Roster & Profiles",
@@ -845,7 +845,7 @@ const EN_MESSAGES: Messages = {
     savingBtn: "Saving...",
     savedFeedback: "Saved profile for @{id}.",
     peerIdLabel: "Peer ID",
-    peerIdPlaceholder: "e.g. antigravity, dsh, chatgpt, claude, grok, codebuddy_cn, zcode, or remote-worker",
+    peerIdPlaceholder: "e.g. antigravity, dsh, chatgpt, claude, grok, codebuddy_cn, zcode, qoder, kimi, or remote-worker",
     harnessKindLabel: "Harness Type",
     displayNameLabel: "Display Name",
     displayNamePlaceholder: "Human-readable name",
@@ -904,6 +904,8 @@ const EN_MESSAGES: Messages = {
       grok: "--force",
       codebuddy_cn: "--dangerously-skip-permissions",
       zcode: "--mode yolo (guarded when off)",
+      qoder: "--dangerously-skip-permissions",
+      kimi: "Not needed — non-interactive -p mode auto-approves (--yolo is mutually exclusive with --prompt)",
     },
     allowedCallersLabel: "Allowed Callers (leave empty for any)",
     allowedCallersPlaceholder: "Any peer (select peers to restrict callers)",
@@ -938,6 +940,10 @@ const EN_MESSAGES: Messages = {
         "CodeBuddy CN MCP configuration updated (~/.codebuddy/mcp.json). Start a new `buddycn --cli` session or restart CodeBuddy CN.app to load the Flock MCP server.",
       zcode:
         "ZCode MCP configuration updated (~/.zcode/cli/config.json -> mcp.servers.flock). Start a new `zcode` session or restart ZCode.app to load the Flock MCP server.",
+      qoder:
+        "Qoder MCP configuration updated (~/.qoder/settings.json -> mcpServers.flock). Start a new `qoder` session or restart Qoder.app to load the Flock MCP server.",
+      kimi:
+        "Kimi Code MCP configuration updated (~/.kimi-code/mcp.json -> mcpServers.flock). Start a new `kimi` CLI session or restart Kimi Code Desktop to load the Flock MCP server.",
     },
     allTargetsLabel: "All Harnesses",
     labels: {
@@ -948,6 +954,8 @@ const EN_MESSAGES: Messages = {
       grok: "Grok Build (Cursor)",
       codebuddy_cn: "CodeBuddy CN",
       zcode: "ZCode",
+      qoder: "Qoder",
+      kimi: "Kimi Code",
       remote: "Remote Peer",
     },
     shortLabels: {
@@ -958,6 +966,8 @@ const EN_MESSAGES: Messages = {
       grok: "Grok Build",
       codebuddy_cn: "CodeBuddy CN",
       zcode: "ZCode",
+      qoder: "Qoder",
+      kimi: "Kimi Code",
       remote: "Remote",
     },
     dismiss: "Dismiss",
@@ -1010,7 +1020,7 @@ const EN_MESSAGES: Messages = {
     confirmRollback: "Confirm Uninstall",
     emptyTitle: "No installed harnesses detected",
     emptyDesc:
-      "Install a supported harness (Antigravity, DSH Desktop, ChatGPT, Claude, Grok Build, or CodeBuddy CN) and click Refresh.",
+      "Install a supported harness (Antigravity, DSH Desktop, ChatGPT, Claude, Grok Build, CodeBuddy CN, ZCode, Qoder, or Kimi Code) and click Refresh.",
     showUndetectedCount: "Show undetected ({count})",
     hideUndetected: "Hide undetected",
     filterAll: "All ({count})",
@@ -1045,6 +1055,8 @@ const EN_MESSAGES: Messages = {
       grok: "Grok Build",
       codebuddy: "CodeBuddy CN",
       zcode: "ZCode",
+      qoder: "Qoder",
+      kimi: "Kimi Code",
       flock_rooms: "Flock Rooms",
     },
     workspacePlaceholder: "Filter workspace path...",
@@ -1057,7 +1069,7 @@ const EN_MESSAGES: Messages = {
     truncatedNote: "Showing top matches",
     emptyPromptTitle: "Search across all your AI harness histories",
     emptyPromptDesc:
-      "Find past discussions, tool calls, and decisions across DSH, Antigravity, ChatGPT, Claude, Grok Build, CodeBuddy CN, ZCode, and Flock Rooms.",
+      "Find past discussions, tool calls, and decisions across DSH, Antigravity, ChatGPT, Claude, Grok Build, CodeBuddy CN, ZCode, Qoder, Kimi Code, and Flock Rooms.",
     noResults: "No matching entries found for \"{query}\".",
     untitledSession: "Untitled session",
     setupSourcesBtn: "Setup & Sync Sources",
@@ -1069,7 +1081,7 @@ const EN_MESSAGES: Messages = {
     subtitle: "Index local AI harness histories into Flock's isolated search graph",
     discoveringTitle: "Scanning Local AI Harnesses...",
     discoveringDesc:
-      "Inspecting DSH, Antigravity, ChatGPT, Claude, Grok Build, CodeBuddy CN, and Flock Rooms read-only without modifying any source files.",
+      "Inspecting DSH, Antigravity, ChatGPT, Claude, Grok Build, CodeBuddy CN, ZCode, Qoder, Kimi Code, and Flock Rooms read-only without modifying any source files.",
     selectTitle: "Choose History Sources to Index",
     selectDesc:
       "Checked sources will be indexed into ~/.config/flock/sessiongraph.db. You can reconfigure anytime.",
@@ -1584,7 +1596,7 @@ const ZH_MESSAGES: Messages = {
       sessiongraph: {
         nav: "跨端历史检索",
         title: "跨端历史检索",
-        subtitle: "支持中文二元组与 BM25 排序的 DSH、Antigravity、ChatGPT、Claude、Grok Build 与 Flock 房间检索",
+        subtitle: "支持中文二元组与 BM25 排序的全 9 端与 Flock 房间检索",
       },
       roster: {
         nav: "节点名录",
@@ -1735,7 +1747,7 @@ const ZH_MESSAGES: Messages = {
     savingBtn: "保存中...",
     savedFeedback: "已保存 @{id} 的通信配置。",
     peerIdLabel: "Peer ID",
-    peerIdPlaceholder: "例如 antigravity、dsh、chatgpt、claude、grok、codebuddy_cn、zcode 或 remote-worker",
+    peerIdPlaceholder: "例如 antigravity、dsh、chatgpt、claude、grok、codebuddy_cn、zcode、qoder、kimi 或 remote-worker",
     harnessKindLabel: "Harness 类型",
     displayNameLabel: "显示名称",
     displayNamePlaceholder: "便于识别的名称",
@@ -1794,6 +1806,8 @@ const ZH_MESSAGES: Messages = {
       grok: "--force",
       codebuddy_cn: "--dangerously-skip-permissions",
       zcode: "--mode yolo（关闭时显式 --mode guarded）",
+      qoder: "--dangerously-skip-permissions",
+      kimi: "无需开启 — 非交互 -p 模式原生自动放行（与 --yolo 互斥）",
     },
     allowedCallersLabel: "允许的调用方（留空表示不限）",
     allowedCallersPlaceholder: "不限（点击从节点中多选限制调用方）",
@@ -1828,6 +1842,10 @@ const ZH_MESSAGES: Messages = {
         "CodeBuddy CN MCP 配置已更新（~/.codebuddy/mcp.json）。请启动新的 `buddycn --cli` 会话或重启 CodeBuddy CN.app 以加载 Flock MCP 服务。",
       zcode:
         "ZCode MCP 配置已更新（~/.zcode/cli/config.json -> mcp.servers.flock）。请启动新的 `zcode` 会话或重启 ZCode.app 以加载 Flock MCP 服务。",
+      qoder:
+        "Qoder MCP 配置已更新（~/.qoder/settings.json -> mcpServers.flock）。请启动新的 `qoder` 会话或重启 Qoder.app 以加载 Flock MCP 服务。",
+      kimi:
+        "Kimi Code MCP 配置已更新（~/.kimi-code/mcp.json -> mcpServers.flock）。请启动新的 `kimi` CLI 会话或重启 Kimi Code 桌面端以加载 Flock MCP 服务。",
     },
     allTargetsLabel: "全部 Harness",
     labels: {
@@ -1838,6 +1856,8 @@ const ZH_MESSAGES: Messages = {
       grok: "Grok Build (Cursor)",
       codebuddy_cn: "CodeBuddy CN",
       zcode: "ZCode",
+      qoder: "Qoder",
+      kimi: "Kimi Code",
       remote: "远程节点",
     },
     shortLabels: {
@@ -1848,6 +1868,8 @@ const ZH_MESSAGES: Messages = {
       grok: "Grok Build",
       codebuddy_cn: "CodeBuddy CN",
       zcode: "ZCode",
+      qoder: "Qoder",
+      kimi: "Kimi Code",
       remote: "远程",
     },
     dismiss: "知道了",
@@ -1899,7 +1921,7 @@ const ZH_MESSAGES: Messages = {
     confirmRollback: "确认卸载",
     emptyTitle: "未检测到本机已安装的接入端",
     emptyDesc:
-      "安装任意支持的终端应用（Antigravity、DSH Desktop、ChatGPT、Claude、Grok Build 或 CodeBuddy CN）后点击刷新即可显示。",
+      "安装任意支持的终端应用（Antigravity、DSH Desktop、ChatGPT、Claude、Grok Build、CodeBuddy CN、ZCode、Qoder 或 Kimi Code）后点击刷新即可显示。",
     showUndetectedCount: "显示未检测到 ({count})",
     hideUndetected: "隐藏未检测到",
     filterAll: "全部 ({count})",
@@ -1934,6 +1956,8 @@ const ZH_MESSAGES: Messages = {
       grok: "Grok Build",
       codebuddy: "CodeBuddy CN",
       zcode: "ZCode",
+      qoder: "Qoder",
+      kimi: "Kimi Code",
       flock_rooms: "Flock 房间",
     },
     workspacePlaceholder: "按工作区路径过滤...",
@@ -1946,7 +1970,7 @@ const ZH_MESSAGES: Messages = {
     truncatedNote: "仅显示前排匹配结果",
     emptyPromptTitle: "统一检索跨端 AI 协作历史",
     emptyPromptDesc:
-      "在 DSH、Antigravity、ChatGPT、Claude、Grok Build、CodeBuddy CN、ZCode 与 Flock 房间历史中检索过往讨论、工具调用与决策。",
+      "在 DSH、Antigravity、ChatGPT、Claude、Grok Build、CodeBuddy CN、ZCode、Qoder、Kimi Code 与 Flock 房间历史中检索过往讨论、工具调用与决策。",
     noResults: "未找到与「{query}」匹配的记录。",
     untitledSession: "未命名会话",
     setupSourcesBtn: "配置同步源",
@@ -1958,7 +1982,7 @@ const ZH_MESSAGES: Messages = {
     subtitle: "将本机多端 AI 协作历史只读索引至 Flock 独立检索图谱",
     discoveringTitle: "正在扫描本机 AI 协作历史...",
     discoveringDesc:
-      "正在只读扫描 DSH、Antigravity、ChatGPT、Claude、Grok Build、CodeBuddy CN 与 Flock 房间目录，绝不修改任何源端文件。",
+      "正在只读扫描 DSH、Antigravity、ChatGPT、Claude、Grok Build、CodeBuddy CN、ZCode、Qoder、Kimi Code 与 Flock 房间目录，绝不修改任何源端文件。",
     selectTitle: "选择要索引的历史来源",
     selectDesc:
       "选中的来源将被索引至 ~/.config/flock/sessiongraph.db，之后可随时重新配置。",

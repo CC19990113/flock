@@ -6,6 +6,8 @@ export type HarnessKind =
   | "grok"
   | "codebuddy_cn"
   | "zcode"
+  | "qoder"
+  | "kimi"
   | "remote";
 
 export type PeerEndpoint =
@@ -190,7 +192,9 @@ export type HarnessTarget =
   | "claude"
   | "grok"
   | "codebuddy_cn"
-  | "zcode";
+  | "zcode"
+  | "qoder"
+  | "kimi";
 
 export interface HarnessDetection {
   id: string;
@@ -495,6 +499,8 @@ export type SessionGraphSource =
   | "grok"
   | "codebuddy"
   | "zcode"
+  | "qoder"
+  | "kimi"
   | "flock_rooms";
 
 export type SessionGraphOperation =
@@ -666,6 +672,8 @@ export const ASSET_PEERS = [
   "grok",
   "codebuddy_cn",
   "zcode",
+  "qoder",
+  "kimi",
 ] as const;
 
 export type AssetPeerId = (typeof ASSET_PEERS)[number];

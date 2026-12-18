@@ -308,13 +308,15 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
 
   const supportsCliSkipPermissions = (kind: HarnessDetection["id"] | string) => {
     const k = getHarnessMeta(kind).kind;
+    // Note: kimi is intentionally excluded because --prompt and --yolo/--auto are mutually exclusive
     return (
       k === "antigravity" ||
       k === "chatgpt" ||
       k === "claude" ||
       k === "grok" ||
       k === "codebuddy_cn" ||
-      k === "zcode"
+      k === "zcode" ||
+      k === "qoder"
     );
   };
 

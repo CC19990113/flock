@@ -11,7 +11,7 @@
 
 Flock 的核心定位**不是把别的 Agent 接进来做成又一个聊天聚合壳**，而是让编码 Agent 通过统一索引发现彼此的工作区与历史会话，并**自主调用和驱动另一个 Agent 协作**（自动判断复用已有 `Existing` 会话或新建 `New { cwd }` 会话），由空闲防抖队列安全投递。
 
-**`v0.2.6`** 基于 Flock **核心与适配器彻底解耦架构**新增 **「长期目标自动执行（Goal DAG，`flock_goal`）」** 与 **SHA-256 校验应用内自更新**：所有核心 crate 完全与具体 Harness 解耦，每个接入端均作为独立 `crates/flock-adapter-*` crate 维护（现已涵盖 `flock-adapter-antigravity`、`flock-adapter-dsh`、`flock-adapter-codex`［ChatGPT / Codex CLI］、`flock-adapter-claude`［Claude.app + Claude Code CLI］、`flock-adapter-grok`［Grok Build，原 Cursor］、`flock-adapter-codebuddy`［CodeBuddy CN］与 `flock-adapter-zcode`［ZCode］——专注 **7 个真双向随叫随到节点** 与 **8 源 SessionGraph**）。
+**`v0.2.6`** 基于 Flock **核心与适配器彻底解耦架构**新增 **「长期目标自动执行（Goal DAG，`flock_goal`）」** 与 **SHA-256 校验应用内自更新**：所有核心 crate 完全与具体 Harness 解耦，每个接入端均作为独立 `crates/flock-adapter-*` crate 维护（现已涵盖 `flock-adapter-antigravity`、`flock-adapter-dsh`、`flock-adapter-codex`［ChatGPT / Codex CLI］、`flock-adapter-claude`［Claude.app + Claude Code CLI］、`flock-adapter-grok`［Grok Build，原 Cursor］、`flock-adapter-codebuddy`［CodeBuddy CN］、`flock-adapter-zcode`［ZCode］、`flock-adapter-qoder`［Qoder］与 `flock-adapter-kimi`［Kimi Code］——专注 **9 个真双向随叫随到节点** 与 **10 源 SessionGraph**）。
 
 ---
 
@@ -36,6 +36,8 @@ Flock **仅管理通信路由、只读历史索引与用户主动启用的 MCP/S
 - 绝不写入 `~/.dsh/sessiongraph/index.db`（Flock 使用独立 `~/.config/flock/sessiongraph.db`）或 `cordis.yml`。
 - 绝不触碰 Grok Build / Cursor 的 `auth.json`、`cli-config.json`、`acp-sessions/`、`chats/`、`state.vscdb` 或模型/provider 设置。
 - 绝不触碰 ZCode 的 `~/.zcode/v2/{credentials.json,provider_config.json,setting.json}`、`cli/db/` 与 `tasks-index.sqlite`。
+- 绝不触碰 Qoder 的 `~/.qoder[-cn]/{credentials/,shared_client/bin/,shared_client/cache/machine_token.json,shared_client/cache/db/local.db,.auth.json.lock,.shared-login.json.lock}` 以及 `settings.json` 中的 `model`/`general`/`permissions`/`hooks` 配置。
+- 绝不触碰 Kimi Code 的 `~/.kimi-code/{config.toml,tui.toml,credentials/}` 以及旧版 `~/.kimi/{config.toml,mcp-oauth/}`。
 - 绝不向 `~/.agents/skills/` 写入 Flock 软链。
 - 全链路执行逐字节安全守卫、`cordis.patch.yml` 仅管理 `# >>> flock-managed >>>` 围栏块，并支持基于备份与 `stash.json` / `assets-stash.json` 的原子精确回滚。
 
@@ -57,13 +59,13 @@ Flock **仅管理通信路由、只读历史索引与用户主动启用的 MCP/S
   - 修复 `SessionGraphWizard` 来源卡片中超长工作区路径标签横向溢出的问题，并整合 `v0.2.5` 节点权限即时落库、10 秒轮询防覆盖草稿与开关关联修复。
 
 - **每个 CLI 独立的「免审批」开关（`skip_permissions`，默认关闭保零侵入）**：
-  - `PeerPermissions` 新增 `skip_permissions` 字段（默认 `false`），支持在桌面端 **接入管理** 卡片与 **节点名录** 抽屉内按端一键开关，无头拉起时自动附上各端原生参数：Antigravity（`--mode auto --dangerously-skip-permissions`）、Claude（`--dangerously-skip-permissions`）、ChatGPT（`app-server` 传 `approvalPolicy="never"` + `sandbox="danger-full-access"` 与自动批准服务端授权 / `exec` 传 `--dangerously-bypass-approvals-and-sandbox`）、Grok Build（`--force`）、CodeBuddy CN（`--dangerously-skip-permissions`）、ZCode（开启 `--mode yolo`，关闭显式传 `--mode guarded`）。
+  - `PeerPermissions` 新增 `skip_permissions` 字段（默认 `false`），支持在桌面端 **接入管理** 卡片与 **节点名录** 抽屉内按端一键开关，无头拉起时自动附上各端原生参数：Antigravity（`--mode auto --dangerously-skip-permissions`）、Claude（`--dangerously-skip-permissions`）、ChatGPT（`app-server` 传 `approvalPolicy="never"` + `sandbox="danger-full-access"` 与自动批准服务端授权 / `exec` 传 `--dangerously-bypass-approvals-and-sandbox`）、Grok Build（`--force`）、CodeBuddy CN（`--dangerously-skip-permissions`）、ZCode（开启 `--mode yolo`，关闭显式传 `--mode guarded`）、Qoder（`--dangerously-skip-permissions`）。Kimi Code（`kimi -p`）非交互模式原生自动放行且与 `--yolo`/`--auto` 互斥，故不启用 `skip_permissions`。
 - **Antigravity 项目绑定与路由稳定性加固**：
   - 补全 `~/.gemini/config/projects/*.json` 中 `gitFolder.folderUri` 的项目匹配并在无头新建会话时自动附带 `--project <id>`，避免会话落入默认 CLI 项目。
   - 识别 Antigravity 桌面端专属会话（`antigravity` / `antigravity-ide`），未挂 `flock_wait_inbox` 时稳妥停留在 `WaitingIdle` 等待监听或下次 `Stop` hook 续接，不再错误降级调用 `agy --resume` 报错。
   - 拦截跨端 `from_session` 串台污染，并在 Codex `Auto` 调度遇到失效线程时自动新建会话兜底恢复。
-- **7 个真双向随叫随到节点 + 8 源 SessionGraph**：
-  - 聚焦真正支持自主入站推流与随时唤醒的 7 个一等端（`antigravity`、`dsh`、`chatgpt`、`claude`、`grok`、`codebuddy_cn`、`zcode`［默认别名 `zc`］）；[`flock-adapter-zcode`](./crates/flock-adapter-zcode) 新增对 ZCode（`ZCode.app` + 无头 `zcode` / 内置 `glm/zcode.cjs`、`ZCode Helper.app` `LSUIElement` 静默拉起、严格 `mcp.servers.flock` 零侵入配置、只读 `db.sqlite` SessionGraph 与工作记录提取）的一等支持，[`flock-adapter-codebuddy`](./crates/flock-adapter-codebuddy) 提供 `buddycn --cli` 无头双向推流、`codebuddycn://` 深链、变长参数 `--` 防护及只读 SQLite + JSONL 扫描；旧版仅支持 Pull-Inbox 外发的端（`workbuddy`、`workbuddy_ai`、国际版 `codebuddy`、`trae`、`trae_cn`）会在升级启动时自动平滑清理。
+- **9 个真双向随叫随到节点 + 10 源 SessionGraph**：
+  - 聚焦真正支持自主入站推流与随时唤醒的 9 个一等端（`antigravity`、`dsh`、`chatgpt`、`claude`、`grok`、`codebuddy_cn`、`zcode`［`zc`］、`qoder`［`qodercli`］、`kimi`［`kimi-code`］），已包含 [`flock-adapter-qoder`](./crates/flock-adapter-qoder)、[`flock-adapter-kimi`](./crates/flock-adapter-kimi)、[`flock-adapter-zcode`](./crates/flock-adapter-zcode) 与 [`flock-adapter-codebuddy`](./crates/flock-adapter-codebuddy)；旧版仅支持 Pull-Inbox 外发的端会在升级启动时自动平滑清理。
 - **Universal Pull-Inbox 与全端 `flock_wait_inbox` 房间长轮询**：
   - 引入 `InboundMode`（`push_gui` / `push_cli` / `pull_inbox`）与 `HubInbox`（`GET /api/v1/rooms/{id}/wait`，非 Antigravity 默认 `55s`、Antigravity 原生 `300s` 后台唤醒不变），让 GUI 端免无效 CLI 重试直接可靠接力。
 - **双向 `codex app-server` 与可配置 `ElicitationPolicy`（Chrome CUA）**：
@@ -73,8 +75,8 @@ Flock **仅管理通信路由、只读历史索引与用户主动启用的 MCP/S
   - 移除冗余的「状态与队列」独立页面，将取消/重试内联进实时房间投递胶囊并把顶栏 `N 排队中` 升级为轻量弹出浮层；`WorkRecordPanel` 思考过程逐条可折叠，时间线升级为 Sticky 贴底防抢滚。
 - **统一 MCP 网关与跨端 Skills 管理**：
   - 提供 3 个扁平代理网关工具（`flock_mcp_list`、`flock_mcp_schema`、`flock_mcp_call`），支持 `stdio`、Streamable HTTP 与 SSE 下游服务按需拉起、长驻保活（`keep_alive`）、Schema 缓存、外部资产可逆接管回滚及宿主独占过滤。
-- **8 源 SessionGraph 与按需工作记录回看**：
-  - 纯 Rust 增量扫描 `dsh`、`antigravity`、`chatgpt`、`claude`、`grok`、`codebuddy`（CodeBuddy CN）、`zcode` 与纯指针 `flock_rooms` 八大数据源，支持中文二元组分词 + BM25 检索与按需 `/work-record` 源日志提取。
+- **10 源 SessionGraph 与按需工作记录回看**：
+  - 纯 Rust 增量扫描 `dsh`、`antigravity`、`chatgpt`、`claude`、`grok`、`codebuddy`（CodeBuddy CN）、`zcode`、`qoder`、`kimi` 与纯指针 `flock_rooms` 十大数据源，支持中文二元组分词 + BM25 检索与按需 `/work-record` 源日志提取。
 - **Flock Desktop 体验**：
   - **3 套 UI 风格 × 浅/深色 6 套完整主题**（`Instrument` / `Graphite` / `Ledger`）、**统一 `48px` 顶栏与可折叠导航**（`⌘B` / `Ctrl+B`）、8 源星轨同步向导、跨端 `open_in_harness` 直达与完整中英双语 i18n。
 
@@ -91,6 +93,8 @@ Flock **仅管理通信路由、只读历史索引与用户主动启用的 MCP/S
 | **Grok Build（原 Cursor）** | [`flock-adapter-grok`](./crates/flock-adapter-grok) | 零侵入在共享 `~/.cursor/mcp.json` 中仅管理 `mcpServers.flock`（`{"type": "http", "url": "..."}`）、在 `~/.cursor/cli-config.json` 预授权 `"Mcp(flock:*)"` + 原生接管 `~/.cursor/skills/`（自动抑制 `external:cursor` 重复探针）；自动探测 `Grok Build.app` / `Cursor.app`（`com.todesktop.230313mzl4w4u92`）、`agent` / `cursor-agent` / `grok-build agent` CLI 与 Windows `.exe`/`.cmd` 包装器 | **双模支持（`Grok Build.app` / `Cursor.app` + `agent` CLI，`app_first`）**：App 与 CLI 共享 `~/.cursor/mcp.json` 均可直接外呼；**打开原端**唤起 `Grok Build.app` / `Cursor.app` 或终端 `agent --resume`；入站调度经无头 `agent -p --output-format stream-json --stream-partial-output --approve-mcps --trust` 执行（`app_only` 入站明确延后，因 `cursor://` 深链仅支持预填） | 支持（`grok`），主层 CLI JSONL `~/.cursor/projects/*/agent-transcripts/` + 次层严格只读 GUI `state.vscdb`（`workspaceStorage`/`globalStorage`），与 JSONL 去重并支持按需工作记录提取 |
 | **CodeBuddy CN** | [`flock-adapter-codebuddy`](./crates/flock-adapter-codebuddy) | 零侵入配置 `~/.codebuddy/` 下的 `mcp.json` 与 `settings.json`（11 个 `mcp__flock__*` 工具） | **双模支持（`CodeBuddy CN.app` + `buddycn` CLI）**：App 与 CLI 均可直接外呼；**打开原端**支持 `codebuddycn://` 深链或终端 `buddycn --cli -- -r`；入站调度走无头 `buddycn --cli` 双向推流 | 支持（`codebuddy`），只读扫描 `codebuddy.db` 与 `projects/` JSONL 并提取工作记录 |
 | **ZCode** | [`flock-adapter-zcode`](./crates/flock-adapter-zcode) | 零侵入在 `~/.zcode/cli/config.json` 严格写入 `mcp.servers.flock`（仅 `{type, url, enabled}`）并原生接管 `~/.zcode/skills/` | **双模支持（`ZCode.app` + 无头 `zcode` / 内置 `glm/zcode.cjs`，默认别名 `zc`）**：**打开原端**唤起 `zcode://` / `ZCode.app` 或终端恢复；入站经 `--cwd ... --mode yolo --output-format stream-json -p` 推流（`仅 App` 明确延后） | 支持（`zcode`），严格只读 `~/.zcode/cli/db/db.sqlite`，过滤内部 `model-only`/`synthetic` 消息并支持工作记录提取 |
+| **Qoder** | [`flock-adapter-qoder`](./crates/flock-adapter-qoder) | 零侵入在 `~/.qoder/settings.json` 写入 `mcpServers.flock`（`type: "http"`、`url`、`headers`、`alwaysAllow`）并原生接管 `~/.qoder/skills/` | **双模支持（`Qoder.app` / `QoderCN.app` + `qoder` / `qodercli` / 内置 worker，默认别名 `qodercli`）**：**打开原端**唤起 `qoder://` 或终端 `qoder -w ... -r`；入站经无头 `qoder -p --output-format stream-json` 推流 | 支持（`qoder`），只读扫描 `~/.qoder/projects/*/sessions/*.jsonl` 并支持工作记录提取 |
+| **Kimi Code** | [`flock-adapter-kimi`](./crates/flock-adapter-kimi) | 零侵入在 `~/.kimi-code/mcp.json` 写入 `mcpServers.flock`（`transport: "http"`、`url`、`headers`，绝不修改 `config.toml`）并原生接管 `~/.kimi-code/skills/` | **CLI 模式（`MoonshotAI/kimi-code` `kimi`，默认别名 `kimi-code`，附带 `Kimi Code.app` 唤起）**：**打开原端**唤起 `Kimi Code.app` 或终端 `kimi --session <id>`；入站经无头 `kimi --prompt ... --output-format stream-json` 推流并由 `Command::current_dir(cwd)` 绑定工作区 | 支持（`kimi`），只读增量扫描 `~/.kimi-code/sessions/*/*/agents/main/wire.jsonl` 并支持工作记录提取 |
 
 > **关于 ChatGPT (Codex CLI) 接入形态与能力边界说明**：
 > - **命名与底层路径**：OpenAI 已将桌面客户端统一更名为 `ChatGPT.app`（`CFBundleIdentifier = com.openai.codex`），但其内置 CLI（`codex`）、配置文件（`~/.codex/config.toml`）、会话目录（`~/.codex/sessions/`）与技能目录（`~/.codex/skills/`）仍沿用 `codex`。Flock 对外统一展示为 **ChatGPT**（`peer_id = "chatgpt"`、`SessionGraph` 源 `"chatgpt"`），并全程兼容 `codex` 别名。

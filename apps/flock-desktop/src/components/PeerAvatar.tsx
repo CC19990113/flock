@@ -19,6 +19,8 @@ const HARNESS_MONOGRAM: Record<HarnessKind, string> = {
   grok: "GB",
   codebuddy_cn: "CN",
   zcode: "ZC",
+  qoder: "QD",
+  kimi: "KM",
   remote: "RM",
 };
 

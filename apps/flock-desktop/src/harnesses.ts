@@ -68,6 +68,20 @@ const HARNESS_META: Record<HarnessKind, HarnessVisualMeta> = {
     tone: "purple",
     colorVar: "var(--purple)",
   },
+  qoder: {
+    kind: "qoder",
+    target: "qoder",
+    defaultPeerId: "qoder",
+    tone: "green",
+    colorVar: "var(--green)",
+  },
+  kimi: {
+    kind: "kimi",
+    target: "kimi",
+    defaultPeerId: "kimi",
+    tone: "blue",
+    colorVar: "var(--blue)",
+  },
   remote: {
     kind: "remote",
     target: "all",
@@ -85,6 +99,8 @@ export const LOCAL_HARNESS_KINDS: HarnessKind[] = [
   "grok",
   "codebuddy_cn",
   "zcode",
+  "qoder",
+  "kimi",
 ];
 
 /**
@@ -141,6 +157,25 @@ export function normalizeHarnessKind(raw?: string | null): HarnessKind {
     norm.includes("zcode")
   ) {
     return "zcode";
+  }
+  if (
+    norm === "qoder" ||
+    norm === "qodercli" ||
+    norm === "qoder_cli" ||
+    norm === "qoderclicn" ||
+    norm.includes("qoder")
+  ) {
+    return "qoder";
+  }
+  if (
+    norm === "kimi" ||
+    norm === "kimi_code" ||
+    norm === "kimicode" ||
+    norm === "kimi_cli" ||
+    norm === "moonshot" ||
+    norm.includes("kimi")
+  ) {
+    return "kimi";
   }
   return "remote";
 }

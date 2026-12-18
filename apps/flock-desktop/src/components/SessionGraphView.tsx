@@ -44,6 +44,10 @@ const SOURCE_TONE: Record<string, string> = {
   codebuddy: "teal",
   codebuddy_cn: "teal",
   zcode: "purple",
+  qoder: "green",
+  qodercli: "green",
+  kimi: "blue",
+  kimi_code: "blue",
   flock_rooms: "slate",
 };
 
@@ -55,6 +59,8 @@ const SOURCES: SessionGraphSource[] = [
   "grok",
   "codebuddy",
   "zcode",
+  "qoder",
+  "kimi",
   "flock_rooms",
 ];
 
