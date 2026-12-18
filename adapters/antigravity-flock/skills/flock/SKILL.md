@@ -49,12 +49,19 @@ Call `flock_send`:
 
 ## Step 3: Wait for Replies Natively (`flock_wait_inbox`)
 
-If you expect a reply back from the peer in this conversation:
+Use `flock_wait_inbox` for **both** normal chats and Goal DAGs:
 
-1. **Antigravity native background wakeup**: Call **`flock_wait_inbox`** (passing `session_id` if known, or omitting it to use this conversation's active session; optional `timeout_secs`, e.g. `300`). Because `mcp_config.json` configures `flock_wait_inbox` with `"background": "always"` and `"timeoutSeconds": -1`, Antigravity launches it immediately as a native background task — **no `run_command` shellout needed**. Tell the user concisely that you sent the message and are waiting for the peer's reply, then **end your turn** without calling further tools. When the peer replies, `flockd` releases the long-poll and Antigravity automatically wakes this exact conversation.
-2. **Universal Room Long-Poll (`room_id` + `after_message_id`)**: Any peer (`codebuddy_cn`, `zcode`, `chatgpt`, `claude`, `grok`, `dsh`, `antigravity`) can wait for replies to a specific message by passing `room_id` and `after_message_id` from `flock_send` (default `55s`, max `600s`), looping on `timed_out: true` without duplicating already-returned `message_id`s.
+1. **Goal DAGs (`goal_id` + `wait_cursor`, or `session_id`)**:
+   - Prefer `flock_wait_inbox(goal_id="<goal_id>", after_message_id="<wait_cursor>", timeout_secs=300)` — wakes immediately on task completion/failure, attention/approval requests, or terminal completion and includes a compact `goal` snapshot.
+   - Even if you wait with `flock_wait_inbox(session_id="<conversation_id>")`, Goal attention/completion events for Goals started by that session now wake the active waiter directly (even under default `callback_mode="notify"`).
+2. **Normal Chats (`room_id` + `after_message_id`, or `session_id`)**:
+   - **Room long-poll (recommended when tracking a specific thread)**: Pass `room_id` and `after_message_id` from `flock_send` (default `300s` for Antigravity, `55s` for other peers, max `1800s`). Already-consumed room messages automatically mark pending Antigravity deliveries `delivered` so `Stop` hooks won't replay them twice.
+   - **Antigravity native session wakeup**: Pass `session_id` (or omit it to resolve the active conversation). Because `mcp_config.json` configures `flock_wait_inbox` with `"background": "always"` and `"timeoutSeconds": -1`, Antigravity launches it natively in the background — tell the user concisely and **end your turn** without calling further tools.
+3. **Resilient Relay on `timed_out: true` (for >5 min tasks)**:
+   - Every `timed_out: true` response now includes `status_snapshot` (live peer `run_state`, `unresolved_deliveries`, `active_goals` / `goal`, and `hint`).
+   - If the peer or Goal task is still `busy` / `running`, simply call `flock_wait_inbox` again (advancing `after_message_id` only past messages already returned) to relay cleanly; if peers are `idle` or a Goal needs attention/failed, inspect or handle it immediately.
 
-*(CLI fallback only if `flock_wait_inbox` is unavailable: run `flock wait-inbox --peer antigravity --session "$ANTIGRAVITY_CONVERSATION_ID"` or `flock wait-inbox --room <room_id> --after <message_id>` via `run_command` with `WaitMsBeforeAsync: 500`, `IsDaemon: false`, `NotificationTimeoutSeconds: 300`.)*
+*(CLI fallback only if `flock_wait_inbox` is unavailable: run `flock wait-inbox --peer antigravity --session "$ANTIGRAVITY_CONVERSATION_ID"`, `flock wait-inbox --room <room_id> --after <message_id>`, or `flock wait-inbox --goal <goal_id> --after <wait_cursor>` via `run_command` with `WaitMsBeforeAsync: 500`, `IsDaemon: false`, `NotificationTimeoutSeconds: 300`.)*
 
 ## Step 4: Handle Incoming Replies Cleanly
 

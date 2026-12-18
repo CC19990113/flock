@@ -362,17 +362,21 @@ export function createFlockToolDefinitions(options = {}) {
     };
     const waitInboxTool = {
         name: 'flock_wait_inbox',
-        description: 'Long-poll wait for replies or new messages in a Flock room (via room_id + optional after_message_id), returning immediately when newer messages arrive or waiting up to timeout_secs (default 55s, max 600s).',
+        description: 'Long-poll wait for replies, room updates, or Goal DAG progress (via goal_id or room_id + optional after_message_id), returning immediately when newer messages arrive or waiting up to timeout_secs (default 55s, max 1800s) with status_snapshot on timeout.',
         parameters: {
             type: 'object',
             properties: {
                 room_id: {
                     type: 'string',
-                    description: 'Flock room ID to long-poll for new messages or replies.',
+                    description: 'Optional Flock room ID to long-poll for new messages or replies.',
+                },
+                goal_id: {
+                    type: 'string',
+                    description: 'Optional Goal ID to long-poll for Goal task progress, attention requests, or completion.',
                 },
                 after_message_id: {
                     type: 'string',
-                    description: 'Optional message_id watermark from your previous flock_send or flock_wait_inbox call; only messages strictly after this ID are returned.',
+                    description: 'Optional message_id watermark from your previous flock_send, flock_goal(create).wait_cursor, or flock_wait_inbox call; only messages strictly after this ID are returned.',
                 },
                 peer_id: {
                     type: 'string',
@@ -380,10 +384,9 @@ export function createFlockToolDefinitions(options = {}) {
                 },
                 timeout_secs: {
                     type: 'number',
-                    description: 'Maximum seconds to wait for new messages (default 55, max 600).',
+                    description: 'Maximum seconds to wait for new messages (default 55, max 1800).',
                 },
             },
-            required: ['room_id'],
             additionalProperties: false,
         },
         output: {
@@ -394,13 +397,17 @@ export function createFlockToolDefinitions(options = {}) {
             render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
         },
         execute: async (args, exec) => {
-            const roomId = readRequiredString(args.room_id, 'room_id');
+            const roomId = readOptionalTrimmedString(args.room_id);
+            const goalId = readOptionalTrimmedString(args.goal_id);
+            if (!roomId && !goalId) {
+                throw new Error('flock_wait_inbox requires either room_id or goal_id');
+            }
             const afterMessageId = readOptionalTrimmedString(args.after_message_id);
             const excludePeer = readOptionalTrimmedString(args.peer_id) ?? 'dsh';
             const rawTimeout = typeof args.timeout_secs === 'number' && Number.isFinite(args.timeout_secs)
                 ? Math.floor(args.timeout_secs)
                 : 55;
-            const timeoutSecs = Math.max(1, Math.min(600, rawTimeout));
+            const timeoutSecs = Math.max(1, Math.min(1800, rawTimeout));
             const params = new URLSearchParams();
             if (afterMessageId !== undefined)
                 params.set('after_message_id', afterMessageId);
@@ -408,7 +415,10 @@ export function createFlockToolDefinitions(options = {}) {
                 params.set('exclude_peer', excludePeer);
             params.set('timeout_secs', String(timeoutSecs));
             const httpTimeoutMs = Math.max(requestTimeoutMs, timeoutSecs * 1000 + 5_000);
-            return await requestJson(fetchImpl, `${httpUrl}/api/v1/rooms/${encodeURIComponent(roomId)}/wait?${params.toString()}`, {
+            const endpoint = goalId
+                ? `${httpUrl}/api/v1/goals/${encodeURIComponent(goalId)}/wait?${params.toString()}`
+                : `${httpUrl}/api/v1/rooms/${encodeURIComponent(roomId)}/wait?${params.toString()}`;
+            return await requestJson(fetchImpl, endpoint, {
                 method: 'GET',
                 signal: exec.signal,
             }, authTokenOverride, httpTimeoutMs);

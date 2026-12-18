@@ -185,6 +185,8 @@ enum Commands {
         #[arg(long)]
         room: Option<String>,
         #[arg(long)]
+        goal: Option<String>,
+        #[arg(long)]
         after: Option<String>,
         #[arg(long, default_value_t = 300)]
         timeout: u64,
@@ -1217,18 +1219,69 @@ async fn main() -> Result<()> {
             peer,
             session,
             room,
+            goal,
             after,
             timeout,
         } => {
+            let clamped_timeout = timeout.clamp(1, 1800);
+            if let Some(goal_id) = goal.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let mut url = format!(
+                    "{base_url}/api/v1/goals/{}/wait?timeout_secs={clamped_timeout}",
+                    urlencoding_simple(goal_id)
+                );
+                let trimmed_peer = peer.trim();
+                if !trimmed_peer.is_empty() {
+                    url.push_str("&exclude_peer=");
+                    url.push_str(&urlencoding_simple(trimmed_peer));
+                }
+                if let Some(sid) = session.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    url.push_str("&session_id=");
+                    url.push_str(&urlencoding_simple(sid));
+                }
+                if let Some(aid) = after.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    url.push_str("&after_message_id=");
+                    url.push_str(&urlencoding_simple(aid));
+                }
+                let v: Value = get_json(&client, &url).await?;
+                print_output(&v, cli.json, |_| {
+                    let msgs = v["messages"].as_array().cloned().unwrap_or_default();
+                    let goal_status = v["goal"]["goal"]["status"].as_str().unwrap_or("unknown");
+                    if msgs.is_empty() {
+                        println!(
+                            "No Goal updates received (timed_out={}, goal_status={goal_status})",
+                            v["timed_out"].as_bool().unwrap_or(false)
+                        );
+                        if let Some(hint) = v["status_snapshot"]["hint"].as_str() {
+                            println!("Hint: {hint}");
+                        }
+                    } else {
+                        for m in &msgs {
+                            println!(
+                                "[goal:{} status={goal_status}] @{} ({}): {}",
+                                v["goal_id"].as_str().unwrap_or(goal_id),
+                                m["from_peer"].as_str().unwrap_or("unknown"),
+                                m["message_id"].as_str().unwrap_or(""),
+                                m["content"].as_str().unwrap_or("")
+                            );
+                        }
+                    }
+                });
+                return Ok(());
+            }
+
             if let Some(room_id) = room.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 let mut url = format!(
-                    "{base_url}/api/v1/rooms/{}/wait?timeout_secs={timeout}",
+                    "{base_url}/api/v1/rooms/{}/wait?timeout_secs={clamped_timeout}",
                     urlencoding_simple(room_id)
                 );
                 let trimmed_peer = peer.trim();
                 if !trimmed_peer.is_empty() {
                     url.push_str("&exclude_peer=");
                     url.push_str(&urlencoding_simple(trimmed_peer));
+                }
+                if let Some(sid) = session.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    url.push_str("&session_id=");
+                    url.push_str(&urlencoding_simple(sid));
                 }
                 if let Some(aid) = after.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     url.push_str("&after_message_id=");
@@ -1242,6 +1295,9 @@ async fn main() -> Result<()> {
                             "No messages received (timed_out={})",
                             v["timed_out"].as_bool().unwrap_or(false)
                         );
+                        if let Some(hint) = v["status_snapshot"]["hint"].as_str() {
+                            println!("Hint: {hint}");
+                        }
                     } else {
                         for m in &msgs {
                             println!(
@@ -1260,7 +1316,7 @@ async fn main() -> Result<()> {
             let normalized_peer = peer.trim().to_ascii_lowercase();
             anyhow::ensure!(
                 normalized_peer == "antigravity",
-                "wait-inbox is only supported for peer 'antigravity' unless --room is specified (got '{peer}')"
+                "wait-inbox is only supported for peer 'antigravity' unless --room or --goal is specified (got '{peer}')"
             );
             let session = session
                 .as_deref()
@@ -1268,7 +1324,7 @@ async fn main() -> Result<()> {
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| anyhow::anyhow!("--session (or ANTIGRAVITY_CONVERSATION_ID) is required for antigravity wait-inbox"))?;
             let url = format!(
-                "{base_url}/api/v1/adapters/antigravity/wait-inbox?session={}&timeout_secs={timeout}",
+                "{base_url}/api/v1/adapters/antigravity/wait-inbox?session={}&timeout_secs={clamped_timeout}",
                 urlencoding_simple(session)
             );
             let v: Value = get_json(&client, &url).await?;

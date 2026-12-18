@@ -417,6 +417,27 @@ async function startMockFlockServer(expectedToken?: string) {
       return
     }
 
+    if (req.method === 'GET' && req.url?.startsWith('/api/v1/goals/goal-1/wait')) {
+      res.end(
+        JSON.stringify({
+          goal_id: 'goal-1',
+          room_id: 'room-goal-1',
+          timed_out: false,
+          messages: [
+            {
+              room_id: 'room-goal-1',
+              message_id: 'mg-2',
+              from_peer: 'flock-goal',
+              content: '[flock-goal:completed] Goal done',
+              created_at: 4,
+            },
+          ],
+          goal: { goal: { id: 'goal-1', status: 'completed' } },
+        }),
+      )
+      return
+    }
+
     if (req.method === 'GET' && req.url?.startsWith('/api/v1/rooms/room-9/wait')) {
       res.end(
         JSON.stringify({
@@ -700,6 +721,27 @@ test('connects with exponential backoff when flockd starts later, handles RPCs, 
           goal: { id: 'goal-1', title: 'Goal', status: 'paused', room_id: 'room-goal-1' },
           tasks: [{ id: 'gtask-1', key: 't1', status: 'pending' }],
           recent_events: [],
+        }),
+      )
+      return
+    }
+
+    if (req.method === 'GET' && req.url?.startsWith('/api/v1/goals/goal-1/wait')) {
+      res.end(
+        JSON.stringify({
+          goal_id: 'goal-1',
+          room_id: 'room-goal-1',
+          timed_out: false,
+          messages: [
+            {
+              room_id: 'room-goal-1',
+              message_id: 'mg-2',
+              from_peer: 'flock-goal',
+              content: '[flock-goal:completed] Goal done',
+              created_at: 4,
+            },
+          ],
+          goal: { goal: { id: 'goal-1', status: 'completed' } },
         }),
       )
       return
@@ -2510,6 +2552,35 @@ test('flock_wait_inbox tool long-polls room wait endpoint with after_message_id 
           r.url.includes('timeout_secs=15'),
       ),
       true,
+    )
+
+    const goalOut = (await waitTool.execute(
+      {
+        goal_id: 'goal-1',
+        after_message_id: 'mg-1',
+        timeout_secs: 20,
+      },
+      { agent: { session: { id: 'dsh-sess-1' } } },
+    )) as Record<string, unknown>
+    assert.equal(goalOut.goal_id, 'goal-1')
+    assert.equal(goalOut.timed_out, false)
+    assert.equal(
+      server.httpRequests.some(
+        (r) =>
+          r.method === 'GET' &&
+          r.url.includes('/api/v1/goals/goal-1/wait?') &&
+          r.url.includes('after_message_id=mg-1') &&
+          r.url.includes('exclude_peer=dsh') &&
+          r.url.includes('timeout_secs=20'),
+      ),
+      true,
+    )
+
+    await assert.rejects(
+      async () => {
+        await waitTool.execute({}, { agent: { session: { id: 'dsh-sess-1' } } })
+      },
+      /requires either room_id or goal_id/i,
     )
   } finally {
     host.disposeAll()
