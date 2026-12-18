@@ -1819,3 +1819,879 @@ async fn remote_cli_turn_finished_executes_verify_cmd_on_worker_not_origin() {
         "origin hub must move unverified remote task with verify_cmd to needs_review instead of running verify_cmd locally"
     );
 }
+
+struct ScopedEnvVar {
+    key: &'static str,
+    prev: Option<String>,
+}
+
+impl ScopedEnvVar {
+    fn set(key: &'static str, val: &str) -> Self {
+        let prev = std::env::var(key).ok();
+        // SAFETY: Only mutated within this single-process integration test with RAII restore.
+        unsafe {
+            std::env::set_var(key, val);
+        }
+        Self { key, prev }
+    }
+}
+
+impl Drop for ScopedEnvVar {
+    fn drop(&mut self) {
+        // SAFETY: Restores previous process env var before test exits.
+        unsafe {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn non_loopback_host_rejected_on_local_admin_and_mcp_routes_even_with_tokens_or_insecure_local() {
+    let node = start_federated_node("host-scope", None).await;
+    let http = reqwest::Client::new();
+
+    enable_federation(
+        &http,
+        &node,
+        FederationListenMode::LanAllInterfaces,
+        true,
+        None,
+        vec![],
+        true,
+        false,
+    )
+    .await;
+
+    let tok_resp: Value = http
+        .post(format!("{}/api/v1/federation/tokens", node.base_url))
+        .bearer_auth(&node.admin_token)
+        .json(&json!({ "label": "scope-check" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let fed_token = tok_resp["token"].as_str().unwrap().to_string();
+
+    let _insecure_guard = ScopedEnvVar::set("FLOCK_ALLOW_INSECURE_LOCAL", "1");
+
+    let blocked_get_routes = [
+        "/api/v1/peers",
+        "/api/v1/federation/config",
+        "/api/v1/federation/status",
+        "/api/v1/federation/hubs",
+        "/api/v1/federation/tokens",
+        "/api/v1/federation/lan-nodes",
+        "/api/v1/federation/pair/requests",
+        "/ws/ui",
+        "/api/v1/logs/commands",
+    ];
+
+    for host in ["192.168.1.88:47200", "flock-tunnel.trycloudflare.com"] {
+        for path in blocked_get_routes {
+            // Unauthenticated under FLOCK_ALLOW_INSECURE_LOCAL=1 -> must still be 403
+            let r_unauth = http
+                .get(format!("{}{}", node.base_url, path))
+                .header("Host", host)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                r_unauth.status().as_u16(),
+                403,
+                "non-loopback Host={host} must be 403 on GET {path} even under FLOCK_ALLOW_INSECURE_LOCAL=1"
+            );
+
+            // Valid admin_token -> must still be 403
+            let r_admin = http
+                .get(format!("{}{}", node.base_url, path))
+                .header("Host", host)
+                .bearer_auth(&node.admin_token)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                r_admin.status().as_u16(),
+                403,
+                "non-loopback Host={host} must be 403 on GET {path} even with admin_token"
+            );
+
+            // Valid peer_token -> must still be 403
+            let r_peer = http
+                .get(format!("{}{}", node.base_url, path))
+                .header("Host", host)
+                .bearer_auth(&node.peer_token)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                r_peer.status().as_u16(),
+                403,
+                "non-loopback Host={host} must be 403 on GET {path} even with peer_token"
+            );
+        }
+
+        // POST /mcp must be rejected with 403 for non-loopback Host
+        let r_mcp = http
+            .post(format!("{}/mcp", node.base_url))
+            .header("Host", host)
+            .bearer_auth(&node.peer_token)
+            .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            r_mcp.status().as_u16(),
+            403,
+            "non-loopback Host={host} must be 403 on POST /mcp"
+        );
+
+        // PUT /api/v1/federation/config and PUT /api/v1/peers/{id} must also be 403
+        let r_put_cfg = http
+            .put(format!("{}/api/v1/federation/config", node.base_url))
+            .header("Host", host)
+            .bearer_auth(&node.admin_token)
+            .json(&json!({ "enabled": false }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_put_cfg.status().as_u16(), 403);
+
+        let r_put_peer = http
+            .put(format!("{}/api/v1/peers/evil", node.base_url))
+            .header("Host", host)
+            .bearer_auth(&node.admin_token)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_put_peer.status().as_u16(), 403);
+
+        // Allowed non-loopback endpoints remain reachable
+        let r_health = http
+            .get(format!("{}/healthz", node.base_url))
+            .header("Host", host)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_health.status().as_u16(), 200);
+
+        let r_fed_info = http
+            .get(format!("{}/api/v1/federation/info", node.base_url))
+            .header("Host", host)
+            .bearer_auth(&fed_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_fed_info.status().as_u16(), 200);
+
+        let r_pair = http
+            .post(format!("{}/api/v1/federation/pair/request", node.base_url))
+            .header("Host", host)
+            .json(&json!({
+                "from_node_id": format!("node-{host}"),
+                "from_name": "Remote",
+                "from_os": "linux",
+                "from_url": "http://192.168.1.99:47200",
+                "callback_token": "tok-123"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_pair.status().as_u16(), 200);
+
+        // Unauthenticated non-loopback Host on federation protocol routes MUST be 401 even with FLOCK_ALLOW_INSECURE_LOCAL=1
+        for fed_get in ["/api/v1/federation/info", "/api/v1/federation/peers"] {
+            let r_unauth_fed = http
+                .get(format!("{}{}", node.base_url, fed_get))
+                .header("Host", host)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                r_unauth_fed.status().as_u16(),
+                401,
+                "unauthenticated non-loopback Host={host} on {fed_get} must be 401 even under FLOCK_ALLOW_INSECURE_LOCAL=1"
+            );
+        }
+        for fed_post in [
+            "/api/v1/federation/dispatch",
+            "/api/v1/federation/goals/dispatch",
+        ] {
+            let r_unauth_post = http
+                .post(format!("{}{}", node.base_url, fed_post))
+                .header("Host", host)
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                r_unauth_post.status().as_u16(),
+                401,
+                "unauthenticated non-loopback Host={host} on {fed_post} must be 401 even under FLOCK_ALLOW_INSECURE_LOCAL=1"
+            );
+        }
+
+        // Path traversal attempt on pair/status prefix is rejected (403)
+        let r_pair_trav = http
+            .get(format!("{}/api/v1/federation/pair/status/../config", node.base_url))
+            .header("Host", host)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_pair_trav.status().as_u16(), 403);
+    }
+
+    // Loopback access to local/admin endpoints remains unaffected
+    let r_local_peers = http
+        .get(format!("{}/api/v1/peers", node.base_url))
+        .bearer_auth(&node.admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_local_peers.status().as_u16(), 200);
+}
+
+#[tokio::test]
+async fn standalone_remote_peer_auth_ref_redacted_and_preserved_on_update() {
+    let node = start_federated_node("remote-peer-secret", None).await;
+    let http = reqwest::Client::new();
+
+    let put_initial = http
+        .put(format!("{}/api/v1/peers/custom-remote", node.base_url))
+        .bearer_auth(&node.admin_token)
+        .json(&json!({
+            "id": "custom-remote",
+            "display_name": "Custom Remote",
+            "aliases": ["cr"],
+            "harness_kind": "remote",
+            "capabilities": ["chat"],
+            "description": "Manual standalone remote peer",
+            "endpoint": {
+                "kind": "remote",
+                "url": "http://192.168.1.90:47200/",
+                "auth_ref": "flk_fed_super_secret",
+                "remote_peer_id": "claude"
+            },
+            "permissions": {
+                "can_be_called": true,
+                "can_initiate": true,
+                "allow_new_session": true,
+                "allow_reuse_session": true,
+                "allowed_callers": null,
+                "max_autonomous_hops": 8,
+                "debounce_ms": 1000
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_initial.status().as_u16(), 200);
+    let initial_body: Value = put_initial.json().await.unwrap();
+    assert_eq!(initial_body["endpoint"]["url"], "http://192.168.1.90:47200");
+    assert_eq!(initial_body["endpoint"]["auth_ref"], "***");
+    assert_eq!(initial_body["endpoint"]["remote_peer_id"], "claude");
+
+    // GET /api/v1/peers also redacts auth_ref
+    let listed: Vec<Value> = http
+        .get(format!("{}/api/v1/peers", node.base_url))
+        .bearer_auth(&node.admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let remote_row = listed.iter().find(|p| p["id"] == "custom-remote").unwrap();
+    assert_eq!(remote_row["endpoint"]["auth_ref"], "***");
+
+    // Store still has raw secret
+    let stored = node.state.store.get_peer("custom-remote").unwrap().unwrap();
+    match &stored.endpoint {
+        flock_core::PeerEndpoint::Remote { auth_ref, .. } => {
+            assert_eq!(auth_ref.as_deref(), Some("flk_fed_super_secret"));
+        }
+        other => panic!("expected Remote endpoint, got {other:?}"),
+    }
+
+    // Editing with "***" preserves existing secret
+    let put_redacted = http
+        .put(format!("{}/api/v1/peers/custom-remote", node.base_url))
+        .bearer_auth(&node.admin_token)
+        .json(&json!({
+            "id": "custom-remote",
+            "display_name": "Custom Remote Edited",
+            "aliases": ["cr"],
+            "harness_kind": "remote",
+            "capabilities": ["chat", "rust"],
+            "description": "Updated description",
+            "endpoint": {
+                "kind": "remote",
+                "url": "http://192.168.1.90:47200",
+                "auth_ref": "***",
+                "remote_peer_id": "claude"
+            },
+            "permissions": stored.permissions,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_redacted.status().as_u16(), 200);
+    let stored_after_redacted = node.state.store.get_peer("custom-remote").unwrap().unwrap();
+    match &stored_after_redacted.endpoint {
+        flock_core::PeerEndpoint::Remote { auth_ref, .. } => {
+            assert_eq!(auth_ref.as_deref(), Some("flk_fed_super_secret"));
+        }
+        other => panic!("expected Remote endpoint, got {other:?}"),
+    }
+
+    // Editing with blank/omitted auth_ref also preserves existing secret
+    let put_blank = http
+        .put(format!("{}/api/v1/peers/custom-remote", node.base_url))
+        .bearer_auth(&node.admin_token)
+        .json(&json!({
+            "id": "custom-remote",
+            "display_name": "Custom Remote Blank Auth",
+            "aliases": [],
+            "harness_kind": "remote",
+            "capabilities": ["chat"],
+            "description": "Updated again",
+            "endpoint": {
+                "kind": "remote",
+                "url": "http://192.168.1.90:47200",
+                "auth_ref": "",
+                "remote_peer_id": "claude"
+            },
+            "permissions": stored.permissions,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_blank.status().as_u16(), 200);
+    let stored_after_blank = node.state.store.get_peer("custom-remote").unwrap().unwrap();
+    match &stored_after_blank.endpoint {
+        flock_core::PeerEndpoint::Remote { auth_ref, .. } => {
+            assert_eq!(auth_ref.as_deref(), Some("flk_fed_super_secret"));
+        }
+        other => panic!("expected Remote endpoint, got {other:?}"),
+    }
+
+    // Explicit new token updates stored auth_ref while response remains redacted
+    let put_rotated = http
+        .put(format!("{}/api/v1/peers/custom-remote", node.base_url))
+        .bearer_auth(&node.admin_token)
+        .json(&json!({
+            "id": "custom-remote",
+            "display_name": "Custom Remote Rotated",
+            "aliases": [],
+            "harness_kind": "remote",
+            "capabilities": ["chat"],
+            "description": "Rotated token",
+            "endpoint": {
+                "kind": "remote",
+                "url": "http://192.168.1.90:47200",
+                "auth_ref": "env:FLOCK_REMOTE_TOK",
+                "remote_peer_id": "claude"
+            },
+            "permissions": stored.permissions,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_rotated.status().as_u16(), 200);
+    let rotated_body: Value = put_rotated.json().await.unwrap();
+    assert_eq!(rotated_body["endpoint"]["auth_ref"], "***");
+    let stored_after_rotated = node.state.store.get_peer("custom-remote").unwrap().unwrap();
+    match &stored_after_rotated.endpoint {
+        flock_core::PeerEndpoint::Remote { auth_ref, .. } => {
+            assert_eq!(auth_ref.as_deref(), Some("env:FLOCK_REMOTE_TOK"));
+        }
+        other => panic!("expected Remote endpoint, got {other:?}"),
+    }
+
+    // Invalid endpoint URL is rejected
+    let bad_url = http
+        .put(format!("{}/api/v1/peers/custom-bad", node.base_url))
+        .bearer_auth(&node.admin_token)
+        .json(&json!({
+            "id": "custom-bad",
+            "display_name": "Bad",
+            "aliases": [],
+            "harness_kind": "remote",
+            "capabilities": ["chat"],
+            "description": "",
+            "endpoint": {
+                "kind": "remote",
+                "url": "ftp://invalid.example.com"
+            },
+            "permissions": stored.permissions,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_url.status().as_u16(), 400);
+
+    // End-to-end standalone remote peer test with raw token, env:<VAR>, and hub:<id>
+    let target_node = start_federated_node("remote-peer-target", None).await;
+    enable_federation(
+        &http,
+        &target_node,
+        FederationListenMode::LoopbackOnly,
+        false,
+        Some(&target_node.base_url),
+        vec![],
+        false,
+        false,
+    )
+    .await;
+    let tok_res: Value = http
+        .post(format!("{}/api/v1/federation/tokens", target_node.base_url))
+        .bearer_auth(&target_node.admin_token)
+        .json(&json!({ "label": "standalone-caller" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let target_fed_tok = tok_res["token"].as_str().unwrap().to_string();
+
+    let _ws_target = connect_mock_adapter_with_sessions(
+        &format!("ws://127.0.0.1:{}", target_node.addr.port()),
+        &target_node.peer_token,
+        "dsh",
+        vec![SessionRef {
+            peer_id: "dsh".into(),
+            session_id: "standalone-sess-1".into(),
+            title: Some("Standalone Remote Session".into()),
+            workspace_path: Some("/tmp/standalone".into()),
+            run_state: RunState::Idle,
+            updated_at: now_unix_secs(),
+            summary: None,
+        }],
+    )
+    .await;
+
+    let _env_tok_guard = ScopedEnvVar::set("FLOCK_STANDALONE_TEST_TOK", &target_fed_tok);
+    let put_standalone_env = http
+        .put(format!("{}/api/v1/peers/standalone-dsh", node.base_url))
+        .bearer_auth(&node.admin_token)
+        .json(&json!({
+            "id": "standalone-dsh",
+            "display_name": "Standalone DSH",
+            "aliases": [],
+            "harness_kind": "remote",
+            "capabilities": ["chat"],
+            "description": "Standalone remote peer via env ref",
+            "endpoint": {
+                "kind": "remote",
+                "url": target_node.base_url,
+                "auth_ref": "env:FLOCK_STANDALONE_TEST_TOK",
+                "remote_peer_id": "dsh"
+            },
+            "permissions": stored.permissions,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_standalone_env.status().as_u16(), 200);
+
+    let sess_resp: Value = http
+        .get(format!("{}/api/v1/peers/standalone-dsh/sessions", node.base_url))
+        .bearer_auth(&node.admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sess_arr = sess_resp["sessions"].as_array().unwrap();
+    assert_eq!(sess_arr.len(), 1);
+    assert_eq!(sess_arr[0]["session_id"], "standalone-sess-1");
+
+    // Register a hub (with auto_sync_peers=false) and verify `hub:<id>` auth_ref resolves it
+    let added_hub: Value = http
+        .post(format!("{}/api/v1/federation/hubs", node.base_url))
+        .bearer_auth(&node.admin_token)
+        .json(&json!({
+            "display_name": "Target Hub",
+            "url": target_node.base_url,
+            "auth_token": target_fed_tok,
+            "peer_prefix": "tgt",
+            "auto_sync_peers": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let added_hub_id = added_hub["id"].as_str().unwrap().to_string();
+
+    let put_standalone_hub = http
+        .put(format!("{}/api/v1/peers/standalone-dsh", node.base_url))
+        .bearer_auth(&node.admin_token)
+        .json(&json!({
+            "id": "standalone-dsh",
+            "display_name": "Standalone DSH HubRef",
+            "aliases": [],
+            "harness_kind": "remote",
+            "capabilities": ["chat"],
+            "description": "Standalone remote peer via hub:<id>",
+            "endpoint": {
+                "kind": "remote",
+                "url": target_node.base_url,
+                "auth_ref": format!("hub:{added_hub_id}"),
+                "remote_peer_id": "dsh"
+            },
+            "permissions": stored.permissions,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_standalone_hub.status().as_u16(), 200);
+
+    let sess_hub_resp: Value = http
+        .get(format!("{}/api/v1/peers/standalone-dsh/sessions", node.base_url))
+        .bearer_auth(&node.admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        sess_hub_resp["sessions"].as_array().unwrap()[0]["session_id"],
+        "standalone-sess-1"
+    );
+}
+
+#[tokio::test]
+async fn listener_hot_rebind_toggles_between_loopback_and_lan_and_reports_pinned_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = FlockStore::open(dir.path()).unwrap();
+    let peer_token = "peer-token-rebind".to_string();
+    let admin_token = "admin-token-rebind".to_string();
+    let state = HubState::with_tokens(store, Some(peer_token), Some(admin_token.clone()));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let port = addr.port();
+    let base_url = format!("http://127.0.0.1:{port}");
+    let ws_url = format!("ws://127.0.0.1:{port}/ws/ui?token={admin_token}");
+
+    let state_bg = Arc::clone(&state);
+    let srv_handle = tokio::spawn(async move {
+        let _ = flock_hub::serve_with_rebind(listener, state_bg, false).await;
+    });
+
+    let ready = wait_until(Duration::from_secs(2), || async {
+        !state.federation.lan_urls().is_empty()
+    })
+    .await;
+    assert!(ready);
+
+    // Keep an active /ws/ui WebSocket open across hot-rebind
+    let (mut ws_stream, _) = connect_async(&ws_url).await.unwrap();
+    let http = reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .build()
+        .unwrap();
+
+    // 1. Switch to enabled + lan_all_interfaces -> dynamically rebinds to 0.0.0.0:<port>
+    let put_lan = http
+        .put(format!("{base_url}/api/v1/federation/config"))
+        .bearer_auth(&admin_token)
+        .json(&json!({
+            "enabled": true,
+            "listen_mode": "lan_all_interfaces"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_lan.status().as_u16(), 200);
+
+    let st_lan: Value = http
+        .get(format!("{base_url}/api/v1/federation/status"))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st_lan["bind_addr"], format!("0.0.0.0:{port}"));
+    assert!(st_lan["bind_error"].is_null());
+
+    // Verify a brand-new TCP connection to /healthz succeeds after rebind to 0.0.0.0
+    let fresh_health_lan = http
+        .get(format!("{base_url}/healthz"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fresh_health_lan.status().as_u16(), 200);
+
+    // 2. Switch back to loopback_only -> dynamically rebinds to 127.0.0.1:<port>
+    let put_loop = http
+        .put(format!("{base_url}/api/v1/federation/config"))
+        .bearer_auth(&admin_token)
+        .json(&json!({
+            "listen_mode": "loopback_only"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_loop.status().as_u16(), 200);
+
+    let st_loop: Value = http
+        .get(format!("{base_url}/api/v1/federation/status"))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st_loop["bind_addr"], format!("127.0.0.1:{port}"));
+    assert!(st_loop["bind_error"].is_null());
+
+    let fresh_health_loop = http
+        .get(format!("{base_url}/healthz"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fresh_health_loop.status().as_u16(), 200);
+
+    // 2b. Force real AddrInUse on 0.0.0.0:<port> when binding wildcard conflicts with an existing listener
+    // (When `serve_with_rebind` is listening on `127.0.0.1:<port>`, another socket binding `0.0.0.0:<port>`
+    // with SO_REUSEADDR succeeds on macOS/Linux, which then causes `serve_with_rebind`'s own `0.0.0.0:<port>`
+    // rebind attempt to fail with AddrInUse and fall back to `127.0.0.1:<port>`.)
+    let conflict_sock = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )
+    .unwrap();
+    let _ = conflict_sock.set_reuse_address(true);
+    let conflict_addr: std::net::SocketAddr = format!("0.0.0.0:{port}").parse().unwrap();
+    let conflict_bind_res = conflict_sock.bind(&conflict_addr.into());
+    #[cfg(target_os = "macos")]
+    assert!(
+        conflict_bind_res.is_ok(),
+        "expected SO_REUSEADDR bind on 0.0.0.0:{port} while 127.0.0.1:{port} is bound to succeed on macOS: {:?}",
+        conflict_bind_res.err()
+    );
+    if conflict_bind_res.is_ok() {
+        let _ = conflict_sock.listen(16);
+        let conflict_std: std::net::TcpListener = conflict_sock.into();
+        conflict_std.set_nonblocking(true).unwrap();
+        let conflict_listener = TcpListener::from_std(conflict_std).unwrap();
+
+        let put_conflict = http
+            .put(format!("{base_url}/api/v1/federation/config"))
+            .bearer_auth(&admin_token)
+            .json(&json!({
+                "enabled": true,
+                "listen_mode": "lan_all_interfaces"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put_conflict.status().as_u16(), 200);
+
+        let st_fb: Value = http
+            .get(format!("{base_url}/api/v1/federation/status"))
+            .bearer_auth(&admin_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(st_fb["bind_addr"], format!("127.0.0.1:{port}"));
+        assert!(
+            st_fb["bind_error"]
+                .as_str()
+                .is_some_and(|s| s.contains("Failed to bind 0.0.0.0:")),
+            "expected AddrInUse fallback bind_error, got {:?}",
+            st_fb["bind_error"]
+        );
+
+        // Release conflict and re-save config -> recovers to 0.0.0.0:<port> and clears bind_error
+        drop(conflict_listener);
+        let put_recover = http
+            .put(format!("{base_url}/api/v1/federation/config"))
+            .bearer_auth(&admin_token)
+            .json(&json!({
+                "enabled": true,
+                "listen_mode": "lan_all_interfaces"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put_recover.status().as_u16(), 200);
+
+        let st_rec: Value = http
+            .get(format!("{base_url}/api/v1/federation/status"))
+            .bearer_auth(&admin_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(st_rec["bind_addr"], format!("0.0.0.0:{port}"));
+        assert!(st_rec["bind_error"].is_null());
+    }
+
+    // Ensure WebSocket didn't break and received FederationUpdated
+    let mut got_fed_event = false;
+    for _ in 0..8 {
+        if let Ok(Some(Ok(WsMsg::Text(txt)))) =
+            tokio::time::timeout(Duration::from_millis(500), ws_stream.next()).await
+            && txt.contains("federation_updated")
+        {
+            got_fed_event = true;
+            break;
+        }
+    }
+    assert!(got_fed_event, "WS UI should stay open and emit federation_updated on rebind");
+    drop(ws_stream);
+    srv_handle.abort();
+
+    // 3. Pinned bind addr (`fixed_bind_addr = true`) records clear bind_error without failing config save
+    let dir2 = tempfile::tempdir().unwrap();
+    let store2 = FlockStore::open(dir2.path()).unwrap();
+    let state2 = HubState::with_tokens(store2, Some("p2".into()), Some("a2".into()));
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port2 = listener2.local_addr().unwrap().port();
+    let base2 = format!("http://127.0.0.1:{port2}");
+    let state2_bg = Arc::clone(&state2);
+    let srv2 = tokio::spawn(async move {
+        let _ = flock_hub::serve_with_rebind(listener2, state2_bg, true).await;
+    });
+    let _ = wait_until(Duration::from_secs(2), || async {
+        !state2.federation.lan_urls().is_empty()
+    })
+    .await;
+
+    let put_pinned = http
+        .put(format!("{base2}/api/v1/federation/config"))
+        .bearer_auth("a2")
+        .json(&json!({
+            "enabled": true,
+            "listen_mode": "lan_all_interfaces"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_pinned.status().as_u16(), 200);
+    let st_pinned: Value = http
+        .get(format!("{base2}/api/v1/federation/status"))
+        .bearer_auth("a2")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st_pinned["bind_addr"], format!("127.0.0.1:{port2}"));
+    assert!(
+        st_pinned["bind_error"]
+            .as_str()
+            .is_some_and(|s| s.contains("pinned")),
+        "expected pinned bind_error, got {:?}",
+        st_pinned["bind_error"]
+    );
+
+    // Switching back to loopback_only clears pinned bind_error
+    let put_unpin = http
+        .put(format!("{base2}/api/v1/federation/config"))
+        .bearer_auth("a2")
+        .json(&json!({
+            "listen_mode": "loopback_only"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_unpin.status().as_u16(), 200);
+    let st_unpinned: Value = http
+        .get(format!("{base2}/api/v1/federation/status"))
+        .bearer_auth("a2")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(st_unpinned["bind_error"].is_null());
+    srv2.abort();
+
+    // 4. Pinned bind addr (`fixed_bind_addr = true`) when config ALREADY has lan_all_interfaces on boot
+    let dir3 = tempfile::tempdir().unwrap();
+    let store3 = FlockStore::open(dir3.path()).unwrap();
+    let asset_paths3 = flock_assets::AssetPaths::for_sandbox(
+        dir3.path().join("home"),
+        dir3.path().join("flock"),
+        dir3.path().join("dsh"),
+        dir3.path().join("gemini"),
+        dir3.path().join("repo"),
+    );
+    let pre_cfg = flock_core::FederationConfig {
+        enabled: true,
+        listen_mode: FederationListenMode::LanAllInterfaces,
+        ..Default::default()
+    };
+    flock_core::save_federation_config(&dir3.path().join("flock").join("federation.json"), &pre_cfg)
+        .unwrap();
+    let agy_layout3 =
+        flock_adapter_antigravity::AntigravityLayout::from_installer_paths(&asset_paths3.installer);
+    let agy_adapter3 =
+        flock_adapter_antigravity::AntigravityRuntimeAdapter::with_layout(agy_layout3)
+            .without_system_agy_probe();
+    let state3 = HubState::with_all_options_and_tokens(
+        store3,
+        Some("p3".into()),
+        Some("a3".into()),
+        0,
+        Arc::new(SessionGraphEngine::new(SessionGraphConfig::isolated(
+            dir3.path().join("sg.db"),
+        ))),
+        dir3.path().join("sg.json"),
+        Arc::new(flock_hub::state::LiveHarnessManager),
+        asset_paths3,
+        agy_adapter3,
+    );
+    let listener3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port3 = listener3.local_addr().unwrap().port();
+    let base3 = format!("http://127.0.0.1:{port3}");
+    let state3_bg = Arc::clone(&state3);
+    let srv3 = tokio::spawn(async move {
+        let _ = flock_hub::serve_with_rebind(listener3, state3_bg, true).await;
+    });
+    let _ = wait_until(Duration::from_secs(2), || async {
+        !state3.federation.lan_urls().is_empty()
+    })
+    .await;
+    let st_boot_pinned: Value = http
+        .get(format!("{base3}/api/v1/federation/status"))
+        .bearer_auth("a3")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        st_boot_pinned["bind_error"]
+            .as_str()
+            .is_some_and(|s| s.contains("pinned")),
+        "expected boot-time pinned bind_error, got {:?}",
+        st_boot_pinned["bind_error"]
+    );
+    srv3.abort();
+}
