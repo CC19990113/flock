@@ -94,6 +94,28 @@ pub const HARNESS_REGISTRY: &[HarnessDescriptor] = &[
         supports_cli: true,
         integration: HarnessIntegrationKind::ExternalAdapter,
     },
+    HarnessDescriptor {
+        id: "qoder",
+        peer_id: "qoder",
+        name: "Qoder",
+        target: HarnessTarget::Qoder,
+        cli_binary: Some("qoder"),
+        cli_binary_aliases: &["qoder", "qodercli", "qoderclicn"],
+        supports_gui: true,
+        supports_cli: true,
+        integration: HarnessIntegrationKind::ExternalAdapter,
+    },
+    HarnessDescriptor {
+        id: "kimi",
+        peer_id: "kimi",
+        name: "Kimi Code",
+        target: HarnessTarget::Kimi,
+        cli_binary: Some("kimi"),
+        cli_binary_aliases: &["kimi"],
+        supports_gui: false,
+        supports_cli: true,
+        integration: HarnessIntegrationKind::ExternalAdapter,
+    },
 ];
 
 impl HarnessDescriptor {

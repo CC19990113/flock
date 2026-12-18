@@ -687,6 +687,44 @@ dependencies = [
 ]
 
 [[package]]
+name = "flock-adapter-kimi"
+version = "0.2.7"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "flock-assets",
+ "flock-core",
+ "flock-installer",
+ "flock-sessiongraph",
+ "flock-store",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "flock-adapter-qoder"
+version = "0.2.7"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "flock-assets",
+ "flock-core",
+ "flock-installer",
+ "flock-sessiongraph",
+ "flock-store",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "flock-adapter-zcode"
 version = "0.2.7"
 dependencies = [
@@ -732,6 +770,8 @@ dependencies = [
  "flock-adapter-codex",
  "flock-adapter-dsh",
  "flock-adapter-grok",
+ "flock-adapter-kimi",
+ "flock-adapter-qoder",
  "flock-adapter-zcode",
  "flock-core",
  "flock-hub",
@@ -773,6 +813,8 @@ dependencies = [
  "flock-adapter-codex",
  "flock-adapter-dsh",
  "flock-adapter-grok",
+ "flock-adapter-kimi",
+ "flock-adapter-qoder",
  "flock-adapter-zcode",
  "flock-assets",
  "flock-core",

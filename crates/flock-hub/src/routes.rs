@@ -445,7 +445,7 @@ pub async fn get_message_work_record(
     } else {
         match msg.from_peer.as_str() {
             "dsh" | "antigravity" | "chatgpt" | "claude" | "grok" | "codebuddy" | "zcode"
-            | "flock_rooms" => Some(msg.from_peer.clone()),
+            | "qoder" | "kimi" | "flock_rooms" => Some(msg.from_peer.clone()),
             "codebuddy_cn" | "codebuddy_cn_cli" | "codebuddy_cli" => {
                 Some("codebuddy".to_string())
             }

@@ -410,7 +410,9 @@ fn classify_running_modes(processes: &[ProcessEntry], target: HarnessTarget) -> 
             | HarnessTarget::Claude
             | HarnessTarget::Grok
             | HarnessTarget::CodeBuddyCn
-            | HarnessTarget::ZCode => {}
+            | HarnessTarget::ZCode
+            | HarnessTarget::Qoder
+            | HarnessTarget::Kimi => {}
         }
 
         // macOS / Unix CLI terminal process matching.
@@ -424,7 +426,9 @@ fn classify_running_modes(processes: &[ProcessEntry], target: HarnessTarget) -> 
             | HarnessTarget::Claude
             | HarnessTarget::Grok
             | HarnessTarget::CodeBuddyCn
-            | HarnessTarget::ZCode => false,
+            | HarnessTarget::ZCode
+            | HarnessTarget::Qoder
+            | HarnessTarget::Kimi => false,
         };
         if is_cli {
             cli = true;
@@ -590,7 +594,7 @@ mod tests {
         paths.probe_processes = false;
 
         let detected = detect_with_paths(&paths).unwrap();
-        assert_eq!(detected.len(), 6);
+        assert_eq!(detected.len(), 8);
         let by_id = |id: &str| detected.iter().find(|d| d.id == id).unwrap().clone();
 
         let agy = by_id("antigravity");
@@ -616,5 +620,13 @@ mod tests {
         let zcode = by_id("zcode");
         assert_eq!((zcode.supports_gui, zcode.supports_cli), (true, true));
         assert!(!zcode.phase2);
+
+        let qoder = by_id("qoder");
+        assert_eq!((qoder.supports_gui, qoder.supports_cli), (true, true));
+        assert!(!qoder.phase2);
+
+        let kimi = by_id("kimi");
+        assert_eq!((kimi.supports_gui, kimi.supports_cli), (false, true));
+        assert!(!kimi.phase2);
     }
 }

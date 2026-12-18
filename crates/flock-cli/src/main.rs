@@ -9,6 +9,8 @@ use flock_adapter_codebuddy::CodeBuddyInstallerAdapter;
 use flock_adapter_codex::CodexInstallerAdapter;
 use flock_adapter_dsh::DshInstallerAdapter;
 use flock_adapter_grok::GrokInstallerAdapter;
+use flock_adapter_kimi::KimiInstallerAdapter;
+use flock_adapter_qoder::QoderInstallerAdapter;
 use flock_adapter_zcode::ZCodeInstallerAdapter;
 use flock_core::{
     flock_addr, flock_base_url, flock_home, launchd_plist_path, load_or_create_admin_token,
@@ -101,6 +103,25 @@ enum CliTarget {
         alias = "zcode_cli"
     )]
     ZCode,
+    #[value(
+        name = "qoder",
+        alias = "qodercli",
+        alias = "qoder-cli",
+        alias = "qoder_cli",
+        alias = "qoderclicn",
+        alias = "qoder-cn",
+        alias = "qoder_cn"
+    )]
+    Qoder,
+    #[value(
+        name = "kimi",
+        alias = "kimi-code",
+        alias = "kimi_code",
+        alias = "kimi-cli",
+        alias = "kimi_cli",
+        alias = "moonshot"
+    )]
+    Kimi,
 }
 
 impl From<CliTarget> for HarnessTarget {
@@ -114,6 +135,8 @@ impl From<CliTarget> for HarnessTarget {
             CliTarget::Grok => HarnessTarget::Grok,
             CliTarget::CodeBuddyCn => HarnessTarget::CodeBuddyCn,
             CliTarget::ZCode => HarnessTarget::ZCode,
+            CliTarget::Qoder => HarnessTarget::Qoder,
+            CliTarget::Kimi => HarnessTarget::Kimi,
         }
     }
 }
@@ -137,7 +160,7 @@ enum Commands {
     Detect,
     /// Install/apply Flock adapter wiring for harnesses (Zero-Interference guarded)
     Apply {
-        /// Target harness (all, antigravity, dsh/dsh-desktop, chatgpt/codex, claude, grok/cursor, codebuddy-cn/buddycn, zcode/zc)
+        /// Target harness (all, antigravity, dsh/dsh-desktop, chatgpt/codex, claude, grok/cursor, codebuddy-cn/buddycn, zcode/zc, qoder/qodercli, kimi/kimi-code)
         #[arg(value_enum, default_value_t = CliTarget::All)]
         target: CliTarget,
         #[arg(long)]
@@ -145,7 +168,7 @@ enum Commands {
     },
     /// Roll back Flock adapter wiring from backups
     Rollback {
-        /// Target harness (all, antigravity, dsh/dsh-desktop, chatgpt/codex, claude, grok/cursor, codebuddy-cn/buddycn, zcode/zc)
+        /// Target harness (all, antigravity, dsh/dsh-desktop, chatgpt/codex, claude, grok/cursor, codebuddy-cn/buddycn, zcode/zc, qoder/qodercli, kimi/kimi-code)
         #[arg(value_enum, default_value_t = CliTarget::All)]
         target: CliTarget,
         #[arg(long)]
@@ -351,7 +374,7 @@ struct SessiongraphArgs {
     /// Workspace path filter
     #[arg(long)]
     workspace: Option<String>,
-    /// Source filter (dsh, antigravity, chatgpt, claude, grok, codebuddy, zcode, flock_rooms)
+    /// Source filter (dsh, antigravity, chatgpt, claude, grok, codebuddy, zcode, qoder, kimi, flock_rooms)
     #[arg(long)]
     source: Option<String>,
     /// Maximum results to return
@@ -367,7 +390,7 @@ struct SessiongraphArgs {
 
 #[derive(Args)]
 struct SendArgs {
-    /// Target peer ID (repeatable, e.g. antigravity, dsh, chatgpt, claude, grok, codebuddy_cn, zcode)
+    /// Target peer ID (repeatable, e.g. antigravity, dsh, chatgpt, claude, grok, codebuddy_cn, zcode, qoder, kimi)
     #[arg(long = "to", required = true)]
     targets: Vec<String>,
     /// Sender peer ID (defaults to "human")
@@ -754,6 +777,8 @@ fn build_installer_registry() -> InstallerAdapterRegistry {
         registry.register(Box::new(adapter));
     }
     registry.register(Box::new(ZCodeInstallerAdapter::new()));
+    registry.register(Box::new(QoderInstallerAdapter::new()));
+    registry.register(Box::new(KimiInstallerAdapter::new()));
     registry
 }
 
@@ -2694,6 +2719,19 @@ mod tests {
             ("z_code", HarnessTarget::ZCode),
             ("zcode-cli", HarnessTarget::ZCode),
             ("zcode_cli", HarnessTarget::ZCode),
+            ("qoder", HarnessTarget::Qoder),
+            ("qodercli", HarnessTarget::Qoder),
+            ("qoder-cli", HarnessTarget::Qoder),
+            ("qoder_cli", HarnessTarget::Qoder),
+            ("qoderclicn", HarnessTarget::Qoder),
+            ("qoder-cn", HarnessTarget::Qoder),
+            ("qoder_cn", HarnessTarget::Qoder),
+            ("kimi", HarnessTarget::Kimi),
+            ("kimi-code", HarnessTarget::Kimi),
+            ("kimi_code", HarnessTarget::Kimi),
+            ("kimi-cli", HarnessTarget::Kimi),
+            ("kimi_cli", HarnessTarget::Kimi),
+            ("moonshot", HarnessTarget::Kimi),
         ];
 
         for (arg, expected) in cases {
@@ -3140,7 +3178,7 @@ mod tests {
     }
 
     #[test]
-    fn installer_registry_uses_all_7_first_class_adapters() {
+    fn installer_registry_uses_all_9_first_class_adapters() {
         let reg = build_installer_registry();
         let expected = [
             ("antigravity", HarnessTarget::Antigravity),
@@ -3150,6 +3188,8 @@ mod tests {
             ("grok", HarnessTarget::Grok),
             ("codebuddy_cn", HarnessTarget::CodeBuddyCn),
             ("zcode", HarnessTarget::ZCode),
+            ("qoder", HarnessTarget::Qoder),
+            ("kimi", HarnessTarget::Kimi),
         ];
         for (id, target) in expected {
             let adapter = reg
@@ -3161,8 +3201,8 @@ mod tests {
             );
             assert_eq!(adapter.descriptor().target, target, "target mismatch for {id}");
         }
-        assert_eq!(flock_installer::HARNESS_REGISTRY.len(), 6);
-        assert_eq!(reg.all().len(), 7);
+        assert_eq!(flock_installer::HARNESS_REGISTRY.len(), 8);
+        assert_eq!(reg.all().len(), 9);
         assert_eq!(reg.all().len(), flock_installer::HARNESS_REGISTRY.len() + 1);
     }
 

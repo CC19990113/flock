@@ -4968,6 +4968,8 @@ async fn hub_wires_all_7_peers_and_8_sessiongraph_sources() {
         "grok",
         "codebuddy_cn",
         "zcode",
+        "qoder",
+        "kimi",
     ];
     expected_peers.sort_unstable();
     assert_eq!(peer_ids, expected_peers);
@@ -4986,10 +4988,10 @@ async fn hub_wires_all_7_peers_and_8_sessiongraph_sources() {
         assert!(state.codebuddy_adapter(cb_variant).is_some());
     }
 
-    // 3. All 7 installer adapters registered (6 HARNESS_REGISTRY builtins + chatgpt; zero external placeholders)
+    // 3. All 9 installer adapters registered (8 HARNESS_REGISTRY builtins + chatgpt; zero external placeholders)
     let installer_reg = flock_hub::default_installer_registry();
-    assert_eq!(flock_installer::HARNESS_REGISTRY.len(), 6);
-    assert_eq!(installer_reg.all().len(), 7);
+    assert_eq!(flock_installer::HARNESS_REGISTRY.len(), 8);
+    assert_eq!(installer_reg.all().len(), 9);
     assert_eq!(
         installer_reg.all().len(),
         flock_installer::HARNESS_REGISTRY.len() + 1
@@ -5002,6 +5004,8 @@ async fn hub_wires_all_7_peers_and_8_sessiongraph_sources() {
         ("grok", flock_core::HarnessTarget::Grok),
         ("codebuddy_cn", flock_core::HarnessTarget::CodeBuddyCn),
         ("zcode", flock_core::HarnessTarget::ZCode),
+        ("qoder", flock_core::HarnessTarget::Qoder),
+        ("kimi", flock_core::HarnessTarget::Kimi),
     ] {
         let adapter = installer_reg
             .get_by_id(id)
@@ -5010,7 +5014,7 @@ async fn hub_wires_all_7_peers_and_8_sessiongraph_sources() {
         assert_eq!(adapter.descriptor().target, target);
     }
 
-    // 4. All 8 SessionGraph scanners registered & harness source mapping complete
+    // 4. All 10 SessionGraph scanners registered & harness source mapping complete
     let mut scanner_ids: Vec<&str> = state
         .sessiongraph
         .scanners()
@@ -5028,6 +5032,8 @@ async fn hub_wires_all_7_peers_and_8_sessiongraph_sources() {
             "dsh",
             "flock_rooms",
             "grok",
+            "kimi",
+            "qoder",
             "zcode",
         ]
     );
@@ -6239,4 +6245,75 @@ async fn test_mcp_wait_inbox_timeout_includes_status_snapshot() {
         "dsh"
     );
     assert!(sess_payload["status_snapshot"]["hint"].is_string());
+}
+
+#[tokio::test]
+async fn hub_wires_qoder_and_kimi_across_installer_sessiongraph_assets_and_runtime() {
+    let store = FlockStore::open_in_memory().unwrap();
+    let state = HubState::new(store);
+    let installer_reg = flock_hub::default_installer_registry();
+
+    // 1. Qoder (GUI + CLI, skip_permissions supported)
+    let qoder_peer = state.store.get_peer("qoder").unwrap().unwrap();
+    assert_eq!(qoder_peer.display_name, "Qoder");
+    assert_eq!(qoder_peer.aliases, vec!["qodercli".to_string()]);
+    assert_eq!(qoder_peer.harness_kind, flock_core::HarnessKind::Qoder);
+    assert!(qoder_peer.harness_kind.supports_cli_skip_permissions());
+    assert_eq!(
+        state.store.resolve_peer("qodercli").unwrap().map(|p| p.id),
+        Some("qoder".to_string())
+    );
+    let qoder_rt = state.runtime_adapter(flock_core::HarnessKind::Qoder).unwrap();
+    assert_eq!(qoder_rt.kind(), flock_core::HarnessKind::Qoder);
+    assert!(qoder_rt.capabilities().supports_gui);
+    assert!(qoder_rt.capabilities().supports_cli);
+    assert!(qoder_rt.capabilities().supports_live_stream);
+    assert_eq!(
+        flock_core::HarnessRuntimeAdapter::kind(state.qoder_adapter().as_ref()),
+        flock_core::HarnessKind::Qoder
+    );
+    let qoder_inst = installer_reg.get_by_id("qoder").unwrap();
+    assert_eq!(
+        qoder_inst.descriptor().target,
+        flock_core::HarnessTarget::Qoder
+    );
+    assert!(!qoder_inst.is_external_placeholder());
+    assert_eq!(
+        flock_hub::sessiongraph_source_for_harness(flock_core::HarnessKind::Qoder),
+        Some("qoder")
+    );
+    assert!(state.asset_paths.provider_for("qoder").is_some());
+    assert!(state.asset_paths.canonical_skill_dir("qoder").is_some());
+
+    // 2. Kimi Code CLI (CLI-only, skip_permissions intentionally false due to -p / --yolo mutual exclusion)
+    let kimi_peer = state.store.get_peer("kimi").unwrap().unwrap();
+    assert_eq!(kimi_peer.display_name, "Kimi Code");
+    assert_eq!(kimi_peer.aliases, vec!["kimi-code".to_string()]);
+    assert_eq!(kimi_peer.harness_kind, flock_core::HarnessKind::Kimi);
+    assert!(!kimi_peer.harness_kind.supports_cli_skip_permissions());
+    assert_eq!(
+        state.store.resolve_peer("kimi-code").unwrap().map(|p| p.id),
+        Some("kimi".to_string())
+    );
+    let kimi_rt = state.runtime_adapter(flock_core::HarnessKind::Kimi).unwrap();
+    assert_eq!(kimi_rt.kind(), flock_core::HarnessKind::Kimi);
+    assert!(!kimi_rt.capabilities().supports_gui);
+    assert!(kimi_rt.capabilities().supports_cli);
+    assert!(kimi_rt.capabilities().supports_live_stream);
+    assert_eq!(
+        flock_core::HarnessRuntimeAdapter::kind(state.kimi_adapter().as_ref()),
+        flock_core::HarnessKind::Kimi
+    );
+    let kimi_inst = installer_reg.get_by_id("kimi").unwrap();
+    assert_eq!(
+        kimi_inst.descriptor().target,
+        flock_core::HarnessTarget::Kimi
+    );
+    assert!(!kimi_inst.is_external_placeholder());
+    assert_eq!(
+        flock_hub::sessiongraph_source_for_harness(flock_core::HarnessKind::Kimi),
+        Some("kimi")
+    );
+    assert!(state.asset_paths.provider_for("kimi").is_some());
+    assert!(state.asset_paths.canonical_skill_dir("kimi").is_some());
 }

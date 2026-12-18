@@ -107,12 +107,43 @@ pub enum HarnessKind {
         alias = "zc"
     )]
     ZCode,
+    #[serde(
+        rename = "qoder",
+        alias = "Qoder",
+        alias = "qodercli",
+        alias = "QoderCli",
+        alias = "QoderCLI",
+        alias = "qoder_cli",
+        alias = "qoder-cli",
+        alias = "qoderclicn",
+        alias = "qoder_cn",
+        alias = "qoder-cn"
+    )]
+    Qoder,
+    #[serde(
+        rename = "kimi",
+        alias = "Kimi",
+        alias = "kimi_code",
+        alias = "kimi-code",
+        alias = "KimiCode",
+        alias = "kimi_cli",
+        alias = "kimi-cli",
+        alias = "KimiCli",
+        alias = "KimiCLI",
+        alias = "moonshot",
+        alias = "Moonshot"
+    )]
+    Kimi,
     #[serde(alias = "Remote")]
     Remote,
 }
 
 impl HarnessKind {
     /// Returns `true` when this harness supports CLI tool-approval bypass flags via `PeerPermissions::skip_permissions`.
+    ///
+    /// Note: `HarnessKind::Kimi` intentionally returns `false`: in `MoonshotAI/kimi-code`,
+    /// `--prompt` (`-p`) and `--yolo`/`--auto` are mutually exclusive (combining them errors out),
+    /// and non-interactive `-p` mode already auto-approves tool execution natively.
     pub fn supports_cli_skip_permissions(self) -> bool {
         matches!(
             self,
@@ -122,6 +153,7 @@ impl HarnessKind {
                 | Self::Grok
                 | Self::CodeBuddyCn
                 | Self::ZCode
+                | Self::Qoder
         )
     }
 }
@@ -136,6 +168,8 @@ impl fmt::Display for HarnessKind {
             Self::Grok => "grok",
             Self::CodeBuddyCn => "codebuddy_cn",
             Self::ZCode => "zcode",
+            Self::Qoder => "qoder",
+            Self::Kimi => "kimi",
             Self::Remote => "remote",
         };
         f.write_str(s)
@@ -452,6 +486,37 @@ pub fn default_peers() -> Vec<PeerProfile> {
                 "sessions".to_string(),
             ],
             description: "ZCode (ZCode.app & built-in zcode CLI) agent peer".to_string(),
+            endpoint: PeerEndpoint::Local,
+            permissions: PeerPermissions::default(),
+        },
+        PeerProfile {
+            id: "qoder".to_string(),
+            display_name: "Qoder".to_string(),
+            aliases: vec!["qodercli".to_string()],
+            harness_kind: HarnessKind::Qoder,
+            capabilities: vec![
+                "coding".to_string(),
+                "ide".to_string(),
+                "terminal".to_string(),
+                "workspace".to_string(),
+                "sessions".to_string(),
+            ],
+            description: "Qoder (Qoder Desktop & qoder CLI) agent peer".to_string(),
+            endpoint: PeerEndpoint::Local,
+            permissions: PeerPermissions::default(),
+        },
+        PeerProfile {
+            id: "kimi".to_string(),
+            display_name: "Kimi Code".to_string(),
+            aliases: vec!["kimi-code".to_string()],
+            harness_kind: HarnessKind::Kimi,
+            capabilities: vec![
+                "coding".to_string(),
+                "terminal".to_string(),
+                "workspace".to_string(),
+                "sessions".to_string(),
+            ],
+            description: "Kimi Code CLI agent peer".to_string(),
             endpoint: PeerEndpoint::Local,
             permissions: PeerPermissions::default(),
         },
@@ -825,6 +890,33 @@ pub enum HarnessTarget {
         alias = "zc"
     )]
     ZCode,
+    #[serde(
+        rename = "qoder",
+        alias = "Qoder",
+        alias = "qodercli",
+        alias = "QoderCli",
+        alias = "QoderCLI",
+        alias = "qoder_cli",
+        alias = "qoder-cli",
+        alias = "qoderclicn",
+        alias = "qoder_cn",
+        alias = "qoder-cn"
+    )]
+    Qoder,
+    #[serde(
+        rename = "kimi",
+        alias = "Kimi",
+        alias = "kimi_code",
+        alias = "kimi-code",
+        alias = "KimiCode",
+        alias = "kimi_cli",
+        alias = "kimi-cli",
+        alias = "KimiCli",
+        alias = "KimiCLI",
+        alias = "moonshot",
+        alias = "Moonshot"
+    )]
+    Kimi,
 }
 
 impl fmt::Display for HarnessTarget {
@@ -838,6 +930,8 @@ impl fmt::Display for HarnessTarget {
             Self::Grok => f.write_str("grok"),
             Self::CodeBuddyCn => f.write_str("codebuddy_cn"),
             Self::ZCode => f.write_str("zcode"),
+            Self::Qoder => f.write_str("qoder"),
+            Self::Kimi => f.write_str("kimi"),
         }
     }
 }
@@ -1473,6 +1567,41 @@ elicitation_policy = "deny_all"
                 HarnessKind::ZCode,
                 "zcode",
             ),
+            (
+                &[
+                    "\"qoder\"",
+                    "\"Qoder\"",
+                    "\"qodercli\"",
+                    "\"QoderCli\"",
+                    "\"QoderCLI\"",
+                    "\"qoder_cli\"",
+                    "\"qoder-cli\"",
+                    "\"qoderclicn\"",
+                    "\"qoder_cn\"",
+                    "\"qoder-cn\"",
+                ],
+                HarnessTarget::Qoder,
+                HarnessKind::Qoder,
+                "qoder",
+            ),
+            (
+                &[
+                    "\"kimi\"",
+                    "\"Kimi\"",
+                    "\"kimi_code\"",
+                    "\"kimi-code\"",
+                    "\"KimiCode\"",
+                    "\"kimi_cli\"",
+                    "\"kimi-cli\"",
+                    "\"KimiCli\"",
+                    "\"KimiCLI\"",
+                    "\"moonshot\"",
+                    "\"Moonshot\"",
+                ],
+                HarnessTarget::Kimi,
+                HarnessKind::Kimi,
+                "kimi",
+            ),
         ];
         for (aliases, expected_target, expected_kind, canonical) in buddy_cases {
             for alias in *aliases {
@@ -1499,8 +1628,14 @@ elicitation_policy = "deny_all"
             assert_eq!(expected_kind.to_string(), *canonical);
         }
 
+        // CLI skip_permissions support matrix
+        assert!(HarnessKind::Qoder.supports_cli_skip_permissions());
+        assert!(!HarnessKind::Kimi.supports_cli_skip_permissions());
+        assert!(!HarnessKind::DshDesktop.supports_cli_skip_permissions());
+        assert!(!HarnessKind::Remote.supports_cli_skip_permissions());
+
         let peers = default_peers();
-        assert_eq!(peers.len(), 7);
+        assert_eq!(peers.len(), 9);
         assert_eq!(
             peers.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
             vec![
@@ -1511,6 +1646,8 @@ elicitation_policy = "deny_all"
                 "grok",
                 "codebuddy_cn",
                 "zcode",
+                "qoder",
+                "kimi",
             ]
         );
         let chatgpt = peers.iter().find(|p| p.id == "chatgpt").unwrap();
@@ -1543,6 +1680,24 @@ elicitation_policy = "deny_all"
         assert_eq!(zcode.aliases, vec!["zc".to_string()]);
         assert_eq!(zcode.harness_kind, HarnessKind::ZCode);
         assert_eq!(zcode.permissions.dispatch_preference, DispatchPreference::AppFirst);
+        let qoder = peers.iter().find(|p| p.id == "qoder").unwrap();
+        assert_eq!(qoder.display_name, "Qoder");
+        assert_eq!(qoder.aliases, vec!["qodercli".to_string()]);
+        assert_eq!(qoder.harness_kind, HarnessKind::Qoder);
+        assert_eq!(qoder.permissions.dispatch_preference, DispatchPreference::AppFirst);
+        assert_eq!(
+            qoder.capabilities,
+            vec!["coding", "ide", "terminal", "workspace", "sessions"]
+        );
+        let kimi = peers.iter().find(|p| p.id == "kimi").unwrap();
+        assert_eq!(kimi.display_name, "Kimi Code");
+        assert_eq!(kimi.aliases, vec!["kimi-code".to_string()]);
+        assert_eq!(kimi.harness_kind, HarnessKind::Kimi);
+        assert_eq!(kimi.permissions.dispatch_preference, DispatchPreference::AppFirst);
+        assert_eq!(
+            kimi.capabilities,
+            vec!["coding", "terminal", "workspace", "sessions"]
+        );
         assert_eq!(
             zcode.capabilities,
             vec!["coding", "ide", "terminal", "workspace", "sessions"]

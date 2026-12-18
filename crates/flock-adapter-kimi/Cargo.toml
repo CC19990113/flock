@@ -1,0 +1,23 @@
+[package]
+name = "flock-adapter-kimi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Self-contained Kimi Code CLI adapter crate for Flock (layout, JSON zero-interference installer, wire.jsonl SessionGraph scanner, assets, headless stream-json CLI & runtime)"
+
+[dependencies]
+flock-assets = { path = "../flock-assets" }
+flock-core = { path = "../flock-core" }
+flock-installer = { path = "../flock-installer" }
+flock-sessiongraph = { path = "../flock-sessiongraph" }
+flock-store = { path = "../flock-store" }
+
+async-trait = { workspace = true }
+chrono = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }

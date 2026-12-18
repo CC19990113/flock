@@ -2159,7 +2159,7 @@ pub async fn emit_goal_attention(
     }
 
     // Only inject back into origin_session for push_gui origins when callback_mode=inject AND session is Idle.
-    // push_cli (cc/codex/grok/codebuddy_cn/zcode) NEVER auto-injects/resumes interactive user sessions.
+    // push_cli (cc/codex/grok/codebuddy_cn/zcode/qoder/kimi) NEVER auto-injects/resumes interactive user sessions.
     if !woke_active_waiter
         && detail.goal.callback_mode == GoalCallbackMode::Inject
         && detail.goal.origin_peer != "human"

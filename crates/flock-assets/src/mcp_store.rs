@@ -147,6 +147,7 @@ fn parse_json_mcp_entry(val: &JsonValue, format: McpConfigFormat) -> Option<McpT
                 let headers = json_string_map(obj.get("headers"));
                 let kind = obj
                     .get("type")
+                    .or_else(|| obj.get("transport"))
                     .and_then(JsonValue::as_str)
                     .unwrap_or("")
                     .to_ascii_lowercase();

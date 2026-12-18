@@ -1,0 +1,260 @@
+//! [`QoderSessionScanner`] implementing [`flock_sessiongraph::SessionSourceScanner`].
+//!
+//! Strictly read-only JSONL scanner over:
+//! - `<qoder_home>/projects/*/*.jsonl` (recursive up to bounded depth)
+//! - `<qoder_cn_home>/projects/*/*.jsonl` when distinct from `<qoder_home>/projects`
+//!
+//! Supports safe `locate_session_log` (with path-traversal rejection via `validate_session_id`)
+//! and delegates both FTS indexing and on-demand `WorkRecordResult` extraction to
+//! [`crate::session_log`].
+
+use crate::layout::{
+    QODER_SESSIONGRAPH_DISPLAY_NAME, QODER_SESSIONGRAPH_SOURCE_ID, QoderLayout, validate_session_id,
+};
+use crate::session_log::{
+    extract_work_record_from_qoder_log, parse_qoder_log_file, qoder_fallback_id, to_parsed_session,
+};
+use flock_sessiongraph::{
+    DiscoveredPayload, DiscoveredSession, ParseLimits, ParsedSession, SessionGraphConfig,
+    SessionSourceScanner, WorkRecordRequest, WorkRecordResult,
+};
+use std::collections::HashSet;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+const MAX_PROJECT_WALK_DEPTH: u32 = 6;
+
+/// First-class Qoder scanner for Flock SessionGraph.
+#[derive(Debug, Default)]
+pub struct QoderSessionScanner {
+    layout: Option<QoderLayout>,
+}
+
+impl QoderSessionScanner {
+    /// Creates a scanner resolving `$QODER_CONFIG_DIR` / `$QODER_HOME` / `~/.qoder` (and
+    /// `~/.qoder-cn`) from environment variables.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a scanner pinned to an explicit [`QoderLayout`].
+    pub fn with_layout(layout: QoderLayout) -> Self {
+        Self {
+            layout: Some(layout),
+        }
+    }
+
+    fn resolved_layout(&self) -> QoderLayout {
+        self.layout.clone().unwrap_or_else(QoderLayout::from_env)
+    }
+}
+
+impl SessionSourceScanner for QoderSessionScanner {
+    fn source_id(&self) -> &'static str {
+        QODER_SESSIONGRAPH_SOURCE_ID
+    }
+
+    fn display_name(&self) -> &'static str {
+        QODER_SESSIONGRAPH_DISPLAY_NAME
+    }
+
+    fn root_path(&self, _config: &SessionGraphConfig) -> Option<PathBuf> {
+        Some(self.resolved_layout().projects_dir())
+    }
+
+    fn scan(&self, _config: &SessionGraphConfig) -> Vec<DiscoveredSession> {
+        scan_qoder_sessions_with_layout(&self.resolved_layout())
+    }
+
+    fn parse(
+        &self,
+        discovered: &DiscoveredSession,
+        limits: &ParseLimits,
+    ) -> Result<ParsedSession, String> {
+        let parsed = parse_qoder_log_file(&discovered.file_path)?;
+        Ok(to_parsed_session(
+            &parsed,
+            &discovered.id_fallback,
+            &discovered.workspace_fallback,
+            discovered.mtime,
+            limits,
+        ))
+    }
+
+    fn locate_session_log(&self, _config: &SessionGraphConfig, session_id: &str) -> Option<PathBuf> {
+        locate_qoder_session_log_with_layout(&self.resolved_layout(), session_id)
+    }
+
+    fn extract_work_record(
+        &self,
+        source_path: &Path,
+        req: &WorkRecordRequest,
+    ) -> flock_sessiongraph::Result<Option<WorkRecordResult>> {
+        extract_work_record_from_qoder_log(source_path, req)
+    }
+}
+
+/// Scans all distinct project roots in `layout` (`<qoder_home>/projects` and
+/// `<qoder_cn_home>/projects` when distinct), deduplicating by canonical path.
+pub fn scan_qoder_sessions_with_layout(layout: &QoderLayout) -> Vec<DiscoveredSession> {
+    let mut seen = HashSet::new();
+    let mut found = Vec::new();
+    for home in layout.all_qoder_homes() {
+        for item in scan_qoder_sessions(&home) {
+            let key = fs::canonicalize(&item.file_path).unwrap_or_else(|_| item.file_path.clone());
+            if seen.insert(key) {
+                found.push(item);
+            }
+        }
+    }
+    found.sort_by(|a, b| a.file_path.cmp(&b.file_path));
+    found
+}
+
+/// Scans `<qoder_home>/projects/*/*.jsonl` (recursively up to bounded depth) for Qoder logs.
+pub fn scan_qoder_sessions(qoder_home: &Path) -> Vec<DiscoveredSession> {
+    let projects_root = qoder_home.join("projects");
+    let projects = match fs::read_dir(&projects_root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Vec::new(),
+        Err(_) => return Vec::new(),
+    };
+
+    let mut found = Vec::new();
+    for project in projects.flatten() {
+        let is_dir = project.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        if !is_dir {
+            continue;
+        }
+        let project_name = project.file_name().to_string_lossy().into_owned();
+        if project_name.starts_with('.') {
+            continue;
+        }
+        let project_dir = project.path();
+        collect_qoder_jsonl_files(
+            &project_dir,
+            &project_name,
+            MAX_PROJECT_WALK_DEPTH,
+            &mut found,
+        );
+    }
+
+    found.sort_by(|a, b| a.file_path.cmp(&b.file_path));
+    found
+}
+
+fn collect_qoder_jsonl_files(
+    dir: &Path,
+    workspace_fallback: &str,
+    depth: u32,
+    out: &mut Vec<DiscoveredSession>,
+) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if file_type.is_dir() {
+            if depth > 0 {
+                collect_qoder_jsonl_files(&path, workspace_fallback, depth - 1, out);
+            }
+            continue;
+        }
+        if !file_type.is_file() {
+            continue;
+        }
+        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+            continue;
+        }
+        let Ok(metadata) = fs::metadata(&path) else {
+            continue;
+        };
+        let id_fallback = qoder_fallback_id(&path);
+        out.push(DiscoveredSession {
+            source: QODER_SESSIONGRAPH_SOURCE_ID,
+            source_path: path.to_string_lossy().into_owned(),
+            session_dir: dir.to_path_buf(),
+            file_path: path.clone(),
+            workspace_fallback: workspace_fallback.to_owned(),
+            id_fallback,
+            mtime: mtime_millis(&metadata),
+            size: metadata.len() as i64,
+            payload: DiscoveredPayload::File(path),
+        });
+    }
+}
+
+/// Locates a Qoder `.jsonl` transcript for `session_id` across all roots in `layout`.
+pub fn locate_qoder_session_log_with_layout(
+    layout: &QoderLayout,
+    session_id: &str,
+) -> Option<PathBuf> {
+    if !validate_session_id(session_id) {
+        return None;
+    }
+    for home in layout.all_qoder_homes() {
+        if let Some(found) = locate_qoder_session_log(&home, session_id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Locates a Qoder `.jsonl` transcript for `session_id` under `<qoder_home>/projects/`.
+pub fn locate_qoder_session_log(qoder_home: &Path, session_id: &str) -> Option<PathBuf> {
+    if !validate_session_id(session_id) {
+        return None;
+    }
+    let trimmed = session_id.trim();
+    let projects_root = qoder_home.join("projects");
+    walk_qoder_for_session(&projects_root, MAX_PROJECT_WALK_DEPTH, trimmed)
+}
+
+fn walk_qoder_for_session(dir: &Path, depth: u32, session_id: &str) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if file_type.is_dir() {
+            if depth > 0
+                && let Some(found) = walk_qoder_for_session(&path, depth - 1, session_id)
+            {
+                return Some(found);
+            }
+            continue;
+        }
+        if !file_type.is_file() {
+            continue;
+        }
+        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+            continue;
+        }
+        if qoder_fallback_id(&path) == session_id {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn mtime_millis(metadata: &fs::Metadata) -> i64 {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}

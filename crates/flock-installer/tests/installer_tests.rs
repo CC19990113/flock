@@ -338,7 +338,7 @@ fn detect_all_and_doctor_in_sandbox() {
     );
 
     let initial = detect_with_paths(&paths).unwrap();
-    assert_eq!(initial.len(), 6);
+    assert_eq!(initial.len(), 8);
     assert!(initial.iter().all(|d| !d.phase2), "all harnesses must have phase2=false");
     let agy = initial.iter().find(|d| d.id == "antigravity").unwrap();
     assert!(agy.installed && !agy.applied);
@@ -354,6 +354,12 @@ fn detect_all_and_doctor_in_sandbox() {
     let zcode = initial.iter().find(|d| d.id == "zcode").unwrap();
     assert!(!zcode.installed && !zcode.applied && !zcode.phase2);
     assert!(zcode.supports_gui && zcode.supports_cli);
+    let qoder = initial.iter().find(|d| d.id == "qoder").unwrap();
+    assert!(!qoder.installed && !qoder.applied && !qoder.phase2);
+    assert!(qoder.supports_gui && qoder.supports_cli);
+    let kimi = initial.iter().find(|d| d.id == "kimi").unwrap();
+    assert!(!kimi.installed && !kimi.applied && !kimi.phase2);
+    assert!(!kimi.supports_gui && kimi.supports_cli);
 
     let res = apply_with_paths(&paths, HarnessTarget::All, false).unwrap();
     assert!(res.changed);
@@ -631,7 +637,7 @@ fn all_harnesses_apply_token_wiring_and_rollback() {
         repo,
     );
 
-    assert_eq!(HARNESS_REGISTRY.len(), 6);
+    assert_eq!(HARNESS_REGISTRY.len(), 8);
     assert_eq!(
         HARNESS_REGISTRY.iter().find(|d| d.id == "codebuddy_cn").unwrap().cli_binary,
         Some("buddycn")
@@ -640,13 +646,21 @@ fn all_harnesses_apply_token_wiring_and_rollback() {
         HARNESS_REGISTRY.iter().find(|d| d.id == "zcode").unwrap().cli_binary,
         Some("zcode")
     );
+    assert_eq!(
+        HARNESS_REGISTRY.iter().find(|d| d.id == "qoder").unwrap().cli_binary,
+        Some("qoder")
+    );
+    assert_eq!(
+        HARNESS_REGISTRY.iter().find(|d| d.id == "kimi").unwrap().cli_binary,
+        Some("kimi")
+    );
 
     // Apply all detected harnesses at once
     let res = apply_with_paths(&paths, HarnessTarget::All, false).unwrap();
     assert!(res.changed);
 
     let dets = detect_with_paths(&paths).unwrap();
-    assert_eq!(dets.len(), 6);
+    assert_eq!(dets.len(), 8);
     for id in ["antigravity", "dsh_desktop"] {
         let d = dets.iter().find(|d| d.id == id).unwrap();
         assert!(d.installed, "expected {} installed", d.id);

@@ -235,6 +235,28 @@ pub fn zcode_home() -> PathBuf {
     user_home_dir().join(".zcode")
 }
 
+/// Returns `$QODER_CONFIG_DIR`, `$QODER_HOME`, or `~/.qoder`.
+pub fn qoder_home() -> PathBuf {
+    if let Some(val) = std::env::var_os("QODER_CONFIG_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(val);
+    }
+    if let Some(val) = std::env::var_os("QODER_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(val);
+    }
+    user_home_dir().join(".qoder")
+}
+
+/// Returns `$KIMI_CODE_HOME`, `$KIMI_HOME`, or `~/.kimi-code`.
+pub fn kimi_home() -> PathBuf {
+    if let Some(val) = std::env::var_os("KIMI_CODE_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(val);
+    }
+    if let Some(val) = std::env::var_os("KIMI_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(val);
+    }
+    user_home_dir().join(".kimi-code")
+}
+
 /// Returns `~/.claude.json` (Claude Code CLI user config file).
 pub fn claude_json_path() -> PathBuf {
     user_home_dir().join(".claude.json")
@@ -895,6 +917,144 @@ pub fn is_zcode_forbidden_write_path_with_roots(
     )
 }
 
+fn is_qoder_forbidden_write_path_impl(
+    candidate_lex: &str,
+    candidate_canon: &str,
+    home_dir: &Path,
+    qoder_home_dir: &Path,
+    case_insensitive: bool,
+) -> bool {
+    let qoder_roots = [
+        home_dir.join(".qoder"),
+        home_dir.join(".qoder-cn"),
+        qoder_home_dir.to_path_buf(),
+    ];
+    for root in &qoder_roots {
+        for file_name in [".auth.json.lock", ".shared-login.json.lock"] {
+            if candidate_matches_exact(
+                candidate_lex,
+                candidate_canon,
+                &root.join(file_name),
+                case_insensitive,
+            ) {
+                return true;
+            }
+        }
+        if candidate_matches_exact(
+            candidate_lex,
+            candidate_canon,
+            &root
+                .join("shared_client")
+                .join("cache")
+                .join("machine_token.json"),
+            case_insensitive,
+        ) {
+            return true;
+        }
+        let db_dir = root.join("shared_client").join("cache").join("db");
+        if candidate_matches_root_file_prefix(
+            candidate_lex,
+            candidate_canon,
+            &db_dir,
+            "local.db",
+            case_insensitive,
+        ) {
+            return true;
+        }
+        for sub_dir in [
+            root.join("credentials"),
+            root.join("shared_client").join("bin"),
+        ] {
+            if candidate_is_at_or_under_dir(candidate_lex, candidate_canon, &sub_dir, case_insensitive)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Hard Zero-Interference Redline write-path check for Qoder sensitive credentials,
+/// lockfiles, shared-client tokens, binaries, and cache databases against explicit roots.
+pub fn is_qoder_forbidden_write_path_with_roots(
+    path: &Path,
+    home_dir: &Path,
+    qoder_home_dir: &Path,
+) -> bool {
+    let case_insensitive = cfg!(any(windows, target_os = "macos"));
+    let candidate_lex = normalized_cmp_key(path, case_insensitive);
+    let candidate_canon = normalized_cmp_key(&canonicalize_best_effort(path), case_insensitive);
+    if path_touches_macos_app_bundle(&candidate_lex)
+        || path_touches_macos_app_bundle(&candidate_canon)
+    {
+        return true;
+    }
+    is_qoder_forbidden_write_path_impl(
+        &candidate_lex,
+        &candidate_canon,
+        home_dir,
+        qoder_home_dir,
+        case_insensitive,
+    )
+}
+
+fn is_kimi_forbidden_write_path_impl(
+    candidate_lex: &str,
+    candidate_canon: &str,
+    home_dir: &Path,
+    kimi_home_dir: &Path,
+    case_insensitive: bool,
+) -> bool {
+    let kimi_roots = [
+        home_dir.join(".kimi-code"),
+        home_dir.join(".kimi"),
+        kimi_home_dir.to_path_buf(),
+    ];
+    for root in &kimi_roots {
+        for file_name in ["config.toml", "tui.toml"] {
+            if candidate_matches_exact(
+                candidate_lex,
+                candidate_canon,
+                &root.join(file_name),
+                case_insensitive,
+            ) {
+                return true;
+            }
+        }
+        for sub_dir in [root.join("credentials"), root.join("mcp-oauth")] {
+            if candidate_is_at_or_under_dir(candidate_lex, candidate_canon, &sub_dir, case_insensitive)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Hard Zero-Interference Redline write-path check for Kimi Code CLI sensitive configs
+/// (`config.toml`, `tui.toml`), credentials, and legacy OAuth directories against explicit roots.
+pub fn is_kimi_forbidden_write_path_with_roots(
+    path: &Path,
+    home_dir: &Path,
+    kimi_home_dir: &Path,
+) -> bool {
+    let case_insensitive = cfg!(any(windows, target_os = "macos"));
+    let candidate_lex = normalized_cmp_key(path, case_insensitive);
+    let candidate_canon = normalized_cmp_key(&canonicalize_best_effort(path), case_insensitive);
+    if path_touches_macos_app_bundle(&candidate_lex)
+        || path_touches_macos_app_bundle(&candidate_canon)
+    {
+        return true;
+    }
+    is_kimi_forbidden_write_path_impl(
+        &candidate_lex,
+        &candidate_canon,
+        home_dir,
+        kimi_home_dir,
+        case_insensitive,
+    )
+}
+
 /// Hard Zero-Interference Redline write-path check for CodeBuddy / CodeBuddy CN sensitive files
 /// against explicit `(home_dir, codebuddy_home_dir, codebuddy_cn_home_dir)` roots.
 pub fn is_codebuddy_forbidden_write_path_with_roots(
@@ -1024,6 +1184,28 @@ fn is_forbidden_write_path_impl(
         return true;
     }
 
+    // 8. Qoder credentials, lockfiles, shared-client tokens, binaries, and cache DBs
+    if is_qoder_forbidden_write_path_impl(
+        &candidate_lex,
+        &candidate_canon,
+        home_dir,
+        &home_dir.join(".qoder"),
+        case_insensitive,
+    ) {
+        return true;
+    }
+
+    // 9. Kimi Code CLI config.toml, tui.toml, credentials, and legacy mcp-oauth
+    if is_kimi_forbidden_write_path_impl(
+        &candidate_lex,
+        &candidate_canon,
+        home_dir,
+        &home_dir.join(".kimi-code"),
+        case_insensitive,
+    ) {
+        return true;
+    }
+
     false
 }
 
@@ -1087,11 +1269,29 @@ pub fn is_forbidden_write_path(path: &Path) -> bool {
     ) {
         return true;
     }
-    is_zcode_forbidden_write_path_impl(
+    if is_zcode_forbidden_write_path_impl(
         &candidate_lex,
         &candidate_canon,
         &home,
         &zcode_home(),
+        case_insensitive,
+    ) {
+        return true;
+    }
+    if is_qoder_forbidden_write_path_impl(
+        &candidate_lex,
+        &candidate_canon,
+        &home,
+        &qoder_home(),
+        case_insensitive,
+    ) {
+        return true;
+    }
+    is_kimi_forbidden_write_path_impl(
+        &candidate_lex,
+        &candidate_canon,
+        &home,
+        &kimi_home(),
         case_insensitive,
     )
 }
@@ -1358,6 +1558,16 @@ mod tests {
         );
         assert!(codebuddy_home().ends_with(".codebuddy") || std::env::var_os("CODEBUDDY_HOME").is_some());
         assert!(codebuddy_cn_home().ends_with(".codebuddycn") || std::env::var_os("CODEBUDDY_CN_HOME").is_some());
+        assert!(
+            qoder_home().ends_with(".qoder")
+                || std::env::var_os("QODER_CONFIG_DIR").is_some()
+                || std::env::var_os("QODER_HOME").is_some()
+        );
+        assert!(
+            kimi_home().ends_with(".kimi-code")
+                || std::env::var_os("KIMI_CODE_HOME").is_some()
+                || std::env::var_os("KIMI_HOME").is_some()
+        );
     }
 
     #[test]
@@ -1998,5 +2208,76 @@ mod tests {
             &custom_gemini,
             &custom_dsh,
         ));
+
+        // 8. Qoder sensitive files and allowed siblings
+        let custom_qoder = tmp.path().join("custom-qoder");
+        for root in [home.join(".qoder"), home.join(".qoder-cn"), custom_qoder.clone()] {
+            for p in [
+                root.join("credentials").join("auth.json"),
+                root.join(".auth.json.lock"),
+                root.join(".shared-login.json.lock"),
+                root.join("shared_client")
+                    .join("cache")
+                    .join("machine_token.json"),
+                root.join("shared_client").join("bin").join("Qoder"),
+                root.join("shared_client")
+                    .join("cache")
+                    .join("db")
+                    .join("local.db"),
+                root.join("shared_client")
+                    .join("cache")
+                    .join("db")
+                    .join("local.db-wal"),
+            ] {
+                assert!(
+                    is_qoder_forbidden_write_path_with_roots(&p, &home, &custom_qoder),
+                    "expected {} to be forbidden",
+                    p.display()
+                );
+            }
+            for allowed in [
+                root.join("settings.json"),
+                root.join("skills").join("demo").join("SKILL.md"),
+            ] {
+                assert!(
+                    !is_qoder_forbidden_write_path_with_roots(&allowed, &home, &custom_qoder),
+                    "expected {} to be allowed",
+                    allowed.display()
+                );
+            }
+        }
+        assert!(is_forbidden_write_path_with_roots(
+            Path::new("/Applications/Qoder.app/Contents/MacOS/Qoder"),
+            &home,
+            &custom_gemini,
+            &custom_dsh,
+        ));
+
+        // 9. Kimi Code CLI sensitive files and allowed siblings
+        let custom_kimi = tmp.path().join("custom-kimi");
+        for root in [home.join(".kimi-code"), home.join(".kimi"), custom_kimi.clone()] {
+            for p in [
+                root.join("config.toml"),
+                root.join("tui.toml"),
+                root.join("credentials").join("mcp").join("flock-tokens.json"),
+                root.join("mcp-oauth").join("token.json"),
+            ] {
+                assert!(
+                    is_kimi_forbidden_write_path_with_roots(&p, &home, &custom_kimi),
+                    "expected {} to be forbidden",
+                    p.display()
+                );
+            }
+            for allowed in [
+                root.join("mcp.json"),
+                root.join("skills").join("demo").join("SKILL.md"),
+            ] {
+                assert!(
+                    !is_kimi_forbidden_write_path_with_roots(&allowed, &home, &custom_kimi),
+                    "expected {} to be allowed",
+                    allowed.display()
+                );
+            }
+        }
     }
 }
