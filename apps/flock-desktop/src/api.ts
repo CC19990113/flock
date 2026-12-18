@@ -5,7 +5,9 @@ import type {
   ApplyResult,
   AssetMutationResult,
   ChatMessage,
+  CommandLogsResponse,
   CreateGoalRequest,
+  DaemonLogsResponse,
   DeliveryRecord,
   DoctorReport,
   ExternalSourceInfo,
@@ -465,6 +467,31 @@ export const api = {
     request<{ deleted: boolean; id: string }>(`/api/v1/goals/${encodeURIComponent(id)}`, {
       method: "DELETE",
     }),
+  getCommandLogs: (params?: {
+    limit?: number;
+    query?: string;
+    command?: string;
+    source?: string;
+    ok?: boolean;
+  }) => {
+    const sp = new URLSearchParams();
+    if (params?.limit != null) sp.set("limit", String(params.limit));
+    if (params?.query) sp.set("query", params.query);
+    if (params?.command) sp.set("command", params.command);
+    if (params?.source) sp.set("source", params.source);
+    if (params?.ok !== undefined) sp.set("ok", String(params.ok));
+    const qs = sp.toString();
+    return request<CommandLogsResponse>(`/api/v1/logs/commands${qs ? `?${qs}` : ""}`);
+  },
+  clearCommandLogs: () =>
+    request<{ cleared: boolean }>("/api/v1/logs/commands", { method: "DELETE" }),
+  getDaemonLogs: (params?: { lines?: number; query?: string }) => {
+    const sp = new URLSearchParams();
+    if (params?.lines != null) sp.set("lines", String(params.lines));
+    if (params?.query) sp.set("query", params.query);
+    const qs = sp.toString();
+    return request<DaemonLogsResponse>(`/api/v1/logs/daemon${qs ? `?${qs}` : ""}`);
+  },
 };
 
 export function formatTimestamp(ts: number, locale?: string): string {

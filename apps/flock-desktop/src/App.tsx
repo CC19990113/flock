@@ -22,6 +22,7 @@ import {
   ShieldAlert,
   Sparkles,
   Target,
+  Terminal,
   Users,
   WifiOff,
 } from "lucide-react";
@@ -38,10 +39,11 @@ import {
   isTauriEnv,
 } from "./api";
 import { usePreferences } from "./PreferencesContext";
-import { fmt } from "./i18n";
+import { fmt, type Messages } from "./i18n";
 import { getHarnessLabel, getHarnessMeta } from "./harnesses";
 import { HarnessesView } from "./components/HarnessesView";
 import { GoalsView } from "./components/GoalsView";
+import { LogsView } from "./components/LogsView";
 import { McpHubView } from "./components/McpHubView";
 import { RoomsView } from "./components/RoomsView";
 import { RosterView } from "./components/RosterView";
@@ -53,7 +55,9 @@ import { UiTooltip, UiTooltipProvider } from "./components/ui/Tooltip";
 import type {
   ApprovalBlockedPayload,
   ChatMessage,
+  CommandLogsResponse,
   DeliveryRecord,
+  GoalAttentionPayload,
   GoalControlRequest,
   GoalDetail,
   HarnessDetection,
@@ -206,6 +210,7 @@ type NavTab =
   | "harnesses"
   | "mcp"
   | "skills"
+  | "logs"
   | "settings";
 
 const TAB_ORDER: NavTab[] = [
@@ -216,8 +221,46 @@ const TAB_ORDER: NavTab[] = [
   "harnesses",
   "mcp",
   "skills",
+  "logs",
   "settings",
 ];
+
+const goalToastId = (goalId: string) => `goal-attn:${goalId}`;
+
+function truncateToastDetail(raw: string, maxLen = 120): string {
+  const oneLine = raw.replace(/\s+/g, " ").trim();
+  if (oneLine.length <= maxLen) return oneLine;
+  return `${oneLine.slice(0, maxLen)}…`;
+}
+
+function formatGoalAttentionToast(attn: GoalAttentionPayload, t: Messages): string {
+  const msg = (attn.message ?? "").trim();
+  if (attn.kind === "pending_approval") {
+    return t.goals.toastPendingApproval;
+  }
+  if (attn.kind === "needs_input") {
+    const marker = "needs input:";
+    const idx = msg.toLowerCase().indexOf(marker);
+    const detail = idx !== -1 ? msg.slice(idx + marker.length) : msg;
+    return fmt(t.goals.toastNeedsInput, { detail: truncateToastDetail(detail) });
+  }
+  if (attn.kind === "needs_review") {
+    const detail = msg.replace(/^Task\s+\[[^\]]+\]\s+"[^"]*"\s*/i, "");
+    return fmt(t.goals.toastNeedsReview, { detail: truncateToastDetail(detail) });
+  }
+  if (attn.kind === "completed") {
+    const match = /\(([^)]+)\)\.?$/.exec(msg);
+    const detail = match?.[1] ?? msg;
+    return fmt(t.goals.toastCompleted, { detail: truncateToastDetail(detail) });
+  }
+  if (attn.kind === "failed") {
+    const marker = "failed:";
+    const idx = msg.toLowerCase().indexOf(marker);
+    const detail = idx !== -1 ? msg.slice(idx + marker.length) : msg;
+    return fmt(t.goals.toastFailed, { detail: truncateToastDetail(detail) });
+  }
+  return truncateToastDetail(msg);
+}
 
 const SIDEBAR_COLLAPSED_KEY = "flock.desktop.sidebarCollapsed.v1";
 
@@ -258,6 +301,11 @@ export const App: React.FC = () => {
   const [deliveries, setDeliveries] = useState<DeliveryRecord[]>([]);
   const [goals, setGoals] = useState<GoalDetail[]>([]);
   const [selectedGoalId, setSelectedGoalId] = useState<string>("");
+  const [commandLogs, setCommandLogs] = useState<CommandLogsResponse | null>(null);
+  const activeTabRef = useRef<NavTab>(activeTab);
+  activeTabRef.current = activeTab;
+  const selectedGoalIdRef = useRef(selectedGoalId);
+  selectedGoalIdRef.current = selectedGoalId;
   const [liveStreams, setLiveStreams] = useState<Record<string, LiveStreamState>>({});
   const [recentWorkRecords, setRecentWorkRecords] = useState<Record<string, WorkRecordStep[]>>({});
   const [approvalAlerts, setApprovalAlerts] = useState<ApprovalBlockedPayload[]>([]);
@@ -860,12 +908,22 @@ export const App: React.FC = () => {
                 next[idx] = detail;
                 return next;
               });
+              const hasAttentionTask = detail.tasks.some(
+                (tk) => tk.status === "needs_input" || tk.status === "needs_review"
+              );
+              if (
+                detail.goal.status === "cancelled" ||
+                (detail.goal.status === "active" && !hasAttentionTask)
+              ) {
+                toast.dismiss(goalToastId(detail.goal.id));
+              }
               break;
             }
             case "goal_deleted": {
               const deletedId = parsed.payload.id;
               setGoals((prev) => prev.filter((g) => g.goal.id !== deletedId));
               setSelectedGoalId((prev) => (prev === deletedId ? "" : prev));
+              toast.dismiss(goalToastId(deletedId));
               break;
             }
             case "goal_attention": {
@@ -874,26 +932,36 @@ export const App: React.FC = () => {
                 attn.kind === "pending_approval" ||
                 attn.kind === "needs_input" ||
                 attn.kind === "needs_review";
-              const toastFn =
-                attn.kind === "failed"
-                  ? toast.error
-                  : attn.kind === "completed"
-                    ? toast.success
-                    : isActionable
-                      ? toast.warning
-                      : toast.info;
               const title = `${attn.goal_title}${attn.task_title ? ` · ${attn.task_title}` : ""}`;
-              toastFn(title, {
-                description: attn.message,
-                duration: isActionable ? 15000 : 8000,
-                action: {
-                  label: tRef.current.goals.toastAction,
-                  onClick: () => {
-                    setSelectedGoalId(attn.goal_id);
-                    setActiveTab("goals");
+              const description = formatGoalAttentionToast(attn, tRef.current);
+              const viewingSameGoal =
+                activeTabRef.current === "goals" &&
+                selectedGoalIdRef.current === attn.goal_id &&
+                !document.hidden &&
+                document.hasFocus();
+              if (!viewingSameGoal) {
+                const toastFn =
+                  attn.kind === "failed"
+                    ? toast.error
+                    : attn.kind === "completed"
+                      ? toast.success
+                      : isActionable
+                        ? toast.warning
+                        : toast.info;
+                toastFn(title, {
+                  id: goalToastId(attn.goal_id),
+                  description,
+                  duration: isActionable ? 8000 : 4500,
+                  action: {
+                    label: tRef.current.goals.toastAction,
+                    onClick: () => {
+                      toast.dismiss(goalToastId(attn.goal_id));
+                      setSelectedGoalId(attn.goal_id);
+                      setActiveTab("goals");
+                    },
                   },
-                },
-              });
+                });
+              }
               if (
                 isActionable &&
                 isTauriEnv() &&
@@ -908,12 +976,36 @@ export const App: React.FC = () => {
                     if (granted) {
                       notif.sendNotification({
                         title: `Flock · ${title}`,
-                        body: attn.message,
+                        body: description,
                       });
                     }
                   })
                   .catch(() => {});
               }
+              break;
+            }
+            case "command_logged": {
+              const entry = parsed.payload;
+              setCommandLogs((prev) => {
+                if (!prev) {
+                  return {
+                    db_path: "",
+                    db_bytes: 0,
+                    total_count: 1,
+                    retention_days: 3,
+                    max_cli_entries: 2000,
+                    max_hook_entries: 300,
+                    entries: [entry],
+                  };
+                }
+                if (prev.entries.some((e) => e.id === entry.id)) return prev;
+                const nextEntries = [entry, ...prev.entries].slice(0, 500);
+                return {
+                  ...prev,
+                  total_count: prev.total_count + 1,
+                  entries: nextEntries,
+                };
+              });
               break;
             }
           }
@@ -1455,6 +1547,11 @@ export const App: React.FC = () => {
       icon: <Sparkles size={14} />,
     },
     {
+      id: "logs",
+      label: t.app.tabs.logs.nav,
+      icon: <Terminal size={14} />,
+    },
+    {
       id: "settings",
       label: t.app.tabs.settings.nav,
       icon: <Settings size={14} />,
@@ -1839,6 +1936,20 @@ export const App: React.FC = () => {
                 {t.app.tabs.skills.nav}
               </span>
             </button>
+
+            <button
+              ref={(el) => {
+                navItemRefs.current.logs = el;
+              }}
+              type="button"
+              className={`nav-item ${activeTab === "logs" ? "active" : ""}`}
+              onClick={() => switchTab("logs")}
+            >
+              <span className="nav-item-left">
+                <Terminal size={15} />
+                {t.app.tabs.logs.nav}
+              </span>
+            </button>
           </nav>
         </div>
 
@@ -2024,6 +2135,14 @@ export const App: React.FC = () => {
               <SkillsView online={online} peerAvatars={peerAvatars} />
             )}
 
+            {activeTab === "logs" && (
+              <LogsView
+                online={online}
+                commandLogs={commandLogs}
+                onCommandLogsChange={setCommandLogs}
+              />
+            )}
+
             {activeTab === "settings" && (
               <SettingsView
                 currentVersion={updateInfo?.currentVersion ?? health?.version}
@@ -2058,6 +2177,8 @@ export const App: React.FC = () => {
         theme={resolvedTheme}
         richColors
         closeButton
+        visibleToasts={2}
+        expand={false}
         duration={3500}
         toastOptions={{
           style: {

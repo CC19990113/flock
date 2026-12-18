@@ -474,6 +474,39 @@ export interface InstallUpdateResult {
   message: string;
 }
 
+export interface CommandLogEntry {
+  seq: number;
+  id: string;
+  timestamp_ms: number;
+  command: string;
+  argv: string[];
+  command_line: string;
+  cwd?: string | null;
+  source: string;
+  pid: number;
+  exit_code: number;
+  ok: boolean;
+  duration_ms: number;
+  output: string;
+  error?: string | null;
+}
+
+export interface CommandLogsResponse {
+  db_path: string;
+  db_bytes: number;
+  total_count: number;
+  retention_days: number;
+  max_cli_entries: number;
+  max_hook_entries: number;
+  entries: CommandLogEntry[];
+}
+
+export interface DaemonLogsResponse {
+  log_path: string;
+  lines: string[];
+  total_lines: number;
+}
+
 export type WsUiEvent =
   | { type: "snapshot"; payload: UiSnapshotPayload }
   | { type: "peer_updated"; payload: PeerStatusSummary }
@@ -489,7 +522,8 @@ export type WsUiEvent =
   | { type: "session_graph_progress"; payload: SessionGraphProgressPayload }
   | { type: "goal_updated"; payload: GoalDetail }
   | { type: "goal_attention"; payload: GoalAttentionPayload }
-  | { type: "goal_deleted"; payload: { id: string } };
+  | { type: "goal_deleted"; payload: { id: string } }
+  | { type: "command_logged"; payload: CommandLogEntry };
 
 export type SessionGraphSource =
   | "dsh"

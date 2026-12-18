@@ -26,6 +26,7 @@ export interface Messages {
       harnesses: { nav: string; title: string; subtitle: string };
       mcp: { nav: string; title: string; subtitle: string };
       skills: { nav: string; title: string; subtitle: string };
+      logs: { nav: string; title: string; subtitle: string };
       settings: { nav: string; title: string; subtitle: string };
     };
     daemonOnline: string;
@@ -669,6 +670,49 @@ export interface Messages {
     statuses: Record<string, string>;
     taskStatuses: Record<string, string>;
     toastAction: string;
+    toastPendingApproval: string;
+    toastNeedsInput: string;
+    toastNeedsReview: string;
+    toastCompleted: string;
+    toastFailed: string;
+  };
+  logs: {
+    tabCommands: string;
+    tabDaemon: string;
+    searchPlaceholder: string;
+    daemonSearchPlaceholder: string;
+    filterAll: string;
+    filterCli: string;
+    filterHook: string;
+    filterWorker: string;
+    filterFailed: string;
+    filterOk: string;
+    refresh: string;
+    clearLogs: string;
+    confirmClearPrompt: string;
+    confirmClearYes: string;
+    cancel: string;
+    clearedToast: string;
+    liveBadge: string;
+    retentionSummary: string;
+    emptyCommands: string;
+    emptyDaemon: string;
+    selectHint: string;
+    copyCommand: string;
+    copyOutput: string;
+    copyAll: string;
+    copied: string;
+    labelSource: string;
+    labelExitCode: string;
+    labelDuration: string;
+    labelPid: string;
+    labelCwd: string;
+    labelTime: string;
+    labelOutput: string;
+    labelError: string;
+    noOutput: string;
+    daemonPathLabel: string;
+    daemonLinesLabel: string;
   };
 }
 
@@ -712,6 +756,11 @@ const EN_MESSAGES: Messages = {
         nav: "Skills",
         title: "Skills Library",
         subtitle: "Centralized SKILL.md library, per-harness distribution & conflict takeover",
+      },
+      logs: {
+        nav: "Logs",
+        title: "Runtime & Command Logs",
+        subtitle: "Every flock CLI command invocation, output, and daemon log (3-day auto-retention)",
       },
       settings: {
         nav: "Settings",
@@ -1574,6 +1623,49 @@ const EN_MESSAGES: Messages = {
       cancelled: "Cancelled",
     },
     toastAction: "Open Goals",
+    toastPendingApproval: "Approval needed before running verify commands",
+    toastNeedsInput: "Needs reply: {detail}",
+    toastNeedsReview: "Needs human review: {detail}",
+    toastCompleted: "Goal completed ({detail})",
+    toastFailed: "Execution failed: {detail}",
+  },
+  logs: {
+    tabCommands: "Command Logs",
+    tabDaemon: "Daemon Logs",
+    searchPlaceholder: "Search flock commands, output, errors, or cwd...",
+    daemonSearchPlaceholder: "Filter daemon log lines...",
+    filterAll: "All",
+    filterCli: "CLI",
+    filterHook: "Hook",
+    filterWorker: "Worker",
+    filterFailed: "Failed",
+    filterOk: "OK",
+    refresh: "Refresh",
+    clearLogs: "Clear",
+    confirmClearPrompt: "Clear all command logs?",
+    confirmClearYes: "Confirm Clear",
+    cancel: "Cancel",
+    clearedToast: "Command logs cleared.",
+    liveBadge: "Live",
+    retentionSummary: "{count} records · {size} · {days}d retention (CLI ≤ {cliMax}, Hook ≤ {hookMax})",
+    emptyCommands: "No flock command logs match the current filter.",
+    emptyDaemon: "No daemon log lines found.",
+    selectHint: "Select a command entry to inspect full output and metadata.",
+    copyCommand: "Copy Command",
+    copyOutput: "Copy Output",
+    copyAll: "Copy All",
+    copied: "Copied",
+    labelSource: "Source",
+    labelExitCode: "Exit Code",
+    labelDuration: "Duration",
+    labelPid: "PID",
+    labelCwd: "Working Dir",
+    labelTime: "Time",
+    labelOutput: "Stdout / Output",
+    labelError: "Error",
+    noOutput: "(empty output)",
+    daemonPathLabel: "Log file",
+    daemonLinesLabel: "{shown} lines (total {total})",
   },
 };
 
@@ -1617,6 +1709,11 @@ const ZH_MESSAGES: Messages = {
         nav: "Skills",
         title: "Skills 技能库",
         subtitle: "集中式 SKILL.md 管理、按端独立分发与冲突接管回滚",
+      },
+      logs: {
+        nav: "日志",
+        title: "运行日志",
+        subtitle: "每次 flock 命令调用记录、输出详情与守护进程日志（默认保留 3 天）",
       },
       settings: {
         nav: "设置",
@@ -2472,6 +2569,49 @@ const ZH_MESSAGES: Messages = {
       cancelled: "已取消",
     },
     toastAction: "查看目标",
+    toastPendingApproval: "包含验证命令，需你审批后启动执行",
+    toastNeedsInput: "等待回答：{detail}",
+    toastNeedsReview: "需人工验收：{detail}",
+    toastCompleted: "目标已完成（{detail}）",
+    toastFailed: "任务执行失败：{detail}",
+  },
+  logs: {
+    tabCommands: "命令日志",
+    tabDaemon: "守护进程日志",
+    searchPlaceholder: "搜索 flock 命令、输出、报错或工作目录...",
+    daemonSearchPlaceholder: "过滤 flockd.log 日志行...",
+    filterAll: "全部",
+    filterCli: "CLI",
+    filterHook: "Hook",
+    filterWorker: "Worker",
+    filterFailed: "仅失败",
+    filterOk: "仅成功",
+    refresh: "刷新",
+    clearLogs: "清空",
+    confirmClearPrompt: "确认清空命令日志？",
+    confirmClearYes: "确认清空",
+    cancel: "取消",
+    clearedToast: "已清空命令日志。",
+    liveBadge: "实时监听",
+    retentionSummary: "{count} 条 · {size} · 保留 {days} 天（CLI ≤ {cliMax}，Hook ≤ {hookMax}）",
+    emptyCommands: "当前筛选条件下暂无 flock 命令日志。",
+    emptyDaemon: "暂无守护进程日志。",
+    selectHint: "点击左侧任意命令查看完整输出与元信息。",
+    copyCommand: "复制命令",
+    copyOutput: "复制输出",
+    copyAll: "复制全部",
+    copied: "已复制",
+    labelSource: "调用来源",
+    labelExitCode: "退出码",
+    labelDuration: "耗时",
+    labelPid: "进程 PID",
+    labelCwd: "工作目录",
+    labelTime: "时间",
+    labelOutput: "标准输出",
+    labelError: "错误信息",
+    noOutput: "（无输出）",
+    daemonPathLabel: "日志文件",
+    daemonLinesLabel: "显示 {shown} 行（共 {total} 行）",
   },
 };
 
