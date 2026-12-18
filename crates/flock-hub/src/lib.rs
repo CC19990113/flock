@@ -376,6 +376,7 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         .route("/api/v1/assets/sources", get(routes::assets_list_sources))
         .route("/api/v1/goals", get(routes::list_goals).post(routes::create_goal))
         .route("/api/v1/goals/{id}", get(routes::get_goal))
+        .route("/api/v1/goals/{id}/wait", get(routes::wait_goal_events))
         .route("/api/v1/goals/{id}/events", get(routes::list_goal_events))
         .route("/api/v1/goals/{id}/control", post(routes::control_goal))
         .route(

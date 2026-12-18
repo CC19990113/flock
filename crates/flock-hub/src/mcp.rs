@@ -320,19 +320,22 @@ pub struct ReportStatusParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct WaitInboxParams {
-    /// Optional Antigravity conversation/session ID to listen on (Antigravity native background wakeup).
+    /// Optional Antigravity conversation/session ID to listen on (Antigravity native background wakeup; also receives Goal attention wakeups for Goals created by this session).
     #[serde(default)]
     pub session_id: Option<String>,
     /// Optional Flock room ID to long-poll for new replies from other peers (supported for all peers: Antigravity, DSH, Codex, Claude, Grok, and CodeBuddy CN).
     #[serde(default)]
     pub room_id: Option<String>,
-    /// Optional message ID anchor (typically the `message_id` returned by `flock_send`) so fast replies arriving before `flock_wait_inbox` starts are never missed.
+    /// Optional Goal ID to long-poll for Goal progress, task completions, attention/approval requests, or terminal completion across all peers.
+    #[serde(default)]
+    pub goal_id: Option<String>,
+    /// Optional message ID anchor (typically `message_id` from `flock_send` or `wait_cursor` from `flock_goal(create)`) so fast replies arriving before `flock_wait_inbox` starts are never missed.
     #[serde(default)]
     pub after_message_id: Option<String>,
-    /// Optional caller peer ID (defaults to `?peer=` query or `x-flock-peer` header). Used to exclude self-messages in room waits or listen on a peer's pull-inbox.
+    /// Optional caller peer ID (defaults to `?peer=` query or `x-flock-peer` header). Used to exclude self-messages in room/goal waits or listen on a peer's pull-inbox.
     #[serde(default)]
     pub peer_id: Option<String>,
-    /// Maximum seconds to wait for incoming messages (default 300 for Antigravity native mode, 55 for room/pull-inbox mode; max 600).
+    /// Maximum seconds to wait for incoming messages (default 300 for Antigravity native mode, 55 for room/goal/pull-inbox mode; max 1800).
     #[serde(default)]
     pub timeout_secs: Option<u64>,
 }
@@ -804,7 +807,7 @@ impl FlockMcpServer {
         json_result(res)
     }
 
-    #[tool(description = "Long-poll wait for incoming Flock messages. Supports ALL peers: pass `room_id` (+ optional `after_message_id` from `flock_send`) to wait for replies in any room (default 55s timeout for non-Antigravity MCP clients), omit `room_id` on Antigravity for native session background wakeup (default 300s), or omit `room_id` on other peers to listen on that peer's pull-inbox.")]
+    #[tool(description = "Long-poll wait for incoming Flock messages or Goal progress. Supports ALL peers: pass `goal_id` (or `room_id` + optional `after_message_id`) to wait for Goal events or room replies (returns `status_snapshot` on timeout so long tasks can safely re-arm), omit both on Antigravity for native `session_id` background wakeup (300s default, up to 1800s), or omit on other peers for pull-inbox.")]
     pub async fn flock_wait_inbox(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -817,6 +820,108 @@ impl FlockMcpServer {
             .filter(|s| !s.is_empty())
             .map(|raw| resolve_peer_token(&self.state, raw))
             .or_else(|| caller_peer_from_ctx(&self.state, &ctx));
+
+        if let Some(goal_id) = params
+            .goal_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let detail = self
+                .state
+                .store
+                .get_goal_detail(goal_id)
+                .map_err(map_flock_err)?
+                .ok_or_else(|| {
+                    ErrorData::invalid_params(
+                        format!("unknown goal '{goal_id}'"),
+                        Some(json!({ "code": "not_found" })),
+                    )
+                })?;
+            let default_secs = if caller_peer.as_deref() == Some("antigravity") {
+                DEFAULT_ANTIGRAVITY_WAIT_SECS
+            } else {
+                DEFAULT_PULL_INBOX_WAIT_SECS
+            };
+            let timeout_secs = params
+                .timeout_secs
+                .unwrap_or(default_secs)
+                .clamp(1, MAX_WAIT_INBOX_SECS);
+            let after_opt = params
+                .after_message_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            if after_opt.is_none() && detail.goal.status.is_terminal() {
+                let recent = self
+                    .state
+                    .store
+                    .list_room_messages(&detail.goal.room_id, 5)
+                    .unwrap_or_default();
+                return json_result(json!({
+                    "goal_id": detail.goal.id,
+                    "room_id": detail.goal.room_id,
+                    "peer_id": caller_peer,
+                    "timed_out": false,
+                    "messages": format_wait_messages(&recent),
+                    "goal": crate::inbox::compact_goal_snapshot(&detail),
+                }));
+            }
+
+            let res = self
+                .state
+                .hub_inbox
+                .wait_room_messages(
+                    &self.state.store,
+                    &detail.goal.room_id,
+                    caller_peer.as_deref(),
+                    after_opt,
+                    timeout_secs,
+                )
+                .await
+                .map_err(map_flock_err)?;
+            if !res.messages.is_empty()
+                && let Some(ref peer_id) = caller_peer
+            {
+                let ids: Vec<String> = res.messages.iter().map(|m| m.id.clone()).collect();
+                crate::inbox::ack_consumed_room_deliveries(
+                    &self.state,
+                    peer_id,
+                    params.session_id.as_deref(),
+                    &detail.goal.room_id,
+                    &ids,
+                )
+                .await;
+            }
+            let latest_detail = self
+                .state
+                .store
+                .get_goal_detail(goal_id)
+                .map_err(map_flock_err)?
+                .unwrap_or(detail);
+            let messages = format_wait_messages(&res.messages);
+            let mut payload = json!({
+                "goal_id": latest_detail.goal.id,
+                "room_id": latest_detail.goal.room_id,
+                "peer_id": res.peer_id,
+                "timed_out": res.timed_out,
+                "messages": messages,
+                "goal": crate::inbox::compact_goal_snapshot(&latest_detail),
+            });
+            if res.timed_out {
+                let snapshot = crate::inbox::build_room_wait_snapshot(
+                    &self.state,
+                    &latest_detail.goal.room_id,
+                    caller_peer.as_deref(),
+                )
+                .await;
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("status_snapshot".to_string(), snapshot);
+                }
+            }
+            return json_result(payload);
+        }
 
         if let Some(room_id) = params
             .room_id
@@ -845,13 +950,38 @@ impl FlockMcpServer {
                 )
                 .await
                 .map_err(map_flock_err)?;
+            if !res.messages.is_empty()
+                && let Some(ref peer_id) = caller_peer
+            {
+                let ids: Vec<String> = res.messages.iter().map(|m| m.id.clone()).collect();
+                crate::inbox::ack_consumed_room_deliveries(
+                    &self.state,
+                    peer_id,
+                    params.session_id.as_deref(),
+                    room_id,
+                    &ids,
+                )
+                .await;
+            }
             let messages = format_wait_messages(&res.messages);
-            return json_result(json!({
+            let mut payload = json!({
                 "room_id": res.room_id,
                 "peer_id": res.peer_id,
                 "timed_out": res.timed_out,
                 "messages": messages,
-            }));
+            });
+            if res.timed_out {
+                let snapshot = crate::inbox::build_room_wait_snapshot(
+                    &self.state,
+                    room_id,
+                    caller_peer.as_deref(),
+                )
+                .await;
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("status_snapshot".to_string(), snapshot);
+                }
+            }
+            return json_result(payload);
         }
 
         if let Some(ref peer) = caller_peer
@@ -886,7 +1016,7 @@ impl FlockMcpServer {
                 .await
                 .ok_or_else(|| {
                     ErrorData::invalid_params(
-                        "session_id was omitted and no active Antigravity session is registered yet; pass session_id explicitly or pass room_id for room waiting",
+                        "session_id was omitted and no active Antigravity session is registered yet; pass session_id explicitly or pass room_id/goal_id for room/goal waiting",
                         None,
                     )
                 })?,
@@ -899,26 +1029,20 @@ impl FlockMcpServer {
             .wait_inbox(&session_id, timeout_secs)
             .await
             .map_err(map_flock_err)?;
-        let messages: Vec<Value> = resp
-            .messages
-            .iter()
-            .map(|m| {
-                json!({
-                    "room_id": m.room_id,
-                    "message_id": m.id,
-                    "from_peer": m.from_peer,
-                    "from_session": m.from_session,
-                    "content": m.content,
-                    "reply_to": m.reply_to,
-                    "created_at": m.created_at,
-                })
-            })
-            .collect();
-        json_result(json!({
+        let messages = format_wait_messages(&resp.messages);
+        let mut payload = json!({
             "session_id": resp.session_id,
             "timed_out": resp.timed_out,
             "messages": messages,
-        }))
+        });
+        if resp.timed_out {
+            let snapshot =
+                crate::inbox::build_session_wait_snapshot(&self.state, &resp.session_id).await;
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("status_snapshot".to_string(), snapshot);
+            }
+        }
+        json_result(payload)
     }
 
     #[tool(description = "List MCP servers and cached tool names/descriptions exposed to the calling harness through Flock's unified MCP gateway.")]
@@ -1021,13 +1145,27 @@ impl FlockMcpServer {
                     })
                     .collect();
 
+                let effective_from_session = match params
+                    .from_session
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(sid) => Some(sid.to_string()),
+                    None if caller.as_str() == "antigravity" => {
+                        let adapter = self.state.antigravity_adapter();
+                        resolve_latest_antigravity_session(&self.state, &adapter).await
+                    }
+                    None => None,
+                };
+
                 let req = CreateGoalRequest {
                     title,
                     description,
                     acceptance: params.acceptance,
                     workspace_path,
                     from_peer: Some(caller.as_str().to_string()),
-                    from_session: params.from_session,
+                    from_session: effective_from_session,
                     callback_mode,
                     lease_timeout_secs: params.lease_timeout_secs,
                     parent_goal_id: params.parent_goal_id,
@@ -1037,7 +1175,18 @@ impl FlockMcpServer {
                 let detail = crate::goal::validate_and_create_goal(&self.state, &caller, req)
                     .await
                     .map_err(map_flock_err)?;
-                json_result(serde_json::to_value(detail).unwrap_or(Value::Null))
+                let wait_cursor = self
+                    .state
+                    .store
+                    .list_room_messages(&detail.goal.room_id, 1)
+                    .ok()
+                    .and_then(|mut v| v.pop())
+                    .map(|m| m.id);
+                let mut out = serde_json::to_value(detail).unwrap_or(Value::Null);
+                if let (Some(obj), Some(cursor)) = (out.as_object_mut(), wait_cursor) {
+                    obj.insert("wait_cursor".to_string(), Value::String(cursor));
+                }
+                json_result(out)
             }
             GoalOperationParam::Get | GoalOperationParam::List => {
                 let compact_view = params.compact.unwrap_or(false);
@@ -1255,7 +1404,7 @@ fn compact_goal_detail_json(detail: &flock_core::GoalDetail) -> Value {
 
 #[tool_handler(
     name = "flock",
-    instructions = "Flock multi-harness communication hub & unified MCP gateway. Use flock_roster (check inbound_mode: push_gui | push_cli | pull_inbox), flock_list_sessions, flock_send, flock_wait_inbox (supports Antigravity session_id or any peer via room_id + after_message_id), flock_room_history, flock_report_status, flock_sessiongraph, and flock_goal (create/get/report/control Goal DAGs) for multi-agent collaboration, and flock_mcp_list / flock_mcp_schema / flock_mcp_call to discover and call managed MCP tools."
+    instructions = "Flock multi-harness communication hub & unified MCP gateway. Use flock_roster (check inbound_mode: push_gui | push_cli | pull_inbox), flock_list_sessions, flock_send, flock_wait_inbox (supports goal_id, room_id + after_message_id, or Antigravity session_id; includes status_snapshot on timeout), flock_room_history, flock_report_status, flock_sessiongraph, and flock_goal (create/get/report/control Goal DAGs) for multi-agent collaboration, and flock_mcp_list / flock_mcp_schema / flock_mcp_call to discover and call managed MCP tools."
 )]
 impl rmcp::ServerHandler for FlockMcpServer {}
 

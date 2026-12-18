@@ -1122,3 +1122,35 @@ async fn app_only_session_parks_waiting_idle_and_never_falls_back_to_agy_resume(
     assert_eq!(cli_res.channel, "cli");
     assert!(marker_path.exists(), "agy must be invoked for CLI-resumable sessions");
 }
+
+#[tokio::test]
+async fn inbox_remove_messages_by_id_dedupes_targeted_and_global_queues() {
+    let adapter = AntigravityRuntimeAdapter::new();
+    let inbox = adapter.inbox();
+    inbox
+        .push_messages(
+            "conv-1",
+            vec![
+                make_msg("m1", "r1", "dsh", "one"),
+                make_msg("m2", "r1", "dsh", "two"),
+            ],
+        )
+        .await;
+    inbox
+        .push_messages("conv-2", vec![make_msg("m1", "r1", "dsh", "one")])
+        .await;
+
+    // Targeted removal only touches conv-1
+    inbox
+        .remove_messages_by_id(Some("conv-1"), &[String::from("m1")])
+        .await;
+    let drained1 = inbox.try_drain_nonblocking("conv-1").await;
+    assert_eq!(drained1.len(), 1);
+    assert_eq!(drained1[0].id, "m2");
+
+    // Global removal cleans conv-2
+    inbox
+        .remove_messages_by_id(None, &[String::from("m1")])
+        .await;
+    assert!(inbox.try_drain_nonblocking("conv-2").await.is_empty());
+}

@@ -5928,3 +5928,315 @@ async fn test_mcp_service_disables_idle_kill_and_streams_sse() {
     let parsed = parse_mcp_json_or_sse(call_resp).await;
     assert!(parsed["result"]["content"][0]["text"].is_string());
 }
+
+#[tokio::test]
+async fn test_mcp_wait_inbox_room_acks_delivery_and_prevents_stop_hook_replay() {
+    let (addr, state, _dir) = start_test_hub().await;
+    let http = reqwest::Client::new();
+    let conv_id = "conv-dedupe-1";
+    let room_id = "room-dedupe-1";
+
+    // Seed Antigravity session & mark Busy (so incoming message stays queued/app_hook or WaitingIdle)
+    http.post(format!("http://{addr}/api/v1/adapters/antigravity/hook"))
+        .json(&json!({
+            "event": "PreInvocation",
+            "payload": {
+                "conversationId": conv_id,
+                "cwd": "/tmp"
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    // Seed Antigravity's initial outbound message in this room so `after_message_id` can anchor before DSH's reply
+    state
+        .store
+        .ensure_room(Some(room_id), Some("Dedupe Room"))
+        .unwrap();
+    let initial_q = flock_core::ChatMessage {
+        id: "msg-dedupe-anchor-0".to_string(),
+        room_id: room_id.to_string(),
+        from_peer: "antigravity".to_string(),
+        from_session: Some(conv_id.to_string()),
+        content: "Initial question".to_string(),
+        reply_to: None,
+        hop_count: 0,
+        attachments: Vec::new(),
+        created_at: now_unix_ms() - 10,
+    };
+    state.store.insert_message(&initial_q).unwrap();
+
+    // Send a message from DSH to this Antigravity session while Busy
+    let sent: SendMessageResponse = http
+        .post(format!("http://{addr}/api/v1/messages"))
+        .json(&SendMessageRequest {
+            from_peer: Some("dsh".to_string()),
+            from_session: Some("dsh-1".to_string()),
+            room_id: Some(room_id.to_string()),
+            targets: vec![TargetRoute {
+                peer_id: "antigravity".to_string(),
+                session_strategy: SessionStrategy::Existing {
+                    session_id: conv_id.to_string(),
+                },
+            }],
+            content: "Reply already read via room wait".to_string(),
+            reply_to: Some(initial_q.id.clone()),
+            room_title: Some("Dedupe Room".to_string()),
+            attachments: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let del_id = sent.deliveries[0].id.clone();
+
+    // Wait briefly so queue tick either stages app_hook or holds WaitingIdle
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Initialize MCP as antigravity and consume via `room_id`
+    let mcp_url = format!("http://{addr}/mcp?peer=antigravity");
+    let init_resp = http
+        .post(&mcp_url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "dedupe-test", "version": "0.2.0" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    let mcp_sid = init_resp
+        .headers()
+        .get("mcp-session-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    http.post(&mcp_url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Mcp-Session-Id", &mcp_sid)
+        .json(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
+        .send()
+        .await
+        .unwrap();
+
+    let wait_resp = parse_mcp_json_or_sse(
+        http.post(&mcp_url)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json, text/event-stream")
+            .header("Mcp-Session-Id", &mcp_sid)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "flock_wait_inbox",
+                    "arguments": {
+                        "room_id": room_id,
+                        "after_message_id": initial_q.id,
+                        "session_id": conv_id,
+                        "timeout_secs": 2
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let payload: Value = serde_json::from_str(
+        wait_resp["result"]["content"][0]["text"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(payload["timed_out"], false);
+    assert_eq!(payload["messages"].as_array().unwrap().len(), 1);
+
+    // Pending delivery must now be Delivered, and Antigravity inbox must be drained.
+    let deliveries = state.store.list_deliveries(None, 50).unwrap();
+    let d = deliveries.iter().find(|d| d.id == del_id).unwrap();
+    assert_eq!(d.status, flock_core::DeliveryStatus::Delivered);
+    assert_eq!(
+        state.antigravity_adapter().inbox().pending_count(conv_id).await,
+        0
+    );
+
+    // Subsequent Stop hook must NOT replay the same message again.
+    let stop_resp: Value = http
+        .post(format!("http://{addr}/api/v1/adapters/antigravity/hook"))
+        .json(&json!({
+            "event": "Stop",
+            "payload": {
+                "conversationId": conv_id,
+                "fullyIdle": true,
+                "continuationActive": false
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        stop_resp.get("decision").is_none() || stop_resp["decision"].is_null(),
+        "Stop hook must not replay an already-consumed room message: {stop_resp}"
+    );
+}
+
+#[tokio::test]
+async fn test_mcp_wait_inbox_timeout_includes_status_snapshot() {
+    let (addr, state, _dir) = start_test_hub().await;
+    let http = reqwest::Client::new();
+    let mcp_url = format!("http://{addr}/mcp?peer=antigravity");
+
+    // Seed an active DSH session and send an outbound message from Antigravity session `conv-snap-1`
+    let dsh_sess = SessionRef {
+        peer_id: "dsh".to_string(),
+        session_id: "dsh-busy-snap".to_string(),
+        title: Some("Busy Worker".to_string()),
+        workspace_path: Some("/tmp/ws".to_string()),
+        run_state: RunState::Busy,
+        updated_at: now_unix_secs(),
+        summary: None,
+    };
+    state.store.upsert_session(&dsh_sess).unwrap();
+    let room_id = "room-snap-1";
+    let sent: SendMessageResponse = http
+        .post(format!("http://{addr}/api/v1/messages"))
+        .json(&SendMessageRequest {
+            from_peer: Some("antigravity".to_string()),
+            from_session: Some("conv-snap-1".to_string()),
+            room_id: Some(room_id.to_string()),
+            targets: vec![TargetRoute {
+                peer_id: "dsh".to_string(),
+                session_strategy: SessionStrategy::Existing {
+                    session_id: "dsh-busy-snap".to_string(),
+                },
+            }],
+            content: "Please work on this".to_string(),
+            reply_to: None,
+            room_title: Some("Snapshot Room".to_string()),
+            attachments: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let init_resp = http
+        .post(&mcp_url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "snap-test", "version": "0.2.0" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    let mcp_sid = init_resp
+        .headers()
+        .get("mcp-session-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    http.post(&mcp_url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Mcp-Session-Id", &mcp_sid)
+        .json(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
+        .send()
+        .await
+        .unwrap();
+
+    // 1. Room mode timeout includes `status_snapshot` with busy peer + unresolved delivery
+    let room_wait = parse_mcp_json_or_sse(
+        http.post(&mcp_url)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json, text/event-stream")
+            .header("Mcp-Session-Id", &mcp_sid)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "flock_wait_inbox",
+                    "arguments": {
+                        "room_id": room_id,
+                        "after_message_id": sent.message_id,
+                        "timeout_secs": 1
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let room_payload: Value = serde_json::from_str(
+        room_wait["result"]["content"][0]["text"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(room_payload["timed_out"], true);
+    assert!(room_payload["status_snapshot"]["hint"].as_str().unwrap().contains("busy")
+        || room_payload["status_snapshot"]["hint"].as_str().unwrap().contains("pending"));
+    assert_eq!(
+        room_payload["status_snapshot"]["room_peers"][0]["peer_id"],
+        "dsh"
+    );
+
+    // 2. Session mode timeout includes `status_snapshot` with `recent_peers` and `hint`
+    let sess_wait = parse_mcp_json_or_sse(
+        http.post(&mcp_url)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json, text/event-stream")
+            .header("Mcp-Session-Id", &mcp_sid)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "flock_wait_inbox",
+                    "arguments": {
+                        "session_id": "conv-snap-1",
+                        "timeout_secs": 1
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let sess_payload: Value = serde_json::from_str(
+        sess_wait["result"]["content"][0]["text"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(sess_payload["timed_out"], true);
+    assert_eq!(sess_payload["status_snapshot"]["session_id"], "conv-snap-1");
+    assert_eq!(
+        sess_payload["status_snapshot"]["recent_peers"][0]["peer_id"],
+        "dsh"
+    );
+    assert!(sess_payload["status_snapshot"]["hint"].is_string());
+}

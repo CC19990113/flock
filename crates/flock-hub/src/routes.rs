@@ -195,7 +195,38 @@ pub struct RoomWaitQuery {
     #[serde(default)]
     pub exclude_peer: Option<String>,
     #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
     pub timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GoalWaitQuery {
+    #[serde(default)]
+    pub after_message_id: Option<String>,
+    #[serde(default)]
+    pub exclude_peer: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+fn format_wait_messages_json(messages: &[flock_core::ChatMessage]) -> Vec<Value> {
+    messages
+        .iter()
+        .map(|m| {
+            json!({
+                "room_id": m.room_id,
+                "message_id": m.id,
+                "from_peer": m.from_peer,
+                "from_session": m.from_session,
+                "content": m.content,
+                "reply_to": m.reply_to,
+                "created_at": m.created_at,
+            })
+        })
+        .collect()
 }
 
 pub async fn wait_room_messages(
@@ -231,26 +262,130 @@ pub async fn wait_room_messages(
             timeout_secs,
         )
         .await?;
-    let messages: Vec<Value> = res
-        .messages
-        .iter()
-        .map(|m| {
-            json!({
-                "room_id": m.room_id,
-                "message_id": m.id,
-                "from_peer": m.from_peer,
-                "from_session": m.from_session,
-                "content": m.content,
-                "reply_to": m.reply_to,
-                "created_at": m.created_at,
-            })
-        })
-        .collect();
-    Ok(Json(json!({
+    if !res.messages.is_empty()
+        && let Some(ref peer_id) = exclude
+    {
+        let ids: Vec<String> = res.messages.iter().map(|m| m.id.clone()).collect();
+        crate::inbox::ack_consumed_room_deliveries(
+            &state,
+            peer_id,
+            query.session_id.as_deref(),
+            &id,
+            &ids,
+        )
+        .await;
+    }
+    let messages = format_wait_messages_json(&res.messages);
+    let mut payload = json!({
         "room_id": res.room_id,
         "timed_out": res.timed_out,
         "messages": messages,
-    })))
+    });
+    if res.timed_out {
+        let snapshot =
+            crate::inbox::build_room_wait_snapshot(&state, &id, exclude.as_deref()).await;
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("status_snapshot".to_string(), snapshot);
+        }
+    }
+    Ok(Json(payload))
+}
+
+pub async fn wait_goal_events(
+    Path(id): Path<String>,
+    Query(query): Query<GoalWaitQuery>,
+    State(state): State<Arc<HubState>>,
+) -> ApiResult<Value> {
+    let detail = state
+        .store
+        .get_goal_detail(&id)?
+        .ok_or_else(|| FlockError::NotFound(format!("unknown goal '{id}'")))?;
+    let timeout_secs = query
+        .timeout_secs
+        .unwrap_or(crate::inbox::DEFAULT_PULL_INBOX_WAIT_SECS)
+        .clamp(1, crate::inbox::MAX_WAIT_INBOX_SECS);
+    let exclude = query
+        .exclude_peer
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| {
+            state
+                .store
+                .resolve_peer(raw)
+                .ok()
+                .flatten()
+                .map(|p| p.id)
+                .unwrap_or_else(|| raw.to_string())
+        });
+    let after_opt = query
+        .after_message_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if after_opt.is_none() && detail.goal.status.is_terminal() {
+        let recent = state
+            .store
+            .list_room_messages(&detail.goal.room_id, 5)
+            .unwrap_or_default();
+        return Ok(Json(json!({
+            "goal_id": detail.goal.id,
+            "room_id": detail.goal.room_id,
+            "timed_out": false,
+            "messages": format_wait_messages_json(&recent),
+            "goal": crate::inbox::compact_goal_snapshot(&detail),
+        })));
+    }
+
+    let res = state
+        .hub_inbox
+        .wait_room_messages(
+            &state.store,
+            &detail.goal.room_id,
+            exclude.as_deref(),
+            after_opt,
+            timeout_secs,
+        )
+        .await?;
+    if !res.messages.is_empty()
+        && let Some(ref peer_id) = exclude
+    {
+        let ids: Vec<String> = res.messages.iter().map(|m| m.id.clone()).collect();
+        crate::inbox::ack_consumed_room_deliveries(
+            &state,
+            peer_id,
+            query.session_id.as_deref(),
+            &detail.goal.room_id,
+            &ids,
+        )
+        .await;
+    }
+
+    let latest_detail = state
+        .store
+        .get_goal_detail(&id)?
+        .unwrap_or(detail);
+    let messages = format_wait_messages_json(&res.messages);
+    let mut payload = json!({
+        "goal_id": latest_detail.goal.id,
+        "room_id": latest_detail.goal.room_id,
+        "timed_out": res.timed_out,
+        "messages": messages,
+        "goal": crate::inbox::compact_goal_snapshot(&latest_detail),
+    });
+    if res.timed_out {
+        let snapshot = crate::inbox::build_room_wait_snapshot(
+            &state,
+            &latest_detail.goal.room_id,
+            exclude.as_deref(),
+        )
+        .await;
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("status_snapshot".to_string(), snapshot);
+        }
+    }
+    Ok(Json(payload))
 }
 
 pub async fn post_room_message(

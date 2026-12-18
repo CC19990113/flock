@@ -2124,9 +2124,44 @@ pub async fn emit_goal_attention(
     state.broadcast_ui(WsUiEvent::GoalUpdated(detail.clone()));
     state.broadcast_ui(WsUiEvent::GoalAttention(payload));
 
+    // If an Antigravity origin session is actively blocked on `flock_wait_inbox(session_id=...)`,
+    // push the Goal attention message directly into its inbox so it wakes immediately regardless
+    // of `callback_mode` (even under default `notify`), without interrupting idle non-waiting sessions.
+    let mut woke_active_waiter = false;
+    if detail.goal.origin_peer == "antigravity"
+        && let Some(ref origin_sid) = detail.goal.origin_session
+        && state.antigravity_adapter().inbox().has_waiter(origin_sid).await
+    {
+        let wake_msg = ChatMessage {
+            id: format!("msg-goal-{}", Uuid::new_v4()),
+            room_id: detail.goal.room_id.clone(),
+            from_peer: GOAL_SYSTEM_PEER.to_string(),
+            from_session: None,
+            content: format!(
+                "[flock-goal:{kind}] {} (goal_id={}, status={}, room_id={})\nUse `flock_goal(operation=\"get\", goal_id=\"{}\")` or `flock_goal(operation=\"control\", ...)` to respond.",
+                truncate_utf8_head(message, 1024),
+                detail.goal.id,
+                detail.goal.status,
+                detail.goal.room_id,
+                detail.goal.id
+            ),
+            reply_to: None,
+            hop_count: 0,
+            attachments: Vec::new(),
+            created_at: now_unix_ms(),
+        };
+        state
+            .antigravity_adapter()
+            .inbox()
+            .push_messages(origin_sid, vec![wake_msg])
+            .await;
+        woke_active_waiter = true;
+    }
+
     // Only inject back into origin_session for push_gui origins when callback_mode=inject AND session is Idle.
     // push_cli (cc/codex/grok/codebuddy_cn/zcode) NEVER auto-injects/resumes interactive user sessions.
-    if detail.goal.callback_mode == GoalCallbackMode::Inject
+    if !woke_active_waiter
+        && detail.goal.callback_mode == GoalCallbackMode::Inject
         && detail.goal.origin_peer != "human"
         && let Some(ref origin_sid) = detail.goal.origin_session
         && let Ok(Some(origin_profile)) = state.store.resolve_peer(&detail.goal.origin_peer)

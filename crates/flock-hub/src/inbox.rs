@@ -1,6 +1,11 @@
-use flock_core::{now_unix_ms, ChatMessage, FlockError, Result};
+use crate::state::HubState;
+use flock_core::{
+    now_unix_ms, ChatMessage, DeliveryStatus, FlockError, GoalDetail, GoalTaskStatus, Result,
+    RunState, WsUiEvent,
+};
 use flock_store::FlockStore;
-use std::collections::{HashMap, VecDeque};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, Notify};
@@ -12,8 +17,8 @@ pub const DEFAULT_ANTIGRAVITY_WAIT_SECS: u64 = 300;
 /// kept under typical 60s–120s MCP client RPC timeouts.
 pub const DEFAULT_PULL_INBOX_WAIT_SECS: u64 = 55;
 
-/// Maximum allowed wait duration for `flock_wait_inbox`.
-pub const MAX_WAIT_INBOX_SECS: u64 = 600;
+/// Maximum allowed wait duration for `flock_wait_inbox` (30 minutes).
+pub const MAX_WAIT_INBOX_SECS: u64 = 1800;
 
 /// Response returned when waiting on a room or peer pull-inbox.
 #[derive(Debug, Clone)]
@@ -340,4 +345,393 @@ fn collect_room_messages_after(
         .cloned()
         .collect();
     Ok(filtered)
+}
+
+/// Serializes a compact Goal snapshot suitable for `flock_wait_inbox` wakeups and timeout diagnostics.
+pub fn compact_goal_snapshot(detail: &GoalDetail) -> Value {
+    let mut pending = 0usize;
+    let mut running = 0usize;
+    let mut done = 0usize;
+    let mut failed = 0usize;
+    let mut needs_review = 0usize;
+    let mut needs_input = 0usize;
+    let mut cancelled = 0usize;
+
+    let tasks: Vec<Value> = detail
+        .tasks
+        .iter()
+        .map(|t| {
+            match t.status {
+                GoalTaskStatus::Pending => pending += 1,
+                GoalTaskStatus::Running => running += 1,
+                GoalTaskStatus::Done => done += 1,
+                GoalTaskStatus::Failed => failed += 1,
+                GoalTaskStatus::NeedsReview => needs_review += 1,
+                GoalTaskStatus::NeedsInput => needs_input += 1,
+                GoalTaskStatus::Cancelled => cancelled += 1,
+            }
+            json!({
+                "id": t.id,
+                "key": t.key,
+                "title": t.title,
+                "assignee_peer": t.assignee_peer,
+                "status": t.status,
+                "completion_source": t.completion_source,
+                "summary": t.summary,
+                "question": t.question,
+                "verify_output": t.verify_output,
+                "updated_at": t.updated_at,
+            })
+        })
+        .collect();
+
+    json!({
+        "goal": {
+            "id": detail.goal.id,
+            "title": detail.goal.title,
+            "status": detail.goal.status,
+            "room_id": detail.goal.room_id,
+            "origin_peer": detail.goal.origin_peer,
+            "origin_session": detail.goal.origin_session,
+            "callback_mode": detail.goal.callback_mode,
+            "updated_at": detail.goal.updated_at,
+        },
+        "task_counts": {
+            "total": detail.tasks.len(),
+            "pending": pending,
+            "running": running,
+            "done": done,
+            "failed": failed,
+            "needs_review": needs_review,
+            "needs_input": needs_input,
+            "cancelled": cancelled,
+        },
+        "tasks": tasks,
+    })
+}
+
+/// Marks matching pending deliveries as `Delivered` and removes already-consumed message IDs from
+/// Antigravity's in-memory inbox so a later `Stop` hook will not replay them a second time.
+pub async fn ack_consumed_room_deliveries(
+    state: &Arc<HubState>,
+    peer_id: &str,
+    session_id: Option<&str>,
+    room_id: &str,
+    message_ids: &[String],
+) {
+    let trimmed_peer = peer_id.trim();
+    if trimmed_peer.is_empty() || message_ids.is_empty() {
+        return;
+    }
+    let session_opt = session_id.map(str::trim).filter(|s| !s.is_empty());
+    let id_set: HashSet<&str> = message_ids.iter().map(String::as_str).collect();
+    let mut updated_any = false;
+
+    if let Ok(pending) = state.store.list_pending_deliveries() {
+        let now = now_unix_ms();
+        for d in pending {
+            if d.room_id != room_id || d.target_peer != trimmed_peer {
+                continue;
+            }
+            if !id_set.contains(d.message_id.as_str()) {
+                continue;
+            }
+            if let Some(sid) = session_opt
+                && let Some(ref target_sid) = d.target_session
+                && target_sid != sid
+            {
+                continue;
+            }
+            if let Ok(Some(updated)) = state.store.update_delivery(
+                &d.id,
+                DeliveryStatus::Delivered,
+                session_opt.or(d.target_session.as_deref()),
+                None,
+                Some(None),
+                Some(None),
+                Some(Some(now)),
+            ) {
+                state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated));
+                updated_any = true;
+            }
+        }
+    }
+
+    if trimmed_peer == "antigravity" {
+        state
+            .antigravity_adapter()
+            .inbox()
+            .remove_messages_by_id(session_opt, message_ids)
+            .await;
+    }
+
+    if updated_any {
+        state.broadcast_peer_update(trimmed_peer).await;
+    }
+}
+
+async fn refresh_peer_session_state(
+    state: &Arc<HubState>,
+    peer_id: &str,
+    session_id: Option<&str>,
+) -> RunState {
+    if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(Some(peer)) = state.store.get_peer(peer_id)
+            && let Some(adapter) = state.runtime_adapter(peer.harness_kind)
+            && let Ok(Ok(refreshed)) = tokio::time::timeout(
+                Duration::from_secs(2),
+                adapter.refresh_session_states(&peer, &[sid.to_string()]),
+            )
+            .await
+            && let Some(sess) = refreshed.into_iter().next()
+        {
+            let _ = state.store.upsert_session(&sess);
+            return sess.run_state;
+        }
+        if let Ok(Some(stored)) = state.store.get_session(peer_id, sid) {
+            return stored.run_state;
+        }
+    }
+    if let Ok(sessions) = state.store.list_sessions(Some(peer_id)) {
+        if sessions.iter().any(|s| s.run_state == RunState::Busy) {
+            return RunState::Busy;
+        }
+        if sessions
+            .iter()
+            .any(|s| s.run_state == RunState::WaitingApproval)
+        {
+            return RunState::WaitingApproval;
+        }
+        if sessions.iter().any(|s| s.run_state == RunState::Idle) {
+            return RunState::Idle;
+        }
+    }
+    RunState::Offline
+}
+
+/// Builds a lightweight room diagnostic snapshot returned when a room or goal wait times out.
+pub async fn build_room_wait_snapshot(
+    state: &Arc<HubState>,
+    room_id: &str,
+    caller_peer: Option<&str>,
+) -> Value {
+    let recent_msgs = state
+        .store
+        .list_room_messages(room_id, 30)
+        .unwrap_or_default();
+    let recent_deliveries = state
+        .store
+        .list_deliveries(None, 200)
+        .unwrap_or_default();
+
+    let mut targets: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for m in recent_msgs.iter().rev() {
+        if m.from_peer == "human"
+            || m.from_peer == "flock-goal"
+            || caller_peer.is_some_and(|c| m.from_peer == c)
+        {
+            continue;
+        }
+        targets
+            .entry(m.from_peer.clone())
+            .or_insert_with(|| m.from_session.clone());
+    }
+    for d in &recent_deliveries {
+        if d.room_id != room_id || caller_peer.is_some_and(|c| d.target_peer == c) {
+            continue;
+        }
+        targets
+            .entry(d.target_peer.clone())
+            .and_modify(|existing| {
+                if existing.is_none() {
+                    *existing = d.target_session.clone();
+                }
+            })
+            .or_insert_with(|| d.target_session.clone());
+    }
+
+    let mut peers_json = Vec::new();
+    let mut any_busy = false;
+    for (peer_id, sid) in targets.into_iter().take(8) {
+        let run_state = refresh_peer_session_state(state, &peer_id, sid.as_deref()).await;
+        if matches!(run_state, RunState::Busy | RunState::WaitingApproval) {
+            any_busy = true;
+        }
+        peers_json.push(json!({
+            "peer_id": peer_id,
+            "session_id": sid,
+            "run_state": run_state,
+        }));
+    }
+
+    let mut unresolved_deliveries = Vec::new();
+    let mut any_failed_delivery = false;
+    for d in &recent_deliveries {
+        if d.room_id != room_id || d.status == DeliveryStatus::Delivered || d.status == DeliveryStatus::Cancelled {
+            continue;
+        }
+        if d.status == DeliveryStatus::Failed {
+            any_failed_delivery = true;
+        }
+        unresolved_deliveries.push(json!({
+            "id": d.id,
+            "message_id": d.message_id,
+            "target_peer": d.target_peer,
+            "target_session": d.target_session,
+            "status": d.status,
+            "last_error": d.last_error,
+        }));
+    }
+
+    let goal_detail = state
+        .store
+        .get_goal_by_room(room_id)
+        .ok()
+        .flatten();
+    let goal_snapshot = goal_detail.as_ref().map(compact_goal_snapshot);
+
+    let hint = if let Some(ref g) = goal_detail {
+        if g.goal.status.is_terminal() {
+            format!(
+                "Goal '{}' is already in terminal state '{}'; inspect `goal` or call `flock_goal(operation=\"get\", goal_id=\"{}\")`.",
+                g.goal.id, g.goal.status, g.goal.id
+            )
+        } else if g.tasks.iter().any(|t| {
+            matches!(
+                t.status,
+                GoalTaskStatus::Failed | GoalTaskStatus::NeedsReview | GoalTaskStatus::NeedsInput
+            )
+        }) || g.goal.status == flock_core::GoalStatus::PendingApproval
+        {
+            format!(
+                "Goal '{}' needs attention/approval; call `flock_goal(operation=\"get\", goal_id=\"{}\")` or `flock_goal(operation=\"control\", ...)`.",
+                g.goal.id, g.goal.id
+            )
+        } else if any_busy
+            || g.tasks.iter().any(|t| t.status == GoalTaskStatus::Running)
+        {
+            format!(
+                "Goal '{}' tasks or peer sessions are still busy; call `flock_wait_inbox` again to keep waiting.",
+                g.goal.id
+            )
+        } else {
+            format!(
+                "No new room messages yet for Goal '{}'; inspect `flock_goal(operation=\"get\", goal_id=\"{}\")`.",
+                g.goal.id, g.goal.id
+            )
+        }
+    } else if any_failed_delivery {
+        "One or more room deliveries failed; inspect `unresolved_deliveries` and `flock_room_history`.".to_string()
+    } else if any_busy || !unresolved_deliveries.is_empty() {
+        "Peer session(s) are still busy or delivery is pending; call `flock_wait_inbox` again with the same `room_id` and `after_message_id` to continue waiting.".to_string()
+    } else {
+        "No new messages arrived and tracked peer sessions appear idle; check `flock_room_history` or follow up if a reply is expected.".to_string()
+    };
+
+    json!({
+        "room_id": room_id,
+        "room_peers": peers_json,
+        "unresolved_deliveries": unresolved_deliveries,
+        "goal": goal_snapshot,
+        "hint": hint,
+    })
+}
+
+/// Builds a lightweight diagnostic snapshot for Antigravity session waits when `timed_out=true`.
+pub async fn build_session_wait_snapshot(state: &Arc<HubState>, session_id: &str) -> Value {
+    let now_ms = now_unix_ms();
+    let two_hours_ago = now_ms.saturating_sub(2 * 3600 * 1000);
+
+    let pending_deliveries_count = state
+        .store
+        .list_pending_deliveries()
+        .map(|list| {
+            list.into_iter()
+                .filter(|d| {
+                    d.target_peer == "antigravity"
+                        && d.target_session.as_deref() == Some(session_id)
+                })
+                .count()
+        })
+        .unwrap_or(0);
+
+    let active_goals: Vec<GoalDetail> = state
+        .store
+        .list_goal_details(None)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|d| {
+            !d.goal.status.is_terminal()
+                && (d.goal.origin_session.as_deref() == Some(session_id)
+                    || (d.goal.origin_peer == "antigravity"
+                        && d.goal.origin_session.is_none()
+                        && d.goal.updated_at >= two_hours_ago))
+        })
+        .take(5)
+        .collect();
+
+    let mut recent_targets: BTreeMap<String, Option<String>> = BTreeMap::new();
+    if let Ok(deliveries) = state.store.list_deliveries(None, 200) {
+        for d in deliveries {
+            if d.from_peer != "antigravity" || d.created_at < two_hours_ago {
+                continue;
+            }
+            let Ok(Some(msg)) = state.store.get_message(&d.message_id) else {
+                continue;
+            };
+            if msg.from_session.as_deref() != Some(session_id) {
+                continue;
+            }
+            recent_targets
+                .entry(d.target_peer.clone())
+                .and_modify(|existing| {
+                    if existing.is_none() {
+                        *existing = d.target_session.clone();
+                    }
+                })
+                .or_insert_with(|| d.target_session.clone());
+        }
+    }
+
+    let mut recent_peers = Vec::new();
+    let mut any_busy = false;
+    for (peer_id, sid) in recent_targets.into_iter().take(6) {
+        let run_state = refresh_peer_session_state(state, &peer_id, sid.as_deref()).await;
+        if matches!(run_state, RunState::Busy | RunState::WaitingApproval) {
+            any_busy = true;
+        }
+        recent_peers.push(json!({
+            "peer_id": peer_id,
+            "session_id": sid,
+            "run_state": run_state,
+        }));
+    }
+
+    let any_goal_busy = active_goals.iter().any(|g| {
+        g.tasks
+            .iter()
+            .any(|t| t.status == GoalTaskStatus::Running)
+    });
+    let any_goal_attention = active_goals.iter().any(|g| {
+        g.goal.status == flock_core::GoalStatus::NeedsAttention
+            || g.goal.status == flock_core::GoalStatus::PendingApproval
+    });
+
+    let active_goals_json: Vec<Value> = active_goals.iter().map(compact_goal_snapshot).collect();
+
+    let hint = if any_goal_attention {
+        "An active Goal requires attention/approval; inspect `active_goals` or call `flock_goal(operation=\"get\", ...)`.".to_string()
+    } else if any_busy || any_goal_busy || pending_deliveries_count > 0 {
+        "Peer session(s) or Goal tasks are still busy; re-arm `flock_wait_inbox` (or pass `goal_id` / `room_id` + `after_message_id`) to keep waiting.".to_string()
+    } else {
+        "No pending messages; recent peers appear idle. Check `flock_room_history` or `flock_goal(operation=\"get\")` if expecting an update.".to_string()
+    };
+
+    json!({
+        "session_id": session_id,
+        "pending_deliveries_count": pending_deliveries_count,
+        "active_goals": active_goals_json,
+        "recent_peers": recent_peers,
+        "hint": hint,
+    })
 }

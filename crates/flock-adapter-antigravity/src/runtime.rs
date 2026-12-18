@@ -282,6 +282,27 @@ impl AntigravityInbox {
             .unwrap_or(0)
     }
 
+    /// Removes specific message IDs from the in-memory inbox queue(s) once consumed via
+    /// another channel (e.g. `flock_wait_inbox(room_id=...)`), preventing duplicate delivery on `Stop`.
+    pub async fn remove_messages_by_id(&self, session_id: Option<&str>, message_ids: &[String]) {
+        if message_ids.is_empty() {
+            return;
+        }
+        let mut queues = self.queues.lock().await;
+        match session_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(sid) => {
+                if let Some(q) = queues.get_mut(sid) {
+                    q.retain(|m| !message_ids.iter().any(|id| id == &m.id));
+                }
+            }
+            None => {
+                for q in queues.values_mut() {
+                    q.retain(|m| !message_ids.iter().any(|id| id == &m.id));
+                }
+            }
+        }
+    }
+
     /// Immediately drains and returns all queued messages for `session_id` without waiting.
     /// Used by the synchronous `Stop` lifecycle hook (<200ms budget).
     pub async fn try_drain_nonblocking(&self, session_id: &str) -> Vec<ChatMessage> {

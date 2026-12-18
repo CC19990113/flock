@@ -1674,3 +1674,262 @@ async fn mcp_goal_rejects_unknown_fields_and_returns_compact_report_receipt() {
     assert_eq!(receipt["task"]["completion_source"], "reported");
     assert!(receipt.get("recent_events").is_none(), "report receipt should be compact");
 }
+
+#[tokio::test]
+async fn test_mcp_wait_inbox_goal_id_and_active_waiter_wakeup() {
+    let (state, dir) = make_state();
+    let ws = dir.path().to_string_lossy().to_string();
+    let addr = start_http_hub(Arc::clone(&state)).await;
+    let http = reqwest::Client::new();
+    let mcp_url = format!("http://{addr}/mcp?peer=antigravity");
+
+    // Seed an active Antigravity session so `flock_goal(create)` without `from_session` auto-fills it
+    http.post(format!("http://{addr}/api/v1/adapters/antigravity/hook"))
+        .json(&json!({
+            "event": "SessionStart",
+            "payload": {
+                "conversationId": "conv-agy-goal-wait",
+                "cwd": ws
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    let init_resp = http
+        .post(&mcp_url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "goal-wait-test", "version": "0.2.0" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    let mcp_sid = init_resp
+        .headers()
+        .get("mcp-session-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    http.post(&mcp_url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Mcp-Session-Id", &mcp_sid)
+        .json(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
+        .send()
+        .await
+        .unwrap();
+
+    // 1. Create a 1-task Goal via MCP WITHOUT `from_session` (default callback_mode = notify)
+    let create_resp = parse_mcp_json_or_sse(
+        http.post(&mcp_url)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json, text/event-stream")
+            .header("Mcp-Session-Id", &mcp_sid)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "flock_goal",
+                    "arguments": {
+                        "operation": "create",
+                        "title": "Unified Goal Wait",
+                        "description": "Test goal_id and session_id waiter wakeup",
+                        "workspace_path": ws,
+                        "tasks": [
+                            {
+                                "key": "step1",
+                                "title": "Step 1",
+                                "instruction": "Do work",
+                                "assignee_peer": "claude"
+                            }
+                        ]
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let created: Value = serde_json::from_str(
+        create_resp["result"]["content"][0]["text"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(created["goal"]["origin_session"], "conv-agy-goal-wait");
+    let goal_id = created["goal"]["id"].as_str().unwrap().to_string();
+    let task_id = created["tasks"][0]["id"].as_str().unwrap().to_string();
+    let wait_cursor = created["wait_cursor"].as_str().unwrap().to_string();
+
+    // 2. Claim task so worker can report
+    let _ = state.store.claim_next_ready_tasks(now_unix_ms(), 2).unwrap();
+
+    // 3. Start TWO concurrent waiters:
+    //    (a) `flock_wait_inbox(goal_id=..., after_message_id=wait_cursor)`
+    //    (b) `flock_wait_inbox(session_id="conv-agy-goal-wait")` (default callback_mode=notify!)
+    let goal_wait_task = {
+        let http = http.clone();
+        let url = mcp_url.clone();
+        let sid = mcp_sid.clone();
+        let gid = goal_id.clone();
+        let cur = wait_cursor.clone();
+        tokio::spawn(async move {
+            let r = http
+                .post(&url)
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json, text/event-stream")
+                .header("Mcp-Session-Id", &sid)
+                .json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "flock_wait_inbox",
+                        "arguments": {
+                            "goal_id": gid,
+                            "after_message_id": cur,
+                            "timeout_secs": 5
+                        }
+                    }
+                }))
+                .send()
+                .await
+                .unwrap();
+            parse_mcp_json_or_sse(r).await
+        })
+    };
+
+    let sess_wait_task = {
+        let http = http.clone();
+        let url = mcp_url.clone();
+        let sid = mcp_sid.clone();
+        tokio::spawn(async move {
+            let r = http
+                .post(&url)
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json, text/event-stream")
+                .header("Mcp-Session-Id", &sid)
+                .json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "flock_wait_inbox",
+                        "arguments": {
+                            "session_id": "conv-agy-goal-wait",
+                            "timeout_secs": 5
+                        }
+                    }
+                }))
+                .send()
+                .await
+                .unwrap();
+            parse_mcp_json_or_sse(r).await
+        })
+    };
+
+    for _ in 0..40 {
+        if state
+            .antigravity_adapter()
+            .inbox()
+            .has_waiter("conv-agy-goal-wait")
+            .await
+            && state.hub_inbox().has_room_waiter(created["goal"]["room_id"].as_str().unwrap())
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    // 4. Worker reports completion -> BOTH `goal_id` waiter and `session_id` waiter must wake immediately!
+    handle_task_report(
+        &state,
+        &CallerIdentity::Peer("claude".into()),
+        &task_id,
+        GoalTaskReportRequest {
+            status: GoalTaskStatus::Done,
+            summary: Some("All done!".to_string()),
+            question: None,
+            session_id: None,
+            from_peer: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let goal_wait_res = goal_wait_task.await.unwrap();
+    let goal_payload: Value = serde_json::from_str(
+        goal_wait_res["result"]["content"][0]["text"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(goal_payload["goal_id"], goal_id);
+    assert_eq!(goal_payload["timed_out"], false);
+    assert_eq!(goal_payload["goal"]["goal"]["status"], "completed");
+    assert!(!goal_payload["messages"].as_array().unwrap().is_empty());
+
+    let sess_wait_res = sess_wait_task.await.unwrap();
+    let sess_payload: Value = serde_json::from_str(
+        sess_wait_res["result"]["content"][0]["text"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(sess_payload["session_id"], "conv-agy-goal-wait");
+    assert_eq!(sess_payload["timed_out"], false);
+    let sess_msgs = sess_payload["messages"].as_array().unwrap();
+    assert_eq!(sess_msgs.len(), 1);
+    assert!(sess_msgs[0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("[flock-goal:completed]"));
+
+    // 5. Fast-return on already-terminal Goal via both MCP and REST `GET /api/v1/goals/{id}/wait`
+    let fast_goal_wait = parse_mcp_json_or_sse(
+        http.post(&mcp_url)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json, text/event-stream")
+            .header("Mcp-Session-Id", &mcp_sid)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "flock_wait_inbox",
+                    "arguments": {
+                        "goal_id": goal_id,
+                        "timeout_secs": 5
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let fast_payload: Value = serde_json::from_str(
+        fast_goal_wait["result"]["content"][0]["text"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(fast_payload["timed_out"], false);
+    assert_eq!(fast_payload["goal"]["goal"]["status"], "completed");
+
+    let rest_goal_wait: Value = http
+        .get(format!("http://{addr}/api/v1/goals/{goal_id}/wait?timeout_secs=5"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rest_goal_wait["goal_id"], goal_id);
+    assert_eq!(rest_goal_wait["timed_out"], false);
+    assert_eq!(rest_goal_wait["goal"]["goal"]["status"], "completed");
+}
