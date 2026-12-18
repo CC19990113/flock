@@ -724,6 +724,10 @@ export interface Messages {
     daemonNewestFirst: string;
     daemonOldestFirst: string;
     daemonTruncatedNote: string;
+    daemonLevelAll: string;
+    daemonCollapseDupes: string;
+    daemonCopyLine: string;
+    daemonRepeatTooltip: string;
   };
 }
 
@@ -1688,6 +1692,10 @@ const EN_MESSAGES: Messages = {
     daemonNewestFirst: "Newest first",
     daemonOldestFirst: "Oldest first",
     daemonTruncatedNote: "Showing tail 2 MiB",
+    daemonLevelAll: "All",
+    daemonCollapseDupes: "Collapse repeats",
+    daemonCopyLine: "Copy line",
+    daemonRepeatTooltip: "Repeated {count} times ({from} – {to})",
   },
 };
 
@@ -2645,6 +2653,10 @@ const ZH_MESSAGES: Messages = {
     daemonNewestFirst: "最新在前",
     daemonOldestFirst: "正序",
     daemonTruncatedNote: "已截取尾部 2 MiB",
+    daemonLevelAll: "全部",
+    daemonCollapseDupes: "折叠重复",
+    daemonCopyLine: "复制该行",
+    daemonRepeatTooltip: "连续重复 {count} 次（{from} – {to}）",
   },
 };
 

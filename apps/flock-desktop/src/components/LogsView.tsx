@@ -3,6 +3,7 @@ import {
   ArrowDownUp,
   Check,
   Copy,
+  Layers,
   RefreshCw,
   Search,
   Terminal,
@@ -26,9 +27,36 @@ interface LogsViewProps {
 
 type LogsSubTab = "commands" | "daemon";
 type CommandFilterKind = "all" | "cli" | "mcp" | "hook" | "worker" | "ok" | "failed";
+type DaemonLevel = "INFO" | "WARN" | "ERROR" | "DEBUG" | "RAW";
+type DaemonLevelFilter = "ALL" | "INFO" | "WARN" | "ERROR";
+
+interface ParsedDaemonField {
+  key: string;
+  value: string;
+}
+
+interface ParsedDaemonLine {
+  raw: string;
+  tsMs: number | null;
+  tsLabel: string;
+  level: DaemonLevel;
+  message: string;
+  fields: ParsedDaemonField[];
+  signature: string;
+}
+
+interface GroupedDaemonLine {
+  entry: ParsedDaemonLine;
+  count: number;
+  firstTs: string;
+  lastTs: string;
+  rawLines: string[];
+}
 
 const ISO_TS_PREFIX_RE =
-  /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))(.*)$/;
+  /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))\s+(.*)$/;
+const LEVEL_PREFIX_RE = /^(ERROR|WARN|INFO|DEBUG|TRACE)\s+(.*)$/;
+const KV_PAIR_RE = /([A-Za-z_][A-Za-z0-9_.-]*)=("(?:\\.|[^"])*"|\S+)/g;
 
 function formatLogTime(tsMs: number): string {
   if (!tsMs) return "—";
@@ -53,12 +81,80 @@ function formatFullDateTime(tsMs: number, locale: string): string {
   });
 }
 
-function formatDaemonLineParts(line: string): { ts: string | null; rest: string } {
-  const m = ISO_TS_PREFIX_RE.exec(line);
-  if (!m) return { ts: null, rest: line };
-  const ms = Date.parse(m[1]);
-  if (Number.isNaN(ms)) return { ts: null, rest: line };
-  return { ts: formatLogTime(ms), rest: m[2] };
+function parseDaemonLogLine(raw: string): ParsedDaemonLine {
+  let rest = raw.trimEnd();
+  let tsMs: number | null = null;
+  let tsLabel = "—";
+
+  const tsMatch = ISO_TS_PREFIX_RE.exec(rest);
+  if (tsMatch) {
+    const parsed = Date.parse(tsMatch[1]);
+    if (!Number.isNaN(parsed)) {
+      tsMs = parsed;
+      tsLabel = formatLogTime(parsed);
+    } else {
+      tsLabel = tsMatch[1];
+    }
+    rest = tsMatch[2].trimStart();
+  }
+
+  let level: DaemonLevel = "RAW";
+  const lvlMatch = LEVEL_PREFIX_RE.exec(rest);
+  if (lvlMatch) {
+    const token = lvlMatch[1];
+    level = token === "TRACE" ? "DEBUG" : (token as DaemonLevel);
+    rest = lvlMatch[2].trimStart();
+  } else if (/\bERROR\b/.test(rest)) {
+    level = "ERROR";
+  } else if (/\bWARN\b/.test(rest)) {
+    level = "WARN";
+  }
+
+  const fields: ParsedDaemonField[] = [];
+  let message = rest;
+  const firstKv = /(?:\s|^)([A-Za-z_][A-Za-z0-9_.-]*)=/.exec(rest);
+  if (firstKv) {
+    const kvStart = firstKv.index + (rest[firstKv.index] === " " ? 1 : 0);
+    message = rest.slice(0, kvStart).trim();
+    const kvStr = rest.slice(kvStart);
+    KV_PAIR_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = KV_PAIR_RE.exec(kvStr)) !== null) {
+      const key = m[1];
+      if (key === "error") {
+        // Capture free-text error message through end of line cleanly.
+        const valStart = m.index + key.length + 1;
+        const val = kvStr.slice(valStart).trim();
+        fields.push({ key, value: stripOuterQuotes(val) });
+        break;
+      }
+      fields.push({ key, value: stripOuterQuotes(m[2]) });
+    }
+    if (!message && fields.length > 0) {
+      message = rest;
+    }
+  }
+
+  const sig = `${level}\u0000${message}\u0000${fields
+    .map((f) => `${f.key}=${f.value}`)
+    .join("\u0001")}`;
+
+  return {
+    raw,
+    tsMs,
+    tsLabel,
+    level,
+    message,
+    fields,
+    signature: sig,
+  };
+}
+
+function stripOuterQuotes(v: string): string {
+  if (v.length >= 2 && v.startsWith('"') && v.endsWith('"')) {
+    return v.slice(1, -1);
+  }
+  return v;
 }
 
 function previewLine(entry: CommandLogEntry): string {
@@ -68,14 +164,16 @@ function previewLine(entry: CommandLogEntry): string {
   return firstLine.length > 140 ? `${firstLine.slice(0, 140)}…` : firstLine;
 }
 
-function daemonLineClass(line: string): string {
-  if (/\bERROR\b/.test(line)) return "daemon-line error";
-  if (/\bWARN\b/.test(line)) return "daemon-line warn";
-  return "daemon-line";
-}
-
 function isMcpSource(source: string): boolean {
   return source === "mcp" || source.startsWith("mcp:");
+}
+
+function sourcePillClass(source: string): string {
+  if (isMcpSource(source)) return "source-mcp";
+  if (source === "cli" || source === "daemon") return "source-cli";
+  if (source.startsWith("worker:")) return "source-worker";
+  if (source === "hook") return "source-hook";
+  return "";
 }
 
 function matchesCommandFilter(
@@ -157,7 +255,9 @@ export const LogsView: React.FC<LogsViewProps> = ({
   const [daemonLines, setDaemonLines] = useState<number>(200);
   const [daemonQuery, setDaemonQuery] = useState("");
   const [debouncedDaemonQuery, setDebouncedDaemonQuery] = useState("");
+  const [daemonLevelFilter, setDaemonLevelFilter] = useState<DaemonLevelFilter>("ALL");
   const [daemonNewestFirst, setDaemonNewestFirst] = useState(true);
+  const [collapseRepeats, setCollapseRepeats] = useState(true);
   const [loadingDaemon, setLoadingDaemon] = useState(false);
 
   const cmdReqSeqRef = useRef(0);
@@ -213,7 +313,6 @@ export const LogsView: React.FC<LogsViewProps> = ({
               entries: merged,
             };
           }
-          // Preserve any newer live WS entries arrived while this snapshot was in flight.
           if (prev && prev.entries.length > 0 && res.entries.length > 0) {
             const snapshotHeadSeq = res.entries[0].seq;
             const newerLive = prev.entries.filter(
@@ -339,10 +438,59 @@ export const LogsView: React.FC<LogsViewProps> = ({
     [selectedEntry]
   );
 
-  const displayedDaemonLines = useMemo(() => {
-    const raw = daemonData?.lines ?? [];
-    return daemonNewestFirst ? [...raw].reverse() : raw;
-  }, [daemonData, daemonNewestFirst]);
+  const parsedDaemonLines = useMemo(
+    () => (daemonData?.lines ?? []).map(parseDaemonLogLine),
+    [daemonData]
+  );
+
+  const daemonLevelCounts = useMemo(() => {
+    const counts = { ALL: parsedDaemonLines.length, INFO: 0, WARN: 0, ERROR: 0 };
+    for (const item of parsedDaemonLines) {
+      if (item.level === "INFO") counts.INFO += 1;
+      else if (item.level === "WARN") counts.WARN += 1;
+      else if (item.level === "ERROR") counts.ERROR += 1;
+    }
+    return counts;
+  }, [parsedDaemonLines]);
+
+  const groupedDaemonRows = useMemo<GroupedDaemonLine[]>(() => {
+    const ordered = daemonNewestFirst
+      ? [...parsedDaemonLines].reverse()
+      : parsedDaemonLines;
+    const levelFiltered =
+      daemonLevelFilter === "ALL"
+        ? ordered
+        : ordered.filter((item) => item.level === daemonLevelFilter);
+
+    if (!collapseRepeats) {
+      return levelFiltered.map((entry) => ({
+        entry,
+        count: 1,
+        firstTs: entry.tsLabel,
+        lastTs: entry.tsLabel,
+        rawLines: [entry.raw],
+      }));
+    }
+
+    const groups: GroupedDaemonLine[] = [];
+    for (const item of levelFiltered) {
+      const prev = groups[groups.length - 1];
+      if (prev && prev.entry.signature === item.signature) {
+        prev.count += 1;
+        prev.lastTs = item.tsLabel;
+        prev.rawLines.push(item.raw);
+      } else {
+        groups.push({
+          entry: item,
+          count: 1,
+          firstTs: item.tsLabel,
+          lastTs: item.tsLabel,
+          rawLines: [item.raw],
+        });
+      }
+    }
+    return groups;
+  }, [parsedDaemonLines, daemonNewestFirst, daemonLevelFilter, collapseRepeats]);
 
   useEffect(() => {
     const el = daemonViewerRef.current;
@@ -535,7 +683,7 @@ export const LogsView: React.FC<LogsViewProps> = ({
                           <span className={`pill ${entry.ok ? "green" : "red"}`}>
                             {entry.ok ? `OK ${entry.exit_code}` : `ERR ${entry.exit_code}`}
                           </span>
-                          <span className={`pill ${mcp ? "mcp-source" : ""}`}>
+                          <span className={`pill ${sourcePillClass(entry.source)}`}>
                             {entry.source}
                           </span>
                           <span className="mono logs-row-time">
@@ -680,6 +828,27 @@ export const LogsView: React.FC<LogsViewProps> = ({
               />
             </div>
 
+            <div className="daemon-level-pills">
+              {(
+                [
+                  ["ALL", t.logs.daemonLevelAll, daemonLevelCounts.ALL],
+                  ["INFO", "INFO", daemonLevelCounts.INFO],
+                  ["WARN", "WARN", daemonLevelCounts.WARN],
+                  ["ERROR", "ERROR", daemonLevelCounts.ERROR],
+                ] as Array<[DaemonLevelFilter, string, number]>
+              ).map(([lvl, label, cnt]) => (
+                <button
+                  key={lvl}
+                  type="button"
+                  className={`filter-pill ${daemonLevelFilter === lvl ? "active" : ""}`}
+                  onClick={() => setDaemonLevelFilter(lvl)}
+                >
+                  {label}
+                  {cnt > 0 ? ` ${cnt}` : ""}
+                </button>
+              ))}
+            </div>
+
             <div className="logs-filter-pills">
               {[200, 500, 1000].map((n) => (
                 <button
@@ -694,6 +863,15 @@ export const LogsView: React.FC<LogsViewProps> = ({
             </div>
 
             <div className="logs-toolbar-actions">
+              <button
+                type="button"
+                className={`btn ghost sm ${collapseRepeats ? "active" : ""}`}
+                aria-pressed={collapseRepeats}
+                onClick={() => setCollapseRepeats((v) => !v)}
+              >
+                <Layers size={13} />
+                {t.logs.daemonCollapseDupes}
+              </button>
               <button
                 type="button"
                 className="btn ghost sm"
@@ -716,9 +894,12 @@ export const LogsView: React.FC<LogsViewProps> = ({
               <button
                 type="button"
                 className="btn ghost sm"
-                disabled={!daemonData || daemonData.lines.length === 0}
+                disabled={groupedDaemonRows.length === 0}
                 onClick={() =>
-                  void handleCopy("daemon", displayedDaemonLines.join("\n"))
+                  void handleCopy(
+                    "daemon",
+                    groupedDaemonRows.flatMap((g) => g.rawLines).join("\n")
+                  )
                 }
               >
                 {copiedKey === "daemon" ? <Check size={12} /> : <Copy size={12} />}
@@ -748,16 +929,59 @@ export const LogsView: React.FC<LogsViewProps> = ({
             </div>
           )}
 
-          <div ref={daemonViewerRef} className="daemon-log-viewer mono">
-            {displayedDaemonLines.length === 0 ? (
+          <div ref={daemonViewerRef} className="daemon-log-viewer">
+            {groupedDaemonRows.length === 0 ? (
               <div className="logs-empty muted">{t.logs.emptyDaemon}</div>
             ) : (
-              displayedDaemonLines.map((line, idx) => {
-                const { ts, rest } = formatDaemonLineParts(line);
+              groupedDaemonRows.map((group, idx) => {
+                const { entry, count, firstTs, lastTs, rawLines } = group;
+                const levelClass = `level-${entry.level.toLowerCase()}`;
+                const badgeClass = entry.level.toLowerCase();
+                const copyId = `dline-${idx}`;
                 return (
-                  <div key={idx} className={daemonLineClass(line)}>
-                    {ts && <span className="logs-daemon-line-ts">{ts}</span>}
-                    {rest}
+                  <div key={`${idx}-${entry.tsLabel}`} className={`daemon-row ${levelClass}`}>
+                    <span className="daemon-row-ts mono">{entry.tsLabel}</span>
+                    <span className={`daemon-level-badge ${badgeClass}`}>
+                      {entry.level}
+                    </span>
+                    <div className="daemon-row-body">
+                      <span className="daemon-row-msg">{entry.message}</span>
+                      {entry.fields.length > 0 && (
+                        <div className="daemon-kv-list mono">
+                          {entry.fields.map((f, fIdx) => (
+                            <span
+                              key={`${f.key}-${fIdx}`}
+                              className={`daemon-kv ${f.key === "error" ? "is-error" : ""}`}
+                            >
+                              <span className="daemon-kv-key">{f.key}=</span>
+                              <span className="daemon-kv-val">{f.value}</span>
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                    <div className="daemon-row-right">
+                      {count > 1 && (
+                        <span
+                          className="daemon-repeat-badge"
+                          title={fmt(t.logs.daemonRepeatTooltip, {
+                            count,
+                            from: daemonNewestFirst ? lastTs : firstTs,
+                            to: daemonNewestFirst ? firstTs : lastTs,
+                          })}
+                        >
+                          ×{count}
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        className={`daemon-row-copy ${copiedKey === copyId ? "copied" : ""}`}
+                        title={t.logs.daemonCopyLine}
+                        onClick={() => void handleCopy(copyId, rawLines.join("\n"))}
+                      >
+                        {copiedKey === copyId ? <Check size={12} /> : <Copy size={12} />}
+                      </button>
+                    </div>
                   </div>
                 );
               })
