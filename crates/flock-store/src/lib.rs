@@ -375,6 +375,7 @@ impl FlockStore {
                 remote_peer_id TEXT NOT NULL,
                 local_room_id TEXT NOT NULL,
                 worker_session_id TEXT,
+                awaiting_input INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL
             );
 
@@ -397,6 +398,12 @@ impl FlockStore {
         Self::ensure_column_exists(&conn, "goal_tasks", "workspace_path", "TEXT")?;
         Self::ensure_column_exists(&conn, "federation_inbound_tasks", "workspace_path", "TEXT")?;
         Self::ensure_column_exists(&conn, "federation_inbound_tasks", "verify_cmd", "TEXT")?;
+        Self::ensure_column_exists(
+            &conn,
+            "federation_inbound_tasks",
+            "awaiting_input",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_goals_parent ON goals (parent_goal_id);
              CREATE INDEX IF NOT EXISTS idx_goals_root ON goals (root_goal_id);",

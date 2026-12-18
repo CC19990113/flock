@@ -3494,6 +3494,7 @@ async fn handle_inbound_goal_dispatch(
         worker_session_id: None,
         workspace_path: Some(canonical_ws_str.clone()),
         verify_cmd: req.verify_cmd.clone(),
+        awaiting_input: false,
         created_at: now_unix_ms(),
     };
     state.store.upsert_federation_inbound_task(&inbound_task)?;
@@ -3518,6 +3519,12 @@ async fn handle_inbound_goal_dispatch(
         cwd: Some(canonical_ws_str),
     };
     let session_key = format!("__new__:{}:{}", room.id, req.task_id);
+
+    let _ = state
+        .store
+        .set_federation_inbound_task_awaiting_input(&inbound_task.task_id, false);
+    let mut inbound_task = inbound_task;
+    inbound_task.awaiting_input = false;
 
     spawn_inbound_goal_worker(
         Arc::clone(state),
@@ -3590,6 +3597,12 @@ async fn handle_inbound_goal_answer(
             format!("__new__:{}:{}", inbound_task.local_room_id, req.task_id),
         )
     };
+
+    let _ = state
+        .store
+        .set_federation_inbound_task_awaiting_input(&inbound_task.task_id, false);
+    let mut inbound_task = inbound_task;
+    inbound_task.awaiting_input = false;
 
     spawn_inbound_goal_worker(
         Arc::clone(state),
@@ -3725,6 +3738,7 @@ fn spawn_inbound_goal_worker(
                 if channel == "cli"
                     && let Ok(Some(still_active)) =
                         state.store.get_federation_inbound_task(&inbound.task_id)
+                    && !still_active.awaiting_input
                 {
                     let trailing = state
                         .store
@@ -3869,7 +3883,11 @@ pub async fn forward_inbound_goal_report(
         )
         .await?;
 
-    if effective_status != GoalTaskStatus::NeedsInput {
+    if effective_status == GoalTaskStatus::NeedsInput {
+        let _ = state
+            .store
+            .set_federation_inbound_task_awaiting_input(&inbound.task_id, true);
+    } else {
         let _ = state
             .store
             .delete_federation_inbound_task(&inbound.task_id);
@@ -3982,7 +4000,12 @@ pub async fn forward_inbound_goal_turn_finished(
     session_id: Option<&str>,
     content: &str,
 ) {
-    finalize_inbound_goal_turn(state, inbound, session_id, content).await;
+    if let Ok(Some(latest)) = state.store.get_federation_inbound_task(&inbound.task_id) {
+        if latest.awaiting_input {
+            return;
+        }
+        finalize_inbound_goal_turn(state, &latest, session_id, content).await;
+    }
 }
 
 // ============================================================================

@@ -415,6 +415,8 @@ pub struct FederationInboundTask {
     pub workspace_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verify_cmd: Option<String>,
+    #[serde(default)]
+    pub awaiting_input: bool,
     pub created_at: i64,
 }
 

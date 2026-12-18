@@ -584,8 +584,8 @@ impl FlockStore {
             "INSERT INTO federation_inbound_tasks (
                 task_id, origin_node_id, origin_goal_id, origin_room_id,
                 origin_callback_url, origin_callback_token, remote_peer_id,
-                local_room_id, worker_session_id, workspace_path, verify_cmd, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                local_room_id, worker_session_id, workspace_path, verify_cmd, awaiting_input, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(task_id) DO UPDATE SET
                 origin_node_id = excluded.origin_node_id,
                 origin_goal_id = excluded.origin_goal_id,
@@ -596,7 +596,8 @@ impl FlockStore {
                 local_room_id = excluded.local_room_id,
                 worker_session_id = COALESCE(excluded.worker_session_id, federation_inbound_tasks.worker_session_id),
                 workspace_path = COALESCE(excluded.workspace_path, federation_inbound_tasks.workspace_path),
-                verify_cmd = COALESCE(excluded.verify_cmd, federation_inbound_tasks.verify_cmd)",
+                verify_cmd = COALESCE(excluded.verify_cmd, federation_inbound_tasks.verify_cmd),
+                awaiting_input = excluded.awaiting_input",
             params![
                 task.task_id,
                 task.origin_node_id,
@@ -609,6 +610,7 @@ impl FlockStore {
                 task.worker_session_id,
                 task.workspace_path,
                 task.verify_cmd,
+                i64::from(task.awaiting_input),
                 task.created_at,
             ],
         )
@@ -624,7 +626,7 @@ impl FlockStore {
         conn.query_row(
             "SELECT task_id, origin_node_id, origin_goal_id, origin_room_id,
                     origin_callback_url, origin_callback_token, remote_peer_id,
-                    local_room_id, worker_session_id, workspace_path, verify_cmd, created_at
+                    local_room_id, worker_session_id, workspace_path, verify_cmd, awaiting_input, created_at
              FROM federation_inbound_tasks
              WHERE task_id = ?1",
             params![task_id],
@@ -641,7 +643,8 @@ impl FlockStore {
                     worker_session_id: row.get(8)?,
                     workspace_path: row.get(9)?,
                     verify_cmd: row.get(10)?,
-                    created_at: row.get(11)?,
+                    awaiting_input: row.get::<_, i64>(11)? != 0,
+                    created_at: row.get(12)?,
                 })
             },
         )
@@ -657,7 +660,7 @@ impl FlockStore {
         conn.query_row(
             "SELECT task_id, origin_node_id, origin_goal_id, origin_room_id,
                     origin_callback_url, origin_callback_token, remote_peer_id,
-                    local_room_id, worker_session_id, workspace_path, verify_cmd, created_at
+                    local_room_id, worker_session_id, workspace_path, verify_cmd, awaiting_input, created_at
              FROM federation_inbound_tasks
              WHERE local_room_id = ?1
              ORDER BY created_at DESC
@@ -676,7 +679,8 @@ impl FlockStore {
                     worker_session_id: row.get(8)?,
                     workspace_path: row.get(9)?,
                     verify_cmd: row.get(10)?,
-                    created_at: row.get(11)?,
+                    awaiting_input: row.get::<_, i64>(11)? != 0,
+                    created_at: row.get(12)?,
                 })
             },
         )
@@ -704,7 +708,8 @@ impl FlockStore {
                 worker_session_id: row.get(8)?,
                 workspace_path: row.get(9)?,
                 verify_cmd: row.get(10)?,
-                created_at: row.get(11)?,
+                awaiting_input: row.get::<_, i64>(11)? != 0,
+                created_at: row.get(12)?,
             })
         };
         if let Some(rid) = local_room_id.map(str::trim).filter(|s| !s.is_empty()) {
@@ -712,7 +717,7 @@ impl FlockStore {
                 .query_row(
                     "SELECT task_id, origin_node_id, origin_goal_id, origin_room_id,
                             origin_callback_url, origin_callback_token, remote_peer_id,
-                            local_room_id, worker_session_id, workspace_path, verify_cmd, created_at
+                            local_room_id, worker_session_id, workspace_path, verify_cmd, awaiting_input, created_at
                      FROM federation_inbound_tasks
                      WHERE remote_peer_id = ?1 AND local_room_id = ?2
                      ORDER BY created_at DESC LIMIT 1",
@@ -728,7 +733,7 @@ impl FlockStore {
         conn.query_row(
             "SELECT task_id, origin_node_id, origin_goal_id, origin_room_id,
                     origin_callback_url, origin_callback_token, remote_peer_id,
-                    local_room_id, worker_session_id, workspace_path, verify_cmd, created_at
+                    local_room_id, worker_session_id, workspace_path, verify_cmd, awaiting_input, created_at
              FROM federation_inbound_tasks
              WHERE remote_peer_id = ?1 AND worker_session_id = ?2
              ORDER BY created_at DESC LIMIT 1",
@@ -748,6 +753,20 @@ impl FlockStore {
         conn.execute(
             "UPDATE federation_inbound_tasks SET worker_session_id = ?2 WHERE task_id = ?1",
             params![task_id, worker_session_id],
+        )
+        .map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn set_federation_inbound_task_awaiting_input(
+        &self,
+        task_id: &str,
+        awaiting_input: bool,
+    ) -> Result<()> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "UPDATE federation_inbound_tasks SET awaiting_input = ?2 WHERE task_id = ?1",
+            params![task_id, i64::from(awaiting_input)],
         )
         .map_err(|e| FlockError::Storage(e.to_string()))?;
         Ok(())
@@ -894,17 +913,32 @@ mod tests {
             worker_session_id: None,
             workspace_path: Some("C:\\repo".to_string()),
             verify_cmd: None,
+            awaiting_input: false,
             created_at: now,
         };
         store.upsert_federation_inbound_task(&inbound).unwrap();
         store
             .update_federation_inbound_task_session("gtask-1", "sess-win-1")
             .unwrap();
+        store
+            .set_federation_inbound_task_awaiting_input("gtask-1", true)
+            .unwrap();
         let found = store
             .find_federation_inbound_task_by_worker_session("claude", "sess-win-1", None)
             .unwrap()
             .unwrap();
         assert_eq!(found.workspace_path.as_deref(), Some("C:\\repo"));
+        assert!(found.awaiting_input);
+        store
+            .set_federation_inbound_task_awaiting_input("gtask-1", false)
+            .unwrap();
+        assert!(
+            !store
+                .get_federation_inbound_task("gtask-1")
+                .unwrap()
+                .unwrap()
+                .awaiting_input
+        );
 
         // Cascade cleanup on delete_room and delete_remote_hub
         let room = store.ensure_room(Some("room-link-1"), Some("Room Link 1")).unwrap();

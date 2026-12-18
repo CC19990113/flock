@@ -2695,3 +2695,358 @@ async fn listener_hot_rebind_toggles_between_loopback_and_lan_and_reports_pinned
     );
     srv3.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn federated_cli_needs_input_answer_preserves_inbound_task() {
+    use flock_core::{
+        AdapterCapabilities, AdapterDispatchOutcome, AdapterDispatchRequest,
+        AdapterRoutingContext, HarnessKind, HarnessRuntimeAdapter, PeerProfile, SessionFilter,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct MockCliGoalAdapter {
+        base_url: String,
+        peer_token: String,
+        dispatches: Arc<StdMutex<Vec<AdapterDispatchRequest>>>,
+        turn_count: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl HarnessRuntimeAdapter for MockCliGoalAdapter {
+        fn kind(&self) -> HarnessKind {
+            HarnessKind::Claude
+        }
+        fn capabilities(&self) -> AdapterCapabilities {
+            AdapterCapabilities {
+                supports_cli: true,
+                ..Default::default()
+            }
+        }
+        async fn is_online(&self, _peer: &PeerProfile) -> bool {
+            true
+        }
+        async fn list_sessions(
+            &self,
+            _peer: &PeerProfile,
+            _filter: &SessionFilter,
+        ) -> flock_core::Result<Vec<SessionRef>> {
+            Ok(vec![])
+        }
+        async fn resolve_auto_session(
+            &self,
+            _peer: &PeerProfile,
+            _ctx: &AdapterRoutingContext,
+        ) -> flock_core::Result<Option<String>> {
+            Ok(None)
+        }
+        async fn refresh_session_states(
+            &self,
+            _peer: &PeerProfile,
+            _session_ids: &[String],
+        ) -> flock_core::Result<Vec<SessionRef>> {
+            Ok(vec![])
+        }
+        async fn is_session_idle(&self, _peer: &PeerProfile, _session_key: &str) -> flock_core::Result<bool> {
+            Ok(true)
+        }
+        async fn dispatch(
+            &self,
+            req: AdapterDispatchRequest,
+        ) -> flock_core::Result<AdapterDispatchOutcome> {
+            let turn = self.turn_count.fetch_add(1, Ordering::SeqCst) + 1;
+            self.dispatches.lock().unwrap().push(req.clone());
+
+            let http = reqwest::Client::new();
+            let task_id = req
+                .session_key
+                .rsplit(':')
+                .next()
+                .filter(|s| !s.is_empty() && req.session_key.starts_with("__new__:"))
+                .map(str::to_string);
+
+            let resolved_task_id = if let Some(tid) = task_id {
+                tid
+            } else {
+                // Turn 2 (`Existing` session): read task_id from inbound prompt marker or store lookup via report header
+                req.messages
+                    .iter()
+                    .find_map(|m| {
+                        m.content
+                            .split("gtask-")
+                            .nth(1)
+                            .and_then(|s| s.split(|c: char| !c.is_ascii_alphanumeric() && c != '-').next())
+                            .map(|id| format!("gtask-{id}"))
+                    })
+                    .unwrap_or_else(|| "gtask-missing".to_string())
+            };
+
+            if turn == 1 {
+                let resp = http
+                    .post(format!(
+                        "{}/api/v1/goals/tasks/{}/report",
+                        self.base_url, resolved_task_id
+                    ))
+                    .bearer_auth(&self.peer_token)
+                    .json(&GoalTaskReportRequest {
+                        status: GoalTaskStatus::NeedsInput,
+                        from_peer: Some("claude".into()),
+                        session_id: Some("claude-cli-sess-1".into()),
+                        summary: None,
+                        question: Some("Confirm CLI option?".into()),
+                    })
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status().as_u16(), 200);
+            } else {
+                let resp = http
+                    .post(format!(
+                        "{}/api/v1/goals/tasks/{}/report",
+                        self.base_url, resolved_task_id
+                    ))
+                    .bearer_auth(&self.peer_token)
+                    .json(&GoalTaskReportRequest {
+                        status: GoalTaskStatus::Done,
+                        from_peer: Some("claude".into()),
+                        session_id: Some("claude-cli-sess-1".into()),
+                        summary: Some("CLI resumed and finished".into()),
+                        question: None,
+                    })
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status().as_u16(), 200);
+            }
+
+            Ok(AdapterDispatchOutcome {
+                actual_session_id: "claude-cli-sess-1".to_string(),
+                channel: "cli".to_string(),
+                delivered: true,
+                defer_reason: None,
+                direct_reply: Some(if turn == 1 {
+                    "Asked question".to_string()
+                } else {
+                    "CLI resumed and finished".to_string()
+                }),
+            })
+        }
+    }
+
+    let node_mac = start_federated_node("mac-cli-goal", None).await;
+    let win_dir = tempfile::tempdir().unwrap();
+    let win_store = FlockStore::open(win_dir.path()).unwrap();
+    let win_peer_token = "peer-token-win-cli-goal".to_string();
+    let win_admin_token = "admin-token-win-cli-goal".to_string();
+    let mut win_state = HubState::with_tokens(
+        win_store,
+        Some(win_peer_token.clone()),
+        Some(win_admin_token.clone()),
+    );
+    let win_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let win_addr = win_listener.local_addr().unwrap();
+    let win_base_url = format!("http://127.0.0.1:{}", win_addr.port());
+
+    let dispatches = Arc::new(StdMutex::new(Vec::new()));
+    let turn_count = Arc::new(AtomicUsize::new(0));
+    Arc::get_mut(&mut win_state)
+        .expect("win_state should be uniquely owned before serve")
+        .runtime_adapters
+        .insert(
+            HarnessKind::Claude,
+            Arc::new(MockCliGoalAdapter {
+                base_url: win_base_url.clone(),
+                peer_token: win_peer_token.clone(),
+                dispatches: Arc::clone(&dispatches),
+                turn_count: Arc::clone(&turn_count),
+            }),
+        );
+
+    let win_state_bg = Arc::clone(&win_state);
+    let win_srv = tokio::spawn(async move {
+        let _ = serve(win_listener, win_state_bg).await;
+    });
+    let _ = wait_until(Duration::from_secs(2), || async {
+        !win_state.federation.lan_urls().is_empty()
+    })
+    .await;
+
+    let http = reqwest::Client::new();
+    enable_federation(
+        &http,
+        &node_mac,
+        FederationListenMode::LoopbackOnly,
+        false,
+        Some(&node_mac.base_url),
+        vec![],
+        false,
+        false,
+    )
+    .await;
+    http.put(format!("{win_base_url}/api/v1/federation/config"))
+        .bearer_auth(&win_admin_token)
+        .json(&json!({
+            "enabled": true,
+            "listen_mode": "loopback_only",
+            "allow_any_proxy_host": false,
+            "public_url": win_base_url,
+            "allowed_hosts": [],
+            "udp_discovery_enabled": false,
+            "allow_remote_verify_cmd": false
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    let tok_res: Value = http
+        .post(format!("{win_base_url}/api/v1/federation/tokens"))
+        .bearer_auth(&win_admin_token)
+        .json(&json!({ "label": "mac-cli" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let win_token = tok_res["token"].as_str().unwrap().to_string();
+
+    http.post(format!("{}/api/v1/federation/hubs", node_mac.base_url))
+        .bearer_auth(&node_mac.admin_token)
+        .json(&json!({
+            "display_name": "WinCliGoal",
+            "url": win_base_url,
+            "auth_token": win_token,
+            "peer_prefix": "win",
+            "auto_sync_peers": true
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    let synced = wait_until(Duration::from_secs(5), || async {
+        let peers: Vec<Value> = http
+            .get(format!("{}/api/v1/peers", node_mac.base_url))
+            .bearer_auth(&node_mac.admin_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        peers.iter().any(|p| p["id"] == "win:claude" && p["online"] == true)
+    })
+    .await;
+    assert!(synced);
+
+    let mac_ws = node_mac._dir.path().to_string_lossy().to_string();
+    let win_ws_dir = win_dir.path().join("cli_repo");
+    std::fs::create_dir_all(&win_ws_dir).unwrap();
+    let win_ws = win_ws_dir.to_string_lossy().to_string();
+
+    let goal_res: Value = http
+        .post(format!("{}/api/v1/goals", node_mac.base_url))
+        .bearer_auth(&node_mac.admin_token)
+        .json(&CreateGoalRequest {
+            title: "CLI needs_input goal".into(),
+            description: "Ensure CLI worker turn exit does not delete needs_input inbound task"
+                .into(),
+            acceptance: None,
+            workspace_path: mac_ws,
+            from_peer: Some("human".into()),
+            from_session: None,
+            callback_mode: Default::default(),
+            lease_timeout_secs: Some(300),
+            parent_goal_id: None,
+            parent_task_id: None,
+            tasks: vec![GoalTaskInput {
+                key: "cli_ask".into(),
+                title: "Ask and resume".into(),
+                instruction: "Ask once via needs_input then complete after answer".into(),
+                assignee_peer: "win:claude".into(),
+                blocked_by: vec![],
+                workspace_path: Some(win_ws),
+                lock_key: None,
+                verify_cmd: None,
+            }],
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let goal_id = goal_res["goal"]["id"].as_str().unwrap().to_string();
+    let task_id = goal_res["tasks"][0]["id"].as_str().unwrap().to_string();
+
+    let mac_sees_needs_input = wait_until(Duration::from_secs(5), || async {
+        let g: Value = http
+            .get(format!("{}/api/v1/goals/{}", node_mac.base_url, goal_id))
+            .bearer_auth(&node_mac.admin_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        g["tasks"][0]["status"] == "needs_input"
+            && g["tasks"][0]["question"] == "Confirm CLI option?"
+    })
+    .await;
+    assert!(
+        mac_sees_needs_input,
+        "Mac Goal should remain in needs_input after CLI turn 1 exits"
+    );
+
+    // Give spawn_inbound_goal_worker a moment to finish handling CLI exit and confirm inbound task still exists.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let inbound_preserved = win_state
+        .store
+        .get_federation_inbound_task(&task_id)
+        .unwrap();
+    assert!(
+        inbound_preserved.as_ref().is_some_and(|t| t.awaiting_input),
+        "Win inbound task must survive CLI turn exit with awaiting_input=true"
+    );
+
+    // Answering from origin must succeed (no 404 unknown inbound goal task) and resume on CLI turn 2.
+    let ans_resp = http
+        .post(format!(
+            "{}/api/v1/goals/{}/control",
+            node_mac.base_url, goal_id
+        ))
+        .bearer_auth(&node_mac.admin_token)
+        .json(&GoalControlRequest {
+            action: "answer".into(),
+            task_id: Some(task_id.clone()),
+            text: Some(format!("Approved for {task_id}")),
+            from_peer: Some("human".into()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ans_resp.status().as_u16(), 200);
+
+    let done_on_mac = wait_until(Duration::from_secs(5), || async {
+        let g: Value = http
+            .get(format!("{}/api/v1/goals/{}", node_mac.base_url, goal_id))
+            .bearer_auth(&node_mac.admin_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        g["goal"]["status"] == "completed" && g["tasks"][0]["status"] == "done"
+    })
+    .await;
+    assert!(done_on_mac, "Mac Goal should finish done after CLI resume");
+    assert_eq!(dispatches.lock().unwrap().len(), 2);
+    assert!(
+        win_state
+            .store
+            .get_federation_inbound_task(&task_id)
+            .unwrap()
+            .is_none(),
+        "Win inbound task should be cleaned up once done"
+    );
+    win_srv.abort();
+}
