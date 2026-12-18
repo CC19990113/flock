@@ -372,6 +372,46 @@ pub struct PauseChangedPayload {
     pub paused: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandLogEntry {
+    #[serde(default)]
+    pub seq: i64,
+    pub id: String,
+    pub timestamp_ms: i64,
+    pub command: String,
+    pub argv: Vec<String>,
+    pub command_line: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    pub source: String,
+    pub pid: u32,
+    pub exit_code: i32,
+    pub ok: bool,
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub output: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandLogsResponse {
+    pub db_path: String,
+    pub db_bytes: u64,
+    pub total_count: usize,
+    pub retention_days: u32,
+    pub max_cli_entries: usize,
+    pub max_hook_entries: usize,
+    pub entries: Vec<CommandLogEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonLogsResponse {
+    pub log_path: String,
+    pub lines: Vec<String>,
+    pub total_lines: usize,
+}
+
 /// WebSocket protocol for `/ws/ui`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
@@ -391,6 +431,7 @@ pub enum WsUiEvent {
     GoalUpdated(GoalDetail),
     GoalAttention(GoalAttentionPayload),
     GoalDeleted(GoalDeletedPayload),
+    CommandLogged(CommandLogEntry),
 }
 
 #[cfg(test)]

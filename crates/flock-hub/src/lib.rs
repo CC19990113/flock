@@ -328,6 +328,11 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             "/api/v1/goals/{id}",
             axum::routing::delete(routes::delete_goal),
         )
+        .route(
+            "/api/v1/logs/commands",
+            get(routes::list_command_logs).delete(routes::clear_command_logs),
+        )
+        .route("/api/v1/logs/daemon", get(routes::get_daemon_logs))
         .route("/ws/ui", get(ws::ws_ui_handler))
         .route_layer(middleware::from_fn(auth::require_admin_middleware))
         .with_state(Arc::clone(&state));
@@ -418,6 +423,68 @@ pub async fn serve(listener: TcpListener, state: Arc<HubState>) -> std::io::Resu
     }
     spawn_queue_worker(Arc::clone(&state));
     goal::spawn_goal_worker(Arc::clone(&state));
+    spawn_command_log_watcher(Arc::clone(&state));
     let router = build_router(state);
     axum::serve(listener, router).await
+}
+
+pub fn spawn_command_log_watcher(state: Arc<HubState>) {
+    tokio::spawn(async move {
+        let mut last_seq = tokio::task::spawn_blocking(|| -> i64 {
+            let Ok(store) = flock_store::CommandLogStore::open_default() else {
+                return 0;
+            };
+            let _ = store.prune();
+            store.max_seq().unwrap_or(0)
+        })
+        .await
+        .unwrap_or(0);
+        let mut last_prune = std::time::Instant::now();
+        let mut interval = tokio::time::interval(std::time::Duration::from_millis(800));
+        loop {
+            interval.tick().await;
+            let should_prune = last_prune.elapsed() >= std::time::Duration::from_secs(600);
+            let has_subscribers = state.ui_tx.receiver_count() > 0;
+            if !should_prune && !has_subscribers {
+                continue;
+            }
+            if should_prune {
+                last_prune = std::time::Instant::now();
+            }
+
+            let cur_seq = last_seq;
+            let res = tokio::task::spawn_blocking(move || {
+                let Ok(store) = flock_store::CommandLogStore::open_default() else {
+                    return (cur_seq, Vec::new());
+                };
+                if should_prune {
+                    let _ = store.prune();
+                }
+                if !has_subscribers {
+                    return (cur_seq, Vec::new());
+                }
+                let max_seq = store.max_seq().unwrap_or(0);
+                if max_seq < cur_seq {
+                    // Database was cleared/reset; fetch any rows written since reset.
+                    let entries = store.list_after_seq(0, 100).unwrap_or_default();
+                    let next_seq = entries.last().map(|e| e.seq).unwrap_or(max_seq);
+                    return (next_seq, entries);
+                }
+                if max_seq > cur_seq {
+                    let entries = store.list_after_seq(cur_seq, 100).unwrap_or_default();
+                    let next_seq = entries.last().map(|e| e.seq).unwrap_or(cur_seq);
+                    return (next_seq, entries);
+                }
+                (cur_seq, Vec::new())
+            })
+            .await;
+
+            if let Ok((next_seq, entries)) = res {
+                last_seq = next_seq;
+                for entry in entries {
+                    state.broadcast_ui(WsUiEvent::CommandLogged(entry));
+                }
+            }
+        }
+    });
 }

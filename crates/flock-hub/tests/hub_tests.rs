@@ -6317,3 +6317,66 @@ async fn hub_wires_qoder_and_kimi_across_installer_sessiongraph_assets_and_runti
     assert!(state.asset_paths.provider_for("kimi").is_some());
     assert!(state.asset_paths.canonical_skill_dir("kimi").is_some());
 }
+
+#[tokio::test]
+async fn command_and_daemon_log_endpoints_require_admin_and_return_data() {
+    let store = FlockStore::open_in_memory().unwrap();
+    let state = HubState::with_tokens(
+        store,
+        Some("peer-token-123".to_string()),
+        Some("admin-token-456".to_string()),
+    );
+    let app = flock_hub::build_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    // 1. Peer token must be rejected with 403 Forbidden on all log endpoints.
+    for (method, path) in [
+        (reqwest::Method::GET, "/api/v1/logs/commands"),
+        (reqwest::Method::DELETE, "/api/v1/logs/commands"),
+        (reqwest::Method::GET, "/api/v1/logs/daemon"),
+    ] {
+        let resp = client
+            .request(method.clone(), format!("{base}{path}"))
+            .bearer_auth("peer-token-123")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::FORBIDDEN,
+            "peer token must get 403 on {method} {path}"
+        );
+    }
+
+    // 2. Admin token succeeds on GET /api/v1/logs/commands & GET /api/v1/logs/daemon.
+    let cmd_resp = client
+        .get(format!("{base}/api/v1/logs/commands?limit=5"))
+        .bearer_auth("admin-token-456")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cmd_resp.status(), reqwest::StatusCode::OK);
+    let cmd_json: serde_json::Value = cmd_resp.json().await.unwrap();
+    assert_eq!(cmd_json["retention_days"], 3);
+    assert_eq!(cmd_json["max_cli_entries"], 2000);
+    assert_eq!(cmd_json["max_hook_entries"], 300);
+
+    let daemon_resp = client
+        .get(format!("{base}/api/v1/logs/daemon?lines=10"))
+        .bearer_auth("admin-token-456")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(daemon_resp.status(), reqwest::StatusCode::OK);
+    let daemon_json: serde_json::Value = daemon_resp.json().await.unwrap();
+    assert!(daemon_json["lines"].is_array());
+
+    server.abort();
+}

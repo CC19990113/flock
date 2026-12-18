@@ -1366,6 +1366,14 @@ pub fn logs_dir() -> PathBuf {
     flock_home().join("logs")
 }
 
+pub fn command_log_db_path() -> PathBuf {
+    logs_dir().join("logs.db")
+}
+
+pub fn daemon_log_path() -> PathBuf {
+    logs_dir().join("flockd.log")
+}
+
 pub fn sessiongraph_db_path() -> PathBuf {
     flock_home().join("sessiongraph.db")
 }
@@ -1476,6 +1484,8 @@ mod tests {
         let home = flock_home();
         assert_eq!(auth_token_path(), home.join("auth.token"));
         assert_eq!(logs_dir(), home.join("logs"));
+        assert_eq!(command_log_db_path(), home.join("logs").join("logs.db"));
+        assert_eq!(daemon_log_path(), home.join("logs").join("flockd.log"));
         assert_eq!(sessiongraph_db_path(), home.join("sessiongraph.db"));
         assert_eq!(sessiongraph_config_path(), home.join("sessiongraph.json"));
         assert_eq!(

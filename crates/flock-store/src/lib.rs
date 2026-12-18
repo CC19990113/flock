@@ -1,4 +1,7 @@
+pub mod command_log;
 mod goals;
+
+pub use command_log::*;
 
 use flock_core::{
     default_peers, normalize_peer_alias, now_unix_ms, now_unix_secs, validate_peer_aliases,

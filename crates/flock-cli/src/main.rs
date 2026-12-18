@@ -14,21 +14,61 @@ use flock_adapter_qoder::QoderInstallerAdapter;
 use flock_adapter_zcode::ZCodeInstallerAdapter;
 use flock_core::{
     flock_addr, flock_base_url, flock_home, launchd_plist_path, load_or_create_admin_token,
-    load_or_create_auth_token, lock_path, logs_dir, pid_path, read_admin_token, read_auth_token,
-    GoalControlRequest, GoalDetail, GoalTaskReportRequest,
-    GoalTaskStatus, HarnessTarget, SendMessageRequest, SessionStrategy, TargetRoute,
+    load_or_create_auth_token, lock_path, logs_dir, now_unix_ms, pid_path, read_admin_token,
+    read_auth_token, redact_secrets, truncate_utf8_bytes, CommandLogEntry, GoalControlRequest,
+    GoalDetail, GoalTaskReportRequest, GoalTaskStatus, HarnessTarget, SendMessageRequest,
+    SessionStrategy, TargetRoute, COMMAND_LOG_MAX_OUTPUT_BYTES,
 };
 use flock_installer::{InstallerAdapterRegistry, InstallerPaths};
-use flock_store::FlockStore;
+use flock_store::{CommandLogStore, FlockStore};
 use serde_json::{json, Value};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tracing_subscriber::fmt::writer::MakeWriterExt;
+use uuid::Uuid;
+
+static CLI_OUT_CAPTURE: OnceLock<Mutex<String>> = OnceLock::new();
+
+fn record_cli_stdout(line: &str) {
+    let lock = CLI_OUT_CAPTURE.get_or_init(|| Mutex::new(String::new()));
+    if let Ok(mut buf) = lock.lock() {
+        if buf.len() > COMMAND_LOG_MAX_OUTPUT_BYTES * 2 {
+            return;
+        }
+        if !buf.is_empty() {
+            buf.push('\n');
+        }
+        buf.push_str(line);
+    }
+}
+
+fn take_cli_stdout() -> String {
+    let Some(lock) = CLI_OUT_CAPTURE.get() else {
+        return String::new();
+    };
+    let raw = lock
+        .lock()
+        .map(|mut buf| std::mem::take(&mut *buf))
+        .unwrap_or_default();
+    truncate_utf8_bytes(&redact_secrets(&raw), COMMAND_LOG_MAX_OUTPUT_BYTES)
+}
+
+macro_rules! println {
+    () => {{
+        ::std::println!();
+        record_cli_stdout("");
+    }};
+    ($($arg:tt)*) => {{
+        let __line = format!($($arg)*);
+        ::std::println!("{__line}");
+        record_cli_stdout(&__line);
+    }};
+}
 
 const LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
 const LOG_MAX_BACKUPS: usize = 3;
@@ -887,8 +927,138 @@ async fn run_agy_hook_fail_open(base_url: &str, event: Option<&str>, raw_stdin: 
     serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string())
 }
 
+fn detect_cli_source(is_hook: bool, is_daemon: bool) -> String {
+    if is_hook {
+        return "hook".to_string();
+    }
+    if is_daemon {
+        return "daemon".to_string();
+    }
+    if let Some(peer) = cli_worker_peer() {
+        return format!("worker:{peer}");
+    }
+    if let Ok(caller) = std::env::var("FLOCK_CALLER") {
+        let trimmed = caller.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    "cli".to_string()
+}
+
+fn command_label(cmd: &Commands) -> String {
+    match cmd {
+        Commands::Daemon { .. } => "daemon".to_string(),
+        Commands::Service { action } => match action {
+            ServiceAction::Install => "service install".to_string(),
+            ServiceAction::Uninstall => "service uninstall".to_string(),
+            ServiceAction::Restart => "service restart".to_string(),
+            ServiceAction::Status => "service status".to_string(),
+            ServiceAction::Logs { .. } => "service logs".to_string(),
+        },
+        Commands::Status => "status".to_string(),
+        Commands::Detect => "detect".to_string(),
+        Commands::Apply { .. } => "apply".to_string(),
+        Commands::Rollback { .. } => "rollback".to_string(),
+        Commands::Doctor => "doctor".to_string(),
+        Commands::Peers => "peers".to_string(),
+        Commands::Rooms { action } => match action {
+            Some(RoomsAction::History { .. }) => "rooms history".to_string(),
+            _ => "rooms list".to_string(),
+        },
+        Commands::Search(_) => "search".to_string(),
+        Commands::Sessiongraph(args) => format!("sessiongraph {}", args.op),
+        Commands::Send(_) => "send".to_string(),
+        Commands::Pause => "pause".to_string(),
+        Commands::Resume => "resume".to_string(),
+        Commands::Agy { action } => match action {
+            AgyAction::RegisterEnv { .. } => "agy register-env".to_string(),
+            AgyAction::Hook { event } => format!(
+                "agy hook {}",
+                event.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("unknown")
+            ),
+        },
+        Commands::WaitInbox { .. } => "wait-inbox".to_string(),
+        Commands::Mcp { action } => match action {
+            McpAction::List => "mcp list".to_string(),
+            McpAction::Scan => "mcp scan".to_string(),
+            McpAction::Adopt { .. } => "mcp adopt".to_string(),
+            McpAction::Rollback { .. } => "mcp rollback".to_string(),
+            McpAction::Toggle { .. } => "mcp toggle".to_string(),
+            McpAction::Refresh { .. } => "mcp refresh".to_string(),
+            McpAction::Call { .. } => "mcp call".to_string(),
+            McpAction::Sources => "mcp sources".to_string(),
+            McpAction::AddSource { .. } => "mcp add-source".to_string(),
+            McpAction::RemoveSource { .. } => "mcp remove-source".to_string(),
+        },
+        Commands::Skill { action } => match action {
+            SkillAction::List => "skill list".to_string(),
+            SkillAction::Scan => "skill scan".to_string(),
+            SkillAction::Adopt { .. } => "skill adopt".to_string(),
+            SkillAction::Rollback { .. } => "skill rollback".to_string(),
+            SkillAction::Toggle { .. } => "skill toggle".to_string(),
+            SkillAction::Import { .. } => "skill import".to_string(),
+            SkillAction::Sources => "skill sources".to_string(),
+            SkillAction::AddSource { .. } => "skill add-source".to_string(),
+            SkillAction::RemoveSource { .. } => "skill remove-source".to_string(),
+        },
+        Commands::Goal { action } => match action {
+            GoalAction::List { .. } => "goal list".to_string(),
+            GoalAction::Get { .. } => "goal get".to_string(),
+            GoalAction::Approve { .. } => "goal approve".to_string(),
+            GoalAction::Answer { .. } => "goal answer".to_string(),
+            GoalAction::Retry { .. } => "goal retry".to_string(),
+            GoalAction::Renew { .. } => "goal renew".to_string(),
+            GoalAction::Report { .. } => "goal report".to_string(),
+            GoalAction::Pause { .. } => "goal pause".to_string(),
+            GoalAction::Resume { .. } => "goal resume".to_string(),
+            GoalAction::Cancel { .. } => "goal cancel".to_string(),
+            GoalAction::Delete { .. } => "goal delete".to_string(),
+        },
+    }
+}
+
+fn format_command_line(raw_args: &[String]) -> String {
+    let mut parts = Vec::with_capacity(raw_args.len() + 1);
+    parts.push("flock".to_string());
+    for arg in raw_args {
+        if arg.is_empty()
+            || arg.chars().any(|c| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '$' | '`' | '&' | '|' | ';')
+            })
+        {
+            parts.push(format!("{arg:?}"));
+        } else {
+            parts.push(arg.clone());
+        }
+    }
+    redact_secrets(&parts.join(" "))
+}
+
+fn record_command_log_best_effort(
+    store_path: Option<&Path>,
+    entry: CommandLogEntry,
+    busy_timeout_ms: u64,
+) {
+    let store_res = match store_path {
+        Some(p) => CommandLogStore::open_at(p.to_path_buf()),
+        None => CommandLogStore::open_default(),
+    };
+    if let Ok(store) = store_res {
+        let _ = store.append(&entry, busy_timeout_ms);
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let started = Instant::now();
+    let timestamp_ms = now_unix_ms();
+    let cwd = std::env::current_dir()
+        .ok()
+        .map(|p| p.display().to_string());
+    let pid = std::process::id();
+
     let cli = Cli::parse();
     let base_url = cli
         .url
@@ -898,25 +1068,109 @@ async fn main() -> Result<()> {
 
     // Strictly fail-open fast path for Antigravity lifecycle hooks: never pollute stdout or exit non-zero.
     if let Commands::Agy {
-        action: AgyAction::Hook { event },
+        action: AgyAction::Hook { ref event },
     } = cli.command
     {
         let mut raw_stdin = String::new();
         let _ = std::io::stdin().read_to_string(&mut raw_stdin);
         let out = run_agy_hook_fail_open(&base_url, event.as_deref(), &raw_stdin).await;
-        println!("{out}");
+        ::std::println!("{out}");
+        let entry = CommandLogEntry {
+            seq: 0,
+            id: format!("cmd-{}", Uuid::new_v4()),
+            timestamp_ms,
+            command: command_label(&cli.command),
+            argv: raw_args.iter().map(|a| redact_secrets(a)).collect(),
+            command_line: format_command_line(&raw_args),
+            cwd,
+            source: detect_cli_source(true, false),
+            pid,
+            exit_code: 0,
+            ok: true,
+            duration_ms: started.elapsed().as_millis() as u64,
+            output: truncate_utf8_bytes(&redact_secrets(&out), 4096),
+            error: None,
+        };
+        record_command_log_best_effort(None, entry, 150);
         return Ok(());
     }
 
-    init_logging(matches!(cli.command, Commands::Daemon { .. }));
-    let client = build_http_client()?;
+    let is_daemon = matches!(cli.command, Commands::Daemon { .. });
+    init_logging(is_daemon);
 
-    match cli.command {
-        Commands::Daemon { addr } => run_daemon(addr).await,
-        Commands::Service { action } => run_service(action, &client, &base_url, cli.json).await,
+    if let Commands::Daemon { addr } = cli.command {
+        let entry = CommandLogEntry {
+            seq: 0,
+            id: format!("cmd-{}", Uuid::new_v4()),
+            timestamp_ms,
+            command: "daemon".to_string(),
+            argv: raw_args.iter().map(|a| redact_secrets(a)).collect(),
+            command_line: format_command_line(&raw_args),
+            cwd,
+            source: detect_cli_source(false, true),
+            pid,
+            exit_code: 0,
+            ok: true,
+            duration_ms: started.elapsed().as_millis() as u64,
+            output: format!("Starting flockd (addr={})", addr.as_deref().unwrap_or("default")),
+            error: None,
+        };
+        record_command_log_best_effort(None, entry, 500);
+        return run_daemon(addr).await;
+    }
+
+    let cmd_label = command_label(&cli.command);
+    let source = detect_cli_source(false, false);
+    let result = match build_http_client() {
+        Ok(client) => execute_command(cli.command, cli.json, &client, &base_url).await,
+        Err(err) => Err(err),
+    };
+
+    let output = take_cli_stdout();
+    let (exit_code, ok, error) = match &result {
+        Ok(()) => (0, true, None),
+        Err(err) => (
+            1,
+            false,
+            Some(truncate_utf8_bytes(
+                &redact_secrets(&format!("{err:#}")),
+                COMMAND_LOG_MAX_OUTPUT_BYTES,
+            )),
+        ),
+    };
+    let entry = CommandLogEntry {
+        seq: 0,
+        id: format!("cmd-{}", Uuid::new_v4()),
+        timestamp_ms,
+        command: cmd_label,
+        argv: raw_args.iter().map(|a| redact_secrets(a)).collect(),
+        command_line: format_command_line(&raw_args),
+        cwd,
+        source,
+        pid,
+        exit_code,
+        ok,
+        duration_ms: started.elapsed().as_millis() as u64,
+        output,
+        error,
+    };
+    record_command_log_best_effort(None, entry, 500);
+
+    result
+}
+
+async fn execute_command(
+    command: Commands,
+    json_out: bool,
+    client: &reqwest::Client,
+    base_url: &str,
+) -> Result<()> {
+    match command {
+        Commands::Daemon { .. } => unreachable!("handled in main"),
+        Commands::Service { action } => run_service(action, client, base_url, json_out).await,
         Commands::Status => {
-            let v: Value = get_json(&client, &format!("{base_url}/api/v1/status")).await?;
-            print_output(&v, cli.json, |val| {
+            let v: Value = get_json(client, &format!("{base_url}/api/v1/status")).await?;
+            print_output(&v, json_out, |val| {
                 println!(
                     "paused: {} | uptime: {}s | peers_online: {} | queued_deliveries: {}",
                     val["paused"],
@@ -942,7 +1196,7 @@ async fn main() -> Result<()> {
         Commands::Detect => {
             let detections = build_installer_registry().detect_all(&InstallerPaths::from_env())?;
             let v = serde_json::to_value(&detections)?;
-            print_output(&v, cli.json, |_| {
+            print_output(&v, json_out, |_| {
                 for d in &detections {
                     let running_label = match (d.running_gui, d.running_cli) {
                         (true, true) => "app+cli",
@@ -965,7 +1219,7 @@ async fn main() -> Result<()> {
                 dry_run,
             )?;
             let v = serde_json::to_value(&res)?;
-            print_output(&v, cli.json, |_| {
+            print_output(&v, json_out, |_| {
                 println!(
                     "apply target={} dry_run={} changed={} needs_restart={}",
                     res.target, res.dry_run, res.changed, res.needs_restart
@@ -987,7 +1241,7 @@ async fn main() -> Result<()> {
                 dry_run,
             )?;
             let v = serde_json::to_value(&res)?;
-            print_output(&v, cli.json, |_| {
+            print_output(&v, json_out, |_| {
                 println!(
                     "rollback target={} dry_run={} changed={} needs_restart={}",
                     res.target, res.dry_run, res.changed, res.needs_restart
@@ -1011,7 +1265,7 @@ async fn main() -> Result<()> {
                 "daemon_reachable": daemon_ok,
                 "checks": report.checks,
             });
-            print_output(&v, cli.json, |_| {
+            print_output(&v, json_out, |_| {
                 println!("daemon_reachable: {daemon_ok}");
                 for c in &report.checks {
                     let badge = if c.ok { "OK  " } else { "FAIL" };
@@ -1021,8 +1275,8 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Commands::Peers => {
-            let v: Value = get_json(&client, &format!("{base_url}/api/v1/peers")).await?;
-            print_output(&v, cli.json, |val| {
+            let v: Value = get_json(client, &format!("{base_url}/api/v1/peers")).await?;
+            print_output(&v, json_out, |val| {
                 if let Some(arr) = val.as_array() {
                     for p in arr {
                         println!(
@@ -1040,8 +1294,8 @@ async fn main() -> Result<()> {
         }
         Commands::Rooms { action } => match action.unwrap_or(RoomsAction::List) {
             RoomsAction::List => {
-                let v: Value = get_json(&client, &format!("{base_url}/api/v1/rooms")).await?;
-                print_output(&v, cli.json, |val| {
+                let v: Value = get_json(client, &format!("{base_url}/api/v1/rooms")).await?;
+                print_output(&v, json_out, |val| {
                     if let Some(arr) = val.as_array() {
                         for r in arr {
                             let archived = if r["archived"].as_bool().unwrap_or(false) {
@@ -1062,11 +1316,11 @@ async fn main() -> Result<()> {
             }
             RoomsAction::History { room_id, limit } => {
                 let v: Value = get_json(
-                    &client,
+                    client,
                     &format!("{base_url}/api/v1/rooms/{room_id}/messages?limit={limit}"),
                 )
                 .await?;
-                print_output(&v, cli.json, |val| {
+                print_output(&v, json_out, |val| {
                     println!(
                         "Room: {} ({})",
                         val["room"]["title"].as_str().unwrap_or(""),
@@ -1095,8 +1349,8 @@ async fn main() -> Result<()> {
             if let Some(ref rid) = args.room {
                 url.push_str(&format!("&room_id={}", urlencoding_simple(rid)));
             }
-            let v: Value = get_json(&client, &url).await?;
-            print_output(&v, cli.json, |val| {
+            let v: Value = get_json(client, &url).await?;
+            print_output(&v, json_out, |val| {
                 if let Some(arr) = val.as_array() {
                     if arr.is_empty() {
                         println!("No matching messages.");
@@ -1129,9 +1383,9 @@ async fn main() -> Result<()> {
                 "force": args.force,
             });
             let v: Value =
-                post_json(&client, &format!("{base_url}/api/v1/sessiongraph/query"), &payload)
+                post_json(client, &format!("{base_url}/api/v1/sessiongraph/query"), &payload)
                     .await?;
-            print_output(&v, cli.json, |val| {
+            print_output(&v, json_out, |val| {
                 if let Some(hits) = val.get("hits").and_then(|h| h.as_array()) {
                     println!("hits: {} (total: {})", hits.len(), val["total"]);
                     for h in hits {
@@ -1187,8 +1441,8 @@ async fn main() -> Result<()> {
                 reply_to: args.reply_to,
                 attachments: None,
             };
-            let v: Value = post_json(&client, &format!("{base_url}/api/v1/messages"), &req).await?;
-            print_output(&v, cli.json, |val| {
+            let v: Value = post_json(client, &format!("{base_url}/api/v1/messages"), &req).await?;
+            print_output(&v, json_out, |val| {
                 println!(
                     "sent message_id={} room_id={} deliveries={}",
                     val["message_id"].as_str().unwrap_or(""),
@@ -1200,15 +1454,15 @@ async fn main() -> Result<()> {
         }
         Commands::Pause => {
             let v: Value =
-                post_json(&client, &format!("{base_url}/api/v1/control/pause"), &json!({})).await?;
-            print_output(&v, cli.json, |_| println!("Flock global pause ACTIVATED"));
+                post_json(client, &format!("{base_url}/api/v1/control/pause"), &json!({})).await?;
+            print_output(&v, json_out, |_| println!("Flock global pause ACTIVATED"));
             Ok(())
         }
         Commands::Resume => {
             let v: Value =
-                post_json(&client, &format!("{base_url}/api/v1/control/resume"), &json!({}))
+                post_json(client, &format!("{base_url}/api/v1/control/resume"), &json!({}))
                     .await?;
-            print_output(&v, cli.json, |_| println!("Flock global pause RESUMED"));
+            print_output(&v, json_out, |_| println!("Flock global pause RESUMED"));
             Ok(())
         }
         Commands::Agy { action } => match action {
@@ -1225,12 +1479,12 @@ async fn main() -> Result<()> {
                     project_id,
                 };
                 let v: Value = post_json(
-                    &client,
+                    client,
                     &format!("{base_url}/api/v1/adapters/antigravity/register-env"),
                     &req,
                 )
                 .await?;
-                print_output(&v, cli.json, |val| {
+                print_output(&v, json_out, |val| {
                     println!(
                         "registered Antigravity env in flockd memory for conversation {}",
                         val["conversation_id"].as_str().unwrap_or("")
@@ -1267,8 +1521,8 @@ async fn main() -> Result<()> {
                     url.push_str("&after_message_id=");
                     url.push_str(&urlencoding_simple(aid));
                 }
-                let v: Value = get_json(&client, &url).await?;
-                print_output(&v, cli.json, |_| {
+                let v: Value = get_json(client, &url).await?;
+                print_output(&v, json_out, |_| {
                     let msgs = v["messages"].as_array().cloned().unwrap_or_default();
                     let goal_status = v["goal"]["goal"]["status"].as_str().unwrap_or("unknown");
                     if msgs.is_empty() {
@@ -1312,8 +1566,8 @@ async fn main() -> Result<()> {
                     url.push_str("&after_message_id=");
                     url.push_str(&urlencoding_simple(aid));
                 }
-                let v: Value = get_json(&client, &url).await?;
-                print_output(&v, cli.json, |_| {
+                let v: Value = get_json(client, &url).await?;
+                print_output(&v, json_out, |_| {
                     let msgs = v["messages"].as_array().cloned().unwrap_or_default();
                     if msgs.is_empty() {
                         println!(
@@ -1352,10 +1606,10 @@ async fn main() -> Result<()> {
                 "{base_url}/api/v1/adapters/antigravity/wait-inbox?session={}&timeout_secs={clamped_timeout}",
                 urlencoding_simple(session)
             );
-            let v: Value = get_json(&client, &url).await?;
+            let v: Value = get_json(client, &url).await?;
             let parsed: WaitInboxResponse =
                 serde_json::from_value(v.clone()).context("invalid wait-inbox response payload")?;
-            print_output(&v, cli.json, |_| {
+            print_output(&v, json_out, |_| {
                 if parsed.messages.is_empty() {
                     println!("No messages received (timed_out={})", parsed.timed_out);
                 } else {
@@ -1369,9 +1623,9 @@ async fn main() -> Result<()> {
             });
             Ok(())
         }
-        Commands::Mcp { action } => run_mcp(action, &client, &base_url, cli.json).await,
-        Commands::Skill { action } => run_skill(action, &client, &base_url, cli.json).await,
-        Commands::Goal { action } => run_goal(action, &client, &base_url, cli.json).await,
+        Commands::Mcp { action } => run_mcp(action, client, base_url, json_out).await,
+        Commands::Skill { action } => run_skill(action, client, base_url, json_out).await,
+        Commands::Goal { action } => run_goal(action, client, base_url, json_out).await,
     }
 }
 
@@ -3276,5 +3530,52 @@ mod tests {
             }
         ));
         let _ = std::fs::remove_file(&answer_path);
+    }
+
+    #[test]
+    fn cli_command_log_records_output_and_redacts_secrets() {
+        let _ = take_cli_stdout();
+        println!("detected status: Bearer super_secret_tok_999");
+        let captured = take_cli_stdout();
+        assert!(captured.contains("Bearer ***REDACTED***"));
+        assert!(!captured.contains("super_secret_tok_999"));
+
+        let db_path = std::env::temp_dir().join(format!(
+            "flock-cli-cmdlog-test-{}.db",
+            Uuid::new_v4()
+        ));
+        let entry = CommandLogEntry {
+            seq: 0,
+            id: format!("cmd-{}", Uuid::new_v4()),
+            timestamp_ms: now_unix_ms(),
+            command: command_label(&Commands::Detect),
+            argv: vec!["detect".to_string(), "--json".to_string()],
+            command_line: format_command_line(&["detect".to_string(), "--json".to_string()]),
+            cwd: Some("/tmp/ws".to_string()),
+            source: "cli".to_string(),
+            pid: std::process::id(),
+            exit_code: 0,
+            ok: true,
+            duration_ms: 5,
+            output: captured,
+            error: None,
+        };
+        record_command_log_best_effort(Some(&db_path), entry, 500);
+
+        let store = CommandLogStore::open_at(db_path.clone()).unwrap();
+        let res = store
+            .list(&flock_store::CommandLogFilter {
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(res.total_count, 1);
+        assert_eq!(res.entries[0].command, "detect");
+        assert_eq!(res.entries[0].command_line, "flock detect --json");
+        assert!(res.entries[0].ok);
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
     }
 }
