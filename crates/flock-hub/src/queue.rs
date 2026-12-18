@@ -1282,6 +1282,21 @@ pub(crate) async fn dispatch_runtime_adapter_detailed(
     .await
 }
 
+pub(crate) enum RuntimeDispatchResult {
+    Delivered {
+        session_id: Option<String>,
+        channel: String,
+    },
+    DeferredBusy(String),
+}
+
+fn is_transient_busy_defer(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    lower.contains("currently busy")
+        || lower.contains("already in flight")
+        || lower.contains("is busy")
+}
+
 pub(crate) async fn dispatch_runtime_adapter_with_timeout(
     state: &Arc<HubState>,
     adapter: &Arc<dyn HarnessRuntimeAdapter>,
@@ -1291,6 +1306,34 @@ pub(crate) async fn dispatch_runtime_adapter_with_timeout(
     messages: &[ChatMessage],
     timeout_secs: Option<u64>,
 ) -> Result<(Option<String>, String)> {
+    match dispatch_runtime_adapter_with_timeout_or_busy(
+        state,
+        adapter,
+        peer,
+        session_key,
+        first_delivery,
+        messages,
+        timeout_secs,
+    )
+    .await?
+    {
+        RuntimeDispatchResult::Delivered {
+            session_id,
+            channel,
+        } => Ok((session_id, channel)),
+        RuntimeDispatchResult::DeferredBusy(reason) => Err(FlockError::Internal(reason)),
+    }
+}
+
+pub(crate) async fn dispatch_runtime_adapter_with_timeout_or_busy(
+    state: &Arc<HubState>,
+    adapter: &Arc<dyn HarnessRuntimeAdapter>,
+    peer: &PeerProfile,
+    session_key: &str,
+    first_delivery: &DeliveryRecord,
+    messages: &[ChatMessage],
+    timeout_secs: Option<u64>,
+) -> Result<RuntimeDispatchResult> {
     let first_msg = &messages[0];
     let caller_workspace =
         resolve_caller_workspace(state, &first_msg.from_peer, first_msg.from_session.as_deref())
@@ -1318,6 +1361,9 @@ pub(crate) async fn dispatch_runtime_adapter_with_timeout(
                 peer.id, outcome.channel
             )
         });
+        if is_transient_busy_defer(&reason) {
+            return Ok(RuntimeDispatchResult::DeferredBusy(reason));
+        }
         return Err(FlockError::Internal(reason));
     }
 
@@ -1391,7 +1437,10 @@ pub(crate) async fn dispatch_runtime_adapter_with_timeout(
         }
     }
 
-    Ok((delivered_session, outcome.channel))
+    Ok(RuntimeDispatchResult::Delivered {
+        session_id: delivered_session,
+        channel: outcome.channel,
+    })
 }
 
 fn derive_room_title_from_content(content: &str) -> Option<String> {

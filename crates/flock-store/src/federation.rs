@@ -626,7 +626,7 @@ impl FlockStore {
                 origin_callback_token = excluded.origin_callback_token,
                 remote_peer_id = excluded.remote_peer_id,
                 local_room_id = excluded.local_room_id,
-                worker_session_id = COALESCE(excluded.worker_session_id, federation_inbound_tasks.worker_session_id),
+                worker_session_id = excluded.worker_session_id,
                 workspace_path = COALESCE(excluded.workspace_path, federation_inbound_tasks.workspace_path),
                 verify_cmd = COALESCE(excluded.verify_cmd, federation_inbound_tasks.verify_cmd),
                 awaiting_input = excluded.awaiting_input",
