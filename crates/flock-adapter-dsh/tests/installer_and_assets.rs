@@ -1,5 +1,5 @@
 use flock_adapter_dsh::{
-    DSH_HARNESS_ID, DshAdapterStash, DshAssetProvider, DshInstallerAdapter,
+    DSH_HARNESS_ID, DshAdapterStash, DshAssetProvider, DshInstallerAdapter, DshLayout,
     classify_dsh_processes, is_link_to,
 };
 use flock_assets::{
@@ -543,4 +543,129 @@ fn cordis_patch_byte_exact_mcp_takeover_and_magpie_stub_cleanup() {
     let after_magpie_rb = fs::read_to_string(&cordis_path).unwrap();
     assert!(after_magpie_rb.contains("magpie-mcp-magpie"));
     assert!(after_magpie_rb.contains("http://127.0.0.1:3425/mcp/magpie/hub/dsh"));
+}
+
+#[cfg(unix)]
+#[test]
+fn installer_apply_and_rollback_handle_app_bundle_symlink_targets_without_bypassing_redlines() {
+    let (tmp, paths) = setup_sandbox();
+    let adapter = DshInstallerAdapter::new();
+
+    // Stage an app-bundled adapter inside `<tmp>/Flock.app/Contents/Resources/adapters/dsh-plugin-flock`
+    let app_adapter_src = tmp
+        .path()
+        .join("Flock.app")
+        .join("Contents")
+        .join("Resources")
+        .join("adapters")
+        .join("dsh-plugin-flock");
+    fs::create_dir_all(app_adapter_src.join("lib")).unwrap();
+    fs::write(
+        app_adapter_src.join("package.json"),
+        br#"{"name":"dsh-plugin-flock","version":"0.2.12"}"#,
+    )
+    .unwrap();
+    fs::write(
+        app_adapter_src.join("lib").join("host.js"),
+        b"export const name = 'dsh-plugin-flock';\n",
+    )
+    .unwrap();
+
+    let app_paths = InstallerPaths::for_sandbox(
+        paths.home_dir.clone(),
+        paths.flock_home.clone(),
+        paths.dsh_home.clone(),
+        paths.gemini_home.clone(),
+        tmp.path()
+            .join("Flock.app")
+            .join("Contents")
+            .join("Resources"),
+    );
+
+    // 1a. Apply pointing into `<tmp>/Flock.app/Contents/Resources/adapters/dsh-plugin-flock`
+    let first_apply = adapter.apply(&app_paths, false, None).unwrap();
+    assert!(first_apply.changed);
+    let link_path = app_paths.dsh_node_modules_link();
+    assert!(is_link_to(&link_path, &app_adapter_src));
+
+    // 1b. Re-apply same target (with existing symlink pointing into Flock.app) succeeds idempotently
+    let reapply_same = adapter.apply(&app_paths, false, None).unwrap();
+    assert!(!reapply_same.changed);
+    assert!(is_link_to(&link_path, &app_adapter_src));
+
+    // 1c. Switch existing Flock.app symlink to a new source dir (`paths`) via `apply`
+    let switch_res = adapter.apply(&paths, false, None).unwrap();
+    assert!(switch_res.changed);
+    assert!(is_link_to(&link_path, &paths.dsh_adapter_src().unwrap()));
+
+    // Reset back to Flock.app target and test rollback directly against the Flock.app symlink
+    let switch_back = adapter.apply(&app_paths, false, None).unwrap();
+    assert!(switch_back.changed);
+    assert!(is_link_to(&link_path, &app_adapter_src));
+
+    let rb = adapter.rollback(&app_paths, false, None).unwrap();
+    assert!(rb.changed);
+    assert!(fs::symlink_metadata(&link_path).is_err());
+
+    // 2. A symlink *inside* `<tmp>/Flock.app/Contents/Resources/node_modules/dsh-plugin-flock`
+    //    MUST still be rejected.
+    let app_resources = tmp.path().join("Flock.app").join("Contents").join("Resources");
+    let app_nm = app_resources.join("node_modules");
+    fs::create_dir_all(&app_nm).unwrap();
+    let inside_app_link = app_nm.join("dsh-plugin-flock");
+    create_dir_link(&paths.dsh_adapter_src().unwrap(), &inside_app_link).unwrap();
+    let app_layout = DshLayout::from_roots(paths.home_dir.clone(), app_resources.clone());
+    assert!(app_layout.is_forbidden_symlink_slot(&inside_app_link));
+
+    let inside_app_dsh_paths = InstallerPaths::for_sandbox(
+        paths.home_dir.clone(),
+        paths.flock_home.clone(),
+        tmp.path().join("dsh-in-app"),
+        paths.gemini_home.clone(),
+        paths.repo_root.clone().unwrap(),
+    );
+    let inside_app_profile = inside_app_dsh_paths.dsh_profile_dir();
+    fs::create_dir_all(&inside_app_profile).unwrap();
+    let app_profiles_dir = app_resources.join("profiles").join("desktop");
+    fs::create_dir_all(app_profiles_dir.join("node_modules")).unwrap();
+    let symlinked_dsh_nm = inside_app_profile.join("node_modules");
+    create_dir_link(&app_profiles_dir.join("node_modules"), &symlinked_dsh_nm).unwrap();
+    create_dir_link(
+        &app_adapter_src,
+        &symlinked_dsh_nm.join("dsh-plugin-flock"),
+    )
+    .unwrap();
+    let err_inside = adapter.apply(&inside_app_dsh_paths, false, None).unwrap_err();
+    assert!(
+        err_inside.to_string().contains("Refusing to modify forbidden path"),
+        "expected PermissionDenied for symlink inside Flock.app, got: {err_inside}"
+    );
+
+    // 3. A symlink at `cordis.patch.yml -> <tmp>/Flock.app/Contents/Resources/foo` MUST still be rejected!
+    let (_tmp3, cordis_attack_paths) = setup_sandbox();
+    let cordis_attack_target = app_resources.join("foo");
+    fs::write(&cordis_attack_target, b"- insert: []\n").unwrap();
+    std::os::unix::fs::symlink(
+        &cordis_attack_target,
+        cordis_attack_paths.dsh_cordis_patch_path(),
+    )
+    .unwrap();
+    let err_cordis_apply = adapter
+        .apply(&cordis_attack_paths, false, None)
+        .unwrap_err();
+    assert!(
+        err_cordis_apply
+            .to_string()
+            .contains("Refusing to modify forbidden path"),
+        "expected PermissionDenied for symlinked cordis.patch.yml on apply, got: {err_cordis_apply}"
+    );
+    let err_cordis_rb = adapter
+        .rollback(&cordis_attack_paths, false, None)
+        .unwrap_err();
+    assert!(
+        err_cordis_rb
+            .to_string()
+            .contains("Refusing to modify forbidden path"),
+        "expected PermissionDenied for symlinked cordis.patch.yml on rollback, got: {err_cordis_rb}"
+    );
 }

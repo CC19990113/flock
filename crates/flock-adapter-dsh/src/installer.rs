@@ -70,6 +70,26 @@ impl DshInstallerAdapter {
     }
 }
 
+fn ensure_writable_dsh_targets(
+    layout: &DshLayout,
+    link_path: &Path,
+    cordis_path: &Path,
+) -> Result<()> {
+    if layout.is_forbidden_symlink_slot(link_path) {
+        return Err(FlockError::PermissionDenied(format!(
+            "Refusing to modify forbidden path: {}",
+            link_path.display()
+        )));
+    }
+    if layout.is_forbidden_path(cordis_path) {
+        return Err(FlockError::PermissionDenied(format!(
+            "Refusing to modify forbidden path: {}",
+            cordis_path.display()
+        )));
+    }
+    Ok(())
+}
+
 impl HarnessInstallerAdapter for DshInstallerAdapter {
     fn id(&self) -> &'static str {
         DSH_HARNESS_ID
@@ -179,14 +199,7 @@ impl HarnessInstallerAdapter for DshInstallerAdapter {
 
         let link_path = layout.node_modules_link();
         let cordis_path = layout.cordis_patch_path();
-        for target_path in [&link_path, &cordis_path] {
-            if layout.is_forbidden_path(target_path) {
-                return Err(FlockError::PermissionDenied(format!(
-                    "Refusing to modify forbidden path: {}",
-                    target_path.display()
-                )));
-            }
-        }
+        ensure_writable_dsh_targets(&layout, &link_path, &cordis_path)?;
 
         let existing_link_meta = fs::symlink_metadata(&link_path).ok();
         if let Some(ref meta) = existing_link_meta
@@ -378,14 +391,7 @@ impl HarnessInstallerAdapter for DshInstallerAdapter {
         let layout = DshLayout::from_installer_paths(paths);
         let link_path = layout.node_modules_link();
         let cordis_path = layout.cordis_patch_path();
-        for target_path in [&link_path, &cordis_path] {
-            if layout.is_forbidden_path(target_path) {
-                return Err(FlockError::PermissionDenied(format!(
-                    "Refusing to modify forbidden path: {}",
-                    target_path.display()
-                )));
-            }
-        }
+        ensure_writable_dsh_targets(&layout, &link_path, &cordis_path)?;
 
         let mut stash = load_stash(paths)?;
         let prior_stash = read_adapter_stash(&stash);

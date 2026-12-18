@@ -462,8 +462,9 @@ fn normalized_cmp_key(path: &Path, case_insensitive: bool) -> String {
     }
 }
 
-fn is_forbidden_config_path_impl(
-    path: &Path,
+fn is_forbidden_config_keys_impl(
+    candidate_lex: &str,
+    candidate_canon: &str,
     home_dir: &Path,
     gemini_home_dir: &Path,
     case_insensitive: bool,
@@ -473,22 +474,30 @@ fn is_forbidden_config_path_impl(
         gemini_home_dir.join("config").join("config.json"),
     ];
 
-    let candidate_lex = normalized_cmp_key(path, case_insensitive);
-    let candidate_canon =
-        normalized_cmp_key(&canonicalize_best_effort(path), case_insensitive);
-
     for target in &forbidden_targets {
-        let target_lex = normalized_cmp_key(target, case_insensitive);
-        if candidate_lex == target_lex || candidate_canon == target_lex {
-            return true;
-        }
-        let target_canon =
-            normalized_cmp_key(&canonicalize_best_effort(target), case_insensitive);
-        if candidate_lex == target_canon || candidate_canon == target_canon {
+        if candidate_matches_exact(candidate_lex, candidate_canon, target, case_insensitive) {
             return true;
         }
     }
     false
+}
+
+fn is_forbidden_config_path_impl(
+    path: &Path,
+    home_dir: &Path,
+    gemini_home_dir: &Path,
+    case_insensitive: bool,
+) -> bool {
+    let candidate_lex = normalized_cmp_key(path, case_insensitive);
+    let candidate_canon =
+        normalized_cmp_key(&canonicalize_best_effort(path), case_insensitive);
+    is_forbidden_config_keys_impl(
+        &candidate_lex,
+        &candidate_canon,
+        home_dir,
+        gemini_home_dir,
+        case_insensitive,
+    )
 }
 
 /// Hard Zero-Interference Redline check against explicit `(home_dir, gemini_home_dir)` roots.
@@ -1082,24 +1091,28 @@ pub fn is_codebuddy_forbidden_write_path_with_roots(
     )
 }
 
-fn is_forbidden_write_path_impl(
-    path: &Path,
+fn is_forbidden_write_keys_impl(
+    candidate_lex: &str,
+    candidate_canon: &str,
     home_dir: &Path,
     gemini_home_dir: &Path,
     dsh_home_dir: &Path,
     case_insensitive: bool,
 ) -> bool {
     // 1. `~/.gemini/config/config.json` and `$GEMINI_HOME/config/config.json`
-    if is_forbidden_config_path_impl(path, home_dir, gemini_home_dir, case_insensitive) {
+    if is_forbidden_config_keys_impl(
+        candidate_lex,
+        candidate_canon,
+        home_dir,
+        gemini_home_dir,
+        case_insensitive,
+    ) {
         return true;
     }
 
-    let candidate_lex = normalized_cmp_key(path, case_insensitive);
-    let candidate_canon = normalized_cmp_key(&canonicalize_best_effort(path), case_insensitive);
-
     // 2. Any path inside (or targeting) a macOS `.app/` bundle (e.g. `*.app/Contents/...`)
-    if path_touches_macos_app_bundle(&candidate_lex)
-        || path_touches_macos_app_bundle(&candidate_canon)
+    if path_touches_macos_app_bundle(candidate_lex)
+        || path_touches_macos_app_bundle(candidate_canon)
     {
         return true;
     }
@@ -1116,13 +1129,7 @@ fn is_forbidden_write_path_impl(
             "index.db-journal",
         ] {
             let target = sg_dir.join(file_name);
-            let target_lex = normalized_cmp_key(&target, case_insensitive);
-            if candidate_lex == target_lex || candidate_canon == target_lex {
-                return true;
-            }
-            let target_canon =
-                normalized_cmp_key(&canonicalize_best_effort(&target), case_insensitive);
-            if candidate_lex == target_canon || candidate_canon == target_canon {
+            if candidate_matches_exact(candidate_lex, candidate_canon, &target, case_insensitive) {
                 return true;
             }
         }
@@ -1133,15 +1140,15 @@ fn is_forbidden_write_path_impl(
     for dsh_root in &dsh_roots {
         let profiles_dir = dsh_root.join("profiles");
         let profiles_lex = normalized_cmp_key(&profiles_dir, case_insensitive);
-        if candidate_matches_profile_cordis_yml(&candidate_lex, &profiles_lex)
-            || candidate_matches_profile_cordis_yml(&candidate_canon, &profiles_lex)
+        if candidate_matches_profile_cordis_yml(candidate_lex, &profiles_lex)
+            || candidate_matches_profile_cordis_yml(candidate_canon, &profiles_lex)
         {
             return true;
         }
         let profiles_canon =
             normalized_cmp_key(&canonicalize_best_effort(&profiles_dir), case_insensitive);
-        if candidate_matches_profile_cordis_yml(&candidate_lex, &profiles_canon)
-            || candidate_matches_profile_cordis_yml(&candidate_canon, &profiles_canon)
+        if candidate_matches_profile_cordis_yml(candidate_lex, &profiles_canon)
+            || candidate_matches_profile_cordis_yml(candidate_canon, &profiles_canon)
         {
             return true;
         }
@@ -1149,8 +1156,8 @@ fn is_forbidden_write_path_impl(
 
     // 5. Grok Build / Cursor auth, state, session DB, and managed config files
     if is_grok_forbidden_write_path_impl(
-        &candidate_lex,
-        &candidate_canon,
+        candidate_lex,
+        candidate_canon,
         home_dir,
         &home_dir.join(".cursor"),
         &home_dir.join(".grok"),
@@ -1162,8 +1169,8 @@ fn is_forbidden_write_path_impl(
 
     // 6. CodeBuddy CN session DBs, IDE ACP/runs, and CodeBuddyExtension auth
     if is_codebuddy_forbidden_write_path_impl(
-        &candidate_lex,
-        &candidate_canon,
+        candidate_lex,
+        candidate_canon,
         home_dir,
         &home_dir.join(".codebuddy"),
         &home_dir.join(".codebuddycn"),
@@ -1175,8 +1182,8 @@ fn is_forbidden_write_path_impl(
 
     // 7. ZCode credentials, provider/desktop settings, certs, and session/task SQLite DBs
     if is_zcode_forbidden_write_path_impl(
-        &candidate_lex,
-        &candidate_canon,
+        candidate_lex,
+        candidate_canon,
         home_dir,
         &home_dir.join(".zcode"),
         case_insensitive,
@@ -1186,8 +1193,8 @@ fn is_forbidden_write_path_impl(
 
     // 8. Qoder credentials, lockfiles, shared-client tokens, binaries, and cache DBs
     if is_qoder_forbidden_write_path_impl(
-        &candidate_lex,
-        &candidate_canon,
+        candidate_lex,
+        candidate_canon,
         home_dir,
         &home_dir.join(".qoder"),
         case_insensitive,
@@ -1197,8 +1204,8 @@ fn is_forbidden_write_path_impl(
 
     // 9. Kimi Code CLI config.toml, tui.toml, credentials, and legacy mcp-oauth
     if is_kimi_forbidden_write_path_impl(
-        &candidate_lex,
-        &candidate_canon,
+        candidate_lex,
+        candidate_canon,
         home_dir,
         &home_dir.join(".kimi-code"),
         case_insensitive,
@@ -1207,6 +1214,89 @@ fn is_forbidden_write_path_impl(
     }
 
     false
+}
+
+fn is_forbidden_write_path_impl(
+    path: &Path,
+    home_dir: &Path,
+    gemini_home_dir: &Path,
+    dsh_home_dir: &Path,
+    case_insensitive: bool,
+) -> bool {
+    let candidate_lex = normalized_cmp_key(path, case_insensitive);
+    let candidate_canon = normalized_cmp_key(&canonicalize_best_effort(path), case_insensitive);
+    is_forbidden_write_keys_impl(
+        &candidate_lex,
+        &candidate_canon,
+        home_dir,
+        gemini_home_dir,
+        dsh_home_dir,
+        case_insensitive,
+    )
+}
+
+/// If `path` is an existing symlink or Windows junction, returns `(parent, lex, slot_canon)`
+/// where `slot_canon` canonicalizes only the parent directory and re-appends the final entry
+/// name without following the final symlink/junction into its target.
+fn existing_symlink_slot(path: &Path) -> Option<(Option<PathBuf>, PathBuf, PathBuf)> {
+    let lex = lexical_normalize_path(path);
+    let meta = std::fs::symlink_metadata(&lex).ok()?;
+    if !crate::fs_util::is_link_or_junction(&meta) {
+        return None;
+    }
+    let parent = lex.parent().map(|p| {
+        if p.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            p.to_path_buf()
+        }
+    });
+    let slot_canon = match (&parent, lex.file_name()) {
+        (Some(p), Some(name)) => canonicalize_best_effort(p).join(name),
+        _ => lex.clone(),
+    };
+    Some((parent, lex, slot_canon))
+}
+
+fn is_forbidden_symlink_slot_impl(
+    path: &Path,
+    home_dir: &Path,
+    gemini_home_dir: &Path,
+    dsh_home_dir: &Path,
+    case_insensitive: bool,
+) -> bool {
+    let Some((parent, lex, slot_canon)) = existing_symlink_slot(path) else {
+        return is_forbidden_write_path_impl(
+            path,
+            home_dir,
+            gemini_home_dir,
+            dsh_home_dir,
+            case_insensitive,
+        );
+    };
+
+    if let Some(ref parent_dir) = parent
+        && is_forbidden_write_path_impl(
+            parent_dir,
+            home_dir,
+            gemini_home_dir,
+            dsh_home_dir,
+            case_insensitive,
+        )
+    {
+        return true;
+    }
+
+    let candidate_lex = normalized_cmp_key(&lex, case_insensitive);
+    let candidate_canon = normalized_cmp_key(&slot_canon, case_insensitive);
+    is_forbidden_write_keys_impl(
+        &candidate_lex,
+        &candidate_canon,
+        home_dir,
+        gemini_home_dir,
+        dsh_home_dir,
+        case_insensitive,
+    )
 }
 
 /// Hard Zero-Interference Redline write-path check against explicit
@@ -1234,6 +1324,87 @@ pub fn is_forbidden_write_path_with_roots(
     )
 }
 
+/// Non-following Zero-Interference Redline check for a symlink or Windows junction slot
+/// against explicit `(home_dir, gemini_home, dsh_home)` roots.
+///
+/// - If `path` does not exist or is not a symlink/junction, delegates to
+///   [`is_forbidden_write_path_with_roots`].
+/// - If `path` is an existing symlink/junction, checks its parent directory via
+///   [`is_forbidden_write_path_with_roots`] and checks the lexical/non-following slot path
+///   without dereferencing the final symlink into its target (unlinking/replacing a symlink
+///   only modifies the parent directory entry, never the target).
+pub fn is_forbidden_symlink_slot_with_roots(
+    path: &Path,
+    home_dir: &Path,
+    gemini_home: &Path,
+    dsh_home: &Path,
+) -> bool {
+    is_forbidden_symlink_slot_impl(
+        path,
+        home_dir,
+        gemini_home,
+        dsh_home,
+        cfg!(any(windows, target_os = "macos")),
+    )
+}
+
+fn is_forbidden_env_extra_keys_impl(
+    candidate_lex: &str,
+    candidate_canon: &str,
+    home: &Path,
+    case_insensitive: bool,
+) -> bool {
+    let ud_dir = cursor_user_data_dir();
+    if is_grok_forbidden_write_path_impl(
+        candidate_lex,
+        candidate_canon,
+        home,
+        &cursor_home(),
+        &grok_home(),
+        Some(&ud_dir),
+        case_insensitive,
+    ) {
+        return true;
+    }
+    let ext_data_dir = codebuddy_extension_data_dir();
+    if is_codebuddy_forbidden_write_path_impl(
+        candidate_lex,
+        candidate_canon,
+        home,
+        &codebuddy_home(),
+        &codebuddy_cn_home(),
+        Some(&ext_data_dir),
+        case_insensitive,
+    ) {
+        return true;
+    }
+    if is_zcode_forbidden_write_path_impl(
+        candidate_lex,
+        candidate_canon,
+        home,
+        &zcode_home(),
+        case_insensitive,
+    ) {
+        return true;
+    }
+    if is_qoder_forbidden_write_path_impl(
+        candidate_lex,
+        candidate_canon,
+        home,
+        &qoder_home(),
+        case_insensitive,
+    ) {
+        return true;
+    }
+    is_kimi_forbidden_write_path_impl(
+        candidate_lex,
+        candidate_canon,
+        home,
+        &kimi_home(),
+        case_insensitive,
+    )
+}
+
 /// Hard Zero-Interference Redline write-path check using environment-derived roots
 /// (`user_home_dir()`, `gemini_home()`, `dsh_home()`, `cursor_home()`, `grok_home()`,
 /// `codebuddy_home()`, `codebuddy_cn_home()`).
@@ -1245,55 +1416,35 @@ pub fn is_forbidden_write_path(path: &Path) -> bool {
     let case_insensitive = cfg!(any(windows, target_os = "macos"));
     let candidate_lex = normalized_cmp_key(path, case_insensitive);
     let candidate_canon = normalized_cmp_key(&canonicalize_best_effort(path), case_insensitive);
-    let ud_dir = cursor_user_data_dir();
-    if is_grok_forbidden_write_path_impl(
-        &candidate_lex,
-        &candidate_canon,
-        &home,
-        &cursor_home(),
-        &grok_home(),
-        Some(&ud_dir),
-        case_insensitive,
-    ) {
+    is_forbidden_env_extra_keys_impl(&candidate_lex, &candidate_canon, &home, case_insensitive)
+}
+
+/// Non-following Zero-Interference Redline check for a symlink or Windows junction slot
+/// using environment-derived roots.
+pub fn is_forbidden_symlink_slot(path: &Path) -> bool {
+    let home = user_home_dir();
+    if is_forbidden_symlink_slot_with_roots(path, &home, &gemini_home(), &dsh_home()) {
         return true;
     }
-    let ext_data_dir = codebuddy_extension_data_dir();
-    if is_codebuddy_forbidden_write_path_impl(
-        &candidate_lex,
-        &candidate_canon,
-        &home,
-        &codebuddy_home(),
-        &codebuddy_cn_home(),
-        Some(&ext_data_dir),
-        case_insensitive,
-    ) {
-        return true;
+    let case_insensitive = cfg!(any(windows, target_os = "macos"));
+    if let Some((parent, lex, slot_canon)) = existing_symlink_slot(path) {
+        if let Some(ref parent_dir) = parent
+            && is_forbidden_write_path(parent_dir)
+        {
+            return true;
+        }
+        let candidate_lex = normalized_cmp_key(&lex, case_insensitive);
+        let candidate_canon = normalized_cmp_key(&slot_canon, case_insensitive);
+        return is_forbidden_env_extra_keys_impl(
+            &candidate_lex,
+            &candidate_canon,
+            &home,
+            case_insensitive,
+        );
     }
-    if is_zcode_forbidden_write_path_impl(
-        &candidate_lex,
-        &candidate_canon,
-        &home,
-        &zcode_home(),
-        case_insensitive,
-    ) {
-        return true;
-    }
-    if is_qoder_forbidden_write_path_impl(
-        &candidate_lex,
-        &candidate_canon,
-        &home,
-        &qoder_home(),
-        case_insensitive,
-    ) {
-        return true;
-    }
-    is_kimi_forbidden_write_path_impl(
-        &candidate_lex,
-        &candidate_canon,
-        &home,
-        &kimi_home(),
-        case_insensitive,
-    )
+    let candidate_lex = normalized_cmp_key(path, case_insensitive);
+    let candidate_canon = normalized_cmp_key(&canonicalize_best_effort(path), case_insensitive);
+    is_forbidden_env_extra_keys_impl(&candidate_lex, &candidate_canon, &home, case_insensitive)
 }
 
 /// Returns `$FLOCK_ADDR` or `127.0.0.1:47200`.
@@ -1961,6 +2112,97 @@ mod tests {
             std::os::unix::fs::symlink(&real_app, &link_app).unwrap();
             assert!(is_forbidden_write_path_with_roots(
                 &link_app.join("Contents").join("Resources").join("new.txt"),
+                &home,
+                &custom_gemini,
+                &custom_dsh,
+            ));
+
+            // Non-following symlink slot checks:
+            // 1. Managed symlink in node_modules pointing into Flock.app is ALLOWED
+            let flock_app_adapter = tmp
+                .path()
+                .join("Flock.app")
+                .join("Contents")
+                .join("Resources")
+                .join("adapters")
+                .join("dsh-plugin-flock");
+            std::fs::create_dir_all(&flock_app_adapter).unwrap();
+            let nm_dir = custom_dsh
+                .join("profiles")
+                .join("desktop")
+                .join("node_modules");
+            std::fs::create_dir_all(&nm_dir).unwrap();
+            let managed_slot = nm_dir.join("dsh-plugin-flock");
+            std::os::unix::fs::symlink(&flock_app_adapter, &managed_slot).unwrap();
+            assert!(is_forbidden_write_path_with_roots(
+                &managed_slot,
+                &home,
+                &custom_gemini,
+                &custom_dsh,
+            ));
+            assert!(!is_forbidden_symlink_slot_with_roots(
+                &managed_slot,
+                &home,
+                &custom_gemini,
+                &custom_dsh,
+            ));
+
+            // 2. Dangling symlink in safe slot pointing into non-existent .app target is ALLOWED
+            let dangling_slot = nm_dir.join("dsh-plugin-flock-dangling");
+            std::os::unix::fs::symlink(
+                tmp.path()
+                    .join("Missing.app")
+                    .join("Contents")
+                    .join("Resources")
+                    .join("adapters"),
+                &dangling_slot,
+            )
+            .unwrap();
+            assert!(!is_forbidden_symlink_slot_with_roots(
+                &dangling_slot,
+                &home,
+                &custom_gemini,
+                &custom_dsh,
+            ));
+
+            // 3. Symlink *inside* a .app bundle is STILL BLOCKED
+            let app_nm = tmp
+                .path()
+                .join("Flock.app")
+                .join("Contents")
+                .join("Resources")
+                .join("node_modules");
+            std::fs::create_dir_all(&app_nm).unwrap();
+            let inside_app_link = app_nm.join("dsh-plugin-flock");
+            let safe_target = tmp.path().join("safe-target");
+            std::fs::create_dir_all(&safe_target).unwrap();
+            std::os::unix::fs::symlink(&safe_target, &inside_app_link).unwrap();
+            assert!(is_forbidden_symlink_slot_with_roots(
+                &inside_app_link,
+                &home,
+                &custom_gemini,
+                &custom_dsh,
+            ));
+
+            // 4. Symlink whose parent directory is itself a symlink into .app is BLOCKED
+            let link_to_app_nm = tmp.path().join("sneaky-nm-link");
+            std::os::unix::fs::symlink(&app_nm, &link_to_app_nm).unwrap();
+            assert!(is_forbidden_symlink_slot_with_roots(
+                &link_to_app_nm.join("dsh-plugin-flock"),
+                &home,
+                &custom_gemini,
+                &custom_dsh,
+            ));
+
+            // 5. Symlink placed at a forbidden slot (`cordis.yml` / `index.db`) pointing to safe target is BLOCKED
+            let cordis_link = custom_dsh
+                .join("profiles")
+                .join("headless")
+                .join("cordis.yml");
+            std::fs::create_dir_all(cordis_link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&safe_target, &cordis_link).unwrap();
+            assert!(is_forbidden_symlink_slot_with_roots(
+                &cordis_link,
                 &home,
                 &custom_gemini,
                 &custom_dsh,

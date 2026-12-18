@@ -2,7 +2,8 @@
 //! app discovery, on-disk encoding/decoding, and Zero-Interference guards.
 
 use flock_core::paths::{
-    dsh_home, is_forbidden_write_path, is_forbidden_write_path_with_roots, user_home_dir,
+    dsh_home, is_forbidden_symlink_slot_with_roots, is_forbidden_write_path,
+    is_forbidden_write_path_with_roots, user_home_dir,
 };
 use flock_installer::InstallerPaths;
 use std::path::{Path, PathBuf};
@@ -193,6 +194,13 @@ impl DshLayout {
     pub fn is_forbidden_path(&self, path: &Path) -> bool {
         let gemini_home = self.home_dir.join(".gemini");
         is_forbidden_write_path_with_roots(path, &self.home_dir, &gemini_home, &self.dsh_home)
+    }
+
+    /// Non-following Zero-Interference Redline check for a symlink or Windows junction slot
+    /// against this layout's roots.
+    pub fn is_forbidden_symlink_slot(&self, path: &Path) -> bool {
+        let gemini_home = self.home_dir.join(".gemini");
+        is_forbidden_symlink_slot_with_roots(path, &self.home_dir, &gemini_home, &self.dsh_home)
     }
 }
 
