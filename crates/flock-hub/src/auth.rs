@@ -187,10 +187,10 @@ pub fn is_allowed_federation_host(host: &str, cfg: &FederationConfig) -> bool {
         return true;
     }
 
-    if cfg.listen_mode == FederationListenMode::LanAllInterfaces {
-        if is_lan_or_private_ip(&host_only) || host_only.ends_with(".local") {
-            return true;
-        }
+    if cfg.listen_mode == FederationListenMode::LanAllInterfaces
+        && (is_lan_or_private_ip(&host_only) || host_only.ends_with(".local"))
+    {
+        return true;
     }
 
     false
@@ -221,27 +221,40 @@ fn unauthorized(msg: &str) -> Response {
     (StatusCode::UNAUTHORIZED, Json(json!({ "error": msg }))).into_response()
 }
 
+#[derive(Debug, Clone, Copy)]
+struct LoopbackHost(bool);
+
 /// Validates `Host` (loopback or enabled federation LAN/tunnel hosts) and `Origin`
 /// (if present, must be in the allowed Tauri/loopback origin list).
 pub async fn host_origin_middleware(
     State(state): State<Arc<HubState>>,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> Response {
     let host_raw = match req.headers().get(HOST) {
         Some(val) => val.to_str().ok(),
         None => req.uri().authority().map(|a| a.as_str()),
     };
-    let host_ok = match host_raw {
-        Some(h) if is_allowed_host(h) => true,
+    let (host_ok, is_loopback_host) = match host_raw {
+        Some(h) if is_allowed_host(h) => (true, true),
         Some(h) => {
             let cfg = state.federation.config_snapshot().await;
-            is_allowed_federation_host(h, &cfg)
+            (is_allowed_federation_host(h, &cfg), false)
         }
-        None => false,
+        None => (false, false),
     };
     if !host_ok {
         return forbidden("forbidden Host header");
+    }
+    if !is_loopback_host {
+        let method = req.method();
+        let path = req.uri().path();
+        let allowed = (method == Method::GET && path == "/healthz")
+            || is_federation_protocol_route(path)
+            || is_public_lan_pairing_route(method, path);
+        if !allowed {
+            return forbidden("non-loopback Host is restricted to federation endpoints");
+        }
     }
 
     if let Some(origin_hdr) = req.headers().get(ORIGIN) {
@@ -251,12 +264,16 @@ pub async fn host_origin_middleware(
         }
     }
 
+    req.extensions_mut().insert(LoopbackHost(is_loopback_host));
     next.run(req).await
 }
 
 fn is_public_lan_pairing_route(method: &Method, path: &str) -> bool {
     (method == Method::POST && path == "/api/v1/federation/pair/request")
-        || (method == Method::GET && path.starts_with("/api/v1/federation/pair/status/"))
+        || (method == Method::GET
+            && path
+                .strip_prefix("/api/v1/federation/pair/status/")
+                .is_some_and(|id| !id.is_empty() && !id.contains('/') && !id.contains("..")))
 }
 
 fn is_federation_protocol_route(path: &str) -> bool {
@@ -343,12 +360,19 @@ pub async fn bearer_auth_middleware(
         }
     }
 
+    let is_loopback_host = req
+        .extensions()
+        .get::<LoopbackHost>()
+        .is_none_or(|h| h.0);
+
     let insecure_local = std::env::var("FLOCK_ALLOW_INSECURE_LOCAL")
         .ok()
         .as_deref()
         == Some("1");
 
-    if insecure_local || (state.auth_token.is_none() && state.admin_token.is_none()) {
+    if is_loopback_host
+        && (insecure_local || (state.auth_token.is_none() && state.admin_token.is_none()))
+    {
         // If a caller explicitly presented an unrecognized Bearer token in a test hub, reject it
         // unless no token was presented at all.
         if provided.is_some() {
@@ -400,13 +424,13 @@ fn extract_bearer_token(req: &Request) -> Option<String> {
 fn extract_query_token(req: &Request) -> Option<String> {
     let query = req.uri().query()?;
     for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            if k == "token" {
-                let decoded = percent_decode_simple(v);
-                let trimmed = decoded.trim();
-                if !trimmed.is_empty() {
-                    return Some(trimmed.to_string());
-                }
+        if let Some((k, v)) = pair.split_once('=')
+            && k == "token"
+        {
+            let decoded = percent_decode_simple(v);
+            let trimmed = decoded.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
             }
         }
     }
@@ -418,14 +442,14 @@ fn percent_decode_simple(input: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
-                if let Ok(val) = u8::from_str_radix(hex_str, 16) {
-                    out.push(val);
-                    i += 3;
-                    continue;
-                }
-            }
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex_str, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
         }
         out.push(bytes[i]);
         i += 1;
