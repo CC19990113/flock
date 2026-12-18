@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   Activity,
   Check,
@@ -114,10 +114,14 @@ export const FederationView: React.FC<FederationViewProps> = ({
   const [confirmDeleteHub, setConfirmDeleteHub] = useState<RemoteHubSummary | null>(null);
   const [deletingHub, setDeletingHub] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const lastSyncedConfigKeyRef = useRef<string>("");
 
   useEffect(() => {
     if (!status) return;
     const cfg = status.config;
+    const key = JSON.stringify(cfg);
+    if (key === lastSyncedConfigKeyRef.current) return;
+    lastSyncedConfigKeyRef.current = key;
     setDisplayName(cfg.display_name);
     setEnabled(cfg.enabled);
     setListenMode(cfg.listen_mode);
@@ -386,10 +390,20 @@ export const FederationView: React.FC<FederationViewProps> = ({
     (p) => p.status === "pending"
   );
   const outgoingTrackers = pairRequests.outgoing.slice(0, 6);
+  const bindIsLoopback =
+    !!status?.bind_addr &&
+    (status.bind_addr.startsWith("127.0.0.1:") || status.bind_addr.startsWith("[::1]:"));
+  const needsRestartForListen =
+    listenChangedNotice ||
+    Boolean(cfg?.enabled && cfg.listen_mode === "lan_all_interfaces" && bindIsLoopback);
   const suggestedConnectUrl =
     cfg?.external_url ||
     status?.lan_urls[0] ||
-    (status?.bind_addr ? `http://${status.bind_addr}` : "http://127.0.0.1:47200");
+    (status?.bind_addr &&
+    !status.bind_addr.startsWith("0.0.0.0:") &&
+    !status.bind_addr.startsWith("[::]:")
+      ? `http://${status.bind_addr}`
+      : "http://127.0.0.1:47200");
 
   return (
     <div className="page-scroll" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
@@ -546,7 +560,7 @@ export const FederationView: React.FC<FederationViewProps> = ({
               onChange={(v) => setListenMode(v as FederationListenMode)}
               ariaLabel={t.federation.listenModeLabel}
             />
-            {listenChangedNotice && (
+            {needsRestartForListen && (
               <span style={{ fontSize: "var(--text-xs)", color: "var(--amber)" }}>
                 {t.federation.restartRequiredHint}
               </span>

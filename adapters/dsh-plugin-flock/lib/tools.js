@@ -585,7 +585,7 @@ export function createFlockToolDefinitions(options = {}) {
                 },
                 node: {
                     type: 'string',
-                    description: 'Optional federation node filter: "local" (default), "all" (merge local + online remote nodes), or a remote hub ID / peer prefix (e.g. "win").',
+                    description: 'Optional federation node filter: "all" (default for search/timeline/workspaces/status; merges local + online remote nodes), "local", or a remote hub ID / peer prefix (e.g. "win").',
                 },
             },
             additionalProperties: false,
