@@ -956,7 +956,7 @@ async fn cross_machine_goal_dag_lifecycle_needs_input_answer_cancel_and_verify_g
         .unwrap();
     let win_token = tok_res["token"].as_str().unwrap().to_string();
 
-    let (_win_ws_tx, win_injected) = connect_mock_adapter_with_sessions(
+    let (win_ws_tx, win_injected) = connect_mock_adapter_with_sessions(
         &format!("ws://127.0.0.1:{}", node_win.addr.port()),
         &node_win.peer_token,
         "dsh",
@@ -1062,6 +1062,18 @@ async fn cross_machine_goal_dag_lifecycle_needs_input_answer_cancel_and_verify_g
         .await
         .unwrap();
     assert_eq!(rep1.status().as_u16(), 200);
+    // Real DSH Desktop transitions the session back to Idle when its turn finishes after needs_input.
+    win_ws_tx
+        .send(WsAdapterMessage::SessionStateChanged {
+            peer_id: "dsh".into(),
+            session_id: "win-goal-sess-1".into(),
+            run_state: RunState::Idle,
+            title: None,
+            workspace_path: None,
+            summary: None,
+        })
+        .await
+        .unwrap();
 
     // Wait for Mac origin to transition task to needs_input
     let mac_sees_needs_input = wait_until(Duration::from_secs(5), || async {
@@ -2759,9 +2771,9 @@ async fn federated_cli_needs_input_answer_preserves_inbound_task() {
             let http = reqwest::Client::new();
             let task_id = req
                 .session_key
-                .rsplit(':')
-                .next()
-                .filter(|s| !s.is_empty() && req.session_key.starts_with("__new__:"))
+                .strip_prefix("__new__:")
+                .and_then(|rest| rest.split(':').nth(1))
+                .filter(|s| !s.is_empty())
                 .map(str::to_string);
 
             let resolved_task_id = if let Some(tid) = task_id {
@@ -3496,6 +3508,7 @@ async fn push_event_rpc_acks_when_outbound_disabled_and_remote_rpc_error_not_rep
         "rpc_to_hub must NOT fall back to HTTP after explicit remote RPC failure"
     );
 }
+
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tailscale_magicdns_host_allowed_on_federation_routes_and_blocked_on_local_routes() {
@@ -4504,4 +4517,1988 @@ async fn federated_dispatch_no_double_wrap_and_origin_room_id_flock_send_mirrors
         mirrored_back,
         "reply remapped from origin room_id must mirror back to Mac's room-mac-1"
     );
+}
+
+#[derive(Clone)]
+struct BusySessionTestRegistry {
+    active: Arc<StdMutex<std::collections::HashSet<(String, String)>>>,
+    busy_defers: Arc<StdMutex<Vec<String>>>,
+}
+
+impl BusySessionTestRegistry {
+    fn new() -> Self {
+        Self {
+            active: Arc::new(StdMutex::new(std::collections::HashSet::new())),
+            busy_defers: Arc::new(StdMutex::new(Vec::new())),
+        }
+    }
+
+    fn try_acquire(&self, peer_id: &str, session_key: &str) -> Option<BusySessionTestGuard> {
+        let mut set = self.active.lock().unwrap();
+        let k = (peer_id.to_string(), session_key.to_string());
+        if set.contains(&k) {
+            return None;
+        }
+        set.insert(k.clone());
+        Some(BusySessionTestGuard {
+            active: Arc::clone(&self.active),
+            keys: vec![k],
+        })
+    }
+
+    fn record_defer(&self, reason: String) {
+        self.busy_defers.lock().unwrap().push(reason);
+    }
+
+    fn busy_defer_count(&self) -> usize {
+        self.busy_defers.lock().unwrap().len()
+    }
+}
+
+struct BusySessionTestGuard {
+    active: Arc<StdMutex<std::collections::HashSet<(String, String)>>>,
+    keys: Vec<(String, String)>,
+}
+
+impl BusySessionTestGuard {
+    fn add_discovered_session(&mut self, peer_id: &str, real_sid: &str) -> bool {
+        let mut set = self.active.lock().unwrap();
+        let k = (peer_id.to_string(), real_sid.to_string());
+        if set.contains(&k) {
+            return false;
+        }
+        set.insert(k.clone());
+        self.keys.push(k);
+        true
+    }
+}
+
+impl Drop for BusySessionTestGuard {
+    fn drop(&mut self) {
+        let mut set = self.active.lock().unwrap();
+        for k in &self.keys {
+            set.remove(k);
+        }
+    }
+}
+
+fn extract_gtask_id_from_req(req: &flock_core::AdapterDispatchRequest) -> Option<String> {
+    if let Some(tid) = req
+        .session_key
+        .strip_prefix("__new__:")
+        .and_then(|rest| rest.split(':').nth(1))
+        .filter(|s| !s.is_empty())
+    {
+        return Some(tid.to_string());
+    }
+    req.messages.iter().find_map(|m| {
+        m.content
+            .split("gtask-")
+            .nth(1)
+            .and_then(|s| s.split(|c: char| !c.is_ascii_alphanumeric() && c != '-').next())
+            .map(|id| format!("gtask-{id}"))
+    })
+}
+
+fn extract_gtask_id(req: &flock_core::AdapterDispatchRequest) -> String {
+    extract_gtask_id_from_req(req).unwrap_or_else(|| "gtask-missing".to_string())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn federated_goal_answer_rapid_reply_waits_for_inflight_cli_turn_and_resumes_real_session() {
+    use flock_core::{
+        AdapterCapabilities, AdapterDispatchOutcome, AdapterDispatchRequest,
+        AdapterRoutingContext, HarnessKind, HarnessRuntimeAdapter, PeerProfile, SessionFilter,
+        StreamDeltaPayload,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct RapidReplyCliAdapter {
+        base_url: Arc<StdMutex<String>>,
+        peer_token: String,
+        win_state: Arc<StdMutex<Option<Arc<HubState>>>>,
+        busy: BusySessionTestRegistry,
+        dispatches: Arc<StdMutex<Vec<AdapterDispatchRequest>>>,
+        turn_count: Arc<AtomicUsize>,
+        turn1_guard_dropped: Arc<AtomicBool>,
+        turn2_saw_turn1_dropped: Arc<AtomicBool>,
+        last_task_id: Arc<StdMutex<Option<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl HarnessRuntimeAdapter for RapidReplyCliAdapter {
+        fn kind(&self) -> HarnessKind {
+            HarnessKind::Claude
+        }
+        fn capabilities(&self) -> AdapterCapabilities {
+            AdapterCapabilities {
+                supports_cli: true,
+                ..Default::default()
+            }
+        }
+        async fn is_online(&self, _peer: &PeerProfile) -> bool {
+            true
+        }
+        async fn list_sessions(
+            &self,
+            _peer: &PeerProfile,
+            _filter: &SessionFilter,
+        ) -> flock_core::Result<Vec<SessionRef>> {
+            Ok(vec![])
+        }
+        async fn resolve_auto_session(
+            &self,
+            _peer: &PeerProfile,
+            _ctx: &AdapterRoutingContext,
+        ) -> flock_core::Result<Option<String>> {
+            Ok(None)
+        }
+        async fn refresh_session_states(
+            &self,
+            _peer: &PeerProfile,
+            _session_ids: &[String],
+        ) -> flock_core::Result<Vec<SessionRef>> {
+            Ok(vec![])
+        }
+        async fn is_session_idle(&self, peer: &PeerProfile, session_key: &str) -> flock_core::Result<bool> {
+            let set = self.busy.active.lock().unwrap();
+            Ok(!set.contains(&(peer.id.clone(), session_key.to_string())))
+        }
+        async fn dispatch(
+            &self,
+            req: AdapterDispatchRequest,
+        ) -> flock_core::Result<AdapterDispatchOutcome> {
+            let Some(mut guard) = self.busy.try_acquire(&req.peer.id, &req.session_key) else {
+                let reason = format!("Claude session '{}' is currently busy", req.session_key);
+                self.busy.record_defer(reason.clone());
+                return Ok(AdapterDispatchOutcome {
+                    actual_session_id: req.session_key,
+                    channel: "cli".to_string(),
+                    delivered: false,
+                    defer_reason: Some(reason),
+                    direct_reply: None,
+                });
+            };
+
+            let turn = self.turn_count.fetch_add(1, Ordering::SeqCst) + 1;
+            self.dispatches.lock().unwrap().push(req.clone());
+            let base_url = self.base_url.lock().unwrap().clone();
+            let resolved_task_id = if let Some(tid) = extract_gtask_id_from_req(&req) {
+                *self.last_task_id.lock().unwrap() = Some(tid.clone());
+                tid
+            } else {
+                self.last_task_id
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or_else(|| "gtask-missing".to_string())
+            };
+            let http = reqwest::Client::new();
+
+            if turn == 1 {
+                let real_sid = "claude-real-sess-1";
+                assert!(
+                    guard.add_discovered_session(&req.peer.id, real_sid),
+                    "discovered session should lock cleanly"
+                );
+                if let Some(st) = self.win_state.lock().unwrap().clone() {
+                    st.broadcast_ui(WsUiEvent::StreamDelta(StreamDeltaPayload {
+                        peer_id: req.peer.id.clone(),
+                        session_id: real_sid.to_string(),
+                        room_id: Some(req.room_id.clone()),
+                        message_id: None,
+                        kind: StreamDeltaKind::Text,
+                        delta: "Thinking before question...".into(),
+                        call_id: None,
+                        tool_name: None,
+                        tool_input: None,
+                        tool_output: None,
+                        is_error: None,
+                    }));
+                }
+                let resp = http
+                    .post(format!("{base_url}/api/v1/goals/tasks/{resolved_task_id}/report"))
+                    .bearer_auth(&self.peer_token)
+                    .json(&GoalTaskReportRequest {
+                        status: GoalTaskStatus::NeedsInput,
+                        from_peer: Some("claude".into()),
+                        session_id: None,
+                        summary: None,
+                        question: Some("Which port?".into()),
+                    })
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status().as_u16(), 200);
+
+                // Keep Turn 1 CLI process alive and busy for 400ms after reporting needs_input.
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                drop(guard);
+                self.turn1_guard_dropped.store(true, Ordering::SeqCst);
+
+                return Ok(AdapterDispatchOutcome {
+                    actual_session_id: real_sid.to_string(),
+                    channel: "cli".to_string(),
+                    delivered: true,
+                    defer_reason: None,
+                    direct_reply: Some("Asked question".to_string()),
+                });
+            }
+
+            if turn == 2 {
+                self.turn2_saw_turn1_dropped.store(
+                    self.turn1_guard_dropped.load(Ordering::SeqCst),
+                    Ordering::SeqCst,
+                );
+            }
+
+            let resp = http
+                .post(format!("{base_url}/api/v1/goals/tasks/{resolved_task_id}/report"))
+                .bearer_auth(&self.peer_token)
+                .json(&GoalTaskReportRequest {
+                    status: GoalTaskStatus::Done,
+                    from_peer: Some("claude".into()),
+                    session_id: None,
+                    summary: Some(format!("Completed turn {turn}")),
+                    question: None,
+                })
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status().as_u16(), 200);
+            drop(guard);
+
+            Ok(AdapterDispatchOutcome {
+                actual_session_id: if turn == 2 {
+                    "claude-real-sess-1".to_string()
+                } else {
+                    "claude-real-sess-t2".to_string()
+                },
+                channel: "cli".to_string(),
+                delivered: true,
+                defer_reason: None,
+                direct_reply: Some(format!("Completed turn {turn}")),
+            })
+        }
+    }
+
+    let base_url_slot = Arc::new(StdMutex::new(String::new()));
+    let win_state_slot = Arc::new(StdMutex::new(None));
+    let busy = BusySessionTestRegistry::new();
+    let dispatches = Arc::new(StdMutex::new(Vec::new()));
+    let turn_count = Arc::new(AtomicUsize::new(0));
+    let turn1_guard_dropped = Arc::new(AtomicBool::new(false));
+    let turn2_saw_turn1_dropped = Arc::new(AtomicBool::new(false));
+    let win_peer_token = "peer-token-win-rapid-1".to_string();
+
+    let adapter = Arc::new(RapidReplyCliAdapter {
+        base_url: Arc::clone(&base_url_slot),
+        peer_token: win_peer_token.clone(),
+        win_state: Arc::clone(&win_state_slot),
+        busy: busy.clone(),
+        dispatches: Arc::clone(&dispatches),
+        turn_count: Arc::clone(&turn_count),
+        turn1_guard_dropped: Arc::clone(&turn1_guard_dropped),
+        turn2_saw_turn1_dropped: Arc::clone(&turn2_saw_turn1_dropped),
+        last_task_id: Arc::new(StdMutex::new(None)),
+    });
+
+    // Build win node manually so we can populate base_url_slot and win_state_slot cleanly.
+    let node_mac = start_federated_node("mac-rapid-1", None).await;
+    let win_dir = tempfile::tempdir().unwrap();
+    let win_store = FlockStore::open(win_dir.path()).unwrap();
+    let win_admin_token = "admin-token-win-rapid-1".to_string();
+    let mut win_state = HubState::with_tokens(
+        win_store,
+        Some(win_peer_token.clone()),
+        Some(win_admin_token.clone()),
+    );
+    let win_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let win_addr = win_listener.local_addr().unwrap();
+    let win_base_url = format!("http://127.0.0.1:{}", win_addr.port());
+    *base_url_slot.lock().unwrap() = win_base_url.clone();
+    Arc::get_mut(&mut win_state)
+        .unwrap()
+        .runtime_adapters
+        .insert(HarnessKind::Claude, adapter);
+    *win_state_slot.lock().unwrap() = Some(Arc::clone(&win_state));
+
+    let win_state_bg = Arc::clone(&win_state);
+    let win_srv = tokio::spawn(async move {
+        let _ = serve(win_listener, win_state_bg).await;
+    });
+    let _ = wait_until(Duration::from_secs(2), || async {
+        !win_state.federation.lan_urls().is_empty()
+    })
+    .await;
+
+    let http = reqwest::Client::new();
+    enable_federation(
+        &http,
+        &node_mac,
+        FederationListenMode::LoopbackOnly,
+        false,
+        Some(&node_mac.base_url),
+        vec![],
+        false,
+        false,
+    )
+    .await;
+    http.put(format!("{win_base_url}/api/v1/federation/config"))
+        .bearer_auth(&win_admin_token)
+        .json(&json!({
+            "enabled": true,
+            "listen_mode": "loopback_only",
+            "allow_any_proxy_host": false,
+            "public_url": win_base_url,
+            "allowed_hosts": [],
+            "udp_discovery_enabled": false,
+            "allow_remote_verify_cmd": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    let tok_res: Value = http
+        .post(format!("{win_base_url}/api/v1/federation/tokens"))
+        .bearer_auth(&win_admin_token)
+        .json(&json!({ "label": "mac-rapid" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let win_token = tok_res["token"].as_str().unwrap().to_string();
+    http.post(format!("{}/api/v1/federation/hubs", node_mac.base_url))
+        .bearer_auth(&node_mac.admin_token)
+        .json(&json!({
+            "display_name": "WinRapid1",
+            "url": win_base_url,
+            "auth_token": win_token,
+            "peer_prefix": "win",
+            "auto_sync_peers": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        wait_until(Duration::from_secs(5), || async {
+            let peers: Vec<Value> = http
+                .get(format!("{}/api/v1/peers", node_mac.base_url))
+                .bearer_auth(&node_mac.admin_token)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            peers.iter().any(|p| p["id"] == "win:claude" && p["online"] == true)
+        })
+        .await
+    );
+
+    let mac_ws = node_mac._dir.path().to_string_lossy().to_string();
+    let win_ws_dir = win_dir.path().join("rapid_repo");
+    std::fs::create_dir_all(&win_ws_dir).unwrap();
+    let win_ws = win_ws_dir.to_string_lossy().to_string();
+
+    let goal_res: Value = http
+        .post(format!("{}/api/v1/goals", node_mac.base_url))
+        .bearer_auth(&node_mac.admin_token)
+        .json(&CreateGoalRequest {
+            title: "Rapid answer race repro".into(),
+            description: "Answer at 0ms while Turn 1 CLI is still exiting".into(),
+            acceptance: None,
+            workspace_path: mac_ws,
+            from_peer: Some("human".into()),
+            from_session: None,
+            callback_mode: Default::default(),
+            lease_timeout_secs: Some(300),
+            parent_goal_id: None,
+            parent_task_id: None,
+            tasks: vec![
+                GoalTaskInput {
+                    key: "t1".into(),
+                    title: "Ask and resume".into(),
+                    instruction: "Ask then finish".into(),
+                    assignee_peer: "win:claude".into(),
+                    blocked_by: vec![],
+                    workspace_path: Some(win_ws.clone()),
+                    lock_key: None,
+                    verify_cmd: None,
+                },
+                GoalTaskInput {
+                    key: "t2".into(),
+                    title: "Downstream task".into(),
+                    instruction: "Run after t1".into(),
+                    assignee_peer: "win:claude".into(),
+                    blocked_by: vec!["t1".into()],
+                    workspace_path: Some(win_ws),
+                    lock_key: None,
+                    verify_cmd: None,
+                },
+            ],
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let goal_id = goal_res["goal"]["id"].as_str().unwrap().to_string();
+    let t1_id = goal_res["tasks"][0]["id"].as_str().unwrap().to_string();
+
+    // Poll very fast so we answer 0ms after Mac observes needs_input (while Turn 1 is still sleeping 400ms).
+    let mac_needs_input = wait_until(Duration::from_secs(5), || async {
+        let g: Value = http
+            .get(format!("{}/api/v1/goals/{}", node_mac.base_url, goal_id))
+            .bearer_auth(&node_mac.admin_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        g["tasks"][0]["status"] == "needs_input"
+    })
+    .await;
+    assert!(mac_needs_input);
+    assert!(
+        !turn1_guard_dropped.load(Ordering::SeqCst),
+        "Turn 1 must still be holding busy guard when Mac sends rapid answer"
+    );
+
+    let ans_started = std::time::Instant::now();
+    let ans_resp = http
+        .post(format!("{}/api/v1/goals/{}/control", node_mac.base_url, goal_id))
+        .bearer_auth(&node_mac.admin_token)
+        .json(&GoalControlRequest {
+            action: "answer".into(),
+            task_id: Some(t1_id.clone()),
+            text: Some("Use port 8080".into()),
+            from_peer: Some("human".into()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ans_resp.status().as_u16(), 200);
+    assert!(
+        ans_started.elapsed() < Duration::from_millis(300),
+        "goal_answer RPC must return immediately without blocking on Turn 1 exit"
+    );
+
+    let goal_done = wait_until(Duration::from_secs(8), || async {
+        let g: Value = http
+            .get(format!("{}/api/v1/goals/{}", node_mac.base_url, goal_id))
+            .bearer_auth(&node_mac.admin_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        g["goal"]["status"] == "completed"
+            && g["tasks"][0]["status"] == "done"
+            && g["tasks"][1]["status"] == "done"
+    })
+    .await;
+    assert!(goal_done, "Goal with t1->t2 should complete cleanly");
+    assert_eq!(busy.busy_defer_count(), 0, "Expected zero busy collisions");
+    assert!(
+        turn2_saw_turn1_dropped.load(Ordering::SeqCst),
+        "Turn 2 must run only after Turn 1 dropped its busy guard"
+    );
+    let recorded = dispatches.lock().unwrap();
+    assert_eq!(recorded.len(), 3);
+    assert_eq!(
+        recorded[1].strategy,
+        SessionStrategy::Existing {
+            session_id: "claude-real-sess-1".to_string()
+        },
+        "Turn 2 must resume discovered real session"
+    );
+    assert!(win_state.store.get_federation_inbound_task(&t1_id).unwrap().is_none());
+    win_srv.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn federated_goal_answer_survives_turn1_post_report_exit_error_and_grace_timeout() {
+    use flock_core::{
+        AdapterCapabilities, AdapterDispatchOutcome, AdapterDispatchRequest,
+        AdapterRoutingContext, FlockError, HarnessKind, HarnessRuntimeAdapter, PeerProfile,
+        SessionFilter, StreamDeltaPayload,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    enum SubcaseMode {
+        ExitErrorAfterReport,
+        HangUntilAborted,
+    }
+
+    struct EdgeCaseCliAdapter {
+        mode: SubcaseMode,
+        base_url: Arc<StdMutex<String>>,
+        peer_token: String,
+        win_state: Arc<StdMutex<Option<Arc<HubState>>>>,
+        busy: BusySessionTestRegistry,
+        dispatches: Arc<StdMutex<Vec<AdapterDispatchRequest>>>,
+        turn_count: Arc<AtomicUsize>,
+        turn1_aborted: Arc<AtomicBool>,
+        last_task_id: Arc<StdMutex<Option<String>>>,
+    }
+
+    struct AbortTracker {
+        armed: bool,
+        flag: Arc<AtomicBool>,
+    }
+    impl Drop for AbortTracker {
+        fn drop(&mut self) {
+            if self.armed {
+                self.flag.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl HarnessRuntimeAdapter for EdgeCaseCliAdapter {
+        fn kind(&self) -> HarnessKind {
+            HarnessKind::Claude
+        }
+        fn capabilities(&self) -> AdapterCapabilities {
+            AdapterCapabilities {
+                supports_cli: true,
+                ..Default::default()
+            }
+        }
+        async fn is_online(&self, _peer: &PeerProfile) -> bool {
+            true
+        }
+        async fn list_sessions(
+            &self,
+            _peer: &PeerProfile,
+            _filter: &SessionFilter,
+        ) -> flock_core::Result<Vec<SessionRef>> {
+            Ok(vec![])
+        }
+        async fn resolve_auto_session(
+            &self,
+            _peer: &PeerProfile,
+            _ctx: &AdapterRoutingContext,
+        ) -> flock_core::Result<Option<String>> {
+            Ok(None)
+        }
+        async fn refresh_session_states(
+            &self,
+            _peer: &PeerProfile,
+            _session_ids: &[String],
+        ) -> flock_core::Result<Vec<SessionRef>> {
+            Ok(vec![])
+        }
+        async fn is_session_idle(&self, peer: &PeerProfile, session_key: &str) -> flock_core::Result<bool> {
+            let set = self.busy.active.lock().unwrap();
+            Ok(!set.contains(&(peer.id.clone(), session_key.to_string())))
+        }
+        async fn dispatch(
+            &self,
+            req: AdapterDispatchRequest,
+        ) -> flock_core::Result<AdapterDispatchOutcome> {
+            let Some(mut guard) = self.busy.try_acquire(&req.peer.id, &req.session_key) else {
+                let reason = format!("Claude session '{}' is currently busy", req.session_key);
+                self.busy.record_defer(reason.clone());
+                return Ok(AdapterDispatchOutcome {
+                    actual_session_id: req.session_key,
+                    channel: "cli".to_string(),
+                    delivered: false,
+                    defer_reason: Some(reason),
+                    direct_reply: None,
+                });
+            };
+            let turn = self.turn_count.fetch_add(1, Ordering::SeqCst) + 1;
+            self.dispatches.lock().unwrap().push(req.clone());
+            let base_url = self.base_url.lock().unwrap().clone();
+            let resolved_task_id = if let Some(tid) = extract_gtask_id_from_req(&req) {
+                *self.last_task_id.lock().unwrap() = Some(tid.clone());
+                tid
+            } else {
+                self.last_task_id
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or_else(|| "gtask-missing".to_string())
+            };
+            let http = reqwest::Client::new();
+
+            if turn == 1 {
+                let real_sid = match self.mode {
+                    SubcaseMode::ExitErrorAfterReport => "claude-sess-err-1",
+                    SubcaseMode::HangUntilAborted => "claude-sess-hang-1",
+                };
+                assert!(guard.add_discovered_session(&req.peer.id, real_sid));
+                if let Some(st) = self.win_state.lock().unwrap().clone() {
+                    st.broadcast_ui(WsUiEvent::StreamDelta(StreamDeltaPayload {
+                        peer_id: req.peer.id.clone(),
+                        session_id: real_sid.to_string(),
+                        room_id: Some(req.room_id.clone()),
+                        message_id: None,
+                        kind: StreamDeltaKind::Text,
+                        delta: "Asking...".into(),
+                        call_id: None,
+                        tool_name: None,
+                        tool_input: None,
+                        tool_output: None,
+                        is_error: None,
+                    }));
+                }
+                let resp = http
+                    .post(format!("{base_url}/api/v1/goals/tasks/{resolved_task_id}/report"))
+                    .bearer_auth(&self.peer_token)
+                    .json(&GoalTaskReportRequest {
+                        status: GoalTaskStatus::NeedsInput,
+                        from_peer: Some("claude".into()),
+                        session_id: None,
+                        summary: None,
+                        question: Some("Continue?".into()),
+                    })
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status().as_u16(), 200);
+
+                match self.mode {
+                    SubcaseMode::ExitErrorAfterReport => {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        drop(guard);
+                        return Err(FlockError::Internal("simulated cli non-zero exit after needs_input".into()));
+                    }
+                    SubcaseMode::HangUntilAborted => {
+                        let mut tracker = AbortTracker {
+                            armed: true,
+                            flag: Arc::clone(&self.turn1_aborted),
+                        };
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                        tracker.armed = false;
+                    }
+                }
+            }
+
+            let resp = http
+                .post(format!("{base_url}/api/v1/goals/tasks/{resolved_task_id}/report"))
+                .bearer_auth(&self.peer_token)
+                .json(&GoalTaskReportRequest {
+                    status: GoalTaskStatus::Done,
+                    from_peer: Some("claude".into()),
+                    session_id: None,
+                    summary: Some("Recovered and finished".into()),
+                    question: None,
+                })
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status().as_u16(), 200);
+            drop(guard);
+            Ok(AdapterDispatchOutcome {
+                actual_session_id: match self.mode {
+                    SubcaseMode::ExitErrorAfterReport => "claude-sess-err-1".to_string(),
+                    SubcaseMode::HangUntilAborted => "claude-sess-hang-1".to_string(),
+                },
+                channel: "cli".to_string(),
+                delivered: true,
+                defer_reason: None,
+                direct_reply: Some("Recovered and finished".to_string()),
+            })
+        }
+    }
+
+    for (idx, mode) in [
+        SubcaseMode::ExitErrorAfterReport,
+        SubcaseMode::HangUntilAborted,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let is_hang = matches!(mode, SubcaseMode::HangUntilAborted);
+        let base_url_slot = Arc::new(StdMutex::new(String::new()));
+        let win_state_slot = Arc::new(StdMutex::new(None));
+        let busy = BusySessionTestRegistry::new();
+        let dispatches = Arc::new(StdMutex::new(Vec::new()));
+        let turn_count = Arc::new(AtomicUsize::new(0));
+        let turn1_aborted = Arc::new(AtomicBool::new(false));
+        let win_peer_token = format!("peer-token-win-edge-{idx}");
+
+        let adapter = Arc::new(EdgeCaseCliAdapter {
+            mode,
+            base_url: Arc::clone(&base_url_slot),
+            peer_token: win_peer_token.clone(),
+            win_state: Arc::clone(&win_state_slot),
+            busy: busy.clone(),
+            dispatches: Arc::clone(&dispatches),
+            turn_count: Arc::clone(&turn_count),
+            turn1_aborted: Arc::clone(&turn1_aborted),
+            last_task_id: Arc::new(StdMutex::new(None)),
+        });
+
+        let node_mac = start_federated_node(&format!("mac-edge-{idx}"), None).await;
+        let win_dir = tempfile::tempdir().unwrap();
+        let win_store = FlockStore::open(win_dir.path()).unwrap();
+        let win_admin_token = format!("admin-token-win-edge-{idx}");
+        let mut win_state = HubState::with_tokens(
+            win_store,
+            Some(win_peer_token.clone()),
+            Some(win_admin_token.clone()),
+        );
+        let win_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let win_addr = win_listener.local_addr().unwrap();
+        let win_base_url = format!("http://127.0.0.1:{}", win_addr.port());
+        *base_url_slot.lock().unwrap() = win_base_url.clone();
+        Arc::get_mut(&mut win_state)
+            .unwrap()
+            .runtime_adapters
+            .insert(HarnessKind::Claude, adapter);
+        if is_hang {
+            win_state.federation.set_inbound_prev_turn_grace_ms(150);
+        }
+        *win_state_slot.lock().unwrap() = Some(Arc::clone(&win_state));
+
+        let win_state_bg = Arc::clone(&win_state);
+        let win_srv = tokio::spawn(async move {
+            let _ = serve(win_listener, win_state_bg).await;
+        });
+        let _ = wait_until(Duration::from_secs(2), || async {
+            !win_state.federation.lan_urls().is_empty()
+        })
+        .await;
+
+        let http = reqwest::Client::new();
+        enable_federation(
+            &http,
+            &node_mac,
+            FederationListenMode::LoopbackOnly,
+            false,
+            Some(&node_mac.base_url),
+            vec![],
+            false,
+            false,
+        )
+        .await;
+        http.put(format!("{win_base_url}/api/v1/federation/config"))
+            .bearer_auth(&win_admin_token)
+            .json(&json!({
+                "enabled": true,
+                "listen_mode": "loopback_only",
+                "allow_any_proxy_host": false,
+                "public_url": win_base_url,
+                "allowed_hosts": [],
+                "udp_discovery_enabled": false,
+                "allow_remote_verify_cmd": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        let tok_res: Value = http
+            .post(format!("{win_base_url}/api/v1/federation/tokens"))
+            .bearer_auth(&win_admin_token)
+            .json(&json!({ "label": format!("mac-edge-{idx}") }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let win_token = tok_res["token"].as_str().unwrap().to_string();
+        http.post(format!("{}/api/v1/federation/hubs", node_mac.base_url))
+            .bearer_auth(&node_mac.admin_token)
+            .json(&json!({
+                "display_name": format!("WinEdge{idx}"),
+                "url": win_base_url,
+                "auth_token": win_token,
+                "peer_prefix": "win",
+                "auto_sync_peers": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            wait_until(Duration::from_secs(5), || async {
+                let peers: Vec<Value> = http
+                    .get(format!("{}/api/v1/peers", node_mac.base_url))
+                    .bearer_auth(&node_mac.admin_token)
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                peers.iter().any(|p| p["id"] == "win:claude" && p["online"] == true)
+            })
+            .await
+        );
+
+        let mac_ws = node_mac._dir.path().to_string_lossy().to_string();
+        let win_ws_dir = win_dir.path().join("edge_repo");
+        std::fs::create_dir_all(&win_ws_dir).unwrap();
+        let win_ws = win_ws_dir.to_string_lossy().to_string();
+
+        let goal_res: Value = http
+            .post(format!("{}/api/v1/goals", node_mac.base_url))
+            .bearer_auth(&node_mac.admin_token)
+            .json(&CreateGoalRequest {
+                title: format!("Edge case {idx}"),
+                description: "Survive post-report error / grace timeout".into(),
+                acceptance: None,
+                workspace_path: mac_ws,
+                from_peer: Some("human".into()),
+                from_session: None,
+                callback_mode: Default::default(),
+                lease_timeout_secs: Some(300),
+                parent_goal_id: None,
+                parent_task_id: None,
+                tasks: vec![GoalTaskInput {
+                    key: "t1".into(),
+                    title: "Edge task".into(),
+                    instruction: "Ask then resume".into(),
+                    assignee_peer: "win:claude".into(),
+                    blocked_by: vec![],
+                    workspace_path: Some(win_ws),
+                    lock_key: None,
+                    verify_cmd: None,
+                }],
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let goal_id = goal_res["goal"]["id"].as_str().unwrap().to_string();
+        let task_id = goal_res["tasks"][0]["id"].as_str().unwrap().to_string();
+
+        assert!(
+            wait_until(Duration::from_secs(5), || async {
+                let g: Value = http
+                    .get(format!("{}/api/v1/goals/{}", node_mac.base_url, goal_id))
+                    .bearer_auth(&node_mac.admin_token)
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                g["tasks"][0]["status"] == "needs_input"
+            })
+            .await
+        );
+
+        let ans_resp = http
+            .post(format!("{}/api/v1/goals/{}/control", node_mac.base_url, goal_id))
+            .bearer_auth(&node_mac.admin_token)
+            .json(&GoalControlRequest {
+                action: "answer".into(),
+                task_id: Some(task_id.clone()),
+                text: Some("Go ahead".into()),
+                from_peer: Some("human".into()),
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ans_resp.status().as_u16(), 200);
+
+        let done = wait_until(Duration::from_secs(6), || async {
+            let g: Value = http
+                .get(format!("{}/api/v1/goals/{}", node_mac.base_url, goal_id))
+                .bearer_auth(&node_mac.admin_token)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            g["goal"]["status"] == "completed" && g["tasks"][0]["status"] == "done"
+        })
+        .await;
+        assert!(done, "Subcase {idx} should complete cleanly");
+        assert_eq!(busy.busy_defer_count(), 0);
+        assert_eq!(dispatches.lock().unwrap().len(), 2);
+        if is_hang {
+            assert!(
+                turn1_aborted.load(Ordering::SeqCst),
+                "Hung Turn 1 must be aborted after grace timeout"
+            );
+            assert_eq!(
+                dispatches.lock().unwrap()[1].strategy,
+                SessionStrategy::Existing {
+                    session_id: "claude-sess-hang-1".to_string()
+                }
+            );
+        } else {
+            assert_eq!(
+                dispatches.lock().unwrap()[1].strategy,
+                SessionStrategy::Existing {
+                    session_id: "claude-sess-err-1".to_string()
+                }
+            );
+        }
+        win_srv.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn federated_goal_cancel_during_answer_handoff_aborts_both_turns() {
+    use flock_core::{
+        AdapterCapabilities, AdapterDispatchOutcome, AdapterDispatchRequest,
+        AdapterRoutingContext, HarnessKind, HarnessRuntimeAdapter, PeerProfile, SessionFilter,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct CancelHandoffAdapter {
+        base_url: Arc<StdMutex<String>>,
+        peer_token: String,
+        busy: BusySessionTestRegistry,
+        dispatch_count: Arc<AtomicUsize>,
+        turn1_aborted: Arc<AtomicBool>,
+    }
+
+    struct DropFlag(bool, Arc<AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            if self.0 {
+                self.1.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl HarnessRuntimeAdapter for CancelHandoffAdapter {
+        fn kind(&self) -> HarnessKind {
+            HarnessKind::Claude
+        }
+        fn capabilities(&self) -> AdapterCapabilities {
+            AdapterCapabilities {
+                supports_cli: true,
+                ..Default::default()
+            }
+        }
+        async fn is_online(&self, _peer: &PeerProfile) -> bool {
+            true
+        }
+        async fn list_sessions(
+            &self,
+            _peer: &PeerProfile,
+            _filter: &SessionFilter,
+        ) -> flock_core::Result<Vec<SessionRef>> {
+            Ok(vec![])
+        }
+        async fn resolve_auto_session(
+            &self,
+            _peer: &PeerProfile,
+            _ctx: &AdapterRoutingContext,
+        ) -> flock_core::Result<Option<String>> {
+            Ok(None)
+        }
+        async fn refresh_session_states(
+            &self,
+            _peer: &PeerProfile,
+            _session_ids: &[String],
+        ) -> flock_core::Result<Vec<SessionRef>> {
+            Ok(vec![])
+        }
+        async fn is_session_idle(&self, peer: &PeerProfile, session_key: &str) -> flock_core::Result<bool> {
+            let set = self.busy.active.lock().unwrap();
+            Ok(!set.contains(&(peer.id.clone(), session_key.to_string())))
+        }
+        async fn dispatch(
+            &self,
+            req: AdapterDispatchRequest,
+        ) -> flock_core::Result<AdapterDispatchOutcome> {
+            let _guard = self.busy.try_acquire(&req.peer.id, &req.session_key);
+            self.dispatch_count.fetch_add(1, Ordering::SeqCst);
+            let base_url = self.base_url.lock().unwrap().clone();
+            let resolved_task_id = extract_gtask_id(&req);
+            let http = reqwest::Client::new();
+            let resp = http
+                .post(format!("{base_url}/api/v1/goals/tasks/{resolved_task_id}/report"))
+                .bearer_auth(&self.peer_token)
+                .json(&GoalTaskReportRequest {
+                    status: GoalTaskStatus::NeedsInput,
+                    from_peer: Some("claude".into()),
+                    session_id: None,
+                    summary: None,
+                    question: Some("Hold while cancelling".into()),
+                })
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status().as_u16(), 200);
+
+            let mut df = DropFlag(true, Arc::clone(&self.turn1_aborted));
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            df.0 = false;
+            Ok(AdapterDispatchOutcome {
+                actual_session_id: "claude-cancel-1".into(),
+                channel: "cli".into(),
+                delivered: true,
+                defer_reason: None,
+                direct_reply: None,
+            })
+        }
+    }
+
+    let base_url_slot = Arc::new(StdMutex::new(String::new()));
+    let busy = BusySessionTestRegistry::new();
+    let dispatch_count = Arc::new(AtomicUsize::new(0));
+    let turn1_aborted = Arc::new(AtomicBool::new(false));
+    let win_peer_token = "peer-token-win-cancel-handoff".to_string();
+
+    let adapter = Arc::new(CancelHandoffAdapter {
+        base_url: Arc::clone(&base_url_slot),
+        peer_token: win_peer_token.clone(),
+        busy,
+        dispatch_count: Arc::clone(&dispatch_count),
+        turn1_aborted: Arc::clone(&turn1_aborted),
+    });
+
+    let node_mac = start_federated_node("mac-cancel-ho", None).await;
+    let win_dir = tempfile::tempdir().unwrap();
+    let win_store = FlockStore::open(win_dir.path()).unwrap();
+    let win_admin_token = "admin-token-win-cancel-ho".to_string();
+    let mut win_state = HubState::with_tokens(
+        win_store,
+        Some(win_peer_token.clone()),
+        Some(win_admin_token.clone()),
+    );
+    let win_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let win_addr = win_listener.local_addr().unwrap();
+    let win_base_url = format!("http://127.0.0.1:{}", win_addr.port());
+    *base_url_slot.lock().unwrap() = win_base_url.clone();
+    Arc::get_mut(&mut win_state)
+        .unwrap()
+        .runtime_adapters
+        .insert(HarnessKind::Claude, adapter);
+
+    let win_state_bg = Arc::clone(&win_state);
+    let win_srv = tokio::spawn(async move {
+        let _ = serve(win_listener, win_state_bg).await;
+    });
+    let _ = wait_until(Duration::from_secs(2), || async {
+        !win_state.federation.lan_urls().is_empty()
+    })
+    .await;
+
+    let http = reqwest::Client::new();
+    enable_federation(
+        &http,
+        &node_mac,
+        FederationListenMode::LoopbackOnly,
+        false,
+        Some(&node_mac.base_url),
+        vec![],
+        false,
+        false,
+    )
+    .await;
+    http.put(format!("{win_base_url}/api/v1/federation/config"))
+        .bearer_auth(&win_admin_token)
+        .json(&json!({
+            "enabled": true,
+            "listen_mode": "loopback_only",
+            "allow_any_proxy_host": false,
+            "public_url": win_base_url,
+            "allowed_hosts": [],
+            "udp_discovery_enabled": false,
+            "allow_remote_verify_cmd": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    let tok_res: Value = http
+        .post(format!("{win_base_url}/api/v1/federation/tokens"))
+        .bearer_auth(&win_admin_token)
+        .json(&json!({ "label": "mac-cancel-ho" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let win_token = tok_res["token"].as_str().unwrap().to_string();
+    http.post(format!("{}/api/v1/federation/hubs", node_mac.base_url))
+        .bearer_auth(&node_mac.admin_token)
+        .json(&json!({
+            "display_name": "WinCancelHo",
+            "url": win_base_url,
+            "auth_token": win_token,
+            "peer_prefix": "win",
+            "auto_sync_peers": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        wait_until(Duration::from_secs(5), || async {
+            let peers: Vec<Value> = http
+                .get(format!("{}/api/v1/peers", node_mac.base_url))
+                .bearer_auth(&node_mac.admin_token)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            peers.iter().any(|p| p["id"] == "win:claude" && p["online"] == true)
+        })
+        .await
+    );
+
+    let mac_ws = node_mac._dir.path().to_string_lossy().to_string();
+    let win_ws_dir = win_dir.path().join("cancel_repo");
+    std::fs::create_dir_all(&win_ws_dir).unwrap();
+    let win_ws = win_ws_dir.to_string_lossy().to_string();
+
+    let goal_res: Value = http
+        .post(format!("{}/api/v1/goals", node_mac.base_url))
+        .bearer_auth(&node_mac.admin_token)
+        .json(&CreateGoalRequest {
+            title: "Cancel during answer handoff".into(),
+            description: "Aborts both Turn 1 and waiting Turn 2".into(),
+            acceptance: None,
+            workspace_path: mac_ws,
+            from_peer: Some("human".into()),
+            from_session: None,
+            callback_mode: Default::default(),
+            lease_timeout_secs: Some(300),
+            parent_goal_id: None,
+            parent_task_id: None,
+            tasks: vec![GoalTaskInput {
+                key: "t1".into(),
+                title: "Cancel target".into(),
+                instruction: "Report needs_input and wait".into(),
+                assignee_peer: "win:claude".into(),
+                blocked_by: vec![],
+                workspace_path: Some(win_ws),
+                lock_key: None,
+                verify_cmd: None,
+            }],
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let goal_id = goal_res["goal"]["id"].as_str().unwrap().to_string();
+    let task_id = goal_res["tasks"][0]["id"].as_str().unwrap().to_string();
+
+    assert!(
+        wait_until(Duration::from_secs(5), || async {
+            let g: Value = http
+                .get(format!("{}/api/v1/goals/{}", node_mac.base_url, goal_id))
+                .bearer_auth(&node_mac.admin_token)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            g["tasks"][0]["status"] == "needs_input"
+        })
+        .await
+    );
+
+    let ans_resp = http
+        .post(format!("{}/api/v1/goals/{}/control", node_mac.base_url, goal_id))
+        .bearer_auth(&node_mac.admin_token)
+        .json(&GoalControlRequest {
+            action: "answer".into(),
+            task_id: Some(task_id.clone()),
+            text: Some("Proceed".into()),
+            from_peer: Some("human".into()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ans_resp.status().as_u16(), 200);
+
+    assert!(
+        wait_until(Duration::from_secs(2), || async {
+            win_state.federation.active_inbound_task_count(&task_id) == 2
+        })
+        .await,
+        "Both Turn 1 and waiting Turn 2 should be registered"
+    );
+
+    let cancel_resp = http
+        .post(format!("{}/api/v1/goals/{}/control", node_mac.base_url, goal_id))
+        .bearer_auth(&node_mac.admin_token)
+        .json(&GoalControlRequest {
+            action: "cancel".into(),
+            task_id: None,
+            text: Some("abort handoff".into()),
+            from_peer: Some("human".into()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cancel_resp.status().as_u16(), 200);
+
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            turn1_aborted.load(Ordering::SeqCst)
+                && win_state.federation.active_inbound_task_count(&task_id) == 0
+                && win_state
+                    .store
+                    .get_federation_inbound_task(&task_id)
+                    .unwrap()
+                    .is_none()
+        })
+        .await,
+        "Cancel must abort both turns and clean up inbound state"
+    );
+    assert_eq!(
+        dispatch_count.load(Ordering::SeqCst),
+        1,
+        "Turn 2 must never dispatch after cancel"
+    );
+    win_srv.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn federated_goal_retry_resets_stale_worker_session_id_and_avoids_busy_collision() {
+    use flock_core::{
+        AdapterCapabilities, AdapterDispatchOutcome, AdapterDispatchRequest,
+        AdapterRoutingContext, HarnessKind, HarnessRuntimeAdapter, PeerProfile, SessionFilter,
+        StreamDeltaPayload,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct RetryCliAdapter {
+        base_url: Arc<StdMutex<String>>,
+        peer_token: String,
+        win_state: Arc<StdMutex<Option<Arc<HubState>>>>,
+        busy: BusySessionTestRegistry,
+        dispatches: Arc<StdMutex<Vec<AdapterDispatchRequest>>>,
+        attempt_count: Arc<AtomicUsize>,
+        attempt1_exited_or_aborted: Arc<AtomicBool>,
+    }
+
+    struct ExitSignal(Arc<AtomicBool>);
+    impl Drop for ExitSignal {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl HarnessRuntimeAdapter for RetryCliAdapter {
+        fn kind(&self) -> HarnessKind {
+            HarnessKind::Claude
+        }
+        fn capabilities(&self) -> AdapterCapabilities {
+            AdapterCapabilities {
+                supports_cli: true,
+                ..Default::default()
+            }
+        }
+        async fn is_online(&self, _peer: &PeerProfile) -> bool {
+            true
+        }
+        async fn list_sessions(
+            &self,
+            _peer: &PeerProfile,
+            _filter: &SessionFilter,
+        ) -> flock_core::Result<Vec<SessionRef>> {
+            Ok(vec![])
+        }
+        async fn resolve_auto_session(
+            &self,
+            _peer: &PeerProfile,
+            _ctx: &AdapterRoutingContext,
+        ) -> flock_core::Result<Option<String>> {
+            Ok(None)
+        }
+        async fn refresh_session_states(
+            &self,
+            _peer: &PeerProfile,
+            _session_ids: &[String],
+        ) -> flock_core::Result<Vec<SessionRef>> {
+            Ok(vec![])
+        }
+        async fn is_session_idle(&self, peer: &PeerProfile, session_key: &str) -> flock_core::Result<bool> {
+            let set = self.busy.active.lock().unwrap();
+            Ok(!set.contains(&(peer.id.clone(), session_key.to_string())))
+        }
+        async fn dispatch(
+            &self,
+            req: AdapterDispatchRequest,
+        ) -> flock_core::Result<AdapterDispatchOutcome> {
+            let Some(mut guard) = self.busy.try_acquire(&req.peer.id, &req.session_key) else {
+                let reason = format!("Claude session '{}' is currently busy", req.session_key);
+                self.busy.record_defer(reason.clone());
+                return Ok(AdapterDispatchOutcome {
+                    actual_session_id: req.session_key,
+                    channel: "cli".to_string(),
+                    delivered: false,
+                    defer_reason: Some(reason),
+                    direct_reply: None,
+                });
+            };
+            let attempt = self.attempt_count.fetch_add(1, Ordering::SeqCst) + 1;
+            self.dispatches.lock().unwrap().push(req.clone());
+            let base_url = self.base_url.lock().unwrap().clone();
+            let resolved_task_id = extract_gtask_id(&req);
+            let http = reqwest::Client::new();
+
+            if attempt == 1 {
+                let _exit_sig = ExitSignal(Arc::clone(&self.attempt1_exited_or_aborted));
+                let stale_sid = "claude-stale-retry-sess-1";
+                assert!(guard.add_discovered_session(&req.peer.id, stale_sid));
+                if let Some(st) = self.win_state.lock().unwrap().clone() {
+                    st.broadcast_ui(WsUiEvent::StreamDelta(StreamDeltaPayload {
+                        peer_id: req.peer.id.clone(),
+                        session_id: stale_sid.to_string(),
+                        room_id: Some(req.room_id.clone()),
+                        message_id: None,
+                        kind: StreamDeltaKind::Text,
+                        delta: "Failing...".into(),
+                        call_id: None,
+                        tool_name: None,
+                        tool_input: None,
+                        tool_output: None,
+                        is_error: None,
+                    }));
+                }
+                let resp = http
+                    .post(format!("{base_url}/api/v1/goals/tasks/{resolved_task_id}/report"))
+                    .bearer_auth(&self.peer_token)
+                    .json(&GoalTaskReportRequest {
+                        status: GoalTaskStatus::Failed,
+                        from_peer: Some("claude".into()),
+                        session_id: None,
+                        summary: Some("Transient failure".into()),
+                        question: None,
+                    })
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status().as_u16(), 200);
+
+                // Stay busy for 350ms after reporting failed.
+                tokio::time::sleep(Duration::from_millis(350)).await;
+                drop(guard);
+                return Ok(AdapterDispatchOutcome {
+                    actual_session_id: stale_sid.to_string(),
+                    channel: "cli".into(),
+                    delivered: true,
+                    defer_reason: None,
+                    direct_reply: Some("Failed".into()),
+                });
+            }
+
+            assert!(
+                self.attempt1_exited_or_aborted.load(Ordering::SeqCst),
+                "Attempt 2 must only run after Attempt 1 cleaned up"
+            );
+            // Verify worker_session_id on inbound row was reset to NULL before Attempt 2 ran.
+            if let Some(st) = self.win_state.lock().unwrap().clone() {
+                let row = st
+                    .store
+                    .get_federation_inbound_task(&resolved_task_id)
+                    .unwrap()
+                    .expect("inbound row should exist for Attempt 2");
+                assert_eq!(
+                    row.worker_session_id, None,
+                    "retry must reset stale worker_session_id to NULL"
+                );
+            }
+
+            let resp = http
+                .post(format!("{base_url}/api/v1/goals/tasks/{resolved_task_id}/report"))
+                .bearer_auth(&self.peer_token)
+                .json(&GoalTaskReportRequest {
+                    status: GoalTaskStatus::Done,
+                    from_peer: Some("claude".into()),
+                    session_id: None,
+                    summary: Some("Succeeded on retry".into()),
+                    question: None,
+                })
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status().as_u16(), 200);
+            drop(guard);
+            Ok(AdapterDispatchOutcome {
+                actual_session_id: "claude-fresh-retry-sess-2".to_string(),
+                channel: "cli".to_string(),
+                delivered: true,
+                defer_reason: None,
+                direct_reply: Some("Succeeded on retry".into()),
+            })
+        }
+    }
+
+    let base_url_slot = Arc::new(StdMutex::new(String::new()));
+    let win_state_slot = Arc::new(StdMutex::new(None));
+    let busy = BusySessionTestRegistry::new();
+    let dispatches = Arc::new(StdMutex::new(Vec::new()));
+    let attempt_count = Arc::new(AtomicUsize::new(0));
+    let attempt1_exited_or_aborted = Arc::new(AtomicBool::new(false));
+    let win_peer_token = "peer-token-win-retry-1".to_string();
+
+    let adapter = Arc::new(RetryCliAdapter {
+        base_url: Arc::clone(&base_url_slot),
+        peer_token: win_peer_token.clone(),
+        win_state: Arc::clone(&win_state_slot),
+        busy: busy.clone(),
+        dispatches: Arc::clone(&dispatches),
+        attempt_count: Arc::clone(&attempt_count),
+        attempt1_exited_or_aborted: Arc::clone(&attempt1_exited_or_aborted),
+    });
+
+    let node_mac = start_federated_node("mac-retry-1", None).await;
+    let win_dir = tempfile::tempdir().unwrap();
+    let win_store = FlockStore::open(win_dir.path()).unwrap();
+    let win_admin_token = "admin-token-win-retry-1".to_string();
+    let mut win_state = HubState::with_tokens(
+        win_store,
+        Some(win_peer_token.clone()),
+        Some(win_admin_token.clone()),
+    );
+    let win_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let win_addr = win_listener.local_addr().unwrap();
+    let win_base_url = format!("http://127.0.0.1:{}", win_addr.port());
+    *base_url_slot.lock().unwrap() = win_base_url.clone();
+    Arc::get_mut(&mut win_state)
+        .unwrap()
+        .runtime_adapters
+        .insert(HarnessKind::Claude, adapter);
+    *win_state_slot.lock().unwrap() = Some(Arc::clone(&win_state));
+
+    let win_state_bg = Arc::clone(&win_state);
+    let win_srv = tokio::spawn(async move {
+        let _ = serve(win_listener, win_state_bg).await;
+    });
+    let _ = wait_until(Duration::from_secs(2), || async {
+        !win_state.federation.lan_urls().is_empty()
+    })
+    .await;
+
+    let http = reqwest::Client::new();
+    enable_federation(
+        &http,
+        &node_mac,
+        FederationListenMode::LoopbackOnly,
+        false,
+        Some(&node_mac.base_url),
+        vec![],
+        false,
+        false,
+    )
+    .await;
+    http.put(format!("{win_base_url}/api/v1/federation/config"))
+        .bearer_auth(&win_admin_token)
+        .json(&json!({
+            "enabled": true,
+            "listen_mode": "loopback_only",
+            "allow_any_proxy_host": false,
+            "public_url": win_base_url,
+            "allowed_hosts": [],
+            "udp_discovery_enabled": false,
+            "allow_remote_verify_cmd": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    let tok_res: Value = http
+        .post(format!("{win_base_url}/api/v1/federation/tokens"))
+        .bearer_auth(&win_admin_token)
+        .json(&json!({ "label": "mac-retry" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let win_token = tok_res["token"].as_str().unwrap().to_string();
+    http.post(format!("{}/api/v1/federation/hubs", node_mac.base_url))
+        .bearer_auth(&node_mac.admin_token)
+        .json(&json!({
+            "display_name": "WinRetry",
+            "url": win_base_url,
+            "auth_token": win_token,
+            "peer_prefix": "win",
+            "auto_sync_peers": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        wait_until(Duration::from_secs(5), || async {
+            let peers: Vec<Value> = http
+                .get(format!("{}/api/v1/peers", node_mac.base_url))
+                .bearer_auth(&node_mac.admin_token)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            peers.iter().any(|p| p["id"] == "win:claude" && p["online"] == true)
+        })
+        .await
+    );
+
+    let mac_ws = node_mac._dir.path().to_string_lossy().to_string();
+    let win_ws_dir = win_dir.path().join("retry_repo");
+    std::fs::create_dir_all(&win_ws_dir).unwrap();
+    let win_ws = win_ws_dir.to_string_lossy().to_string();
+
+    let goal_res: Value = http
+        .post(format!("{}/api/v1/goals", node_mac.base_url))
+        .bearer_auth(&node_mac.admin_token)
+        .json(&CreateGoalRequest {
+            title: "Retry stale session reset".into(),
+            description: "Retry aborts exiting attempt 1 and resets worker_session_id".into(),
+            acceptance: None,
+            workspace_path: mac_ws,
+            from_peer: Some("human".into()),
+            from_session: None,
+            callback_mode: Default::default(),
+            lease_timeout_secs: Some(300),
+            parent_goal_id: None,
+            parent_task_id: None,
+            tasks: vec![GoalTaskInput {
+                key: "t1".into(),
+                title: "Fail then retry".into(),
+                instruction: "Fail once then succeed".into(),
+                assignee_peer: "win:claude".into(),
+                blocked_by: vec![],
+                workspace_path: Some(win_ws),
+                lock_key: None,
+                verify_cmd: None,
+            }],
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let goal_id = goal_res["goal"]["id"].as_str().unwrap().to_string();
+    let task_id = goal_res["tasks"][0]["id"].as_str().unwrap().to_string();
+
+    assert!(
+        wait_until(Duration::from_secs(5), || async {
+            let g: Value = http
+                .get(format!("{}/api/v1/goals/{}", node_mac.base_url, goal_id))
+                .bearer_auth(&node_mac.admin_token)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            g["tasks"][0]["status"] == "failed"
+        })
+        .await
+    );
+
+    let retry_resp = http
+        .post(format!("{}/api/v1/goals/{}/control", node_mac.base_url, goal_id))
+        .bearer_auth(&node_mac.admin_token)
+        .json(&GoalControlRequest {
+            action: "retry".into(),
+            task_id: Some(task_id.clone()),
+            text: None,
+            from_peer: Some("human".into()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(retry_resp.status().as_u16(), 200);
+
+    let done = wait_until(Duration::from_secs(6), || async {
+        let g: Value = http
+            .get(format!("{}/api/v1/goals/{}", node_mac.base_url, goal_id))
+            .bearer_auth(&node_mac.admin_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        g["goal"]["status"] == "completed" && g["tasks"][0]["status"] == "done"
+    })
+    .await;
+    assert!(done, "Goal should complete after retry");
+    assert_eq!(busy.busy_defer_count(), 0);
+    let recorded = dispatches.lock().unwrap();
+    assert_eq!(recorded.len(), 2);
+    assert!(matches!(recorded[1].strategy, SessionStrategy::New { .. }));
+    assert_ne!(
+        recorded[0].session_key, recorded[1].session_key,
+        "Retry must generate a distinct :tN placeholder session_key"
+    );
+    win_srv.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn federated_goal_dsh_rapid_answer_waits_for_session_idle() {
+    use flock_core::{
+        AdapterCapabilities, AdapterDispatchOutcome, AdapterDispatchRequest,
+        AdapterRoutingContext, HarnessKind, HarnessRuntimeAdapter, PeerProfile, SessionFilter,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct MockDshGoalAdapter {
+        base_url: Arc<StdMutex<String>>,
+        peer_token: String,
+        win_state: Arc<StdMutex<Option<Arc<HubState>>>>,
+        idle: Arc<AtomicBool>,
+        dispatches: Arc<StdMutex<Vec<AdapterDispatchRequest>>>,
+        turn_count: Arc<AtomicUsize>,
+        turn2_dispatched_while_idle: Arc<AtomicBool>,
+        last_task_id: Arc<StdMutex<Option<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl HarnessRuntimeAdapter for MockDshGoalAdapter {
+        fn kind(&self) -> HarnessKind {
+            HarnessKind::DshDesktop
+        }
+        fn capabilities(&self) -> AdapterCapabilities {
+            AdapterCapabilities::default()
+        }
+        async fn is_online(&self, _peer: &PeerProfile) -> bool {
+            true
+        }
+        async fn list_sessions(
+            &self,
+            _peer: &PeerProfile,
+            _filter: &SessionFilter,
+        ) -> flock_core::Result<Vec<SessionRef>> {
+            Ok(vec![])
+        }
+        async fn resolve_auto_session(
+            &self,
+            _peer: &PeerProfile,
+            _ctx: &AdapterRoutingContext,
+        ) -> flock_core::Result<Option<String>> {
+            Ok(None)
+        }
+        async fn refresh_session_states(
+            &self,
+            _peer: &PeerProfile,
+            _session_ids: &[String],
+        ) -> flock_core::Result<Vec<SessionRef>> {
+            Ok(vec![])
+        }
+        async fn is_session_idle(&self, _peer: &PeerProfile, _session_key: &str) -> flock_core::Result<bool> {
+            Ok(self.idle.load(Ordering::SeqCst))
+        }
+        async fn dispatch(
+            &self,
+            req: AdapterDispatchRequest,
+        ) -> flock_core::Result<AdapterDispatchOutcome> {
+            let turn = self.turn_count.fetch_add(1, Ordering::SeqCst) + 1;
+            self.dispatches.lock().unwrap().push(req.clone());
+            let base_url = self.base_url.lock().unwrap().clone();
+            let resolved_task_id = if let Some(tid) = extract_gtask_id_from_req(&req) {
+                *self.last_task_id.lock().unwrap() = Some(tid.clone());
+                tid
+            } else {
+                self.last_task_id
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or_else(|| "gtask-missing".to_string())
+            };
+            let http = reqwest::Client::new();
+
+            if turn == 1 {
+                self.idle.store(false, Ordering::SeqCst);
+                let idle_clone = Arc::clone(&self.idle);
+                let win_state_clone = self.win_state.lock().unwrap().clone();
+                let room_id = req.room_id.clone();
+                let peer_token = self.peer_token.clone();
+
+                // Simulate DSH returning immediately with dsh_ws while session remains busy for 220ms.
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    let resp = http
+                        .post(format!("{base_url}/api/v1/goals/tasks/{resolved_task_id}/report"))
+                        .bearer_auth(&peer_token)
+                        .json(&GoalTaskReportRequest {
+                            status: GoalTaskStatus::NeedsInput,
+                            from_peer: Some("dsh".into()),
+                            session_id: Some("dsh-sess-1".into()),
+                            summary: None,
+                            question: Some("Confirm DSH action?".into()),
+                        })
+                        .send()
+                        .await
+                        .unwrap();
+                    assert_eq!(resp.status().as_u16(), 200);
+
+                    // Fire a stale turn_completed while still settling/answering.
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    if let Some(ref st) = win_state_clone {
+                        flock_hub::goal::on_session_turn_completed(
+                            Arc::clone(st),
+                            "dsh",
+                            "dsh-sess-1",
+                            Some(&room_id),
+                            "Need user input first",
+                        )
+                        .await;
+                    }
+
+                    tokio::time::sleep(Duration::from_millis(140)).await;
+                    idle_clone.store(true, Ordering::SeqCst);
+                    if let Some(st) = win_state_clone {
+                        st.queue_notify.notify_one();
+                    }
+                });
+
+                return Ok(AdapterDispatchOutcome {
+                    actual_session_id: "dsh-sess-1".to_string(),
+                    channel: "dsh_ws".to_string(),
+                    delivered: true,
+                    defer_reason: None,
+                    direct_reply: None,
+                });
+            }
+
+            self.turn2_dispatched_while_idle
+                .store(self.idle.load(Ordering::SeqCst), Ordering::SeqCst);
+            let resp = http
+                .post(format!("{base_url}/api/v1/goals/tasks/{resolved_task_id}/report"))
+                .bearer_auth(&self.peer_token)
+                .json(&GoalTaskReportRequest {
+                    status: GoalTaskStatus::Done,
+                    from_peer: Some("dsh".into()),
+                    session_id: Some("dsh-sess-1".into()),
+                    summary: Some("DSH completed after idle".into()),
+                    question: None,
+                })
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status().as_u16(), 200);
+
+            Ok(AdapterDispatchOutcome {
+                actual_session_id: "dsh-sess-1".to_string(),
+                channel: "dsh_ws".to_string(),
+                delivered: true,
+                defer_reason: None,
+                direct_reply: None,
+            })
+        }
+    }
+
+    let base_url_slot = Arc::new(StdMutex::new(String::new()));
+    let win_state_slot = Arc::new(StdMutex::new(None));
+    let idle = Arc::new(AtomicBool::new(true));
+    let dispatches = Arc::new(StdMutex::new(Vec::new()));
+    let turn_count = Arc::new(AtomicUsize::new(0));
+    let turn2_dispatched_while_idle = Arc::new(AtomicBool::new(false));
+    let win_peer_token = "peer-token-win-dsh-1".to_string();
+
+    let adapter = Arc::new(MockDshGoalAdapter {
+        base_url: Arc::clone(&base_url_slot),
+        peer_token: win_peer_token.clone(),
+        win_state: Arc::clone(&win_state_slot),
+        idle: Arc::clone(&idle),
+        dispatches: Arc::clone(&dispatches),
+        turn_count: Arc::clone(&turn_count),
+        turn2_dispatched_while_idle: Arc::clone(&turn2_dispatched_while_idle),
+        last_task_id: Arc::new(StdMutex::new(None)),
+    });
+
+    let node_mac = start_federated_node("mac-dsh-1", None).await;
+    let win_dir = tempfile::tempdir().unwrap();
+    let win_store = FlockStore::open(win_dir.path()).unwrap();
+    let win_admin_token = "admin-token-win-dsh-1".to_string();
+    let mut win_state = HubState::with_tokens(
+        win_store,
+        Some(win_peer_token.clone()),
+        Some(win_admin_token.clone()),
+    );
+    let win_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let win_addr = win_listener.local_addr().unwrap();
+    let win_base_url = format!("http://127.0.0.1:{}", win_addr.port());
+    *base_url_slot.lock().unwrap() = win_base_url.clone();
+    Arc::get_mut(&mut win_state)
+        .unwrap()
+        .runtime_adapters
+        .insert(HarnessKind::DshDesktop, adapter);
+    *win_state_slot.lock().unwrap() = Some(Arc::clone(&win_state));
+
+    let win_state_bg = Arc::clone(&win_state);
+    let win_srv = tokio::spawn(async move {
+        let _ = serve(win_listener, win_state_bg).await;
+    });
+    let _ = wait_until(Duration::from_secs(2), || async {
+        !win_state.federation.lan_urls().is_empty()
+    })
+    .await;
+
+    let http = reqwest::Client::new();
+    enable_federation(
+        &http,
+        &node_mac,
+        FederationListenMode::LoopbackOnly,
+        false,
+        Some(&node_mac.base_url),
+        vec![],
+        false,
+        false,
+    )
+    .await;
+    http.put(format!("{win_base_url}/api/v1/federation/config"))
+        .bearer_auth(&win_admin_token)
+        .json(&json!({
+            "enabled": true,
+            "listen_mode": "loopback_only",
+            "allow_any_proxy_host": false,
+            "public_url": win_base_url,
+            "allowed_hosts": [],
+            "udp_discovery_enabled": false,
+            "allow_remote_verify_cmd": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    let tok_res: Value = http
+        .post(format!("{win_base_url}/api/v1/federation/tokens"))
+        .bearer_auth(&win_admin_token)
+        .json(&json!({ "label": "mac-dsh" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let win_token = tok_res["token"].as_str().unwrap().to_string();
+    http.post(format!("{}/api/v1/federation/hubs", node_mac.base_url))
+        .bearer_auth(&node_mac.admin_token)
+        .json(&json!({
+            "display_name": "WinDsh",
+            "url": win_base_url,
+            "auth_token": win_token,
+            "peer_prefix": "win",
+            "auto_sync_peers": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        wait_until(Duration::from_secs(5), || async {
+            let peers: Vec<Value> = http
+                .get(format!("{}/api/v1/peers", node_mac.base_url))
+                .bearer_auth(&node_mac.admin_token)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            peers.iter().any(|p| p["id"] == "win:dsh" && p["online"] == true)
+        })
+        .await
+    );
+
+    let mac_ws = node_mac._dir.path().to_string_lossy().to_string();
+    let win_ws_dir = win_dir.path().join("dsh_repo");
+    std::fs::create_dir_all(&win_ws_dir).unwrap();
+    let win_ws = win_ws_dir.to_string_lossy().to_string();
+
+    let goal_res: Value = http
+        .post(format!("{}/api/v1/goals", node_mac.base_url))
+        .bearer_auth(&node_mac.admin_token)
+        .json(&CreateGoalRequest {
+            title: "DSH rapid answer waits for idle".into(),
+            description: "Wait for is_session_idle before injecting answer".into(),
+            acceptance: None,
+            workspace_path: mac_ws,
+            from_peer: Some("human".into()),
+            from_session: None,
+            callback_mode: Default::default(),
+            lease_timeout_secs: Some(300),
+            parent_goal_id: None,
+            parent_task_id: None,
+            tasks: vec![GoalTaskInput {
+                key: "t1".into(),
+                title: "DSH task".into(),
+                instruction: "Ask then finish".into(),
+                assignee_peer: "win:dsh".into(),
+                blocked_by: vec![],
+                workspace_path: Some(win_ws),
+                lock_key: None,
+                verify_cmd: None,
+            }],
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let goal_id = goal_res["goal"]["id"].as_str().unwrap().to_string();
+    let task_id = goal_res["tasks"][0]["id"].as_str().unwrap().to_string();
+
+    assert!(
+        wait_until(Duration::from_secs(5), || async {
+            let g: Value = http
+                .get(format!("{}/api/v1/goals/{}", node_mac.base_url, goal_id))
+                .bearer_auth(&node_mac.admin_token)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            g["tasks"][0]["status"] == "needs_input"
+        })
+        .await
+    );
+
+    let ans_resp = http
+        .post(format!("{}/api/v1/goals/{}/control", node_mac.base_url, goal_id))
+        .bearer_auth(&node_mac.admin_token)
+        .json(&GoalControlRequest {
+            action: "answer".into(),
+            task_id: Some(task_id.clone()),
+            text: Some("Confirmed".into()),
+            from_peer: Some("human".into()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ans_resp.status().as_u16(), 200);
+
+    let done = wait_until(Duration::from_secs(6), || async {
+        let g: Value = http
+            .get(format!("{}/api/v1/goals/{}", node_mac.base_url, goal_id))
+            .bearer_auth(&node_mac.admin_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        g["goal"]["status"] == "completed" && g["tasks"][0]["status"] == "done"
+    })
+    .await;
+    assert!(done, "DSH Goal should complete after session becomes idle");
+    assert!(
+        turn2_dispatched_while_idle.load(Ordering::SeqCst),
+        "Turn 2 must wait until is_session_idle == true before dispatching"
+    );
+    let recorded = dispatches.lock().unwrap();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(
+        recorded[1].strategy,
+        SessionStrategy::Existing {
+            session_id: "dsh-sess-1".to_string()
+        }
+    );
+    win_srv.abort();
 }

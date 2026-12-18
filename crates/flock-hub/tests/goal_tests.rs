@@ -1935,3 +1935,552 @@ async fn test_mcp_wait_inbox_goal_id_and_active_waiter_wakeup() {
     assert_eq!(rest_goal_wait["timed_out"], false);
     assert_eq!(rest_goal_wait["goal"]["goal"]["status"], "completed");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_goal_answer_slow_turn1_exit_does_not_fail_or_clobber_turn2() {
+    use flock_core::{
+        AdapterCapabilities, AdapterDispatchOutcome, AdapterDispatchRequest,
+        AdapterRoutingContext, HarnessKind, HarnessRuntimeAdapter, PeerProfile, SessionFilter,
+        SessionRef, SessionStrategy, StreamDeltaKind, StreamDeltaPayload, WsUiEvent,
+    };
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Mutex as StdMutex;
+
+    struct LocalBusyRegistry {
+        active: Arc<StdMutex<HashSet<(String, String)>>>,
+        busy_defers: Arc<AtomicUsize>,
+    }
+
+    struct LocalBusyGuard {
+        active: Arc<StdMutex<HashSet<(String, String)>>>,
+        keys: Vec<(String, String)>,
+    }
+
+    impl Drop for LocalBusyGuard {
+        fn drop(&mut self) {
+            let mut set = self.active.lock().unwrap();
+            for k in &self.keys {
+                set.remove(k);
+            }
+        }
+    }
+
+    struct LocalSlowCliAdapter {
+        state_slot: Arc<StdMutex<Option<Arc<HubState>>>>,
+        busy: LocalBusyRegistry,
+        dispatches: Arc<StdMutex<Vec<AdapterDispatchRequest>>>,
+        turn_count: Arc<AtomicUsize>,
+        fail_first_attempt: bool,
+        turn1_dropped: Arc<AtomicBool>,
+        turn2_saw_turn1_dropped: Arc<AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl HarnessRuntimeAdapter for LocalSlowCliAdapter {
+        fn kind(&self) -> HarnessKind {
+            HarnessKind::Claude
+        }
+        fn capabilities(&self) -> AdapterCapabilities {
+            AdapterCapabilities {
+                supports_cli: true,
+                ..Default::default()
+            }
+        }
+        async fn is_online(&self, _peer: &PeerProfile) -> bool {
+            true
+        }
+        async fn list_sessions(
+            &self,
+            _peer: &PeerProfile,
+            _filter: &SessionFilter,
+        ) -> flock_core::Result<Vec<SessionRef>> {
+            Ok(vec![])
+        }
+        async fn resolve_auto_session(
+            &self,
+            _peer: &PeerProfile,
+            _ctx: &AdapterRoutingContext,
+        ) -> flock_core::Result<Option<String>> {
+            Ok(None)
+        }
+        async fn refresh_session_states(
+            &self,
+            _peer: &PeerProfile,
+            _session_ids: &[String],
+        ) -> flock_core::Result<Vec<SessionRef>> {
+            Ok(vec![])
+        }
+        async fn is_session_idle(
+            &self,
+            peer: &PeerProfile,
+            session_key: &str,
+        ) -> flock_core::Result<bool> {
+            let set = self.busy.active.lock().unwrap();
+            Ok(!set.contains(&(peer.id.clone(), session_key.to_string())))
+        }
+        async fn dispatch(
+            &self,
+            req: AdapterDispatchRequest,
+        ) -> flock_core::Result<AdapterDispatchOutcome> {
+            let guard_opt = {
+                let mut set = self.busy.active.lock().unwrap();
+                let k = (req.peer.id.clone(), req.session_key.clone());
+                if set.contains(&k) {
+                    None
+                } else {
+                    set.insert(k.clone());
+                    Some(LocalBusyGuard {
+                        active: Arc::clone(&self.busy.active),
+                        keys: vec![k],
+                    })
+                }
+            };
+            let Some(mut guard) = guard_opt else {
+                self.busy.busy_defers.fetch_add(1, Ordering::SeqCst);
+                return Ok(AdapterDispatchOutcome {
+                    actual_session_id: req.session_key.clone(),
+                    channel: "cli".to_string(),
+                    delivered: false,
+                    defer_reason: Some(format!(
+                        "Claude session '{}' is currently busy",
+                        req.session_key
+                    )),
+                    direct_reply: None,
+                });
+            };
+
+            let turn = self.turn_count.fetch_add(1, Ordering::SeqCst) + 1;
+            self.dispatches.lock().unwrap().push(req.clone());
+            let state = self.state_slot.lock().unwrap().clone().unwrap();
+
+            let task_id = req
+                .messages
+                .iter()
+                .find_map(|m| {
+                    m.content
+                        .split("gtask-")
+                        .nth(1)
+                        .and_then(|s| {
+                            s.split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+                                .next()
+                        })
+                        .map(|id| format!("gtask-{id}"))
+                })
+                .unwrap();
+
+            if turn == 1 {
+                let real_sid = if self.fail_first_attempt {
+                    "local-stale-retry-1"
+                } else {
+                    "local-real-sess-1"
+                };
+                {
+                    let mut set = self.busy.active.lock().unwrap();
+                    let k = (req.peer.id.clone(), real_sid.to_string());
+                    set.insert(k.clone());
+                    guard.keys.push(k);
+                }
+                state.broadcast_ui(WsUiEvent::StreamDelta(StreamDeltaPayload {
+                    peer_id: req.peer.id.clone(),
+                    session_id: real_sid.to_string(),
+                    room_id: Some(req.room_id.clone()),
+                    message_id: None,
+                    kind: StreamDeltaKind::Text,
+                    delta: "Working...".into(),
+                    call_id: None,
+                    tool_name: None,
+                    tool_input: None,
+                    tool_output: None,
+                    is_error: None,
+                }));
+
+                let report_req = if self.fail_first_attempt {
+                    GoalTaskReportRequest {
+                        status: GoalTaskStatus::Failed,
+                        from_peer: Some("claude".into()),
+                        session_id: None,
+                        summary: Some("Transient local failure".into()),
+                        question: None,
+                    }
+                } else {
+                    GoalTaskReportRequest {
+                        status: GoalTaskStatus::NeedsInput,
+                        from_peer: Some("claude".into()),
+                        session_id: None,
+                        summary: None,
+                        question: Some("Which local option?".into()),
+                    }
+                };
+
+                handle_task_report(
+                    &state,
+                    &CallerIdentity::Peer("claude".into()),
+                    &task_id,
+                    report_req,
+                )
+                .await
+                .unwrap();
+
+                // Hold busy guard for 300ms after reporting.
+                struct DropFlag(Arc<AtomicBool>);
+                impl Drop for DropFlag {
+                    fn drop(&mut self) {
+                        self.0.store(true, Ordering::SeqCst);
+                    }
+                }
+                let _df = DropFlag(Arc::clone(&self.turn1_dropped));
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                drop(guard);
+                return Ok(AdapterDispatchOutcome {
+                    actual_session_id: real_sid.to_string(),
+                    channel: "cli".to_string(),
+                    delivered: true,
+                    defer_reason: None,
+                    direct_reply: Some("Turn 1 exiting".into()),
+                });
+            }
+
+            self.turn2_saw_turn1_dropped
+                .store(self.turn1_dropped.load(Ordering::SeqCst), Ordering::SeqCst);
+            handle_task_report(
+                &state,
+                &CallerIdentity::Peer("claude".into()),
+                &task_id,
+                GoalTaskReportRequest {
+                    status: GoalTaskStatus::Done,
+                    from_peer: Some("claude".into()),
+                    session_id: None,
+                    summary: Some("Local turn 2 done".into()),
+                    question: None,
+                },
+            )
+            .await
+            .unwrap();
+            drop(guard);
+            Ok(AdapterDispatchOutcome {
+                actual_session_id: "local-real-sess-done".to_string(),
+                channel: "cli".to_string(),
+                delivered: true,
+                defer_reason: None,
+                direct_reply: Some("Local turn 2 done".into()),
+            })
+        }
+    }
+
+    // Part 1: Slow Turn 1 exit during local `answer`
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FlockStore::open_in_memory().unwrap();
+        let mut state = HubState::new(store);
+        let state_slot = Arc::new(StdMutex::new(None));
+        let busy = LocalBusyRegistry {
+            active: Arc::new(StdMutex::new(HashSet::new())),
+            busy_defers: Arc::new(AtomicUsize::new(0)),
+        };
+        let dispatches = Arc::new(StdMutex::new(Vec::new()));
+        let turn_count = Arc::new(AtomicUsize::new(0));
+        let turn1_dropped = Arc::new(AtomicBool::new(false));
+        let turn2_saw_turn1_dropped = Arc::new(AtomicBool::new(false));
+
+        let adapter = Arc::new(LocalSlowCliAdapter {
+            state_slot: Arc::clone(&state_slot),
+            busy: LocalBusyRegistry {
+                active: Arc::clone(&busy.active),
+                busy_defers: Arc::clone(&busy.busy_defers),
+            },
+            dispatches: Arc::clone(&dispatches),
+            turn_count: Arc::clone(&turn_count),
+            fail_first_attempt: false,
+            turn1_dropped: Arc::clone(&turn1_dropped),
+            turn2_saw_turn1_dropped: Arc::clone(&turn2_saw_turn1_dropped),
+        });
+        Arc::get_mut(&mut state)
+            .unwrap()
+            .runtime_adapters
+            .insert(HarnessKind::Claude, adapter);
+        *state_slot.lock().unwrap() = Some(Arc::clone(&state));
+        flock_hub::goal::spawn_goal_worker(Arc::clone(&state));
+
+        let ws = dir.path().to_string_lossy().to_string();
+        let created = validate_and_create_goal(
+            &state,
+            &CallerIdentity::Human,
+            CreateGoalRequest {
+                title: "Local rapid answer".into(),
+                description: "Wait for slow Turn 1 exit without busy collision".into(),
+                acceptance: None,
+                workspace_path: ws,
+                from_peer: None,
+                from_session: None,
+                callback_mode: None,
+                lease_timeout_secs: None,
+                parent_goal_id: None,
+                parent_task_id: None,
+                tasks: vec![task_in("t1", "claude", vec![], None, None)],
+            },
+        )
+        .await
+        .unwrap();
+        let goal_id = created.goal.id.clone();
+        let task_id = created.tasks[0].id.clone();
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Some(t) = state.store.get_goal_task(&task_id).unwrap()
+                && t.status == GoalTaskStatus::NeedsInput
+            {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            !turn1_dropped.load(Ordering::SeqCst),
+            "Turn 1 should still be holding busy guard when answer is submitted"
+        );
+
+        handle_goal_control(
+            &state,
+            &CallerIdentity::Human,
+            &goal_id,
+            GoalControlRequest {
+                action: "answer".into(),
+                task_id: Some(task_id.clone()),
+                text: Some("Option B".into()),
+                from_peer: Some("human".into()),
+            },
+        )
+        .await
+        .unwrap();
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Some(d) = state.store.get_goal_detail(&goal_id).unwrap()
+                && d.goal.status == GoalStatus::Completed
+            {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        assert_eq!(busy.busy_defers.load(Ordering::SeqCst), 0);
+        assert!(turn2_saw_turn1_dropped.load(Ordering::SeqCst));
+        let recorded = dispatches.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert!(recorded[0].session_key.ends_with(":a1"));
+        assert_eq!(
+            recorded[1].strategy,
+            SessionStrategy::Existing {
+                session_id: "local-real-sess-1".to_string()
+            }
+        );
+    }
+
+    // Part 2: Local `retry` while failed attempt 1 is still exiting uses `:a2` and aborts attempt 1 cleanly
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FlockStore::open_in_memory().unwrap();
+        let mut state = HubState::new(store);
+        let state_slot = Arc::new(StdMutex::new(None));
+        let busy = LocalBusyRegistry {
+            active: Arc::new(StdMutex::new(HashSet::new())),
+            busy_defers: Arc::new(AtomicUsize::new(0)),
+        };
+        let dispatches = Arc::new(StdMutex::new(Vec::new()));
+        let turn_count = Arc::new(AtomicUsize::new(0));
+        let turn1_dropped = Arc::new(AtomicBool::new(false));
+        let turn2_saw_turn1_dropped = Arc::new(AtomicBool::new(false));
+
+        let adapter = Arc::new(LocalSlowCliAdapter {
+            state_slot: Arc::clone(&state_slot),
+            busy: LocalBusyRegistry {
+                active: Arc::clone(&busy.active),
+                busy_defers: Arc::clone(&busy.busy_defers),
+            },
+            dispatches: Arc::clone(&dispatches),
+            turn_count: Arc::clone(&turn_count),
+            fail_first_attempt: true,
+            turn1_dropped: Arc::clone(&turn1_dropped),
+            turn2_saw_turn1_dropped: Arc::clone(&turn2_saw_turn1_dropped),
+        });
+        Arc::get_mut(&mut state)
+            .unwrap()
+            .runtime_adapters
+            .insert(HarnessKind::Claude, adapter);
+        *state_slot.lock().unwrap() = Some(Arc::clone(&state));
+        flock_hub::goal::spawn_goal_worker(Arc::clone(&state));
+
+        let ws = dir.path().to_string_lossy().to_string();
+        let created = validate_and_create_goal(
+            &state,
+            &CallerIdentity::Human,
+            CreateGoalRequest {
+                title: "Local retry slow exit".into(),
+                description: "Retry aborts exiting attempt 1 and uses :a2".into(),
+                acceptance: None,
+                workspace_path: ws,
+                from_peer: None,
+                from_session: None,
+                callback_mode: None,
+                lease_timeout_secs: None,
+                parent_goal_id: None,
+                parent_task_id: None,
+                tasks: vec![task_in("t1", "claude", vec![], None, None)],
+            },
+        )
+        .await
+        .unwrap();
+        let goal_id = created.goal.id.clone();
+        let task_id = created.tasks[0].id.clone();
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Some(t) = state.store.get_goal_task(&task_id).unwrap()
+                && t.status == GoalTaskStatus::Failed
+            {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(!turn1_dropped.load(Ordering::SeqCst));
+
+        handle_goal_control(
+            &state,
+            &CallerIdentity::Human,
+            &goal_id,
+            GoalControlRequest {
+                action: "retry".into(),
+                task_id: Some(task_id.clone()),
+                text: None,
+                from_peer: Some("human".into()),
+            },
+        )
+        .await
+        .unwrap();
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Some(d) = state.store.get_goal_detail(&goal_id).unwrap()
+                && d.goal.status == GoalStatus::Completed
+            {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        assert_eq!(busy.busy_defers.load(Ordering::SeqCst), 0);
+        assert!(turn2_saw_turn1_dropped.load(Ordering::SeqCst));
+        let recorded = dispatches.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert!(recorded[0].session_key.ends_with(":a1"));
+        assert!(recorded[1].session_key.ends_with(":a2"));
+        assert!(matches!(recorded[1].strategy, SessionStrategy::New { .. }));
+    }
+
+    // Part 3: Turn 1 exits AFTER Turn 2 (`attempt == 2`) has already started -> `attempt` check prevents stale `handle_task_turn_finished`
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FlockStore::open_in_memory().unwrap();
+        let mut state = HubState::new(store);
+        let state_slot = Arc::new(StdMutex::new(None));
+        let busy = LocalBusyRegistry {
+            active: Arc::new(StdMutex::new(HashSet::new())),
+            busy_defers: Arc::new(AtomicUsize::new(0)),
+        };
+        let dispatches = Arc::new(StdMutex::new(Vec::new()));
+        let turn_count = Arc::new(AtomicUsize::new(0));
+        let turn1_dropped = Arc::new(AtomicBool::new(false));
+        let turn2_saw_turn1_dropped = Arc::new(AtomicBool::new(false));
+
+        let adapter = Arc::new(LocalSlowCliAdapter {
+            state_slot: Arc::clone(&state_slot),
+            busy: LocalBusyRegistry {
+                active: Arc::clone(&busy.active),
+                busy_defers: Arc::clone(&busy.busy_defers),
+            },
+            dispatches: Arc::clone(&dispatches),
+            turn_count: Arc::clone(&turn_count),
+            fail_first_attempt: false,
+            turn1_dropped: Arc::clone(&turn1_dropped),
+            turn2_saw_turn1_dropped: Arc::clone(&turn2_saw_turn1_dropped),
+        });
+        Arc::get_mut(&mut state)
+            .unwrap()
+            .runtime_adapters
+            .insert(HarnessKind::Claude, adapter);
+        *state_slot.lock().unwrap() = Some(Arc::clone(&state));
+        flock_hub::goal::spawn_goal_worker(Arc::clone(&state));
+
+        let ws = dir.path().to_string_lossy().to_string();
+        let created = validate_and_create_goal(
+            &state,
+            &CallerIdentity::Human,
+            CreateGoalRequest {
+                title: "Local stale attempt1 exit".into(),
+                description: "Turn 1 exits after Turn 2 already started".into(),
+                acceptance: None,
+                workspace_path: ws,
+                from_peer: None,
+                from_session: None,
+                callback_mode: None,
+                lease_timeout_secs: None,
+                parent_goal_id: None,
+                parent_task_id: None,
+                tasks: vec![task_in("t1", "claude", vec![], None, None)],
+            },
+        )
+        .await
+        .unwrap();
+        let goal_id = created.goal.id.clone();
+        let task_id = created.tasks[0].id.clone();
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Some(t) = state.store.get_goal_task(&task_id).unwrap()
+                && t.status == GoalTaskStatus::NeedsInput
+            {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        // Clear active_goal_dispatches entry to simulate Turn 1 outliving answer wait while still holding busy guard.
+        state.active_goal_dispatches.lock().unwrap().remove(&task_id);
+        assert!(!turn1_dropped.load(Ordering::SeqCst));
+
+        handle_goal_control(
+            &state,
+            &CallerIdentity::Human,
+            &goal_id,
+            GoalControlRequest {
+                action: "answer".into(),
+                task_id: Some(task_id.clone()),
+                text: Some("Resume after timeout".into()),
+                from_peer: Some("human".into()),
+            },
+        )
+        .await
+        .unwrap();
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Some(d) = state.store.get_goal_detail(&goal_id).unwrap()
+                && d.goal.status == GoalStatus::Completed
+            {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        assert_eq!(busy.busy_defers.load(Ordering::SeqCst), 0);
+        assert!(turn2_saw_turn1_dropped.load(Ordering::SeqCst));
+        let final_task = state.store.get_goal_task(&task_id).unwrap().unwrap();
+        assert_eq!(final_task.status, GoalTaskStatus::Done);
+        assert_eq!(final_task.attempt, 2);
+    }
+}
