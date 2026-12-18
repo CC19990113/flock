@@ -112,6 +112,9 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
       task?: GoalTask;
     }> = [];
     for (const detail of goals) {
+      if (detail.goal.status === "cancelled" || detail.goal.status === "completed") {
+        continue;
+      }
       if (detail.goal.status === "pending_approval") {
         items.push({
           key: `goal:${detail.goal.id}:approval`,
@@ -143,6 +146,9 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
         return d.goal.status === "active" || d.goal.status === "pending_approval";
       }
       if (filter === "attention") {
+        if (d.goal.status === "cancelled" || d.goal.status === "completed") {
+          return false;
+        }
         return (
           d.goal.status === "pending_approval" ||
           d.goal.status === "needs_attention" ||
@@ -261,6 +267,52 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
       setBusyKey(null);
     }
   };
+
+  const renderInlineCancelControl = (itemKey: string, goalId: string, isBusy: boolean) => (
+    <div style={{ marginLeft: "auto", display: "flex", gap: 6, alignItems: "center" }}>
+      {confirmCancelKey === itemKey ? (
+        <>
+          <span style={{ fontSize: "var(--text-xs)", color: "var(--red)" }}>
+            {t.goals.confirmCancelPrompt}
+          </span>
+          <button
+            type="button"
+            className="btn btn-danger btn-sm"
+            disabled={isBusy}
+            onClick={() =>
+              void runAction(
+                itemKey,
+                goalId,
+                { action: "cancel" },
+                t.goals.cancelledGoalToast,
+                "info"
+              )
+            }
+          >
+            {t.goals.confirmCancelYes}
+          </button>
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={isBusy}
+            onClick={() => setConfirmCancelKey(null)}
+          >
+            {t.goals.confirmCancelNo}
+          </button>
+        </>
+      ) : (
+        <button
+          type="button"
+          className="btn btn-danger btn-sm"
+          disabled={isBusy}
+          onClick={() => setConfirmCancelKey(itemKey)}
+        >
+          <XCircle size={12} />
+          {t.goals.cancelBtn}
+        </button>
+      )}
+    </div>
+  );
 
   return (
     <div
@@ -477,49 +529,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                           <Play size={12} />
                           {t.goals.skipVerifyBtn}
                         </button>
-                        <div style={{ marginLeft: "auto", display: "flex", gap: 6, alignItems: "center" }}>
-                          {confirmCancelKey === item.key ? (
-                            <>
-                              <span style={{ fontSize: "var(--text-xs)", color: "var(--red)" }}>
-                                {t.goals.confirmCancelPrompt}
-                              </span>
-                              <button
-                                type="button"
-                                className="btn btn-danger btn-sm"
-                                disabled={isBusy}
-                                onClick={() =>
-                                  void runAction(
-                                    item.key,
-                                    detail.goal.id,
-                                    { action: "cancel" },
-                                    t.goals.cancelledGoalToast,
-                                    "info"
-                                  )
-                                }
-                              >
-                                {t.goals.confirmCancelYes}
-                              </button>
-                              <button
-                                type="button"
-                                className="btn btn-sm"
-                                disabled={isBusy}
-                                onClick={() => setConfirmCancelKey(null)}
-                              >
-                                {t.goals.confirmCancelNo}
-                              </button>
-                            </>
-                          ) : (
-                            <button
-                              type="button"
-                              className="btn btn-danger btn-sm"
-                              disabled={isBusy}
-                              onClick={() => setConfirmCancelKey(item.key)}
-                            >
-                              <XCircle size={12} />
-                              {t.goals.cancelBtn}
-                            </button>
-                          )}
-                        </div>
+                        {renderInlineCancelControl(item.key, detail.goal.id, isBusy)}
                       </div>
                     </>
                   )}
@@ -604,7 +614,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                           {task.verify_output || task.summary}
                         </pre>
                       )}
-                      <div style={{ display: "flex", gap: 8 }}>
+                      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
                         {kind === "needs_review" && (
                           <button
                             type="button"
@@ -635,6 +645,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                           <RotateCcw size={12} />
                           {t.goals.retryTaskBtn}
                         </button>
+                        {renderInlineCancelControl(item.key, detail.goal.id, isBusy)}
                       </div>
                     </>
                   )}

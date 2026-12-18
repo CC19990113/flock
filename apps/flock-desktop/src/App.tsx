@@ -1262,6 +1262,9 @@ export const App: React.FC = () => {
   const goalsAttentionCount = useMemo(() => {
     let count = 0;
     for (const d of goals) {
+      if (d.goal.status === "cancelled" || d.goal.status === "completed") {
+        continue;
+      }
       if (d.goal.status === "pending_approval") count += 1;
       for (const tk of d.tasks) {
         if (
