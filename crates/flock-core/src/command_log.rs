@@ -34,6 +34,10 @@ const SENSITIVE_ASSIGN_KEYS: &[&str] = &[
     "csrf-token=",
     "api_key=",
     "apikey=",
+    "auth_token=",
+    "callback_token=",
+    "issued_token=",
+    "poll_secret=",
     "secret=",
     "password=",
     "token=",
@@ -48,6 +52,10 @@ const SENSITIVE_JSON_KEYS: &[&str] = &[
     "id_token",
     "api_key",
     "apikey",
+    "auth_token",
+    "callback_token",
+    "issued_token",
+    "poll_secret",
     "secret",
     "password",
     "authorization",
@@ -136,6 +144,7 @@ pub fn redact_secrets(input: &str) -> String {
     out = redact_cli_flags(&out);
     out = redact_key_assignments(&out);
     out = redact_json_secret_fields(&out);
+    out = redact_prefixed_token(&out, "flk_fed_");
 
     let home = flock_home();
     for tok in cached_live_file_tokens(&home) {
@@ -232,6 +241,28 @@ fn push_bounded_arg(out: &mut Vec<String>, total_bytes: &mut usize, raw_arg: &st
     *total_bytes = next_total;
     out.push(capped);
     true
+}
+
+fn redact_prefixed_token(input: &str, prefix: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0;
+    while let Some(rel) = input[cursor..].find(prefix) {
+        let start = cursor + rel;
+        out.push_str(&input[cursor..start]);
+        let rest = &input[start + prefix.len()..];
+        let body_len = rest
+            .find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+            .unwrap_or(rest.len());
+        if body_len >= 8 {
+            out.push_str("***REDACTED***");
+            cursor = start + prefix.len() + body_len;
+        } else {
+            out.push_str(prefix);
+            cursor = start + prefix.len();
+        }
+    }
+    out.push_str(&input[cursor..]);
+    out
 }
 
 fn redact_auth_scheme(input: &str, scheme_lower_with_space: &str) -> String {

@@ -1382,6 +1382,10 @@ pub fn sessiongraph_config_path() -> PathBuf {
     flock_home().join("sessiongraph.json")
 }
 
+pub fn federation_config_path() -> PathBuf {
+    flock_home().join("federation.json")
+}
+
 pub fn launchd_plist_path() -> PathBuf {
     user_home_dir()
         .join("Library")

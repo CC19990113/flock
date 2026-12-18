@@ -1,4 +1,5 @@
 use crate::adapter::InboundMode;
+use crate::federation::{DiscoveredLanNode, FederationPairRequest};
 use crate::types::{
     Attachment, ChatMessage, DeliveryRecord, GoalDetail, HarnessTarget, PeerProfile, Room,
     RunState, SessionRef, TargetRoute,
@@ -441,6 +442,9 @@ pub enum WsUiEvent {
     GoalDeleted(GoalDeletedPayload),
     CommandLogged(CommandLogEntry),
     CommandLogsCleared,
+    FederationUpdated,
+    FederationPairRequested(FederationPairRequest),
+    FederationLanUpdated(Vec<DiscoveredLanNode>),
 }
 
 #[cfg(test)]
