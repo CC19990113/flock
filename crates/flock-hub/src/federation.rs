@@ -333,6 +333,8 @@ pub struct FederationManager {
     recent_mirrored_msgs: StdMutex<VecDeque<String>>,
     supervisor_notify: Arc<Notify>,
     peers_push_notify: Arc<Notify>,
+    bind_error: RwLock<Option<String>>,
+    rebind_tx: StdMutex<Option<mpsc::UnboundedSender<oneshot::Sender<()>>>>,
 }
 
 impl FederationManager {
@@ -353,6 +355,8 @@ impl FederationManager {
             recent_mirrored_msgs: StdMutex::new(VecDeque::with_capacity(256)),
             supervisor_notify: Arc::new(Notify::new()),
             peers_push_notify: Arc::new(Notify::new()),
+            bind_error: RwLock::new(None),
+            rebind_tx: StdMutex::new(None),
         })
     }
 
@@ -377,6 +381,49 @@ impl FederationManager {
         self.local_port.load(Ordering::Relaxed)
     }
 
+    pub async fn set_bind_error(&self, err: Option<String>) {
+        *self.bind_error.write().await = err;
+    }
+
+    pub async fn bind_error(&self) -> Option<String> {
+        self.bind_error.read().await.clone()
+    }
+
+    pub fn register_rebind_channel(&self, tx: mpsc::UnboundedSender<oneshot::Sender<()>>) {
+        *self
+            .rebind_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(tx);
+    }
+
+    pub fn clear_rebind_channel(&self) {
+        *self
+            .rebind_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    pub async fn set_standalone_online(&self, peer_id: &str, online: bool) -> bool {
+        let now = now_unix_ms();
+        let mut guard = self.standalone_online.write().await;
+        let prev = guard.get(peer_id).map(|(v, _)| *v);
+        guard.insert(peer_id.to_string(), (online, now));
+        prev != Some(online)
+    }
+
+    pub async fn clear_standalone_online(&self, peer_id: &str) {
+        self.standalone_online.write().await.remove(peer_id);
+    }
+
+    pub async fn desired_listen_addr(&self, port: u16) -> String {
+        let cfg = self.config.read().await;
+        if cfg.enabled && cfg.listen_mode == FederationListenMode::LanAllInterfaces {
+            format!("0.0.0.0:{port}")
+        } else {
+            format!("127.0.0.1:{port}")
+        }
+    }
+
     pub fn lan_urls(&self) -> Vec<String> {
         let port = self.local_port();
         let mut urls = Vec::new();
@@ -398,9 +445,10 @@ impl FederationManager {
         &self,
         patch: UpdateFederationConfigRequest,
     ) -> Result<FederationConfigView> {
-        let (view, was_enabled, now_enabled) = {
+        let (view, was_enabled, prev_mode, now_enabled, now_mode) = {
             let mut cfg = self.config.write().await;
             let was_enabled = cfg.enabled;
+            let prev_mode = cfg.listen_mode;
             if let Some(name) = patch.display_name {
                 let trimmed = name.trim();
                 if trimmed.is_empty() {
@@ -453,7 +501,13 @@ impl FederationManager {
                 cfg.allow_remote_verify_cmd = allow_verify;
             }
             save_federation_config(&self.config_path, &cfg)?;
-            (FederationConfigView::from(&*cfg), was_enabled, cfg.enabled)
+            (
+                FederationConfigView::from(&*cfg),
+                was_enabled,
+                prev_mode,
+                cfg.enabled,
+                cfg.listen_mode,
+            )
         };
 
         if was_enabled && !now_enabled {
@@ -485,6 +539,23 @@ impl FederationManager {
             self.notify_supervisor();
         } else if !was_enabled && now_enabled {
             self.notify_supervisor();
+        }
+
+        let was_lan = was_enabled && prev_mode == FederationListenMode::LanAllInterfaces;
+        let now_lan = now_enabled && now_mode == FederationListenMode::LanAllInterfaces;
+        let has_bind_error = self.bind_error.read().await.is_some();
+        if was_lan != now_lan || (now_lan && has_bind_error) {
+            let rebind_tx = self
+                .rebind_tx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(tx) = rebind_tx {
+                let (done_tx, done_rx) = oneshot::channel();
+                if tx.send(done_tx).is_ok() {
+                    let _ = tokio::time::timeout(Duration::from_secs(3), done_rx).await;
+                }
+            }
         }
 
         Ok(view)
@@ -618,9 +689,9 @@ impl FederationManager {
                         .remote_node_id
                         .as_deref()
                         .is_some_and(|nid| dropped_nodes.iter().any(|d| d == nid))
-                        && !out_conns
+                        && out_conns
                             .get(hub_id)
-                            .is_some_and(|c| !c.disconnected.load(Ordering::Acquire))
+                            .is_none_or(|c| c.disconnected.load(Ordering::Acquire))
                     {
                         entry.online = false;
                     }
@@ -731,6 +802,7 @@ impl FederationManager {
         let pending_pair_requests = state
             .store
             .list_pair_requests(Some(PairRequestStatus::Pending))?;
+        let bind_error = self.bind_error.read().await.clone();
         Ok(FederationStatusResponse {
             config: FederationConfigView::from(&cfg),
             bind_addr,
@@ -739,7 +811,7 @@ impl FederationManager {
             hubs,
             discovered_lan_nodes,
             pending_pair_requests,
-            bind_error: None,
+            bind_error,
         })
     }
 
@@ -908,10 +980,10 @@ impl FederationManager {
                 hub.display_name
             )));
         }
-        if let Some(conn) = self.get_active_conn_for_hub(hub).await {
-            if let Ok(val) = conn.send_rpc(method, payload.clone(), timeout).await {
-                return Ok(val);
-            }
+        if let Some(conn) = self.get_active_conn_for_hub(hub).await
+            && let Ok(val) = conn.send_rpc(method, payload.clone(), timeout).await
+        {
+            return Ok(val);
         }
         self.http_post_hub(&state.http_client, hub, http_path, payload, timeout)
             .await
@@ -1758,18 +1830,31 @@ impl FederationManager {
                 ))
                 .json(&req_payload)
                 .timeout(Duration::from_secs(4));
-            if let Some(tok) = resolve_standalone_auth_token(auth_ref.as_deref()) {
+            if let Some(tok) = resolve_standalone_auth_token(state, auth_ref.as_deref()) {
                 req_builder = req_builder.bearer_auth(tok);
             }
-            let resp = req_builder
-                .send()
-                .await
-                .map_err(|e| FlockError::Internal(format!("remote list_sessions failed: {e}")))?;
+            let resp = match req_builder.send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    if self.set_standalone_online(&peer.id, false).await {
+                        state.broadcast_peer_update(&peer.id).await;
+                    }
+                    return Err(FlockError::Internal(format!(
+                        "remote list_sessions failed: {e}"
+                    )));
+                }
+            };
             if !resp.status().is_success() {
+                if self.set_standalone_online(&peer.id, false).await {
+                    state.broadcast_peer_update(&peer.id).await;
+                }
                 return Err(FlockError::Internal(format!(
                     "remote list_sessions HTTP {}",
                     resp.status()
                 )));
+            }
+            if self.set_standalone_online(&peer.id, true).await {
+                state.broadcast_peer_update(&peer.id).await;
             }
             resp.json::<Value>().await.map_err(|e| {
                 FlockError::Internal(format!("invalid remote list_sessions JSON: {e}"))
@@ -1965,16 +2050,27 @@ impl FederationManager {
             .post(&endpoint)
             .json(&req)
             .timeout(Duration::from_secs(15));
-        if let Some(tok) = resolve_standalone_auth_token(auth_ref.as_deref()) {
+        if let Some(tok) = resolve_standalone_auth_token(state, auth_ref.as_deref()) {
             builder = builder.bearer_auth(tok);
         }
-        let resp = builder
-            .send()
-            .await
-            .map_err(|e| FlockError::Internal(format!("remote peer failed: {e}")))?;
+        let resp = match builder.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                if self.set_standalone_online(&peer.id, false).await {
+                    state.broadcast_peer_update(&peer.id).await;
+                }
+                return Err(FlockError::Internal(format!("remote peer failed: {e}")));
+            }
+        };
         if resp.status().is_success() {
+            if self.set_standalone_online(&peer.id, true).await {
+                state.broadcast_peer_update(&peer.id).await;
+            }
             Ok(first_delivery.target_session.clone())
         } else {
+            if self.set_standalone_online(&peer.id, false).await {
+                state.broadcast_peer_update(&peer.id).await;
+            }
             let st = resp.status();
             let body = resp.text().await.unwrap_or_default();
             Err(FlockError::Internal(format!(
@@ -1983,6 +2079,7 @@ impl FederationManager {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn dispatch_goal_task_to_remote(
         &self,
         state: &HubState,
@@ -2255,10 +2352,10 @@ impl FederationManager {
         callback_token: Option<&str>,
         event: FederationPushEvent,
     ) -> Result<()> {
-        if let Some(conn) = self.get_active_conn_for_node(node_or_hub_id, state).await {
-            if conn.send_event(event.clone()).await.is_ok() {
-                return Ok(());
-            }
+        if let Some(conn) = self.get_active_conn_for_node(node_or_hub_id, state).await
+            && conn.send_event(event.clone()).await.is_ok()
+        {
+            return Ok(());
         }
         let hub_opt = state
             .store
@@ -2266,22 +2363,22 @@ impl FederationManager {
             .ok()
             .flatten()
             .or_else(|| state.store.get_remote_hub(node_or_hub_id).ok().flatten());
-        if let Some(hub) = hub_opt {
-            if hub.enabled {
-                let payload = serde_json::to_value(&event)?;
-                if self
-                    .http_post_hub(
-                        &state.http_client,
-                        &hub,
-                        "/api/v1/federation/push",
-                        &payload,
-                        Duration::from_secs(8),
-                    )
-                    .await
-                    .is_ok()
-                {
-                    return Ok(());
-                }
+        if let Some(hub) = hub_opt
+            && hub.enabled
+        {
+            let payload = serde_json::to_value(&event)?;
+            if self
+                .http_post_hub(
+                    &state.http_client,
+                    &hub,
+                    "/api/v1/federation/push",
+                    &payload,
+                    Duration::from_secs(8),
+                )
+                .await
+                .is_ok()
+            {
+                return Ok(());
             }
         }
         if let Some(cb) = callback_url.map(str::trim).filter(|s| is_valid_federation_url(s)) {
@@ -2765,10 +2862,24 @@ pub fn strip_peer_prefix(peer_id: &str) -> &str {
         .unwrap_or(peer_id)
 }
 
-fn resolve_standalone_auth_token(auth_ref: Option<&str>) -> Option<String> {
+fn resolve_standalone_auth_token(state: &HubState, auth_ref: Option<&str>) -> Option<String> {
     let raw = auth_ref?.trim();
     if raw.is_empty() {
         return None;
+    }
+    if let Some(hub_ref) = raw.strip_prefix("hub:") {
+        let key = hub_ref.trim();
+        if key.is_empty() {
+            return None;
+        }
+        let hub = state
+            .store
+            .get_remote_hub(key)
+            .ok()
+            .flatten()
+            .or_else(|| state.store.get_remote_hub_by_node_id(key).ok().flatten())?;
+        let tok = hub.auth_token.trim();
+        return (!tok.is_empty()).then(|| tok.to_string());
     }
     if let Some(var) = raw.strip_prefix("env:") {
         return std::env::var(var.trim())
@@ -2940,10 +3051,10 @@ async fn poll_outbound_pairing(
     }
 
     state.federation.remove_pending_pair_token(&callback_token).await;
-    if let Some(t) = state.federation.outbound_pairs.write().await.get_mut(&request_id) {
-        if t.status == PairRequestStatus::Pending {
-            t.status = PairRequestStatus::Expired;
-        }
+    if let Some(t) = state.federation.outbound_pairs.write().await.get_mut(&request_id)
+        && t.status == PairRequestStatus::Pending
+    {
+        t.status = PairRequestStatus::Expired;
     }
     state.broadcast_ui(WsUiEvent::FederationUpdated);
 }
@@ -4112,18 +4223,18 @@ async fn handle_inbound_federation_ws(
                 next_ping = tokio::time::Instant::now() + FED_WS_PING_INTERVAL;
                 let ts = now_unix_ms();
                 conn.last_ping_sent_ms.store(ts, Ordering::Relaxed);
-                if let Ok(text) = serde_json::to_string(&FederationFrame::Ping { ts }) {
-                    if ws_tx.send(Message::Text(text.into())).await.is_err() {
-                        break;
-                    }
+                if let Ok(text) = serde_json::to_string(&FederationFrame::Ping { ts })
+                    && ws_tx.send(Message::Text(text.into())).await.is_err()
+                {
+                    break;
                 }
             }
             outgoing = rx.recv() => {
                 let Some(frame) = outgoing else { break };
-                if let Ok(text) = serde_json::to_string(&frame) {
-                    if ws_tx.send(Message::Text(text.into())).await.is_err() {
-                        break;
-                    }
+                if let Ok(text) = serde_json::to_string(&frame)
+                    && ws_tx.send(Message::Text(text.into())).await.is_err()
+                {
+                    break;
                 }
             }
             incoming = ws_rx.next() => {
@@ -4532,18 +4643,18 @@ async fn run_outbound_hub_worker(state: Arc<HubState>, hub_id: String) {
                         next_ping = tokio::time::Instant::now() + FED_WS_PING_INTERVAL;
                         let ts = now_unix_ms();
                         conn.last_ping_sent_ms.store(ts, Ordering::Relaxed);
-                        if let Ok(text) = serde_json::to_string(&FederationFrame::Ping { ts }) {
-                            if ws_tx.send(TungsteniteMessage::Text(text.into())).await.is_err() {
-                                break;
-                            }
+                        if let Ok(text) = serde_json::to_string(&FederationFrame::Ping { ts })
+                            && ws_tx.send(TungsteniteMessage::Text(text.into())).await.is_err()
+                        {
+                            break;
                         }
                     }
                     outgoing = rx.recv() => {
                         let Some(frame) = outgoing else { break };
-                        if let Ok(text) = serde_json::to_string(&frame) {
-                            if ws_tx.send(TungsteniteMessage::Text(text.into())).await.is_err() {
-                                break;
-                            }
+                        if let Ok(text) = serde_json::to_string(&frame)
+                            && ws_tx.send(TungsteniteMessage::Text(text.into())).await.is_err()
+                        {
+                            break;
                         }
                     }
                     incoming = ws_rx.next() => {
@@ -4696,13 +4807,12 @@ fn spawn_hub_connection_supervisor(state: Arc<HubState>) {
             }
 
             for (hid, fp) in desired {
-                if !active.contains_key(&hid) {
+                if let std::collections::hash_map::Entry::Vacant(slot) = active.entry(hid.clone()) {
                     let st = Arc::clone(&state);
-                    let id_clone = hid.clone();
                     let jh = tokio::spawn(async move {
-                        run_outbound_hub_worker(st, id_clone).await;
+                        run_outbound_hub_worker(st, hid).await;
                     });
-                    active.insert(hid, (fp, jh.abort_handle()));
+                    slot.insert((fp, jh.abort_handle()));
                 }
             }
 

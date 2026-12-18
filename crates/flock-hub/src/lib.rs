@@ -620,14 +620,11 @@ async fn log_tagged_tool_requests(
     resp_rebuilt
 }
 
-pub async fn serve(listener: TcpListener, state: Arc<HubState>) -> std::io::Result<()> {
-    if let Ok(local_addr) = listener.local_addr() {
-        state.federation.set_live_bind_addr(local_addr).await;
-    }
+async fn init_and_spawn_workers(state: &Arc<HubState>) {
     if let Ok(reconciled) = state.store.reconcile_running_tasks_on_boot(now_unix_ms()) {
         for (detail, task) in reconciled {
             goal::emit_goal_attention(
-                &state,
+                state,
                 &detail,
                 Some(&task),
                 "needs_review",
@@ -639,16 +636,172 @@ pub async fn serve(listener: TcpListener, state: Arc<HubState>) -> std::io::Resu
             .await;
         }
     }
-    spawn_queue_worker(Arc::clone(&state));
-    goal::spawn_goal_worker(Arc::clone(&state));
-    spawn_command_log_watcher(Arc::clone(&state));
-    federation::spawn_federation_workers(Arc::clone(&state));
+    spawn_queue_worker(Arc::clone(state));
+    goal::spawn_goal_worker(Arc::clone(state));
+    spawn_command_log_watcher(Arc::clone(state));
+    federation::spawn_federation_workers(Arc::clone(state));
+}
+
+pub async fn serve(listener: TcpListener, state: Arc<HubState>) -> std::io::Result<()> {
+    if let Ok(local_addr) = listener.local_addr() {
+        state.federation.set_live_bind_addr(local_addr).await;
+    }
+    init_and_spawn_workers(&state).await;
     let router = build_router(state);
     axum::serve(
         listener,
         router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .await
+}
+
+struct RebindChannelGuard {
+    state: Arc<HubState>,
+}
+
+impl Drop for RebindChannelGuard {
+    fn drop(&mut self) {
+        self.state.federation.clear_rebind_channel();
+    }
+}
+
+async fn bind_with_short_retry(addr: &str) -> std::io::Result<TcpListener> {
+    let mut last_err = None;
+    for attempt in 0..6 {
+        match TcpListener::bind(addr).await {
+            Ok(listener) => return Ok(listener),
+            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse && attempt < 5 => {
+                last_err = Some(err);
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::AddrInUse, format!("failed to bind {addr}"))
+    }))
+}
+
+pub async fn serve_with_rebind(
+    mut listener: TcpListener,
+    state: Arc<HubState>,
+    fixed_bind_addr: bool,
+) -> std::io::Result<()> {
+    let local_addr = listener.local_addr()?;
+    let base_port = local_addr.port();
+    state.federation.set_live_bind_addr(local_addr).await;
+    init_and_spawn_workers(&state).await;
+    let router = build_router(Arc::clone(&state));
+
+    let (rebind_tx, mut rebind_rx) =
+        tokio::sync::mpsc::unbounded_channel::<tokio::sync::oneshot::Sender<()>>();
+    state.federation.register_rebind_channel(rebind_tx);
+    let _guard = RebindChannelGuard {
+        state: Arc::clone(&state),
+    };
+
+    if fixed_bind_addr {
+        let initial_desired = state.federation.desired_listen_addr(base_port).await;
+        let initial_current = state.federation.live_bind_addr().await;
+        if initial_desired != initial_current {
+            state
+                .federation
+                .set_bind_error(Some(format!(
+                    "Bind address is pinned to {initial_current} (FLOCK_ADDR or --addr); restart without override to listen on {initial_desired}"
+                )))
+                .await;
+        }
+        let state_bg = Arc::clone(&state);
+        tokio::spawn(async move {
+            while let Some(done_tx) = rebind_rx.recv().await {
+                let desired = state_bg.federation.desired_listen_addr(base_port).await;
+                let current = state_bg.federation.live_bind_addr().await;
+                if desired != current {
+                    state_bg
+                        .federation
+                        .set_bind_error(Some(format!(
+                            "Bind address is pinned to {current} (FLOCK_ADDR or --addr); restart without override to listen on {desired}"
+                        )))
+                        .await;
+                } else {
+                    state_bg.federation.set_bind_error(None).await;
+                }
+                state_bg.broadcast_ui(WsUiEvent::FederationUpdated);
+                let _ = done_tx.send(());
+            }
+        });
+        return axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await;
+    }
+
+    loop {
+        let make_svc = router
+            .clone()
+            .into_make_service_with_connect_info::<std::net::SocketAddr>();
+        let server_fut = axum::serve(listener, make_svc);
+        let ack_tx = tokio::select! {
+            res = server_fut => return res,
+            req = rebind_rx.recv() => match req {
+                Some(tx) => tx,
+                None => return Ok(()),
+            }
+        };
+
+        let mut acks = vec![ack_tx];
+        while let Ok(tx) = rebind_rx.try_recv() {
+            acks.push(tx);
+        }
+
+        let desired = state.federation.desired_listen_addr(base_port).await;
+        match bind_with_short_retry(&desired).await {
+            Ok(new_listener) => {
+                if let Ok(addr) = new_listener.local_addr() {
+                    state.federation.set_live_bind_addr(addr).await;
+                    tracing::info!(addr = %addr, "flockd listener rebound");
+                }
+                state.federation.set_bind_error(None).await;
+                listener = new_listener;
+            }
+            Err(err) if desired.starts_with("0.0.0.0:") => {
+                let fallback = format!("127.0.0.1:{base_port}");
+                tracing::warn!(desired = %desired, fallback = %fallback, error = %err, "failed to rebind on all interfaces; falling back to loopback");
+                match bind_with_short_retry(&fallback).await {
+                    Ok(fb_listener) => {
+                        if let Ok(addr) = fb_listener.local_addr() {
+                            state.federation.set_live_bind_addr(addr).await;
+                        }
+                        state
+                            .federation
+                            .set_bind_error(Some(format!(
+                                "Failed to bind {desired} ({err}); fell back to {fallback}"
+                            )))
+                            .await;
+                        listener = fb_listener;
+                    }
+                    Err(fb_err) => {
+                        for tx in acks {
+                            let _ = tx.send(());
+                        }
+                        return Err(fb_err);
+                    }
+                }
+            }
+            Err(err) => {
+                for tx in acks {
+                    let _ = tx.send(());
+                }
+                return Err(err);
+            }
+        }
+
+        for tx in acks {
+            let _ = tx.send(());
+        }
+        state.broadcast_ui(WsUiEvent::FederationUpdated);
+    }
 }
 
 type LogFileStamp = (Option<(SystemTime, u64)>, Option<(SystemTime, u64)>);

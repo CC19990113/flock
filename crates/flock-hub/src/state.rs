@@ -335,6 +335,14 @@ impl Drop for SyncingGuard {
     }
 }
 
+fn redact_peer_profile(mut profile: PeerProfile) -> PeerProfile {
+    if let PeerEndpoint::Remote { auth_ref, .. } = &mut profile.endpoint {
+        let has_secret = auth_ref.as_deref().is_some_and(|v| !v.trim().is_empty());
+        *auth_ref = has_secret.then(|| "***".to_string());
+    }
+    profile
+}
+
 impl HubState {
     /// Creates a [`HubState`] with no auth token and an isolated temporary SessionGraph engine (safe for tests).
     pub fn new(store: FlockStore) -> Arc<Self> {
@@ -1258,7 +1266,7 @@ impl HubState {
             };
             let queued_deliveries = self.store.count_queued_deliveries(Some(&profile.id))?;
             out.push(PeerStatusSummary {
-                profile,
+                profile: redact_peer_profile(profile),
                 online,
                 active_sessions,
                 queued_deliveries,
@@ -1293,7 +1301,7 @@ impl HubState {
                 .count_queued_deliveries(Some(&profile.id))
                 .unwrap_or(0);
             self.broadcast_ui(WsUiEvent::PeerUpdated(PeerStatusSummary {
-                profile,
+                profile: redact_peer_profile(profile),
                 online,
                 active_sessions,
                 queued_deliveries,

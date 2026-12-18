@@ -907,13 +907,13 @@ fn build_http_client() -> Result<reqwest::Client> {
             .context("invalid auth token characters for HTTP header")?;
         default_headers.insert(reqwest::header::AUTHORIZATION, header_val);
     }
-    if let Some(worker_peer) = cli_worker_peer() {
-        if let Ok(peer_val) = reqwest::header::HeaderValue::from_str(&worker_peer) {
-            default_headers.insert(
-                reqwest::header::HeaderName::from_static("x-flock-peer"),
-                peer_val,
-            );
-        }
+    if let Some(worker_peer) = cli_worker_peer()
+        && let Ok(peer_val) = reqwest::header::HeaderValue::from_str(&worker_peer)
+    {
+        default_headers.insert(
+            reqwest::header::HeaderName::from_static("x-flock-peer"),
+            peer_val,
+        );
     }
     Ok(reqwest::Client::builder()
         .default_headers(default_headers)
@@ -1016,10 +1016,10 @@ fn build_hook_request_from_stdin_and_env(
 async fn run_agy_hook_fail_open(base_url: &str, event: Option<&str>, raw_stdin: &str) -> String {
     let req = build_hook_request_from_stdin_and_env(event, raw_stdin);
     let mut headers = reqwest::header::HeaderMap::new();
-    if let Some(token) = resolve_cli_auth_token() {
-        if let Ok(val) = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}")) {
-            headers.insert(reqwest::header::AUTHORIZATION, val);
-        }
+    if let Some(token) = resolve_cli_auth_token()
+        && let Ok(val) = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+    {
+        headers.insert(reqwest::header::AUTHORIZATION, val);
     }
 
     let Ok(client) = reqwest::Client::builder()
@@ -1091,15 +1091,14 @@ fn infer_hook_event_label(event_flag: Option<&str>, raw_stdin: &str) -> String {
     if let Some(ev) = event_flag.map(str::trim).filter(|s| !s.is_empty()) {
         return format!("agy hook {ev}");
     }
-    if let Ok(payload) = serde_json::from_str::<AntigravityHookPayload>(raw_stdin) {
-        if let Some(ev) = payload
+    if let Ok(payload) = serde_json::from_str::<AntigravityHookPayload>(raw_stdin)
+        && let Some(ev) = payload
             .hook_event_name
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        {
-            return format!("agy hook {ev}");
-        }
+    {
+        return format!("agy hook {ev}");
     }
     if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw_stdin) {
         for key in ["hookEventName", "hook_event_name", "event"] {
@@ -2358,10 +2357,22 @@ async fn run_federation(
             };
             let v: Value =
                 put_json(client, &format!("{base_url}/api/v1/federation/config"), &req).await?;
+            let status_after: Option<Value> = if listen_mode.is_some() {
+                get_json(client, &format!("{base_url}/api/v1/federation/status"))
+                    .await
+                    .ok()
+            } else {
+                None
+            };
             print_output(&v, json_out, |val| {
                 println!("{}", serde_json::to_string_pretty(val).unwrap_or_default());
-                if listen_mode.is_some() {
-                    println!("Note: changing listen_mode takes effect after `flock service restart` (or restarting flockd).");
+                if let Some(st) = &status_after {
+                    if let Some(bind_addr) = st.get("bind_addr").and_then(|b| b.as_str()) {
+                        println!("Live bind address: {bind_addr}");
+                    }
+                    if let Some(err) = st.get("bind_error").and_then(|e| e.as_str()) {
+                        println!("Warning: {err}");
+                    }
                 }
             });
             Ok(())
@@ -2651,32 +2662,44 @@ async fn run_daemon(addr_override: Option<String>) -> Result<()> {
     state.spawn_background_index();
     state.mcp_hub.spawn_idle_reaper();
 
-    let addr = match addr_override {
-        Some(a) => a,
+    let env_set = std::env::var("FLOCK_ADDR")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty());
+    let fixed_bind_addr = addr_override.is_some() || env_set;
+    let (addr, initial_bind_error) = match addr_override {
+        Some(a) => (a, None),
+        None if env_set => (flock_addr(), None),
         None => {
-            let env_set = std::env::var("FLOCK_ADDR")
-                .ok()
-                .is_some_and(|v| !v.trim().is_empty());
-            if env_set {
-                flock_addr()
+            let fed_cfg = load_federation_config(&federation_config_path());
+            if fed_cfg.enabled && fed_cfg.listen_mode == FederationListenMode::LanAllInterfaces {
+                let port = DEFAULT_FLOCK_ADDR
+                    .rsplit_once(':')
+                    .and_then(|(_, p)| p.parse::<u16>().ok())
+                    .unwrap_or(47200);
+                (format!("0.0.0.0:{port}"), None)
             } else {
-                let fed_cfg = load_federation_config(&federation_config_path());
-                if fed_cfg.enabled && fed_cfg.listen_mode == FederationListenMode::LanAllInterfaces
-                {
-                    let port = DEFAULT_FLOCK_ADDR
-                        .rsplit_once(':')
-                        .and_then(|(_, p)| p.parse::<u16>().ok())
-                        .unwrap_or(47200);
-                    format!("0.0.0.0:{port}")
-                } else {
-                    flock_addr()
-                }
+                (flock_addr(), None)
             }
         }
     };
-    let listener = TcpListener::bind(&addr)
-        .await
-        .with_context(|| format!("failed to bind flockd on {addr}"))?;
+    let (listener, bind_err) = match TcpListener::bind(&addr).await {
+        Ok(l) => (l, initial_bind_error),
+        Err(err) if !fixed_bind_addr && addr.starts_with("0.0.0.0:") => {
+            let fallback = flock_addr();
+            let fb = TcpListener::bind(&fallback)
+                .await
+                .with_context(|| format!("failed to bind flockd on {addr} and fallback {fallback}"))?;
+            let msg = format!("Failed to bind {addr} ({err}); fell back to {fallback}");
+            tracing::warn!("{msg}");
+            (fb, Some(msg))
+        }
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to bind flockd on {addr}"));
+        }
+    };
+    if let Some(msg) = bind_err {
+        state.federation.set_bind_error(Some(msg)).await;
+    }
 
     tracing::info!(
         addr = %listener.local_addr()?,
@@ -2684,7 +2707,7 @@ async fn run_daemon(addr_override: Option<String>) -> Result<()> {
         "flockd listening"
     );
 
-    let serve_fut = flock_hub::serve(listener, state);
+    let serve_fut = flock_hub::serve_with_rebind(listener, state, fixed_bind_addr);
     tokio::select! {
         res = serve_fut => {
             let _ = std::fs::remove_file(&pid_file);

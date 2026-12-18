@@ -761,10 +761,10 @@ impl FlockStore {
                 remote_hub_id: Some(ref hid),
                 ..
             } = p.endpoint
+                && hid == remote_hub_id
+                && self.delete_peer(&p.id)?
             {
-                if hid == remote_hub_id && self.delete_peer(&p.id)? {
-                    deleted_ids.push(p.id);
-                }
+                deleted_ids.push(p.id);
             }
         }
         Ok(deleted_ids)

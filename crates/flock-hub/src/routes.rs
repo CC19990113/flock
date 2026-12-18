@@ -76,6 +76,60 @@ pub async fn upsert_peer(
     Json(mut profile): Json<PeerProfile>,
 ) -> ApiResult<PeerStatusSummary> {
     profile.id = id.clone();
+    if let PeerEndpoint::Remote {
+        url,
+        auth_ref,
+        remote_hub_id,
+        remote_peer_id,
+        ..
+    } = &mut profile.endpoint
+    {
+        let trimmed_url = url.trim().trim_end_matches('/');
+        let parsed_url = url::Url::parse(trimmed_url).map_err(|_| {
+            FlockError::InvalidRequest(
+                "remote peer endpoint url must be a valid http(s):// URL".to_string(),
+            )
+        })?;
+        if !matches!(parsed_url.scheme(), "http" | "https") || parsed_url.host_str().is_none() {
+            return Err(FlockError::InvalidRequest(
+                "remote peer endpoint url must use http:// or https:// with a host".to_string(),
+            )
+            .into());
+        }
+        *url = trimmed_url.to_string();
+
+        *remote_hub_id = remote_hub_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        *remote_peer_id = remote_peer_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let submitted_auth = auth_ref.as_deref().map(str::trim);
+        match submitted_auth {
+            None | Some("") | Some("***") => {
+                let preserved = state.store.get_peer(&id)?.and_then(|existing| {
+                    if let PeerEndpoint::Remote {
+                        auth_ref: prev_auth,
+                        ..
+                    } = existing.endpoint
+                    {
+                        prev_auth.filter(|s| !s.trim().is_empty())
+                    } else {
+                        None
+                    }
+                });
+                *auth_ref = preserved;
+            }
+            Some(explicit) => {
+                *auth_ref = Some(explicit.to_string());
+            }
+        }
+    }
     state.store.upsert_peer(&profile)?;
     state.broadcast_peer_update(&id).await;
     let summaries = state.build_peer_summaries().await?;
@@ -94,6 +148,7 @@ pub async fn delete_peer(
     if !deleted {
         return Err(FlockError::NotFound(format!("unknown peer '{id}'")).into());
     }
+    state.federation.clear_standalone_online(&id).await;
     Ok(Json(json!({ "deleted": true, "id": id })))
 }
 
