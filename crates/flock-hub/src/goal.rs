@@ -1,18 +1,20 @@
-use crate::queue::{dispatch_runtime_adapter_with_timeout, dispatch_ws_adapter};
+use crate::queue::{
+    dispatch_runtime_adapter_with_timeout_or_busy, dispatch_ws_adapter, RuntimeDispatchResult,
+};
 use crate::state::{ActiveGoalDispatch, HubState};
 use flock_core::{
     now_unix_ms, strip_windows_verbatim_prefix, ChatMessage, CreateGoalRequest, DeliveryRecord,
-    DeliveryStatus, FlockError, Goal, GoalAttentionPayload, GoalCallbackMode, GoalControlRequest,
-    GoalDeletedPayload, GoalDetail, GoalEvent, GoalStatus, GoalTask, GoalTaskReportRequest,
-    GoalTaskStatus, InboundMode, PeerEndpoint, PeerProfile, Result, Room, RoomDeletedPayload,
-    RunState, SendMessageRequest, SessionStrategy, TargetRoute, WsAdapterTransport, WsUiEvent,
-    DEFAULT_GOAL_LEASE_SECS,
+    DeliveryStatus, DispatchPreference, FlockError, Goal, GoalAttentionPayload, GoalCallbackMode,
+    GoalControlRequest, GoalDeletedPayload, GoalDetail, GoalEvent, GoalStatus, GoalTask,
+    GoalTaskReportRequest, GoalTaskStatus, HarnessKind, InboundMode, PeerEndpoint, PeerProfile,
+    Result, Room, RoomDeletedPayload, RunState, SendMessageRequest, SessionStrategy, TargetRoute,
+    WsAdapterTransport, WsUiEvent, DEFAULT_GOAL_LEASE_SECS,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::process::Stdio;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::process::Command;
 use uuid::Uuid;
 
@@ -820,6 +822,13 @@ fn spawn_tracked_task_dispatch(
     upstream: Vec<GoalTask>,
 ) {
     let task_id = task.id.clone();
+    let mut map = state
+        .active_goal_dispatches
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let prev = map
+        .get(&task_id)
+        .map(|d| (d.abort_handle.clone(), d.done_rx.clone()));
     let (done_tx, done_rx) = tokio::sync::watch::channel(false);
     let st_for_task = Arc::clone(&state);
     let rx_for_guard = done_rx.clone();
@@ -831,17 +840,15 @@ fn spawn_tracked_task_dispatch(
             tx: done_tx,
             rx: rx_for_guard,
         };
-        dispatch_claimed_task(st_for_task, goal, task, upstream, guard).await;
+        dispatch_claimed_task(st_for_task, goal, task, upstream, guard, prev).await;
     });
-    if let Ok(mut map) = state.active_goal_dispatches.lock() {
-        map.insert(
-            task_id,
-            ActiveGoalDispatch {
-                abort_handle: join_handle.abort_handle(),
-                done_rx,
-            },
-        );
-    }
+    map.insert(
+        task_id,
+        ActiveGoalDispatch {
+            abort_handle: join_handle.abort_handle(),
+            done_rx,
+        },
+    );
 }
 
 async fn dispatch_claimed_task(
@@ -850,7 +857,28 @@ async fn dispatch_claimed_task(
     task: GoalTask,
     upstream: Vec<GoalTask>,
     inflight_guard: InflightTaskGuard,
+    prev: Option<(tokio::task::AbortHandle, tokio::sync::watch::Receiver<bool>)>,
 ) {
+    if let Some((prev_abort, mut prev_done_rx)) = prev {
+        prev_abort.abort();
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            prev_done_rx.wait_for(|done| *done),
+        )
+        .await;
+    }
+
+    let task = match state.store.get_goal_task(&task.id) {
+        Ok(Some(fresh)) if fresh.attempt == task.attempt && fresh.status == GoalTaskStatus::Running => {
+            fresh
+        }
+        Ok(Some(_)) | Ok(None) => {
+            drop(inflight_guard);
+            return;
+        }
+        Err(_) => task,
+    };
+
     let Some(peer) = state.store.resolve_peer(&task.assignee_peer).ok().flatten() else {
         drop(inflight_guard);
         let _ = fail_dispatched_task(&state, &task.id, "assignee peer disappeared").await;
@@ -878,34 +906,51 @@ async fn dispatch_claimed_task(
 
     // Only resume an existing worker session when answering a `needs_input` question.
     // Retries (`retry_count > 0`) always start a clean new session to escape blown context or broken tool state.
-    let strategy = match task.worker_session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(sid) if task.pending_answer.is_some() => SessionStrategy::Existing {
-            session_id: sid.to_string(),
-        },
-        _ => {
-        let short_gid: String = goal
-            .id
-            .strip_prefix("goal-")
-            .unwrap_or(&goal.id)
-            .chars()
-            .take(8)
-            .collect();
-        let effective_ws = task
-            .workspace_path
+    let answer_sid = if task.pending_answer.is_some() {
+        task.worker_session_id
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&goal.workspace_path);
-        SessionStrategy::New {
-            title: Some(format!("[Goal #{short_gid}/{}] {}", task.key, task.title)),
-            cwd: Some(effective_ws.to_string()),
-        }
+            .filter(|s| !s.is_empty() && !s.starts_with("__new__:"))
+            .map(str::to_string)
+            .or_else(|| {
+                let discovered = state.latest_active_room_peer_session(&goal.room_id, &peer.id);
+                if let Some(ref sid) = discovered {
+                    let _ = state
+                        .store
+                        .record_task_dispatch_binding(&task.id, Some(sid), None, None);
+                }
+                discovered
+            })
+    } else {
+        None
+    };
+
+    let strategy = match answer_sid {
+        Some(sid) => SessionStrategy::Existing { session_id: sid },
+        None => {
+            let short_gid: String = goal
+                .id
+                .strip_prefix("goal-")
+                .unwrap_or(&goal.id)
+                .chars()
+                .take(8)
+                .collect();
+            let effective_ws = task
+                .workspace_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&goal.workspace_path);
+            SessionStrategy::New {
+                title: Some(format!("[Goal #{short_gid}/{}] {}", task.key, task.title)),
+                cwd: Some(effective_ws.to_string()),
+            }
         }
     };
 
     let session_key = match &strategy {
         SessionStrategy::Existing { session_id } => session_id.clone(),
-        _ => format!("__new__:{}:{}", goal.room_id, task.id),
+        _ => format!("__new__:{}:{}:a{}", goal.room_id, task.id, task.attempt),
     };
 
     let now = now_unix_ms();
@@ -987,16 +1032,92 @@ async fn dispatch_claimed_task(
         }
         PeerEndpoint::Local => {
             if let Some(adapter) = state.runtime_adapter(peer.harness_kind) {
-                dispatch_runtime_adapter_with_timeout(
-                    &state,
-                    &adapter,
-                    &peer,
-                    &session_key,
-                    &ephemeral_delivery,
-                    std::slice::from_ref(&msg),
-                    Some(goal.lease_timeout_secs),
-                )
-                .await
+                let skip_idle_wait = peer.harness_kind == HarnessKind::Antigravity
+                    && peer.permissions.dispatch_preference != DispatchPreference::CliOnly;
+                if !skip_idle_wait {
+                    let idle_deadline = Instant::now() + Duration::from_secs(30);
+                    loop {
+                        let still_valid = state
+                            .store
+                            .get_goal_task(&task.id)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|t| {
+                                t.attempt == task.attempt && t.status == GoalTaskStatus::Running
+                            });
+                        if !still_valid {
+                            drop(inflight_guard);
+                            return;
+                        }
+                        if adapter
+                            .is_session_idle(&peer, &session_key)
+                            .await
+                            .unwrap_or(true)
+                        {
+                            break;
+                        }
+                        let remaining = idle_deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        let step = remaining.min(Duration::from_millis(250));
+                        tokio::select! {
+                            _ = state.queue_notify.notified() => {}
+                            _ = tokio::time::sleep(step) => {}
+                        }
+                    }
+                }
+
+                const LOCAL_BUSY_RETRY_ATTEMPTS: usize = 5;
+                let mut res = Err(FlockError::Internal("unreachable".to_string()));
+                for attempt in 0..LOCAL_BUSY_RETRY_ATTEMPTS {
+                    let still_valid = state
+                        .store
+                        .get_goal_task(&task.id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|t| {
+                            t.attempt == task.attempt && t.status == GoalTaskStatus::Running
+                        });
+                    if !still_valid {
+                        drop(inflight_guard);
+                        return;
+                    }
+                    match dispatch_runtime_adapter_with_timeout_or_busy(
+                        &state,
+                        &adapter,
+                        &peer,
+                        &session_key,
+                        &ephemeral_delivery,
+                        std::slice::from_ref(&msg),
+                        Some(goal.lease_timeout_secs),
+                    )
+                    .await
+                    {
+                        Ok(RuntimeDispatchResult::Delivered {
+                            session_id,
+                            channel,
+                        }) => {
+                            res = Ok((session_id, channel));
+                            break;
+                        }
+                        Ok(RuntimeDispatchResult::DeferredBusy(reason)) => {
+                            if attempt + 1 >= LOCAL_BUSY_RETRY_ATTEMPTS {
+                                res = Err(FlockError::Internal(reason));
+                                break;
+                            }
+                            tokio::select! {
+                                _ = state.queue_notify.notified() => {}
+                                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                            }
+                        }
+                        Err(e) => {
+                            res = Err(e);
+                            break;
+                        }
+                    }
+                }
+                res
             } else if state.ws_bus.is_connected(&peer.id).await {
                 dispatch_ws_adapter(
                     &state,
@@ -1019,19 +1140,30 @@ async fn dispatch_claimed_task(
 
     match dispatch_res {
         Ok((delivered_session, channel)) => {
-            let _ = state.store.record_task_dispatch_binding(
-                &task.id,
-                delivered_session.as_deref(),
-                Some(&msg.id),
-                Some(&ephemeral_delivery.id),
-            );
+            let latest_task = state.store.get_goal_task(&task.id).ok().flatten();
+            let same_attempt = latest_task
+                .as_ref()
+                .is_some_and(|t| t.attempt == task.attempt);
+            if same_attempt
+                || latest_task
+                    .as_ref()
+                    .is_some_and(|t| t.status == GoalTaskStatus::NeedsInput)
+            {
+                let _ = state.store.record_task_dispatch_binding(
+                    &task.id,
+                    delivered_session.as_deref(),
+                    Some(&msg.id),
+                    Some(&ephemeral_delivery.id),
+                );
+            }
             drop(inflight_guard);
             if let Ok(Some(detail)) = state.store.get_goal_detail(&goal.id) {
                 state.broadcast_ui(WsUiEvent::GoalUpdated(detail));
             }
             if channel == "cli"
                 // Synchronous CLI process exited; check if worker forgot to call flock_goal(report)
-                && let Ok(Some(latest_task)) = state.store.get_goal_task(&task.id)
+                && let Some(latest_task) = latest_task
+                && latest_task.attempt == task.attempt
                 && latest_task.status == GoalTaskStatus::Running
             {
                 let trailing = state
@@ -1050,7 +1182,12 @@ async fn dispatch_claimed_task(
         }
         Err(e) => {
             drop(inflight_guard);
-            let _ = fail_dispatched_task(&state, &task.id, &e.to_string()).await;
+            if let Ok(Some(latest_task)) = state.store.get_goal_task(&task.id)
+                && latest_task.attempt == task.attempt
+                && latest_task.status == GoalTaskStatus::Running
+            {
+                let _ = fail_dispatched_task(&state, &task.id, &e.to_string()).await;
+            }
         }
     }
 }
@@ -1183,7 +1320,23 @@ pub async fn handle_task_report(
         ));
     }
 
-    if let Some(sid) = req.session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let effective_sid = req
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with("__new__:"))
+        .map(str::to_string)
+        .or_else(|| {
+            task.worker_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.starts_with("__new__:"))
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            state.latest_active_room_peer_session(&goal_detail.goal.room_id, &task.assignee_peer)
+        });
+    if let Some(ref sid) = effective_sid {
         let _ = state
             .store
             .record_task_dispatch_binding(&task.id, Some(sid), None, None);
@@ -1915,6 +2068,19 @@ pub async fn handle_goal_control(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| FlockError::InvalidRequest("retry requires task_id".to_string()))?;
+            let prev_dispatch = state
+                .active_goal_dispatches
+                .lock()
+                .ok()
+                .and_then(|mut map| map.remove(task_id));
+            if let Some(mut prev) = prev_dispatch {
+                prev.abort_handle.abort();
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    prev.done_rx.wait_for(|done| *done),
+                )
+                .await;
+            }
             let detail = state.store.retry_task(goal_id, task_id, now)?;
             state.broadcast_ui(WsUiEvent::GoalUpdated(detail.clone()));
             state.goal_notify.notify_one();

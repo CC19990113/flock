@@ -1,5 +1,5 @@
 use crate::goal::{self, CallerIdentity};
-use crate::queue::dispatch_runtime_adapter_with_timeout;
+use crate::queue::{dispatch_runtime_adapter_with_timeout_or_busy, RuntimeDispatchResult};
 use crate::state::HubState;
 use axum::{
     extract::{
@@ -15,7 +15,8 @@ use flock_core::{
     load_federation_config, normalize_federation_url, normalize_peer_prefix, now_unix_ms,
     redact_token_preview, save_federation_config, strip_windows_verbatim_prefix, ChatMessage,
     CreateFederationTokenRequest, CreateFederationTokenResponse, CreateRemoteHubRequest,
-    DeliveryRecord, DeliveryStatus, DiscoveredLanNode, FederationConfig, FederationConfigView,
+    DeliveryRecord, DeliveryStatus, DiscoveredLanNode, DispatchPreference, FederationConfig,
+    FederationConfigView,
     FederationDispatchRequest, FederationFrame, FederationGoalAnswerRequest,
     FederationGoalCancelRequest, FederationGoalDispatchRequest, FederationInboundTask,
     FederationInboundToken, FederationListenMode, FederationListSessionsRequest,
@@ -44,7 +45,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpStream, UdpSocket};
-use tokio::sync::{mpsc, oneshot, Notify, RwLock};
+use tokio::sync::{mpsc, oneshot, watch, Notify, RwLock};
 use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite::{
     client::IntoClientRequest,
@@ -375,16 +376,35 @@ struct LanBeaconPacket {
     allow_pairing: bool,
 }
 
+const INBOUND_PREV_TURN_DEFAULT_GRACE_MS: u64 = 60_000;
+const INBOUND_IDLE_WAIT_SECS: u64 = 30;
+const INBOUND_BUSY_RETRY_ATTEMPTS: usize = 5;
+
+#[derive(Clone)]
+struct ActiveInboundGoalEntry {
+    turn_id: u64,
+    abort_handle: tokio::task::AbortHandle,
+    done_rx: watch::Receiver<bool>,
+}
+
 struct ActiveInboundGoalGuard {
     manager: Arc<FederationManager>,
     task_id: String,
+    turn_id: u64,
+    done_tx: watch::Sender<bool>,
 }
 
 impl Drop for ActiveInboundGoalGuard {
     fn drop(&mut self) {
-        if let Ok(mut map) = self.manager.active_inbound_tasks.lock() {
-            map.remove(&self.task_id);
+        if let Ok(mut map) = self.manager.active_inbound_tasks.lock()
+            && let Some(entries) = map.get_mut(&self.task_id)
+        {
+            entries.retain(|e| e.turn_id != self.turn_id);
+            if entries.is_empty() {
+                map.remove(&self.task_id);
+            }
         }
+        let _ = self.done_tx.send(true);
     }
 }
 
@@ -399,7 +419,10 @@ pub struct FederationManager {
     pub hub_runtime: RwLock<HashMap<String, HubRuntimeState>>,
     standalone_online: RwLock<HashMap<String, (bool, i64)>>,
     outbound_pairs: RwLock<HashMap<String, OutboundPairTracker>>,
-    active_inbound_tasks: StdMutex<HashMap<String, tokio::task::AbortHandle>>,
+    active_inbound_tasks: StdMutex<HashMap<String, Vec<ActiveInboundGoalEntry>>>,
+    next_inbound_turn_id: AtomicU64,
+    inbound_lease_timeouts: StdMutex<HashMap<String, u64>>,
+    inbound_prev_turn_grace_ms: AtomicU64,
     recent_mirrored_msgs: StdMutex<VecDeque<String>>,
     supervisor_notify: Arc<Notify>,
     peers_push_notify: Arc<Notify>,
@@ -422,12 +445,62 @@ impl FederationManager {
             standalone_online: RwLock::new(HashMap::new()),
             outbound_pairs: RwLock::new(HashMap::new()),
             active_inbound_tasks: StdMutex::new(HashMap::new()),
+            next_inbound_turn_id: AtomicU64::new(0),
+            inbound_lease_timeouts: StdMutex::new(HashMap::new()),
+            inbound_prev_turn_grace_ms: AtomicU64::new(INBOUND_PREV_TURN_DEFAULT_GRACE_MS),
             recent_mirrored_msgs: StdMutex::new(VecDeque::with_capacity(256)),
             supervisor_notify: Arc::new(Notify::new()),
             peers_push_notify: Arc::new(Notify::new()),
             bind_error: RwLock::new(None),
             rebind_tx: StdMutex::new(None),
         })
+    }
+
+    pub fn set_inbound_prev_turn_grace_ms(&self, ms: u64) {
+        self.inbound_prev_turn_grace_ms
+            .store(ms.max(10), Ordering::Relaxed);
+    }
+
+    pub fn active_inbound_task_count(&self, task_id: &str) -> usize {
+        self.active_inbound_tasks
+            .lock()
+            .ok()
+            .and_then(|map| map.get(task_id).map(Vec::len))
+            .unwrap_or(0)
+    }
+
+    fn has_active_inbound_turn(&self, task_id: &str) -> bool {
+        self.active_inbound_task_count(task_id) > 0
+    }
+
+    fn is_latest_inbound_turn(&self, task_id: &str, turn_id: u64) -> bool {
+        self.active_inbound_tasks
+            .lock()
+            .ok()
+            .and_then(|map| {
+                map.get(task_id)
+                    .and_then(|v| v.last().map(|e| e.turn_id == turn_id))
+            })
+            .unwrap_or(false)
+    }
+
+    fn record_inbound_lease_timeout(&self, task_id: &str, lease_timeout_secs: u64) {
+        if let Ok(mut map) = self.inbound_lease_timeouts.lock() {
+            map.insert(task_id.to_string(), lease_timeout_secs);
+        }
+    }
+
+    fn get_inbound_lease_timeout(&self, task_id: &str) -> Option<u64> {
+        self.inbound_lease_timeouts
+            .lock()
+            .ok()
+            .and_then(|map| map.get(task_id).copied())
+    }
+
+    fn clear_inbound_lease_timeout(&self, task_id: &str) {
+        if let Ok(mut map) = self.inbound_lease_timeouts.lock() {
+            map.remove(task_id);
+        }
     }
 
     pub async fn config_snapshot(&self) -> FederationConfig {
@@ -3750,6 +3823,10 @@ async fn handle_inbound_goal_dispatch(
     };
     state.store.upsert_federation_inbound_task(&inbound_task)?;
 
+    state
+        .federation
+        .record_inbound_lease_timeout(&req.task_id, req.lease_timeout_secs);
+
     let msg = ChatMessage {
         id: format!("msg-{}", Uuid::new_v4()),
         room_id: room.id.clone(),
@@ -3765,25 +3842,20 @@ async fn handle_inbound_goal_dispatch(
     state.broadcast_ui(WsUiEvent::MessageCreated(msg.clone()));
     state.hub_inbox.notify_room(&room.id).await;
 
-    let strategy = SessionStrategy::New {
-        title: Some(format!("[Remote Goal/{}] {}", req.task_key, req.task_title)),
-        cwd: Some(canonical_ws_str),
-    };
-    let session_key = format!("__new__:{}:{}", room.id, req.task_id);
-
     let _ = state
         .store
         .set_federation_inbound_task_awaiting_input(&inbound_task.task_id, false);
-    let mut inbound_task = inbound_task;
-    inbound_task.awaiting_input = false;
 
     spawn_inbound_goal_worker(
         Arc::clone(state),
         peer,
-        inbound_task,
+        req.task_id.clone(),
         msg,
-        strategy,
-        session_key,
+        InboundTurnKind::Dispatch {
+            task_key: req.task_key,
+            task_title: req.task_title,
+            workspace_path: canonical_ws_str,
+        },
         req.lease_timeout_secs,
     );
 
@@ -3826,43 +3898,20 @@ async fn handle_inbound_goal_answer(
     state.broadcast_ui(WsUiEvent::MessageCreated(msg.clone()));
     state.hub_inbox.notify_room(&inbound_task.local_room_id).await;
 
-    let sid_opt = req
-        .worker_session_id
-        .or(inbound_task.worker_session_id.clone())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-
-    let (strategy, session_key) = if let Some(sid) = sid_opt {
-        (
-            SessionStrategy::Existing {
-                session_id: sid.clone(),
-            },
-            sid,
-        )
-    } else {
-        (
-            SessionStrategy::New {
-                title: Some(format!("[Remote Goal Answer] {}", req.task_id)),
-                cwd: inbound_task.workspace_path.clone(),
-            },
-            format!("__new__:{}:{}", inbound_task.local_room_id, req.task_id),
-        )
-    };
-
-    let _ = state
-        .store
-        .set_federation_inbound_task_awaiting_input(&inbound_task.task_id, false);
-    let mut inbound_task = inbound_task;
-    inbound_task.awaiting_input = false;
+    let lease_timeout_secs = state
+        .federation
+        .get_inbound_lease_timeout(&req.task_id)
+        .unwrap_or(900);
 
     spawn_inbound_goal_worker(
         Arc::clone(state),
         peer,
-        inbound_task,
+        req.task_id.clone(),
         msg,
-        strategy,
-        session_key,
-        900,
+        InboundTurnKind::Answer {
+            req_worker_session_id: req.worker_session_id,
+        },
+        lease_timeout_secs,
     );
 
     Ok(json!({ "ok": true, "task_id": req.task_id }))
@@ -3872,17 +3921,46 @@ async fn handle_inbound_goal_cancel(
     state: &Arc<HubState>,
     req: FederationGoalCancelRequest,
 ) -> Result<Value> {
-    if let Ok(mut map) = state.federation.active_inbound_tasks.lock()
-        && let Some(handle) = map.remove(&req.task_id)
-    {
-        handle.abort();
+    let entries = state
+        .federation
+        .active_inbound_tasks
+        .lock()
+        .ok()
+        .and_then(|mut map| map.remove(&req.task_id))
+        .unwrap_or_default();
+    for entry in &entries {
+        entry.abort_handle.abort();
     }
+    for mut entry in entries {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            entry.done_rx.wait_for(|done| *done),
+        )
+        .await;
+    }
+    state.federation.clear_inbound_lease_timeout(&req.task_id);
+
     if let Ok(Some(inbound)) = state.store.get_federation_inbound_task(&req.task_id) {
         let sid_opt = req
             .worker_session_id
-            .or(inbound.worker_session_id)
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.starts_with("__new__:"))
+            .map(str::to_string)
+            .or_else(|| {
+                inbound
+                    .worker_session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.starts_with("__new__:"))
+                    .map(str::to_string)
+            })
+            .or_else(|| {
+                state.latest_active_room_peer_session(
+                    &inbound.local_room_id,
+                    &inbound.remote_peer_id,
+                )
+            });
         if let Some(sid) = sid_opt
             && let Ok(Some(peer)) = state.store.resolve_peer(&inbound.remote_peer_id)
         {
@@ -3909,29 +3987,215 @@ async fn handle_inbound_goal_cancel(
     Ok(json!({ "cancelled": true, "task_id": req.task_id }))
 }
 
+enum InboundTurnKind {
+    Dispatch {
+        task_key: String,
+        task_title: String,
+        workspace_path: String,
+    },
+    Answer {
+        req_worker_session_id: Option<String>,
+    },
+}
+
 fn spawn_inbound_goal_worker(
     state: Arc<HubState>,
     peer: PeerProfile,
-    inbound: FederationInboundTask,
+    task_id: String,
     msg: ChatMessage,
-    strategy: SessionStrategy,
-    session_key: String,
+    turn_kind: InboundTurnKind,
     lease_timeout_secs: u64,
 ) {
-    let task_id = inbound.task_id.clone();
     let mgr = Arc::clone(&state.federation);
+    let mut map = mgr
+        .active_inbound_tasks
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let prev = map
+        .get(&task_id)
+        .and_then(|v| v.last())
+        .map(|e| (e.abort_handle.clone(), e.done_rx.clone()));
+    let turn_id = mgr.next_inbound_turn_id.fetch_add(1, Ordering::Relaxed) + 1;
+    let (done_tx, done_rx) = watch::channel(false);
     let worker_state = Arc::clone(&state);
+    let worker_mgr = Arc::clone(&mgr);
+    let worker_task_id = task_id.clone();
+
     let handle = tokio::spawn(async move {
         let state = worker_state;
         let _guard = ActiveInboundGoalGuard {
-            manager: mgr,
-            task_id: inbound.task_id.clone(),
+            manager: worker_mgr,
+            task_id: worker_task_id.clone(),
+            turn_id,
+            done_tx,
         };
+
+        if let Some((prev_abort, mut prev_done_rx)) = prev {
+            match &turn_kind {
+                InboundTurnKind::Answer { .. } => {
+                    let grace_ms = state
+                        .federation
+                        .inbound_prev_turn_grace_ms
+                        .load(Ordering::Relaxed);
+                    let wait_timed_out = tokio::time::timeout(
+                        Duration::from_millis(grace_ms),
+                        prev_done_rx.wait_for(|done| *done),
+                    )
+                    .await
+                    .is_err();
+                    if wait_timed_out {
+                        if let Ok(Some(cur)) = state.store.get_federation_inbound_task(&worker_task_id)
+                            && cur
+                                .worker_session_id
+                                .as_deref()
+                                .is_none_or(|s| s.trim().is_empty() || s.starts_with("__new__:"))
+                            && let Some(discovered) = state.latest_active_room_peer_session(
+                                &cur.local_room_id,
+                                &peer.id,
+                            )
+                        {
+                            let _ = state
+                                .store
+                                .update_federation_inbound_task_session(&worker_task_id, &discovered);
+                        }
+                        prev_abort.abort();
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            prev_done_rx.wait_for(|done| *done),
+                        )
+                        .await;
+                    }
+                }
+                InboundTurnKind::Dispatch { .. } => {
+                    prev_abort.abort();
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        prev_done_rx.wait_for(|done| *done),
+                    )
+                    .await;
+                }
+            }
+        }
+
+        let Ok(Some(latest)) = state.store.get_federation_inbound_task(&worker_task_id) else {
+            return;
+        };
+
+        let (strategy, session_key) = match &turn_kind {
+            InboundTurnKind::Dispatch {
+                task_key,
+                task_title,
+                workspace_path,
+            } => (
+                SessionStrategy::New {
+                    title: Some(format!("[Remote Goal/{task_key}] {task_title}")),
+                    cwd: Some(workspace_path.clone()),
+                },
+                format!(
+                    "__new__:{}:{}:t{}",
+                    latest.local_room_id, worker_task_id, turn_id
+                ),
+            ),
+            InboundTurnKind::Answer {
+                req_worker_session_id,
+            } => {
+                let sid_opt = req_worker_session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.starts_with("__new__:"))
+                    .map(str::to_string)
+                    .or_else(|| {
+                        latest
+                            .worker_session_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && !s.starts_with("__new__:"))
+                            .map(str::to_string)
+                    })
+                    .or_else(|| {
+                        state.latest_active_room_peer_session(&latest.local_room_id, &peer.id)
+                    });
+
+                if let Some(sid) = sid_opt {
+                    if latest.worker_session_id.as_deref() != Some(sid.as_str()) {
+                        let _ = state
+                            .store
+                            .update_federation_inbound_task_session(&worker_task_id, &sid);
+                    }
+                    (
+                        SessionStrategy::Existing {
+                            session_id: sid.clone(),
+                        },
+                        sid,
+                    )
+                } else {
+                    (
+                        SessionStrategy::New {
+                            title: Some(format!("[Remote Goal Answer] {worker_task_id}")),
+                            cwd: latest.workspace_path.clone(),
+                        },
+                        format!(
+                            "__new__:{}:{}:t{}",
+                            latest.local_room_id, worker_task_id, turn_id
+                        ),
+                    )
+                }
+            }
+        };
+
+        if let Some(adapter) = state.runtime_adapter(peer.harness_kind) {
+            let skip_idle_wait = peer.harness_kind == HarnessKind::Antigravity
+                && peer.permissions.dispatch_preference != DispatchPreference::CliOnly;
+            if !skip_idle_wait {
+                let idle_deadline = Instant::now() + Duration::from_secs(INBOUND_IDLE_WAIT_SECS);
+                loop {
+                    if state
+                        .store
+                        .get_federation_inbound_task(&worker_task_id)
+                        .ok()
+                        .flatten()
+                        .is_none()
+                    {
+                        return;
+                    }
+                    if adapter
+                        .is_session_idle(&peer, &session_key)
+                        .await
+                        .unwrap_or(true)
+                    {
+                        break;
+                    }
+                    let remaining = idle_deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let step = remaining.min(Duration::from_millis(250));
+                    tokio::select! {
+                        _ = state.queue_notify.notified() => {}
+                        _ = tokio::time::sleep(step) => {}
+                    }
+                }
+            }
+        }
+
+        if state
+            .store
+            .get_federation_inbound_task(&worker_task_id)
+            .ok()
+            .flatten()
+            .is_none()
+        {
+            return;
+        }
+        let _ = state
+            .store
+            .set_federation_inbound_task_awaiting_input(&worker_task_id, false);
+
         let now = now_unix_ms();
         let delivery = DeliveryRecord {
             id: format!("fgdel-{}", Uuid::new_v4()),
             message_id: msg.id.clone(),
-            room_id: inbound.local_room_id.clone(),
+            room_id: latest.local_room_id.clone(),
             from_peer: goal::GOAL_SYSTEM_PEER.to_string(),
             target_peer: peer.id.clone(),
             target_session: match &strategy {
@@ -3951,16 +4215,52 @@ fn spawn_inbound_goal_worker(
 
         let dispatch_res: Result<(Option<String>, String)> =
             if let Some(adapter) = state.runtime_adapter(peer.harness_kind) {
-                dispatch_runtime_adapter_with_timeout(
-                    &state,
-                    &adapter,
-                    &peer,
-                    &session_key,
-                    &delivery,
-                    std::slice::from_ref(&msg),
-                    Some(lease_timeout_secs),
-                )
-                .await
+                let mut res = Err(FlockError::Internal("unreachable".to_string()));
+                for attempt in 0..INBOUND_BUSY_RETRY_ATTEMPTS {
+                    if state
+                        .store
+                        .get_federation_inbound_task(&worker_task_id)
+                        .ok()
+                        .flatten()
+                        .is_none()
+                    {
+                        return;
+                    }
+                    match dispatch_runtime_adapter_with_timeout_or_busy(
+                        &state,
+                        &adapter,
+                        &peer,
+                        &session_key,
+                        &delivery,
+                        std::slice::from_ref(&msg),
+                        Some(lease_timeout_secs),
+                    )
+                    .await
+                    {
+                        Ok(RuntimeDispatchResult::Delivered {
+                            session_id,
+                            channel,
+                        }) => {
+                            res = Ok((session_id, channel));
+                            break;
+                        }
+                        Ok(RuntimeDispatchResult::DeferredBusy(reason)) => {
+                            if attempt + 1 >= INBOUND_BUSY_RETRY_ATTEMPTS {
+                                res = Err(FlockError::Internal(reason));
+                                break;
+                            }
+                            tokio::select! {
+                                _ = state.queue_notify.notified() => {}
+                                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                            }
+                        }
+                        Err(e) => {
+                            res = Err(e);
+                            break;
+                        }
+                    }
+                }
+                res
             } else if state.ws_bus.is_connected(&peer.id).await {
                 crate::queue::dispatch_ws_adapter(
                     &state,
@@ -3981,19 +4281,32 @@ fn spawn_inbound_goal_worker(
 
         match dispatch_res {
             Ok((sid, channel)) => {
-                if let Some(ref s) = sid {
+                let still_active_opt = state
+                    .store
+                    .get_federation_inbound_task(&worker_task_id)
+                    .ok()
+                    .flatten();
+                let is_latest = state
+                    .federation
+                    .is_latest_inbound_turn(&worker_task_id, turn_id);
+                if let Some(ref s) = sid
+                    && (is_latest || still_active_opt.as_ref().is_some_and(|t| t.awaiting_input))
+                {
                     let _ = state
                         .store
-                        .update_federation_inbound_task_session(&inbound.task_id, s);
+                        .update_federation_inbound_task_session(&worker_task_id, s);
                 }
                 if channel == "cli"
-                    && let Ok(Some(still_active)) =
-                        state.store.get_federation_inbound_task(&inbound.task_id)
+                    && is_latest
+                    && let Some(mut still_active) = still_active_opt
                     && !still_active.awaiting_input
                 {
+                    if let Some(ref s) = sid {
+                        still_active.worker_session_id = Some(s.clone());
+                    }
                     let trailing = state
                         .store
-                        .list_room_messages(&inbound.local_room_id, 5)
+                        .list_room_messages(&still_active.local_room_id, 5)
                         .ok()
                         .and_then(|msgs| {
                             msgs.into_iter()
@@ -4012,8 +4325,12 @@ fn spawn_inbound_goal_worker(
                 }
             }
             Err(e) => {
-                if let Ok(Some(still_active)) =
-                    state.store.get_federation_inbound_task(&inbound.task_id)
+                if state
+                    .federation
+                    .is_latest_inbound_turn(&worker_task_id, turn_id)
+                    && let Ok(Some(still_active)) =
+                        state.store.get_federation_inbound_task(&worker_task_id)
+                    && !still_active.awaiting_input
                 {
                     let _ = state
                         .federation
@@ -4033,13 +4350,19 @@ fn spawn_inbound_goal_worker(
                     let _ = state
                         .store
                         .delete_federation_inbound_task(&still_active.task_id);
+                    state
+                        .federation
+                        .clear_inbound_lease_timeout(&still_active.task_id);
                 }
             }
         }
     });
-    if let Ok(mut map) = state.federation.active_inbound_tasks.lock() {
-        map.insert(task_id, handle.abort_handle());
-    }
+
+    map.entry(task_id).or_default().push(ActiveInboundGoalEntry {
+        turn_id,
+        abort_handle: handle.abort_handle(),
+        done_rx,
+    });
 }
 
 pub async fn forward_inbound_goal_report(
@@ -4061,12 +4384,27 @@ pub async fn forward_inbound_goal_report(
             )));
         }
     }
-    if let Some(ref sid) = req.session_id
-        && !sid.trim().is_empty()
-    {
+    let effective_sid = req
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with("__new__:"))
+        .map(str::to_string)
+        .or_else(|| {
+            inbound
+                .worker_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.starts_with("__new__:"))
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            state.latest_active_room_peer_session(&inbound.local_room_id, &inbound.remote_peer_id)
+        });
+    if let Some(ref sid) = effective_sid {
         let _ = state
             .store
-            .update_federation_inbound_task_session(&inbound.task_id, sid.trim());
+            .update_federation_inbound_task_session(&inbound.task_id, sid);
     }
 
     let mut effective_status = req.status;
@@ -4115,7 +4453,13 @@ pub async fn forward_inbound_goal_report(
         }
     }
 
-    state
+    if effective_status == GoalTaskStatus::NeedsInput {
+        let _ = state
+            .store
+            .set_federation_inbound_task_awaiting_input(&inbound.task_id, true);
+    }
+
+    if let Err(err) = state
         .federation
         .push_event_to_node(
             state,
@@ -4128,20 +4472,27 @@ pub async fn forward_inbound_goal_report(
                 summary: req.summary,
                 question: req.question,
                 verify_output,
-                session_id: req.session_id,
+                session_id: effective_sid,
                 from_peer: Some(inbound.remote_peer_id.clone()),
             },
         )
-        .await?;
+        .await
+    {
+        if effective_status == GoalTaskStatus::NeedsInput {
+            let _ = state
+                .store
+                .set_federation_inbound_task_awaiting_input(&inbound.task_id, inbound.awaiting_input);
+        }
+        return Err(err);
+    }
 
-    if effective_status == GoalTaskStatus::NeedsInput {
-        let _ = state
-            .store
-            .set_federation_inbound_task_awaiting_input(&inbound.task_id, true);
-    } else {
+    if effective_status != GoalTaskStatus::NeedsInput {
         let _ = state
             .store
             .delete_federation_inbound_task(&inbound.task_id);
+        state
+            .federation
+            .clear_inbound_lease_timeout(&inbound.task_id);
     }
     Ok(())
 }
@@ -4222,6 +4573,9 @@ async fn finalize_inbound_goal_turn(
         let _ = state
             .store
             .delete_federation_inbound_task(&inbound.task_id);
+        state
+            .federation
+            .clear_inbound_lease_timeout(&inbound.task_id);
         return;
     }
 
@@ -4243,6 +4597,9 @@ async fn finalize_inbound_goal_turn(
     let _ = state
         .store
         .delete_federation_inbound_task(&inbound.task_id);
+    state
+        .federation
+        .clear_inbound_lease_timeout(&inbound.task_id);
 }
 
 pub async fn forward_inbound_goal_turn_finished(
@@ -4251,6 +4608,9 @@ pub async fn forward_inbound_goal_turn_finished(
     session_id: Option<&str>,
     content: &str,
 ) {
+    if state.federation.has_active_inbound_turn(&inbound.task_id) {
+        return;
+    }
     if let Ok(Some(latest)) = state.store.get_federation_inbound_task(&inbound.task_id) {
         if latest.awaiting_input {
             return;
