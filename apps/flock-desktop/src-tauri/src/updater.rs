@@ -87,6 +87,9 @@ struct DaemonHealthPayload {
     ok: bool,
     #[serde(default)]
     version: String,
+    #[serde(default)]
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pid: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -238,31 +241,40 @@ pub(crate) async fn restart_daemon_service_and_wait(
     };
 
     let deadline = Instant::now() + timeout;
-    let image_name = bin
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|n| !n.is_empty())
-        .unwrap_or("flock.exe")
-        .to_string();
-    let proc_stem = bin
-        .file_stem()
-        .and_then(|n| n.to_str())
-        .filter(|n| !n.is_empty())
-        .unwrap_or("flock")
-        .to_string();
+    let running_pid = match client
+        .get(health_url)
+        .timeout(Duration::from_millis(500))
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => resp
+            .json::<DaemonHealthPayload>()
+            .await
+            .ok()
+            .and_then(|p| p.pid)
+            .filter(|&pid| pid > 0),
+        _ => None,
+    };
+    let bin_for_stop = bin.clone();
 
-    // Windows has no `launchctl`-backed `flock.exe service restart`; stop any running
-    // daemon cleanly, wait briefly for the listening socket to release, then spawn a
+    // Windows has no `launchctl`-backed `flock.exe service restart`; stop only the
+    // running daemon by exact PID from `/healthz` (falling back to exact executable path
+    // filtering), wait briefly for the listening socket to release, then spawn a
     // detached, windowless `flock.exe daemon`.
     let _ = tokio::task::spawn_blocking(move || {
-        let taskkill_res = Command::new("taskkill")
-            .args(["/F", "/IM", &image_name])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
-        if taskkill_res.is_err() {
+        let killed_by_pid = if let Some(pid) = running_pid {
+            Command::new("taskkill")
+                .args(["/F", "/PID", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .is_ok_and(|st| st.success())
+        } else {
+            false
+        };
+        if !killed_by_pid {
             let _ = Command::new("powershell.exe")
                 .args([
                     "-NoProfile",
@@ -270,9 +282,9 @@ pub(crate) async fn restart_daemon_service_and_wait(
                     "-WindowStyle",
                     "Hidden",
                     "-Command",
-                    "if ($env:FLOCK_PROC_NAME) { Get-Process -Name $env:FLOCK_PROC_NAME -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue }",
+                    "if ($env:FLOCK_DAEMON_BIN) { Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.Equals($env:FLOCK_DAEMON_BIN, [System.StringComparison]::OrdinalIgnoreCase) } | Stop-Process -Force -ErrorAction SilentlyContinue }",
                 ])
-                .env("FLOCK_PROC_NAME", &proc_stem)
+                .env("FLOCK_DAEMON_BIN", &bin_for_stop)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -1090,9 +1102,42 @@ try {
     $candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
   }
 
-  # Stop running flock.exe daemon (and any lingering desktop processes) before NSIS overwrites binaries in %LOCALAPPDATA%\Flock
-  Get-Process -Name 'flock' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-  Get-Process -Name 'flock-desktop','Flock' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+  $findFlockApp = {
+    $appCandidates = @()
+    if ($env:FLOCK_APP_EXE) { $appCandidates += $env:FLOCK_APP_EXE }
+    if ($env:LOCALAPPDATA) {
+      $appCandidates += (Join-Path $env:LOCALAPPDATA 'Flock\flock-desktop.exe')
+    }
+    $appCandidates | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+  }
+
+  # Stop running flock.exe daemon (and any lingering desktop processes) under %LOCALAPPDATA%\Flock
+  # (or matching the exact target executable paths) before NSIS overwrites binaries.
+  $installRoot = if ($env:LOCALAPPDATA) { (Join-Path $env:LOCALAPPDATA 'Flock').TrimEnd('\') + '\' } else { $null }
+  $exactPaths = @()
+  $preFlockExe = & $findFlockExe
+  if ($preFlockExe) { $exactPaths += $preFlockExe }
+  if ($env:FLOCK_CLI_HINT) { $exactPaths += $env:FLOCK_CLI_HINT }
+  $preFlockApp = & $findFlockApp
+  if ($preFlockApp) { $exactPaths += $preFlockApp }
+  if ($env:FLOCK_APP_EXE) { $exactPaths += $env:FLOCK_APP_EXE }
+
+  Get-Process -Name 'flock','flock-desktop' -ErrorAction SilentlyContinue | Where-Object {
+    $p = $_.Path
+    if ($p) {
+      $inInstallRoot = $installRoot -and $p.StartsWith($installRoot, [System.StringComparison]::OrdinalIgnoreCase)
+      $matchesExact = $false
+      foreach ($ep in $exactPaths) {
+        if ($ep -and $p.Equals($ep, [System.StringComparison]::OrdinalIgnoreCase)) {
+          $matchesExact = $true
+          break
+        }
+      }
+      $inInstallRoot -or $matchesExact
+    } else {
+      $true
+    }
+  } | Stop-Process -Force -ErrorAction SilentlyContinue
   Start-Sleep -Milliseconds 400
 
   $proc = Start-Process -FilePath $env:FLOCK_INSTALLER -ArgumentList '/S' -Wait -PassThru
@@ -1108,14 +1153,14 @@ try {
       }
     }
 
-    $appCandidates = @()
-    if ($env:FLOCK_APP_EXE) { $appCandidates += $env:FLOCK_APP_EXE }
-    if ($env:LOCALAPPDATA) {
-      $appCandidates += (Join-Path $env:LOCALAPPDATA 'Flock\flock-desktop.exe')
-      $appCandidates += (Join-Path $env:LOCALAPPDATA 'Flock\Flock.exe')
+    $flockApp = & $findFlockApp
+    $alreadyRunning = Get-Process -Name 'flock-desktop' -ErrorAction SilentlyContinue | Where-Object {
+      if ($_.Path -and $flockApp) {
+        $_.Path.Equals($flockApp, [System.StringComparison]::OrdinalIgnoreCase)
+      } else {
+        $true
+      }
     }
-    $flockApp = $appCandidates | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
-    $alreadyRunning = Get-Process -Name 'flock-desktop','Flock' -ErrorAction SilentlyContinue
     if ($flockApp -and -not $alreadyRunning) {
       Start-Process -FilePath $flockApp
     }
@@ -1408,9 +1453,13 @@ notavalidhash  Flock_0.2.6_x64-setup.exe
         assert!(!script.contains("service stop"));
         assert!(!script.contains("service restart"));
         assert!(!script.contains("$prevFlock"));
+        assert!(!script.contains("'flock-desktop','Flock'"));
+        assert!(!script.contains("Get-Process -Name 'Flock'"));
+        assert!(!script.contains("Flock.exe"));
 
-        assert!(script.contains("Get-Process -Name 'flock'"));
-        assert!(script.contains("'flock-desktop','Flock'"));
+        assert!(script.contains("Get-Process -Name 'flock','flock-desktop'"));
+        assert!(script.contains("Get-Process -Name 'flock-desktop'"));
+        assert!(script.contains("StartsWith($installRoot"));
         assert!(script.contains("Stop-Process -Force"));
         assert!(script.contains("'/S'"));
         assert!(script.contains("-Wait"));
@@ -1423,7 +1472,8 @@ notavalidhash  Flock_0.2.6_x64-setup.exe
     #[test]
     fn health_matches_expected_version_checks_ok_and_version() {
         let ready: DaemonHealthPayload =
-            serde_json::from_str(r#"{"ok":true,"version":"0.2.12"}"#).unwrap();
+            serde_json::from_str(r#"{"ok":true,"version":"0.2.12","pid":4242}"#).unwrap();
+        assert_eq!(ready.pid, Some(4242));
         assert!(health_matches_expected_version(&ready, "0.2.12"));
         assert!(health_matches_expected_version(&ready, "v0.2.12"));
         assert!(!health_matches_expected_version(&ready, "0.2.11"));
