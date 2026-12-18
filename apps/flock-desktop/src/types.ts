@@ -495,6 +495,8 @@ export interface CommandLogsResponse {
   db_path: string;
   db_bytes: number;
   total_count: number;
+  filtered_count?: number;
+  has_more?: boolean;
   retention_days: number;
   max_cli_entries: number;
   max_hook_entries: number;
@@ -505,6 +507,8 @@ export interface DaemonLogsResponse {
   log_path: string;
   lines: string[];
   total_lines: number;
+  matched_lines?: number;
+  truncated?: boolean;
 }
 
 export type WsUiEvent =
@@ -523,7 +527,8 @@ export type WsUiEvent =
   | { type: "goal_updated"; payload: GoalDetail }
   | { type: "goal_attention"; payload: GoalAttentionPayload }
   | { type: "goal_deleted"; payload: { id: string } }
-  | { type: "command_logged"; payload: CommandLogEntry };
+  | { type: "command_logged"; payload: CommandLogEntry }
+  | { type: "command_logs_cleared" };
 
 export type SessionGraphSource =
   | "dsh"

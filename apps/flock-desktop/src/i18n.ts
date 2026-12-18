@@ -671,9 +671,11 @@ export interface Messages {
     taskStatuses: Record<string, string>;
     toastAction: string;
     toastPendingApproval: string;
+    toastPendingApprovalWithDetail: string;
     toastNeedsInput: string;
     toastNeedsReview: string;
     toastCompleted: string;
+    toastCompletedSimple: string;
     toastFailed: string;
   };
   logs: {
@@ -683,17 +685,21 @@ export interface Messages {
     daemonSearchPlaceholder: string;
     filterAll: string;
     filterCli: string;
+    filterMcp: string;
     filterHook: string;
     filterWorker: string;
     filterFailed: string;
     filterOk: string;
     refresh: string;
+    loadMore: string;
+    loadingMore: string;
     clearLogs: string;
     confirmClearPrompt: string;
     confirmClearYes: string;
     cancel: string;
     clearedToast: string;
     liveBadge: string;
+    offlineBadge: string;
     retentionSummary: string;
     emptyCommands: string;
     emptyDaemon: string;
@@ -708,11 +714,16 @@ export interface Messages {
     labelPid: string;
     labelCwd: string;
     labelTime: string;
+    labelArguments: string;
     labelOutput: string;
     labelError: string;
     noOutput: string;
     daemonPathLabel: string;
     daemonLinesLabel: string;
+    daemonMatchedLabel: string;
+    daemonNewestFirst: string;
+    daemonOldestFirst: string;
+    daemonTruncatedNote: string;
   };
 }
 
@@ -760,7 +771,7 @@ const EN_MESSAGES: Messages = {
       logs: {
         nav: "Logs",
         title: "Runtime & Command Logs",
-        subtitle: "Every flock CLI command invocation, output, and daemon log (3-day auto-retention)",
+        subtitle: "Every flock CLI & MCP tool invocation, output, and daemon log (3-day auto-retention)",
       },
       settings: {
         nav: "Settings",
@@ -1624,30 +1635,36 @@ const EN_MESSAGES: Messages = {
     },
     toastAction: "Open Goals",
     toastPendingApproval: "Approval needed before running verify commands",
+    toastPendingApprovalWithDetail: "Approval needed: {detail}",
     toastNeedsInput: "Needs reply: {detail}",
     toastNeedsReview: "Needs human review: {detail}",
     toastCompleted: "Goal completed ({detail})",
+    toastCompletedSimple: "Goal completed",
     toastFailed: "Execution failed: {detail}",
   },
   logs: {
     tabCommands: "Command Logs",
     tabDaemon: "Daemon Logs",
-    searchPlaceholder: "Search flock commands, output, errors, or cwd...",
+    searchPlaceholder: "Search flock CLI / MCP commands, output, errors, or cwd...",
     daemonSearchPlaceholder: "Filter daemon log lines...",
     filterAll: "All",
     filterCli: "CLI",
+    filterMcp: "MCP",
     filterHook: "Hook",
     filterWorker: "Worker",
     filterFailed: "Failed",
     filterOk: "OK",
     refresh: "Refresh",
+    loadMore: "Load older ({shown}/{total})",
+    loadingMore: "Loading...",
     clearLogs: "Clear",
     confirmClearPrompt: "Clear all command logs?",
     confirmClearYes: "Confirm Clear",
     cancel: "Cancel",
     clearedToast: "Command logs cleared.",
     liveBadge: "Live",
-    retentionSummary: "{count} records · {size} · {days}d retention (CLI ≤ {cliMax}, Hook ≤ {hookMax})",
+    offlineBadge: "Offline",
+    retentionSummary: "{count} records · {size} · {days}d retention (CLI/MCP ≤ {cliMax}, Hook ≤ {hookMax})",
     emptyCommands: "No flock command logs match the current filter.",
     emptyDaemon: "No daemon log lines found.",
     selectHint: "Select a command entry to inspect full output and metadata.",
@@ -1661,11 +1678,16 @@ const EN_MESSAGES: Messages = {
     labelPid: "PID",
     labelCwd: "Working Dir",
     labelTime: "Time",
+    labelArguments: "Tool Arguments",
     labelOutput: "Stdout / Output",
     labelError: "Error",
     noOutput: "(empty output)",
     daemonPathLabel: "Log file",
-    daemonLinesLabel: "{shown} lines (total {total})",
+    daemonLinesLabel: "{shown} lines (scanned {total})",
+    daemonMatchedLabel: "{shown} of {matched} matched (scanned {total})",
+    daemonNewestFirst: "Newest first",
+    daemonOldestFirst: "Oldest first",
+    daemonTruncatedNote: "Showing tail 2 MiB",
   },
 };
 
@@ -1713,7 +1735,7 @@ const ZH_MESSAGES: Messages = {
       logs: {
         nav: "日志",
         title: "运行日志",
-        subtitle: "每次 flock 命令调用记录、输出详情与守护进程日志（默认保留 3 天）",
+        subtitle: "每次 flock CLI 与 MCP 工具调用记录、输出详情与守护进程日志（默认保留 3 天）",
       },
       settings: {
         nav: "设置",
@@ -2570,33 +2592,39 @@ const ZH_MESSAGES: Messages = {
     },
     toastAction: "查看目标",
     toastPendingApproval: "包含验证命令，需你审批后启动执行",
+    toastPendingApprovalWithDetail: "待审批验证命令：{detail}",
     toastNeedsInput: "等待回答：{detail}",
     toastNeedsReview: "需人工验收：{detail}",
     toastCompleted: "目标已完成（{detail}）",
+    toastCompletedSimple: "目标已完成",
     toastFailed: "任务执行失败：{detail}",
   },
   logs: {
     tabCommands: "命令日志",
     tabDaemon: "守护进程日志",
-    searchPlaceholder: "搜索 flock 命令、输出、报错或工作目录...",
+    searchPlaceholder: "搜索 flock CLI / MCP 工具命令、输出、报错或工作目录...",
     daemonSearchPlaceholder: "过滤 flockd.log 日志行...",
     filterAll: "全部",
     filterCli: "CLI",
+    filterMcp: "MCP",
     filterHook: "Hook",
     filterWorker: "Worker",
     filterFailed: "仅失败",
     filterOk: "仅成功",
     refresh: "刷新",
+    loadMore: "加载更早记录（{shown}/{total}）",
+    loadingMore: "加载中...",
     clearLogs: "清空",
     confirmClearPrompt: "确认清空命令日志？",
     confirmClearYes: "确认清空",
     cancel: "取消",
     clearedToast: "已清空命令日志。",
     liveBadge: "实时监听",
-    retentionSummary: "{count} 条 · {size} · 保留 {days} 天（CLI ≤ {cliMax}，Hook ≤ {hookMax}）",
-    emptyCommands: "当前筛选条件下暂无 flock 命令日志。",
+    offlineBadge: "已离线",
+    retentionSummary: "{count} 条 · {size} · 保留 {days} 天（CLI/MCP ≤ {cliMax}，Hook ≤ {hookMax}）",
+    emptyCommands: "当前筛选条件下暂无 flock 命令或工具日志。",
     emptyDaemon: "暂无守护进程日志。",
-    selectHint: "点击左侧任意命令查看完整输出与元信息。",
+    selectHint: "点击左侧任意命令或工具调用查看参数与完整输出。",
     copyCommand: "复制命令",
     copyOutput: "复制输出",
     copyAll: "复制全部",
@@ -2607,11 +2635,16 @@ const ZH_MESSAGES: Messages = {
     labelPid: "进程 PID",
     labelCwd: "工作目录",
     labelTime: "时间",
+    labelArguments: "工具参数",
     labelOutput: "标准输出",
     labelError: "错误信息",
     noOutput: "（无输出）",
     daemonPathLabel: "日志文件",
-    daemonLinesLabel: "显示 {shown} 行（共 {total} 行）",
+    daemonLinesLabel: "显示 {shown} 行（窗口共 {total} 行）",
+    daemonMatchedLabel: "显示 {shown}/{matched} 条匹配（窗口共 {total} 行）",
+    daemonNewestFirst: "最新在前",
+    daemonOldestFirst: "正序",
+    daemonTruncatedNote: "已截取尾部 2 MiB",
   },
 };
 

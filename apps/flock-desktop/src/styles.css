@@ -5071,6 +5071,24 @@ tr:last-child td {
   color: var(--red);
 }
 
+.logs-load-more {
+  margin-top: 6px;
+  padding: 6px 0 2px;
+  display: flex;
+  justify-content: center;
+}
+
+.pill.mcp-source {
+  background: rgba(59, 130, 246, 0.12);
+  color: var(--accent);
+  border-color: rgba(59, 130, 246, 0.28);
+}
+
+.logs-daemon-line-ts {
+  color: var(--text-muted);
+  margin-right: 6px;
+}
+
 @media (max-width: 900px) {
   .logs-split {
     grid-template-columns: 1fr;

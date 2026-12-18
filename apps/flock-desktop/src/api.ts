@@ -469,6 +469,7 @@ export const api = {
     }),
   getCommandLogs: (params?: {
     limit?: number;
+    before_seq?: number;
     query?: string;
     command?: string;
     source?: string;
@@ -476,6 +477,7 @@ export const api = {
   }) => {
     const sp = new URLSearchParams();
     if (params?.limit != null) sp.set("limit", String(params.limit));
+    if (params?.before_seq != null) sp.set("before_seq", String(params.before_seq));
     if (params?.query) sp.set("query", params.query);
     if (params?.command) sp.set("command", params.command);
     if (params?.source) sp.set("source", params.source);
