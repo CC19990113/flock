@@ -1539,22 +1539,60 @@ fn extract_session_id(val: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
-fn format_remote_dispatch_content(messages: &[ChatMessage]) -> String {
-    let mut parts = Vec::with_capacity(messages.len());
-    for m in messages {
-        let mut part = m.content.clone();
+pub(crate) fn format_remote_dispatch_content(messages: &[ChatMessage]) -> String {
+    let format_sender = |m: &ChatMessage| -> String {
+        match m.from_session.as_deref().filter(|s| !s.trim().is_empty()) {
+            Some(sid) => format!("@{} (session: {sid})", m.from_peer),
+            None => format!("@{}", m.from_peer),
+        }
+    };
+
+    if messages.len() <= 1 {
+        let mut parts = Vec::with_capacity(messages.len());
+        for m in messages {
+            let mut part = m.content.clone();
+            if !m.attachments.is_empty() {
+                part.push_str("\n\nAttachments:");
+                for att in &m.attachments {
+                    part.push_str(&format!("\n- {}", att.name));
+                    if let Some(ref uri) = att.uri {
+                        part.push_str(&format!(" ({uri})"));
+                    }
+                }
+            }
+            parts.push(part);
+        }
+        return parts.join("\n\n");
+    }
+
+    let mut out = format!("[Flock batch: {} messages]", messages.len());
+    for (idx, m) in messages.iter().enumerate() {
+        let reply_part = m
+            .reply_to
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|rid| format!(", reply_to: {rid}"))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "\n\n--- Message {} from {} (message_id: {}{}) ---\n{}",
+            idx + 1,
+            format_sender(m),
+            m.id,
+            reply_part,
+            m.content
+        ));
         if !m.attachments.is_empty() {
-            part.push_str("\n\nAttachments:");
+            out.push_str("\nAttachments:");
             for att in &m.attachments {
-                part.push_str(&format!("\n- {}", att.name));
+                out.push_str(&format!("\n- {}", att.name));
                 if let Some(ref uri) = att.uri {
-                    part.push_str(&format!(" ({uri})"));
+                    out.push_str(&format!(" ({uri})"));
                 }
             }
         }
-        parts.push(part);
     }
-    parts.join("\n\n")
+    out
 }
 
 pub fn format_batched_prompt(messages: &[ChatMessage]) -> String {
@@ -2004,5 +2042,50 @@ mod tests {
         let recent = state.store.list_room_messages("room-mid", 20).unwrap();
         let inferred = sanitize_sender_session(&state, "claude", None, "room-mid", &recent);
         assert_eq!(inferred.as_deref(), Some("claude-real-mid-1"));
+    }
+
+    #[test]
+    fn format_remote_dispatch_content_preserves_batch_metadata_without_room_id() {
+        let m1 = ChatMessage {
+            id: "msg-101".to_string(),
+            room_id: "origin-secret-room-42".to_string(),
+            from_peer: "claude".to_string(),
+            from_session: Some("sess-a".to_string()),
+            content: "First part".to_string(),
+            reply_to: None,
+            hop_count: 0,
+            attachments: vec![flock_core::Attachment {
+                name: "spec.md".to_string(),
+                mime_type: Some("text/markdown".to_string()),
+                uri: Some("file:///spec.md".to_string()),
+                text: None,
+            }],
+            created_at: 100,
+        };
+        let single = format_remote_dispatch_content(std::slice::from_ref(&m1));
+        assert!(single.starts_with("First part"));
+        assert!(single.contains("spec.md (file:///spec.md)"));
+        assert!(!single.contains("origin-secret-room-42"));
+        assert!(!single.contains("[Flock batch:"));
+
+        let m2 = ChatMessage {
+            id: "msg-102".to_string(),
+            room_id: "origin-secret-room-42".to_string(),
+            from_peer: "codex".to_string(),
+            from_session: Some("sess-b".to_string()),
+            content: "Follow-up reply".to_string(),
+            reply_to: Some("msg-101".to_string()),
+            hop_count: 1,
+            attachments: Vec::new(),
+            created_at: 101,
+        };
+        let batch = format_remote_dispatch_content(&[m1, m2]);
+        assert!(batch.contains("[Flock batch: 2 messages]"));
+        assert!(!batch.contains("origin-secret-room-42"));
+        assert!(batch.contains("--- Message 1 from @claude (session: sess-a) (message_id: msg-101) ---"));
+        assert!(batch.contains("--- Message 2 from @codex (session: sess-b) (message_id: msg-102, reply_to: msg-101) ---"));
+        assert!(batch.contains("First part"));
+        assert!(batch.contains("Follow-up reply"));
+        assert!(batch.contains("spec.md (file:///spec.md)"));
     }
 }

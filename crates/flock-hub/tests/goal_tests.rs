@@ -2484,3 +2484,366 @@ async fn local_goal_answer_slow_turn1_exit_does_not_fail_or_clobber_turn2() {
         assert_eq!(final_task.attempt, 2);
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retry_validates_before_aborting_live_dispatch_and_cross_goal_task() {
+    use flock_core::{
+        AdapterCapabilities, AdapterDispatchOutcome, AdapterDispatchRequest, AdapterRoutingContext,
+        HarnessKind, HarnessRuntimeAdapter, PeerProfile, SessionFilter, SessionRef,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::Notify;
+
+    struct BlockingLiveAdapter {
+        state_slot: Arc<std::sync::Mutex<Option<Arc<HubState>>>>,
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+        aborted: Arc<AtomicBool>,
+    }
+
+    struct AbortWatch {
+        aborted: Arc<AtomicBool>,
+        finished: bool,
+    }
+    impl Drop for AbortWatch {
+        fn drop(&mut self) {
+            if !self.finished {
+                self.aborted.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl HarnessRuntimeAdapter for BlockingLiveAdapter {
+        fn kind(&self) -> HarnessKind {
+            HarnessKind::Claude
+        }
+        fn capabilities(&self) -> AdapterCapabilities {
+            AdapterCapabilities {
+                supports_cli: true,
+                ..Default::default()
+            }
+        }
+        async fn is_online(&self, _peer: &PeerProfile) -> bool {
+            true
+        }
+        async fn list_sessions(
+            &self,
+            _peer: &PeerProfile,
+            _filter: &SessionFilter,
+        ) -> flock_core::Result<Vec<SessionRef>> {
+            Ok(vec![])
+        }
+        async fn resolve_auto_session(
+            &self,
+            _peer: &PeerProfile,
+            _ctx: &AdapterRoutingContext,
+        ) -> flock_core::Result<Option<String>> {
+            Ok(None)
+        }
+        async fn refresh_session_states(
+            &self,
+            _peer: &PeerProfile,
+            _session_ids: &[String],
+        ) -> flock_core::Result<Vec<SessionRef>> {
+            Ok(vec![])
+        }
+        async fn is_session_idle(
+            &self,
+            _peer: &PeerProfile,
+            _session_key: &str,
+        ) -> flock_core::Result<bool> {
+            Ok(true)
+        }
+        async fn dispatch(
+            &self,
+            req: AdapterDispatchRequest,
+        ) -> flock_core::Result<AdapterDispatchOutcome> {
+            let mut watch = AbortWatch {
+                aborted: Arc::clone(&self.aborted),
+                finished: false,
+            };
+            self.started.notify_waiters();
+            self.release.notified().await;
+            watch.finished = true;
+            let st_opt = self.state_slot.lock().unwrap().clone();
+            if let Some(st) = st_opt
+                && let Some(tid) = req
+                    .session_key
+                    .strip_prefix("__new__:")
+                    .and_then(|rest| rest.split(':').nth(1))
+                    .map(str::to_string)
+            {
+                let _ = handle_task_report(
+                    &st,
+                    &CallerIdentity::Peer("claude".into()),
+                    &tid,
+                    GoalTaskReportRequest {
+                        status: GoalTaskStatus::Done,
+                        from_peer: Some("claude".into()),
+                        session_id: Some("live-sess-1".into()),
+                        summary: Some("Finished cleanly".into()),
+                        question: None,
+                    },
+                )
+                .await;
+            }
+            Ok(AdapterDispatchOutcome {
+                actual_session_id: "live-sess-1".to_string(),
+                channel: "cli".to_string(),
+                delivered: true,
+                defer_reason: None,
+                direct_reply: Some("Finished cleanly".into()),
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = FlockStore::open_in_memory().unwrap();
+    let mut state = HubState::new(store);
+    let state_slot = Arc::new(std::sync::Mutex::new(None));
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let aborted = Arc::new(AtomicBool::new(false));
+    let adapter = Arc::new(BlockingLiveAdapter {
+        state_slot: Arc::clone(&state_slot),
+        started: Arc::clone(&started),
+        release: Arc::clone(&release),
+        aborted: Arc::clone(&aborted),
+    });
+    Arc::get_mut(&mut state)
+        .unwrap()
+        .runtime_adapters
+        .insert(HarnessKind::Claude, adapter);
+    *state_slot.lock().unwrap() = Some(Arc::clone(&state));
+    flock_hub::goal::spawn_goal_worker(Arc::clone(&state));
+
+    let ws = dir.path().to_string_lossy().to_string();
+    let g1 = validate_and_create_goal(
+        &state,
+        &CallerIdentity::Human,
+        CreateGoalRequest {
+            title: "Goal 1".into(),
+            description: "Live running task".into(),
+            acceptance: None,
+            workspace_path: ws.clone(),
+            from_peer: None,
+            from_session: None,
+            callback_mode: None,
+            lease_timeout_secs: None,
+            parent_goal_id: None,
+            parent_task_id: None,
+            tasks: vec![task_in("t1", "claude", vec![], None, None)],
+        },
+    )
+    .await
+    .unwrap();
+    let g2 = validate_and_create_goal(
+        &state,
+        &CallerIdentity::Human,
+        CreateGoalRequest {
+            title: "Goal 2".into(),
+            description: "Separate goal".into(),
+            acceptance: None,
+            workspace_path: ws,
+            from_peer: None,
+            from_session: None,
+            callback_mode: None,
+            lease_timeout_secs: None,
+            parent_goal_id: None,
+            parent_task_id: None,
+            tasks: vec![task_in("t2", "chatgpt", vec![], None, None)],
+        },
+    )
+    .await
+    .unwrap();
+
+    let t1_id = g1.tasks[0].id.clone();
+    tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+        .await
+        .expect("t1 should start dispatching");
+    assert!(
+        state
+            .active_goal_dispatches
+            .lock()
+            .unwrap()
+            .contains_key(&t1_id),
+        "t1 should have an active dispatch entry"
+    );
+
+    // 1. Retry on Running task in the same goal must fail WITHOUT aborting live dispatch
+    let running_err = handle_goal_control(
+        &state,
+        &CallerIdentity::Human,
+        &g1.goal.id,
+        GoalControlRequest {
+            action: "retry".into(),
+            task_id: Some(t1_id.clone()),
+            text: None,
+            from_peer: Some("human".into()),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(running_err, FlockError::InvalidRequest(_)));
+    assert!(!aborted.load(Ordering::SeqCst));
+    assert!(
+        state
+            .active_goal_dispatches
+            .lock()
+            .unwrap()
+            .contains_key(&t1_id)
+    );
+
+    // 2. Retry on cross-goal task_id must fail WITHOUT aborting live dispatch
+    let cross_err = handle_goal_control(
+        &state,
+        &CallerIdentity::Human,
+        &g2.goal.id,
+        GoalControlRequest {
+            action: "retry".into(),
+            task_id: Some(t1_id.clone()),
+            text: None,
+            from_peer: Some("human".into()),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(cross_err, FlockError::NotFound(_)));
+    assert!(!aborted.load(Ordering::SeqCst));
+    assert!(
+        state
+            .active_goal_dispatches
+            .lock()
+            .unwrap()
+            .contains_key(&t1_id)
+    );
+
+    // Release live dispatch and verify it completes normally without being aborted
+    release.notify_waiters();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if let Some(d) = state.store.get_goal_detail(&g1.goal.id).unwrap()
+            && d.goal.status == GoalStatus::Completed
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(!aborted.load(Ordering::SeqCst));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offline_or_dsh_cli_only_goal_dispatch_skips_30s_idle_wait() {
+    use flock_core::{
+        AdapterCapabilities, AdapterDispatchOutcome, AdapterDispatchRequest, AdapterRoutingContext,
+        DispatchPreference, HarnessKind, HarnessRuntimeAdapter, PeerProfile, SessionFilter,
+        SessionRef,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct OfflineBusyAdapter {
+        kind: HarnessKind,
+        idle_checks: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl HarnessRuntimeAdapter for OfflineBusyAdapter {
+        fn kind(&self) -> HarnessKind {
+            self.kind
+        }
+        fn capabilities(&self) -> AdapterCapabilities {
+            AdapterCapabilities::default()
+        }
+        async fn is_online(&self, _peer: &PeerProfile) -> bool {
+            false
+        }
+        async fn list_sessions(
+            &self,
+            _peer: &PeerProfile,
+            _filter: &SessionFilter,
+        ) -> flock_core::Result<Vec<SessionRef>> {
+            Ok(vec![])
+        }
+        async fn resolve_auto_session(
+            &self,
+            _peer: &PeerProfile,
+            _ctx: &AdapterRoutingContext,
+        ) -> flock_core::Result<Option<String>> {
+            Ok(None)
+        }
+        async fn refresh_session_states(
+            &self,
+            _peer: &PeerProfile,
+            _session_ids: &[String],
+        ) -> flock_core::Result<Vec<SessionRef>> {
+            Ok(vec![])
+        }
+        async fn is_session_idle(
+            &self,
+            _peer: &PeerProfile,
+            _session_key: &str,
+        ) -> flock_core::Result<bool> {
+            self.idle_checks.fetch_add(1, Ordering::SeqCst);
+            Ok(false)
+        }
+        async fn dispatch(
+            &self,
+            _req: AdapterDispatchRequest,
+        ) -> flock_core::Result<AdapterDispatchOutcome> {
+            Err(FlockError::Internal("offline/doomed fail-fast".into()))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = FlockStore::open_in_memory().unwrap();
+    let mut state = HubState::new(store);
+    let mut dsh_peer = state.store.resolve_peer("dsh").unwrap().unwrap();
+    dsh_peer.permissions.dispatch_preference = DispatchPreference::CliOnly;
+    state.store.upsert_peer(&dsh_peer).unwrap();
+
+    let idle_checks = Arc::new(AtomicUsize::new(0));
+    Arc::get_mut(&mut state).unwrap().runtime_adapters.insert(
+        HarnessKind::DshDesktop,
+        Arc::new(OfflineBusyAdapter {
+            kind: HarnessKind::DshDesktop,
+            idle_checks: Arc::clone(&idle_checks),
+        }),
+    );
+    flock_hub::goal::spawn_goal_worker(Arc::clone(&state));
+
+    let started = std::time::Instant::now();
+    let created = validate_and_create_goal(
+        &state,
+        &CallerIdentity::Human,
+        CreateGoalRequest {
+            title: "Doomed DSH CliOnly".into(),
+            description: "Should fail fast without 30s idle wait".into(),
+            acceptance: None,
+            workspace_path: dir.path().to_string_lossy().to_string(),
+            from_peer: None,
+            from_session: None,
+            callback_mode: None,
+            lease_timeout_secs: None,
+            parent_goal_id: None,
+            parent_task_id: None,
+            tasks: vec![task_in("t1", "dsh", vec![], None, None)],
+        },
+    )
+    .await
+    .unwrap();
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        if let Some(t) = state.store.get_goal_task(&created.tasks[0].id).unwrap()
+            && t.status == GoalTaskStatus::Failed
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    assert_eq!(idle_checks.load(Ordering::SeqCst), 0);
+}

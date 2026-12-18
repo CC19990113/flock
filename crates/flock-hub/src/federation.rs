@@ -294,6 +294,35 @@ pub enum WsRpcError {
     Remote(FlockError),
 }
 
+fn merge_ws_and_http_fallback_error(ws_err: FlockError, http_err: FlockError) -> FlockError {
+    match http_err {
+        FlockError::PermissionDenied(msg) => {
+            FlockError::PermissionDenied(format!("{msg} (WS RPC failed: {ws_err})"))
+        }
+        FlockError::NotFound(msg) => {
+            FlockError::NotFound(format!("{msg} (WS RPC failed: {ws_err})"))
+        }
+        FlockError::InvalidRequest(msg) => {
+            FlockError::InvalidRequest(format!("{msg} (WS RPC failed: {ws_err})"))
+        }
+        FlockError::EchoGuard(msg) => {
+            FlockError::EchoGuard(format!("{msg} (WS RPC failed: {ws_err})"))
+        }
+        FlockError::Storage(msg) => {
+            FlockError::Storage(format!("{msg} (WS RPC failed: {ws_err})"))
+        }
+        FlockError::GloballyPaused => FlockError::GloballyPaused,
+        FlockError::HopLimitExceeded { hops, max_hops } => {
+            FlockError::HopLimitExceeded { hops, max_hops }
+        }
+        FlockError::Io(_) | FlockError::Serde(_) | FlockError::Internal(_) => {
+            FlockError::Internal(format!(
+                "WS RPC failed ({ws_err}); HTTP fallback failed ({http_err})"
+            ))
+        }
+    }
+}
+
 fn parse_remote_flock_error(raw: &str) -> FlockError {
     if let Some(rest) = raw.strip_prefix("not found: ") {
         FlockError::NotFound(rest.to_string())
@@ -422,6 +451,9 @@ pub struct FederationManager {
     active_inbound_tasks: StdMutex<HashMap<String, Vec<ActiveInboundGoalEntry>>>,
     next_inbound_turn_id: AtomicU64,
     inbound_lease_timeouts: StdMutex<HashMap<String, u64>>,
+    claimed_inbound_answers: StdMutex<HashSet<String>>,
+    inbound_task_generations: StdMutex<HashMap<String, u64>>,
+    next_inbound_task_gen: AtomicU64,
     inbound_prev_turn_grace_ms: AtomicU64,
     recent_mirrored_msgs: StdMutex<VecDeque<String>>,
     supervisor_notify: Arc<Notify>,
@@ -447,6 +479,9 @@ impl FederationManager {
             active_inbound_tasks: StdMutex::new(HashMap::new()),
             next_inbound_turn_id: AtomicU64::new(0),
             inbound_lease_timeouts: StdMutex::new(HashMap::new()),
+            claimed_inbound_answers: StdMutex::new(HashSet::new()),
+            inbound_task_generations: StdMutex::new(HashMap::new()),
+            next_inbound_task_gen: AtomicU64::new(0),
             inbound_prev_turn_grace_ms: AtomicU64::new(INBOUND_PREV_TURN_DEFAULT_GRACE_MS),
             recent_mirrored_msgs: StdMutex::new(VecDeque::with_capacity(256)),
             supervisor_notify: Arc::new(Notify::new()),
@@ -500,6 +535,56 @@ impl FederationManager {
     fn clear_inbound_lease_timeout(&self, task_id: &str) {
         if let Ok(mut map) = self.inbound_lease_timeouts.lock() {
             map.remove(task_id);
+        }
+    }
+
+    fn try_claim_inbound_answer(&self, task_id: &str) -> bool {
+        self.claimed_inbound_answers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(task_id.to_string())
+    }
+
+    fn clear_claimed_inbound_answer(&self, task_id: &str) {
+        if let Ok(mut set) = self.claimed_inbound_answers.lock() {
+            set.remove(task_id);
+        }
+    }
+
+    fn bump_inbound_generation(&self, task_id: &str) -> u64 {
+        let next = self.next_inbound_task_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        self.inbound_task_generations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(task_id.to_string(), next);
+        next
+    }
+
+    fn current_inbound_generation(&self, task_id: &str) -> u64 {
+        self.inbound_task_generations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(task_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    async fn abort_and_await_inbound_turns(&self, task_id: &str) {
+        let entries = self
+            .active_inbound_tasks
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(task_id))
+            .unwrap_or_default();
+        for entry in &entries {
+            entry.abort_handle.abort();
+        }
+        for mut entry in entries {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(5),
+                entry.done_rx.wait_for(|done| *done),
+            )
+            .await;
         }
     }
 
@@ -1156,9 +1241,7 @@ impl FederationManager {
         self.http_post_hub(&state.http_client, hub, http_path, payload, timeout)
             .await
             .map_err(|http_err| match ws_transport_err {
-                Some(ws_err) => FlockError::Internal(format!(
-                    "WS RPC failed ({ws_err}); HTTP fallback failed ({http_err})"
-                )),
+                Some(ws_err) => merge_ws_and_http_fallback_error(ws_err, http_err),
                 None => http_err,
             })
     }
@@ -1239,6 +1322,12 @@ impl FederationManager {
                     last_err = format!("HTTP {st} from {url}: {body}");
                     if st == StatusCode::FORBIDDEN && body.contains("forbidden Host header") {
                         continue;
+                    }
+                    if st == StatusCode::NOT_FOUND {
+                        return Err(FlockError::NotFound(last_err));
+                    }
+                    if st == StatusCode::BAD_REQUEST {
+                        return Err(FlockError::InvalidRequest(last_err));
                     }
                     if st == StatusCode::UNAUTHORIZED || st == StatusCode::FORBIDDEN {
                         return Err(FlockError::PermissionDenied(last_err));
@@ -2141,9 +2230,7 @@ impl FederationManager {
             .http_get_hub(&state.http_client, &hub, &path, Duration::from_secs(15))
             .await
             .map_err(|http_err| match ws_transport_err {
-                Some(ws_err) => FlockError::Internal(format!(
-                    "WS RPC failed ({ws_err}); HTTP fallback failed ({http_err})"
-                )),
+                Some(ws_err) => merge_ws_and_http_fallback_error(ws_err, http_err),
                 None => http_err,
             })?;
         let parsed: MessageWorkRecordResponse = serde_json::from_value(val).map_err(|e| {
@@ -2795,9 +2882,25 @@ impl FederationManager {
         }
 
         // Fan-out operations: search, timeline, workspaces, touched (without session_id), status, index(node=all)
-        let local_fut = run_local_sessiongraph_query(state, query.clone());
+        let is_paginated_op = matches!(op.as_str(), "search" | "timeline" | "workspaces" | "touched");
+        let default_limit = if op == "touched" { 50 } else { 25 };
+        let limit = query.limit.unwrap_or(default_limit).min(200);
+        let offset = query.offset.unwrap_or(0);
+        let node_query = if is_paginated_op {
+            let mut q = query.clone();
+            q.offset = Some(0);
+            q.limit = Some(if limit == 0 {
+                0
+            } else {
+                offset.saturating_add(limit)
+            });
+            q
+        } else {
+            query.clone()
+        };
+        let local_fut = run_local_sessiongraph_query(state, node_query.clone());
         let remote_payload =
-            serde_json::to_value(&query).map_err(|e| SessionGraphError::Io(e.to_string()))?;
+            serde_json::to_value(&node_query).map_err(|e| SessionGraphError::Io(e.to_string()))?;
         let remote_futs = online_hubs.into_iter().map(|hub| {
             let st = Arc::clone(state);
             let p = remote_payload.clone();
@@ -2839,7 +2942,6 @@ impl FederationManager {
             }
         }
 
-        let limit = query.limit.unwrap_or(25).clamp(1, 200);
         match op.as_str() {
             "search" => {
                 let mut all_hits = base
@@ -2867,14 +2969,19 @@ impl FederationManager {
                             tb.cmp(&ta)
                         })
                 });
-                if all_hits.len() > limit {
-                    all_hits.truncate(limit);
-                    truncated = true;
-                }
+                let (paged_hits, out_truncated) = if limit == 0 {
+                    (Vec::new(), total > offset as u64)
+                } else {
+                    let had_more = all_hits.len() > offset.saturating_add(limit);
+                    (
+                        all_hits.into_iter().skip(offset).take(limit).collect(),
+                        truncated || had_more,
+                    )
+                };
                 if let Some(obj) = base.as_object_mut() {
-                    obj.insert("hits".to_string(), Value::Array(all_hits));
+                    obj.insert("hits".to_string(), Value::Array(paged_hits));
                     obj.insert("total".to_string(), json!(total));
-                    obj.insert("truncated".to_string(), json!(truncated));
+                    obj.insert("truncated".to_string(), json!(out_truncated));
                     if !remote_errors.is_empty() {
                         obj.insert("remoteErrors".to_string(), Value::Array(remote_errors));
                     }
@@ -2898,13 +3005,18 @@ impl FederationManager {
                     let ta = a.get("lastAt").and_then(Value::as_i64).unwrap_or(0);
                     tb.cmp(&ta)
                 });
-                if all_sessions.len() > limit {
-                    all_sessions.truncate(limit);
-                    truncated = true;
-                }
+                let (paged_sessions, out_truncated) = if limit == 0 {
+                    (Vec::new(), false)
+                } else {
+                    let had_more = all_sessions.len() > offset.saturating_add(limit);
+                    (
+                        all_sessions.into_iter().skip(offset).take(limit).collect(),
+                        truncated || had_more,
+                    )
+                };
                 if let Some(obj) = base.as_object_mut() {
-                    obj.insert("sessions".to_string(), Value::Array(all_sessions));
-                    obj.insert("truncated".to_string(), json!(truncated));
+                    obj.insert("sessions".to_string(), Value::Array(paged_sessions));
+                    obj.insert("truncated".to_string(), json!(out_truncated));
                     if !remote_errors.is_empty() {
                         obj.insert("remoteErrors".to_string(), Value::Array(remote_errors));
                     }
@@ -2926,11 +3038,13 @@ impl FederationManager {
                     let ta = a.get("lastAt").and_then(Value::as_i64).unwrap_or(0);
                     tb.cmp(&ta)
                 });
-                if all_ws.len() > limit {
-                    all_ws.truncate(limit);
-                }
+                let paged_ws: Vec<Value> = if limit == 0 {
+                    Vec::new()
+                } else {
+                    all_ws.into_iter().skip(offset).take(limit).collect()
+                };
                 if let Some(obj) = base.as_object_mut() {
-                    obj.insert("workspaces".to_string(), Value::Array(all_ws));
+                    obj.insert("workspaces".to_string(), Value::Array(paged_ws));
                     if !remote_errors.is_empty() {
                         obj.insert("remoteErrors".to_string(), Value::Array(remote_errors));
                     }
@@ -2972,14 +3086,19 @@ impl FederationManager {
                             pa.cmp(pb)
                         })
                 });
-                if all_files.len() > limit {
-                    all_files.truncate(limit);
-                    truncated = true;
-                }
+                let (paged_files, out_truncated) = if limit == 0 {
+                    (Vec::new(), total > offset as u64)
+                } else {
+                    let had_more = all_files.len() > offset.saturating_add(limit);
+                    (
+                        all_files.into_iter().skip(offset).take(limit).collect(),
+                        truncated || had_more,
+                    )
+                };
                 if let Some(obj) = base.as_object_mut() {
-                    obj.insert("files".to_string(), Value::Array(all_files));
+                    obj.insert("files".to_string(), Value::Array(paged_files));
                     obj.insert("total".to_string(), json!(total));
-                    obj.insert("truncated".to_string(), json!(truncated));
+                    obj.insert("truncated".to_string(), json!(out_truncated));
                     if !remote_errors.is_empty() {
                         obj.insert("remoteErrors".to_string(), Value::Array(remote_errors));
                     }
@@ -3806,6 +3925,19 @@ async fn handle_inbound_goal_dispatch(
         updated_at: now_unix_ms(),
     });
 
+    // Abort and await any existing worker turns for this task_id BEFORE upserting the
+    // new inbound task row so an exiting prior attempt cannot finalize/delete the new row.
+    state
+        .federation
+        .abort_and_await_inbound_turns(&req.task_id)
+        .await;
+    state
+        .federation
+        .clear_claimed_inbound_answer(&req.task_id);
+    state
+        .federation
+        .bump_inbound_generation(&req.task_id);
+
     let inbound_task = FederationInboundTask {
         task_id: req.task_id.clone(),
         origin_node_id: origin_node_id.clone(),
@@ -3870,12 +4002,36 @@ async fn handle_inbound_goal_answer(
     state: &Arc<HubState>,
     req: FederationGoalAnswerRequest,
 ) -> Result<Value> {
+    struct ClaimedAnswerGuard<'a> {
+        federation: &'a FederationManager,
+        task_id: &'a str,
+        armed: bool,
+    }
+    impl Drop for ClaimedAnswerGuard<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                self.federation.clear_claimed_inbound_answer(self.task_id);
+            }
+        }
+    }
+
     let Some(inbound_task) = state.store.get_federation_inbound_task(&req.task_id)? else {
         return Err(FlockError::NotFound(format!(
             "unknown inbound goal task '{}'",
             req.task_id
         )));
     };
+    if !inbound_task.awaiting_input || !state.federation.try_claim_inbound_answer(&req.task_id) {
+        return Err(FlockError::InvalidRequest(
+            "task is not awaiting input".to_string(),
+        ));
+    }
+    let mut claim_guard = ClaimedAnswerGuard {
+        federation: &state.federation,
+        task_id: &req.task_id,
+        armed: true,
+    };
+
     let peer = state
         .store
         .resolve_peer(&inbound_task.remote_peer_id)?
@@ -3903,6 +4059,7 @@ async fn handle_inbound_goal_answer(
         .get_inbound_lease_timeout(&req.task_id)
         .unwrap_or(900);
 
+    claim_guard.armed = false;
     spawn_inbound_goal_worker(
         Arc::clone(state),
         peer,
@@ -3921,23 +4078,16 @@ async fn handle_inbound_goal_cancel(
     state: &Arc<HubState>,
     req: FederationGoalCancelRequest,
 ) -> Result<Value> {
-    let entries = state
+    state
         .federation
-        .active_inbound_tasks
-        .lock()
-        .ok()
-        .and_then(|mut map| map.remove(&req.task_id))
-        .unwrap_or_default();
-    for entry in &entries {
-        entry.abort_handle.abort();
-    }
-    for mut entry in entries {
-        let _ = tokio::time::timeout(
-            Duration::from_secs(5),
-            entry.done_rx.wait_for(|done| *done),
-        )
+        .abort_and_await_inbound_turns(&req.task_id)
         .await;
-    }
+    state
+        .federation
+        .clear_claimed_inbound_answer(&req.task_id);
+    state
+        .federation
+        .bump_inbound_generation(&req.task_id);
     state.federation.clear_inbound_lease_timeout(&req.task_id);
 
     if let Ok(Some(inbound)) = state.store.get_federation_inbound_task(&req.task_id) {
@@ -4011,10 +4161,15 @@ fn spawn_inbound_goal_worker(
         .active_inbound_tasks
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let prev = map
+    let prev_entries: Vec<(tokio::task::AbortHandle, watch::Receiver<bool>)> = map
         .get(&task_id)
-        .and_then(|v| v.last())
-        .map(|e| (e.abort_handle.clone(), e.done_rx.clone()));
+        .map(|v| {
+            v.iter()
+                .map(|e| (e.abort_handle.clone(), e.done_rx.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let is_answer_turn = matches!(turn_kind, InboundTurnKind::Answer { .. });
     let turn_id = mgr.next_inbound_turn_id.fetch_add(1, Ordering::Relaxed) + 1;
     let (done_tx, done_rx) = watch::channel(false);
     let worker_state = Arc::clone(&state);
@@ -4030,20 +4185,25 @@ fn spawn_inbound_goal_worker(
             done_tx,
         };
 
-        if let Some((prev_abort, mut prev_done_rx)) = prev {
+        if !prev_entries.is_empty() {
             match &turn_kind {
                 InboundTurnKind::Answer { .. } => {
                     let grace_ms = state
                         .federation
                         .inbound_prev_turn_grace_ms
                         .load(Ordering::Relaxed);
-                    let wait_timed_out = tokio::time::timeout(
-                        Duration::from_millis(grace_ms),
-                        prev_done_rx.wait_for(|done| *done),
-                    )
-                    .await
-                    .is_err();
-                    if wait_timed_out {
+                    let grace_deadline = Instant::now() + Duration::from_millis(grace_ms);
+                    let mut timed_out = Vec::new();
+                    for (prev_abort, mut prev_done_rx) in prev_entries {
+                        let remaining = grace_deadline.saturating_duration_since(Instant::now());
+                        if tokio::time::timeout(remaining, prev_done_rx.wait_for(|done| *done))
+                            .await
+                            .is_err()
+                        {
+                            timed_out.push((prev_abort, prev_done_rx));
+                        }
+                    }
+                    if !timed_out.is_empty() {
                         if let Ok(Some(cur)) = state.store.get_federation_inbound_task(&worker_task_id)
                             && cur
                                 .worker_session_id
@@ -4058,7 +4218,23 @@ fn spawn_inbound_goal_worker(
                                 .store
                                 .update_federation_inbound_task_session(&worker_task_id, &discovered);
                         }
+                        for (prev_abort, _) in &timed_out {
+                            prev_abort.abort();
+                        }
+                        for (_, mut prev_done_rx) in timed_out {
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(5),
+                                prev_done_rx.wait_for(|done| *done),
+                            )
+                            .await;
+                        }
+                    }
+                }
+                InboundTurnKind::Dispatch { .. } => {
+                    for (prev_abort, _) in &prev_entries {
                         prev_abort.abort();
+                    }
+                    for (_, mut prev_done_rx) in prev_entries {
                         let _ = tokio::time::timeout(
                             Duration::from_secs(5),
                             prev_done_rx.wait_for(|done| *done),
@@ -4066,18 +4242,13 @@ fn spawn_inbound_goal_worker(
                         .await;
                     }
                 }
-                InboundTurnKind::Dispatch { .. } => {
-                    prev_abort.abort();
-                    let _ = tokio::time::timeout(
-                        Duration::from_secs(5),
-                        prev_done_rx.wait_for(|done| *done),
-                    )
-                    .await;
-                }
             }
         }
 
         let Ok(Some(latest)) = state.store.get_federation_inbound_task(&worker_task_id) else {
+            if is_answer_turn {
+                state.federation.clear_claimed_inbound_answer(&worker_task_id);
+            }
             return;
         };
 
@@ -4144,8 +4315,12 @@ fn spawn_inbound_goal_worker(
         };
 
         if let Some(adapter) = state.runtime_adapter(peer.harness_kind) {
-            let skip_idle_wait = peer.harness_kind == HarnessKind::Antigravity
-                && peer.permissions.dispatch_preference != DispatchPreference::CliOnly;
+            let is_doomed_dispatch = !adapter.is_online(&peer).await
+                || (peer.harness_kind == HarnessKind::DshDesktop
+                    && peer.permissions.dispatch_preference == DispatchPreference::CliOnly);
+            let skip_idle_wait = is_doomed_dispatch
+                || (peer.harness_kind == HarnessKind::Antigravity
+                    && peer.permissions.dispatch_preference != DispatchPreference::CliOnly);
             if !skip_idle_wait {
                 let idle_deadline = Instant::now() + Duration::from_secs(INBOUND_IDLE_WAIT_SECS);
                 loop {
@@ -4156,6 +4331,9 @@ fn spawn_inbound_goal_worker(
                         .flatten()
                         .is_none()
                     {
+                        if is_answer_turn {
+                            state.federation.clear_claimed_inbound_answer(&worker_task_id);
+                        }
                         return;
                     }
                     if adapter
@@ -4185,6 +4363,9 @@ fn spawn_inbound_goal_worker(
             .flatten()
             .is_none()
         {
+            if is_answer_turn {
+                state.federation.clear_claimed_inbound_answer(&worker_task_id);
+            }
             return;
         }
         let _ = state
@@ -4224,6 +4405,9 @@ fn spawn_inbound_goal_worker(
                         .flatten()
                         .is_none()
                     {
+                        if is_answer_turn {
+                            state.federation.clear_claimed_inbound_answer(&worker_task_id);
+                        }
                         return;
                     }
                     match dispatch_runtime_adapter_with_timeout_or_busy(
@@ -4353,6 +4537,9 @@ fn spawn_inbound_goal_worker(
                     state
                         .federation
                         .clear_inbound_lease_timeout(&still_active.task_id);
+                    state
+                        .federation
+                        .clear_claimed_inbound_answer(&still_active.task_id);
                 }
             }
         }
@@ -4363,6 +4550,26 @@ fn spawn_inbound_goal_worker(
         abort_handle: handle.abort_handle(),
         done_rx,
     });
+}
+
+fn is_inbound_task_current(
+    state: &HubState,
+    inbound: &FederationInboundTask,
+    expected_gen: u64,
+) -> bool {
+    if state.federation.current_inbound_generation(&inbound.task_id) != expected_gen {
+        return false;
+    }
+    state
+        .store
+        .get_federation_inbound_task(&inbound.task_id)
+        .ok()
+        .flatten()
+        .is_some_and(|cur| {
+            cur.created_at == inbound.created_at
+                && cur.local_room_id == inbound.local_room_id
+                && cur.origin_goal_id == inbound.origin_goal_id
+        })
 }
 
 pub async fn forward_inbound_goal_report(
@@ -4383,6 +4590,10 @@ pub async fn forward_inbound_goal_report(
                 inbound.remote_peer_id
             )));
         }
+    }
+    let expected_gen = state.federation.current_inbound_generation(&inbound.task_id);
+    if !is_inbound_task_current(state, inbound, expected_gen) {
+        return Ok(());
     }
     let effective_sid = req
         .session_id
@@ -4453,10 +4664,17 @@ pub async fn forward_inbound_goal_report(
         }
     }
 
+    if !is_inbound_task_current(state, inbound, expected_gen) {
+        return Ok(());
+    }
+
     if effective_status == GoalTaskStatus::NeedsInput {
         let _ = state
             .store
             .set_federation_inbound_task_awaiting_input(&inbound.task_id, true);
+        state
+            .federation
+            .clear_claimed_inbound_answer(&inbound.task_id);
     }
 
     if let Err(err) = state
@@ -4478,7 +4696,9 @@ pub async fn forward_inbound_goal_report(
         )
         .await
     {
-        if effective_status == GoalTaskStatus::NeedsInput {
+        if effective_status == GoalTaskStatus::NeedsInput
+            && is_inbound_task_current(state, inbound, expected_gen)
+        {
             let _ = state
                 .store
                 .set_federation_inbound_task_awaiting_input(&inbound.task_id, inbound.awaiting_input);
@@ -4486,13 +4706,18 @@ pub async fn forward_inbound_goal_report(
         return Err(err);
     }
 
-    if effective_status != GoalTaskStatus::NeedsInput {
+    if effective_status != GoalTaskStatus::NeedsInput
+        && is_inbound_task_current(state, inbound, expected_gen)
+    {
         let _ = state
             .store
             .delete_federation_inbound_task(&inbound.task_id);
         state
             .federation
             .clear_inbound_lease_timeout(&inbound.task_id);
+        state
+            .federation
+            .clear_claimed_inbound_answer(&inbound.task_id);
     }
     Ok(())
 }
@@ -4503,6 +4728,10 @@ async fn finalize_inbound_goal_turn(
     session_id: Option<&str>,
     content: &str,
 ) {
+    let expected_gen = state.federation.current_inbound_generation(&inbound.task_id);
+    if !is_inbound_task_current(state, inbound, expected_gen) {
+        return;
+    }
     let trimmed_content = content.trim();
     let summary_opt = (!trimmed_content.is_empty()).then(|| content.to_string());
 
@@ -4570,12 +4799,17 @@ async fn finalize_inbound_goal_turn(
                 },
             )
             .await;
-        let _ = state
-            .store
-            .delete_federation_inbound_task(&inbound.task_id);
-        state
-            .federation
-            .clear_inbound_lease_timeout(&inbound.task_id);
+        if is_inbound_task_current(state, inbound, expected_gen) {
+            let _ = state
+                .store
+                .delete_federation_inbound_task(&inbound.task_id);
+            state
+                .federation
+                .clear_inbound_lease_timeout(&inbound.task_id);
+            state
+                .federation
+                .clear_claimed_inbound_answer(&inbound.task_id);
+        }
         return;
     }
 
@@ -4594,12 +4828,17 @@ async fn finalize_inbound_goal_turn(
             },
         )
         .await;
-    let _ = state
-        .store
-        .delete_federation_inbound_task(&inbound.task_id);
-    state
-        .federation
-        .clear_inbound_lease_timeout(&inbound.task_id);
+    if is_inbound_task_current(state, inbound, expected_gen) {
+        let _ = state
+            .store
+            .delete_federation_inbound_task(&inbound.task_id);
+        state
+            .federation
+            .clear_inbound_lease_timeout(&inbound.task_id);
+        state
+            .federation
+            .clear_claimed_inbound_answer(&inbound.task_id);
+    }
 }
 
 pub async fn forward_inbound_goal_turn_finished(

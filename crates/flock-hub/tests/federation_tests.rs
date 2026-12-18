@@ -6502,3 +6502,1058 @@ async fn federated_goal_dsh_rapid_answer_waits_for_session_idle() {
     );
     win_srv.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn federated_goal_answer_rejects_premature_and_duplicate_without_breaking_multi_round() {
+    use flock_core::{
+        AdapterCapabilities, AdapterDispatchOutcome, AdapterDispatchRequest,
+        AdapterRoutingContext, FederationGoalAnswerRequest, HarnessKind, HarnessRuntimeAdapter,
+        PeerProfile, SessionFilter,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct MultiRoundCliAdapter {
+        base_url: Arc<StdMutex<String>>,
+        peer_token: String,
+        turn_count: Arc<AtomicUsize>,
+        dispatches: Arc<StdMutex<Vec<AdapterDispatchRequest>>>,
+        last_task_id: Arc<StdMutex<Option<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl HarnessRuntimeAdapter for MultiRoundCliAdapter {
+        fn kind(&self) -> HarnessKind {
+            HarnessKind::Claude
+        }
+        fn capabilities(&self) -> AdapterCapabilities {
+            AdapterCapabilities {
+                supports_cli: true,
+                ..Default::default()
+            }
+        }
+        async fn is_online(&self, _peer: &PeerProfile) -> bool {
+            true
+        }
+        async fn list_sessions(
+            &self,
+            _peer: &PeerProfile,
+            _filter: &SessionFilter,
+        ) -> flock_core::Result<Vec<SessionRef>> {
+            Ok(vec![])
+        }
+        async fn resolve_auto_session(
+            &self,
+            _peer: &PeerProfile,
+            _ctx: &AdapterRoutingContext,
+        ) -> flock_core::Result<Option<String>> {
+            Ok(None)
+        }
+        async fn refresh_session_states(
+            &self,
+            _peer: &PeerProfile,
+            _session_ids: &[String],
+        ) -> flock_core::Result<Vec<SessionRef>> {
+            Ok(vec![])
+        }
+        async fn is_session_idle(&self, _peer: &PeerProfile, _session_key: &str) -> flock_core::Result<bool> {
+            Ok(true)
+        }
+        async fn dispatch(
+            &self,
+            req: AdapterDispatchRequest,
+        ) -> flock_core::Result<AdapterDispatchOutcome> {
+            let turn = self.turn_count.fetch_add(1, Ordering::SeqCst) + 1;
+            self.dispatches.lock().unwrap().push(req.clone());
+            let base_url = self.base_url.lock().unwrap().clone();
+            let resolved_task_id = if let Some(tid) = extract_gtask_id_from_req(&req) {
+                *self.last_task_id.lock().unwrap() = Some(tid.clone());
+                tid
+            } else {
+                self.last_task_id
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or_else(|| "gtask-missing".to_string())
+            };
+            let http = reqwest::Client::new();
+
+            if turn == 1 {
+                // Pause briefly so premature goal_answer can hit while awaiting_input == false
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                let resp = http
+                    .post(format!("{base_url}/api/v1/goals/tasks/{resolved_task_id}/report"))
+                    .bearer_auth(&self.peer_token)
+                    .json(&GoalTaskReportRequest {
+                        status: GoalTaskStatus::NeedsInput,
+                        from_peer: Some("claude".into()),
+                        session_id: Some("cli-multi-1".into()),
+                        summary: None,
+                        question: Some("Round 1 question?".into()),
+                    })
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status().as_u16(), 200);
+                // Keep Turn 1 exiting slowly so duplicate goal_answer arrives while awaiting_input == true
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                return Ok(AdapterDispatchOutcome {
+                    actual_session_id: "cli-multi-1".to_string(),
+                    channel: "cli".to_string(),
+                    delivered: true,
+                    defer_reason: None,
+                    direct_reply: Some("Asked round 1".into()),
+                });
+            }
+
+            if turn == 2 {
+                let resp = http
+                    .post(format!("{base_url}/api/v1/goals/tasks/{resolved_task_id}/report"))
+                    .bearer_auth(&self.peer_token)
+                    .json(&GoalTaskReportRequest {
+                        status: GoalTaskStatus::NeedsInput,
+                        from_peer: Some("claude".into()),
+                        session_id: Some("cli-multi-1".into()),
+                        summary: None,
+                        question: Some("Round 2 question?".into()),
+                    })
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status().as_u16(), 200);
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                return Ok(AdapterDispatchOutcome {
+                    actual_session_id: "cli-multi-1".to_string(),
+                    channel: "cli".to_string(),
+                    delivered: true,
+                    defer_reason: None,
+                    direct_reply: Some("Asked round 2".into()),
+                });
+            }
+
+            let resp = http
+                .post(format!("{base_url}/api/v1/goals/tasks/{resolved_task_id}/report"))
+                .bearer_auth(&self.peer_token)
+                .json(&GoalTaskReportRequest {
+                    status: GoalTaskStatus::Done,
+                    from_peer: Some("claude".into()),
+                    session_id: Some("cli-multi-1".into()),
+                    summary: Some("All rounds complete".into()),
+                    question: None,
+                })
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status().as_u16(), 200);
+            Ok(AdapterDispatchOutcome {
+                actual_session_id: "cli-multi-1".to_string(),
+                channel: "cli".to_string(),
+                delivered: true,
+                defer_reason: None,
+                direct_reply: Some("Done".into()),
+            })
+        }
+    }
+
+    let base_url_slot = Arc::new(StdMutex::new(String::new()));
+    let turn_count = Arc::new(AtomicUsize::new(0));
+    let dispatches = Arc::new(StdMutex::new(Vec::new()));
+    let win_dir = tempfile::tempdir().unwrap();
+    let win_store = FlockStore::open(win_dir.path()).unwrap();
+    let win_peer_token = "win-multi-peer-tok".to_string();
+    let win_admin_token = "win-multi-admin-tok".to_string();
+    let mut win_state = HubState::with_tokens(win_store, Some(win_peer_token.clone()), Some(win_admin_token.clone()));
+    Arc::get_mut(&mut win_state).unwrap().runtime_adapters.insert(
+        HarnessKind::Claude,
+        Arc::new(MultiRoundCliAdapter {
+            base_url: Arc::clone(&base_url_slot),
+            peer_token: win_peer_token,
+            turn_count: Arc::clone(&turn_count),
+            dispatches: Arc::clone(&dispatches),
+            last_task_id: Arc::new(StdMutex::new(None)),
+        }),
+    );
+    let win_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let win_addr = win_listener.local_addr().unwrap();
+    let win_base_url = format!("http://{win_addr}");
+    *base_url_slot.lock().unwrap() = win_base_url.clone();
+    let win_app = flock_hub::build_router(Arc::clone(&win_state));
+    let win_srv = tokio::spawn(async move {
+        let _ = axum::serve(win_listener, win_app).await;
+    });
+
+    let node_mac = start_federated_node("mac-multi-ans", None).await;
+    let http = reqwest::Client::new();
+    enable_federation(
+        &http,
+        &node_mac,
+        FederationListenMode::LoopbackOnly,
+        false,
+        Some(&node_mac.base_url),
+        vec![],
+        true,
+        true,
+    )
+    .await;
+    http.put(format!("{win_base_url}/api/v1/federation/config"))
+        .bearer_auth(&win_admin_token)
+        .json(&json!({
+            "enabled": true,
+            "listen_mode": "loopback_only",
+            "allow_any_proxy_host": false,
+            "public_url": win_base_url,
+            "allowed_hosts": [],
+            "udp_discovery_enabled": false,
+            "allow_remote_verify_cmd": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    let tok_res: Value = http
+        .post(format!("{win_base_url}/api/v1/federation/tokens"))
+        .bearer_auth(&win_admin_token)
+        .json(&json!({ "label": "mac-multi" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let win_fed_tok = tok_res["token"].as_str().unwrap().to_string();
+
+    let add_hub: Value = http
+        .post(format!("{}/api/v1/federation/hubs", node_mac.base_url))
+        .bearer_auth(&node_mac.admin_token)
+        .json(&json!({
+            "display_name": "WinMulti",
+            "url": win_base_url,
+            "auth_token": win_fed_tok,
+            "peer_prefix": "win",
+            "auto_sync_peers": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let hub_id = add_hub["id"].as_str().unwrap().to_string();
+    let _ = http
+        .post(format!("{}/api/v1/federation/hubs/{hub_id}/sync", node_mac.base_url))
+        .bearer_auth(&node_mac.admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(5), || async {
+        let peers: Vec<Value> = http
+            .get(format!("{}/api/v1/peers", node_mac.base_url))
+            .bearer_auth(&node_mac.admin_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        peers.iter().any(|p| p["id"] == "win:claude" && p["online"] == true)
+    }).await);
+
+    let win_ws_dir = win_dir.path().join("repo");
+    std::fs::create_dir_all(&win_ws_dir).unwrap();
+    let goal_res: Value = http
+        .post(format!("{}/api/v1/goals", node_mac.base_url))
+        .bearer_auth(&node_mac.admin_token)
+        .json(&CreateGoalRequest {
+            title: "Multi-round answer guard".into(),
+            description: "Reject premature and duplicate goal_answer".into(),
+            acceptance: None,
+            workspace_path: node_mac._dir.path().to_string_lossy().to_string(),
+            from_peer: Some("human".into()),
+            from_session: None,
+            callback_mode: Default::default(),
+            lease_timeout_secs: Some(300),
+            parent_goal_id: None,
+            parent_task_id: None,
+            tasks: vec![GoalTaskInput {
+                key: "t1".into(),
+                title: "Multi-round".into(),
+                instruction: "Ask twice".into(),
+                assignee_peer: "win:claude".into(),
+                blocked_by: vec![],
+                workspace_path: Some(win_ws_dir.to_string_lossy().to_string()),
+                lock_key: None,
+                verify_cmd: None,
+            }],
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let goal_id = goal_res["goal"]["id"].as_str().unwrap().to_string();
+    let task_id = goal_res["tasks"][0]["id"].as_str().unwrap().to_string();
+
+    // Wait until inbound task row exists on Win (while Turn 1 is still sleeping 250ms before needs_input)
+    assert!(wait_until(Duration::from_secs(5), || async {
+        win_state.store.get_federation_inbound_task(&task_id).unwrap().is_some()
+    }).await);
+
+    // 1. Premature goal_answer before needs_input must be rejected (400 InvalidRequest)
+    let premature = http
+        .post(format!("{win_base_url}/api/v1/federation/goals/answer"))
+        .bearer_auth(&win_fed_tok)
+        .json(&FederationGoalAnswerRequest {
+            task_id: task_id.clone(),
+            target_peer_id: "claude".into(),
+            answer_text: "Too early".into(),
+            worker_session_id: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(premature.status().as_u16(), 400);
+
+    // Wait for Round 1 needs_input on both Win and Mac
+    assert!(wait_until(Duration::from_secs(5), || async {
+        let g: Value = http
+            .get(format!("{}/api/v1/goals/{}", node_mac.base_url, goal_id))
+            .bearer_auth(&node_mac.admin_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        g["tasks"][0]["status"] == "needs_input"
+            && win_state
+                .store
+                .get_federation_inbound_task(&task_id)
+                .unwrap()
+                .is_some_and(|t| t.awaiting_input)
+    }).await);
+
+    // 2. Answer Round 1 via Mac control -> Win accepts (200) while Turn 1 is still exiting
+    //    and awaiting_input remains true in Win DB; duplicate goal_answer on Win must be 400.
+    let ans1 = http
+        .post(format!("{}/api/v1/goals/{}/control", node_mac.base_url, goal_id))
+        .bearer_auth(&node_mac.admin_token)
+        .json(&GoalControlRequest {
+            action: "answer".into(),
+            task_id: Some(task_id.clone()),
+            text: Some("Round 1 answer".into()),
+            from_peer: Some("human".into()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ans1.status().as_u16(), 200);
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            win_state.federation.active_inbound_task_count(&task_id) == 2
+        })
+        .await,
+        "Turn 2 should be queued waiting on Turn 1 after Mac forwards goal_answer"
+    );
+    assert!(
+        win_state
+            .store
+            .get_federation_inbound_task(&task_id)
+            .unwrap()
+            .is_some_and(|t| t.awaiting_input),
+        "awaiting_input must remain true in DB while Turn 1 is exiting"
+    );
+    let dup1 = http
+        .post(format!("{win_base_url}/api/v1/federation/goals/answer"))
+        .bearer_auth(&win_fed_tok)
+        .json(&FederationGoalAnswerRequest {
+            task_id: task_id.clone(),
+            target_peer_id: "claude".into(),
+            answer_text: "Duplicate round 1 answer".into(),
+            worker_session_id: Some("cli-multi-1".into()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dup1.status().as_u16(), 400);
+
+    // Wait for Round 2 needs_input on both Win and Mac (proves Turn 1 was not corrupted and Turn 2 ran)
+    assert!(wait_until(Duration::from_secs(5), || async {
+        let g: Value = http
+            .get(format!("{}/api/v1/goals/{}", node_mac.base_url, goal_id))
+            .bearer_auth(&node_mac.admin_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        turn_count.load(Ordering::SeqCst) == 2
+            && g["tasks"][0]["status"] == "needs_input"
+            && g["tasks"][0]["question"] == "Round 2 question?"
+            && win_state
+                .store
+                .get_federation_inbound_task(&task_id)
+                .unwrap()
+                .is_some_and(|t| t.awaiting_input)
+    }).await);
+
+    // 3. Round 2 answer via Mac control succeeds because NeedsInput cleared the claim on Win
+    let r_round2 = http
+        .post(format!("{}/api/v1/goals/{}/control", node_mac.base_url, goal_id))
+        .bearer_auth(&node_mac.admin_token)
+        .json(&GoalControlRequest {
+            action: "answer".into(),
+            task_id: Some(task_id.clone()),
+            text: Some("Round 2 answer".into()),
+            from_peer: Some("human".into()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_round2.status().as_u16(), 200);
+
+    assert!(wait_until(Duration::from_secs(5), || async {
+        let g: Value = http
+            .get(format!("{}/api/v1/goals/{}", node_mac.base_url, goal_id))
+            .bearer_auth(&node_mac.admin_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        g["goal"]["status"] == "completed" && g["tasks"][0]["status"] == "done"
+    }).await);
+    assert_eq!(turn_count.load(Ordering::SeqCst), 3);
+    win_srv.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inbound_dispatch_aborts_prior_turn_before_upsert_and_guards_stale_report() {
+    use flock_core::{
+        AdapterCapabilities, AdapterDispatchOutcome, AdapterDispatchRequest,
+        AdapterRoutingContext, FederationGoalDispatchRequest, FederationInboundTask,
+        HarnessKind, HarnessRuntimeAdapter, PeerProfile, SessionFilter,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct HangingTurnAdapter {
+        attempt_count: Arc<AtomicUsize>,
+        attempt1_aborted: Arc<AtomicBool>,
+    }
+
+    struct AbortFlag {
+        flag: Arc<AtomicBool>,
+        done: bool,
+    }
+    impl Drop for AbortFlag {
+        fn drop(&mut self) {
+            if !self.done {
+                self.flag.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl HarnessRuntimeAdapter for HangingTurnAdapter {
+        fn kind(&self) -> HarnessKind {
+            HarnessKind::Claude
+        }
+        fn capabilities(&self) -> AdapterCapabilities {
+            AdapterCapabilities {
+                supports_cli: true,
+                ..Default::default()
+            }
+        }
+        async fn is_online(&self, _peer: &PeerProfile) -> bool {
+            true
+        }
+        async fn list_sessions(
+            &self,
+            _peer: &PeerProfile,
+            _filter: &SessionFilter,
+        ) -> flock_core::Result<Vec<SessionRef>> {
+            Ok(vec![])
+        }
+        async fn resolve_auto_session(
+            &self,
+            _peer: &PeerProfile,
+            _ctx: &AdapterRoutingContext,
+        ) -> flock_core::Result<Option<String>> {
+            Ok(None)
+        }
+        async fn refresh_session_states(
+            &self,
+            _peer: &PeerProfile,
+            _session_ids: &[String],
+        ) -> flock_core::Result<Vec<SessionRef>> {
+            Ok(vec![])
+        }
+        async fn is_session_idle(&self, _peer: &PeerProfile, _session_key: &str) -> flock_core::Result<bool> {
+            Ok(true)
+        }
+        async fn dispatch(
+            &self,
+            _req: AdapterDispatchRequest,
+        ) -> flock_core::Result<AdapterDispatchOutcome> {
+            let n = self.attempt_count.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+                let _af = AbortFlag {
+                    flag: Arc::clone(&self.attempt1_aborted),
+                    done: false,
+                };
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            Ok(AdapterDispatchOutcome {
+                actual_session_id: format!("sess-{n}"),
+                channel: "cli".to_string(),
+                delivered: true,
+                defer_reason: None,
+                direct_reply: None,
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let store = FlockStore::open(dir.path()).unwrap();
+    let mut state = HubState::new(store);
+    let attempt_count = Arc::new(AtomicUsize::new(0));
+    let attempt1_aborted = Arc::new(AtomicBool::new(false));
+    Arc::get_mut(&mut state).unwrap().runtime_adapters.insert(
+        HarnessKind::Claude,
+        Arc::new(HangingTurnAdapter {
+            attempt_count: Arc::clone(&attempt_count),
+            attempt1_aborted: Arc::clone(&attempt1_aborted),
+        }),
+    );
+    state
+        .federation
+        .update_config(flock_core::UpdateFederationConfigRequest {
+            enabled: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let req1 = FederationGoalDispatchRequest {
+        origin_node_id: "origin-1".into(),
+        origin_goal_id: "goal-1".into(),
+        origin_room_id: "room-1".into(),
+        origin_callback_url: None,
+        origin_callback_token: None,
+        target_peer_id: "claude".into(),
+        task_id: "gtask-race-1".into(),
+        task_key: "t1".into(),
+        task_title: "Attempt 1".into(),
+        workspace_path: ws.to_string_lossy().to_string(),
+        prompt_text: "Run 1".into(),
+        lease_timeout_secs: 300,
+        verify_cmd: None,
+    };
+    flock_hub::federation::handle_federation_rpc(
+        &state,
+        true,
+        Some("origin-1"),
+        "goal_dispatch",
+        serde_json::to_value(&req1).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert!(wait_until(Duration::from_secs(3), || async {
+        attempt_count.load(Ordering::SeqCst) == 1
+    }).await);
+    let stale_snapshot: FederationInboundTask = state
+        .store
+        .get_federation_inbound_task("gtask-race-1")
+        .unwrap()
+        .unwrap();
+
+    // Dispatch Attempt 2 for the same task_id -> must abort Attempt 1 BEFORE upserting Attempt 2
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let req2 = FederationGoalDispatchRequest {
+        task_title: "Attempt 2".into(),
+        prompt_text: "Run 2".into(),
+        ..req1
+    };
+    flock_hub::federation::handle_federation_rpc(
+        &state,
+        true,
+        Some("origin-1"),
+        "goal_dispatch",
+        serde_json::to_value(&req2).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert!(attempt1_aborted.load(Ordering::SeqCst));
+    assert!(state.store.get_federation_inbound_task("gtask-race-1").unwrap().is_some());
+
+    // A stale forward_inbound_goal_report using Attempt 1's snapshot must be ignored cleanly
+    // without deleting Attempt 2's inbound row.
+    flock_hub::federation::forward_inbound_goal_report(
+        &state,
+        &flock_hub::goal::CallerIdentity::Peer("claude".into()),
+        &stale_snapshot,
+        GoalTaskReportRequest {
+            status: GoalTaskStatus::Done,
+            from_peer: Some("claude".into()),
+            session_id: Some("sess-1".into()),
+            summary: Some("Stale done".into()),
+            question: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        state
+            .store
+            .get_federation_inbound_task("gtask-race-1")
+            .unwrap()
+            .is_some(),
+        "stale report from superseded attempt must NOT delete Attempt 2 inbound row"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn federated_sessiongraph_touched_default_50_zero_limit_and_global_offset_pagination() {
+    use axum::{extract::State, routing::any, Router};
+    use flock_core::FederationFrame;
+    use flock_sessiongraph::SessionGraphQuery;
+    use std::sync::atomic::Ordering;
+
+    #[derive(Clone)]
+    struct MockPagedState {
+        last_remote_query: Arc<StdMutex<Option<SessionGraphQuery>>>,
+        remote_count: usize,
+    }
+
+    async fn mock_ws(
+        ws: axum::extract::ws::WebSocketUpgrade,
+        State(st): State<MockPagedState>,
+    ) -> impl axum::response::IntoResponse {
+        use axum::extract::ws::Message as AxumWsMsg;
+        ws.on_upgrade(move |mut socket| async move {
+            if let Some(Ok(AxumWsMsg::Text(txt))) = socket.recv().await
+                && let Ok(FederationFrame::Hello { .. }) = serde_json::from_str(&txt)
+            {
+                let hello = FederationFrame::Hello {
+                    node_id: "win-paged-node".into(),
+                    display_name: "WinPaged".into(),
+                    os: "windows".into(),
+                    version: "0.2.11".into(),
+                    callback_url: None,
+                    local_peers: vec![],
+                };
+                let _ = socket
+                    .send(AxumWsMsg::Text(serde_json::to_string(&hello).unwrap().into()))
+                    .await;
+            }
+            while let Some(Ok(AxumWsMsg::Text(txt))) = socket.next().await {
+                if let Ok(FederationFrame::RpcRequest { rpc_id, params, .. }) =
+                    serde_json::from_str::<FederationFrame>(&txt)
+                {
+                    let q: SessionGraphQuery = serde_json::from_value(params).unwrap();
+                    *st.last_remote_query.lock().unwrap() = Some(q.clone());
+                    let limit = q.limit.unwrap_or(50);
+                    let offset = q.offset.unwrap_or(0);
+                    let files: Vec<Value> = if limit == 0 {
+                        Vec::new()
+                    } else {
+                        (0..st.remote_count)
+                            .map(|i| {
+                                json!({
+                                    "path": format!("remote/file-{i:02}.rs"),
+                                    "count": 1,
+                                    "lastAt": 2000 - (i as i64) * 10,
+                                    "sessionIds": ["win-s1"],
+                                    "tools": ["edit_file"]
+                                })
+                            })
+                            .skip(offset)
+                            .take(limit)
+                            .collect()
+                    };
+                    let truncated = st.remote_count > offset.saturating_add(files.len());
+                    let resp = FederationFrame::RpcResponse {
+                        rpc_id,
+                        ok: true,
+                        result: Some(json!({
+                            "operation": "touched",
+                            "files": files,
+                            "total": st.remote_count,
+                            "truncated": truncated,
+                        })),
+                        error: None,
+                    };
+                    let _ = socket
+                        .send(AxumWsMsg::Text(serde_json::to_string(&resp).unwrap().into()))
+                        .await;
+                }
+            }
+        })
+    }
+
+    let mock_st = MockPagedState {
+        last_remote_query: Arc::new(StdMutex::new(None)),
+        remote_count: 60,
+    };
+    let app = Router::new()
+        .route("/ws/federation", any(mock_ws))
+        .with_state(mock_st.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let sg_dir = tempfile::tempdir().unwrap();
+    let agy_root = sg_dir.path().join("agy");
+    let logs = agy_root.join("mac-s1").join(".system_generated").join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let mut jsonl = String::new();
+    for i in 0..5 {
+        jsonl.push_str(&format!(
+            "{{\"step_index\":{i},\"type\":\"TOOL_CALL\",\"created_at\":\"2026-12-10T10:0{i}:00Z\",\"tool_name\":\"edit_file\",\"tool_input\":{{\"path\":\"local/file-{i}.rs\"}}}}\n"
+        ));
+    }
+    std::fs::write(logs.join("transcript.jsonl"), jsonl).unwrap();
+
+    let node_mac = start_federated_node("mac-touched-page", Some(("antigravity", agy_root))).await;
+    let http = reqwest::Client::new();
+    let idx = http
+        .post(format!("{}/api/v1/sessiongraph/query", node_mac.base_url))
+        .bearer_auth(&node_mac.admin_token)
+        .json(&json!({ "operation": "index", "force": true }))
+        .send()
+        .await
+        .unwrap();
+    assert!(idx.status().is_success());
+
+    let add_hub: Value = http
+        .post(format!("{}/api/v1/federation/hubs", node_mac.base_url))
+        .bearer_auth(&node_mac.admin_token)
+        .json(&json!({
+            "display_name": "WinPaged",
+            "url": format!("http://127.0.0.1:{}", mock_addr.port()),
+            "auth_token": "flk_fed_win_paged",
+            "peer_prefix": "win",
+            "auto_sync_peers": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let hub_id = add_hub["id"].as_str().unwrap().to_string();
+    assert!(wait_until(Duration::from_secs(5), || async {
+        let hub = node_mac.state.store.get_remote_hub(&hub_id).unwrap().unwrap();
+        node_mac.state.federation.get_active_conn_for_hub(&hub).await.is_some()
+    }).await);
+
+    // 1. Default limit for `touched` is 50 (not 25)
+    let default_res = node_mac
+        .state
+        .federation
+        .query_federated_sessiongraph(
+            &node_mac.state,
+            SessionGraphQuery {
+                operation: Some("touched".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(default_res["files"].as_array().unwrap().len(), 50);
+    assert_eq!(default_res["truncated"], json!(true));
+
+    // 2. limit: Some(0) returns empty list without clamping 0 -> 1
+    let zero_res = node_mac
+        .state
+        .federation
+        .query_federated_sessiongraph(
+            &node_mac.state,
+            SessionGraphQuery {
+                operation: Some("touched".into()),
+                limit: Some(0),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(zero_res["files"].as_array().unwrap().len(), 0);
+    assert_eq!(zero_res["truncated"], json!(true));
+
+    // 3. offset > 0 asks each node for offset=0, limit=offset+limit and paginates globally
+    let paged_res = node_mac
+        .state
+        .federation
+        .query_federated_sessiongraph(
+            &node_mac.state,
+            SessionGraphQuery {
+                operation: Some("touched".into()),
+                offset: Some(3),
+                limit: Some(4),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let sent_q = mock_st.last_remote_query.lock().unwrap().clone().unwrap();
+    assert_eq!(sent_q.offset, Some(0));
+    assert_eq!(sent_q.limit, Some(7));
+    assert_eq!(paged_res["files"].as_array().unwrap().len(), 4);
+    assert_eq!(paged_res["truncated"], json!(true));
+    let _ = Ordering::SeqCst;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rpc_to_hub_and_work_record_preserve_http_fallback_error_variants() {
+    use axum::{extract::State, http::StatusCode, response::IntoResponse, routing::{any, get, post}, Json, Router};
+    use flock_core::{FederationFrame, FlockError};
+
+    #[derive(Clone)]
+    struct ErrFallbackState {
+        status_code: Arc<StdMutex<StatusCode>>,
+    }
+
+    async fn mock_ws(ws: axum::extract::ws::WebSocketUpgrade) -> impl axum::response::IntoResponse {
+        use axum::extract::ws::Message as AxumWsMsg;
+        ws.on_upgrade(|mut socket| async move {
+            if let Some(Ok(AxumWsMsg::Text(txt))) = socket.recv().await
+                && let Ok(FederationFrame::Hello { .. }) = serde_json::from_str(&txt)
+            {
+                let hello = FederationFrame::Hello {
+                    node_id: "win-err-node".into(),
+                    display_name: "WinErr".into(),
+                    os: "windows".into(),
+                    version: "0.2.11".into(),
+                    callback_url: None,
+                    local_peers: vec![],
+                };
+                let _ = socket
+                    .send(AxumWsMsg::Text(serde_json::to_string(&hello).unwrap().into()))
+                    .await;
+            }
+            // Drop socket immediately when first RPC arrives -> Transport failure
+            let _ = socket.next().await;
+        })
+    }
+
+    async fn mock_http_err(State(st): State<ErrFallbackState>) -> impl IntoResponse {
+        let code = *st.status_code.lock().unwrap();
+        (code, Json(json!({ "error": format!("http status {}", code.as_u16()) })))
+    }
+
+    let fb_state = ErrFallbackState {
+        status_code: Arc::new(StdMutex::new(StatusCode::NOT_FOUND)),
+    };
+    let app = Router::new()
+        .route("/ws/federation", any(mock_ws))
+        .route("/api/v1/federation/sessiongraph/query", post(mock_http_err))
+        .route("/api/v1/federation/work-record", get(mock_http_err))
+        .with_state(fb_state.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let node_mac = start_federated_node("mac-err-fb", None).await;
+    let http = reqwest::Client::new();
+    let add_hub: Value = http
+        .post(format!("{}/api/v1/federation/hubs", node_mac.base_url))
+        .bearer_auth(&node_mac.admin_token)
+        .json(&json!({
+            "display_name": "WinErr",
+            "url": format!("http://127.0.0.1:{}", addr.port()),
+            "auth_token": "flk_fed_err",
+            "peer_prefix": "win",
+            "auto_sync_peers": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let hub_id = add_hub["id"].as_str().unwrap().to_string();
+    let hub = node_mac.state.store.get_remote_hub(&hub_id).unwrap().unwrap();
+    assert!(wait_until(Duration::from_secs(5), || async {
+        node_mac.state.federation.get_active_conn_for_hub(&hub).await.is_some()
+    }).await);
+
+    // 1. WS disconnects -> HTTP 404 NotFound is preserved as FlockError::NotFound with WS context
+    let err_404 = node_mac
+        .state
+        .federation
+        .rpc_to_hub(
+            &node_mac.state,
+            &hub,
+            "sessiongraph_query",
+            "/api/v1/federation/sessiongraph/query",
+            &json!({ "operation": "status" }),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_404, FlockError::NotFound(ref m) if m.contains("WS RPC failed")),
+        "expected FlockError::NotFound with WS context, got: {err_404:?}"
+    );
+
+    // 2. HTTP 403 PermissionDenied preserved
+    *fb_state.status_code.lock().unwrap() = StatusCode::FORBIDDEN;
+    let err_403 = node_mac
+        .state
+        .federation
+        .rpc_to_hub(
+            &node_mac.state,
+            &hub,
+            "sessiongraph_query",
+            "/api/v1/federation/sessiongraph/query",
+            &json!({ "operation": "status" }),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err_403, FlockError::PermissionDenied(_)));
+
+    // 3. HTTP 400 InvalidRequest preserved on fetch_remote_work_record (after WS disconnect / no WS)
+    *fb_state.status_code.lock().unwrap() = StatusCode::BAD_REQUEST;
+    let wr_400 = node_mac
+        .state
+        .federation
+        .fetch_remote_work_record(&node_mac.state, &hub.id, None, "sess-1", None, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(wr_400, FlockError::InvalidRequest(_)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inbound_dsh_cli_only_skips_30s_idle_wait() {
+    use flock_core::{
+        AdapterCapabilities, AdapterDispatchOutcome, AdapterDispatchRequest,
+        AdapterRoutingContext, DispatchPreference, FederationGoalDispatchRequest, FlockError,
+        HarnessKind, HarnessRuntimeAdapter, PeerProfile, SessionFilter,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct OfflineDshAdapter {
+        idle_checks: Arc<AtomicUsize>,
+        dispatched: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl HarnessRuntimeAdapter for OfflineDshAdapter {
+        fn kind(&self) -> HarnessKind {
+            HarnessKind::DshDesktop
+        }
+        fn capabilities(&self) -> AdapterCapabilities {
+            AdapterCapabilities::default()
+        }
+        async fn is_online(&self, _peer: &PeerProfile) -> bool {
+            false
+        }
+        async fn list_sessions(
+            &self,
+            _peer: &PeerProfile,
+            _filter: &SessionFilter,
+        ) -> flock_core::Result<Vec<SessionRef>> {
+            Ok(vec![])
+        }
+        async fn resolve_auto_session(
+            &self,
+            _peer: &PeerProfile,
+            _ctx: &AdapterRoutingContext,
+        ) -> flock_core::Result<Option<String>> {
+            Ok(None)
+        }
+        async fn refresh_session_states(
+            &self,
+            _peer: &PeerProfile,
+            _session_ids: &[String],
+        ) -> flock_core::Result<Vec<SessionRef>> {
+            Ok(vec![])
+        }
+        async fn is_session_idle(&self, _peer: &PeerProfile, _session_key: &str) -> flock_core::Result<bool> {
+            self.idle_checks.fetch_add(1, Ordering::SeqCst);
+            Ok(false)
+        }
+        async fn dispatch(
+            &self,
+            _req: AdapterDispatchRequest,
+        ) -> flock_core::Result<AdapterDispatchOutcome> {
+            self.dispatched.fetch_add(1, Ordering::SeqCst);
+            Err(FlockError::Internal("dsh cli_only fail-fast".into()))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let store = FlockStore::open(dir.path()).unwrap();
+    let mut state = HubState::new(store);
+    let mut dsh = state.store.resolve_peer("dsh").unwrap().unwrap();
+    dsh.permissions.dispatch_preference = DispatchPreference::CliOnly;
+    state.store.upsert_peer(&dsh).unwrap();
+
+    let idle_checks = Arc::new(AtomicUsize::new(0));
+    let dispatched = Arc::new(AtomicUsize::new(0));
+    Arc::get_mut(&mut state).unwrap().runtime_adapters.insert(
+        HarnessKind::DshDesktop,
+        Arc::new(OfflineDshAdapter {
+            idle_checks: Arc::clone(&idle_checks),
+            dispatched: Arc::clone(&dispatched),
+        }),
+    );
+    state
+        .federation
+        .update_config(flock_core::UpdateFederationConfigRequest {
+            enabled: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let started = std::time::Instant::now();
+    let req = FederationGoalDispatchRequest {
+        origin_node_id: "origin-1".into(),
+        origin_goal_id: "goal-1".into(),
+        origin_room_id: "room-1".into(),
+        origin_callback_url: None,
+        origin_callback_token: None,
+        target_peer_id: "dsh".into(),
+        task_id: "gtask-dsh-clionly".into(),
+        task_key: "t1".into(),
+        task_title: "DSH CliOnly".into(),
+        workspace_path: ws.to_string_lossy().to_string(),
+        prompt_text: "Fail fast".into(),
+        lease_timeout_secs: 300,
+        verify_cmd: None,
+    };
+    flock_hub::federation::handle_federation_rpc(
+        &state,
+        true,
+        Some("origin-1"),
+        "goal_dispatch",
+        serde_json::to_value(&req).unwrap(),
+    )
+    .await
+    .unwrap();
+
+    assert!(wait_until(Duration::from_secs(3), || async {
+        dispatched.load(Ordering::SeqCst) == 1
+            && state
+                .store
+                .get_federation_inbound_task("gtask-dsh-clionly")
+                .unwrap()
+                .is_none()
+    }).await);
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert_eq!(idle_checks.load(Ordering::SeqCst), 0);
+}

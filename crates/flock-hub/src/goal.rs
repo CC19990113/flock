@@ -1032,8 +1032,12 @@ async fn dispatch_claimed_task(
         }
         PeerEndpoint::Local => {
             if let Some(adapter) = state.runtime_adapter(peer.harness_kind) {
-                let skip_idle_wait = peer.harness_kind == HarnessKind::Antigravity
-                    && peer.permissions.dispatch_preference != DispatchPreference::CliOnly;
+                let is_doomed_dispatch = !adapter.is_online(&peer).await
+                    || (peer.harness_kind == HarnessKind::DshDesktop
+                        && peer.permissions.dispatch_preference == DispatchPreference::CliOnly);
+                let skip_idle_wait = is_doomed_dispatch
+                    || (peer.harness_kind == HarnessKind::Antigravity
+                        && peer.permissions.dispatch_preference != DispatchPreference::CliOnly);
                 if !skip_idle_wait {
                     let idle_deadline = Instant::now() + Duration::from_secs(30);
                     loop {
@@ -2068,6 +2072,29 @@ pub async fn handle_goal_control(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| FlockError::InvalidRequest("retry requires task_id".to_string()))?;
+            if matches!(
+                existing.goal.status,
+                GoalStatus::Completed | GoalStatus::Cancelled
+            ) {
+                return Err(FlockError::InvalidRequest(format!(
+                    "goal '{goal_id}' is already {}",
+                    existing.goal.status
+                )));
+            }
+            let Some(target_task) = existing.tasks.iter().find(|t| t.id == task_id) else {
+                return Err(FlockError::NotFound(format!(
+                    "unknown task '{task_id}' in goal '{goal_id}'"
+                )));
+            };
+            if !matches!(
+                target_task.status,
+                GoalTaskStatus::Failed | GoalTaskStatus::NeedsReview
+            ) {
+                return Err(FlockError::InvalidRequest(format!(
+                    "task '{}' is '{}' and cannot be retried",
+                    target_task.key, target_task.status
+                )));
+            }
             let prev_dispatch = state
                 .active_goal_dispatches
                 .lock()

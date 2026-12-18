@@ -629,7 +629,8 @@ impl FlockStore {
                 worker_session_id = excluded.worker_session_id,
                 workspace_path = COALESCE(excluded.workspace_path, federation_inbound_tasks.workspace_path),
                 verify_cmd = COALESCE(excluded.verify_cmd, federation_inbound_tasks.verify_cmd),
-                awaiting_input = excluded.awaiting_input",
+                awaiting_input = excluded.awaiting_input,
+                created_at = excluded.created_at",
             params![
                 task.task_id,
                 task.origin_node_id,
