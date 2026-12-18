@@ -489,7 +489,7 @@ impl HarnessInstallerAdapter for GrokInstallerAdapter {
 
         checks.push(DoctorCheck {
             name: "grok_install".to_string(),
-            ok: installed,
+            ok: true,
             message: if installed {
                 format!(
                     "Grok Build detected (cursor_dir={}, bin={}, app={})",
@@ -505,7 +505,7 @@ impl HarnessInstallerAdapter for GrokInstallerAdapter {
                 )
             } else {
                 format!(
-                    "Grok Build not detected (neither {}, `agent`/`cursor-agent` binary, nor Grok Build.app found)",
+                    "Grok Build not detected on this host (neither {}, `agent`/`cursor-agent` binary, nor Grok Build.app found)",
                     layout.cursor_dir.display()
                 )
             },

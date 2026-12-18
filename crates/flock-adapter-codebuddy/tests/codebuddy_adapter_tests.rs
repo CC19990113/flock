@@ -520,11 +520,8 @@ fn installer_rollback_removes_newly_created_files_and_empty_dir() {
         .doctor(&sb.installer_paths)
         .unwrap();
     assert!(
-        checks
-            .iter()
-            .filter(|c| c.name != "codebuddy_cn_install")
-            .all(|c| c.ok),
-        "expected mcp/settings/stash doctor checks ok: {checks:?}"
+        checks.iter().all(|c| c.ok),
+        "expected all doctor checks ok when optional peer is not detected on host: {checks:?}"
     );
 
     CodeBuddyInstallerAdapter::cn()

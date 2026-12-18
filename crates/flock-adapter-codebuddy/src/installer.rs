@@ -701,12 +701,12 @@ impl HarnessInstallerAdapter for CodeBuddyInstallerAdapter {
                 cap_note
             )
         } else {
-            format!("{} not detected", self.variant.display_name())
+            format!("{} not detected on this host", self.variant.display_name())
         };
 
         checks.push(DoctorCheck {
             name: format!("{peer_id}_install"),
-            ok: installed,
+            ok: true,
             message: install_msg,
             target: Some(peer_id.to_string()),
         });
