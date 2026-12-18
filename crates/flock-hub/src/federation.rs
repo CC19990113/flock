@@ -426,11 +426,13 @@ impl FederationManager {
 
     pub fn lan_urls(&self) -> Vec<String> {
         let port = self.local_port();
-        let mut urls = Vec::new();
-        if let Some(ip) = detect_primary_lan_ip() {
-            urls.push(format!("http://{ip}:{port}"));
-        }
-        urls
+        detect_local_lan_ips()
+            .into_iter()
+            .map(|ip| match ip {
+                IpAddr::V4(v4) => format!("http://{v4}:{port}"),
+                IpAddr::V6(v6) => format!("http://[{v6}]:{port}"),
+            })
+            .collect()
     }
 
     pub fn notify_supervisor(&self) {
@@ -2896,16 +2898,75 @@ fn resolve_standalone_auth_token(state: &HubState, auth_ref: Option<&str>) -> Op
     Some(raw.to_string())
 }
 
-fn detect_primary_lan_ip() -> Option<IpAddr> {
-    let sock = StdUdpSocket::bind("0.0.0.0:0").ok()?;
-    // Connect on UDP doesn't emit traffic; it only queries the OS routing table for default NIC IP.
-    sock.connect("192.0.2.1:80").ok()?;
-    let ip = sock.local_addr().ok()?.ip();
-    if ip.is_loopback() || ip.is_unspecified() {
-        None
-    } else {
-        Some(ip)
+fn is_proxy_tun_or_benchmark_ip(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            // RFC 2544 benchmark range (198.18.0.0/15), commonly hijacked by Clash/Surge/mihomo TUN Fake-IP
+            oct[0] == 198 && (oct[1] == 18 || oct[1] == 19)
+        }
+        IpAddr::V6(_) => false,
     }
+}
+
+fn lan_ip_priority(ip: &IpAddr) -> u8 {
+    match ip {
+        IpAddr::V4(v4) => {
+            if v4.is_private() {
+                0 // RFC 1918 LAN (192.168.x.x, 10.x.x.x, 172.16-31.x.x)
+            } else if v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64 {
+                1 // CGNAT / Tailscale (100.64.0.0/10)
+            } else {
+                2
+            }
+        }
+        IpAddr::V6(v6) => {
+            if v6.is_unique_local() {
+                1
+            } else {
+                2
+            }
+        }
+    }
+}
+
+fn filter_and_sort_lan_ips(candidates: impl IntoIterator<Item = IpAddr>) -> Vec<IpAddr> {
+    let mut out: Vec<IpAddr> = Vec::new();
+    for ip in candidates {
+        let invalid = ip.is_loopback()
+            || ip.is_unspecified()
+            || ip.is_multicast()
+            || matches!(ip, IpAddr::V4(v4) if v4.is_link_local())
+            || is_proxy_tun_or_benchmark_ip(&ip);
+        if invalid || out.contains(&ip) {
+            continue;
+        }
+        out.push(ip);
+    }
+    out.sort_by_key(lan_ip_priority);
+    out
+}
+
+fn detect_local_lan_ips() -> Vec<IpAddr> {
+    // Probe RFC 1918 gateways first so proxy TUN default routes (e.g. 198.18.0.1) do not mask physical LAN IPs.
+    const PROBE_TARGETS: [&str; 6] = [
+        "192.168.1.1:80",
+        "192.168.0.1:80",
+        "10.0.0.1:80",
+        "172.16.0.1:80",
+        "100.64.0.1:80",
+        "192.0.2.1:80",
+    ];
+    let mut found = Vec::new();
+    for target in PROBE_TARGETS {
+        if let Ok(sock) = StdUdpSocket::bind("0.0.0.0:0")
+            && sock.connect(target).is_ok()
+            && let Ok(addr) = sock.local_addr()
+        {
+            found.push(addr.ip());
+        }
+    }
+    filter_and_sort_lan_ips(found)
 }
 
 pub async fn build_local_peer_descriptors(state: &HubState) -> Vec<RemotePeerDescriptor> {
@@ -5377,4 +5438,31 @@ pub async fn federation_work_record_route(
         .into());
     };
     Ok(Json(wr))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn lan_ip_filter_excludes_tun_fake_ip_and_prioritizes_rfc1918() {
+        let candidates = vec![
+            IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(198, 19, 1, 2)),
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(169, 254, 10, 2)),
+            IpAddr::V4(Ipv4Addr::new(100, 80, 1, 5)),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 13, 145)),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 13, 145)),
+        ];
+        let filtered = filter_and_sort_lan_ips(candidates);
+        assert_eq!(
+            filtered,
+            vec![
+                IpAddr::V4(Ipv4Addr::new(192, 168, 13, 145)),
+                IpAddr::V4(Ipv4Addr::new(100, 80, 1, 5)),
+            ]
+        );
+    }
 }
