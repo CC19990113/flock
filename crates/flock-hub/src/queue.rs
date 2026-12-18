@@ -507,6 +507,44 @@ fn is_session_owned_by_other_peer(
 }
 
 /// Drops or repairs a sender `from_session` when the peer accidentally passed another peer's session ID.
+fn infer_sender_session_from_deliveries(
+    state: &Arc<HubState>,
+    from_peer: &str,
+    room_id: &str,
+    recent_msgs: &[ChatMessage],
+    recent_deliveries: &[flock_core::DeliveryRecord],
+) -> Option<String> {
+    recent_deliveries
+        .iter()
+        .filter(|d| {
+            d.room_id == room_id
+                && d.target_peer == from_peer
+                && matches!(
+                    d.status,
+                    DeliveryStatus::Dispatched | DeliveryStatus::Delivered
+                )
+        })
+        .find_map(|d| {
+            let candidate = d
+                .target_session
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.starts_with("__new__:"))?;
+            if is_session_owned_by_other_peer(
+                state,
+                from_peer,
+                candidate,
+                room_id,
+                recent_msgs,
+                recent_deliveries,
+            ) {
+                None
+            } else {
+                Some(candidate.to_string())
+            }
+        })
+}
+
 fn sanitize_sender_session(
     state: &Arc<HubState>,
     from_peer: &str,
@@ -514,11 +552,22 @@ fn sanitize_sender_session(
     room_id: &str,
     recent_msgs: &[ChatMessage],
 ) -> Option<String> {
-    let sid = raw_from_session.map(str::trim).filter(|s| !s.is_empty())?;
-    if from_peer.eq_ignore_ascii_case("human") {
-        return Some(sid.to_string());
+    if from_peer.eq_ignore_ascii_case("human") || from_peer == "goal-system" {
+        return raw_from_session
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
     }
     let recent_deliveries = state.store.list_deliveries(None, 200).unwrap_or_default();
+    let Some(sid) = raw_from_session.map(str::trim).filter(|s| !s.is_empty()) else {
+        return infer_sender_session_from_deliveries(
+            state,
+            from_peer,
+            room_id,
+            recent_msgs,
+            &recent_deliveries,
+        );
+    };
     if !is_session_owned_by_other_peer(
         state,
         from_peer,
@@ -530,28 +579,13 @@ fn sanitize_sender_session(
         return Some(sid.to_string());
     }
 
-    let fallback = recent_deliveries
-        .iter()
-        .filter(|d| {
-            d.room_id == room_id
-                && d.target_peer == from_peer
-                && d.status == DeliveryStatus::Delivered
-        })
-        .find_map(|d| {
-            let candidate = d.target_session.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
-            if is_session_owned_by_other_peer(
-                state,
-                from_peer,
-                candidate,
-                room_id,
-                recent_msgs,
-                &recent_deliveries,
-            ) {
-                None
-            } else {
-                Some(candidate.to_string())
-            }
-        });
+    let fallback = infer_sender_session_from_deliveries(
+        state,
+        from_peer,
+        room_id,
+        recent_msgs,
+        &recent_deliveries,
+    );
     tracing::warn!(
         peer = %from_peer,
         room_id = %room_id,

@@ -2287,6 +2287,34 @@ impl FederationManager {
         if links.is_empty() {
             return;
         }
+        let effective_session = msg.from_session.clone().or_else(|| {
+            if msg.from_peer.eq_ignore_ascii_case("human") || msg.from_peer == "goal-system" {
+                return None;
+            }
+            state
+                .store
+                .list_deliveries(None, 200)
+                .unwrap_or_default()
+                .into_iter()
+                .find(|d| {
+                    d.room_id == msg.room_id
+                        && d.target_peer == msg.from_peer
+                        && matches!(
+                            d.status,
+                            flock_core::DeliveryStatus::Dispatched
+                                | flock_core::DeliveryStatus::Delivered
+                        )
+                        && d.target_session
+                            .as_deref()
+                            .map(str::trim)
+                            .is_some_and(|s| !s.is_empty() && !s.starts_with("__new__:"))
+                })
+                .and_then(|d| d.target_session)
+        });
+        let mut effective_msg = msg.clone();
+        if effective_msg.from_session.is_none() {
+            effective_msg.from_session = effective_session.clone();
+        }
         let mut pushed_targets: HashSet<String> = HashSet::new();
         for link in links {
             if !pushed_targets.insert(format!("{}:{}", link.remote_hub_id, link.remote_room_id)) {
@@ -2300,9 +2328,9 @@ impl FederationManager {
                 remote_room_id: msg.room_id.clone(),
                 remote_peer_id: msg.from_peer.clone(),
                 content: msg.content.clone(),
-                from_session: msg.from_session.clone(),
+                from_session: effective_session.clone(),
                 reply_to: msg.reply_to.clone(),
-                message: Some(msg.clone()),
+                message: Some(effective_msg.clone()),
             };
             let _ = self
                 .push_event_to_node(state, &link.remote_hub_id, None, None, event)

@@ -3050,3 +3050,202 @@ async fn federated_cli_needs_input_answer_preserves_inbound_task() {
     );
     win_srv.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn federated_reply_infers_missing_from_session_for_peer_reply_and_local_store() {
+    let node_mac = start_federated_node("mac-fsess", None).await;
+    let node_win = start_federated_node("win-fsess", None).await;
+    let http = reqwest::Client::new();
+
+    enable_federation(
+        &http,
+        &node_mac,
+        FederationListenMode::LoopbackOnly,
+        false,
+        Some(&node_mac.base_url),
+        vec![],
+        false,
+        false,
+    )
+    .await;
+    enable_federation(
+        &http,
+        &node_win,
+        FederationListenMode::LoopbackOnly,
+        false,
+        Some(&node_win.base_url),
+        vec![],
+        false,
+        false,
+    )
+    .await;
+
+    let tok_res: Value = http
+        .post(format!("{}/api/v1/federation/tokens", node_win.base_url))
+        .bearer_auth(&node_win.admin_token)
+        .json(&json!({ "label": "mac-fsess" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let win_token = tok_res["token"].as_str().unwrap().to_string();
+
+    let (_win_ws_tx, win_injected) = connect_mock_adapter_with_sessions(
+        &format!("ws://127.0.0.1:{}", node_win.addr.port()),
+        &node_win.peer_token,
+        "dsh",
+        vec![SessionRef {
+            peer_id: "dsh".into(),
+            session_id: "win-reply-sess-77".into(),
+            title: Some("Win Reply Session".into()),
+            workspace_path: Some("C:\\work\\reply".into()),
+            run_state: RunState::Idle,
+            updated_at: now_unix_secs(),
+            summary: None,
+        }],
+    )
+    .await;
+
+    http.post(format!("{}/api/v1/federation/hubs", node_mac.base_url))
+        .bearer_auth(&node_mac.admin_token)
+        .json(&json!({
+            "display_name": "WinFSess",
+            "url": node_win.base_url,
+            "auth_token": win_token,
+            "peer_prefix": "win",
+            "auto_sync_peers": true
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    let synced = wait_until(Duration::from_secs(5), || async {
+        let peers: Vec<Value> = http
+            .get(format!("{}/api/v1/peers", node_mac.base_url))
+            .bearer_auth(&node_mac.admin_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        peers.iter().any(|p| p["id"] == "win:dsh" && p["online"] == true)
+    })
+    .await;
+    assert!(synced);
+
+    // Send message from Mac to Win with an explicit session ID
+    let send_resp: SendMessageResponse = http
+        .post(format!("{}/api/v1/messages", node_mac.base_url))
+        .bearer_auth(&node_mac.peer_token)
+        .json(&SendMessageRequest {
+            from_peer: Some("human".into()),
+            from_session: None,
+            room_id: None,
+            room_title: Some("Infer CLI Session Test".into()),
+            targets: vec![TargetRoute {
+                peer_id: "win:dsh".into(),
+                session_strategy: SessionStrategy::Existing {
+                    session_id: "win-reply-sess-77".into(),
+                },
+            }],
+            content: "Please reply without from_session".into(),
+            reply_to: None,
+            attachments: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let win_got_prompt = wait_until(Duration::from_secs(5), || async {
+        !win_injected.lock().unwrap().is_empty()
+    })
+    .await;
+    assert!(win_got_prompt);
+    let win_room_id = win_injected.lock().unwrap()[0].1["room_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Wait briefly for Win delivery status to persist as Delivered/Dispatched
+    let delivery_persisted = wait_until(Duration::from_secs(3), || async {
+        node_win
+            .state
+            .store
+            .list_deliveries(None, 20)
+            .unwrap_or_default()
+            .iter()
+            .any(|d| {
+                d.room_id == win_room_id
+                    && d.target_peer == "dsh"
+                    && d.target_session.as_deref() == Some("win-reply-sess-77")
+            })
+    })
+    .await;
+    assert!(delivery_persisted);
+
+    // Win worker sends reply WITHOUT `from_session` (just like headless CLI `flock_send`)
+    let reply_resp: SendMessageResponse = http
+        .post(format!("{}/api/v1/messages", node_win.base_url))
+        .bearer_auth(&node_win.peer_token)
+        .json(&SendMessageRequest {
+            from_peer: Some("dsh".into()),
+            from_session: None,
+            room_id: Some(win_room_id.clone()),
+            room_title: None,
+            targets: vec![TargetRoute {
+                peer_id: "human".into(),
+                session_strategy: SessionStrategy::Auto,
+            }],
+            content: "Reply from CLI without explicit from_session".into(),
+            reply_to: None,
+            attachments: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // 1. Local stored message on Win must have inferred `from_session`
+    let win_msgs = node_win
+        .state
+        .store
+        .list_room_messages(&win_room_id, 20)
+        .unwrap();
+    let win_reply_msg = win_msgs
+        .iter()
+        .find(|m| m.id == reply_resp.message_id)
+        .expect("win stored reply message");
+    assert_eq!(
+        win_reply_msg.from_session.as_deref(),
+        Some("win-reply-sess-77"),
+        "Win local message must infer from_session from room deliveries"
+    );
+
+    // 2. Origin mirrored PeerReply on Mac must also carry `from_session`
+    let mac_got_session = wait_until(Duration::from_secs(5), || async {
+        node_mac
+            .state
+            .store
+            .list_room_messages(&send_resp.room_id, 20)
+            .unwrap()
+            .iter()
+            .any(|m| {
+                m.from_peer == "win:dsh"
+                    && m.content.contains("Reply from CLI without explicit from_session")
+                    && m.from_session.as_deref() == Some("win-reply-sess-77")
+            })
+    })
+    .await;
+    assert!(
+        mac_got_session,
+        "Mac mirrored PeerReply message must preserve inferred from_session"
+    );
+}
