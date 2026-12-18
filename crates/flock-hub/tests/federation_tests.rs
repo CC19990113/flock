@@ -3249,3 +3249,250 @@ async fn federated_reply_infers_missing_from_session_for_peer_reply_and_local_st
         "Mac mirrored PeerReply message must preserve inferred from_session"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn push_event_rpc_acks_when_outbound_disabled_and_remote_rpc_error_not_replayed() {
+    use axum::{
+        extract::{ws::WebSocketUpgrade, State},
+        http::StatusCode,
+        response::IntoResponse,
+        routing::{any, post},
+        Json, Router,
+    };
+    use flock_core::{FederationFrame, FederationPushEvent};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Part A: Outbound-only node (`federation.enabled = false`) receives ACKed `push_event` RPC
+    let node_public = start_federated_node("pub-ack", None).await;
+    let node_nat = start_federated_node("nat-ack", None).await;
+    let http = reqwest::Client::new();
+
+    enable_federation(
+        &http,
+        &node_public,
+        FederationListenMode::LoopbackOnly,
+        false,
+        Some(&node_public.base_url),
+        vec![],
+        false,
+        false,
+    )
+    .await;
+    // Note: `node_nat` deliberately keeps `enabled: false` (NAT outbound-only client).
+
+    let tok_res: Value = http
+        .post(format!("{}/api/v1/federation/tokens", node_public.base_url))
+        .bearer_auth(&node_public.admin_token)
+        .json(&json!({ "label": "nat-ack" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pub_token = tok_res["token"].as_str().unwrap().to_string();
+
+    http.post(format!("{}/api/v1/federation/hubs", node_nat.base_url))
+        .bearer_auth(&node_nat.admin_token)
+        .json(&json!({
+            "display_name": "PubAck",
+            "url": node_public.base_url,
+            "auth_token": pub_token,
+            "peer_prefix": "pub",
+            "auto_sync_peers": true
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    let nat_node_id = node_nat.state.federation.config_snapshot().await.node_id;
+    let synced = wait_until(Duration::from_secs(5), || async {
+        let peers: Vec<Value> = http
+            .get(format!("{}/api/v1/peers", node_nat.base_url))
+            .bearer_auth(&node_nat.admin_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        peers.iter().any(|p| p["id"] == "pub:claude")
+    })
+    .await;
+    assert!(synced);
+
+    let room = node_nat
+        .state
+        .store
+        .ensure_room(Some("room-nat-ack"), Some("NAT Push ACK"))
+        .unwrap();
+    node_public
+        .state
+        .federation
+        .push_event_to_node(
+            &node_public.state,
+            &nat_node_id,
+            None,
+            None,
+            FederationPushEvent::PeerReply {
+                origin_room_id: room.id.clone(),
+                remote_room_id: "remote-room-ack".into(),
+                remote_peer_id: "claude".into(),
+                content: "ACKed critical reply while inbound federation disabled".into(),
+                from_session: Some("pub-claude-1".into()),
+                reply_to: None,
+                message: None,
+            },
+        )
+        .await
+        .expect("push_event RPC should succeed and be ACKed even when inbound federation is disabled");
+
+    let msgs = node_nat
+        .state
+        .store
+        .list_room_messages(&room.id, 10)
+        .unwrap();
+    assert!(
+        msgs.iter()
+            .any(|m| m.content.contains("ACKed critical reply while inbound federation disabled")),
+        "expected PeerReply to be persisted on outbound-only NAT node"
+    );
+
+    // Part B: `rpc_to_hub` must NOT replay an explicit `WsRpcError::Remote` over HTTP fallback
+    let http_answer_hits = Arc::new(AtomicUsize::new(0));
+    let http_hits_clone = Arc::clone(&http_answer_hits);
+
+    async fn mock_ws_handler(ws: WebSocketUpgrade) -> impl IntoResponse {
+        ws.on_upgrade(|mut socket| async move {
+            use axum::extract::ws::Message as AxumWsMsg;
+            if let Some(Ok(AxumWsMsg::Text(txt))) = socket.recv().await
+                && let Ok(FederationFrame::Hello { node_id, .. }) = serde_json::from_str(&txt)
+            {
+                let ack = FederationFrame::Hello {
+                    node_id: format!("mock-remote-for-{node_id}"),
+                    display_name: "MockRemote".into(),
+                    os: "windows".into(),
+                    version: env!("CARGO_PKG_VERSION").into(),
+                    callback_url: None,
+                    local_peers: vec![],
+                };
+                let _ = socket
+                    .send(AxumWsMsg::Text(serde_json::to_string(&ack).unwrap().into()))
+                    .await;
+            }
+            while let Some(Ok(msg)) = socket.recv().await {
+                if let AxumWsMsg::Text(txt) = msg
+                    && let Ok(FederationFrame::RpcRequest { rpc_id, method, .. }) =
+                        serde_json::from_str(&txt)
+                {
+                    let resp = if method == "goal_answer" {
+                        FederationFrame::RpcResponse {
+                            rpc_id,
+                            ok: false,
+                            result: None,
+                            error: Some("not found: explicit remote 404".into()),
+                        }
+                    } else {
+                        FederationFrame::RpcResponse {
+                            rpc_id,
+                            ok: true,
+                            result: Some(json!({"ok": true})),
+                            error: None,
+                        }
+                    };
+                    let _ = socket
+                        .send(AxumWsMsg::Text(serde_json::to_string(&resp).unwrap().into()))
+                        .await;
+                }
+            }
+        })
+    }
+
+    async fn mock_http_answer(State(hits): State<Arc<AtomicUsize>>) -> impl IntoResponse {
+        hits.fetch_add(1, Ordering::SeqCst);
+        (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "should not fall back to HTTP" })))
+    }
+
+    let app = Router::new()
+        .route("/ws/federation", any(mock_ws_handler))
+        .route("/api/v1/federation/goals/answer", post(mock_http_answer))
+        .with_state(http_hits_clone);
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, app).await;
+    });
+
+    let add_mock: Value = http
+        .post(format!("{}/api/v1/federation/hubs", node_nat.base_url))
+        .bearer_auth(&node_nat.admin_token)
+        .json(&json!({
+            "display_name": "MockHub",
+            "url": format!("http://127.0.0.1:{}", mock_addr.port()),
+            "auth_token": "flk_fed_mocktoken",
+            "peer_prefix": "mock",
+            "auto_sync_peers": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mock_hub_id = add_mock["id"].as_str().unwrap().to_string();
+
+    let ws_ready = wait_until(Duration::from_secs(5), || async {
+        let st: Value = http
+            .get(format!("{}/api/v1/federation/status", node_nat.base_url))
+            .bearer_auth(&node_nat.admin_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        st["hubs"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|h| h["id"] == mock_hub_id && h["online"] == true))
+    })
+    .await;
+    assert!(ws_ready);
+
+    let remote_peer = flock_core::PeerProfile {
+        id: "mock:claude".into(),
+        display_name: "Mock Claude".into(),
+        aliases: vec![],
+        harness_kind: flock_core::HarnessKind::Remote,
+        capabilities: vec![],
+        description: String::new(),
+        endpoint: flock_core::PeerEndpoint::Remote {
+            url: format!("http://127.0.0.1:{}", mock_addr.port()),
+            auth_ref: None,
+            remote_hub_id: Some(mock_hub_id),
+            remote_peer_id: Some("claude".into()),
+            remote_harness_kind: Some(flock_core::HarnessKind::Claude),
+        },
+        permissions: Default::default(),
+    };
+    let err = node_nat
+        .state
+        .federation
+        .answer_remote_goal_task(
+            &node_nat.state,
+            &remote_peer,
+            "gtask-explicit-remote-err",
+            "hi",
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("explicit remote 404"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(
+        http_answer_hits.load(Ordering::SeqCst),
+        0,
+        "rpc_to_hub must NOT fall back to HTTP after explicit remote RPC failure"
+    );
+}

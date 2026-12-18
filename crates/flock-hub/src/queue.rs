@@ -367,10 +367,16 @@ async fn validate_and_enqueue_inner(
             direct_remote_hubs.insert(hid.clone());
         }
     }
-    state
-        .federation
-        .mirror_local_message_to_federation(state, &message, &direct_remote_hubs)
-        .await;
+    {
+        let fed_state = Arc::clone(state);
+        let fed_msg = message.clone();
+        tokio::spawn(async move {
+            fed_state
+                .federation
+                .mirror_local_message_to_federation(&fed_state, &fed_msg, &direct_remote_hubs)
+                .await;
+        });
+    }
 
     let mut deliveries = Vec::with_capacity(validated_targets.len());
     let mut has_queued = false;
@@ -1285,10 +1291,16 @@ pub(crate) async fn dispatch_runtime_adapter_with_timeout(
             state.store.insert_message(&reply_msg)?;
             state.broadcast_ui(WsUiEvent::MessageCreated(reply_msg.clone()));
             state.hub_inbox.notify_room(&reply_msg.room_id).await;
-            state
-                .federation
-                .mirror_local_message_to_federation(state, &reply_msg, &HashSet::new())
-                .await;
+            {
+                let fed_state = Arc::clone(state);
+                let fed_msg = reply_msg.clone();
+                tokio::spawn(async move {
+                    fed_state
+                        .federation
+                        .mirror_local_message_to_federation(&fed_state, &fed_msg, &HashSet::new())
+                        .await;
+                });
+            }
             if !first_msg.from_peer.eq_ignore_ascii_case("human")
                 && first_msg.from_peer != peer.id
                 && state.hub_inbox.has_peer_waiter(&first_msg.from_peer)

@@ -206,12 +206,12 @@ impl FederationLinkConn {
         (raw != UNKNOWN_LATENCY).then_some(raw)
     }
 
-    pub async fn send_rpc(
+    async fn send_rpc_classified(
         &self,
         method: &str,
         params: Value,
         timeout: Duration,
-    ) -> Result<Value> {
+    ) -> std::result::Result<Value, WsRpcError> {
         let rpc_id = Uuid::new_v4().to_string();
         let (tx, rx) = oneshot::channel();
         {
@@ -220,9 +220,9 @@ impl FederationLinkConn {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if self.disconnected.load(Ordering::Acquire) {
-                return Err(FlockError::Internal(format!(
+                return Err(WsRpcError::Transport(FlockError::Internal(format!(
                     "federation RPC {method} failed: link disconnected"
-                )));
+                ))));
             }
             pending.insert(rpc_id.clone(), tx);
         }
@@ -237,21 +237,35 @@ impl FederationLinkConn {
             params,
         };
         if self.tx.send(frame).await.is_err() {
-            return Err(FlockError::Internal(format!(
+            return Err(WsRpcError::Transport(FlockError::Internal(format!(
                 "federation RPC {method} failed: send channel closed"
-            )));
+            ))));
         }
 
         match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(res)) => res,
-            Ok(Err(_)) => Err(FlockError::Internal(format!(
+            Ok(Ok(Ok(val))) => Ok(val),
+            Ok(Ok(Err(remote_err))) => Err(WsRpcError::Remote(remote_err)),
+            Ok(Err(_)) => Err(WsRpcError::Transport(FlockError::Internal(format!(
                 "federation RPC {method} failed: response channel closed"
-            ))),
-            Err(_) => Err(FlockError::Internal(format!(
+            )))),
+            Err(_) => Err(WsRpcError::Transport(FlockError::Internal(format!(
                 "federation RPC {method} timed out after {}s",
                 timeout.as_secs()
-            ))),
+            )))),
         }
+    }
+
+    pub async fn send_rpc(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value> {
+        self.send_rpc_classified(method, params, timeout)
+            .await
+            .map_err(|e| match e {
+                WsRpcError::Transport(err) | WsRpcError::Remote(err) => err,
+            })
     }
 
     pub async fn send_event(&self, event: FederationPushEvent) -> Result<()> {
@@ -265,6 +279,11 @@ impl FederationLinkConn {
             .await
             .map_err(|_| FlockError::Internal("federation link send channel closed".to_string()))
     }
+}
+
+enum WsRpcError {
+    Transport(FlockError),
+    Remote(FlockError),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -982,10 +1001,15 @@ impl FederationManager {
                 hub.display_name
             )));
         }
-        if let Some(conn) = self.get_active_conn_for_hub(hub).await
-            && let Ok(val) = conn.send_rpc(method, payload.clone(), timeout).await
-        {
-            return Ok(val);
+        if let Some(conn) = self.get_active_conn_for_hub(hub).await {
+            match conn
+                .send_rpc_classified(method, payload.clone(), timeout)
+                .await
+            {
+                Ok(val) => return Ok(val),
+                Err(WsRpcError::Remote(err)) => return Err(err),
+                Err(WsRpcError::Transport(_)) => {}
+            }
         }
         self.http_post_hub(&state.http_client, hub, http_path, payload, timeout)
             .await
@@ -2009,7 +2033,7 @@ impl FederationManager {
                     "dispatch_message",
                     "/api/v1/federation/dispatch",
                     &serde_json::to_value(&req)?,
-                    Duration::from_secs(15),
+                    Duration::from_secs(30),
                 )
                 .await?;
 
@@ -2145,7 +2169,7 @@ impl FederationManager {
                 "goal_dispatch",
                 "/api/v1/federation/goals/dispatch",
                 &serde_json::to_value(&req)?,
-                Duration::from_secs(15),
+                Duration::from_secs(30),
             )
             .await?;
 
@@ -2218,7 +2242,7 @@ impl FederationManager {
             "goal_answer",
             "/api/v1/federation/goals/answer",
             &serde_json::to_value(&req)?,
-            Duration::from_secs(15),
+            Duration::from_secs(30),
         )
         .await?;
         Ok(())
@@ -2382,10 +2406,31 @@ impl FederationManager {
         callback_token: Option<&str>,
         event: FederationPushEvent,
     ) -> Result<()> {
-        if let Some(conn) = self.get_active_conn_for_node(node_or_hub_id, state).await
-            && conn.send_event(event.clone()).await.is_ok()
-        {
-            return Ok(());
+        let is_stream_delta = matches!(event, FederationPushEvent::StreamDelta { .. });
+        if let Some(conn) = self.get_active_conn_for_node(node_or_hub_id, state).await {
+            if is_stream_delta {
+                if conn.send_event(event.clone()).await.is_ok() {
+                    return Ok(());
+                }
+            } else {
+                let payload = serde_json::to_value(&event)?;
+                match conn
+                    .send_rpc_classified("push_event", payload, Duration::from_secs(12))
+                    .await
+                {
+                    Ok(_) => return Ok(()),
+                    Err(WsRpcError::Remote(err)) => {
+                        if err.to_string().contains("unsupported federation RPC method") {
+                            if conn.send_event(event.clone()).await.is_ok() {
+                                return Ok(());
+                            }
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                    Err(WsRpcError::Transport(_)) => {}
+                }
+            }
         }
         let hub_opt = state
             .store
@@ -2403,7 +2448,7 @@ impl FederationManager {
                     &hub,
                     "/api/v1/federation/push",
                     &payload,
-                    Duration::from_secs(8),
+                    Duration::from_secs(15),
                 )
                 .await
                 .is_ok()
@@ -2417,7 +2462,7 @@ impl FederationManager {
                 .http_client
                 .post(&endpoint)
                 .json(&event)
-                .timeout(Duration::from_secs(8));
+                .timeout(Duration::from_secs(15));
             if let Some(tok) = callback_token.map(str::trim).filter(|s| !s.is_empty()) {
                 req = req.bearer_auth(tok);
             }
@@ -4524,6 +4569,37 @@ async fn process_federation_frame(
             let outbound_hub_id_owned = outbound_hub_id.map(str::to_string);
             tokio::spawn(async move {
                 let caller_nid = conn_clone.remote_node_id.read().await.clone();
+                if method == "push_event" {
+                    let res: Result<Value> = match serde_json::from_value::<FederationPushEvent>(params) {
+                        Ok(event) => handle_federation_push_event(
+                            &st,
+                            outbound_hub_id_owned.as_deref(),
+                            caller_nid.as_deref(),
+                            event,
+                        )
+                        .await
+                        .map(|()| json!({ "ok": true })),
+                        Err(e) => Err(FlockError::InvalidRequest(format!(
+                            "invalid push_event params: {e}"
+                        ))),
+                    };
+                    let resp = match res {
+                        Ok(val) => FederationFrame::RpcResponse {
+                            rpc_id,
+                            ok: true,
+                            result: Some(val),
+                            error: None,
+                        },
+                        Err(e) => FederationFrame::RpcResponse {
+                            rpc_id,
+                            ok: false,
+                            result: None,
+                            error: Some(e.to_string()),
+                        },
+                    };
+                    let _ = conn_clone.tx.send(resp).await;
+                    return;
+                }
                 let allow_exec = if is_inbound_socket {
                     st.federation.is_enabled().await
                 } else if !st.federation.is_enabled().await {
