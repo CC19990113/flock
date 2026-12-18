@@ -192,7 +192,14 @@ export interface Messages {
     remoteHubIdLabel: string;
     remotePeerIdLabel: string;
     remoteUrlLabel: string;
+    remoteUrlPlaceholder: string;
+    remoteUrlRequired: string;
+    remotePeerIdPlaceholder: string;
     remoteAuthRefLabel: string;
+    remoteAuthRefPlaceholder: string;
+    remoteAuthRefKeepPlaceholder: string;
+    remoteAuthRefHint: string;
+    remoteAuthConfiguredValue: string;
   };
   harnesses: {
     headerTitle: string;
@@ -1088,7 +1095,14 @@ const EN_MESSAGES: Messages = {
     remoteHubIdLabel: "Remote Hub",
     remotePeerIdLabel: "Remote Peer",
     remoteUrlLabel: "Endpoint URL",
-    remoteAuthRefLabel: "Auth Token",
+    remoteUrlPlaceholder: "http://192.168.1.50:47200 or https://node.example.com",
+    remoteUrlRequired: "Remote endpoint URL is required.",
+    remotePeerIdPlaceholder: "Optional target peer ID (defaults to this peer ID)",
+    remoteAuthRefLabel: "Auth Token / Ref",
+    remoteAuthRefPlaceholder: "flk_fed_..., env:VAR_NAME, or file:/path/to/token",
+    remoteAuthRefKeepPlaceholder: "Saved token configured (leave blank to keep)",
+    remoteAuthRefHint: "Supports raw Bearer token, hub:<id>, env:VAR, or file:/path.",
+    remoteAuthConfiguredValue: "Configured (redacted)",
   },
   harnesses: {
     headerTitle: "Harness Detection & Zero-Interference Installer",
@@ -2161,7 +2175,14 @@ const ZH_MESSAGES: Messages = {
     remoteHubIdLabel: "所属远端节点",
     remotePeerIdLabel: "对端原始 Peer ID",
     remoteUrlLabel: "对端地址",
+    remoteUrlPlaceholder: "http://192.168.1.50:47200 或 https://node.example.com",
+    remoteUrlRequired: "请填写远程节点 Endpoint URL。",
+    remotePeerIdPlaceholder: "可选：对端 Peer ID（留空默认同当前 ID）",
     remoteAuthRefLabel: "鉴权凭证",
+    remoteAuthRefPlaceholder: "flk_fed_...、env:VAR_NAME 或 file:/path/to/token",
+    remoteAuthRefKeepPlaceholder: "已保存鉴权凭证（留空则保持不变）",
+    remoteAuthRefHint: "支持明文 Bearer token、hub:<id>、env:VAR 或 file:/path。",
+    remoteAuthConfiguredValue: "已配置（已脱敏）",
   },
   harnesses: {
     headerTitle: "Harness 检测与零侵入安装器",

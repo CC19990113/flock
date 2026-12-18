@@ -79,7 +79,6 @@ export const FederationView: React.FC<FederationViewProps> = ({
   const [allowAnyTunnelHost, setAllowAnyTunnelHost] = useState(false);
   const [allowRemoteVerifyCmd, setAllowRemoteVerifyCmd] = useState(false);
   const [savingConfig, setSavingConfig] = useState(false);
-  const [listenChangedNotice, setListenChangedNotice] = useState(false);
 
   // Inbound tokens state
   const [newTokenLabel, setNewTokenLabel] = useState("");
@@ -159,7 +158,6 @@ export const FederationView: React.FC<FederationViewProps> = ({
   const handleSaveConfig = async (e: React.FormEvent) => {
     e.preventDefault();
     setSavingConfig(true);
-    const prevListen = status?.config.listen_mode;
     try {
       const parsedHosts = allowedHosts
         .split(",")
@@ -177,9 +175,6 @@ export const FederationView: React.FC<FederationViewProps> = ({
         allow_any_tunnel_host: allowAnyTunnelHost,
         allow_remote_verify_cmd: allowRemoteVerifyCmd,
       });
-      if (prevListen && prevListen !== listenMode) {
-        setListenChangedNotice(true);
-      }
       await onRefresh();
       toast.success(t.federation.configSavedToast);
     } catch (err) {
@@ -394,7 +389,7 @@ export const FederationView: React.FC<FederationViewProps> = ({
     !!status?.bind_addr &&
     (status.bind_addr.startsWith("127.0.0.1:") || status.bind_addr.startsWith("[::1]:"));
   const needsRestartForListen =
-    listenChangedNotice ||
+    !status?.bind_error &&
     Boolean(cfg?.enabled && cfg.listen_mode === "lan_all_interfaces" && bindIsLoopback);
   const suggestedConnectUrl =
     cfg?.external_url ||

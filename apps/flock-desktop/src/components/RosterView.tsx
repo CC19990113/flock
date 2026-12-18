@@ -39,7 +39,7 @@ const DEFAULT_NEW_PEER: PeerProfile = {
   harness_kind: "remote",
   capabilities: ["chat"],
   description: "",
-  endpoint: { kind: "remote", url: "http://127.0.0.1:47200" },
+  endpoint: { kind: "remote", url: "" },
   permissions: {
     can_be_called: true,
     can_initiate: true,
@@ -326,6 +326,7 @@ export const RosterView: React.FC<RosterViewProps> = ({
     setSelectedId("");
     setDraft(structuredClone(DEFAULT_NEW_PEER));
     setNewAlias("");
+    setNewCap("");
     setAllowedCallers([]);
   };
 
@@ -431,11 +432,27 @@ export const RosterView: React.FC<RosterViewProps> = ({
         }
       }
 
+      if (draft.endpoint.kind === "remote" && !draft.endpoint.url.trim()) {
+        toast.error(t.roster.remoteUrlRequired);
+        setSaving(false);
+        return;
+      }
+
       const payload: PeerProfile = {
         ...draft,
         id: draft.id.trim(),
         display_name: draft.display_name.trim() || draft.id.trim(),
         aliases: normalizedAliases,
+        endpoint:
+          draft.endpoint.kind === "remote"
+            ? {
+                ...draft.endpoint,
+                url: draft.endpoint.url.trim(),
+                remote_peer_id:
+                  draft.endpoint.remote_peer_id?.trim() || undefined,
+                auth_ref: draft.endpoint.auth_ref?.trim() || undefined,
+              }
+            : draft.endpoint,
         permissions: {
           ...draft.permissions,
           allowed_callers: callers.length > 0 ? callers : null,
@@ -731,44 +748,49 @@ export const RosterView: React.FC<RosterViewProps> = ({
                 </div>
               </div>
 
-              {!isNew && draft.endpoint.kind === "remote" && (
-                <div
-                  style={{
-                    marginBottom: 14,
-                    padding: 10,
-                    borderRadius: 8,
-                    background: "var(--bg-subtle)",
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: 4,
-                    fontSize: "var(--text-xs)",
-                  }}
-                >
-                  <div style={{ fontWeight: 650, color: "var(--text-secondary)" }}>
-                    {t.roster.remoteEndpointTitle}
+              {!isNew &&
+                draft.endpoint.kind === "remote" &&
+                Boolean(draft.endpoint.remote_hub_id) && (
+                  <div
+                    style={{
+                      marginBottom: 14,
+                      padding: 10,
+                      borderRadius: 8,
+                      background: "var(--bg-subtle)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 4,
+                      fontSize: "var(--text-xs)",
+                    }}
+                  >
+                    <div style={{ fontWeight: 650, color: "var(--text-secondary)" }}>
+                      {t.roster.remoteEndpointTitle}
+                    </div>
+                    <div className="mono" style={{ display: "flex", flexWrap: "wrap", gap: 12 }}>
+                      {draft.endpoint.remote_hub_id && (
+                        <span>
+                          {t.roster.remoteHubIdLabel}: {draft.endpoint.remote_hub_id}
+                        </span>
+                      )}
+                      {draft.endpoint.remote_peer_id && (
+                        <span>
+                          {t.roster.remotePeerIdLabel}: {draft.endpoint.remote_peer_id}
+                        </span>
+                      )}
+                      <span>
+                        {t.roster.remoteUrlLabel}: {draft.endpoint.url}
+                      </span>
+                      {draft.endpoint.auth_ref && (
+                        <span>
+                          {t.roster.remoteAuthRefLabel}:{" "}
+                          {draft.endpoint.auth_ref === "***"
+                            ? t.roster.remoteAuthConfiguredValue
+                            : draft.endpoint.auth_ref}
+                        </span>
+                      )}
+                    </div>
                   </div>
-                  <div className="mono" style={{ display: "flex", flexWrap: "wrap", gap: 12 }}>
-                    {draft.endpoint.remote_hub_id && (
-                      <span>
-                        {t.roster.remoteHubIdLabel}: {draft.endpoint.remote_hub_id}
-                      </span>
-                    )}
-                    {draft.endpoint.remote_peer_id && (
-                      <span>
-                        {t.roster.remotePeerIdLabel}: {draft.endpoint.remote_peer_id}
-                      </span>
-                    )}
-                    <span>
-                      {t.roster.remoteUrlLabel}: {draft.endpoint.url}
-                    </span>
-                    {draft.endpoint.auth_ref && (
-                      <span>
-                        {t.roster.remoteAuthRefLabel}: {draft.endpoint.auth_ref}
-                      </span>
-                    )}
-                  </div>
-                </div>
-              )}
+                )}
 
               <div className="form-grid">
                 <label className="field">
@@ -808,13 +830,100 @@ export const RosterView: React.FC<RosterViewProps> = ({
                           harness_kind: kind,
                           endpoint:
                             kind === "remote"
-                              ? { kind: "remote", url: "http://127.0.0.1:47200" }
+                              ? draft.endpoint.kind === "remote"
+                                ? draft.endpoint
+                                : { kind: "remote", url: "" }
                               : { kind: "local" },
                         });
                       }}
                     />
                   </div>
                 )}
+
+                {draft.endpoint.kind === "remote" &&
+                  (isNew || !draft.endpoint.remote_hub_id) && (() => {
+                    const remoteEndpoint = draft.endpoint;
+                    const serverPeer = !isNew
+                      ? peers.find((p) => p.id === draft.id)
+                      : undefined;
+                    const hasSavedRemoteAuth =
+                      serverPeer?.endpoint.kind === "remote" &&
+                      serverPeer.endpoint.auth_ref === "***";
+                    const authInputValue =
+                      remoteEndpoint.auth_ref === "***"
+                        ? ""
+                        : (remoteEndpoint.auth_ref ?? "");
+                    return (
+                      <>
+                        <label className="field full">
+                          <span className="field-label">{t.roster.remoteUrlLabel}</span>
+                          <input
+                            className="input mono"
+                            required
+                            value={remoteEndpoint.url}
+                            placeholder={t.roster.remoteUrlPlaceholder}
+                            onChange={(e) =>
+                              setDraft({
+                                ...draft,
+                                endpoint: {
+                                  ...remoteEndpoint,
+                                  url: e.target.value,
+                                },
+                              })
+                            }
+                          />
+                        </label>
+
+                        <label className="field">
+                          <span className="field-label">{t.roster.remotePeerIdLabel}</span>
+                          <input
+                            className="input mono"
+                            value={remoteEndpoint.remote_peer_id ?? ""}
+                            placeholder={t.roster.remotePeerIdPlaceholder}
+                            onChange={(e) =>
+                              setDraft({
+                                ...draft,
+                                endpoint: {
+                                  ...remoteEndpoint,
+                                  remote_peer_id: e.target.value || undefined,
+                                },
+                              })
+                            }
+                          />
+                        </label>
+
+                        <label className="field">
+                          <span className="field-label">{t.roster.remoteAuthRefLabel}</span>
+                          <input
+                            type="password"
+                            autoComplete="new-password"
+                            className="input mono"
+                            value={authInputValue}
+                            placeholder={
+                              hasSavedRemoteAuth || remoteEndpoint.auth_ref === "***"
+                                ? t.roster.remoteAuthRefKeepPlaceholder
+                                : t.roster.remoteAuthRefPlaceholder
+                            }
+                            onChange={(e) => {
+                              const nextVal = e.target.value;
+                              setDraft({
+                                ...draft,
+                                endpoint: {
+                                  ...remoteEndpoint,
+                                  auth_ref: nextVal
+                                    ? nextVal
+                                    : hasSavedRemoteAuth
+                                      ? "***"
+                                      : undefined,
+                                },
+                              });
+                            }}
+                          />
+                          <span className="field-hint">{t.roster.remoteAuthRefHint}</span>
+                        </label>
+                      </>
+                    );
+                  })()}
 
                 <label className="field full">
                   <span className="field-label">{t.roster.descriptionLabel}</span>
@@ -994,45 +1103,6 @@ export const RosterView: React.FC<RosterViewProps> = ({
                   );
                 })}
               </div>
-
-              {!isNew && draft.endpoint.kind === "remote" && (
-                <div
-                  style={{
-                    marginBottom: 14,
-                    padding: 10,
-                    borderRadius: 8,
-                    background: "var(--bg-subtle)",
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: 4,
-                    fontSize: "var(--text-xs)",
-                  }}
-                >
-                  <div style={{ fontWeight: 650, color: "var(--text-secondary)" }}>
-                    {t.roster.remoteEndpointTitle}
-                  </div>
-                  <div className="mono" style={{ display: "flex", flexWrap: "wrap", gap: 12 }}>
-                    {draft.endpoint.remote_hub_id && (
-                      <span>
-                        {t.roster.remoteHubIdLabel}: {draft.endpoint.remote_hub_id}
-                      </span>
-                    )}
-                    {draft.endpoint.remote_peer_id && (
-                      <span>
-                        {t.roster.remotePeerIdLabel}: {draft.endpoint.remote_peer_id}
-                      </span>
-                    )}
-                    <span>
-                      {t.roster.remoteUrlLabel}: {draft.endpoint.url}
-                    </span>
-                    {draft.endpoint.auth_ref && (
-                      <span>
-                        {t.roster.remoteAuthRefLabel}: {draft.endpoint.auth_ref}
-                      </span>
-                    )}
-                  </div>
-                </div>
-              )}
 
               <div className="form-grid">
                 <label className="field">
