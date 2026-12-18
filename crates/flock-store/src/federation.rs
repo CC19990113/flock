@@ -487,6 +487,38 @@ impl FlockStore {
         .map_err(|e| FlockError::Storage(e.to_string()))
     }
 
+    pub fn find_room_links_by_remote_room(
+        &self,
+        remote_room_id: &str,
+    ) -> Result<Vec<FederationRoomLink>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT local_room_id, remote_hub_id, remote_room_id, remote_peer_id, local_peer_id, updated_at
+                 FROM federation_room_links
+                 WHERE remote_room_id = ?1
+                 ORDER BY updated_at DESC",
+            )
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![remote_room_id], |row| {
+                Ok(FederationRoomLink {
+                    local_room_id: row.get(0)?,
+                    remote_hub_id: row.get(1)?,
+                    remote_room_id: row.get(2)?,
+                    remote_peer_id: row.get(3)?,
+                    local_peer_id: row.get(4)?,
+                    updated_at: row.get(5)?,
+                })
+            })
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| FlockError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
     pub fn upsert_federation_goal_link(&self, link: &FederationGoalLink) -> Result<()> {
         let conn = self.lock_conn()?;
         conn.execute(
@@ -953,6 +985,13 @@ mod tests {
             })
             .unwrap();
         assert_eq!(store.find_room_links_by_local(&room.id).unwrap().len(), 1);
+        assert_eq!(
+            store
+                .find_room_links_by_remote_room("remote-room-1")
+                .unwrap()
+                .len(),
+            1
+        );
         assert!(store.delete_room(&room.id).unwrap());
         assert!(store.find_room_links_by_local(&room.id).unwrap().is_empty());
 

@@ -107,17 +107,51 @@ async fn validate_and_enqueue_inner(
         })
         .or_else(|| derive_room_title_from_content(&req.content));
 
-    let existed = req
+    let requested_room_id = req
         .room_id
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty());
+
+    let resolved_room_id = if let Some(rid) = requested_room_id {
+        if state.store.get_room(rid).ok().flatten().is_some() {
+            Some(rid.to_string())
+        } else if skip_mirror_hub_id.is_none() {
+            // If a local peer (or caller) passed a remote origin room_id instead of the local
+            // mapped room ID, remap it to the existing non-archived local room for that link.
+            let links = state
+                .store
+                .find_room_links_by_remote_room(rid)
+                .unwrap_or_default();
+            let mut candidates: Vec<(bool, String)> = Vec::new();
+            for link in links {
+                if let Ok(Some(mapped_room)) = state.store.get_room(&link.local_room_id)
+                    && !mapped_room.archived
+                {
+                    candidates.push((link.local_peer_id == from_peer, mapped_room.id));
+                }
+            }
+            candidates
+                .iter()
+                .find(|(peer_matches, _)| *peer_matches)
+                .or_else(|| candidates.first())
+                .map(|(_, local_id)| local_id.clone())
+                .or_else(|| Some(rid.to_string()))
+        } else {
+            Some(rid.to_string())
+        }
+    } else {
+        None
+    };
+
+    let existed = resolved_room_id
+        .as_deref()
         .and_then(|id| state.store.get_room(id).ok().flatten())
         .is_some();
 
     let mut room = state
         .store
-        .ensure_room(req.room_id.as_deref(), initial_title.as_deref())?;
+        .ensure_room(resolved_room_id.as_deref(), initial_title.as_deref())?;
 
     if room.archived {
         return Err(FlockError::InvalidRequest(format!(
@@ -1082,18 +1116,25 @@ async fn dispatch_batch(
         return;
     }
 
-    let prompt_text = format_batched_prompt(&messages);
     let first_msg = &messages[0];
     let first_delivery = &batch[0];
 
     let result: Result<Option<String>> = match &peer.endpoint {
         PeerEndpoint::Remote { .. } => {
+            let remote_content = format_remote_dispatch_content(&messages);
             state
                 .federation
-                .dispatch_message_to_remote(&state, &peer, first_msg, first_delivery, &prompt_text)
+                .dispatch_message_to_remote(
+                    &state,
+                    &peer,
+                    first_msg,
+                    first_delivery,
+                    &remote_content,
+                )
                 .await
         }
         PeerEndpoint::Local => {
+            let prompt_text = format_batched_prompt(&messages);
             if let Some(adapter) = state.runtime_adapter(peer.harness_kind) {
                 dispatch_runtime_adapter(
                     &state,
@@ -1447,6 +1488,24 @@ fn extract_session_id(val: &Value) -> Option<String> {
         .or_else(|| val.pointer("/session/session_id"))
         .and_then(|v| v.as_str())
         .map(str::to_string)
+}
+
+fn format_remote_dispatch_content(messages: &[ChatMessage]) -> String {
+    let mut parts = Vec::with_capacity(messages.len());
+    for m in messages {
+        let mut part = m.content.clone();
+        if !m.attachments.is_empty() {
+            part.push_str("\n\nAttachments:");
+            for att in &m.attachments {
+                part.push_str(&format!("\n- {}", att.name));
+                if let Some(ref uri) = att.uri {
+                    part.push_str(&format!(" ({uri})"));
+                }
+            }
+        }
+        parts.push(part);
+    }
+    parts.join("\n\n")
 }
 
 pub fn format_batched_prompt(messages: &[ChatMessage]) -> String {
