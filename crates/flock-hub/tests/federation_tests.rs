@@ -7065,7 +7065,10 @@ async fn inbound_dispatch_aborts_prior_turn_before_upsert_and_guards_stale_repor
     flock_hub::federation::handle_federation_rpc(
         &state,
         true,
-        Some("origin-1"),
+        flock_hub::federation::FederationCallerContext {
+            token_id: None,
+            verified_node_id: Some("origin-1"),
+        },
         "goal_dispatch",
         serde_json::to_value(&req1).unwrap(),
     )
@@ -7090,7 +7093,10 @@ async fn inbound_dispatch_aborts_prior_turn_before_upsert_and_guards_stale_repor
     flock_hub::federation::handle_federation_rpc(
         &state,
         true,
-        Some("origin-1"),
+        flock_hub::federation::FederationCallerContext {
+            token_id: None,
+            verified_node_id: Some("origin-1"),
+        },
         "goal_dispatch",
         serde_json::to_value(&req2).unwrap(),
     )
@@ -7549,7 +7555,10 @@ async fn inbound_dsh_cli_only_skips_30s_idle_wait() {
     flock_hub::federation::handle_federation_rpc(
         &state,
         true,
-        Some("origin-1"),
+        flock_hub::federation::FederationCallerContext {
+            token_id: None,
+            verified_node_id: Some("origin-1"),
+        },
         "goal_dispatch",
         serde_json::to_value(&req).unwrap(),
     )
@@ -8331,6 +8340,7 @@ async fn ws_half_open_timeout_triggers_reconnect_and_protects_writes() {
                 connected_url: Some(win_url),
                 transport_kind: tokio::sync::RwLock::new(Some("ws".to_string())),
                 remote_node_id: tokio::sync::RwLock::new(None),
+                verified_node_id: None,
                 last_ping_sent_ms: std::sync::atomic::AtomicI64::new(0),
                 last_inbound_ms: std::sync::atomic::AtomicI64::new(
                     flock_core::now_unix_ms() - 20_000,

@@ -468,6 +468,10 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             post(federation::federation_sessiongraph_route),
         )
         .route(
+            "/api/v1/federation/rooms/{room_id}/messages",
+            get(federation::federation_room_messages_route),
+        )
+        .route(
             "/api/v1/federation/work-record",
             get(federation::federation_work_record_route),
         )

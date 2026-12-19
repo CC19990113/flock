@@ -21,7 +21,7 @@ use flock_core::{
     FederationGoalCancelRequest, FederationGoalDispatchRequest, FederationInboundTask,
     FederationInboundToken, FederationListenMode, FederationListSessionsRequest,
     FederationNodeInfo, FederationPairRequest, FederationPushEvent, FederationRoomLink,
-    FederationStatusResponse, FederationTestResult, FlockError, GoalTaskReportRequest,
+    FederationRoomMessagesResponse, FederationStatusResponse, FederationTestResult, FlockError, GoalTaskReportRequest,
     GoalTaskStatus, HarnessKind, InboundMode, IrohModuleActionResponse, IrohRelayMode,
     MessageWorkRecordResponse,
     PairInitiateRequest, PairRequestAck, PairRequestPayload, PairRequestStatus,
@@ -163,7 +163,10 @@ pub struct FederationLinkConn {
     pub close_notify: Arc<Notify>,
     pub connected_url: Option<String>,
     pub transport_kind: RwLock<Option<String>>,
+    /// Transport-level remote node id used for routing only. May be overwritten by `Hello`.
     pub remote_node_id: RwLock<Option<String>>,
+    /// Immutable, transport/credential-verified remote node id. Never set from `Hello`.
+    pub verified_node_id: Option<String>,
     pub last_ping_sent_ms: AtomicI64,
     pub last_inbound_ms: AtomicI64,
     pub latency_ms: AtomicU64,
@@ -173,6 +176,7 @@ impl FederationLinkConn {
     pub(crate) fn new(
         connected_url: Option<String>,
         token_id: Option<String>,
+        verified_node_id: Option<String>,
     ) -> (Self, mpsc::Receiver<FederationFrame>) {
         let (tx, rx) = mpsc::channel(256);
         (
@@ -186,6 +190,7 @@ impl FederationLinkConn {
                 connected_url,
                 transport_kind: RwLock::new(None),
                 remote_node_id: RwLock::new(None),
+                verified_node_id,
                 last_ping_sent_ms: AtomicI64::new(0),
                 last_inbound_ms: AtomicI64::new(now_unix_ms()),
                 latency_ms: AtomicU64::new(UNKNOWN_LATENCY),
@@ -1227,6 +1232,8 @@ impl FederationManager {
             iroh_module_downloading: iroh_snap.module_downloading,
             iroh_module_download_progress: iroh_snap.module_download_progress,
             iroh_module_download_error: iroh_snap.module_download_error,
+            iroh_module_update_available: false,
+            iroh_module_latest_version: None,
         })
     }
 
@@ -2755,12 +2762,20 @@ impl FederationManager {
                 .await?;
 
             if let Some(remote_room_id) = val.get("remote_room_id").and_then(Value::as_str) {
+                let runtime_node_id = self
+                    .hub_runtime
+                    .read()
+                    .await
+                    .get(&hub.id)
+                    .and_then(|r| r.remote_node_id.clone());
                 let _ = state.store.upsert_federation_room_link(&FederationRoomLink {
                     local_room_id: first_msg.room_id.clone(),
                     remote_hub_id: hub.id.clone(),
                     remote_room_id: remote_room_id.to_string(),
                     remote_peer_id: target_rpid,
                     local_peer_id: peer.id.clone(),
+                    origin_token_id: None,
+                    verified_node_id: hub.remote_node_id.clone().or(runtime_node_id),
                     updated_at: now_unix_ms(),
                 });
             }
@@ -2909,12 +2924,20 @@ impl FederationManager {
             })?;
 
         if !remote_room_id.is_empty() {
+            let runtime_node_id = self
+                .hub_runtime
+                .read()
+                .await
+                .get(&hub.id)
+                .and_then(|r| r.remote_node_id.clone());
             let _ = state.store.upsert_federation_room_link(&FederationRoomLink {
                 local_room_id: goal_room_id.to_string(),
-                remote_hub_id: hub.id,
+                remote_hub_id: hub.id.clone(),
                 remote_room_id,
                 remote_peer_id: target_rpid,
                 local_peer_id: peer.id.clone(),
+                origin_token_id: None,
+                verified_node_id: hub.remote_node_id.clone().or(runtime_node_id),
                 updated_at: now_unix_ms(),
             });
         }
@@ -4033,10 +4056,94 @@ async fn poll_outbound_pairing(
 // Inbound RPC / Push Handlers (Remote Hub -> Local Hub)
 // ============================================================================
 
+/// Verified identity of an inbound federation caller, used for room-link ownership checks.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FederationCallerContext<'a> {
+    pub token_id: Option<&'a str>,
+    pub verified_node_id: Option<&'a str>,
+}
+
+/// Returns whether `link` belongs to `caller`.
+///
+/// A verified node id takes precedence over the token id so that token rotation keeps
+/// existing rooms reachable. Legacy rows (no ownership columns) are matched by hub id.
+fn link_matches_caller(
+    store: &flock_store::FlockStore,
+    link: &FederationRoomLink,
+    caller: FederationCallerContext<'_>,
+) -> bool {
+    if let Some(cn) = caller
+        .verified_node_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if link.verified_node_id.as_deref() == Some(cn) {
+            return true;
+        }
+        return link.verified_node_id.is_none()
+            && link.origin_token_id.is_none()
+            && (link.remote_hub_id == cn
+                || store
+                    .get_remote_hub_by_node_id(cn)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|h| h.id == link.remote_hub_id));
+    }
+    if let Some(ct) = caller.token_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return link.origin_token_id.as_deref() == Some(ct);
+    }
+    false
+}
+
+const ROOM_NOT_ACCESSIBLE_MSG: &str = "room is not accessible to this federation caller";
+
+/// True when `room_id` exists locally and is linked to the given caller.
+fn caller_owns_room(
+    state: &HubState,
+    room_id: &str,
+    caller: FederationCallerContext<'_>,
+) -> Result<bool> {
+    let linked = state
+        .store
+        .find_room_links_by_local(room_id)?
+        .iter()
+        .any(|l| link_matches_caller(&state.store, l, caller));
+    Ok(linked && state.store.get_room(room_id)?.is_some())
+}
+
+/// Finds an existing local room mapped from `(hub_key | origin_node_id, origin_room_id)`
+/// that is owned by `caller`.
+fn find_caller_room_by_remote(
+    state: &HubState,
+    hub_key: &str,
+    origin_node_id: &str,
+    origin_room_id: &str,
+    caller: FederationCallerContext<'_>,
+) -> Option<String> {
+    let mut keys = vec![hub_key];
+    if origin_node_id != hub_key {
+        keys.push(origin_node_id);
+    }
+    for key in keys {
+        let links = state
+            .store
+            .find_room_links_by_remote(key, origin_room_id)
+            .unwrap_or_default();
+        for l in links {
+            if link_matches_caller(&state.store, &l, caller)
+                && state.store.get_room(&l.local_room_id).ok().flatten().is_some()
+            {
+                return Some(l.local_room_id);
+            }
+        }
+    }
+    None
+}
+
 pub async fn handle_federation_rpc(
     state: &Arc<HubState>,
     allow_exec: bool,
-    caller_node_id: Option<&str>,
+    caller: FederationCallerContext<'_>,
     method: &str,
     params: Value,
 ) -> Result<Value> {
@@ -4139,12 +4246,12 @@ pub async fn handle_federation_rpc(
         "dispatch_message" => {
             let req: FederationDispatchRequest = serde_json::from_value(params)
                 .map_err(|e| FlockError::InvalidRequest(format!("invalid dispatch params: {e}")))?;
-            handle_inbound_dispatch(state, caller_node_id, req).await
+            handle_inbound_dispatch(state, caller, req).await
         }
         "goal_dispatch" => {
             let req: FederationGoalDispatchRequest = serde_json::from_value(params)
                 .map_err(|e| FlockError::InvalidRequest(format!("invalid goal_dispatch params: {e}")))?;
-            handle_inbound_goal_dispatch(state, caller_node_id, req).await
+            handle_inbound_goal_dispatch(state, caller, req).await
         }
         "goal_answer" => {
             let req: FederationGoalAnswerRequest = serde_json::from_value(params)
@@ -4181,10 +4288,11 @@ async fn resolve_sender_display_for_remote_origin(
 
 async fn handle_inbound_dispatch(
     state: &Arc<HubState>,
-    caller_node_id: Option<&str>,
+    caller: FederationCallerContext<'_>,
     req: FederationDispatchRequest,
 ) -> Result<Value> {
-    let origin_node_id = caller_node_id
+    let origin_node_id = caller
+        .verified_node_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(req.origin_node_id.trim())
@@ -4217,30 +4325,22 @@ async fn handle_inbound_dispatch(
         .map(|h| h.id)
         .unwrap_or_else(|| origin_node_id.clone());
 
-    // Reuse existing mapped room for this remote room if available
-    let existing_room_id = req
+    // Reuse an existing mapped room only when this caller owns it. An explicit
+    // `target_room_id` must be owned too; the error is identical whether or not the
+    // room exists so room ids cannot be enumerated.
+    let explicit_target = req
         .target_room_id
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| {
-            state
-                .store
-                .find_room_link_by_remote(&hub_key, &req.origin_room_id)
-                .ok()
-                .flatten()
-                .map(|l| l.local_room_id)
-        })
-        .or_else(|| {
-            state
-                .store
-                .find_room_link_by_remote(&origin_node_id, &req.origin_room_id)
-                .ok()
-                .flatten()
-                .map(|l| l.local_room_id)
-        })
-        .filter(|rid| state.store.get_room(rid).ok().flatten().is_some());
+        .filter(|s| !s.is_empty());
+    let existing_room_id = if let Some(tid) = explicit_target {
+        if !caller_owns_room(state, tid, caller)? {
+            return Err(FlockError::PermissionDenied(ROOM_NOT_ACCESSIBLE_MSG.into()));
+        }
+        Some(tid.to_string())
+    } else {
+        find_caller_room_by_remote(state, &hub_key, &origin_node_id, &req.origin_room_id, caller)
+    };
 
     let title_hint = req
         .origin_room_title
@@ -4263,6 +4363,8 @@ async fn handle_inbound_dispatch(
         remote_room_id: req.origin_room_id.clone(),
         remote_peer_id: req.origin_peer_id.clone(),
         local_peer_id: target_peer.id.clone(),
+        origin_token_id: caller.token_id.map(str::to_string),
+        verified_node_id: caller.verified_node_id.map(str::to_string),
         updated_at: now_unix_ms(),
     });
 
@@ -4302,10 +4404,11 @@ async fn handle_inbound_dispatch(
 
 async fn handle_inbound_goal_dispatch(
     state: &Arc<HubState>,
-    caller_node_id: Option<&str>,
+    caller: FederationCallerContext<'_>,
     req: FederationGoalDispatchRequest,
 ) -> Result<Value> {
-    let origin_node_id = caller_node_id
+    let origin_node_id = caller
+        .verified_node_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(req.origin_node_id.trim())
@@ -4366,13 +4469,8 @@ async fn handle_inbound_goal_dispatch(
         .map(|h| h.id)
         .unwrap_or_else(|| origin_node_id.clone());
 
-    let existing_room_id = state
-        .store
-        .find_room_link_by_remote(&hub_key, &req.origin_room_id)
-        .ok()
-        .flatten()
-        .map(|l| l.local_room_id)
-        .filter(|rid| state.store.get_room(rid).ok().flatten().is_some());
+    let existing_room_id =
+        find_caller_room_by_remote(state, &hub_key, &origin_node_id, &req.origin_room_id, caller);
 
     let room_title = format!("[Remote Goal] {}", req.task_title);
     let room = state
@@ -4388,6 +4486,8 @@ async fn handle_inbound_goal_dispatch(
         remote_room_id: req.origin_room_id.clone(),
         remote_peer_id: goal::GOAL_SYSTEM_PEER.to_string(),
         local_peer_id: peer.id.clone(),
+        origin_token_id: caller.token_id.map(str::to_string),
+        verified_node_id: caller.verified_node_id.map(str::to_string),
         updated_at: now_unix_ms(),
     });
 
@@ -5452,6 +5552,8 @@ pub async fn handle_federation_push_event(
                     remote_room_id,
                     remote_peer_id,
                     local_peer_id: mapped_from_peer,
+                    origin_token_id: None,
+                    verified_node_id: hub.remote_node_id.clone(),
                     updated_at: now_unix_ms(),
                 });
             }
@@ -5576,7 +5678,11 @@ async fn handle_inbound_federation_ws(
     state: Arc<HubState>,
     caller: crate::auth::FederationCallerIdentity,
 ) {
-    let (conn_raw, rx) = FederationLinkConn::new(None, Some(caller.token_id.clone()));
+    let (conn_raw, rx) = FederationLinkConn::new(
+        None,
+        Some(caller.token_id.clone()),
+        caller.remote_node_id.clone(),
+    );
     let conn = Arc::new(conn_raw);
     if let Some(ref nid) = caller.remote_node_id {
         *conn.remote_node_id.write().await = Some(nid.clone());
@@ -5815,10 +5921,23 @@ pub(crate) async fn process_federation_frame(
                 } else {
                     false
                 };
+                // Inbound sockets: only the credential-verified node id (never the one a
+                // `Hello` frame claimed). Outbound sockets: the node id validated above.
+                let rpc_ctx = if is_inbound_socket {
+                    FederationCallerContext {
+                        token_id: conn_clone.token_id.as_deref(),
+                        verified_node_id: conn_clone.verified_node_id.as_deref(),
+                    }
+                } else {
+                    FederationCallerContext {
+                        token_id: None,
+                        verified_node_id: if allow_exec { caller_nid.as_deref() } else { None },
+                    }
+                };
                 let res = handle_federation_rpc(
                     &st,
                     allow_exec,
-                    caller_nid.as_deref(),
+                    rpc_ctx,
                     &method,
                     params,
                 )
@@ -5994,7 +6113,11 @@ async fn run_outbound_hub_worker(state: Arc<HubState>, hub_id: String) {
 
         if let Some((conn_url, transport)) = connected {
             backoff_secs = 2;
-            let (conn_raw, rx) = FederationLinkConn::new(Some(conn_url.clone()), None);
+            let (conn_raw, rx) = FederationLinkConn::new(
+                Some(conn_url.clone()),
+                None,
+                hub.remote_node_id.clone(),
+            );
             let conn = Arc::new(conn_raw);
             {
                 let old = state
@@ -6581,8 +6704,16 @@ pub async fn poll_pair_status_route(
 
 // --- Protocol Endpoints (Authenticated via AuthRole::Federation or Admin) ---
 
-fn federation_caller_node(req_ext: Option<&crate::auth::FederationCallerIdentity>) -> Option<&str> {
-    req_ext.and_then(|i| i.remote_node_id.as_deref())
+fn federation_caller_ctx(
+    req_ext: Option<&crate::auth::FederationCallerIdentity>,
+) -> FederationCallerContext<'_> {
+    match req_ext {
+        Some(i) => FederationCallerContext {
+            token_id: Some(i.token_id.as_str()),
+            verified_node_id: i.remote_node_id.as_deref(),
+        },
+        None => FederationCallerContext::default(),
+    }
 }
 
 pub async fn federation_info_route(
@@ -6603,11 +6734,11 @@ pub async fn federation_sessions_route(
     fed_id: Option<Extension<crate::auth::FederationCallerIdentity>>,
     Json(req): Json<FederationListSessionsRequest>,
 ) -> ApiResult<Value> {
-    let caller_nid = fed_id.as_ref().and_then(|e| e.remote_node_id.as_deref());
+    let caller_ctx = federation_caller_ctx(fed_id.as_ref().map(|e| &e.0));
     let val = handle_federation_rpc(
         &state,
         state.federation.is_enabled().await,
-        caller_nid,
+        caller_ctx,
         "list_sessions",
         serde_json::to_value(req).map_err(FlockError::from)?,
     )
@@ -6620,11 +6751,11 @@ pub async fn federation_sessiongraph_route(
     fed_id: Option<Extension<crate::auth::FederationCallerIdentity>>,
     Json(req): Json<SessionGraphQuery>,
 ) -> ApiResult<Value> {
-    let caller_nid = fed_id.as_ref().and_then(|e| e.remote_node_id.as_deref());
+    let caller_ctx = federation_caller_ctx(fed_id.as_ref().map(|e| &e.0));
     let val = handle_federation_rpc(
         &state,
         state.federation.is_enabled().await,
-        caller_nid,
+        caller_ctx,
         "sessiongraph_query",
         serde_json::to_value(req).map_err(FlockError::from)?,
     )
@@ -6637,11 +6768,11 @@ pub async fn federation_dispatch_route(
     fed_id: Option<Extension<crate::auth::FederationCallerIdentity>>,
     Json(req): Json<FederationDispatchRequest>,
 ) -> ApiResult<Value> {
-    let caller_nid = federation_caller_node(fed_id.as_ref().map(|e| &e.0));
+    let caller_ctx = federation_caller_ctx(fed_id.as_ref().map(|e| &e.0));
     let val = handle_federation_rpc(
         &state,
         state.federation.is_enabled().await,
-        caller_nid,
+        caller_ctx,
         "dispatch_message",
         serde_json::to_value(req).map_err(FlockError::from)?,
     )
@@ -6654,7 +6785,7 @@ pub async fn federation_push_route(
     fed_id: Option<Extension<crate::auth::FederationCallerIdentity>>,
     Json(event): Json<FederationPushEvent>,
 ) -> ApiResult<Value> {
-    let caller_nid = federation_caller_node(fed_id.as_ref().map(|e| &e.0));
+    let caller_nid = federation_caller_ctx(fed_id.as_ref().map(|e| &e.0)).verified_node_id;
     handle_federation_push_event(&state, None, caller_nid, event).await?;
     Ok(Json(json!({ "ok": true })))
 }
@@ -6664,11 +6795,11 @@ pub async fn federation_goal_dispatch_route(
     fed_id: Option<Extension<crate::auth::FederationCallerIdentity>>,
     Json(req): Json<FederationGoalDispatchRequest>,
 ) -> ApiResult<Value> {
-    let caller_nid = federation_caller_node(fed_id.as_ref().map(|e| &e.0));
+    let caller_ctx = federation_caller_ctx(fed_id.as_ref().map(|e| &e.0));
     let val = handle_federation_rpc(
         &state,
         state.federation.is_enabled().await,
-        caller_nid,
+        caller_ctx,
         "goal_dispatch",
         serde_json::to_value(req).map_err(FlockError::from)?,
     )
@@ -6681,11 +6812,11 @@ pub async fn federation_goal_answer_route(
     fed_id: Option<Extension<crate::auth::FederationCallerIdentity>>,
     Json(req): Json<FederationGoalAnswerRequest>,
 ) -> ApiResult<Value> {
-    let caller_nid = federation_caller_node(fed_id.as_ref().map(|e| &e.0));
+    let caller_ctx = federation_caller_ctx(fed_id.as_ref().map(|e| &e.0));
     let val = handle_federation_rpc(
         &state,
         state.federation.is_enabled().await,
-        caller_nid,
+        caller_ctx,
         "goal_answer",
         serde_json::to_value(req).map_err(FlockError::from)?,
     )
@@ -6698,16 +6829,89 @@ pub async fn federation_goal_cancel_route(
     fed_id: Option<Extension<crate::auth::FederationCallerIdentity>>,
     Json(req): Json<FederationGoalCancelRequest>,
 ) -> ApiResult<Value> {
-    let caller_nid = federation_caller_node(fed_id.as_ref().map(|e| &e.0));
+    let caller_ctx = federation_caller_ctx(fed_id.as_ref().map(|e| &e.0));
     let val = handle_federation_rpc(
         &state,
         state.federation.is_enabled().await,
-        caller_nid,
+        caller_ctx,
         "goal_cancel",
         serde_json::to_value(req).map_err(FlockError::from)?,
     )
     .await?;
     Ok(Json(val))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FederationRoomMessagesQuery {
+    #[serde(default)]
+    pub after_message_id: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub wait_ms: Option<u64>,
+}
+
+/// `GET /api/v1/federation/rooms/{room_id}/messages` — read-only (long-)poll of a room the
+/// calling federation token/node owns via a room link.
+pub async fn federation_room_messages_route(
+    State(state): State<Arc<HubState>>,
+    fed_id: Option<Extension<crate::auth::FederationCallerIdentity>>,
+    Path(room_id): Path<String>,
+    Query(q): Query<FederationRoomMessagesQuery>,
+) -> ApiResult<FederationRoomMessagesResponse> {
+    let denied = || FlockError::PermissionDenied(ROOM_NOT_ACCESSIBLE_MSG.into());
+    if !state.federation.is_enabled().await {
+        return Err(denied().into());
+    }
+    let Some(Extension(identity)) = fed_id else {
+        return Err(denied().into());
+    };
+    let caller = FederationCallerContext {
+        token_id: Some(identity.token_id.as_str()),
+        verified_node_id: identity.remote_node_id.as_deref(),
+    };
+    if !caller_owns_room(&state, &room_id, caller)? {
+        return Err(denied().into());
+    }
+    let room = state.store.get_room(&room_id)?.ok_or_else(denied)?;
+
+    let after = q
+        .after_message_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let limit = q.limit.unwrap_or(50).clamp(1, 200);
+    let wait_ms = q.wait_ms.unwrap_or(0).min(30_000);
+
+    let (messages, has_more) = if wait_ms > 0 {
+        // Register for wakeups BEFORE querying so a message arriving in between is not lost.
+        let notify = state.hub_inbox.room_notify(&room_id).await;
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let first = state.store.list_room_messages_after(&room_id, after, limit)?;
+        if first.0.is_empty() {
+            tokio::select! {
+                _ = &mut notified => {}
+                _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
+            }
+            state.store.list_room_messages_after(&room_id, after, limit)?
+        } else {
+            first
+        }
+    } else {
+        state.store.list_room_messages_after(&room_id, after, limit)?
+    };
+    let next_cursor = messages
+        .last()
+        .map(|m| m.id.clone())
+        .or_else(|| after.map(str::to_string));
+    Ok(Json(FederationRoomMessagesResponse {
+        room,
+        messages,
+        next_cursor,
+        has_more,
+    }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -6789,7 +6993,7 @@ mod tests {
 
     #[tokio::test]
     async fn send_rpc_classified_respects_timeout_and_tears_down_when_tx_channel_is_full() {
-        let (conn, _rx) = FederationLinkConn::new(Some("iroh://test".to_string()), None);
+        let (conn, _rx) = FederationLinkConn::new(Some("iroh://test".to_string()), None, None);
         // Saturate the 256-slot outbound channel without draining `_rx`.
         for i in 0..256 {
             conn.tx
@@ -6820,7 +7024,7 @@ mod tests {
 
     #[tokio::test]
     async fn send_event_stream_delta_drops_under_backpressure_without_blocking() {
-        let (conn, _rx) = FederationLinkConn::new(Some("iroh://test".to_string()), None);
+        let (conn, _rx) = FederationLinkConn::new(Some("iroh://test".to_string()), None, None);
         for i in 0..256 {
             conn.tx
                 .try_send(FederationFrame::Ping { ts: i })

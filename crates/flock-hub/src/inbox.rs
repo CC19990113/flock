@@ -64,7 +64,7 @@ impl HubInbox {
         Self::default()
     }
 
-    async fn room_notify(&self, room_id: &str) -> Arc<Notify> {
+    pub(crate) async fn room_notify(&self, room_id: &str) -> Arc<Notify> {
         let mut map = self.room_notifiers.lock().await;
         map.entry(room_id.to_string())
             .or_insert_with(|| Arc::new(Notify::new()))

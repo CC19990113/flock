@@ -1,0 +1,663 @@
+//! Federation room polling endpoint (`GET /api/v1/federation/rooms/{room_id}/messages`),
+//! link-ownership / anti-spoofing hardening, active `flock_wait_inbox(room_id=...)` absorption
+//! and the `resolve_initial_session` Step 5 fallback.
+
+use flock_core::{
+    now_unix_ms, ChatMessage, DeliveryStatus, DispatchPreference, FederationFrame,
+    FederationGoalDispatchRequest, FederationListenMode, FederationRoomLink, HarnessKind,
+    PeerEndpoint, PeerPermissions, PeerProfile, RunState, SendMessageRequest, SessionRef,
+    SessionStrategy, TargetRoute,
+};
+use flock_hub::federation::FederationCallerContext;
+use flock_hub::{serve, HubState};
+use flock_store::FlockStore;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::net::TcpListener;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::{connect_async, tungstenite::Message as WsMsg};
+
+const DENIED_MSG: &str = "room is not accessible to this federation caller";
+
+struct Node {
+    addr: std::net::SocketAddr,
+    base_url: String,
+    state: Arc<HubState>,
+    admin_token: String,
+    http: reqwest::Client,
+    _dir: tempfile::TempDir,
+}
+
+fn custom_peer(id: &str, pref: DispatchPreference, allow_new_session: bool) -> PeerProfile {
+    PeerProfile {
+        id: id.to_string(),
+        display_name: id.to_string(),
+        aliases: Vec::new(),
+        // No runtime adapter is registered for `Remote` harnesses, so nothing real is spawned.
+        harness_kind: HarnessKind::Remote,
+        capabilities: vec!["coding".to_string()],
+        description: String::new(),
+        endpoint: PeerEndpoint::Local,
+        permissions: PeerPermissions {
+            dispatch_preference: pref,
+            allow_new_session,
+            ..PeerPermissions::default()
+        },
+    }
+}
+
+async fn start_node(name: &str) -> Node {
+    let dir = tempfile::tempdir().unwrap();
+    let store = FlockStore::open(dir.path()).unwrap();
+    let admin_token = format!("admin-token-{name}");
+    let state = HubState::with_tokens(
+        store,
+        Some(format!("peer-token-{name}")),
+        Some(admin_token.clone()),
+    );
+    state
+        .store
+        .upsert_peer(&custom_peer("fed-target", DispatchPreference::AppFirst, true))
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let st = Arc::clone(&state);
+    tokio::spawn(async move {
+        let _ = serve(listener, st).await;
+    });
+    let node = Node {
+        addr,
+        base_url: format!("http://127.0.0.1:{}", addr.port()),
+        state,
+        admin_token,
+        http: reqwest::Client::new(),
+        _dir: dir,
+    };
+    let resp = node
+        .http
+        .put(format!("{}/api/v1/federation/config", node.base_url))
+        .bearer_auth(&node.admin_token)
+        .json(&json!({
+            "display_name": "Polling",
+            "enabled": true,
+            "listen_mode": FederationListenMode::LoopbackOnly,
+            "discoverable": false,
+            "allow_lan_pairing": false,
+            "external_url": null,
+            "allowed_hosts": [],
+            "allow_any_tunnel_host": false,
+            "allow_remote_verify_cmd": false,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    node
+}
+
+/// Returns `(token_id, bearer_token)`.
+async fn mint_token(node: &Node, label: &str, remote_node_id: Option<&str>) -> (String, String) {
+    let v: Value = node
+        .http
+        .post(format!("{}/api/v1/federation/tokens", node.base_url))
+        .bearer_auth(&node.admin_token)
+        .json(&json!({ "label": label, "remote_node_id": remote_node_id }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    (
+        v["summary"]["id"].as_str().unwrap().to_string(),
+        v["token"].as_str().unwrap().to_string(),
+    )
+}
+
+fn dispatch_body(
+    origin_node_id: &str,
+    origin_room_id: &str,
+    target_room_id: Option<&str>,
+    content: &str,
+) -> Value {
+    json!({
+        "origin_node_id": origin_node_id,
+        "origin_room_id": origin_room_id,
+        "target_room_id": target_room_id,
+        "origin_peer_id": "remote-agent",
+        "origin_session": null,
+        "origin_room_title": "Remote room",
+        "origin_callback_url": null,
+        "origin_callback_token": null,
+        "target_peer_id": "fed-target",
+        "session_strategy": SessionStrategy::Auto,
+        "content": content,
+        "reply_to": null,
+    })
+}
+
+async fn dispatch(
+    node: &Node,
+    token: &str,
+    origin_node_id: &str,
+    origin_room_id: &str,
+    target_room_id: Option<&str>,
+    content: &str,
+) -> reqwest::Response {
+    node.http
+        .post(format!("{}/api/v1/federation/dispatch", node.base_url))
+        .bearer_auth(token)
+        .json(&dispatch_body(
+            origin_node_id,
+            origin_room_id,
+            target_room_id,
+            content,
+        ))
+        .send()
+        .await
+        .unwrap()
+}
+
+async fn dispatch_ok(
+    node: &Node,
+    token: &str,
+    origin_node_id: &str,
+    origin_room_id: &str,
+    content: &str,
+) -> String {
+    let resp = dispatch(node, token, origin_node_id, origin_room_id, None, content).await;
+    assert_eq!(resp.status().as_u16(), 200, "dispatch should succeed");
+    let v: Value = resp.json().await.unwrap();
+    v["remote_room_id"].as_str().unwrap().to_string()
+}
+
+async fn poll(node: &Node, token: &str, room_id: &str, query: &str) -> reqwest::Response {
+    node.http
+        .get(format!(
+            "{}/api/v1/federation/rooms/{room_id}/messages{query}",
+            node.base_url
+        ))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+}
+
+async fn assert_denied(resp: reqwest::Response) -> Value {
+    assert_eq!(resp.status().as_u16(), 403);
+    let body: Value = resp.json().await.unwrap();
+    assert!(
+        body["error"].as_str().unwrap().contains(DENIED_MSG),
+        "unexpected denial body: {body}"
+    );
+    body
+}
+
+fn chat_msg(room_id: &str, content: &str) -> ChatMessage {
+    ChatMessage {
+        id: format!("msg-{}", uuid::Uuid::new_v4()),
+        room_id: room_id.to_string(),
+        from_peer: "fed-target".to_string(),
+        from_session: None,
+        content: content.to_string(),
+        reply_to: None,
+        hop_count: 0,
+        attachments: Vec::new(),
+        created_at: now_unix_ms(),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Task 1: ownership, anti-spoofing, polling endpoint
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn target_room_id_requires_ownership_and_errors_are_uniform() {
+    let node = start_node("own").await;
+    let (_a_id, tok_a) = mint_token(&node, "A", None).await;
+    let (_b_id, tok_b) = mint_token(&node, "B", None).await;
+
+    let room_a = dispatch_ok(&node, &tok_a, "node-a", "origin-a", "hello from A").await;
+    let private_room = node
+        .state
+        .store
+        .ensure_room(None, Some("private local"))
+        .unwrap();
+
+    // Token B -> local private room (no federation link at all).
+    let denied_private = assert_denied(
+        dispatch(&node, &tok_b, "node-b", "origin-b", Some(&private_room.id), "x").await,
+    )
+    .await;
+    // Token B -> Token A's room.
+    let denied_a = assert_denied(
+        dispatch(&node, &tok_b, "node-b", "origin-b", Some(&room_a), "x").await,
+    )
+    .await;
+    // Nonexistent room: byte-identical error (no room-id enumeration).
+    let denied_missing = assert_denied(
+        dispatch(&node, &tok_b, "node-b", "origin-b", Some("room-does-not-exist"), "x").await,
+    )
+    .await;
+    assert_eq!(denied_private, denied_a);
+    assert_eq!(denied_a, denied_missing);
+
+    // The private room was neither written to nor linked.
+    assert!(node
+        .state
+        .store
+        .list_room_messages(&private_room.id, 10)
+        .unwrap()
+        .is_empty());
+    assert!(node
+        .state
+        .store
+        .find_room_links_by_local(&private_room.id)
+        .unwrap()
+        .is_empty());
+
+    // The owner can still target its own room.
+    let ok = dispatch(&node, &tok_a, "node-a", "origin-a", Some(&room_a), "again").await;
+    assert_eq!(ok.status().as_u16(), 200);
+    let v: Value = ok.json().await.unwrap();
+    assert_eq!(v["remote_room_id"].as_str().unwrap(), room_a);
+}
+
+#[tokio::test]
+async fn polling_is_owner_only_federation_only_and_uniform() {
+    let node = start_node("poll").await;
+    let (_a_id, tok_a) = mint_token(&node, "A", None).await;
+    let (_b_id, tok_b) = mint_token(&node, "B", None).await;
+    let room_a = dispatch_ok(&node, &tok_a, "node-a", "origin-a", "first").await;
+
+    // Owner reads its room.
+    let resp = poll(&node, &tok_a, &room_a, "").await;
+    assert_eq!(resp.status().as_u16(), 200);
+    let v: Value = resp.json().await.unwrap();
+    assert_eq!(v["room"]["id"].as_str().unwrap(), room_a);
+    assert_eq!(v["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(v["has_more"], json!(false));
+    assert_eq!(
+        v["next_cursor"].as_str().unwrap(),
+        v["messages"][0]["id"].as_str().unwrap()
+    );
+
+    // Another token cannot read it; a missing room gives the identical response.
+    let b_on_a = assert_denied(poll(&node, &tok_b, &room_a, "").await).await;
+    let b_on_missing = assert_denied(poll(&node, &tok_b, "room-nope", "").await).await;
+    assert_eq!(b_on_a, b_on_missing);
+
+    // A local Admin is not a federation caller.
+    let admin = poll(&node, &node.admin_token, &room_a, "").await;
+    assert_eq!(admin.status().as_u16(), 403);
+    let admin_body: Value = admin.json().await.unwrap();
+    assert!(admin_body["error"].as_str().unwrap().contains(DENIED_MSG));
+
+    // Limit is clamped and `has_more` is reported.
+    for i in 0..3 {
+        node.state
+            .store
+            .insert_message(&chat_msg(&room_a, &format!("extra {i}")))
+            .unwrap();
+    }
+    let v: Value = poll(&node, &tok_a, &room_a, "?limit=2").await.json().await.unwrap();
+    assert_eq!(v["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(v["has_more"], json!(true));
+    let cursor = v["next_cursor"].as_str().unwrap().to_string();
+    let v: Value = poll(&node, &tok_a, &room_a, &format!("?limit=0&after_message_id={cursor}"))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(v["messages"].as_array().unwrap().len(), 1, "limit=0 clamps to 1");
+}
+
+#[tokio::test]
+async fn multi_token_same_origin_room_id_is_isolated() {
+    let node = start_node("multi").await;
+    let (a_id, tok_a) = mint_token(&node, "A", None).await;
+    let (b_id, tok_b) = mint_token(&node, "B", None).await;
+
+    let ra1 = dispatch_ok(&node, &tok_a, "node-x", "shared-origin", "a1").await;
+    let rb1 = dispatch_ok(&node, &tok_b, "node-x", "shared-origin", "b1").await;
+    assert_ne!(ra1, rb1, "same origin_room_id from another token must get its own room");
+    let ra2 = dispatch_ok(&node, &tok_a, "node-x", "shared-origin", "a2").await;
+    let rb2 = dispatch_ok(&node, &tok_b, "node-x", "shared-origin", "b2").await;
+    assert_eq!(ra1, ra2);
+    assert_eq!(rb1, rb2);
+
+    let links_a = node.state.store.find_room_links_by_local(&ra1).unwrap();
+    assert!(links_a
+        .iter()
+        .all(|l| l.origin_token_id.as_deref() == Some(a_id.as_str())));
+    let links_b = node.state.store.find_room_links_by_local(&rb1).unwrap();
+    assert!(links_b
+        .iter()
+        .all(|l| l.origin_token_id.as_deref() == Some(b_id.as_str())));
+
+    // Messages never cross over.
+    let v: Value = poll(&node, &tok_a, &ra1, "").await.json().await.unwrap();
+    assert_eq!(v["messages"].as_array().unwrap().len(), 2);
+    assert_denied(poll(&node, &tok_a, &rb1, "").await).await;
+}
+
+#[tokio::test]
+async fn verified_node_id_survives_token_rotation() {
+    let node = start_node("rotate").await;
+    let (_t1_id, tok1) = mint_token(&node, "old", Some("node-A")).await;
+    let room = dispatch_ok(&node, &tok1, "node-A", "origin-1", "hi").await;
+
+    let link = node
+        .state
+        .store
+        .find_room_links_by_local(&room)
+        .unwrap()
+        .remove(0);
+    assert_eq!(link.verified_node_id.as_deref(), Some("node-A"));
+
+    // Rotated token (new token id, same verified node) keeps access and reuses the room.
+    let (_t2_id, tok2) = mint_token(&node, "rotated", Some("node-A")).await;
+    assert_eq!(poll(&node, &tok2, &room, "").await.status().as_u16(), 200);
+    let again = dispatch_ok(&node, &tok2, "node-A", "origin-1", "hi again").await;
+    assert_eq!(again, room);
+
+    // A different verified node, and a node-less token, are both rejected.
+    let (_t3_id, tok3) = mint_token(&node, "other-node", Some("node-C")).await;
+    let (_t4_id, tok4) = mint_token(&node, "no-node", None).await;
+    assert_denied(poll(&node, &tok3, &room, "").await).await;
+    assert_denied(poll(&node, &tok4, &room, "").await).await;
+}
+
+#[tokio::test]
+async fn legacy_unmigrated_link_matches_by_remote_hub_id() {
+    let node = start_node("legacy").await;
+    let room = node
+        .state
+        .store
+        .ensure_room(None, Some("legacy room"))
+        .unwrap();
+    node.state
+        .store
+        .insert_message(&chat_msg(&room.id, "legacy message"))
+        .unwrap();
+    node.state
+        .store
+        .upsert_federation_room_link(&FederationRoomLink {
+            local_room_id: room.id.clone(),
+            remote_hub_id: "node-legacy".into(),
+            remote_room_id: "remote-room".into(),
+            remote_peer_id: "remote-agent".into(),
+            local_peer_id: "fed-target".into(),
+            origin_token_id: None,
+            verified_node_id: None,
+            updated_at: now_unix_ms(),
+        })
+        .unwrap();
+    let (_i, tok_legacy) = mint_token(&node, "legacy", Some("node-legacy")).await;
+    let (_j, tok_other) = mint_token(&node, "other", Some("node-other")).await;
+    let (_k, tok_none) = mint_token(&node, "tokenonly", None).await;
+    assert_eq!(
+        poll(&node, &tok_legacy, &room.id, "").await.status().as_u16(),
+        200
+    );
+    assert_denied(poll(&node, &tok_other, &room.id, "").await).await;
+    assert_denied(poll(&node, &tok_none, &room.id, "").await).await;
+}
+
+#[tokio::test]
+async fn long_poll_wakes_on_new_message_and_times_out_with_cursor() {
+    let node = Arc::new(start_node("longpoll").await);
+    let (_a, tok_a) = mint_token(&node, "A", None).await;
+    let room = dispatch_ok(&node, &tok_a, "node-a", "origin-a", "seed").await;
+    let first: Value = poll(&node, &tok_a, &room, "").await.json().await.unwrap();
+    let last_id = first["next_cursor"].as_str().unwrap().to_string();
+
+    // Wake-up: a message arriving mid-wait returns immediately, far before wait_ms.
+    let started = Instant::now();
+    let poller = {
+        let node = Arc::clone(&node);
+        let (tok, room, last) = (tok_a.clone(), room.clone(), last_id.clone());
+        tokio::spawn(async move {
+            poll(
+                &node,
+                &tok,
+                &room,
+                &format!("?after_message_id={last}&wait_ms=20000"),
+            )
+            .await
+            .json::<Value>()
+            .await
+            .unwrap()
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let wake = chat_msg(&room, "woke you");
+    node.state.store.insert_message(&wake).unwrap();
+    node.state.hub_inbox().notify_room(&room).await;
+    let v = tokio::time::timeout(Duration::from_secs(5), poller)
+        .await
+        .expect("long poll must wake on notify")
+        .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(v["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(v["messages"][0]["id"].as_str().unwrap(), wake.id);
+    assert_eq!(v["next_cursor"].as_str().unwrap(), wake.id);
+
+    // Timeout: empty page and the cursor is preserved.
+    let t = Instant::now();
+    let v: Value = poll(
+        &node,
+        &tok_a,
+        &room,
+        &format!("?after_message_id={}&wait_ms=400", wake.id),
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert!(t.elapsed() >= Duration::from_millis(350));
+    assert!(v["messages"].as_array().unwrap().is_empty());
+    assert_eq!(v["next_cursor"].as_str().unwrap(), wake.id);
+    assert_eq!(v["has_more"], json!(false));
+
+    // Messages already available are returned without waiting.
+    let t = Instant::now();
+    let v: Value = poll(&node, &tok_a, &room, "?wait_ms=20000").await.json().await.unwrap();
+    assert!(t.elapsed() < Duration::from_secs(5));
+    assert_eq!(v["messages"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn after_message_id_from_another_room_is_bad_request() {
+    let node = start_node("anchor").await;
+    let (_a, tok_a) = mint_token(&node, "A", None).await;
+    let room1 = dispatch_ok(&node, &tok_a, "node-a", "origin-1", "one").await;
+    let room2 = dispatch_ok(&node, &tok_a, "node-a", "origin-2", "two").await;
+    let v: Value = poll(&node, &tok_a, &room2, "").await.json().await.unwrap();
+    let foreign_anchor = v["messages"][0]["id"].as_str().unwrap().to_string();
+
+    let resp = poll(
+        &node,
+        &tok_a,
+        &room1,
+        &format!("?after_message_id={foreign_anchor}"),
+    )
+    .await;
+    assert_eq!(resp.status().as_u16(), 400);
+}
+
+async fn ws_rpc(
+    node: &Node,
+    token: &str,
+    claimed_node_id: &str,
+    method: &str,
+    params: Value,
+) -> (bool, Option<Value>, Option<String>) {
+    let url = format!("ws://127.0.0.1:{}/ws/federation", node.addr.port());
+    let mut req = url.into_client_request().unwrap();
+    req.headers_mut()
+        .insert("Authorization", format!("Bearer {token}").parse().unwrap());
+    let (mut ws, _) = connect_async(req).await.unwrap();
+    let hello = FederationFrame::Hello {
+        node_id: claimed_node_id.to_string(),
+        display_name: "spoofer".into(),
+        os: "linux".into(),
+        version: "0.0.0".into(),
+        callback_url: None,
+        local_peers: vec![],
+    };
+    ws.send(WsMsg::Text(serde_json::to_string(&hello).unwrap().into()))
+        .await
+        .unwrap();
+    let rpc_id = "rpc-spoof-1".to_string();
+    let rpc = FederationFrame::RpcRequest {
+        rpc_id: rpc_id.clone(),
+        method: method.to_string(),
+        params,
+    };
+    ws.send(WsMsg::Text(serde_json::to_string(&rpc).unwrap().into()))
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while let Ok(Some(Ok(msg))) = tokio::time::timeout_at(deadline, ws.next()).await {
+        if let WsMsg::Text(txt) = msg
+            && let Ok(FederationFrame::RpcResponse {
+                rpc_id: rid,
+                ok,
+                result,
+                error,
+            }) = serde_json::from_str::<FederationFrame>(&txt)
+            && rid == rpc_id
+        {
+            let _ = ws.close(None).await;
+            return (ok, result, error);
+        }
+    }
+    panic!("no RpcResponse received");
+}
+
+#[tokio::test]
+async fn hello_frame_node_id_spoofing_cannot_read_or_hijack_victim_room() {
+    let node = start_node("spoof").await;
+    let (_v_id, tok_victim) = mint_token(&node, "victim", Some("node-victim")).await;
+    let (_s_id, tok_spoofer) = mint_token(&node, "spoofer", None).await;
+
+    let victim_room = dispatch_ok(&node, &tok_victim, "node-victim", "victim-origin", "secret").await;
+
+    // Spoofer claims the victim's node id in `Hello`, then tries to write into the victim room.
+    let (ok, _res, err) = ws_rpc(
+        &node,
+        &tok_spoofer,
+        "node-victim",
+        "dispatch_message",
+        dispatch_body("node-victim", "spoof-origin", Some(&victim_room), "hijack"),
+    )
+    .await;
+    assert!(!ok, "spoofed Hello must not grant room access");
+    assert!(err.unwrap().contains(DENIED_MSG));
+
+    // Reusing the victim's origin_room_id must not map onto the victim's room either.
+    let (ok, res, _err) = ws_rpc(
+        &node,
+        &tok_spoofer,
+        "node-victim",
+        "dispatch_message",
+        dispatch_body("node-victim", "victim-origin", None, "reuse?"),
+    )
+    .await;
+    assert!(ok);
+    let spoof_room = res.unwrap()["remote_room_id"].as_str().unwrap().to_string();
+    assert_ne!(spoof_room, victim_room);
+
+    // HTTP polling remains closed to the spoofer, and the victim room has only its own message.
+    assert_denied(poll(&node, &tok_spoofer, &victim_room, "").await).await;
+    let v: Value = poll(&node, &tok_victim, &victim_room, "")
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(v["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(v["messages"][0]["content"].as_str().unwrap().contains("secret"), true);
+
+    // The legitimately verified node (no Hello needed) still reuses its room over WS.
+    let (ok, res, _) = ws_rpc(
+        &node,
+        &tok_victim,
+        "whatever-hello-says",
+        "dispatch_message",
+        dispatch_body("node-victim", "victim-origin", None, "legit"),
+    )
+    .await;
+    assert!(ok);
+    assert_eq!(res.unwrap()["remote_room_id"].as_str().unwrap(), victim_room);
+}
+
+#[tokio::test]
+async fn goal_dispatch_checks_room_ownership() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let store = FlockStore::open(dir.path()).unwrap();
+    let state = HubState::new(store);
+    state
+        .store
+        .upsert_peer(&custom_peer("goal-peer", DispatchPreference::AppFirst, true))
+        .unwrap();
+    state
+        .federation
+        .update_config(flock_core::UpdateFederationConfigRequest {
+            enabled: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let req = |task_id: &str| FederationGoalDispatchRequest {
+        origin_node_id: "node-x".into(),
+        origin_goal_id: "goal-1".into(),
+        origin_room_id: "goal-origin-room".into(),
+        origin_callback_url: None,
+        origin_callback_token: None,
+        task_id: task_id.into(),
+        task_key: "t".into(),
+        task_title: "Goal".into(),
+        target_peer_id: "goal-peer".into(),
+        workspace_path: ws.to_string_lossy().to_string(),
+        prompt_text: "do it".into(),
+        lease_timeout_secs: 300,
+        verify_cmd: None,
+    };
+    let ctx_a = FederationCallerContext {
+        token_id: Some("tok-a"),
+        verified_node_id: None,
+    };
+    let ctx_b = FederationCallerContext {
+        token_id: Some("tok-b"),
+        verified_node_id: None,
+    };
+    async fn call(
+        state: &Arc<HubState>,
+        ctx: FederationCallerContext<'_>,
+        body: Value,
+    ) -> String {
+        flock_hub::federation::handle_federation_rpc(state, true, ctx, "goal_dispatch", body)
+            .await
+            .unwrap()["remote_room_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+    let body = |task: &str| serde_json::to_value(req(task)).unwrap();
+    let room_a = call(&state, ctx_a, body("gtask-a1")).await;
+    let room_b = call(&state, ctx_b, body("gtask-b1")).await;
+    assert_ne!(room_a, room_b, "goal dispatch must not reuse another caller's room");
+    assert_eq!(call(&state, ctx_a, body("gtask-a2")).await, room_a, "owner reuses its own room");
+
+    let link_a = state.store.find_room_links_by_local(&room_a).unwrap();
+    assert!(link_a.iter().all(|l| l.origin_token_id.as_deref() == Some("tok-a")));
+    let link_b = state.store.find_room_links_by_local(&room_b).unwrap();
+    assert!(link_b.iter().all(|l| l.origin_token_id.as_deref() == Some("tok-b")));
+}

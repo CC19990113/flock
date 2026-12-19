@@ -1321,6 +1321,7 @@ async fn handle_inbound_iroh_federation(
     let (conn_raw, rx) = FederationLinkConn::new(
         Some(format!("iroh://{}", header.remote_id)),
         Some(caller.token_id.clone()),
+        caller.remote_node_id.clone(),
     );
     let link = Arc::new(conn_raw);
     if let Some(ref nid) = caller.remote_node_id {
