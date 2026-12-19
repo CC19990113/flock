@@ -435,6 +435,30 @@ pub struct FederationStatusResponse {
     pub iroh_online: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub iroh_error: Option<String>,
+    #[serde(default)]
+    pub iroh_module_installed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iroh_module_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iroh_module_version: Option<String>,
+    #[serde(default)]
+    pub iroh_module_downloading: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iroh_module_download_progress: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iroh_module_download_error: Option<String>,
+}
+
+/// Response returned by `POST/DELETE /api/v1/federation/iroh/install`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IrohModuleActionResponse {
+    pub installed: bool,
+    pub downloading: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
