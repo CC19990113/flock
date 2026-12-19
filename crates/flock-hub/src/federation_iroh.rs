@@ -463,14 +463,31 @@ impl IrohGateway {
             ))
         })?;
 
-        let (download_url, sha256_sums_url) = if let Ok(direct) =
+        let ua = format!("flock/{}", env!("CARGO_PKG_VERSION"));
+        let (mut resp, download_url, sha256_sums_url) = if let Ok(direct) =
             std::env::var("FLOCK_IROH_DOWNLOAD_URL")
             && !direct.trim().is_empty()
         {
-            (direct.trim().to_string(), None)
+            let url = direct.trim().to_string();
+            let r = state
+                .http_client
+                .get(&url)
+                .header("User-Agent", &ua)
+                .timeout(Duration::from_secs(300))
+                .send()
+                .await
+                .map_err(|e| FlockError::Internal(format!("download request failed: {e}")))?;
+            (r, url, None)
         } else {
-            resolve_github_release_asset(&state.http_client, asset_name).await?
+            open_github_release_download(&state.http_client, asset_name, &ua).await?
         };
+
+        if !resp.status().is_success() {
+            return Err(FlockError::Internal(format!(
+                "download failed with HTTP {} from {download_url}",
+                resp.status()
+            )));
+        }
 
         let expected_sha = match sha256_sums_url {
             Some(ref sums_url) => fetch_expected_sha256(&state.http_client, sums_url, asset_name)
@@ -488,21 +505,6 @@ impl IrohGateway {
         }
         let tmp_path = target_path.with_extension("part");
         let _ = std::fs::remove_file(&tmp_path);
-
-        let mut resp = state
-            .http_client
-            .get(&download_url)
-            .header("User-Agent", format!("flock/{}", env!("CARGO_PKG_VERSION")))
-            .timeout(Duration::from_secs(300))
-            .send()
-            .await
-            .map_err(|e| FlockError::Internal(format!("download request failed: {e}")))?;
-        if !resp.status().is_success() {
-            return Err(FlockError::Internal(format!(
-                "download failed with HTTP {} from {download_url}",
-                resp.status()
-            )));
-        }
 
         let total_bytes = resp.content_length();
         let mut downloaded: u64 = 0;
@@ -1426,6 +1428,71 @@ pub fn release_asset_name() -> Option<&'static str> {
     }
 }
 
+fn direct_tag_release_urls(tag: &str, asset_name: &str) -> (String, String) {
+    (
+        format!("https://github.com/{GITHUB_REPO}/releases/download/{tag}/{asset_name}"),
+        format!("https://github.com/{GITHUB_REPO}/releases/download/{tag}/SHA256SUMS.txt"),
+    )
+}
+
+fn direct_latest_release_urls(asset_name: &str) -> (String, String) {
+    (
+        format!("https://github.com/{GITHUB_REPO}/releases/latest/download/{asset_name}"),
+        format!("https://github.com/{GITHUB_REPO}/releases/latest/download/SHA256SUMS.txt"),
+    )
+}
+
+/// Opens the download stream for `asset_name`, preferring direct `github.com/releases/download`
+/// URLs (which bypass `api.github.com`'s 60 req/hr unauthenticated IP rate limit) and falling back
+/// to the GitHub Releases API only when both direct tag and `/latest/` return 404.
+async fn open_github_release_download(
+    client: &reqwest::Client,
+    asset_name: &str,
+    ua: &str,
+) -> Result<(reqwest::Response, String, Option<String>)> {
+    let exact_tag = format!("v{}", env!("CARGO_PKG_VERSION"));
+    let direct_candidates = [
+        direct_tag_release_urls(&exact_tag, asset_name),
+        direct_latest_release_urls(asset_name),
+    ];
+
+    for (dl_url, sums_url) in direct_candidates {
+        match client
+            .get(&dl_url)
+            .header("User-Agent", ua)
+            .timeout(Duration::from_secs(300))
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                return Ok((resp, dl_url, Some(sums_url)));
+            }
+            Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
+                continue;
+            }
+            Ok(resp) => {
+                return Err(FlockError::Internal(format!(
+                    "download failed with HTTP {} from {dl_url}",
+                    resp.status()
+                )));
+            }
+            Err(_) => {
+                continue;
+            }
+        }
+    }
+
+    let (api_dl_url, api_sums_url) = resolve_github_release_asset(client, asset_name).await?;
+    let resp = client
+        .get(&api_dl_url)
+        .header("User-Agent", ua)
+        .timeout(Duration::from_secs(300))
+        .send()
+        .await
+        .map_err(|e| FlockError::Internal(format!("download request failed: {e}")))?;
+    Ok((resp, api_dl_url, api_sums_url))
+}
+
 async fn resolve_github_release_asset(
     client: &reqwest::Client,
     asset_name: &str,
@@ -1522,4 +1589,35 @@ async fn fetch_expected_sha256(
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_release_urls_target_github_download_without_api_host() {
+        let (dl, sums) =
+            direct_tag_release_urls("v0.3.0", "flock-iroh-gateway-aarch64-apple-darwin");
+        assert_eq!(
+            dl,
+            "https://github.com/CC19990113/flock/releases/download/v0.3.0/flock-iroh-gateway-aarch64-apple-darwin"
+        );
+        assert_eq!(
+            sums,
+            "https://github.com/CC19990113/flock/releases/download/v0.3.0/SHA256SUMS.txt"
+        );
+        assert!(!dl.contains("api.github.com"));
+
+        let (latest_dl, latest_sums) =
+            direct_latest_release_urls("flock-iroh-gateway-x86_64-pc-windows-msvc.exe");
+        assert_eq!(
+            latest_dl,
+            "https://github.com/CC19990113/flock/releases/latest/download/flock-iroh-gateway-x86_64-pc-windows-msvc.exe"
+        );
+        assert_eq!(
+            latest_sums,
+            "https://github.com/CC19990113/flock/releases/latest/download/SHA256SUMS.txt"
+        );
+    }
 }
