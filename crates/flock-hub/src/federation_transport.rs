@@ -9,6 +9,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{de::DeserializeOwned, Serialize};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::tcp::OwnedWriteHalf;
 use tokio::net::TcpStream;
@@ -21,6 +22,12 @@ pub const MAX_FED_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 /// Maximum serialized pairing envelope size over `b"flock/pair/1"` bridge streams (64 KiB).
 pub const MAX_PAIR_FRAME_BYTES: usize = 64 * 1024;
+
+/// Maximum time any single frame write on a federation link may block before the link is torn down.
+/// Prevents a stalled/half-open TCP or QUIC writer from freezing `drive_federation_link`'s watchdog.
+pub const FED_LINK_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+const FED_LINK_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Writes a length-prefixed JSON payload (`u32` big-endian length + UTF-8 JSON bytes).
 pub async fn write_length_prefixed_json<W, T>(
@@ -128,46 +135,59 @@ enum TransportSender {
 
 impl TransportSender {
     async fn send_frame(&mut self, frame: &FederationFrame) -> bool {
-        match self {
-            Self::InboundWs(tx) => match serde_json::to_string(frame) {
-                Ok(text) => tx.send(AxumWsMessage::Text(text.into())).await.is_ok(),
-                Err(_) => true,
-            },
-            Self::OutboundWs(tx) => match serde_json::to_string(frame) {
-                Ok(text) => tx.send(TungsteniteMessage::Text(text.into())).await.is_ok(),
-                Err(_) => true,
-            },
-            Self::IrohBridge(writer) => {
-                write_length_prefixed_json(writer, frame, MAX_FED_FRAME_BYTES)
-                    .await
-                    .is_ok()
+        let fut = async {
+            match self {
+                Self::InboundWs(tx) => match serde_json::to_string(frame) {
+                    Ok(text) => tx.send(AxumWsMessage::Text(text.into())).await.is_ok(),
+                    Err(_) => true,
+                },
+                Self::OutboundWs(tx) => match serde_json::to_string(frame) {
+                    Ok(text) => tx.send(TungsteniteMessage::Text(text.into())).await.is_ok(),
+                    Err(_) => true,
+                },
+                Self::IrohBridge(writer) => {
+                    write_length_prefixed_json(writer, frame, MAX_FED_FRAME_BYTES)
+                        .await
+                        .is_ok()
+                }
             }
-        }
+        };
+        tokio::time::timeout(FED_LINK_WRITE_TIMEOUT, fut)
+            .await
+            .unwrap_or(false)
     }
 
     async fn send_ws_pong(&mut self, payload: Vec<u8>) -> bool {
-        match self {
-            Self::InboundWs(tx) => tx.send(AxumWsMessage::Pong(payload.into())).await.is_ok(),
-            Self::OutboundWs(tx) => tx
-                .send(TungsteniteMessage::Pong(payload.into()))
-                .await
-                .is_ok(),
-            Self::IrohBridge(_) => true,
-        }
+        let fut = async {
+            match self {
+                Self::InboundWs(tx) => tx.send(AxumWsMessage::Pong(payload.into())).await.is_ok(),
+                Self::OutboundWs(tx) => tx
+                    .send(TungsteniteMessage::Pong(payload.into()))
+                    .await
+                    .is_ok(),
+                Self::IrohBridge(_) => true,
+            }
+        };
+        tokio::time::timeout(FED_LINK_CLOSE_TIMEOUT, fut)
+            .await
+            .unwrap_or(false)
     }
 
     async fn close_gracefully(&mut self) {
-        match self {
-            Self::InboundWs(tx) => {
-                let _ = tx.send(AxumWsMessage::Close(None)).await;
+        let fut = async {
+            match self {
+                Self::InboundWs(tx) => {
+                    let _ = tx.send(AxumWsMessage::Close(None)).await;
+                }
+                Self::OutboundWs(tx) => {
+                    let _ = tx.send(TungsteniteMessage::Close(None)).await;
+                }
+                Self::IrohBridge(writer) => {
+                    let _ = writer.shutdown().await;
+                }
             }
-            Self::OutboundWs(tx) => {
-                let _ = tx.send(TungsteniteMessage::Close(None)).await;
-            }
-            Self::IrohBridge(writer) => {
-                let _ = writer.shutdown().await;
-            }
-        }
+        };
+        let _ = tokio::time::timeout(FED_LINK_CLOSE_TIMEOUT, fut).await;
     }
 }
 
@@ -190,7 +210,7 @@ pub(crate) async fn drive_federation_link(
         callback_url: state.federation.preferred_callback_url(&cfg).await,
         local_peers: build_local_peer_descriptors(&state).await,
     };
-    let _ = conn.tx.send(hello).await;
+    let _ = conn.tx.try_send(hello);
 
     let mut registered_bridge_id: Option<String> = None;
 

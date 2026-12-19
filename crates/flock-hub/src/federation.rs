@@ -250,18 +250,32 @@ impl FederationLinkConn {
             rpc_id: rpc_id.clone(),
         };
 
+        let deadline = tokio::time::Instant::now() + timeout;
         let frame = FederationFrame::RpcRequest {
             rpc_id,
             method: method.to_string(),
             params,
         };
-        if self.tx.send(frame).await.is_err() {
-            return Err(WsRpcError::Transport(FlockError::Internal(format!(
-                "federation RPC {method} failed: send channel closed"
-            ))));
+        match tokio::time::timeout_at(deadline, self.tx.send(frame)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                return Err(WsRpcError::Transport(FlockError::Internal(format!(
+                    "federation RPC {method} failed: send channel closed"
+                ))));
+            }
+            Err(_) => {
+                // Frame was never queued onto the wire because the writer channel is saturated/stalled;
+                // tear down this jammed link immediately so callers fail fast and supervisor reconnects.
+                self.fail_all_pending();
+                self.close_notify.notify_one();
+                return Err(WsRpcError::Transport(FlockError::Internal(format!(
+                    "federation RPC {method} failed: link send queue saturated for {}s",
+                    timeout.as_secs()
+                ))));
+            }
         }
 
-        match tokio::time::timeout(timeout, rx).await {
+        match tokio::time::timeout_at(deadline, rx).await {
             Ok(Ok(Ok(val))) => Ok(val),
             Ok(Ok(Err(ws_err))) => Err(ws_err),
             Ok(Err(_)) => Err(WsRpcError::Transport(FlockError::Internal(format!(
@@ -295,10 +309,31 @@ impl FederationLinkConn {
                 "federation link disconnected".to_string(),
             ));
         }
-        self.tx
-            .send(FederationFrame::Event { event })
-            .await
-            .map_err(|_| FlockError::Internal("federation link send channel closed".to_string()))
+        // High-frequency streaming telemetry is best-effort: never saturate or block
+        // the bounded federation link channel ahead of control/delivery RPC frames.
+        if matches!(event, FederationPushEvent::StreamDelta { .. }) {
+            return match self.tx.try_send(FederationFrame::Event { event }) {
+                Ok(()) => Ok(()),
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => Ok(()),
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => Err(FlockError::Internal(
+                    "federation link send channel closed".to_string(),
+                )),
+            };
+        }
+        match tokio::time::timeout(
+            Duration::from_secs(5),
+            self.tx.send(FederationFrame::Event { event }),
+        )
+        .await
+        {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => Err(FlockError::Internal(
+                "federation link send channel closed".to_string(),
+            )),
+            Err(_) => Err(FlockError::Internal(
+                "federation link send channel backpressure timeout".to_string(),
+            )),
+        }
     }
 }
 
@@ -1420,6 +1455,7 @@ impl FederationManager {
                         );
                         conn.fail_all_pending();
                         conn.close_notify.notify_one();
+                        self.evict_dead_conn(hub, &conn).await;
                         self.notify_supervisor();
                         if is_idempotent_read_rpc(method) {
                             ws_transport_err = Some(err);
@@ -1433,6 +1469,10 @@ impl FederationManager {
                     }
                 }
                 Err(WsRpcError::Transport(err)) => {
+                    if conn.disconnected.load(Ordering::Acquire) {
+                        self.evict_dead_conn(hub, &conn).await;
+                        self.notify_supervisor();
+                    }
                     ws_transport_err = Some(err);
                 }
             }
@@ -1443,6 +1483,30 @@ impl FederationManager {
                 Some(ws_err) => merge_ws_and_http_fallback_error(ws_err, http_err),
                 None => http_err,
             })
+    }
+
+    async fn evict_dead_conn(&self, hub: &RemoteHubRecord, conn: &FederationLinkConn) {
+        {
+            let mut out = self.outbound_conns.write().await;
+            if out.get(&hub.id).is_some_and(|c| c.conn_id == conn.conn_id) {
+                out.remove(&hub.id);
+            }
+        }
+        let nid = conn
+            .remote_node_id
+            .read()
+            .await
+            .clone()
+            .or_else(|| hub.remote_node_id.clone());
+        if let Some(ref node_id) = nid {
+            let mut inbound = self.inbound_conns.write().await;
+            if inbound
+                .get(node_id)
+                .is_some_and(|c| c.conn_id == conn.conn_id)
+            {
+                inbound.remove(node_id);
+            }
+        }
     }
 
     pub async fn http_post_hub(
@@ -2574,6 +2638,7 @@ impl FederationManager {
                         );
                         conn.fail_all_pending();
                         conn.close_notify.notify_one();
+                        self.evict_dead_conn(&hub, &conn).await;
                         self.notify_supervisor();
                         ws_transport_err = Some(err);
                     } else if !conn.disconnected.load(Ordering::Acquire) {
@@ -2583,6 +2648,10 @@ impl FederationManager {
                     }
                 }
                 Err(WsRpcError::Transport(err)) => {
+                    if conn.disconnected.load(Ordering::Acquire) {
+                        self.evict_dead_conn(&hub, &conn).await;
+                        self.notify_supervisor();
+                    }
                     ws_transport_err = Some(err);
                 }
             }
@@ -5719,7 +5788,11 @@ pub(crate) async fn process_federation_frame(
                             error: Some(e.to_string()),
                         },
                     };
-                    let _ = conn_clone.tx.send(resp).await;
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        conn_clone.tx.send(resp),
+                    )
+                    .await;
                     return;
                 }
                 let allow_exec = if is_inbound_socket {
@@ -5764,7 +5837,11 @@ pub(crate) async fn process_federation_frame(
                         error: Some(e.to_string()),
                     },
                 };
-                let _ = conn_clone.tx.send(resp).await;
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    conn_clone.tx.send(resp),
+                )
+                .await;
             });
         }
         FederationFrame::Event { event } => {
@@ -6707,6 +6784,76 @@ mod tests {
                 IpAddr::V4(Ipv4Addr::new(192, 168, 13, 145)),
                 IpAddr::V4(Ipv4Addr::new(100, 80, 1, 5)),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn send_rpc_classified_respects_timeout_and_tears_down_when_tx_channel_is_full() {
+        let (conn, _rx) = FederationLinkConn::new(Some("iroh://test".to_string()), None);
+        // Saturate the 256-slot outbound channel without draining `_rx`.
+        for i in 0..256 {
+            conn.tx
+                .try_send(FederationFrame::Ping { ts: i })
+                .expect("fill outbound channel");
+        }
+        let started = tokio::time::Instant::now();
+        let res = conn
+            .send_rpc_classified(
+                "dispatch_message",
+                json!({ "hello": "world" }),
+                Duration::from_millis(120),
+            )
+            .await;
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "send_rpc_classified hung instead of timing out on full tx channel"
+        );
+        assert!(
+            matches!(res, Err(WsRpcError::Transport(_))),
+            "expected Transport error on saturated tx channel, got: {res:?}"
+        );
+        assert!(
+            conn.disconnected.load(Ordering::Acquire),
+            "saturated jammed link must be marked disconnected immediately"
+        );
+    }
+
+    #[tokio::test]
+    async fn send_event_stream_delta_drops_under_backpressure_without_blocking() {
+        let (conn, _rx) = FederationLinkConn::new(Some("iroh://test".to_string()), None);
+        for i in 0..256 {
+            conn.tx
+                .try_send(FederationFrame::Ping { ts: i })
+                .expect("fill outbound channel");
+        }
+        let delta_evt = FederationPushEvent::StreamDelta {
+            origin_room_id: "room-1".to_string(),
+            remote_peer_id: "claude".to_string(),
+            delta: flock_core::StreamDeltaPayload {
+                peer_id: "claude".to_string(),
+                session_id: "sess-1".to_string(),
+                room_id: Some("room-1".to_string()),
+                message_id: None,
+                delta: "chunk".to_string(),
+                kind: flock_core::StreamDeltaKind::Text,
+                call_id: None,
+                tool_name: None,
+                tool_input: None,
+                tool_output: None,
+                is_error: None,
+            },
+        };
+        let started = tokio::time::Instant::now();
+        conn.send_event(delta_evt)
+            .await
+            .expect("StreamDelta should drop gracefully when channel is full");
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "StreamDelta send_event must never block under backpressure"
+        );
+        assert!(
+            !conn.disconnected.load(Ordering::Acquire),
+            "dropping best-effort StreamDelta must not disconnect healthy link"
         );
     }
 }

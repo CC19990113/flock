@@ -314,7 +314,7 @@ fn spawn_path_watcher(
 }
 
 /// Full-duplex relay between a local loopback TCP stream and an Iroh QUIC bi-directional stream,
-/// preserving half-close semantics on both ends.
+/// preserving half-close semantics on both ends while bounding drain time on stalled links.
 async fn pump_tcp_and_quic(
     tcp: TcpStream,
     mut quic_send: iroh::endpoint::SendStream,
@@ -329,7 +329,18 @@ async fn pump_tcp_and_quic(
         let _ = tokio::io::copy(&mut quic_recv, &mut tcp_write).await;
         let _ = tcp_write.shutdown().await;
     };
-    tokio::join!(c2q, q2c);
+    tokio::pin!(c2q);
+    tokio::pin!(q2c);
+    tokio::select! {
+        _ = &mut c2q => {
+            // Local TCP closed first: allow brief half-close drain for pairing/auth replies.
+            let _ = tokio::time::timeout(Duration::from_secs(5), &mut q2c).await;
+        }
+        _ = &mut q2c => {
+            // Remote QUIC closed first: allow brief flush for any final outbound bytes.
+            let _ = tokio::time::timeout(Duration::from_secs(2), &mut c2q).await;
+        }
+    }
 }
 
 fn snapshot_endpoint_addrs(ep: &Endpoint) -> (Option<String>, Vec<String>) {
