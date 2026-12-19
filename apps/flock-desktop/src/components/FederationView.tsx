@@ -3,6 +3,7 @@ import {
   Activity,
   Check,
   Copy,
+  Download,
   Globe,
   KeyRound,
   Link2,
@@ -83,6 +84,7 @@ export const FederationView: React.FC<FederationViewProps> = ({
   const [irohRelayMode, setIrohRelayMode] = useState<IrohRelayMode>("default");
   const [irohCustomRelayUrl, setIrohCustomRelayUrl] = useState("");
   const [savingConfig, setSavingConfig] = useState(false);
+  const [irohModuleBusy, setIrohModuleBusy] = useState(false);
 
   // Inbound tokens state
   const [newTokenLabel, setNewTokenLabel] = useState("");
@@ -192,6 +194,34 @@ export const FederationView: React.FC<FederationViewProps> = ({
       toast.error(err instanceof Error ? err.message : String(err));
     } finally {
       setSavingConfig(false);
+    }
+  };
+
+  const handleInstallIrohModule = async () => {
+    setIrohModuleBusy(true);
+    try {
+      const res = await api.installIrohModule();
+      toast.success(
+        res.installed ? res.message : t.federation.irohDownloadStartedToast
+      );
+      await onRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIrohModuleBusy(false);
+    }
+  };
+
+  const handleUninstallIrohModule = async () => {
+    setIrohModuleBusy(true);
+    try {
+      await api.uninstallIrohModule();
+      toast.success(t.federation.irohUninstalledToast);
+      await onRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIrohModuleBusy(false);
     }
   };
 
@@ -556,17 +586,21 @@ export const FederationView: React.FC<FederationViewProps> = ({
           </div>
         </div>
 
-        {/* Built-in Iroh P2P Address & Relay Status */}
-        {(status?.iroh_url || status?.iroh_error) && (
+        {/* Optional Iroh P2P Module Card (On-Demand Download / Address & Relay Status) */}
+        {status && (
           <div
             style={{
               padding: "10px 12px",
               borderRadius: 8,
-              border: `1px solid ${status.iroh_error ? "var(--red)" : "var(--border-subtle)"}`,
+              border: `1px solid ${
+                status.iroh_error || status.iroh_module_download_error
+                  ? "var(--red)"
+                  : "var(--border-subtle)"
+              }`,
               background: "var(--bg-subtle)",
               display: "flex",
               flexDirection: "column",
-              gap: 6,
+              gap: 8,
             }}
           >
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
@@ -574,38 +608,111 @@ export const FederationView: React.FC<FederationViewProps> = ({
                 <span style={{ fontWeight: 600, fontSize: "var(--text-xs)" }}>
                   {t.federation.irohAddressLabel}
                 </span>
-                <span className={`pill ${status.iroh_online ? "green" : "slate"}`}>
-                  {status.iroh_online ? t.federation.irohOnlineBadge : t.federation.irohOfflineBadge}
-                </span>
-                {status.iroh_home_relay && (
-                  <span className="pill slate mono">
-                    {t.federation.irohHomeRelayLabel}: {status.iroh_home_relay}
+                {status.iroh_module_installed ? (
+                  <>
+                    <span className={`pill ${status.iroh_online ? "green" : "slate"}`}>
+                      {status.iroh_online ? t.federation.irohOnlineBadge : t.federation.irohOfflineBadge}
+                    </span>
+                    {status.iroh_module_version && (
+                      <span className="pill slate mono">v{status.iroh_module_version}</span>
+                    )}
+                    {status.iroh_home_relay && (
+                      <span className="pill slate mono">
+                        {t.federation.irohHomeRelayLabel}: {status.iroh_home_relay}
+                      </span>
+                    )}
+                  </>
+                ) : (
+                  <span className="pill amber">
+                    {status.iroh_module_downloading
+                      ? fmt(t.federation.irohDownloadingBtn, {
+                          pct: status.iroh_module_download_progress ?? 0,
+                        })
+                      : t.federation.irohNotInstalledBadge}
                   </span>
                 )}
               </div>
-              {status.iroh_url && (
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={async () => {
-                    if (status.iroh_url && (await copyText(status.iroh_url))) {
-                      toast.success(t.federation.copiedToast);
-                    }
-                  }}
-                >
-                  <Copy size={12} />
-                  {t.federation.copyIrohUrlBtn}
-                </button>
-              )}
+
+              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                {!status.iroh_module_installed ? (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={!online || irohModuleBusy || Boolean(status.iroh_module_downloading)}
+                    onClick={() => void handleInstallIrohModule()}
+                  >
+                    <Download size={12} />
+                    {status.iroh_module_downloading
+                      ? fmt(t.federation.irohDownloadingBtn, {
+                          pct: status.iroh_module_download_progress ?? 0,
+                        })
+                      : t.federation.irohDownloadBtn}
+                  </button>
+                ) : (
+                  <>
+                    {status.iroh_url && (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={async () => {
+                          if (status.iroh_url && (await copyText(status.iroh_url))) {
+                            toast.success(t.federation.copiedToast);
+                          }
+                        }}
+                      >
+                        <Copy size={12} />
+                        {t.federation.copyIrohUrlBtn}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={!online || irohModuleBusy}
+                      onClick={() => void handleUninstallIrohModule()}
+                    >
+                      <Trash2 size={11} />
+                      {irohModuleBusy ? t.federation.irohUninstallingBtn : t.federation.irohUninstallBtn}
+                    </button>
+                  </>
+                )}
+              </div>
             </div>
-            {status.iroh_url && (
+
+            {!status.iroh_module_installed && (
+              <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                {t.federation.irohNotInstalledHint}
+              </div>
+            )}
+
+            {status.iroh_module_downloading && (
+              <div
+                style={{
+                  height: 6,
+                  borderRadius: 999,
+                  background: "var(--border-subtle)",
+                  overflow: "hidden",
+                }}
+              >
+                <div
+                  style={{
+                    height: "100%",
+                    width: `${Math.max(4, status.iroh_module_download_progress ?? 0)}%`,
+                    background: "var(--accent)",
+                    transition: "width 200ms ease",
+                  }}
+                />
+              </div>
+            )}
+
+            {status.iroh_module_installed && status.iroh_url && (
               <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", wordBreak: "break-all" }}>
                 {status.iroh_url}
               </div>
             )}
-            {status.iroh_error && (
+
+            {(status.iroh_module_download_error || status.iroh_error) && (
               <div style={{ fontSize: "var(--text-xs)", color: "var(--red)" }}>
-                {status.iroh_error}
+                {status.iroh_module_download_error || status.iroh_error}
               </div>
             )}
           </div>

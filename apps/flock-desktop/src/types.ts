@@ -1159,6 +1159,20 @@ export interface FederationStatusResponse {
   iroh_home_relay?: string | null;
   iroh_online?: boolean;
   iroh_error?: string | null;
+  iroh_module_installed?: boolean;
+  iroh_module_path?: string | null;
+  iroh_module_version?: string | null;
+  iroh_module_downloading?: boolean;
+  iroh_module_download_progress?: number | null;
+  iroh_module_download_error?: string | null;
+}
+
+export interface IrohModuleActionResponse {
+  installed: boolean;
+  downloading: boolean;
+  path?: string | null;
+  version?: string | null;
+  message: string;
 }
 
 export interface FederationNodeInfo {

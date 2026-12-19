@@ -19,6 +19,7 @@ import type {
   FederationPairRequest,
   FederationStatusResponse,
   FederationTestResult,
+  IrohModuleActionResponse,
   GoalControlRequest,
   GoalDetail,
   GoalEventsPage,
@@ -514,6 +515,15 @@ export const api = {
     request<FederationConfigView>("/api/v1/federation/config", {
       method: "PUT",
       body: JSON.stringify(body),
+    }),
+  installIrohModule: () =>
+    request<IrohModuleActionResponse>("/api/v1/federation/iroh/install", {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+  uninstallIrohModule: () =>
+    request<IrohModuleActionResponse>("/api/v1/federation/iroh/install", {
+      method: "DELETE",
     }),
   createFederationToken: (body: CreateFederationTokenRequest) =>
     request<CreateFederationTokenResponse>("/api/v1/federation/tokens", {

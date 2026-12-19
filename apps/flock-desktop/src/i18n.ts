@@ -784,6 +784,14 @@ export interface Messages {
     irohHomeRelayLabel: string;
     irohOnlineBadge: string;
     irohOfflineBadge: string;
+    irohNotInstalledBadge: string;
+    irohNotInstalledHint: string;
+    irohDownloadBtn: string;
+    irohDownloadingBtn: string;
+    irohUninstallBtn: string;
+    irohUninstallingBtn: string;
+    irohDownloadStartedToast: string;
+    irohUninstalledToast: string;
     copyIrohUrlBtn: string;
     transportIrohDirect: string;
     transportIrohRelay: string;
@@ -1886,6 +1894,15 @@ const EN_MESSAGES: Messages = {
     irohHomeRelayLabel: "Home Relay",
     irohOnlineBadge: "Iroh Ready",
     irohOfflineBadge: "Iroh Inactive",
+    irohNotInstalledBadge: "Module Not Installed",
+    irohNotInstalledHint:
+      "Iroh P2P NAT traversal is an optional on-demand module kept out of the base installer to keep downloads small. Download it once to enable zero-config cross-NAT QUIC direct links.",
+    irohDownloadBtn: "Download Iroh Module",
+    irohDownloadingBtn: "Downloading {pct}%...",
+    irohUninstallBtn: "Uninstall Module",
+    irohUninstallingBtn: "Uninstalling...",
+    irohDownloadStartedToast: "Downloading Iroh P2P module in the background...",
+    irohUninstalledToast: "Uninstalled optional Iroh P2P module",
     copyIrohUrlBtn: "Copy iroh:// Address",
     transportIrohDirect: "Iroh Direct",
     transportIrohRelay: "Iroh Relay",
@@ -2981,6 +2998,15 @@ const ZH_MESSAGES: Messages = {
     irohHomeRelayLabel: "当前中继",
     irohOnlineBadge: "Iroh 就绪",
     irohOfflineBadge: "Iroh 未启动",
+    irohNotInstalledBadge: "模块未下载",
+    irohNotInstalledHint:
+      "Iroh P2P 内网穿透为可选独立模块，默认不随主安装包捆绑以保持极致轻巧；需要零配置跨公网打洞直连时，点击右侧按钮按需下载即可。",
+    irohDownloadBtn: "下载 Iroh 穿透模块",
+    irohDownloadingBtn: "下载中 {pct}%...",
+    irohUninstallBtn: "卸载模块",
+    irohUninstallingBtn: "卸载中...",
+    irohDownloadStartedToast: "已开始后台下载 Iroh 穿透模块...",
+    irohUninstalledToast: "已卸载可选 Iroh 穿透模块",
     copyIrohUrlBtn: "复制 iroh:// 地址",
     transportIrohDirect: "Iroh 直连",
     transportIrohRelay: "Iroh 中继",
