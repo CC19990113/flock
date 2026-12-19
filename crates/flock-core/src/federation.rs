@@ -1,7 +1,7 @@
 use crate::adapter::InboundMode;
 use crate::fs_util::atomic_write_bytes;
 use crate::types::{
-    ChatMessage, GoalTaskStatus, HarnessKind, SessionFilter, SessionStrategy,
+    ChatMessage, GoalTaskStatus, HarnessKind, Room, SessionFilter, SessionStrategy,
 };
 use crate::wire::StreamDeltaPayload;
 use crate::{FlockError, Result};
@@ -447,6 +447,10 @@ pub struct FederationStatusResponse {
     pub iroh_module_download_progress: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub iroh_module_download_error: Option<String>,
+    #[serde(default)]
+    pub iroh_module_update_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iroh_module_latest_version: Option<String>,
 }
 
 /// Response returned by `POST/DELETE /api/v1/federation/iroh/install`.
@@ -468,7 +472,20 @@ pub struct FederationRoomLink {
     pub remote_room_id: String,
     pub remote_peer_id: String,
     pub local_peer_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_token_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_node_id: Option<String>,
     pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FederationRoomMessagesResponse {
+    pub room: Room,
+    pub messages: Vec<ChatMessage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -723,6 +740,136 @@ pub fn normalize_federation_url(raw: &str) -> String {
     } else {
         trimmed.trim_end_matches('/').to_string()
     }
+}
+
+/// Returns `true` if `candidate` is strictly newer than `current` under SemVer 2.0.0.
+///
+/// Accepts an optional leading `v`/`V`, ignores build metadata (`+...`), and returns
+/// `false` if either input cannot be parsed as a valid `major.minor.patch[-prerelease]` version.
+pub fn is_semver_newer(candidate: &str, current: &str) -> bool {
+    match (parse_semver(candidate), parse_semver(current)) {
+        (Some(cand), Some(curr)) => cand > curr,
+        _ => false,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreReleaseId<'a> {
+    Numeric(u64),
+    AlphaNum(&'a str),
+}
+
+impl Ord for PreReleaseId<'_> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (self, other) {
+            (Self::Numeric(a), Self::Numeric(b)) => a.cmp(b),
+            (Self::Numeric(_), Self::AlphaNum(_)) => Ordering::Less,
+            (Self::AlphaNum(_), Self::Numeric(_)) => Ordering::Greater,
+            (Self::AlphaNum(a), Self::AlphaNum(b)) => a.as_bytes().cmp(b.as_bytes()),
+        }
+    }
+}
+
+impl PartialOrd for PreReleaseId<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedSemVer<'a> {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    prerelease: Vec<PreReleaseId<'a>>,
+}
+
+impl Ord for ParsedSemVer<'_> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        let core_cmp = (self.major, self.minor, self.patch).cmp(&(other.major, other.minor, other.patch));
+        if core_cmp != Ordering::Equal {
+            return core_cmp;
+        }
+        match (self.prerelease.is_empty(), other.prerelease.is_empty()) {
+            (true, true) => Ordering::Equal,
+            (true, false) => Ordering::Greater,
+            (false, true) => Ordering::Less,
+            (false, false) => {
+                for (a, b) in self.prerelease.iter().zip(other.prerelease.iter()) {
+                    let ord = a.cmp(b);
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                }
+                self.prerelease.len().cmp(&other.prerelease.len())
+            }
+        }
+    }
+}
+
+impl PartialOrd for ParsedSemVer<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn parse_semver_u64(raw: &str) -> Option<u64> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if raw.len() > 1 && raw.starts_with('0') {
+        return None;
+    }
+    raw.parse::<u64>().ok()
+}
+
+fn parse_semver(raw: &str) -> Option<ParsedSemVer<'_>> {
+    let trimmed = raw.trim();
+    let without_v = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    let without_build = without_v
+        .split_once('+')
+        .map(|(before, _)| before)
+        .unwrap_or(without_v);
+    let (core, pre_opt) = match without_build.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (without_build, None),
+    };
+    let mut parts = core.split('.');
+    let major = parse_semver_u64(parts.next()?)?;
+    let minor = parse_semver_u64(parts.next()?)?;
+    let patch = parse_semver_u64(parts.next()?)?;
+    if parts.next().is_some() {
+        return None;
+    }
+
+    let mut prerelease = Vec::new();
+    if let Some(pre) = pre_opt {
+        if pre.is_empty() {
+            return None;
+        }
+        for id in pre.split('.') {
+            if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+                return None;
+            }
+            if id.bytes().all(|b| b.is_ascii_digit()) {
+                prerelease.push(PreReleaseId::Numeric(parse_semver_u64(id)?));
+            } else {
+                prerelease.push(PreReleaseId::AlphaNum(id));
+            }
+        }
+    }
+
+    Some(ParsedSemVer {
+        major,
+        minor,
+        patch,
+        prerelease,
+    })
 }
 
 /// Loads [`FederationConfig`] from disk, generating and persisting defaults if absent.
@@ -1193,5 +1340,168 @@ mod tests {
         assert!(cfg.iroh_enabled);
         assert_eq!(cfg.iroh_relay_mode, IrohRelayMode::Default);
         assert!(cfg.iroh_custom_relay_url.is_none());
+    }
+
+    #[test]
+    fn is_semver_newer_precedence_and_validation() {
+        // Basic progression and v/V prefixes
+        assert!(is_semver_newer("0.3.0", "0.2.15"));
+        assert!(is_semver_newer("v0.3.0", "0.2.15"));
+        assert!(is_semver_newer("V0.3.0", "v0.2.15"));
+        assert!(is_semver_newer("1.0.0", "0.99.99"));
+        assert!(is_semver_newer("0.3.1", "0.3.0"));
+        assert!(is_semver_newer("0.4.0", "0.3.9"));
+
+        // Build metadata ignored
+        assert!(!is_semver_newer("0.3.0+build.1", "0.3.0+build.2"));
+        assert!(!is_semver_newer("0.3.0+20130313144700", "0.3.0"));
+        assert!(is_semver_newer("0.3.1+exp.sha.5114f85", "0.3.0+build.9"));
+        assert!(is_semver_newer("0.3.0+build.1", "0.3.0-beta.3+build.99"));
+
+        // Stable vs prerelease
+        assert!(is_semver_newer("0.3.0", "0.3.0-beta.3"));
+        assert!(!is_semver_newer("0.3.0-beta.3", "0.3.0"));
+        assert!(is_semver_newer("0.3.0-beta.3", "0.3.0-beta.2"));
+        assert!(is_semver_newer("0.3.0-beta.2", "0.2.15"));
+
+        // Numeric prerelease ordering (beta.10 > beta.2)
+        assert!(is_semver_newer("0.3.0-beta.10", "0.3.0-beta.2"));
+        assert!(!is_semver_newer("0.3.0-beta.2", "0.3.0-beta.10"));
+
+        // Numeric < alphanumeric, alphanumeric ASCII lexicographical, shorter prefix < longer
+        assert!(is_semver_newer("1.0.0-alpha", "1.0.0-1"));
+        assert!(!is_semver_newer("1.0.0-1", "1.0.0-alpha"));
+        assert!(is_semver_newer("1.0.0-beta", "1.0.0-alpha"));
+        assert!(is_semver_newer("1.0.0-rc.1", "1.0.0-beta.99"));
+        assert!(is_semver_newer("1.0.0-alpha.1", "1.0.0-alpha"));
+        assert!(is_semver_newer("1.0.0-alpha.beta", "1.0.0-alpha.1"));
+        assert!(is_semver_newer("1.0.0-Beta", "1.0.0-Alpha"));
+        assert!(is_semver_newer("1.0.0-alpha", "1.0.0-Alpha"));
+
+        // Equal versions and downgrades
+        assert!(!is_semver_newer("0.3.0", "0.3.0"));
+        assert!(!is_semver_newer("v0.3.0", "0.3.0"));
+        assert!(!is_semver_newer("0.3.0-beta.2", "0.3.0-beta.2"));
+        assert!(!is_semver_newer("0.2.15", "0.3.0"));
+        assert!(!is_semver_newer("0.3.0-beta.2", "0.3.0-beta.3"));
+
+        // Malformed inputs
+        assert!(!is_semver_newer("", "0.3.0"));
+        assert!(!is_semver_newer("0.3.0", ""));
+        assert!(!is_semver_newer("0.3", "0.2.0"));
+        assert!(!is_semver_newer("0.3.0.1", "0.3.0"));
+        assert!(!is_semver_newer("vv0.3.0", "0.2.0"));
+        assert!(!is_semver_newer("01.2.3", "0.2.0"));
+        assert!(!is_semver_newer("1.0.0-", "0.9.0"));
+        assert!(!is_semver_newer("1.0.0-alpha..1", "0.9.0"));
+        assert!(!is_semver_newer("1.0.0-01", "0.9.0"));
+        assert!(!is_semver_newer("1.0.0-bad_id", "0.9.0"));
+        assert!(!is_semver_newer("not-a-version", "0.9.0"));
+        assert!(!is_semver_newer("0.4.0", "not-a-version"));
+    }
+
+    #[test]
+    fn federation_room_link_serde_backwards_compat() {
+        let legacy_json = r#"{
+            "local_room_id": "room-local",
+            "remote_hub_id": "hub-1",
+            "remote_room_id": "room-remote",
+            "remote_peer_id": "claude",
+            "local_peer_id": "codex",
+            "updated_at": 1700000000
+        }"#;
+        let link: FederationRoomLink = serde_json::from_str(legacy_json).unwrap();
+        assert!(link.origin_token_id.is_none());
+        assert!(link.verified_node_id.is_none());
+        let reencoded = serde_json::to_value(&link).unwrap();
+        assert!(reencoded.get("origin_token_id").is_none());
+        assert!(reencoded.get("verified_node_id").is_none());
+
+        let with_ownership = FederationRoomLink {
+            origin_token_id: Some("tok-1".to_string()),
+            verified_node_id: Some("node-remote".to_string()),
+            ..link
+        };
+        let encoded = serde_json::to_string(&with_ownership).unwrap();
+        let decoded: FederationRoomLink = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, with_ownership);
+    }
+
+    #[test]
+    fn federation_status_response_iroh_update_serde_backwards_compat() {
+        let legacy_json = r#"{
+            "config": {
+                "node_id": "node-1",
+                "display_name": "Mac",
+                "enabled": true,
+                "listen_mode": "loopback_only",
+                "discoverable": true,
+                "allow_lan_pairing": true,
+                "allowed_hosts": [],
+                "allow_any_tunnel_host": false,
+                "allow_remote_verify_cmd": false,
+                "inbound_tokens": []
+            },
+            "bind_addr": "127.0.0.1:47200",
+            "lan_urls": [],
+            "discovery_port": 47201,
+            "hubs": [],
+            "discovered_lan_nodes": [],
+            "pending_pair_requests": []
+        }"#;
+        let status: FederationStatusResponse = serde_json::from_str(legacy_json).unwrap();
+        assert!(!status.iroh_module_update_available);
+        assert!(status.iroh_module_latest_version.is_none());
+        let reencoded = serde_json::to_value(&status).unwrap();
+        assert_eq!(reencoded["iroh_module_update_available"], false);
+        assert!(reencoded.get("iroh_module_latest_version").is_none());
+
+        let with_update = FederationStatusResponse {
+            iroh_module_update_available: true,
+            iroh_module_latest_version: Some("0.3.0".to_string()),
+            ..status
+        };
+        let decoded: FederationStatusResponse =
+            serde_json::from_str(&serde_json::to_string(&with_update).unwrap()).unwrap();
+        assert!(decoded.iroh_module_update_available);
+        assert_eq!(decoded.iroh_module_latest_version.as_deref(), Some("0.3.0"));
+    }
+
+    #[test]
+    fn federation_room_messages_response_serde_roundtrip() {
+        let legacy_json = r#"{
+            "room": {
+                "id": "room-1",
+                "title": "Sync",
+                "created_at": 10,
+                "updated_at": 20
+            },
+            "messages": [
+                {
+                    "id": "msg-1",
+                    "room_id": "room-1",
+                    "from_peer": "claude",
+                    "content": "hi",
+                    "created_at": 15
+                }
+            ],
+            "has_more": false
+        }"#;
+        let resp: FederationRoomMessagesResponse = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(resp.room.id, "room-1");
+        assert_eq!(resp.messages.len(), 1);
+        assert!(resp.next_cursor.is_none());
+        assert!(!resp.has_more);
+        let reencoded = serde_json::to_value(&resp).unwrap();
+        assert!(reencoded.get("next_cursor").is_none());
+
+        let paged = FederationRoomMessagesResponse {
+            next_cursor: Some("cursor-2".to_string()),
+            has_more: true,
+            ..resp
+        };
+        let decoded: FederationRoomMessagesResponse =
+            serde_json::from_str(&serde_json::to_string(&paged).unwrap()).unwrap();
+        assert_eq!(decoded, paged);
     }
 }
