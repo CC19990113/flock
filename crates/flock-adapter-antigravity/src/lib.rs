@@ -32,8 +32,8 @@ pub use installer::{
     inject_token_into_mcp_config, prepare_mcp_config_for_dest, upsert_query_param,
 };
 pub use layout::{
-    AGY_CLI_BINARY, ANTIGRAVITY_PEER_ID, APP_DATA_DIR_NAMES, AntigravityLayout, is_forbidden_path,
-    validate_session_id,
+    AGY_CLI_BINARY, ANTIGRAVITY_PEER_ID, APP_DATA_DIR_NAMES, AntigravityLayout, DaemonHubCandidate,
+    is_forbidden_path, validate_session_id,
 };
 pub use routes::{
     AntigravityHookLsEnv, AntigravityHookPayload, AntigravityHookRequest, AntigravityHookResponse,

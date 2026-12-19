@@ -15,7 +15,9 @@
 //!   and NEVER falsely reporting `delivered: true` for an unlistened `Existing` session.
 
 use crate::cli_stream::{AgyCliMode, DEFAULT_AGY_CLI_TIMEOUT, run_agy_cli};
-use crate::layout::{ANTIGRAVITY_PEER_ID, AntigravityLayout, validate_session_id};
+use crate::layout::{
+    ANTIGRAVITY_PEER_ID, AntigravityLayout, DaemonHubCandidate, validate_session_id,
+};
 use crate::routes::{
     AntigravityHookLsEnv, AntigravityHookPayload, AntigravityHookResponse,
     RegisterAntigravityEnvRequest, WaitInboxResponse,
@@ -40,12 +42,19 @@ use std::fmt;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Notify, RwLock, broadcast, watch};
+use tokio::task::JoinSet;
 
 const AGY_TAIL_POLL_INTERVAL: Duration = Duration::from_millis(350);
 const AGY_TAIL_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const AGY_TAIL_MAX_DURATION: Duration = Duration::from_secs(600);
+const DAEMON_DISCOVERY_COOLDOWN_MS: i64 = 15_000;
+const DAEMON_DISCOVERY_MAX_CANDIDATES: usize = 8;
+const DAEMON_PROBE_DISPATCH_TIMEOUT: Duration = Duration::from_millis(800);
+const DAEMON_PROBE_STATUS_TIMEOUT: Duration = Duration::from_millis(500);
+const DAEMON_PROBE_HOOK_TIMEOUT: Duration = Duration::from_millis(400);
 
 /// Purely in-memory Language Server registration entry (never persisted or logged).
 #[derive(Clone)]
@@ -121,6 +130,15 @@ impl AntigravityRegistry {
 
     pub async fn has_ls_entry(&self) -> bool {
         !self.ls_entries.read().await.is_empty()
+    }
+
+    pub async fn remove_ls(&self, conversation_id: &str) {
+        let mut map = self.ls_entries.write().await;
+        map.remove(conversation_id);
+        let mut latest = self.latest_ls_id.write().await;
+        if latest.as_deref() == Some(conversation_id) {
+            *latest = map.keys().next().cloned();
+        }
     }
 
     pub async fn upsert_live_session(
@@ -487,6 +505,7 @@ pub struct AntigravityRuntimeAdapter {
     agy_bin_override: Option<PathBuf>,
     probe_system_agy: bool,
     cli_timeout: Duration,
+    last_daemon_probe_ms: AtomicI64,
 }
 
 impl AntigravityRuntimeAdapter {
@@ -497,9 +516,15 @@ impl AntigravityRuntimeAdapter {
 
     /// Creates an adapter pinned to an explicit [`AntigravityLayout`].
     pub fn with_layout(layout: AntigravityLayout) -> Self {
+        // Antigravity LS always listens on loopback (`127.0.0.1` / `localhost`); bypass system
+        // HTTP/SOCKS proxies (such as Clash/Mihomo) so local RPCs are never intercepted.
+        let http_client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             layout,
-            http_client: reqwest::Client::new(),
+            http_client,
             registry: AntigravityRegistry::default(),
             inbox: AntigravityInbox::default(),
             tailer: AntigravityTailManager::default(),
@@ -509,6 +534,7 @@ impl AntigravityRuntimeAdapter {
             agy_bin_override: None,
             probe_system_agy: true,
             cli_timeout: flock_core::resolve_cli_idle_timeout(DEFAULT_AGY_CLI_TIMEOUT),
+            last_daemon_probe_ms: AtomicI64::new(0),
         }
     }
 
@@ -695,6 +721,7 @@ impl AntigravityRuntimeAdapter {
         };
 
         // Opportunistic in-memory LS registration if hook inherited ANTIGRAVITY_LS_ADDRESS/CSRF.
+        let mut registered_from_hook = false;
         if let Some(env) = ls_env {
             if !env.ls_address.trim().is_empty() && !env.csrf_token.trim().is_empty() {
                 self.registry
@@ -705,7 +732,15 @@ impl AntigravityRuntimeAdapter {
                         project_id: env.project_id,
                     })
                     .await;
+                registered_from_hook = true;
             }
+        }
+        // Antigravity command hooks do not receive ANTIGRAVITY_LS_ADDRESS/CSRF in process env;
+        // opportunistically discover the live LS from `<app_data_dir>/daemon/hub_<port>.json`.
+        if !registered_from_hook && !self.registry.has_ls_entry().await {
+            let _ = self
+                .discover_and_register_live_ls(false, DAEMON_PROBE_HOOK_TIMEOUT)
+                .await;
         }
 
         let workspace_path = payload
@@ -959,12 +994,91 @@ impl AntigravityRuntimeAdapter {
         })
     }
 
+    /// Discovers a live Antigravity Language Server from `<app_data_dir>/daemon/hub_*.json`
+    /// via a read-only Connect-JSON `ListConversations(pageSize=1)` probe, registers it in memory
+    /// (never written back to disk), and returns the entry.
+    pub async fn discover_and_register_live_ls(
+        &self,
+        force: bool,
+        probe_timeout: Duration,
+    ) -> Option<AntigravityEnvEntry> {
+        let now = now_unix_ms();
+        if !force {
+            let prev = self.last_daemon_probe_ms.load(Ordering::Relaxed);
+            if prev > 0 && now.saturating_sub(prev) < DAEMON_DISCOVERY_COOLDOWN_MS {
+                return None;
+            }
+        }
+        self.last_daemon_probe_ms.store(now, Ordering::Relaxed);
+
+        let mut candidates = self.layout.discover_daemon_hub_candidates();
+        if candidates.is_empty() {
+            return None;
+        }
+        candidates.truncate(DAEMON_DISCOVERY_MAX_CANDIDATES);
+
+        // Fast path: probe the newest primary hub file first (usually 2-5ms when Antigravity is running).
+        let first = candidates.remove(0);
+        if let Some(entry) = probe_daemon_hub_candidate(&self.http_client, &first, probe_timeout).await {
+            self.register_discovered_ls(&entry).await;
+            return Some(entry);
+        }
+
+        if candidates.is_empty() {
+            return None;
+        }
+
+        // Parallel fallback for remaining candidates so dead loopback ports on Windows
+        // (which can take ~1-2s each for WSAECONNREFUSED) never multiply latency sequentially.
+        let mut join_set = JoinSet::new();
+        for cand in candidates {
+            let client = self.http_client.clone();
+            join_set.spawn(async move {
+                probe_daemon_hub_candidate(&client, &cand, probe_timeout).await
+            });
+        }
+        while let Some(res) = join_set.join_next().await {
+            if let Ok(Some(entry)) = res {
+                join_set.abort_all();
+                self.register_discovered_ls(&entry).await;
+                return Some(entry);
+            }
+        }
+        None
+    }
+
+    async fn register_discovered_ls(&self, entry: &AntigravityEnvEntry) {
+        self.registry
+            .register_ls(RegisterAntigravityEnvRequest {
+                conversation_id: entry.conversation_id.clone(),
+                ls_address: entry.ls_address.clone(),
+                csrf_token: entry.csrf_token.clone(),
+                project_id: entry.project_id.clone(),
+            })
+            .await;
+    }
+
+    async fn resolve_or_discover_ls_entry(
+        &self,
+        force_probe: bool,
+        probe_timeout: Duration,
+    ) -> Option<AntigravityEnvEntry> {
+        if let Some(entry) = self.registry.any_ls_entry().await {
+            return Some(entry);
+        }
+        self.discover_and_register_live_ls(force_probe, probe_timeout)
+            .await
+    }
+
     async fn try_dispatch_app_new_conversation(
         &self,
         req: &AdapterDispatchRequest,
         prompt: &str,
     ) -> Result<Option<AdapterDispatchOutcome>> {
-        let Some(entry) = self.registry.any_ls_entry().await else {
+        let Some(entry) = self
+            .resolve_or_discover_ls_entry(true, DAEMON_PROBE_DISPATCH_TIMEOUT)
+            .await
+        else {
             return Ok(None);
         };
         let cwd = resolve_dispatch_cwd(req);
@@ -981,14 +1095,59 @@ impl AntigravityRuntimeAdapter {
             _ => Some(room_title.as_str()),
         };
 
-        let conv_id = create_conversation(
+        let conv_id = match create_conversation(
             &self.http_client,
             &entry,
             resolved_project_id.as_deref(),
             title,
             prompt,
         )
-        .await?;
+        .await
+        {
+            Ok(id) => id,
+            Err(first_err) => {
+                // Self-heal when Antigravity Desktop restarted on a new random LS port:
+                // evict the stale in-memory entry and re-discover from daemon `hub_*.json`.
+                self.registry.remove_ls(&entry.conversation_id).await;
+                match self
+                    .discover_and_register_live_ls(true, DAEMON_PROBE_DISPATCH_TIMEOUT)
+                    .await
+                {
+                    Some(refreshed)
+                        if refreshed.ls_address != entry.ls_address
+                            || refreshed.csrf_token != entry.csrf_token =>
+                    {
+                        let retry_project_id = cwd
+                            .as_deref()
+                            .and_then(|dir| {
+                                resolve_project_id_for_cwd(&self.layout.projects_dir(), dir)
+                            })
+                            .or_else(|| refreshed.project_id.clone());
+                        create_conversation(
+                            &self.http_client,
+                            &refreshed,
+                            retry_project_id.as_deref(),
+                            title,
+                            prompt,
+                        )
+                        .await?
+                    }
+                    Some(_) => {
+                        // Same LS endpoint is alive; surface the real CreateConversation error.
+                        return Err(first_err);
+                    }
+                    None => {
+                        // Cached LS died and no live daemon hub remains -> allow `agy` CLI fallback.
+                        tracing::debug!(
+                            error = %first_err,
+                            ls_address = %entry.ls_address,
+                            "evicted dead Antigravity LS entry; no live daemon hub discovered"
+                        );
+                        return Ok(None);
+                    }
+                }
+            }
+        };
 
         if let Some(first) = req.messages.first() {
             self.maybe_start_tail(&req.peer.id, &conv_id, &req.room_id, &first.id, None, true)
@@ -1029,7 +1188,15 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
     }
 
     async fn is_online(&self, peer: &PeerProfile) -> bool {
-        let app_live = self.registry.has_ls_entry().await
+        if peer.permissions.dispatch_preference == DispatchPreference::CliOnly {
+            return self.resolve_agy_binary().is_some();
+        }
+        let has_ls = self.registry.has_ls_entry().await
+            || self
+                .discover_and_register_live_ls(false, DAEMON_PROBE_STATUS_TIMEOUT)
+                .await
+                .is_some();
+        let app_live = has_ls
             || self.registry.has_live_sessions().await
             || !self.inbox.waiter_session_ids().await.is_empty();
         let cli_ready = self.resolve_agy_binary().is_some();
@@ -1081,11 +1248,32 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
             merge_session_entry(&mut by_id, summary_ref, false);
         }
 
-        // 2. Live Connect-JSON `ListConversations` when LS is registered
-        if let Some(entry) = self.registry.any_ls_entry().await {
-            if let Ok(ls_sessions) =
-                list_conversations(&self.http_client, &entry, &peer.id).await
-            {
+        // 2. Live Connect-JSON `ListConversations` when LS is registered or auto-discovered
+        if let Some(entry) = self
+            .resolve_or_discover_ls_entry(false, DAEMON_PROBE_STATUS_TIMEOUT)
+            .await
+        {
+            let ls_result = match list_conversations(&self.http_client, &entry, &peer.id).await {
+                Ok(sessions) => Ok(sessions),
+                Err(err) => {
+                    self.registry.remove_ls(&entry.conversation_id).await;
+                    if let Some(refreshed) = self
+                        .discover_and_register_live_ls(false, DAEMON_PROBE_STATUS_TIMEOUT)
+                        .await
+                    {
+                        if refreshed.ls_address != entry.ls_address
+                            || refreshed.csrf_token != entry.csrf_token
+                        {
+                            list_conversations(&self.http_client, &refreshed, &peer.id).await
+                        } else {
+                            Err(err)
+                        }
+                    } else {
+                        Err(err)
+                    }
+                }
+            };
+            if let Ok(ls_sessions) = ls_result {
                 for mut s in ls_sessions {
                     // Enrich LS response with workspace_path / title from summaries_db if missing.
                     if let Some(sum) = summaries.get(&s.session_id) {
@@ -1395,7 +1583,7 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
             channel: "app".to_string(),
             delivered: false,
             defer_reason: Some(
-                "No Antigravity Language Server registered in memory and no `agy` CLI fallback available"
+                "No live Antigravity Language Server found (checked in-memory registry and daemon hub_*.json) and no `agy` CLI fallback available"
                     .to_string(),
             ),
             direct_reply: None,
@@ -1420,6 +1608,43 @@ fn ls_base_url(ls_address: &str) -> String {
     } else {
         format!("http://{trimmed}")
     }
+}
+
+/// Read-only probe against a discovered `hub_<port>.json` candidate to confirm the
+/// Antigravity `ConversationService` is alive on loopback and accepts its CSRF token.
+async fn probe_daemon_hub_candidate(
+    client: &reqwest::Client,
+    cand: &DaemonHubCandidate,
+    timeout: Duration,
+) -> Option<AntigravityEnvEntry> {
+    let ls_address = format!("127.0.0.1:{}", cand.http_port);
+    let url = format!(
+        "{}/product.v1.ConversationService/ListConversations",
+        ls_base_url(&ls_address)
+    );
+    let resp = client
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .header("Connect-Protocol-Version", "1")
+        .header("x-antigravity-csrf-token", &cand.csrf_token)
+        .json(&json!({
+            "pageSize": 1,
+            "includeArchived": false
+        }))
+        .timeout(timeout)
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    Some(AntigravityEnvEntry {
+        conversation_id: format!("__daemon_hub_{}__", cand.http_port),
+        ls_address,
+        csrf_token: cand.csrf_token.clone(),
+        project_id: None,
+        registered_at: now_unix_ms(),
+    })
 }
 
 fn map_ls_run_state(raw: Option<&str>) -> RunState {

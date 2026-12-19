@@ -1154,3 +1154,230 @@ async fn inbox_remove_messages_by_id_dedupes_targeted_and_global_queues() {
         .await;
     assert!(inbox.try_drain_nonblocking("conv-2").await.is_empty());
 }
+
+// ============================================================================
+// 5. Daemon `hub_<port>.json` LS Auto-Discovery & Restart Self-Healing Tests
+// ============================================================================
+
+async fn spawn_mock_antigravity_ls(
+    expected_csrf: &'static str,
+    created_conv_id: &'static str,
+) -> (u16, tokio::task::JoinHandle<()>) {
+    use axum::http::{HeaderMap, StatusCode};
+    let app = Router::new()
+        .route(
+            "/product.v1.ConversationService/ListConversations",
+            post(move |headers: HeaderMap, Json(_body): Json<Value>| async move {
+                let csrf = headers
+                    .get("x-antigravity-csrf-token")
+                    .and_then(|v| v.to_str().ok());
+                if csrf != Some(expected_csrf) {
+                    return (StatusCode::FORBIDDEN, Json(json!({"error": "bad csrf"})));
+                }
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "conversations": [
+                            {
+                                "id": "conv-live-from-daemon",
+                                "annotations": {"title": "Live Daemon Conv"},
+                                "state": {"runState": "RUN_STATE_IDLE"}
+                            }
+                        ]
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/product.v1.ConversationService/CreateConversation",
+            post(move |headers: HeaderMap, Json(_body): Json<Value>| async move {
+                let csrf = headers
+                    .get("x-antigravity-csrf-token")
+                    .and_then(|v| v.to_str().ok());
+                if csrf != Some(expected_csrf) {
+                    return (StatusCode::FORBIDDEN, Json(json!({"error": "bad csrf"})));
+                }
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "conversation": {"id": created_conv_id}
+                    })),
+                )
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (port, handle)
+}
+
+#[tokio::test]
+async fn new_session_auto_discovers_live_daemon_hub_and_skips_stale_hubs() {
+    let (live_port, server_handle) =
+        spawn_mock_antigravity_ls("csrf-live-daemon", "conv-auto-discovered").await;
+    // Reserve & immediately close a port so we have a guaranteed dead loopback port.
+    let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_port = dead_listener.local_addr().unwrap().port();
+    drop(dead_listener);
+
+    let tmp = TempDir::new().unwrap();
+    let layout = AntigravityLayout::from_roots(tmp.path().join("home"), tmp.path().join("gemini"));
+    let daemon_dir = layout.gemini_home.join("antigravity").join("daemon");
+    fs::create_dir_all(&daemon_dir).unwrap();
+
+    // Write a stale hub file with wrong/dead port + a valid live hub file.
+    fs::write(
+        daemon_dir.join(format!("hub_{dead_port}.json")),
+        json!({
+            "pid": 999999,
+            "httpPort": dead_port,
+            "lsVersion": "2.33.0",
+            "csrfToken": "csrf-stale-dead"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        daemon_dir.join(format!("hub_{live_port}.json")),
+        json!({
+            "pid": 12345,
+            "httpPort": live_port,
+            "lsVersion": "2.42.0",
+            "subclientType": "hub",
+            "csrfToken": "csrf-live-daemon"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Verify CSRF redaction on DaemonHubCandidate Debug output.
+    let cands = layout.discover_daemon_hub_candidates();
+    assert_eq!(cands.len(), 2);
+    let dbg = format!("{cands:?}");
+    assert!(!dbg.contains("csrf-live-daemon"));
+    assert!(!dbg.contains("csrf-stale-dead"));
+    assert!(dbg.contains("[REDACTED]"));
+
+    // No in-memory register_env call, no agy CLI binary — matches Windows after flockd restart!
+    let adapter = AntigravityRuntimeAdapter::with_layout(layout).without_system_agy_probe();
+    let peer = make_peer(DispatchPreference::AppFirst);
+
+    // is_online auto-discovers the live daemon hub even before any hook fires.
+    assert!(adapter.is_online(&peer).await);
+    assert!(adapter.registry().has_ls_entry().await);
+
+    // New-session dispatch succeeds via discovered LS without manual register-env or agy CLI.
+    let outcome = adapter
+        .dispatch(AdapterDispatchRequest {
+            peer: peer.clone(),
+            room_id: "room-win-muse".to_string(),
+            session_key: "new:room-win-muse".to_string(),
+            strategy: SessionStrategy::New {
+                title: Some("Muse Test".to_string()),
+                cwd: Some("c:/Users/cc/Desktop/flock".to_string()),
+            },
+            messages: vec![make_msg("m-muse-1", "room-win-muse", "remote:muse:muse", "hello")],
+            caller_workspace: None,
+            is_new_session: true,
+            timeout_secs: None,
+        })
+        .await
+        .unwrap();
+
+    assert!(outcome.delivered);
+    assert_eq!(outcome.channel, "app_ls");
+    assert_eq!(outcome.actual_session_id, "conv-auto-discovered");
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn hook_without_ls_env_auto_discovers_daemon_hub_and_dispatch_self_heals_after_ls_restart() {
+    let (port_v1, server_v1) = spawn_mock_antigravity_ls("csrf-v1", "conv-v1").await;
+
+    let tmp = TempDir::new().unwrap();
+    let layout = AntigravityLayout::from_roots(tmp.path().join("home"), tmp.path().join("gemini"));
+    let daemon_dir = layout.gemini_home.join("antigravity").join("daemon");
+    fs::create_dir_all(&daemon_dir).unwrap();
+    fs::write(
+        daemon_dir.join(format!("hub_{port_v1}.json")),
+        json!({
+            "pid": 1111,
+            "httpPort": port_v1,
+            "lsVersion": "2.42.0",
+            "subclientType": "hub",
+            "csrfToken": "csrf-v1"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let adapter = AntigravityRuntimeAdapter::with_layout(layout).without_system_agy_probe();
+    let peer = make_peer(DispatchPreference::AppFirst);
+
+    // 1. Real-world Antigravity Desktop hook passes `ls_env: None`; hook should auto-discover LS v1.
+    let hook_resp = adapter
+        .handle_hook(
+            "SessionStart",
+            &AntigravityHookPayload {
+                conversation_id: Some("conv-win-1".to_string()),
+                cwd: Some("c:/Users/cc/Desktop/flock".to_string()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(hook_resp, AntigravityHookResponse::empty());
+    let entry_v1 = adapter
+        .registry()
+        .any_ls_entry()
+        .await
+        .expect("hook should auto-discover live daemon hub LS");
+    assert_eq!(entry_v1.ls_address, format!("127.0.0.1:{port_v1}"));
+
+    // 2. Simulate Antigravity Desktop restarting onto a new random port (v1 dies, v2 starts).
+    server_v1.abort();
+    let (port_v2, server_v2) = spawn_mock_antigravity_ls("csrf-v2", "conv-after-restart").await;
+    fs::write(
+        daemon_dir.join(format!("hub_{port_v2}.json")),
+        json!({
+            "pid": 2222,
+            "httpPort": port_v2,
+            "lsVersion": "2.42.1",
+            "subclientType": "hub",
+            "csrfToken": "csrf-v2"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // 3. Dispatch hits stale v1, evicts it, auto-discovers v2, and succeeds seamlessly!
+    let outcome = adapter
+        .dispatch(AdapterDispatchRequest {
+            peer,
+            room_id: "room-restart".to_string(),
+            session_key: "new:room-restart".to_string(),
+            strategy: SessionStrategy::New {
+                title: Some("After Restart".to_string()),
+                cwd: None,
+            },
+            messages: vec![make_msg("m-2", "room-restart", "human", "retry me")],
+            caller_workspace: None,
+            is_new_session: true,
+            timeout_secs: None,
+        })
+        .await
+        .unwrap();
+    assert!(outcome.delivered);
+    assert_eq!(outcome.channel, "app_ls");
+    assert_eq!(outcome.actual_session_id, "conv-after-restart");
+
+    let entry_v2 = adapter.registry().any_ls_entry().await.unwrap();
+    assert_eq!(entry_v2.ls_address, format!("127.0.0.1:{port_v2}"));
+
+    server_v2.abort();
+}

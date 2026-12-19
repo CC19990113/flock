@@ -5,6 +5,8 @@ use flock_core::paths::{
     gemini_home, is_forbidden_config_path, is_forbidden_config_path_with_roots, user_home_dir,
 };
 use flock_installer::InstallerPaths;
+use serde::Deserialize;
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 /// The three Antigravity `<app_data_dir>` subdirectories under `$GEMINI_HOME`:
@@ -18,6 +20,47 @@ pub const ANTIGRAVITY_PEER_ID: &str = "antigravity";
 
 /// Canonical Antigravity CLI binary name.
 pub const AGY_CLI_BINARY: &str = "agy";
+
+/// Candidate Antigravity Language Server daemon endpoint discovered from
+/// `<app_data_dir>/daemon/hub_<port>.json` (CSRF token redacted in `Debug`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct DaemonHubCandidate {
+    pub path: PathBuf,
+    pub http_port: u16,
+    pub csrf_token: String,
+    pub pid: Option<u32>,
+    pub ls_version: Option<String>,
+    pub subclient_type: Option<String>,
+    pub modified_ms: u128,
+}
+
+impl fmt::Debug for DaemonHubCandidate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DaemonHubCandidate")
+            .field("path", &self.path)
+            .field("http_port", &self.http_port)
+            .field("csrf_token", &"[REDACTED]")
+            .field("pid", &self.pid)
+            .field("ls_version", &self.ls_version)
+            .field("subclient_type", &self.subclient_type)
+            .field("modified_ms", &self.modified_ms)
+            .finish()
+    }
+}
+
+#[derive(Deserialize)]
+struct RawDaemonHubFile {
+    #[serde(rename = "httpPort", default)]
+    http_port: u16,
+    #[serde(rename = "csrfToken", default)]
+    csrf_token: String,
+    #[serde(default)]
+    pid: Option<u32>,
+    #[serde(rename = "lsVersion", default)]
+    ls_version: Option<String>,
+    #[serde(rename = "subclientType", default)]
+    subclient_type: Option<String>,
+}
 
 /// Resolved filesystem layout rooted at `$HOME` and `$GEMINI_HOME`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,6 +130,89 @@ impl AntigravityLayout {
             .into_iter()
             .map(|dir| dir.join("conversation_summaries.db"))
             .collect()
+    }
+
+    /// Returns all 3 `<app_data_dir>/daemon` directories where Antigravity writes
+    /// live `hub_<port>.json` discovery files.
+    pub fn daemon_dirs(&self) -> Vec<PathBuf> {
+        self.app_data_dirs()
+            .into_iter()
+            .map(|dir| dir.join("daemon"))
+            .collect()
+    }
+
+    /// Scans all `<app_data_dir>/daemon/hub_*.json` discovery files (read-only),
+    /// ordered with primary `"hub"` entries first and newest modification time first.
+    pub fn discover_daemon_hub_candidates(&self) -> Vec<DaemonHubCandidate> {
+        let mut out = Vec::new();
+        for dir in self.daemon_dirs() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let lower = file_name.to_ascii_lowercase();
+                if !lower.starts_with("hub_") || !lower.ends_with(".json") {
+                    continue;
+                }
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                if !meta.is_file() {
+                    continue;
+                }
+                let Ok(raw) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                let Ok(parsed) = serde_json::from_str::<RawDaemonHubFile>(&raw) else {
+                    continue;
+                };
+                let csrf = parsed.csrf_token.trim().to_string();
+                if parsed.http_port == 0 || csrf.is_empty() {
+                    continue;
+                }
+                let modified_ms = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                out.push(DaemonHubCandidate {
+                    path,
+                    http_port: parsed.http_port,
+                    csrf_token: csrf,
+                    pid: parsed.pid,
+                    ls_version: parsed
+                        .ls_version
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty()),
+                    subclient_type: parsed
+                        .subclient_type
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty()),
+                    modified_ms,
+                });
+            }
+        }
+
+        out.sort_by(|a, b| {
+            let a_primary = a
+                .subclient_type
+                .as_deref()
+                .is_none_or(|t| t.eq_ignore_ascii_case("hub"));
+            let b_primary = b
+                .subclient_type
+                .as_deref()
+                .is_none_or(|t| t.eq_ignore_ascii_case("hub"));
+            b_primary
+                .cmp(&a_primary)
+                .then_with(|| b.modified_ms.cmp(&a.modified_ms))
+                .then_with(|| a.http_port.cmp(&b.http_port))
+        });
+        out
     }
 
     /// Global Antigravity MCP config (`$GEMINI_HOME/config/mcp_config.json`), shared by App/CLI/IDE.
