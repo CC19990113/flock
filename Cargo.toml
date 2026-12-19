@@ -5,6 +5,7 @@ members = [
     "crates/flock-store",
     "crates/flock-installer",
     "crates/flock-hub",
+    "crates/flock-iroh-gateway",
     "crates/flock-cli",
     "crates/flock-sessiongraph",
     "crates/flock-assets",
@@ -20,7 +21,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.14"
+version = "0.2.15-beta.3"
 edition = "2024"
 license = "MIT"
 authors = ["Flock Contributors"]
@@ -32,6 +33,7 @@ axum = { version = "0.8", features = ["ws", "macros"] }
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = "0.3"
+iroh = { version = "1.7", default-features = false, features = ["fast-apple-datapath", "portmapper", "tls-ring"] }
 rayon = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rmcp = { version = "3", features = ["server", "macros", "transport-streamable-http-server"] }
@@ -52,3 +54,8 @@ url = "2.5"
 uuid = { version = "1", features = ["v4", "serde"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 zstd = "0.13"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

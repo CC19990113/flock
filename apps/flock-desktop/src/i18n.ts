@@ -62,6 +62,8 @@ export interface Messages {
     syncingPillTooltip: string;
     collapseSidebar: string;
     expandSidebar: string;
+    onboardingBtn: string;
+    onboardingTooltip: string;
   };
   rooms: {
     roomsHeading: string;
@@ -390,6 +392,7 @@ export interface Messages {
     zeroInterferenceTitle: string;
     zeroInterferenceDesc: string;
     resetDefaults: string;
+    replayOnboarding: string;
     sessiongraphTitle: string;
     sessiongraphDesc: string;
     setupSourcesBtn: string;
@@ -772,6 +775,30 @@ export interface Messages {
     allowAnyTunnelHostDesc: string;
     allowRemoteVerifyLabel: string;
     allowRemoteVerifyDesc: string;
+    irohEnabledLabel: string;
+    irohEnabledDesc: string;
+    irohRelayModeLabel: string;
+    irohRelayDefault: string;
+    irohRelayCustom: string;
+    irohRelayDisabled: string;
+    irohCustomRelayUrlLabel: string;
+    irohCustomRelayUrlPlaceholder: string;
+    irohAddressLabel: string;
+    irohHomeRelayLabel: string;
+    irohOnlineBadge: string;
+    irohOfflineBadge: string;
+    irohNotInstalledBadge: string;
+    irohNotInstalledHint: string;
+    irohDownloadBtn: string;
+    irohDownloadingBtn: string;
+    irohUninstallBtn: string;
+    irohUninstallingBtn: string;
+    irohDownloadStartedToast: string;
+    irohUninstalledToast: string;
+    copyIrohUrlBtn: string;
+    transportIrohDirect: string;
+    transportIrohRelay: string;
+    transportWs: string;
     saveConfigBtn: string;
     savingConfigBtn: string;
     configSavedToast: string;
@@ -841,6 +868,75 @@ export interface Messages {
     pairToastTitle: string;
     pairToastDesc: string;
     viewFederationBtn: string;
+    guideBtnShow: string;
+    guideBtnHide: string;
+    guideTitle: string;
+    guideSubtitle: string;
+    guideModeIrohTab: string;
+    guideModeIrohBadge: string;
+    guideModeIrohSummary: string;
+    guideModeIrohSteps: Array<{ title: string; detail: string }>;
+    guideModeLanTab: string;
+    guideModeLanBadge: string;
+    guideModeLanSummary: string;
+    guideModeLanSteps: Array<{ title: string; detail: string }>;
+    guideModeTunnelTab: string;
+    guideModeTunnelBadge: string;
+    guideModeTunnelSummary: string;
+    guideModeTunnelSteps: Array<{ title: string; detail: string }>;
+    guideUsageTitle: string;
+    guideUsageItems: Array<{ label: string; detail: string }>;
+    guideSecurityNote: string;
+  };
+  onboarding: {
+    dialogAria: string;
+    badge: string;
+    stepCounter: string;
+    skipBtn: string;
+    prevBtn: string;
+    nextBtn: string;
+    finishBtn: string;
+    livePeersHint: string;
+    liveHarnessesHint: string;
+    steps: [
+      {
+        navLabel: string;
+        title: string;
+        subtitle: string;
+        highlights: Array<{ title: string; desc: string }>;
+        zeroInterference: string;
+      },
+      {
+        navLabel: string;
+        title: string;
+        subtitle: string;
+        bullets: Array<{ title: string; desc: string }>;
+        actionLabel: string;
+      },
+      {
+        navLabel: string;
+        title: string;
+        subtitle: string;
+        bullets: Array<{ title: string; desc: string }>;
+        actionLabel: string;
+      },
+      {
+        navLabel: string;
+        title: string;
+        subtitle: string;
+        bullets: Array<{ title: string; desc: string }>;
+        actionLabel: string;
+      },
+      {
+        navLabel: string;
+        title: string;
+        subtitle: string;
+        bullets: Array<{ title: string; desc: string }>;
+        federationTip: string;
+        quickJumpHarnesses: string;
+        quickJumpFederation: string;
+      }
+    ];
   };
 }
 
@@ -934,6 +1030,8 @@ const EN_MESSAGES: Messages = {
     syncingPillTooltip: "SessionGraph sync in progress — click to view live progress",
     collapseSidebar: "Collapse Sidebar",
     expandSidebar: "Expand Sidebar",
+    onboardingBtn: "Guide",
+    onboardingTooltip: "Open quick start onboarding tour",
   },
   rooms: {
     roomsHeading: "Rooms ({count})",
@@ -1436,6 +1534,7 @@ const EN_MESSAGES: Messages = {
     zeroInterferenceDesc:
       "Stored locally for Flock Desktop UI — never reads or modifies any harness model, provider, or config.",
     resetDefaults: "Reset to Defaults",
+    replayOnboarding: "Replay Quick Tour",
     sessiongraphTitle: "SessionGraph History Sources",
     sessiongraphDesc:
       "Configure which local AI harness histories are indexed into Flock's isolated search database.",
@@ -1839,7 +1938,7 @@ const EN_MESSAGES: Messages = {
     refreshBtn: "Refresh",
     localCardTitle: "Local Node & Tunnel Exposure",
     localCardDesc:
-      "Controls how remote Flock nodes connect to this machine over LAN or NAT traversal tunnels (frp, Cloudflare Tunnel, Tailscale, SSH -L).",
+      "Controls how remote Flock nodes connect to this machine over built-in Iroh P2P NAT traversal, LAN direct, or external tunnels (Tailscale, Cloudflare Tunnel, frp, SSH -L).",
     enabledLabel: "Enable Inbound Federation",
     enabledDesc: "Allow paired or token-authenticated remote Flock nodes to connect and invoke peers here.",
     displayNameLabel: "Node Display Name",
@@ -1848,8 +1947,8 @@ const EN_MESSAGES: Messages = {
     listenLan: "0.0.0.0 All Interfaces (LAN Direct + Tunnel)",
     discoverableLabel: "LAN UDP Auto-Discovery",
     discoverableDesc: "Broadcast node presence on local subnet so nearby machines can discover and pair.",
-    allowLanPairingLabel: "Allow Consent Pairing Requests",
-    allowLanPairingDesc: "Accept incoming pairing requests that require your explicit 6-digit code approval.",
+    allowLanPairingLabel: "Allow Consent Pairing Requests (LAN / Iroh)",
+    allowLanPairingDesc: "Accept incoming pairing requests (LAN or iroh://) that require your explicit 6-digit code approval.",
     externalUrlLabel: "External Tunnel / Public URL",
     externalUrlPlaceholder: "https://mac-flock.trycloudflare.com (optional)",
     allowedHostsLabel: "Allowed Tunnel / Proxy Hostnames (comma-separated)",
@@ -1858,6 +1957,31 @@ const EN_MESSAGES: Messages = {
     allowAnyTunnelHostDesc: "Permit any Host header for Bearer-authenticated requests (useful behind dynamic tunnels; browser Origin remains strictly blocked).",
     allowRemoteVerifyLabel: "Allow Remote Goal verify_cmd",
     allowRemoteVerifyDesc: "Security gate: disabled by default so remote Goals cannot execute shell verify commands on this machine.",
+    irohEnabledLabel: "Built-in P2P NAT Traversal (Iroh QUIC)",
+    irohEnabledDesc: "Zero-TUN, zero-admin encrypted QUIC hole punching with public/custom relay fallback. Inactive with zero outbound network traffic when Federation is disabled.",
+    irohRelayModeLabel: "Iroh Relay Mode",
+    irohRelayDefault: "Default Public Relays (n0, Zero-Server)",
+    irohRelayCustom: "Custom Self-Hosted iroh-relay",
+    irohRelayDisabled: "Disabled (Direct IP / LAN Only)",
+    irohCustomRelayUrlLabel: "Custom iroh-relay URL",
+    irohCustomRelayUrlPlaceholder: "https://relay.example.com",
+    irohAddressLabel: "Iroh P2P Address",
+    irohHomeRelayLabel: "Home Relay",
+    irohOnlineBadge: "Iroh Ready",
+    irohOfflineBadge: "Iroh Inactive",
+    irohNotInstalledBadge: "Module Not Installed",
+    irohNotInstalledHint:
+      "Iroh P2P NAT traversal is an optional on-demand module kept out of the base installer to keep downloads small. Download it once to enable zero-config cross-NAT QUIC direct links.",
+    irohDownloadBtn: "Download Iroh Module",
+    irohDownloadingBtn: "Downloading {pct}%...",
+    irohUninstallBtn: "Uninstall Module",
+    irohUninstallingBtn: "Uninstalling...",
+    irohDownloadStartedToast: "Downloading Iroh P2P module in the background...",
+    irohUninstalledToast: "Uninstalled optional Iroh P2P module",
+    copyIrohUrlBtn: "Copy iroh:// Address",
+    transportIrohDirect: "Iroh Direct",
+    transportIrohRelay: "Iroh Relay",
+    transportWs: "WS",
     saveConfigBtn: "Save Node Settings",
     savingConfigBtn: "Saving...",
     configSavedToast: "Federation settings saved.",
@@ -1884,7 +2008,7 @@ const EN_MESSAGES: Messages = {
     pairingDisabledBadge: "Pairing Off",
     pairPromptPrefixLabel: "Optional peer prefix (e.g. win)",
     pairStartedToast: "Pairing request sent — verification code: {code}",
-    manualPairUrlPlaceholder: "Or enter target Flock URL (e.g. http://192.168.1.50:47200)",
+    manualPairUrlPlaceholder: "Enter target LAN/Tunnel URL or iroh://<EndpointId>",
     manualPairBtn: "Send Pair Request",
     incomingPairTitle: "Incoming Approval Requests ({count})",
     outgoingPairTitle: "Outgoing Pairing Status",
@@ -1907,9 +2031,9 @@ const EN_MESSAGES: Messages = {
     hubPrefixLabel: "Prefix",
     hubModePaired: "Paired",
     hubModeManual: "Manual",
-    hubUrlLabel: "Primary URL (http/https)",
-    hubFallbackUrlsLabel: "Fallback URLs (one per line or comma-separated)",
-    hubFallbackUrlsPlaceholder: "http://192.168.1.88:47200",
+    hubUrlLabel: "Primary URL (http / https / iroh://)",
+    hubFallbackUrlsLabel: "Fallback URLs (LAN, Tunnel, or iroh://; one per line or comma-separated)",
+    hubFallbackUrlsPlaceholder: "iroh://<EndpointId>\nhttp://192.168.1.88:47200",
     hubTokenLabel: "Remote Federation Bearer Token",
     hubTokenKeepPlaceholder: "Leave empty to keep existing token",
     hubAutoSyncLabel: "Auto-sync remote peers into Roster (as prefix:peer)",
@@ -1927,6 +2051,200 @@ const EN_MESSAGES: Messages = {
     pairToastTitle: "LAN Pairing Request from {name}",
     pairToastDesc: "Code: {code} ({ip})",
     viewFederationBtn: "Review",
+    guideBtnShow: "Usage Guide",
+    guideBtnHide: "Hide Guide",
+    guideTitle: "How to Use Remote Federation",
+    guideSubtitle: "Connect Flock across Mac and Windows machines in 3–4 steps, then call remote AIs just like local peers.",
+    guideModeIrohTab: "Internet P2P (Iroh)",
+    guideModeIrohBadge: "Recommended · Zero Server",
+    guideModeIrohSummary: "Best for connecting machines across different networks (home ↔ office / Mac ↔ Windows) without configuring VPN, router ports, or servers.",
+    guideModeIrohSteps: [
+      {
+        title: "Download the optional Iroh module on both machines",
+        detail: "In the \"Local Iroh NAT Address\" card below, click \"Download Iroh Module\" on both machines (downloaded on demand into ~/.flock/bin so the base installer stays small).",
+      },
+      {
+        title: "Enable inbound Federation + Iroh & copy your iroh:// address",
+        detail: "Turn on \"Enable Remote Federation Inbound\" and \"Built-in P2P NAT Gateway (Iroh QUIC)\", then click \"Save Local Config\". Once status shows \"Iroh Ready\", copy the iroh://... address.",
+      },
+      {
+        title: "Establish trust (6-digit pairing OR manual token)",
+        detail: "Option A (Pairing): On the target machine, turn on \"Allow Consent Pairing Requests\" and save. On the initiating machine, paste the target's iroh://... address into the Pairing box below, send request, verify the 6-digit code on both sides, and approve. Option B (Manual): Generate an Inbound Token (flk_fed_...) on the target, then click \"Add Remote Node Manually\" on the other side and fill in the iroh:// URL + token.",
+      },
+      {
+        title: "Verify connection & transport",
+        detail: "In \"Connected Remote Nodes\" at the bottom, confirm the node shows Online + \"Iroh Direct\" (or \"Iroh Relay\"), then click \"Test\" or \"Sync Peers\".",
+      },
+    ],
+    guideModeLanTab: "Same LAN Auto-Discovery",
+    guideModeLanBadge: "Fastest on Same Wi-Fi",
+    guideModeLanSummary: "Best when both machines share the same local Wi-Fi or Ethernet network and you want direct sub-millisecond LAN traffic.",
+    guideModeLanSteps: [
+      {
+        title: "Enable inbound & LAN discovery on both machines",
+        detail: "Turn on \"Enable Remote Federation Inbound\", \"LAN UDP Discovery Broadcast\", and \"Allow Consent Pairing Requests\". Change \"Listen Interface Mode\" to \"0.0.0.0 All Interfaces\" and click \"Save Local Config\".",
+      },
+      {
+        title: "Allow local firewall access",
+        detail: "Make sure macOS/Windows Firewall allows Flock on TCP port 47200 and LAN UDP discovery broadcasts.",
+      },
+      {
+        title: "Click Pair on the discovered node",
+        detail: "Within a few seconds, the other machine appears under \"LAN Auto-Discovery & Consent Pairing\". Set a short prefix (e.g. win or mac) and click \"Pair\".",
+      },
+      {
+        title: "Match the 6-digit code & approve",
+        detail: "Confirm the 6-digit verification code matches on both screens and click \"Approve\" on the receiving machine. Bidirectional trust and peer sync complete automatically.",
+      },
+    ],
+    guideModeTunnelTab: "Existing Tunnel / Reverse Proxy",
+    guideModeTunnelBadge: "Tailscale · frp · Cloudflare",
+    guideModeTunnelSummary: "Use your existing Tailscale, WireGuard, Cloudflare Tunnel, frp, or SSH -L setup, optionally combining with iroh:// as an automatic fallback.",
+    guideModeTunnelSteps: [
+      {
+        title: "Expose port 47200 over your tunnel",
+        detail: "Start your Tailscale / frp / Cloudflare Tunnel pointing to the target machine's Flock port (default 47200).",
+      },
+      {
+        title: "Configure allowed Host & generate an Inbound Token",
+        detail: "On the target machine, enable \"Enable Remote Federation Inbound\", add your tunnel domain to \"Allowed Tunnel / Proxy Hostnames\" (or enable \"Allow Any Reverse-Proxy Host\"), save, and create an Inbound Token (flk_fed_...).",
+      },
+      {
+        title: "Add the remote node with optional fallback URLs",
+        detail: "On the other machine, click \"Add Remote Node Manually\", enter http://<tailscale-ip>:47200 or https://<domain> as Primary URL, paste the token, and optionally put the target's iroh://... address in Fallback URLs for automatic failover.",
+      },
+    ],
+    guideUsageTitle: "How to Use Remote Nodes After Connecting",
+    guideUsageItems: [
+      {
+        label: "Rooms & Roster",
+        detail: "Remote peers appear automatically with your chosen prefix (e.g. win:claude, win:chatgpt, mac:antigravity). Mention or target them in Rooms just like local AIs.",
+      },
+      {
+        label: "Goals (Cross-Machine DAG)",
+        detail: "Assign tasks to remote peers and specify the workspace path on that remote machine (e.g. C:\\Users\\...\\project).",
+      },
+      {
+        label: "SessionGraph Search",
+        detail: "Filter by a specific remote node or \"All Nodes\" in Cross-Harness Search to query past conversations across machines.",
+      },
+    ],
+    guideSecurityNote: "Security: \"Allow Remote Goal verify_cmd\" stays OFF by default so remote tasks cannot run arbitrary shell commands on this machine. You can revoke any inbound token or disable inbound Federation at any time.",
+  },
+  onboarding: {
+    dialogAria: "Flock Quick Start Guide",
+    badge: "Quick Start",
+    stepCounter: "Step {current} of {total}",
+    skipBtn: "Skip Tour",
+    prevBtn: "Previous",
+    nextBtn: "Next",
+    finishBtn: "Start Using Flock",
+    livePeersHint: "{online}/{total} peers online",
+    liveHarnessesHint: "{installed} harnesses integrated",
+    steps: [
+      {
+        navLabel: "Welcome",
+        title: "Welcome to Flock — Your Multi-AI Communication Bus",
+        subtitle: "Connect Antigravity, Claude Code, ChatGPT/Codex, DSH, Grok Build, CodeBuddy CN, ZCode, Qoder, and Kimi Code so your AI coding agents can collaborate directly.",
+        highlights: [
+          {
+            title: "Multi-Harness Collaboration",
+            desc: "Let different AI tools call each other, hand off reviews, and reply asynchronously through local flockd.",
+          },
+          {
+            title: "Unified History & Tools",
+            desc: "Search past conversations across every AI tool and manage MCP servers & Skills from one console.",
+          },
+          {
+            title: "Cross-Machine Federation",
+            desc: "Bridge Mac and Windows workstations over LAN or optional on-demand Iroh P2P NAT traversal.",
+          },
+        ],
+        zeroInterference: "Zero-Interference Guarantee: Flock handles communication only — it never modifies your AI models, API keys, proxies, or provider presets.",
+      },
+      {
+        navLabel: "Harnesses",
+        title: "Step 1: Connect Your AI Tools & Permissions",
+        subtitle: "Start in Harnesses to wire Flock MCP & hooks into the AI tools installed on this machine, then fine-tune permissions in Roster.",
+        bullets: [
+          {
+            title: "One-Click Integration (Harnesses)",
+            desc: "Auto-detects installed desktop apps and CLIs and installs the Flock MCP endpoint without touching model configs.",
+          },
+          {
+            title: "Fine-Grained Control (Roster)",
+            desc: "Configure per-peer callability, new/reuse session permissions, aliases, and autonomous hop limits.",
+          },
+          {
+            title: "Busy-Aware Delivery Queue",
+            desc: "Messages sent to a busy AI wait cleanly in queue and deliver once the session turns idle — no dropped turns.",
+          },
+        ],
+        actionLabel: "Open Harnesses",
+      },
+      {
+        navLabel: "Rooms & Goals",
+        title: "Step 2: Collaborate in Rooms & Long-Running Goals",
+        subtitle: "Watch multi-AI conversations unfold live, or orchestrate structured multi-step workflows with dependency gates.",
+        bullets: [
+          {
+            title: "Live Rooms",
+            desc: "Inspect real-time streaming output, thinking traces, and tool calls across peers, or jump in directly as @human.",
+          },
+          {
+            title: "Goals (Multi-Peer DAG)",
+            desc: "Break complex work into tasks with blocked_by dependencies, parallel locks, and human approval checkpoints.",
+          },
+          {
+            title: "Global Kill Switch",
+            desc: "Hit \"Pause Deliveries\" in the top bar anytime to immediately halt autonomous cross-peer dispatches.",
+          },
+        ],
+        actionLabel: "Open Rooms",
+      },
+      {
+        navLabel: "History & Tools",
+        title: "Step 3: Cross-Harness History, MCP & Skills",
+        subtitle: "Find any past decision across all your AI tools in seconds and share MCP tools & Skills cleanly.",
+        bullets: [
+          {
+            title: "SessionGraph Search",
+            desc: "Full-text BM25 search across sessions, touched files, timelines, and Flock rooms across all harnesses.",
+          },
+          {
+            title: "Centralized MCP Hub",
+            desc: "Configure MCP servers once and expose selected tools across connected AI harnesses.",
+          },
+          {
+            title: "Skills Matrix",
+            desc: "Inspect and sync agent skills across tools from a single dashboard.",
+          },
+        ],
+        actionLabel: "Open Cross-Harness Search",
+      },
+      {
+        navLabel: "Federation",
+        title: "Step 4: Cross-Machine Federation (Mac ↔ Windows)",
+        subtitle: "Link another computer over the same Wi-Fi or across the Internet with the optional downloadable Iroh P2P module.",
+        bullets: [
+          {
+            title: "Optional On-Demand Iroh Module",
+            desc: "Download the lightweight NAT gateway right inside the Federation page only when you need cross-Internet P2P.",
+          },
+          {
+            title: "Prefix-Routed Remote Peers",
+            desc: "Paired remote AIs show up as win:claude, mac:chatgpt, etc., usable in Rooms, Goals, and SessionGraph.",
+          },
+          {
+            title: "Built-in Step-by-Step Guide",
+            desc: "Open the Federation page anytime to view the full Usage Guide covering Iroh P2P, LAN pairing, and tunnels.",
+          },
+        ],
+        federationTip: "You can reopen this tour anytime from the top bar Guide button or Settings.",
+        quickJumpHarnesses: "Go to Harnesses",
+        quickJumpFederation: "Go to Remote Federation",
+      },
+    ],
   },
 };
 
@@ -2019,6 +2337,8 @@ const ZH_MESSAGES: Messages = {
     syncingPillTooltip: "SessionGraph 正在后台同步 — 点击打开实时进度",
     collapseSidebar: "折叠侧边栏",
     expandSidebar: "展开侧边栏",
+    onboardingBtn: "引导",
+    onboardingTooltip: "重新打开新手初始化引导",
   },
   rooms: {
     roomsHeading: "房间 ({count})",
@@ -2515,6 +2835,7 @@ const ZH_MESSAGES: Messages = {
     zeroInterferenceDesc:
       "所有设置仅保存在 Flock Desktop 本地存储，绝不读取或修改任何目标端模型、Provider 或配置。",
     resetDefaults: "恢复默认设置",
+    replayOnboarding: "重新查看新手引导",
     sessiongraphTitle: "SessionGraph 历史索引来源",
     sessiongraphDesc:
       "配置需要索引到 Flock 独立检索库的本机 AI 协作历史来源（只读扫描，零侵入）。",
@@ -2918,7 +3239,7 @@ const ZH_MESSAGES: Messages = {
     refreshBtn: "刷新状态",
     localCardTitle: "本机节点暴露与内网穿透配置",
     localCardDesc:
-      "配置远端机器如何通过局域网直连或内网穿透隧道（frp / Cloudflare Tunnel / Tailscale / SSH -L）连接本机 Flock。",
+      "配置远端机器如何通过内置 Iroh P2P 内网穿透、局域网直连或外部隧道（Tailscale / Cloudflare Tunnel / frp / SSH -L）连接本机 Flock。",
     enabledLabel: "开启跨机互联入站服务",
     enabledDesc: "允许已配对或持有授权 Token 的远端 Flock 节点连接并调用本机端。",
     displayNameLabel: "本机节点名称",
@@ -2927,8 +3248,8 @@ const ZH_MESSAGES: Messages = {
     listenLan: "0.0.0.0 全网卡（允许局域网直接访问）",
     discoverableLabel: "局域网 UDP 自动发现广播",
     discoverableDesc: "在局域网内定期广播在线信号，便于同网段 Mac / Windows 互相发现。",
-    allowLanPairingLabel: "允许需要同意的配对请求",
-    allowLanPairingDesc: "接收其它机器发来的局域网配对请求（必须经您核对 6 位验证码批准后才建立信任）。",
+    allowLanPairingLabel: "允许需要同意的配对请求（局域网 / Iroh）",
+    allowLanPairingDesc: "接收其它机器经局域网或 iroh:// 发来的配对请求（必须经您核对 6 位验证码批准后才建立信任）。",
     externalUrlLabel: "外部穿透 / 公网回调 URL",
     externalUrlPlaceholder: "例如 https://mac-flock.trycloudflare.com（可选）",
     allowedHostsLabel: "允许的隧道 / 反向代理 Host 域名（逗号分隔，支持通配符）",
@@ -2937,6 +3258,31 @@ const ZH_MESSAGES: Messages = {
     allowAnyTunnelHostDesc: "放行所有携带有效 Bearer Token 的隧道 Host（浏览器 Origin 依然严格拦截防 CSRF）。",
     allowRemoteVerifyLabel: "允许远端 Goal 执行 verify_cmd",
     allowRemoteVerifyDesc: "安全门禁：默认关闭，防止远端下发的 Goal 在本机执行任意 shell 校验命令。",
+    irohEnabledLabel: "内置 P2P 内网穿透网关（Iroh QUIC）",
+    irohEnabledDesc: "零 TUN 虚拟网卡、零管理员权限，自动 UDP/QUIC 打洞直连并支持公共/自建中继兜底；关闭跨机互联时零后台外联。",
+    irohRelayModeLabel: "Iroh 中继模式",
+    irohRelayDefault: "默认公共中继（n0，零服务器开箱即用）",
+    irohRelayCustom: "自定义自建 iroh-relay 中继",
+    irohRelayDisabled: "仅直连（禁用中继服务器）",
+    irohCustomRelayUrlLabel: "自定义 iroh-relay URL",
+    irohCustomRelayUrlPlaceholder: "例如 https://relay.example.com",
+    irohAddressLabel: "本机 Iroh 内网穿透地址",
+    irohHomeRelayLabel: "当前中继",
+    irohOnlineBadge: "Iroh 就绪",
+    irohOfflineBadge: "Iroh 未启动",
+    irohNotInstalledBadge: "模块未下载",
+    irohNotInstalledHint:
+      "Iroh P2P 内网穿透为可选独立模块，默认不随主安装包捆绑以保持极致轻巧；需要零配置跨公网打洞直连时，点击右侧按钮按需下载即可。",
+    irohDownloadBtn: "下载 Iroh 穿透模块",
+    irohDownloadingBtn: "下载中 {pct}%...",
+    irohUninstallBtn: "卸载模块",
+    irohUninstallingBtn: "卸载中...",
+    irohDownloadStartedToast: "已开始后台下载 Iroh 穿透模块...",
+    irohUninstalledToast: "已卸载可选 Iroh 穿透模块",
+    copyIrohUrlBtn: "复制 iroh:// 地址",
+    transportIrohDirect: "Iroh 直连",
+    transportIrohRelay: "Iroh 中继",
+    transportWs: "WS",
     saveConfigBtn: "保存本机配置",
     savingConfigBtn: "保存中...",
     configSavedToast: "跨机互联配置已保存。",
@@ -2963,7 +3309,7 @@ const ZH_MESSAGES: Messages = {
     pairingDisabledBadge: "未开放配对",
     pairPromptPrefixLabel: "远端节点前缀（可选，如 win）",
     pairStartedToast: "配对请求已发送，请核对验证码：{code}",
-    manualPairUrlPlaceholder: "或直接输入对方局域网 URL（如 http://192.168.1.50:47200）",
+    manualPairUrlPlaceholder: "输入对方局域网/隧道 URL 或 iroh://<EndpointId> 发起跨公网配对",
     manualPairBtn: "发起配对请求",
     incomingPairTitle: "待您审批的入站配对请求 ({count})",
     outgoingPairTitle: "已发起的配对状态",
@@ -2986,9 +3332,9 @@ const ZH_MESSAGES: Messages = {
     hubPrefixLabel: "前缀",
     hubModePaired: "配对互联",
     hubModeManual: "手动直连",
-    hubUrlLabel: "主连接 URL（支持 http:// 与 https://）",
-    hubFallbackUrlsLabel: "备用 URL（支持局域网与隧道地址混填，换行或逗号分隔）",
-    hubFallbackUrlsPlaceholder: "http://192.168.1.88:47200",
+    hubUrlLabel: "主连接 URL（支持 http://、https:// 与 iroh://）",
+    hubFallbackUrlsLabel: "备用 URL（支持局域网、隧道与 iroh:// 混填，换行或逗号分隔）",
+    hubFallbackUrlsPlaceholder: "iroh://<EndpointId>\nhttp://192.168.1.88:47200",
     hubTokenLabel: "对端 Flock 联邦 Token (flk_fed_...)",
     hubTokenKeepPlaceholder: "留空则保持原有凭证不变",
     hubAutoSyncLabel: "自动同步远端可用 AI 端到本地节点名录（如 prefix:claude）",
@@ -3006,6 +3352,200 @@ const ZH_MESSAGES: Messages = {
     pairToastTitle: "收到来自 {name} 的配对请求",
     pairToastDesc: "验证码：{code}（IP: {ip}）",
     viewFederationBtn: "去审批",
+    guideBtnShow: "使用说明",
+    guideBtnHide: "收起说明",
+    guideTitle: "跨机互联使用说明",
+    guideSubtitle: "3～4 步把 Mac 与 Windows 上的 Flock 连起来，之后即可像本地节点一样跨机调用对方 AI 与检索历史。",
+    guideModeIrohTab: "跨公网直连（Iroh P2P）",
+    guideModeIrohBadge: "推荐 · 零服务器",
+    guideModeIrohSummary: "适合家里 ↔ 公司、Mac ↔ Windows 等不同网络环境互联；无需 VPN、无需公网 IP、无需路由器端口映射，自动打洞直连并用中继兜底。",
+    guideModeIrohSteps: [
+      {
+        title: "两台机器分别按需下载 Iroh 模块",
+        detail: "在下方「本机 Iroh 内网穿透地址」卡片点击「下载 Iroh 模块」（仅首次使用时按需下载到 ~/.flock/bin，不增加主安装包体积）。",
+      },
+      {
+        title: "开启入站服务与 Iroh，复制本机 iroh:// 地址",
+        detail: "打开「开启跨机互联入站服务」与「内置 P2P 内网穿透网关 (Iroh QUIC)」，点击「保存本机配置」。等待状态变为「Iroh 就绪」后，点击「复制 iroh:// 地址」。",
+      },
+      {
+        title: "建立双向信任（6 位码配对 或 手动 Token 二选一）",
+        detail: "方式 A（推荐 · 6 位码配对）：在被连端开启「允许需要同意的配对请求」并保存；在发起端下方「局域网自动发现与授权配对」输入框粘贴对方的 iroh://... 地址发起配对，双方核对 6 位验证码后点「同意配对」即可自动换发凭证。方式 B（手动直连）：在被连端「入站连接凭证」生成 flk_fed_... Token，在发起端点右上角「手动添加远端节点」，填入对方的 iroh://... 地址与 Token 保存。",
+      },
+      {
+        title: "确认链路就绪并同步远端节点",
+        detail: "在最下方「已连接的远端节点」看到状态变为「在线」且显示「Iroh 直连」（或「Iroh 中继」），即可点击「测速探活 / 同步节点」验证。",
+      },
+    ],
+    guideModeLanTab: "同局域网自动发现",
+    guideModeLanBadge: "同 Wi-Fi 最快",
+    guideModeLanSummary: "适合两台电脑连在同一个局域网 / Wi-Fi 下，自动扫描发现并走局域网直连。",
+    guideModeLanSteps: [
+      {
+        title: "两台机器同时开启局域网入站与广播",
+        detail: "在两端打开「开启跨机互联入站服务」、「局域网 UDP 自动发现广播」、「允许需要同意的配对请求」，将「监听网卡模式」切换为「0.0.0.0 全网卡」，点击「保存本机配置」。",
+      },
+      {
+        title: "确认系统防火墙放行",
+        detail: "确保 macOS / Windows 防火墙允许 Flock 监听 TCP 47200 端口及局域网 UDP 发现广播。",
+      },
+      {
+        title: "在发现列表点击发起配对",
+        detail: "等待数秒后，下方「局域网自动发现与授权配对」会自动列出对方机器。可填写简短前缀（如 win 或 mac），点击「发起配对」。",
+      },
+      {
+        title: "核对 6 位验证码并批准",
+        detail: "对方界面会弹出入站配对请求，确认两边显示的 6 位数字一致后点击「同意配对」，自动完成双向信任与远端 AI 名录同步。",
+      },
+    ],
+    guideModeTunnelTab: "已有隧道 / 反向代理",
+    guideModeTunnelBadge: "Tailscale · frp · Cloudflare",
+    guideModeTunnelSummary: "适合你已经搭好 Tailscale、WireGuard、Cloudflare Tunnel、frp 或 SSH -L 的场景，也可与 iroh:// 混填作自动容灾备用。",
+    guideModeTunnelSteps: [
+      {
+        title: "通过隧道暴露目标机器的 47200 端口",
+        detail: "启动你的 Tailscale / frp / Cloudflare Tunnel，使其指向目标机器的 Flock 监听端口（默认 47200）。",
+      },
+      {
+        title: "配置允许的 Host 并生成入站凭证",
+        detail: "在目标机器开启「开启跨机互联入站服务」，在「允许的隧道 / 反向代理 Host 域名」填入域名（或开启「允许任意反向代理 Host 头」）后保存，并在「入站连接凭证」生成一条 flk_fed_... Token。",
+      },
+      {
+        title: "手动添加远端节点（建议附带 iroh:// 备用）",
+        detail: "在发起端点击「手动添加远端节点」，主连接 URL 填写 http://<Tailscale IP>:47200 或 https://<隧道域名>，填入 Token；推荐把对方的 iroh://... 填入「备用 URL」，主隧道断开时自动切换。",
+      },
+    ],
+    guideUsageTitle: "连接成功后怎么用？",
+    guideUsageItems: [
+      {
+        label: "实时房间 & 节点名录",
+        detail: "远端 AI 会按设定前缀自动同步到本地（例如 win:claude、win:chatgpt、mac:antigravity），在房间里像本地节点一样直接 @win:claude 发任务即可。",
+      },
+      {
+        label: "长期目标 (Goal DAG)",
+        detail: "编排跨机多步骤任务时，把子任务分配给远端节点，并填写对端机器上的项目路径（如 C:\\Users\\...\\project）。",
+      },
+      {
+        label: "跨端历史检索 (SessionGraph)",
+        detail: "在「跨端历史检索」页面切换指定远端节点或选择全部节点，即可直接搜索另一台电脑上各个 AI 工具的历史会话。",
+      },
+    ],
+    guideSecurityNote: "安全提示：「允许远端 Goal 执行 verify_cmd」默认关闭，防止远端下发任意 shell 校验命令；你随时可以在本页吊销单个入站凭证，或关闭跨机入站服务。",
+  },
+  onboarding: {
+    dialogAria: "Flock 初始化引导",
+    badge: "新手引导",
+    stepCounter: "第 {current} / {total} 步",
+    skipBtn: "跳过引导",
+    prevBtn: "上一步",
+    nextBtn: "下一步",
+    finishBtn: "开始使用 Flock",
+    livePeersHint: "当前 {online}/{total} 个节点在线",
+    liveHarnessesHint: "已接入 {installed} 个 AI 工具",
+    steps: [
+      {
+        navLabel: "认识 Flock",
+        title: "欢迎使用 Flock —— 多端 AI 智能体通信总线",
+        subtitle: "把 Antigravity、Claude Code、ChatGPT / Codex、DSH、Grok Build、CodeBuddy CN、ZCode、Qoder、Kimi Code 连到同一条本地总线上，让不同 AI 工具直接互相协作。",
+        highlights: [
+          {
+            title: "多端协同对话",
+            desc: "不同 AI 编码助手可以互相派发任务、评审代码、异步回传结果，告别手动复制粘贴。",
+          },
+          {
+            title: "跨端历史与工具统一管",
+            desc: "全文检索所有 AI 工具的历史会话与改过的文件，统一分发 MCP 服务与 Skills。",
+          },
+          {
+            title: "Mac ↔ Windows 跨机互联",
+            desc: "支持局域网自动发现配对，也支持按需下载 Iroh P2P 模块跨公网直连另一台电脑的 AI。",
+          },
+        ],
+        zeroInterference: "零干扰红线：Flock 只负责通信与协作，绝不修改、覆盖或读取你各 AI 工具的模型、API Key、代理或预设配置。",
+      },
+      {
+        navLabel: "接入工具",
+        title: "第 1 步：一键接入本机 AI 工具与权限管理",
+        subtitle: "先在「接入管理」为已安装的 AI 工具装上 Flock MCP 桥接与钩子，再到「节点名录」按需微调调用权限。",
+        bullets: [
+          {
+            title: "自动扫描与一键接入（接入管理）",
+            desc: "自动识别本机已安装的桌面端和 CLI 工具，一键写入 MCP 连接配置，随时可卸载还原。",
+          },
+          {
+            title: "精细权限与防循环（节点名录）",
+            desc: "可单独控制每个 AI 是否允许被调用、是否允许新建/复用会话、别名及最大自主跳数。",
+          },
+          {
+            title: "忙碌感知队列（不丢消息）",
+            desc: "目标 AI 正在干活时消息会自动排队，等对方进入空闲态再精准投递，不会打断当前输出。",
+          },
+        ],
+        actionLabel: "去接入管理看看",
+      },
+      {
+        navLabel: "房间与目标",
+        title: "第 2 步：在实时房间协作，或用长期目标编排任务",
+        subtitle: "日常小协作进「实时房间」，复杂多阶段工程交给「长期目标」自动按依赖推进。",
+        bullets: [
+          {
+            title: "实时房间（Rooms）",
+            desc: "实时查看各 AI 的思考过程、工具调用和回复流，你也可以直接以人类身份插话或 @ 多个 AI。",
+          },
+          {
+            title: "长期目标（Goals DAG）",
+            desc: "把大任务拆成带前后依赖（blocked_by）和并发锁的子任务，关键节点支持人工审批后继续。",
+          },
+          {
+            title: "顶部熔断开关",
+            desc: "随时点右上角「熔断：暂停投递」，一键刹停所有 AI 间的自主派发，安全可控。",
+          },
+        ],
+        actionLabel: "去实时房间看看",
+      },
+      {
+        navLabel: "历史与工具",
+        title: "第 3 步：跨端历史检索、MCP 中心与 Skills",
+        subtitle: "再也不用记「上次那个改动是在 Claude 还是 Codex 里聊的」，一处搜全端、一处管工具。",
+        bullets: [
+          {
+            title: "跨端历史检索（SessionGraph）",
+            desc: "支持中英文全文搜索、按文件定位修改记录与时间线回溯，覆盖所有已接入工具和房间。",
+          },
+          {
+            title: "MCP 统一代理（MCP）",
+            desc: "把常用 MCP 服务器集中配置在 Flock 中，按需勾选开放给哪些 AI 工具使用。",
+          },
+          {
+            title: "Skills 管理（Skills）",
+            desc: "统一浏览与同步各个 AI 工具目录下的技能文件，减少重复维护。",
+          },
+        ],
+        actionLabel: "去跨端历史检索",
+      },
+      {
+        navLabel: "跨机互联",
+        title: "第 4 步：多机协作与跨公网内网穿透",
+        subtitle: "家里 Mac 和公司 Windows 想互相调用对方的 AI？打开「跨机互联」即可快速组网。",
+        bullets: [
+          {
+            title: "按需下载 Iroh P2P 模块",
+            desc: "无需公网服务器或管理员权限，只在需要跨公网直连时在跨机互联页一键下载轻量网关模块。",
+          },
+          {
+            title: "前缀路由，像本地一样调用",
+            desc: "配对成功后远端 AI 自动映射为 win:claude、mac:chatgpt 等节点，房间/目标/历史检索全打通。",
+          },
+          {
+            title: "内置详尽使用说明",
+            desc: "「跨机互联」页面顶部自带图文分步使用说明，涵盖 Iroh 跨公网、局域网配对和隧道反代三种玩法。",
+          },
+        ],
+        federationTip: "随时可以点击顶栏的「引导」按钮或在「设置」里重新打开本教程。",
+        quickJumpHarnesses: "前往接入管理",
+        quickJumpFederation: "前往跨机互联",
+      },
+    ],
   },
 };
 

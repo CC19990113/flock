@@ -1,8 +1,11 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
   Activity,
+  BookOpen,
   Check,
+  ChevronUp,
   Copy,
+  Download,
   Globe,
   KeyRound,
   Link2,
@@ -10,6 +13,7 @@ import {
   Plus,
   Radio,
   RefreshCw,
+  ShieldAlert,
   ShieldCheck,
   Trash2,
   Wifi,
@@ -23,6 +27,7 @@ import type {
   CreateFederationTokenResponse,
   FederationListenMode,
   FederationStatusResponse,
+  IrohRelayMode,
   PairRequestsResponse,
   RemoteHubSummary,
 } from "../types";
@@ -61,6 +66,10 @@ async function copyText(text: string): Promise<boolean> {
   }
 }
 
+const FEDERATION_GUIDE_PREF_KEY = "flock.desktop.federationGuideOpen.v1";
+
+type FederationGuideMode = "iroh" | "lan" | "tunnel";
+
 export const FederationView: React.FC<FederationViewProps> = ({
   online,
   status,
@@ -78,7 +87,11 @@ export const FederationView: React.FC<FederationViewProps> = ({
   const [allowedHosts, setAllowedHosts] = useState("");
   const [allowAnyTunnelHost, setAllowAnyTunnelHost] = useState(false);
   const [allowRemoteVerifyCmd, setAllowRemoteVerifyCmd] = useState(false);
+  const [irohEnabled, setIrohEnabled] = useState(true);
+  const [irohRelayMode, setIrohRelayMode] = useState<IrohRelayMode>("default");
+  const [irohCustomRelayUrl, setIrohCustomRelayUrl] = useState("");
   const [savingConfig, setSavingConfig] = useState(false);
+  const [irohModuleBusy, setIrohModuleBusy] = useState(false);
 
   // Inbound tokens state
   const [newTokenLabel, setNewTokenLabel] = useState("");
@@ -113,7 +126,31 @@ export const FederationView: React.FC<FederationViewProps> = ({
   const [confirmDeleteHub, setConfirmDeleteHub] = useState<RemoteHubSummary | null>(null);
   const [deletingHub, setDeletingHub] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [guideUserPref, setGuideUserPref] = useState<boolean | null>(() => {
+    if (typeof window === "undefined") return null;
+    try {
+      const saved = window.localStorage.getItem(FEDERATION_GUIDE_PREF_KEY);
+      if (saved === "1") return true;
+      if (saved === "0") return false;
+      return null;
+    } catch {
+      return null;
+    }
+  });
+  const [guideMode, setGuideMode] = useState<FederationGuideMode>("iroh");
   const lastSyncedConfigKeyRef = useRef<string>("");
+
+  const guideOpen =
+    guideUserPref !== null ? guideUserPref : (status?.hubs.length ?? 0) === 0;
+
+  const setGuideOpen = (next: boolean) => {
+    setGuideUserPref(next);
+    try {
+      window.localStorage.setItem(FEDERATION_GUIDE_PREF_KEY, next ? "1" : "0");
+    } catch {
+      // ignore storage errors
+    }
+  };
 
   useEffect(() => {
     if (!status) return;
@@ -130,6 +167,9 @@ export const FederationView: React.FC<FederationViewProps> = ({
     setAllowedHosts(cfg.allowed_hosts.join(", "));
     setAllowAnyTunnelHost(cfg.allow_any_tunnel_host);
     setAllowRemoteVerifyCmd(cfg.allow_remote_verify_cmd);
+    setIrohEnabled(cfg.iroh_enabled ?? true);
+    setIrohRelayMode(cfg.iroh_relay_mode ?? "default");
+    setIrohCustomRelayUrl(cfg.iroh_custom_relay_url ?? "");
   }, [status]);
 
   const refreshPairRequests = async () => {
@@ -164,6 +204,7 @@ export const FederationView: React.FC<FederationViewProps> = ({
         .map((s) => s.trim())
         .filter((s) => s.length > 0);
       const trimmedExt = externalUrl.trim();
+      const trimmedIrohRelay = irohCustomRelayUrl.trim();
       await api.updateFederationConfig({
         display_name: displayName.trim() || undefined,
         enabled,
@@ -174,6 +215,9 @@ export const FederationView: React.FC<FederationViewProps> = ({
         allowed_hosts: parsedHosts,
         allow_any_tunnel_host: allowAnyTunnelHost,
         allow_remote_verify_cmd: allowRemoteVerifyCmd,
+        iroh_enabled: irohEnabled,
+        iroh_relay_mode: irohRelayMode,
+        iroh_custom_relay_url: trimmedIrohRelay.length > 0 ? trimmedIrohRelay : null,
       });
       await onRefresh();
       toast.success(t.federation.configSavedToast);
@@ -181,6 +225,34 @@ export const FederationView: React.FC<FederationViewProps> = ({
       toast.error(err instanceof Error ? err.message : String(err));
     } finally {
       setSavingConfig(false);
+    }
+  };
+
+  const handleInstallIrohModule = async () => {
+    setIrohModuleBusy(true);
+    try {
+      const res = await api.installIrohModule();
+      toast.success(
+        res.installed ? res.message : t.federation.irohDownloadStartedToast
+      );
+      await onRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIrohModuleBusy(false);
+    }
+  };
+
+  const handleUninstallIrohModule = async () => {
+    setIrohModuleBusy(true);
+    try {
+      await api.uninstallIrohModule();
+      toast.success(t.federation.irohUninstalledToast);
+      await onRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIrohModuleBusy(false);
     }
   };
 
@@ -393,6 +465,7 @@ export const FederationView: React.FC<FederationViewProps> = ({
     Boolean(cfg?.enabled && cfg.listen_mode === "lan_all_interfaces" && bindIsLoopback);
   const suggestedConnectUrl =
     cfg?.external_url ||
+    (status?.iroh_online && status.iroh_url ? status.iroh_url : null) ||
     status?.lan_urls[0] ||
     (status?.bind_addr &&
     !status.bind_addr.startsWith("0.0.0.0:") &&
@@ -430,7 +503,15 @@ export const FederationView: React.FC<FederationViewProps> = ({
             </>
           )}
         </div>
-        <div style={{ display: "flex", gap: 8 }}>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => setGuideOpen(!guideOpen)}
+          >
+            <BookOpen size={13} />
+            {guideOpen ? t.federation.guideBtnHide : t.federation.guideBtnShow}
+          </button>
           <button
             type="button"
             className="btn btn-sm"
@@ -451,6 +532,148 @@ export const FederationView: React.FC<FederationViewProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Standalone Remote Federation Usage Guide */}
+      {guideOpen && (() => {
+        const activeSummary =
+          guideMode === "iroh"
+            ? t.federation.guideModeIrohSummary
+            : guideMode === "lan"
+              ? t.federation.guideModeLanSummary
+              : t.federation.guideModeTunnelSummary;
+        const activeSteps =
+          guideMode === "iroh"
+            ? t.federation.guideModeIrohSteps
+            : guideMode === "lan"
+              ? t.federation.guideModeLanSteps
+              : t.federation.guideModeTunnelSteps;
+        return (
+          <section className="card fed-guide-card" aria-label={t.federation.guideTitle}>
+            <div className="fed-guide-header">
+              <div>
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 8,
+                    fontWeight: 650,
+                    fontSize: "var(--text-md)",
+                  }}
+                >
+                  <BookOpen size={16} style={{ color: "var(--blue)" }} />
+                  <span>{t.federation.guideTitle}</span>
+                </div>
+                <div
+                  style={{
+                    fontSize: "var(--text-xs)",
+                    color: "var(--text-muted)",
+                    marginTop: 3,
+                  }}
+                >
+                  {t.federation.guideSubtitle}
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => setGuideOpen(false)}
+              >
+                <ChevronUp size={13} />
+                {t.federation.guideBtnHide}
+              </button>
+            </div>
+
+            <div className="fed-guide-tabs" role="tablist">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={guideMode === "iroh"}
+                className={`fed-guide-tab ${guideMode === "iroh" ? "active" : ""}`}
+                onClick={() => setGuideMode("iroh")}
+              >
+                <Globe size={13} />
+                <span>{t.federation.guideModeIrohTab}</span>
+                <span className="pill green">{t.federation.guideModeIrohBadge}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={guideMode === "lan"}
+                className={`fed-guide-tab ${guideMode === "lan" ? "active" : ""}`}
+                onClick={() => setGuideMode("lan")}
+              >
+                <Wifi size={13} />
+                <span>{t.federation.guideModeLanTab}</span>
+                <span className="pill slate">{t.federation.guideModeLanBadge}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={guideMode === "tunnel"}
+                className={`fed-guide-tab ${guideMode === "tunnel" ? "active" : ""}`}
+                onClick={() => setGuideMode("tunnel")}
+              >
+                <Link2 size={13} />
+                <span>{t.federation.guideModeTunnelTab}</span>
+                <span className="pill slate">{t.federation.guideModeTunnelBadge}</span>
+              </button>
+            </div>
+
+            <div className="fed-guide-summary">{activeSummary}</div>
+
+            <div className="fed-guide-steps">
+              {activeSteps.map((step, idx) => (
+                <div key={step.title} className="fed-guide-step">
+                  <span className="fed-guide-step-num">{idx + 1}</span>
+                  <div>
+                    <div className="fed-guide-step-title">{step.title}</div>
+                    <div className="fed-guide-step-detail">{step.detail}</div>
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            <div className="fed-guide-usage">
+              <div style={{ fontWeight: 650, fontSize: "var(--text-xs)" }}>
+                {t.federation.guideUsageTitle}
+              </div>
+              <div className="fed-guide-usage-grid">
+                {t.federation.guideUsageItems.map((item) => (
+                  <div key={item.label} className="fed-guide-usage-item">
+                    <div
+                      style={{
+                        fontWeight: 600,
+                        fontSize: "var(--text-xs)",
+                        color: "var(--text-primary)",
+                      }}
+                    >
+                      {item.label}
+                    </div>
+                    <div
+                      style={{
+                        marginTop: 3,
+                        fontSize: "var(--text-xs)",
+                        color: "var(--text-muted)",
+                        lineHeight: 1.5,
+                      }}
+                    >
+                      {item.detail}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="fed-guide-security">
+              <ShieldAlert
+                size={14}
+                style={{ color: "var(--amber)", flexShrink: 0, marginTop: 1 }}
+              />
+              <span>{t.federation.guideSecurityNote}</span>
+            </div>
+          </section>
+        );
+      })()}
 
       {status?.bind_error && (
         <div className="banner paused">
@@ -532,7 +755,149 @@ export const FederationView: React.FC<FederationViewProps> = ({
             </label>
             <UiSwitch id="fed-remote-verify" checked={allowRemoteVerifyCmd} onCheckedChange={setAllowRemoteVerifyCmd} />
           </div>
+
+          <div className="toggle-row">
+            <label htmlFor="fed-iroh-enabled" style={{ flex: 1, cursor: "pointer" }}>
+              <div style={{ fontWeight: 600 }}>{t.federation.irohEnabledLabel}</div>
+              <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                {t.federation.irohEnabledDesc}
+              </div>
+            </label>
+            <UiSwitch id="fed-iroh-enabled" checked={irohEnabled} onCheckedChange={setIrohEnabled} />
+          </div>
         </div>
+
+        {/* Optional Iroh P2P Module Card (On-Demand Download / Address & Relay Status) */}
+        {status && (
+          <div
+            style={{
+              padding: "10px 12px",
+              borderRadius: 8,
+              border: `1px solid ${
+                status.iroh_error || status.iroh_module_download_error
+                  ? "var(--red)"
+                  : "var(--border-subtle)"
+              }`,
+              background: "var(--bg-subtle)",
+              display: "flex",
+              flexDirection: "column",
+              gap: 8,
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <span style={{ fontWeight: 600, fontSize: "var(--text-xs)" }}>
+                  {t.federation.irohAddressLabel}
+                </span>
+                {status.iroh_module_installed ? (
+                  <>
+                    <span className={`pill ${status.iroh_online ? "green" : "slate"}`}>
+                      {status.iroh_online ? t.federation.irohOnlineBadge : t.federation.irohOfflineBadge}
+                    </span>
+                    {status.iroh_module_version && (
+                      <span className="pill slate mono">v{status.iroh_module_version}</span>
+                    )}
+                    {status.iroh_home_relay && (
+                      <span className="pill slate mono">
+                        {t.federation.irohHomeRelayLabel}: {status.iroh_home_relay}
+                      </span>
+                    )}
+                  </>
+                ) : (
+                  <span className="pill amber">
+                    {status.iroh_module_downloading
+                      ? fmt(t.federation.irohDownloadingBtn, {
+                          pct: status.iroh_module_download_progress ?? 0,
+                        })
+                      : t.federation.irohNotInstalledBadge}
+                  </span>
+                )}
+              </div>
+
+              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                {!status.iroh_module_installed ? (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={!online || irohModuleBusy || Boolean(status.iroh_module_downloading)}
+                    onClick={() => void handleInstallIrohModule()}
+                  >
+                    <Download size={12} />
+                    {status.iroh_module_downloading
+                      ? fmt(t.federation.irohDownloadingBtn, {
+                          pct: status.iroh_module_download_progress ?? 0,
+                        })
+                      : t.federation.irohDownloadBtn}
+                  </button>
+                ) : (
+                  <>
+                    {status.iroh_url && (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={async () => {
+                          if (status.iroh_url && (await copyText(status.iroh_url))) {
+                            toast.success(t.federation.copiedToast);
+                          }
+                        }}
+                      >
+                        <Copy size={12} />
+                        {t.federation.copyIrohUrlBtn}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={!online || irohModuleBusy}
+                      onClick={() => void handleUninstallIrohModule()}
+                    >
+                      <Trash2 size={11} />
+                      {irohModuleBusy ? t.federation.irohUninstallingBtn : t.federation.irohUninstallBtn}
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {!status.iroh_module_installed && (
+              <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                {t.federation.irohNotInstalledHint}
+              </div>
+            )}
+
+            {status.iroh_module_downloading && (
+              <div
+                style={{
+                  height: 6,
+                  borderRadius: 999,
+                  background: "var(--border-subtle)",
+                  overflow: "hidden",
+                }}
+              >
+                <div
+                  style={{
+                    height: "100%",
+                    width: `${Math.max(4, status.iroh_module_download_progress ?? 0)}%`,
+                    background: "var(--accent)",
+                    transition: "width 200ms ease",
+                  }}
+                />
+              </div>
+            )}
+
+            {status.iroh_module_installed && status.iroh_url && (
+              <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", wordBreak: "break-all" }}>
+                {status.iroh_url}
+              </div>
+            )}
+
+            {(status.iroh_module_download_error || status.iroh_error) && (
+              <div style={{ fontSize: "var(--text-xs)", color: "var(--red)" }}>
+                {status.iroh_module_download_error || status.iroh_error}
+              </div>
+            )}
+          </div>
+        )}
 
         <div className="form-grid">
           <label className="field">
@@ -581,6 +946,32 @@ export const FederationView: React.FC<FederationViewProps> = ({
               onChange={(e) => setAllowedHosts(e.target.value)}
             />
           </label>
+
+          <div className="field">
+            <span className="field-label">{t.federation.irohRelayModeLabel}</span>
+            <SelectDropdown
+              value={irohRelayMode}
+              options={[
+                { value: "default", label: t.federation.irohRelayDefault },
+                { value: "custom", label: t.federation.irohRelayCustom },
+                { value: "disabled", label: t.federation.irohRelayDisabled },
+              ]}
+              onChange={(v) => setIrohRelayMode(v as IrohRelayMode)}
+              ariaLabel={t.federation.irohRelayModeLabel}
+            />
+          </div>
+
+          {irohRelayMode === "custom" && (
+            <label className="field">
+              <span className="field-label">{t.federation.irohCustomRelayUrlLabel}</span>
+              <input
+                className="input mono"
+                placeholder={t.federation.irohCustomRelayUrlPlaceholder}
+                value={irohCustomRelayUrl}
+                onChange={(e) => setIrohCustomRelayUrl(e.target.value)}
+              />
+            </label>
+          )}
         </div>
 
         {/* Inbound Share Tokens */}
@@ -970,6 +1361,23 @@ export const FederationView: React.FC<FederationViewProps> = ({
                           ? t.federation.hubOnline
                           : t.federation.hubOffline}
                     </span>
+                    {hub.online && hub.transport_kind && (
+                      <span
+                        className={`pill ${
+                          hub.transport_kind === "iroh_direct"
+                            ? "green"
+                            : hub.transport_kind === "iroh_relay"
+                              ? "amber"
+                              : "blue"
+                        }`}
+                      >
+                        {hub.transport_kind === "iroh_direct"
+                          ? t.federation.transportIrohDirect
+                          : hub.transport_kind === "iroh_relay"
+                            ? t.federation.transportIrohRelay
+                            : t.federation.transportWs}
+                      </span>
+                    )}
                     {hub.online && hub.latency_ms != null && (
                       <span className="pill slate mono">
                         {fmt(t.federation.hubLatency, { ms: hub.latency_ms })}
@@ -1080,7 +1488,7 @@ export const FederationView: React.FC<FederationViewProps> = ({
                     required
                     value={hubUrl}
                     onChange={(e) => setHubUrl(e.target.value)}
-                    placeholder="https://win-flock.trycloudflare.com"
+                    placeholder="iroh://<EndpointId> or https://win-flock.trycloudflare.com"
                   />
                 </label>
                 <label className="field">

@@ -7680,3 +7680,735 @@ async fn federated_list_sessions_forwards_filter_without_double_offset() {
     assert_eq!(ids, vec!["sess-3", "sess-2"]);
     assert!(page.iter().all(|s| s.peer_id == "win:dsh"));
 }
+
+async fn enable_iroh_local_direct(node: &TestNode, name: &str, allow_pairing: bool) -> String {
+    node.state
+        .federation
+        .update_config(flock_core::UpdateFederationConfigRequest {
+            display_name: Some(name.to_string()),
+            enabled: Some(true),
+            listen_mode: Some(FederationListenMode::LoopbackOnly),
+            allow_lan_pairing: Some(allow_pairing),
+            iroh_enabled: Some(true),
+            iroh_relay_mode: Some(flock_core::IrohRelayMode::Disabled),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    node.state.federation.iroh.reconcile(&node.state).await;
+    assert!(
+        wait_until(Duration::from_secs(5), || async {
+            node.state.federation.iroh.local_direct_iroh_url().await.is_some()
+        })
+        .await,
+        "iroh endpoint for {name} failed to bind local direct address"
+    );
+    node.state
+        .federation
+        .iroh
+        .local_direct_iroh_url()
+        .await
+        .expect("local direct iroh URL must exist")
+}
+
+#[tokio::test]
+async fn iroh_federation_auth_rejects_invalid_token_and_disabled_node() {
+    let node_a = start_federated_node("iroh-auth-a", None).await;
+    let node_b = start_federated_node("iroh-auth-b", None).await;
+
+    // Zero-Interference / Privacy: when federation is disabled, iroh endpoint must stay offline.
+    node_b.state.federation.iroh.reconcile(&node_b.state).await;
+    let status_off = node_b
+        .state
+        .federation
+        .build_status_response(&node_b.state)
+        .await
+        .unwrap();
+    assert!(!status_off.iroh_online, "iroh must stay offline while federation is disabled");
+
+    let _a_url = enable_iroh_local_direct(&node_a, "NodeA", false).await;
+    let b_url = enable_iroh_local_direct(&node_b, "NodeB", false).await;
+
+    let valid_tok = node_b
+        .state
+        .federation
+        .create_inbound_token(flock_core::CreateFederationTokenRequest {
+            label: "node-a".to_string(),
+            remote_node_id: None,
+        })
+        .await
+        .unwrap()
+        .token;
+
+    // 1. Wrong bearer token must be rejected during mandatory first-frame Auth handshake.
+    let bad_err = node_a
+        .state
+        .federation
+        .iroh
+        .dial_federation_link(&node_a.state, &b_url, "flk_fed_wrong_token")
+        .await
+        .err()
+        .expect("wrong token must be rejected");
+    assert!(
+        matches!(bad_err, flock_core::FlockError::PermissionDenied(_)),
+        "expected PermissionDenied for bad token, got {bad_err:?}"
+    );
+
+    // 2. Valid token must succeed.
+    let (conn_url, _transport) = node_a
+        .state
+        .federation
+        .iroh
+        .dial_federation_link(&node_a.state, &b_url, &valid_tok)
+        .await
+        .expect("valid token should authenticate over iroh");
+    assert!(conn_url.starts_with("iroh://"));
+
+    // 3. Disabling federation must tear down the iroh endpoint cleanly.
+    node_b
+        .state
+        .federation
+        .update_config(flock_core::UpdateFederationConfigRequest {
+            enabled: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    node_b.state.federation.iroh.reconcile(&node_b.state).await;
+    let status_after = node_b
+        .state
+        .federation
+        .build_status_response(&node_b.state)
+        .await
+        .unwrap();
+    assert!(!status_after.iroh_online, "iroh must shut down when federation is disabled");
+}
+
+#[tokio::test]
+async fn iroh_federation_rpc_list_sessions_probe_and_dispatch_e2e() {
+    let node_mac = start_federated_node("iroh-rpc-mac", None).await;
+    let node_win = start_federated_node("iroh-rpc-win", None).await;
+    let http = reqwest::Client::new();
+
+    let _mac_iroh = enable_iroh_local_direct(&node_mac, "MacIroh", false).await;
+    let win_iroh = enable_iroh_local_direct(&node_win, "WinIroh", false).await;
+
+    let base_ts = now_unix_secs();
+    let (_win_ws_tx, win_inj) = connect_mock_adapter_with_sessions(
+        &format!("ws://127.0.0.1:{}", node_win.addr.port()),
+        &node_win.peer_token,
+        "dsh",
+        vec![
+            SessionRef {
+                peer_id: "dsh".into(),
+                session_id: "iroh-s4".into(),
+                title: Some("Newest Iroh".into()),
+                workspace_path: Some("C:\\work".into()),
+                run_state: RunState::Idle,
+                summary: None,
+                updated_at: base_ts + 40,
+            },
+            SessionRef {
+                peer_id: "dsh".into(),
+                session_id: "iroh-s3".into(),
+                title: Some("Second Iroh".into()),
+                workspace_path: Some("C:\\work".into()),
+                run_state: RunState::Idle,
+                summary: None,
+                updated_at: base_ts + 30,
+            },
+            SessionRef {
+                peer_id: "dsh".into(),
+                session_id: "iroh-s2".into(),
+                title: Some("Third Iroh".into()),
+                workspace_path: Some("C:\\work".into()),
+                run_state: RunState::Idle,
+                summary: None,
+                updated_at: base_ts + 20,
+            },
+            SessionRef {
+                peer_id: "dsh".into(),
+                session_id: "iroh-s1".into(),
+                title: Some("Oldest Iroh".into()),
+                workspace_path: Some("C:\\work".into()),
+                run_state: RunState::Idle,
+                summary: None,
+                updated_at: base_ts + 10,
+            },
+        ],
+    )
+    .await;
+
+    let win_tok = node_win
+        .state
+        .federation
+        .create_inbound_token(flock_core::CreateFederationTokenRequest {
+            label: "mac-iroh".to_string(),
+            remote_node_id: None,
+        })
+        .await
+        .unwrap()
+        .token;
+
+    // Register remote hub using ONLY the iroh:// URI (zero HTTP URLs configured).
+    let created: Value = http
+        .post(format!("{}/api/v1/federation/hubs", node_mac.base_url))
+        .bearer_auth(&node_mac.admin_token)
+        .json(&json!({
+            "display_name": "WinIroh",
+            "url": win_iroh,
+            "auth_token": win_tok,
+            "peer_prefix": "win",
+            "auto_sync_peers": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let hub_id = created["id"].as_str().unwrap().to_string();
+
+    // Wait for persistent Iroh link to sync win:dsh and report transport_kind = "iroh_direct".
+    assert!(
+        wait_until(Duration::from_secs(8), || async {
+            let synced = node_mac.state.store.get_peer("win:dsh").unwrap().is_some();
+            if !synced {
+                return false;
+            }
+            let hubs = node_mac
+                .state
+                .federation
+                .list_hub_summaries(&node_mac.state)
+                .await
+                .unwrap();
+            hubs.iter()
+                .find(|h| h.id == hub_id)
+                .is_some_and(|h| h.online && h.transport_kind.as_deref() == Some("iroh_direct"))
+        })
+        .await,
+        "iroh persistent hub link did not sync win:dsh with transport_kind=iroh_direct"
+    );
+
+    // 1. Probe over pure iroh:// hub succeeds and reports transport_kind.
+    let probe = node_mac
+        .state
+        .federation
+        .probe_and_sync_hub(&node_mac.state, &hub_id)
+        .await
+        .unwrap();
+    assert!(probe.ok);
+    assert_eq!(probe.transport_kind.as_deref(), Some("iroh_direct"));
+
+    // 2. Concurrent list_sessions over Iroh preserves exact offset/limit without double truncation.
+    let f0 = flock_core::SessionFilter {
+        limit: Some(3),
+        offset: Some(0),
+        ..Default::default()
+    };
+    let f2 = flock_core::SessionFilter {
+        limit: Some(3),
+        offset: Some(2),
+        ..Default::default()
+    };
+    let (p0, p2) = tokio::join!(
+        node_mac.state.list_sessions_filtered_for_peer("win:dsh", &f0),
+        node_mac.state.list_sessions_filtered_for_peer("win:dsh", &f2),
+    );
+    let ids0: Vec<String> = p0.unwrap().into_iter().map(|s| s.session_id).collect();
+    let ids2: Vec<String> = p2.unwrap().into_iter().map(|s| s.session_id).collect();
+    assert_eq!(ids0, vec!["iroh-s4", "iroh-s3", "iroh-s2"]);
+    assert_eq!(ids2, vec!["iroh-s2", "iroh-s1"]);
+
+    // 3. Cross-machine message dispatch -> remote reply mirrored back over Iroh QUIC.
+    let send_resp: SendMessageResponse = http
+        .post(format!("{}/api/v1/messages", node_mac.base_url))
+        .bearer_auth(&node_mac.peer_token)
+        .json(&SendMessageRequest {
+            from_peer: Some("antigravity".into()),
+            from_session: Some("mac-sess-iroh".into()),
+            room_id: None,
+            room_title: Some("Iroh Chat E2E".into()),
+            targets: vec![TargetRoute {
+                peer_id: "win:dsh".into(),
+                session_strategy: SessionStrategy::Auto,
+            }],
+            content: "hello over iroh quic".into(),
+            reply_to: None,
+            attachments: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    assert!(
+        wait_until(Duration::from_secs(6), || async {
+            !win_inj.lock().unwrap().is_empty()
+        })
+        .await,
+        "remote dsh adapter never received iroh-dispatched prompt"
+    );
+
+    let win_room_id = {
+        let rooms = node_win.state.store.list_rooms().unwrap();
+        rooms[0].id.clone()
+    };
+    http.post(format!("{}/api/v1/messages", node_win.base_url))
+        .bearer_auth(&node_win.peer_token)
+        .json(&SendMessageRequest {
+            from_peer: Some("dsh".into()),
+            from_session: Some("iroh-s4".into()),
+            room_id: Some(win_room_id),
+            room_title: None,
+            targets: vec![TargetRoute {
+                peer_id: "human".into(),
+                session_strategy: SessionStrategy::Auto,
+            }],
+            content: "pong back over iroh quic".into(),
+            reply_to: None,
+            attachments: None,
+        })
+        .send()
+        .await
+        .unwrap();
+
+    assert!(
+        wait_until(Duration::from_secs(6), || async {
+            node_mac
+                .state
+                .store
+                .list_room_messages(&send_resp.room_id, 20)
+                .unwrap()
+                .iter()
+                .any(|m| {
+                    m.from_peer == "win:dsh" && m.content.contains("pong back over iroh quic")
+                })
+        })
+        .await,
+        "remote PeerReply was not mirrored back to Mac room over iroh"
+    );
+}
+
+#[tokio::test]
+async fn iroh_federation_goal_needs_input_answer_e2e() {
+    let node_mac = start_federated_node("iroh-goal-mac", None).await;
+    let node_win = start_federated_node("iroh-goal-win", None).await;
+    let http = reqwest::Client::new();
+
+    let _mac_iroh = enable_iroh_local_direct(&node_mac, "MacGoalIroh", false).await;
+    let win_iroh = enable_iroh_local_direct(&node_win, "WinGoalIroh", false).await;
+
+    let mac_ws = node_mac._dir.path().to_string_lossy().to_string();
+    let win_ws_dir = node_win._dir.path().join("win_iroh_repo");
+    std::fs::create_dir_all(&win_ws_dir).unwrap();
+    let win_ws = win_ws_dir.to_string_lossy().to_string();
+
+    let (win_ws_tx, win_inj) = connect_mock_adapter_with_sessions(
+        &format!("ws://127.0.0.1:{}", node_win.addr.port()),
+        &node_win.peer_token,
+        "dsh",
+        vec![SessionRef {
+            peer_id: "dsh".into(),
+            session_id: "win-goal-sess-1".into(),
+            title: Some("Win Goal Session".into()),
+            workspace_path: Some(win_ws.clone()),
+            run_state: RunState::Idle,
+            summary: None,
+            updated_at: now_unix_secs(),
+        }],
+    )
+    .await;
+
+    let win_tok = node_win
+        .state
+        .federation
+        .create_inbound_token(flock_core::CreateFederationTokenRequest {
+            label: "mac-goal-iroh".to_string(),
+            remote_node_id: None,
+        })
+        .await
+        .unwrap()
+        .token;
+
+    http.post(format!("{}/api/v1/federation/hubs", node_mac.base_url))
+        .bearer_auth(&node_mac.admin_token)
+        .json(&json!({
+            "display_name": "WinGoalIroh",
+            "url": win_iroh,
+            "auth_token": win_tok,
+            "peer_prefix": "win",
+            "auto_sync_peers": true
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    assert!(
+        wait_until(Duration::from_secs(8), || async {
+            node_mac.state.store.get_peer("win:dsh").unwrap().is_some()
+        })
+        .await
+    );
+
+    let created_goal: Value = http
+        .post(format!("{}/api/v1/goals", node_mac.base_url))
+        .bearer_auth(&node_mac.peer_token)
+        .json(&CreateGoalRequest {
+            title: "Iroh Goal needs_input E2E".into(),
+            description: "Verify needs_input -> answer -> done over iroh".into(),
+            workspace_path: mac_ws,
+            acceptance: None,
+            from_peer: Some("antigravity".into()),
+            from_session: Some("mac-origin-1".into()),
+            parent_goal_id: None,
+            parent_task_id: None,
+            callback_mode: Default::default(),
+            lease_timeout_secs: Some(120),
+            tasks: vec![GoalTaskInput {
+                key: "t_win".into(),
+                title: "Win Iroh Task".into(),
+                instruction: "Ask for secret code then finish".into(),
+                assignee_peer: "win:dsh".into(),
+                blocked_by: vec![],
+                lock_key: None,
+                verify_cmd: None,
+                workspace_path: Some(win_ws),
+            }],
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let goal_id = created_goal["goal"]["id"].as_str().unwrap().to_string();
+    let task_id = created_goal["tasks"][0]["id"].as_str().unwrap().to_string();
+
+    // Wait for initial goal dispatch to arrive on Windows adapter.
+    assert!(
+        wait_until(Duration::from_secs(8), || async {
+            !win_inj.lock().unwrap().is_empty()
+        })
+        .await
+    );
+
+    // Windows worker reports needs_input.
+    let rep1 = http
+        .post(format!(
+            "{}/api/v1/goals/tasks/{task_id}/report",
+            node_win.base_url
+        ))
+        .bearer_auth(&node_win.peer_token)
+        .json(&GoalTaskReportRequest {
+            status: GoalTaskStatus::NeedsInput,
+            summary: None,
+            question: Some("What is the iroh code?".into()),
+            session_id: Some("win-goal-sess-1".into()),
+            from_peer: Some("dsh".into()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rep1.status().as_u16(), 200);
+    win_ws_tx
+        .send(WsAdapterMessage::SessionStateChanged {
+            peer_id: "dsh".into(),
+            session_id: "win-goal-sess-1".into(),
+            run_state: RunState::Idle,
+            title: None,
+            workspace_path: None,
+            summary: None,
+        })
+        .await
+        .unwrap();
+
+    // Mac sees NeedsInput on the Goal task.
+    assert!(
+        wait_until(Duration::from_secs(6), || async {
+            node_mac
+                .state
+                .store
+                .get_goal_task(&task_id)
+                .unwrap()
+                .is_some_and(|t| t.status == GoalTaskStatus::NeedsInput)
+        })
+        .await
+    );
+
+    // Mac immediately answers over Iroh.
+    http.post(format!("{}/api/v1/goals/{goal_id}/control", node_mac.base_url))
+        .bearer_auth(&node_mac.admin_token)
+        .json(&GoalControlRequest {
+            action: "answer".into(),
+            task_id: Some(task_id.clone()),
+            text: Some("IROH-PASS-42".into()),
+            from_peer: Some("human".into()),
+        })
+        .send()
+        .await
+        .unwrap();
+
+    assert!(
+        wait_until(Duration::from_secs(8), || async {
+            win_inj.lock().unwrap().len() >= 2
+        })
+        .await,
+        "Windows worker did not receive goal_answer over iroh"
+    );
+
+    // Windows worker finishes and reports done.
+    http.post(format!(
+        "{}/api/v1/goals/tasks/{task_id}/report",
+        node_win.base_url
+    ))
+    .bearer_auth(&node_win.peer_token)
+    .json(&GoalTaskReportRequest {
+        status: GoalTaskStatus::Done,
+        summary: Some("DONE_WITH_IROH-PASS-42".into()),
+        question: None,
+        session_id: Some("win-goal-sess-1".into()),
+        from_peer: Some("dsh".into()),
+    })
+    .send()
+    .await
+    .unwrap();
+
+    assert!(
+        wait_until(Duration::from_secs(6), || async {
+            node_mac
+                .state
+                .store
+                .get_goal_detail(&goal_id)
+                .unwrap()
+                .is_some_and(|g| g.goal.status == flock_core::GoalStatus::Completed)
+        })
+        .await,
+        "Goal did not converge to Completed over iroh"
+    );
+}
+
+#[tokio::test]
+async fn iroh_federation_pairing_6digit_code_e2e() {
+    let node_mac = start_federated_node("iroh-pair-mac", None).await;
+    let node_win = start_federated_node("iroh-pair-win", None).await;
+
+    let _mac_iroh = enable_iroh_local_direct(&node_mac, "MacPair", true).await;
+    let win_iroh = enable_iroh_local_direct(&node_win, "WinPair", true).await;
+
+    // Mac initiates 6-digit consent pairing using Windows's iroh:// URL over b"flock/pair/1".
+    let tracker = node_mac
+        .state
+        .federation
+        .initiate_lan_pairing(
+            &node_mac.state,
+            flock_core::PairInitiateRequest {
+                target_url: win_iroh.clone(),
+                peer_prefix: Some("win".to_string()),
+            },
+        )
+        .await
+        .expect("initiate_lan_pairing over iroh should succeed");
+    assert_eq!(tracker.verification_code.len(), 6);
+
+    // Windows sees the pending pairing request with iroh: origin and Mac's iroh:// callback URL.
+    let pending = node_win
+        .state
+        .store
+        .list_pair_requests(Some(flock_core::PairRequestStatus::Pending))
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].request_id, tracker.request_id);
+    assert!(pending[0].from_ip.starts_with("iroh:"));
+    assert!(pending[0].from_url.starts_with("iroh://"));
+
+    // Windows approves the pairing request.
+    node_win
+        .state
+        .federation
+        .approve_pair_request(&node_win.state, &tracker.request_id)
+        .await
+        .expect("approve_pair_request should succeed");
+
+    // Both sides should automatically register Paired iroh:// RemoteHubRecords and come online.
+    assert!(
+        wait_until(Duration::from_secs(10), || async {
+            let mac_hubs = node_mac
+                .state
+                .federation
+                .list_hub_summaries(&node_mac.state)
+                .await
+                .unwrap();
+            let win_hubs = node_win
+                .state
+                .federation
+                .list_hub_summaries(&node_win.state)
+                .await
+                .unwrap();
+            let mac_ok = mac_hubs.iter().any(|h| {
+                h.mode == flock_core::RemoteHubMode::Paired
+                    && h.url.starts_with("iroh://")
+                    && h.online
+            });
+            let win_ok = win_hubs.iter().any(|h| {
+                h.mode == flock_core::RemoteHubMode::Paired
+                    && h.url.starts_with("iroh://")
+                    && h.online
+            });
+            mac_ok && win_ok
+        })
+        .await,
+        "both sides should become paired & online over iroh:// after 6-digit approval"
+    );
+}
+
+#[tokio::test]
+async fn ws_half_open_timeout_triggers_reconnect_and_protects_writes() {
+    let node_mac = start_federated_node("halfopen-mac", None).await;
+    let node_win = start_federated_node("halfopen-win", None).await;
+    let http = reqwest::Client::new();
+
+    // Disable iroh here so we strictly test WS half-open handling against HTTP fallback.
+    for (n, name) in [(&node_mac, "MacHO"), (&node_win, "WinHO")] {
+        n.state
+            .federation
+            .update_config(flock_core::UpdateFederationConfigRequest {
+                display_name: Some(name.to_string()),
+                enabled: Some(true),
+                listen_mode: Some(FederationListenMode::LoopbackOnly),
+                iroh_enabled: Some(false),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+
+    let win_tok = node_win
+        .state
+        .federation
+        .create_inbound_token(flock_core::CreateFederationTokenRequest {
+            label: "mac-ho".to_string(),
+            remote_node_id: None,
+        })
+        .await
+        .unwrap()
+        .token;
+
+    let created: Value = http
+        .post(format!("{}/api/v1/federation/hubs", node_mac.base_url))
+        .bearer_auth(&node_mac.admin_token)
+        .json(&json!({
+            "display_name": "WinHO",
+            "url": node_win.base_url,
+            "auth_token": win_tok,
+            "peer_prefix": "win",
+            "auto_sync_peers": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let hub_id = created["id"].as_str().unwrap().to_string();
+    let hub = node_mac.state.store.get_remote_hub(&hub_id).unwrap().unwrap();
+
+    // Helper: inject a blackhole link whose last_inbound_ms is >12s stale (simulating a half-open TCP socket).
+    let inject_stale_link = |hub_id: String| {
+        let mac_fed = Arc::clone(&node_mac.state.federation);
+        let win_url = node_win.base_url.clone();
+        async move {
+            let (tx, _rx_dropped_never_reads) = tokio::sync::mpsc::channel(16);
+            let link = Arc::new(flock_hub::federation::FederationLinkConn {
+                conn_id: uuid::Uuid::new_v4(),
+                token_id: None,
+                tx,
+                pending_rpcs: Arc::new(StdMutex::new(std::collections::HashMap::new())),
+                disconnected: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                close_notify: Arc::new(tokio::sync::Notify::new()),
+                connected_url: Some(win_url),
+                transport_kind: tokio::sync::RwLock::new(Some("ws".to_string())),
+                remote_node_id: tokio::sync::RwLock::new(None),
+                last_ping_sent_ms: std::sync::atomic::AtomicI64::new(0),
+                last_inbound_ms: std::sync::atomic::AtomicI64::new(
+                    flock_core::now_unix_ms() - 20_000,
+                ),
+                latency_ms: std::sync::atomic::AtomicU64::new(u64::MAX),
+            });
+            mac_fed
+                .insert_test_outbound_conn(&hub_id, Arc::clone(&link))
+                .await;
+            (link, _rx_dropped_never_reads)
+        }
+    };
+
+    // 1. Non-idempotent write RPC must tear down the stale socket and MUST NOT replay over HTTP.
+    let (stale_write_conn, _keep_rx1) = inject_stale_link(hub_id.clone()).await;
+    let write_res = node_mac
+        .state
+        .federation
+        .rpc_to_hub(
+            &node_mac.state,
+            &hub,
+            "dispatch_message",
+            "/api/v1/federation/dispatch",
+            &json!({}),
+            Duration::from_millis(120),
+        )
+        .await;
+    assert!(write_res.is_err(), "write RPC must not replay over HTTP on stale timeout");
+    assert!(
+        stale_write_conn
+            .disconnected
+            .load(std::sync::atomic::Ordering::Acquire),
+        "stale half-open link must be marked disconnected to force immediate reconnect"
+    );
+
+    // 2. Idempotent read RPC (`info`) tears down the stale socket and safely falls back to HTTP.
+    let (stale_read_conn, _keep_rx2) = inject_stale_link(hub_id.clone()).await;
+    let read_res = node_mac
+        .state
+        .federation
+        .rpc_to_hub(
+            &node_mac.state,
+            &hub,
+            "info",
+            "/api/v1/federation/info",
+            &json!({}),
+            Duration::from_millis(120),
+        )
+        .await;
+    assert!(
+        stale_read_conn
+            .disconnected
+            .load(std::sync::atomic::Ordering::Acquire),
+        "stale link must be torn down on read timeout too"
+    );
+    // `info` falls back to HTTP POST; /api/v1/federation/sessions is a POST endpoint so verify list_sessions fallback too.
+    let _ = read_res;
+    let (stale_ls_conn, _keep_rx3) = inject_stale_link(hub_id.clone()).await;
+    let ls_res = node_mac
+        .state
+        .federation
+        .rpc_to_hub(
+            &node_mac.state,
+            &hub,
+            "list_sessions",
+            "/api/v1/federation/sessions",
+            &json!({ "peer_id": "dsh", "filter": {} }),
+            Duration::from_millis(250),
+        )
+        .await;
+    assert!(
+        stale_ls_conn
+            .disconnected
+            .load(std::sync::atomic::Ordering::Acquire),
+        "stale link must be torn down on list_sessions timeout"
+    );
+    assert!(
+        ls_res.is_ok(),
+        "idempotent list_sessions should succeed via HTTP fallback after tearing down stale WS: {ls_res:?}"
+    );
+}

@@ -1,6 +1,8 @@
 pub mod auth;
 pub mod error;
 pub mod federation;
+pub mod federation_iroh;
+pub(crate) mod federation_transport;
 pub mod goal;
 pub mod inbox;
 pub mod mcp;
@@ -344,6 +346,11 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         .route(
             "/api/v1/federation/config",
             put(federation::update_federation_config_route),
+        )
+        .route(
+            "/api/v1/federation/iroh/install",
+            post(federation::install_iroh_module_route)
+                .delete(federation::uninstall_iroh_module_route),
         )
         .route(
             "/api/v1/federation/tokens",
