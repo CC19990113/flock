@@ -365,6 +365,21 @@ enum FederationAction {
     Approve { request_id: String },
     /// Reject an incoming LAN pairing request
     Reject { request_id: String },
+    /// Manage the optional on-demand Iroh P2P NAT traversal module
+    Iroh {
+        #[command(subcommand)]
+        action: FederationIrohAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum FederationIrohAction {
+    /// Show Iroh module install state, version, and live endpoint status
+    Status,
+    /// Download and install the optional flock-iroh-gateway module
+    Install,
+    /// Uninstall the managed flock-iroh-gateway module
+    Uninstall,
 }
 
 #[derive(Subcommand)]
@@ -1212,6 +1227,11 @@ fn command_label(cmd: &Commands) -> String {
             FederationAction::Requests => "federation requests".to_string(),
             FederationAction::Approve { .. } => "federation approve".to_string(),
             FederationAction::Reject { .. } => "federation reject".to_string(),
+            FederationAction::Iroh { action } => match action {
+                FederationIrohAction::Status => "federation iroh status".to_string(),
+                FederationIrohAction::Install => "federation iroh install".to_string(),
+                FederationIrohAction::Uninstall => "federation iroh uninstall".to_string(),
+            },
         },
     }
 }
@@ -1493,26 +1513,33 @@ async fn execute_command(
             {
                 let fed_enabled = fed["config"]["enabled"].as_bool().unwrap_or(false);
                 let iroh_enabled = fed["config"]["iroh_enabled"].as_bool().unwrap_or(true);
+                let module_installed = fed["iroh_module_installed"].as_bool().unwrap_or(false);
                 let iroh_online = fed["iroh_online"].as_bool().unwrap_or(false);
                 let iroh_err = fed["iroh_error"].as_str();
                 let iroh_url = fed["iroh_url"].as_str().unwrap_or("");
                 let home_relay = fed["iroh_home_relay"].as_str().unwrap_or("none");
-                let (ok, message) = if !fed_enabled || !iroh_enabled {
+                let (ok, message) = if !module_installed {
                     (
                         true,
-                        "embedded iroh gateway inactive (federation or iroh disabled)".to_string(),
+                        "optional iroh gateway module not installed (download in Federation UI or run `flock federation iroh install`)"
+                            .to_string(),
+                    )
+                } else if !fed_enabled || !iroh_enabled {
+                    (
+                        true,
+                        "optional iroh gateway module installed but inactive (federation or iroh disabled)".to_string(),
                     )
                 } else if let Some(err) = iroh_err {
-                    (false, format!("embedded iroh gateway error: {err}"))
+                    (false, format!("iroh gateway module error: {err}"))
                 } else if iroh_online {
                     (
                         true,
-                        format!("embedded iroh gateway online ({iroh_url}, relay={home_relay})"),
+                        format!("iroh gateway module online ({iroh_url}, relay={home_relay})"),
                     )
                 } else {
                     (
                         false,
-                        "embedded iroh gateway enabled but endpoint is not yet bound".to_string(),
+                        "iroh gateway module installed and enabled but endpoint is not yet bound".to_string(),
                     )
                 };
                 report.checks.push(flock_installer::DoctorCheck {
@@ -2288,10 +2315,14 @@ async fn run_federation(
                 }
                 let iroh_enabled = cfg["iroh_enabled"].as_bool().unwrap_or(true);
                 let iroh_mode = cfg["iroh_relay_mode"].as_str().unwrap_or("default");
+                let iroh_installed = val["iroh_module_installed"].as_bool().unwrap_or(false);
                 let iroh_online = val["iroh_online"].as_bool().unwrap_or(false);
                 let mut iroh_line = format!(
-                    "iroh: enabled={iroh_enabled} online={iroh_online} relay_mode={iroh_mode}"
+                    "iroh: installed={iroh_installed} enabled={iroh_enabled} online={iroh_online} relay_mode={iroh_mode}"
                 );
+                if let Some(ver) = val["iroh_module_version"].as_str() {
+                    iroh_line.push_str(&format!(" version={ver}"));
+                }
                 if let Some(iu) = val["iroh_url"].as_str() {
                     iroh_line.push_str(&format!(" url={iu}"));
                 }
@@ -2726,6 +2757,104 @@ async fn run_federation(
             });
             Ok(())
         }
+        FederationAction::Iroh { action } => match action {
+            FederationIrohAction::Status => {
+                let v: Value =
+                    get_json(client, &format!("{base_url}/api/v1/federation/status")).await?;
+                let summary = json!({
+                    "installed": v["iroh_module_installed"],
+                    "path": v["iroh_module_path"],
+                    "version": v["iroh_module_version"],
+                    "downloading": v["iroh_module_downloading"],
+                    "download_progress": v["iroh_module_download_progress"],
+                    "download_error": v["iroh_module_download_error"],
+                    "enabled": v["config"]["iroh_enabled"],
+                    "relay_mode": v["config"]["iroh_relay_mode"],
+                    "online": v["iroh_online"],
+                    "iroh_url": v["iroh_url"],
+                    "home_relay": v["iroh_home_relay"],
+                    "error": v["iroh_error"],
+                });
+                print_output(&summary, json_out, |val| {
+                    println!(
+                        "installed={} enabled={} online={} relay_mode={}",
+                        val["installed"],
+                        val["enabled"],
+                        val["online"],
+                        val["relay_mode"].as_str().unwrap_or("default"),
+                    );
+                    if let Some(p) = val["path"].as_str() {
+                        println!("path: {p}");
+                    }
+                    if let Some(ver) = val["version"].as_str() {
+                        println!("version: {ver}");
+                    }
+                    if let Some(u) = val["iroh_url"].as_str() {
+                        println!("iroh_url: {u}");
+                    }
+                    if let Some(r) = val["home_relay"].as_str() {
+                        println!("home_relay: {r}");
+                    }
+                    if let Some(e) = val["error"].as_str() {
+                        println!("error: {e}");
+                    }
+                    if let Some(e) = val["download_error"].as_str() {
+                        println!("download_error: {e}");
+                    }
+                });
+                Ok(())
+            }
+            FederationIrohAction::Install => {
+                let v: Value = post_json(
+                    client,
+                    &format!("{base_url}/api/v1/federation/iroh/install"),
+                    &json!({}),
+                )
+                .await?;
+                if json_out || v["installed"].as_bool() == Some(true) {
+                    print_output(&v, json_out, |val| {
+                        println!("{}", val["message"].as_str().unwrap_or("OK"));
+                        if let Some(p) = val["path"].as_str() {
+                            println!("path: {p}");
+                        }
+                    });
+                    return Ok(());
+                }
+                println!("Downloading optional flock-iroh-gateway module...");
+                loop {
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    let st: Value =
+                        get_json(client, &format!("{base_url}/api/v1/federation/status")).await?;
+                    if st["iroh_module_installed"].as_bool() == Some(true) {
+                        println!(
+                            "Installed flock-iroh-gateway at {}",
+                            st["iroh_module_path"].as_str().unwrap_or("")
+                        );
+                        if let Some(u) = st["iroh_url"].as_str() {
+                            println!("iroh_url: {u}");
+                        }
+                        return Ok(());
+                    }
+                    if st["iroh_module_downloading"].as_bool() != Some(true) {
+                        let err = st["iroh_module_download_error"]
+                            .as_str()
+                            .unwrap_or("download failed");
+                        anyhow::bail!("Iroh module install failed: {err}");
+                    }
+                }
+            }
+            FederationIrohAction::Uninstall => {
+                let v: Value = delete_json(
+                    client,
+                    &format!("{base_url}/api/v1/federation/iroh/install"),
+                )
+                .await?;
+                print_output(&v, json_out, |val| {
+                    println!("{}", val["message"].as_str().unwrap_or("Uninstalled"));
+                });
+                Ok(())
+            }
+        },
     }
 }
 
@@ -3620,6 +3749,10 @@ async fn put_json<T: serde::Serialize>(
     payload: &T,
 ) -> Result<Value> {
     send_json(client, reqwest::Method::PUT, url, Some(payload)).await
+}
+
+async fn delete_json(client: &reqwest::Client, url: &str) -> Result<Value> {
+    send_json::<Value>(client, reqwest::Method::DELETE, url, None).await
 }
 
 fn print_output<F: FnOnce(&Value)>(val: &Value, as_json: bool, text_printer: F) {
