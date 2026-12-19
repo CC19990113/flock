@@ -395,11 +395,15 @@ impl HarnessRuntimeAdapter for ZCodeRuntimeAdapter {
             return Ok(None);
         }
 
+        // No caller workspace: never hijack an unrelated Idle session when a fresh
+        // session may be spawned instead.
+        if peer.permissions.allow_new_session {
+            return Ok(None);
+        }
         if let Some(idle) = sessions.iter().find(|s| s.run_state == RunState::Idle) {
             return Ok(Some(idle.session_id.clone()));
         }
-        if !peer.permissions.allow_new_session
-            && let Some(active) = sessions.iter().find(|s| s.run_state != RunState::Offline)
+        if let Some(active) = sessions.iter().find(|s| s.run_state != RunState::Offline)
         {
             return Ok(Some(active.session_id.clone()));
         }

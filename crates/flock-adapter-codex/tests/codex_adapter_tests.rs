@@ -988,6 +988,38 @@ echo '{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"
         .unwrap();
     assert_eq!(picked_c, None);
 
+    // Auto with NO caller workspace: must not hijack an unrelated Idle session when new sessions are allowed.
+    let mut peer_new_ok = peer_cli.clone();
+    peer_new_ok.permissions.allow_new_session = true;
+    let no_ws_new = runtime
+        .resolve_auto_session(
+            &peer_new_ok,
+            &AdapterRoutingContext {
+                room_id: "room-no-ws".to_string(),
+                caller_workspace: None,
+                strategy: SessionStrategy::Auto,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(no_ws_new, None);
+
+    // ...but when new sessions are disallowed it falls back to an existing idle/available session.
+    let mut peer_new_denied = peer_cli.clone();
+    peer_new_denied.permissions.allow_new_session = false;
+    let no_ws_denied = runtime
+        .resolve_auto_session(
+            &peer_new_denied,
+            &AdapterRoutingContext {
+                room_id: "room-no-ws".to_string(),
+                caller_workspace: None,
+                strategy: SessionStrategy::Auto,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(no_ws_denied.is_some());
+
     // 1. Dispatch new session -> streams delta + returns direct_reply when flock_send was not used
     let msg = ChatMessage {
         id: "m-1".to_string(),

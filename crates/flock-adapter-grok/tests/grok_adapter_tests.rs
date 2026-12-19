@@ -1533,6 +1533,38 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"wrapped o
         .unwrap();
     assert_eq!(mismatched, None);
 
+    // Auto with NO caller workspace: must not hijack an unrelated Idle session when new sessions are allowed.
+    let mut peer_new_ok = peer.clone();
+    peer_new_ok.permissions.allow_new_session = true;
+    let no_ws_new = adapter
+        .resolve_auto_session(
+            &peer_new_ok,
+            &AdapterRoutingContext {
+                room_id: "room-no-ws".to_string(),
+                caller_workspace: None,
+                strategy: SessionStrategy::Auto,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(no_ws_new, None);
+
+    // ...but when new sessions are disallowed it falls back to an existing idle/available session.
+    let mut peer_new_denied = peer.clone();
+    peer_new_denied.permissions.allow_new_session = false;
+    let no_ws_denied = adapter
+        .resolve_auto_session(
+            &peer_new_denied,
+            &AdapterRoutingContext {
+                room_id: "room-no-ws".to_string(),
+                caller_workspace: None,
+                strategy: SessionStrategy::Auto,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(no_ws_denied.is_some());
+
     let listed = adapter
         .list_sessions(&peer, &SessionFilter::default())
         .await

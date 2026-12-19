@@ -1381,3 +1381,117 @@ async fn hook_without_ls_env_auto_discovers_daemon_hub_and_dispatch_self_heals_a
 
     server_v2.abort();
 }
+
+fn auto_ctx(ws: Option<&str>) -> AdapterRoutingContext {
+    AdapterRoutingContext {
+        room_id: "room-auto".to_string(),
+        caller_workspace: ws.map(str::to_string),
+        strategy: SessionStrategy::Auto,
+    }
+}
+
+fn peer_with_new_session(allow_new_session: bool) -> PeerProfile {
+    let mut peer = make_peer(DispatchPreference::AppFirst);
+    peer.permissions.allow_new_session = allow_new_session;
+    peer
+}
+
+#[tokio::test]
+async fn auto_session_never_hijacks_unrelated_live_session_when_new_session_allowed() {
+    let tmp = TempDir::new().unwrap();
+    let layout = AntigravityLayout::from_roots(tmp.path().join("home"), tmp.path().join("gemini"));
+    let adapter = AntigravityRuntimeAdapter::with_layout(layout).without_system_agy_probe();
+    adapter
+        .registry()
+        .upsert_live_session(
+            "conv-a",
+            Some("/work/repo-a".to_string()),
+            None,
+            RunState::Idle,
+            None,
+            "SessionStart",
+        )
+        .await;
+
+    let allow = peer_with_new_session(true);
+    let deny = peer_with_new_session(false);
+
+    // Matching workspace -> resolves the live session regardless of allow_new_session.
+    for peer in [&allow, &deny] {
+        let r = adapter
+            .resolve_auto_session(peer, &auto_ctx(Some("/work/repo-a")))
+            .await
+            .unwrap();
+        assert_eq!(r.as_deref(), Some("conv-a"));
+    }
+
+    // caller_workspace: None + allow_new_session=true -> start a new session.
+    let r = adapter
+        .resolve_auto_session(&allow, &auto_ctx(None))
+        .await
+        .unwrap();
+    assert_eq!(r, None);
+
+    // caller_workspace: None + allow_new_session=false -> fall back to the Idle session.
+    let r = adapter
+        .resolve_auto_session(&deny, &auto_ctx(None))
+        .await
+        .unwrap();
+    assert_eq!(r.as_deref(), Some("conv-a"));
+
+    // Other workspace + allow_new_session=true -> no cross-workspace hijack.
+    let r = adapter
+        .resolve_auto_session(&allow, &auto_ctx(Some("/work/other")))
+        .await
+        .unwrap();
+    assert_eq!(r, None);
+
+    // Other workspace + allow_new_session=false -> falls back to the Idle session.
+    let r = adapter
+        .resolve_auto_session(&deny, &auto_ctx(Some("/work/other")))
+        .await
+        .unwrap();
+    assert_eq!(r.as_deref(), Some("conv-a"));
+}
+
+#[tokio::test]
+async fn auto_session_still_prefers_active_waiter_even_for_other_workspace() {
+    let tmp = TempDir::new().unwrap();
+    let layout = AntigravityLayout::from_roots(tmp.path().join("home"), tmp.path().join("gemini"));
+    let adapter = Arc::new(AntigravityRuntimeAdapter::with_layout(layout).without_system_agy_probe());
+    adapter
+        .registry()
+        .upsert_live_session(
+            "conv-waiter",
+            Some("/work/repo-w".to_string()),
+            None,
+            RunState::Idle,
+            None,
+            "SessionStart",
+        )
+        .await;
+
+    let waiter_adapter = Arc::clone(&adapter);
+    let wait_task = tokio::spawn(async move {
+        waiter_adapter
+            .inbox()
+            .wait_for_messages("conv-waiter", 5)
+            .await
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !adapter.inbox().has_waiter("conv-waiter").await && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(adapter.inbox().has_waiter("conv-waiter").await);
+
+    let allow = peer_with_new_session(true);
+    for ws in [None, Some("/work/repo-w"), Some("/work/other")] {
+        let r = adapter
+            .resolve_auto_session(&allow, &auto_ctx(ws))
+            .await
+            .unwrap();
+        assert_eq!(r.as_deref(), Some("conv-waiter"), "ws={ws:?}");
+    }
+
+    wait_task.abort();
+}

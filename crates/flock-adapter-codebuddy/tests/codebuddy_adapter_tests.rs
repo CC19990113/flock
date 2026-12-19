@@ -1278,6 +1278,38 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
             None
         );
 
+        // Auto with NO caller workspace: must not hijack an unrelated Idle session when new sessions are allowed.
+        let mut peer_new_ok = cn_peer.clone();
+        peer_new_ok.permissions.allow_new_session = true;
+        let no_ws_new = rt
+            .resolve_auto_session(
+                &peer_new_ok,
+                &AdapterRoutingContext {
+                    room_id: "room-no-ws".to_string(),
+                    caller_workspace: None,
+                    strategy: SessionStrategy::Auto,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(no_ws_new, None);
+
+        // ...but when new sessions are disallowed it falls back to an existing idle/available session.
+        let mut peer_new_denied = cn_peer.clone();
+        peer_new_denied.permissions.allow_new_session = false;
+        let no_ws_denied = rt
+            .resolve_auto_session(
+                &peer_new_denied,
+                &AdapterRoutingContext {
+                    room_id: "room-no-ws".to_string(),
+                    caller_workspace: None,
+                    strategy: SessionStrategy::Auto,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(no_ws_denied.is_some());
+
         let listed = rt
             .list_sessions(
                 &cn_peer,

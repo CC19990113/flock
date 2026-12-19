@@ -1328,7 +1328,7 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
 
     async fn resolve_auto_session(
         &self,
-        _peer: &PeerProfile,
+        peer: &PeerProfile,
         ctx: &AdapterRoutingContext,
     ) -> Result<Option<String>> {
         let waiters = self.inbox.waiter_session_ids().await;
@@ -1354,23 +1354,37 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
             return Ok(waiters.into_iter().next());
         }
 
-        // 2. Prefer a live hook-reported session (matching workspace first).
-        if !live_sessions.is_empty() {
-            if let Some(ref target_ws) = ctx.caller_workspace {
-                if let Some(matched) = live_sessions.iter().find(|l| {
-                    l.workspace_path
+        // 2. Prefer a live hook-reported session in the caller's workspace.
+        if let Some(ref target_ws) = ctx.caller_workspace {
+            let mut matching = live_sessions.iter().filter(|l| {
+                l.workspace_path
+                    .as_deref()
+                    .is_some_and(|w| workspace_matches(w, target_ws))
+            });
+            let first = matching.next();
+            let idle = live_sessions.iter().find(|l| {
+                l.run_state == RunState::Idle
+                    && l.workspace_path
                         .as_deref()
                         .is_some_and(|w| workspace_matches(w, target_ws))
-                }) {
-                    return Ok(Some(matched.session_id.clone()));
-                }
+            });
+            if let Some(m) = idle.or(first) {
+                return Ok(Some(m.session_id.clone()));
             }
-            if let Some(idle) = live_sessions
-                .iter()
-                .find(|l| l.run_state == RunState::Idle)
-            {
-                return Ok(Some(idle.session_id.clone()));
-            }
+        }
+
+        // 2b. No workspace-matching session: start a new one rather than hijacking an
+        //     unrelated session (cross-workspace or workspace-less).
+        if peer.permissions.allow_new_session {
+            return Ok(None);
+        }
+
+        // 2c. New sessions disallowed: fall back to any live Idle session.
+        if let Some(idle) = live_sessions
+            .iter()
+            .find(|l| l.run_state == RunState::Idle)
+        {
+            return Ok(Some(idle.session_id.clone()));
         }
 
         // 3. Fall back to registered LS conversation ID.

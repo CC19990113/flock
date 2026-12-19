@@ -267,6 +267,34 @@ async fn runtime_list_sessions_normalizes_ms_timestamps_and_routes_by_workspace(
         .await
         .unwrap();
     assert_eq!(chosen_gamma_fallback.as_deref(), Some("s-beta-idle"));
+
+    // No caller workspace + allow_new_session=true -> None (never hijack an unrelated Idle session)
+    let no_ws_new = adapter
+        .resolve_auto_session(
+            &peer,
+            &AdapterRoutingContext {
+                room_id: "r1".to_string(),
+                caller_workspace: None,
+                strategy: SessionStrategy::Auto,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(no_ws_new, None);
+
+    // No caller workspace + allow_new_session=false -> falls back to global Idle
+    let no_ws_denied = adapter
+        .resolve_auto_session(
+            &peer_no_new,
+            &AdapterRoutingContext {
+                room_id: "r1".to_string(),
+                caller_workspace: None,
+                strategy: SessionStrategy::Auto,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(no_ws_denied.as_deref(), Some("s-beta-idle"));
 }
 
 #[tokio::test]

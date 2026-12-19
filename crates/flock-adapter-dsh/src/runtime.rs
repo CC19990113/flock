@@ -369,6 +369,12 @@ impl HarnessRuntimeAdapter for DshRuntimeAdapter {
             }
         }
 
+        // 3b. No usable caller workspace (or no match): start a new session instead of
+        //     hijacking an unrelated Idle session.
+        if peer.permissions.allow_new_session {
+            return Ok(None);
+        }
+
         // 4. Fallback: global Idle session.
         if let Some(s) = sessions.iter().find(|s| s.run_state == RunState::Idle) {
             return Ok(Some(s.session_id.clone()));
