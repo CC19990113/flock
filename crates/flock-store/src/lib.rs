@@ -345,6 +345,8 @@ impl FlockStore {
                 remote_room_id TEXT NOT NULL,
                 remote_peer_id TEXT NOT NULL,
                 local_peer_id TEXT NOT NULL,
+                origin_token_id TEXT,
+                verified_node_id TEXT,
                 updated_at INTEGER NOT NULL,
                 PRIMARY KEY (local_room_id, remote_hub_id, local_peer_id)
             );
@@ -398,6 +400,8 @@ impl FlockStore {
         Self::ensure_column_exists(&conn, "goal_tasks", "workspace_path", "TEXT")?;
         Self::ensure_column_exists(&conn, "federation_inbound_tasks", "workspace_path", "TEXT")?;
         Self::ensure_column_exists(&conn, "federation_inbound_tasks", "verify_cmd", "TEXT")?;
+        Self::ensure_column_exists(&conn, "federation_room_links", "origin_token_id", "TEXT")?;
+        Self::ensure_column_exists(&conn, "federation_room_links", "verified_node_id", "TEXT")?;
         Self::ensure_column_exists(
             &conn,
             "federation_inbound_tasks",
@@ -1245,6 +1249,66 @@ impl FlockStore {
         // Return in chronological order (oldest -> newest)
         out.reverse();
         Ok(out)
+    }
+
+    /// Chronological cursor pagination for a room: messages strictly after
+    /// `after_message_id` (or from the start when `None`/blank). Returns the page
+    /// and whether more messages exist beyond it. The anchor must belong to `room_id`.
+    pub fn list_room_messages_after(
+        &self,
+        room_id: &str,
+        after_message_id: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<ChatMessage>, bool)> {
+        let limit = if limit == 0 { 50 } else { limit.clamp(1, 200) };
+        let fetch = (limit + 1) as i64;
+        let conn = self.lock_conn()?;
+        let anchor = after_message_id.map(str::trim).filter(|s| !s.is_empty());
+        let mut out: Vec<ChatMessage> = Vec::new();
+        if let Some(aid) = anchor {
+            let (created_at, rowid): (i64, i64) = conn
+                .query_row(
+                    "SELECT created_at, rowid FROM messages WHERE id = ?1 AND room_id = ?2",
+                    params![aid, room_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| FlockError::Storage(e.to_string()))?
+                .ok_or_else(|| {
+                    FlockError::InvalidRequest("unknown after_message_id in room".into())
+                })?;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, room_id, from_peer, from_session, content, reply_to, hop_count, attachments_json, created_at
+                     FROM messages
+                     WHERE room_id = ?1 AND (created_at > ?2 OR (created_at = ?2 AND rowid > ?3))
+                     ORDER BY created_at ASC, rowid ASC LIMIT ?4",
+                )
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![room_id, created_at, rowid, fetch], row_to_message)
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+            for r in rows {
+                out.push(r.map_err(|e| FlockError::Storage(e.to_string()))?);
+            }
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, room_id, from_peer, from_session, content, reply_to, hop_count, attachments_json, created_at
+                     FROM messages WHERE room_id = ?1
+                     ORDER BY created_at ASC, rowid ASC LIMIT ?2",
+                )
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![room_id, fetch], row_to_message)
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+            for r in rows {
+                out.push(r.map_err(|e| FlockError::Storage(e.to_string()))?);
+            }
+        }
+        let has_more = out.len() > limit;
+        out.truncate(limit);
+        Ok((out, has_more))
     }
 
     pub fn search_messages(

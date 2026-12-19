@@ -317,6 +317,10 @@ fn is_federation_protocol_route(path: &str) -> bool {
                 | "/api/v1/federation/goals/answer"
                 | "/api/v1/federation/goals/cancel"
         )
+        || path
+            .strip_prefix("/api/v1/federation/rooms/")
+            .and_then(|r| r.strip_suffix("/messages"))
+            .is_some_and(|id| !id.is_empty() && !id.contains('/') && !id.contains(".."))
 }
 
 /// Enforces Bearer token authentication (`Authorization: Bearer <token>` or `?token=<token>`)
@@ -564,5 +568,36 @@ mod tests {
         // Loopback allowlist must remain strictly loopback
         assert!(!is_allowed_host("desktop-qkg023t.tail1edcfb.ts.net:47200"));
         assert!(!is_allowed_origin("http://desktop-qkg023t.tail1edcfb.ts.net:47200"));
+    }
+
+    #[test]
+    fn federation_room_polling_route_whitelisted() {
+        assert!(is_federation_protocol_route(
+            "/api/v1/federation/rooms/room-123/messages"
+        ));
+        assert!(is_federation_protocol_route(
+            "/api/v1/federation/rooms/a_b-C.9/messages"
+        ));
+    }
+
+    #[test]
+    fn federation_room_polling_route_rejects_malformed_paths() {
+        for bad in [
+            "/api/v1/federation/rooms//messages",
+            "/api/v1/federation/rooms/messages",
+            "/api/v1/federation/rooms/a/b/messages",
+            "/api/v1/federation/rooms/../messages",
+            "/api/v1/federation/rooms/a..b/messages",
+            "/api/v1/federation/rooms/room-1/messages/",
+            "/api/v1/federation/rooms/room-1/other",
+            "/api/v1/federation/rooms/room-1",
+            "/api/v1/federation/rooms/",
+            "/api/v1/rooms/room-1/messages",
+        ] {
+            assert!(
+                !is_federation_protocol_route(bad),
+                "path '{bad}' should be rejected"
+            );
+        }
     }
 }

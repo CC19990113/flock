@@ -408,11 +408,14 @@ impl FlockStore {
         let conn = self.lock_conn()?;
         conn.execute(
             "INSERT INTO federation_room_links (
-                local_room_id, remote_hub_id, remote_room_id, remote_peer_id, local_peer_id, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                local_room_id, remote_hub_id, remote_room_id, remote_peer_id, local_peer_id,
+                origin_token_id, verified_node_id, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(local_room_id, remote_hub_id, local_peer_id) DO UPDATE SET
                 remote_room_id = excluded.remote_room_id,
                 remote_peer_id = excluded.remote_peer_id,
+                origin_token_id = COALESCE(excluded.origin_token_id, federation_room_links.origin_token_id),
+                verified_node_id = COALESCE(excluded.verified_node_id, federation_room_links.verified_node_id),
                 updated_at = excluded.updated_at",
             params![
                 link.local_room_id,
@@ -420,6 +423,8 @@ impl FlockStore {
                 link.remote_room_id,
                 link.remote_peer_id,
                 link.local_peer_id,
+                link.origin_token_id,
+                link.verified_node_id,
                 link.updated_at,
             ],
         )
@@ -434,7 +439,7 @@ impl FlockStore {
         let conn = self.lock_conn()?;
         let mut stmt = conn
             .prepare(
-                "SELECT local_room_id, remote_hub_id, remote_room_id, remote_peer_id, local_peer_id, updated_at
+                "SELECT local_room_id, remote_hub_id, remote_room_id, remote_peer_id, local_peer_id, origin_token_id, verified_node_id, updated_at
                  FROM federation_room_links
                  WHERE local_room_id = ?1
                  ORDER BY updated_at DESC",
@@ -448,7 +453,9 @@ impl FlockStore {
                     remote_room_id: row.get(2)?,
                     remote_peer_id: row.get(3)?,
                     local_peer_id: row.get(4)?,
-                    updated_at: row.get(5)?,
+                    origin_token_id: row.get(5)?,
+                    verified_node_id: row.get(6)?,
+                    updated_at: row.get(7)?,
                 })
             })
             .map_err(|e| FlockError::Storage(e.to_string()))?;
@@ -466,7 +473,7 @@ impl FlockStore {
     ) -> Result<Option<FederationRoomLink>> {
         let conn = self.lock_conn()?;
         conn.query_row(
-            "SELECT local_room_id, remote_hub_id, remote_room_id, remote_peer_id, local_peer_id, updated_at
+            "SELECT local_room_id, remote_hub_id, remote_room_id, remote_peer_id, local_peer_id, origin_token_id, verified_node_id, updated_at
              FROM federation_room_links
              WHERE remote_hub_id = ?1 AND remote_room_id = ?2
              ORDER BY updated_at DESC
@@ -479,12 +486,51 @@ impl FlockStore {
                     remote_room_id: row.get(2)?,
                     remote_peer_id: row.get(3)?,
                     local_peer_id: row.get(4)?,
-                    updated_at: row.get(5)?,
+                    origin_token_id: row.get(5)?,
+                    verified_node_id: row.get(6)?,
+                    updated_at: row.get(7)?,
                 })
             },
         )
         .optional()
         .map_err(|e| FlockError::Storage(e.to_string()))
+    }
+
+    /// All links for `(remote_hub_id, remote_room_id)`, newest first. Several local
+    /// rooms/tokens may share one remote room, so callers must disambiguate.
+    pub fn find_room_links_by_remote(
+        &self,
+        remote_hub_id: &str,
+        remote_room_id: &str,
+    ) -> Result<Vec<FederationRoomLink>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT local_room_id, remote_hub_id, remote_room_id, remote_peer_id, local_peer_id, origin_token_id, verified_node_id, updated_at
+                 FROM federation_room_links
+                 WHERE remote_hub_id = ?1 AND remote_room_id = ?2
+                 ORDER BY updated_at DESC",
+            )
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![remote_hub_id, remote_room_id], |row| {
+                Ok(FederationRoomLink {
+                    local_room_id: row.get(0)?,
+                    remote_hub_id: row.get(1)?,
+                    remote_room_id: row.get(2)?,
+                    remote_peer_id: row.get(3)?,
+                    local_peer_id: row.get(4)?,
+                    origin_token_id: row.get(5)?,
+                    verified_node_id: row.get(6)?,
+                    updated_at: row.get(7)?,
+                })
+            })
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| FlockError::Storage(e.to_string()))?);
+        }
+        Ok(out)
     }
 
     pub fn find_room_links_by_remote_room(
@@ -494,7 +540,7 @@ impl FlockStore {
         let conn = self.lock_conn()?;
         let mut stmt = conn
             .prepare(
-                "SELECT local_room_id, remote_hub_id, remote_room_id, remote_peer_id, local_peer_id, updated_at
+                "SELECT local_room_id, remote_hub_id, remote_room_id, remote_peer_id, local_peer_id, origin_token_id, verified_node_id, updated_at
                  FROM federation_room_links
                  WHERE remote_room_id = ?1
                  ORDER BY updated_at DESC",
@@ -508,7 +554,9 @@ impl FlockStore {
                     remote_room_id: row.get(2)?,
                     remote_peer_id: row.get(3)?,
                     local_peer_id: row.get(4)?,
-                    updated_at: row.get(5)?,
+                    origin_token_id: row.get(5)?,
+                    verified_node_id: row.get(6)?,
+                    updated_at: row.get(7)?,
                 })
             })
             .map_err(|e| FlockError::Storage(e.to_string()))?;
@@ -982,6 +1030,8 @@ mod tests {
                 remote_room_id: "remote-room-1".to_string(),
                 remote_peer_id: "claude".to_string(),
                 local_peer_id: "win:claude".to_string(),
+                origin_token_id: None,
+                verified_node_id: None,
                 updated_at: now,
             })
             .unwrap();
@@ -1003,6 +1053,8 @@ mod tests {
                 remote_room_id: "remote-room-2".to_string(),
                 remote_peer_id: "claude".to_string(),
                 local_peer_id: "win:claude".to_string(),
+                origin_token_id: None,
+                verified_node_id: None,
                 updated_at: now,
             })
             .unwrap();
@@ -1020,5 +1072,201 @@ mod tests {
         assert!(store.delete_remote_hub("hub-win").unwrap());
         assert!(store.find_room_links_by_local("room-link-2").unwrap().is_empty());
         assert!(store.get_federation_goal_link("ltask-1").unwrap().is_none());
+    }
+
+    fn room_link(
+        room: &str,
+        remote_room: &str,
+        local_peer: &str,
+        token: Option<&str>,
+        node: Option<&str>,
+        updated_at: i64,
+    ) -> FederationRoomLink {
+        FederationRoomLink {
+            local_room_id: room.to_string(),
+            remote_hub_id: "hub-x".to_string(),
+            remote_room_id: remote_room.to_string(),
+            remote_peer_id: "claude".to_string(),
+            local_peer_id: local_peer.to_string(),
+            origin_token_id: token.map(str::to_string),
+            verified_node_id: node.map(str::to_string),
+            updated_at,
+        }
+    }
+
+    #[test]
+    fn room_link_ownership_persists_and_coalesce_preserves_non_null() {
+        let store = FlockStore::open_in_memory().unwrap();
+        store
+            .upsert_federation_room_link(&room_link(
+                "r1",
+                "rr1",
+                "p1",
+                Some("tok-1"),
+                Some("node-1"),
+                10,
+            ))
+            .unwrap();
+        let got = store.find_room_links_by_local("r1").unwrap();
+        assert_eq!(got[0].origin_token_id.as_deref(), Some("tok-1"));
+        assert_eq!(got[0].verified_node_id.as_deref(), Some("node-1"));
+
+        // Upsert with None must not erase existing credentials.
+        store
+            .upsert_federation_room_link(&room_link("r1", "rr1b", "p1", None, None, 20))
+            .unwrap();
+        let got = store.find_room_links_by_local("r1").unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].remote_room_id, "rr1b");
+        assert_eq!(got[0].updated_at, 20);
+        assert_eq!(got[0].origin_token_id.as_deref(), Some("tok-1"));
+        assert_eq!(got[0].verified_node_id.as_deref(), Some("node-1"));
+
+        // Non-null values do overwrite.
+        store
+            .upsert_federation_room_link(&room_link("r1", "rr1b", "p1", Some("tok-2"), None, 30))
+            .unwrap();
+        let got = store.find_room_links_by_local("r1").unwrap();
+        assert_eq!(got[0].origin_token_id.as_deref(), Some("tok-2"));
+        assert_eq!(got[0].verified_node_id.as_deref(), Some("node-1"));
+
+        let by_remote = store.find_room_link_by_remote("hub-x", "rr1b").unwrap().unwrap();
+        assert_eq!(by_remote.origin_token_id.as_deref(), Some("tok-2"));
+        let by_room = store.find_room_links_by_remote_room("rr1b").unwrap();
+        assert_eq!(by_room[0].verified_node_id.as_deref(), Some("node-1"));
+    }
+
+    #[test]
+    fn find_room_links_by_remote_returns_all_tokens() {
+        let store = FlockStore::open_in_memory().unwrap();
+        store
+            .upsert_federation_room_link(&room_link("ra", "shared", "pa", Some("tok-a"), None, 1))
+            .unwrap();
+        store
+            .upsert_federation_room_link(&room_link("rb", "shared", "pb", Some("tok-b"), None, 3))
+            .unwrap();
+        store
+            .upsert_federation_room_link(&room_link("rc", "other", "pc", Some("tok-c"), None, 2))
+            .unwrap();
+        let links = store.find_room_links_by_remote("hub-x", "shared").unwrap();
+        assert_eq!(links.len(), 2);
+        assert_eq!(links[0].origin_token_id.as_deref(), Some("tok-b"));
+        assert_eq!(links[1].origin_token_id.as_deref(), Some("tok-a"));
+        assert!(store
+            .find_room_links_by_remote("hub-y", "shared")
+            .unwrap()
+            .is_empty());
+    }
+
+    fn msg(id: &str, room: &str, created_at: i64) -> flock_core::ChatMessage {
+        flock_core::ChatMessage {
+            id: id.to_string(),
+            room_id: room.to_string(),
+            from_peer: "claude".to_string(),
+            from_session: None,
+            content: format!("content-{id}"),
+            reply_to: None,
+            hop_count: 0,
+            attachments: Vec::new(),
+            created_at,
+        }
+    }
+
+    #[test]
+    fn list_room_messages_after_pagination_and_tie_break() {
+        let store = FlockStore::open_in_memory().unwrap();
+        store.ensure_room(Some("rm-1"), Some("Room 1")).unwrap();
+        store.ensure_room(Some("rm-2"), Some("Room 2")).unwrap();
+        // m2/m3/m4 share a millisecond; insertion order (rowid) must break the tie.
+        store.insert_message(&msg("m1", "rm-1", 100)).unwrap();
+        store.insert_message(&msg("m2", "rm-1", 200)).unwrap();
+        store.insert_message(&msg("m3", "rm-1", 200)).unwrap();
+        store.insert_message(&msg("m4", "rm-1", 200)).unwrap();
+        store.insert_message(&msg("m5", "rm-1", 300)).unwrap();
+        store.insert_message(&msg("other", "rm-2", 150)).unwrap();
+
+        let ids = |v: &[flock_core::ChatMessage]| -> Vec<String> {
+            v.iter().map(|m| m.id.clone()).collect()
+        };
+
+        // Initial fetch (None and blank anchors).
+        let (page, more) = store.list_room_messages_after("rm-1", None, 2).unwrap();
+        assert_eq!(ids(&page), ["m1", "m2"]);
+        assert!(more);
+        let (page, more) = store.list_room_messages_after("rm-1", Some("  "), 10).unwrap();
+        assert_eq!(ids(&page), ["m1", "m2", "m3", "m4", "m5"]);
+        assert!(!more);
+
+        // Paginate across the same-millisecond group.
+        let (page, more) = store
+            .list_room_messages_after("rm-1", Some("m2"), 1)
+            .unwrap();
+        assert_eq!(ids(&page), ["m3"]);
+        assert!(more);
+        let (page, more) = store
+            .list_room_messages_after("rm-1", Some("m3"), 1)
+            .unwrap();
+        assert_eq!(ids(&page), ["m4"]);
+        assert!(more);
+        let (page, more) = store
+            .list_room_messages_after("rm-1", Some("m4"), 1)
+            .unwrap();
+        assert_eq!(ids(&page), ["m5"]);
+        assert!(!more);
+        let (page, more) = store
+            .list_room_messages_after("rm-1", Some("m5"), 5)
+            .unwrap();
+        assert!(page.is_empty());
+        assert!(!more);
+
+        // limit == 0 defaults to 50; returned values match get_message.
+        let (page, _) = store.list_room_messages_after("rm-1", None, 0).unwrap();
+        assert_eq!(page.len(), 5);
+        assert_eq!(page[2], store.get_message("m3").unwrap().unwrap());
+
+        // Cross-room and unknown anchors are rejected.
+        for anchor in ["other", "missing"] {
+            match store.list_room_messages_after("rm-1", Some(anchor), 10) {
+                Err(FlockError::InvalidRequest(m)) => {
+                    assert_eq!(m, "unknown after_message_id in room")
+                }
+                other => panic!("expected InvalidRequest, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn open_migrates_room_links_table_missing_ownership_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let conn = rusqlite::Connection::open(dir.path().join("flock.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE federation_room_links (
+                    local_room_id TEXT NOT NULL,
+                    remote_hub_id TEXT NOT NULL,
+                    remote_room_id TEXT NOT NULL,
+                    remote_peer_id TEXT NOT NULL,
+                    local_peer_id TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (local_room_id, remote_hub_id, local_peer_id)
+                );
+                INSERT INTO federation_room_links VALUES ('r-old','hub-x','rr-old','claude','p-old',5);",
+            )
+            .unwrap();
+        }
+        let store = FlockStore::open(dir.path()).unwrap();
+        let old = store.find_room_links_by_local("r-old").unwrap();
+        assert_eq!(old.len(), 1);
+        assert_eq!(old[0].origin_token_id, None);
+        assert_eq!(old[0].verified_node_id, None);
+        store
+            .upsert_federation_room_link(&room_link("r-old", "rr-old", "p-old", Some("t"), Some("n"), 6))
+            .unwrap();
+        let new = store.find_room_links_by_local("r-old").unwrap();
+        assert_eq!(new[0].origin_token_id.as_deref(), Some("t"));
+        assert_eq!(new[0].verified_node_id.as_deref(), Some("n"));
+        drop(store);
+        // Re-opening an already-migrated DB stays clean.
+        FlockStore::open(dir.path()).unwrap();
     }
 }
