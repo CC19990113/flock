@@ -4,28 +4,34 @@ use crate::federation::{
 };
 use crate::state::HubState;
 use axum::extract::ws::{Message as AxumWsMessage, WebSocket};
-use flock_core::{now_unix_ms, FederationFrame, FlockError, Result, WsUiEvent};
+use flock_core::{now_unix_ms, FederationFrame, FlockError, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde::{de::DeserializeOwned, Serialize};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::tcp::OwnedWriteHalf;
+use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::protocol::Message as TungsteniteMessage;
 use tokio_tungstenite::WebSocketStream;
 
-/// Maximum serialized federation frame size over length-prefixed Iroh streams (16 MiB).
+/// Maximum serialized federation frame size over length-prefixed Iroh bridge streams (16 MiB).
 pub const MAX_FED_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
-/// Maximum serialized pairing envelope size over `b"flock/pair/1"` streams (64 KiB).
+/// Maximum serialized pairing envelope size over `b"flock/pair/1"` bridge streams (64 KiB).
 pub const MAX_PAIR_FRAME_BYTES: usize = 64 * 1024;
 
-/// Writes a length-prefixed JSON payload (`u32` big-endian length + UTF-8 JSON bytes)
-/// to an Iroh QUIC [`iroh::endpoint::SendStream`].
-pub async fn write_length_prefixed_json<T: Serialize>(
-    send: &mut iroh::endpoint::SendStream,
+/// Writes a length-prefixed JSON payload (`u32` big-endian length + UTF-8 JSON bytes).
+pub async fn write_length_prefixed_json<W, T>(
+    writer: &mut W,
     value: &T,
     max_bytes: usize,
-) -> Result<()> {
+) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
+    T: Serialize,
+{
     let bytes = serde_json::to_vec(value)
         .map_err(|e| FlockError::Internal(format!("serialize iroh frame failed: {e}")))?;
     if bytes.len() > max_bytes {
@@ -36,37 +42,47 @@ pub async fn write_length_prefixed_json<T: Serialize>(
         )));
     }
     let len_be = (bytes.len() as u32).to_be_bytes();
-    send.write_all(&len_be)
+    writer
+        .write_all(&len_be)
         .await
         .map_err(|e| FlockError::Internal(format!("iroh write frame header failed: {e}")))?;
-    send.write_all(&bytes)
+    writer
+        .write_all(&bytes)
         .await
         .map_err(|e| FlockError::Internal(format!("iroh write frame payload failed: {e}")))?;
+    writer
+        .flush()
+        .await
+        .map_err(|e| FlockError::Internal(format!("iroh flush frame failed: {e}")))?;
     Ok(())
 }
 
-/// Reads a single length-prefixed JSON payload from an Iroh QUIC [`iroh::endpoint::RecvStream`].
-/// Returns `Ok(None)` on clean EOF before any header bytes are read.
-pub async fn read_length_prefixed_json<T: DeserializeOwned>(
-    recv: &mut iroh::endpoint::RecvStream,
+/// Reads a single length-prefixed JSON payload. Returns `Ok(None)` on clean EOF before any
+/// header bytes are read.
+pub async fn read_length_prefixed_json<R, T>(
+    reader: &mut R,
     max_bytes: usize,
-) -> Result<Option<T>> {
+) -> Result<Option<T>>
+where
+    R: AsyncRead + Unpin,
+    T: DeserializeOwned,
+{
     let mut len_buf = [0u8; 4];
     let mut filled = 0usize;
     while filled < 4 {
-        match recv
+        let n = reader
             .read(&mut len_buf[filled..])
             .await
-            .map_err(|e| FlockError::Internal(format!("iroh read frame header failed: {e}")))?
-        {
-            Some(0) | None if filled == 0 => return Ok(None),
-            Some(0) | None => {
-                return Err(FlockError::Internal(
-                    "iroh stream closed mid-frame header".to_string(),
-                ));
+            .map_err(|e| FlockError::Internal(format!("iroh read frame header failed: {e}")))?;
+        if n == 0 {
+            if filled == 0 {
+                return Ok(None);
             }
-            Some(n) => filled += n,
+            return Err(FlockError::Internal(
+                "iroh stream closed mid-frame header".to_string(),
+            ));
         }
+        filled += n;
     }
     let len = u32::from_be_bytes(len_buf) as usize;
     if len == 0 || len > max_bytes {
@@ -75,7 +91,8 @@ pub async fn read_length_prefixed_json<T: DeserializeOwned>(
         )));
     }
     let mut payload = vec![0u8; len];
-    recv.read_exact(&mut payload)
+    reader
+        .read_exact(&mut payload)
         .await
         .map_err(|e| FlockError::Internal(format!("iroh read frame payload failed: {e}")))?;
     let val = serde_json::from_slice::<T>(&payload)
@@ -83,38 +100,15 @@ pub async fn read_length_prefixed_json<T: DeserializeOwned>(
     Ok(Some(val))
 }
 
-/// Determines the current transport kind (`"iroh_direct"` vs `"iroh_relay"`) and RTT
-/// from an established [`iroh::endpoint::Connection`].
-pub fn inspect_iroh_connection_path(conn: &iroh::endpoint::Connection) -> (&'static str, Option<u64>) {
-    let paths = conn.paths();
-    let selected = paths
-        .iter()
-        .find(|p| p.is_selected())
-        .or_else(|| paths.iter().find(|p| p.is_ip()))
-        .or_else(|| paths.iter().next());
-    match selected {
-        Some(path) => {
-            let kind = if path.is_ip() {
-                "iroh_direct"
-            } else {
-                "iroh_relay"
-            };
-            let rtt_ms = path.rtt().as_millis() as u64;
-            let rtt = (rtt_ms < 60_000).then_some(rtt_ms);
-            (kind, rtt)
-        }
-        None => ("iroh_relay", None),
-    }
-}
-
 /// Unified frame-level transport backing a [`FederationLinkConn`].
 pub enum FederationFrameTransport {
     InboundWs(WebSocket),
     OutboundWs(WebSocketStream<MaybeTlsStream>),
-    IrohBi {
-        send: iroh::endpoint::SendStream,
-        recv: iroh::endpoint::RecvStream,
-        conn: iroh::endpoint::Connection,
+    IrohBridge {
+        stream: TcpStream,
+        bridge_conn_id: String,
+        initial_kind: String,
+        initial_rtt: Option<u64>,
     },
 }
 
@@ -129,10 +123,7 @@ enum TransportInbound {
 enum TransportSender {
     InboundWs(futures_util::stream::SplitSink<WebSocket, AxumWsMessage>),
     OutboundWs(futures_util::stream::SplitSink<WebSocketStream<MaybeTlsStream>, TungsteniteMessage>),
-    Iroh {
-        send: iroh::endpoint::SendStream,
-        conn: iroh::endpoint::Connection,
-    },
+    IrohBridge(OwnedWriteHalf),
 }
 
 impl TransportSender {
@@ -146,8 +137,8 @@ impl TransportSender {
                 Ok(text) => tx.send(TungsteniteMessage::Text(text.into())).await.is_ok(),
                 Err(_) => true,
             },
-            Self::Iroh { send, .. } => {
-                write_length_prefixed_json(send, frame, MAX_FED_FRAME_BYTES)
+            Self::IrohBridge(writer) => {
+                write_length_prefixed_json(writer, frame, MAX_FED_FRAME_BYTES)
                     .await
                     .is_ok()
             }
@@ -161,7 +152,7 @@ impl TransportSender {
                 .send(TungsteniteMessage::Pong(payload.into()))
                 .await
                 .is_ok(),
-            Self::Iroh { .. } => true,
+            Self::IrohBridge(_) => true,
         }
     }
 
@@ -173,19 +164,14 @@ impl TransportSender {
             Self::OutboundWs(tx) => {
                 let _ = tx.send(TungsteniteMessage::Close(None)).await;
             }
-            Self::Iroh { send, conn } => {
-                let _ = send.finish();
-                conn.close(0u32.into(), b"closing");
+            Self::IrohBridge(writer) => {
+                let _ = writer.shutdown().await;
             }
         }
     }
 }
 
-/// Shared event loop for all federation links (Inbound/Outbound WebSocket & Iroh QUIC).
-///
-/// Sends our initial `Hello` frame, handles keepalive `Ping`/`Pong` and watchdog timeouts,
-/// forwards outbound frames from `rx`, dispatches inbound frames to [`process_federation_frame`],
-/// and keeps Iroh path telemetry (`iroh_direct` / `iroh_relay` + RTT) live.
+/// Shared event loop for all federation links (Inbound/Outbound WebSocket & Iroh sidecar bridge).
 pub(crate) async fn drive_federation_link(
     state: Arc<HubState>,
     conn: Arc<FederationLinkConn>,
@@ -206,8 +192,9 @@ pub(crate) async fn drive_federation_link(
     };
     let _ = conn.tx.send(hello).await;
 
-    // Split transport into a cancel-safe inbound channel + sender, and optionally attach Iroh path telemetry.
-    let (mut sender, mut inbound_rx, reader_handle, path_watcher_handle) = match transport {
+    let mut registered_bridge_id: Option<String> = None;
+
+    let (mut sender, mut inbound_rx, reader_handle) = match transport {
         FederationFrameTransport::InboundWs(socket) => {
             conn.set_transport_kind("ws").await;
             let (ws_tx, mut ws_rx) = socket.split();
@@ -230,12 +217,7 @@ pub(crate) async fn drive_federation_link(
                 }
                 let _ = in_tx.send(TransportInbound::Closed).await;
             });
-            (
-                TransportSender::InboundWs(ws_tx),
-                in_rx,
-                rh.abort_handle(),
-                None,
-            )
+            (TransportSender::InboundWs(ws_tx), in_rx, rh.abort_handle())
         }
         FederationFrameTransport::OutboundWs(ws_stream) => {
             conn.set_transport_kind("ws").await;
@@ -261,39 +243,44 @@ pub(crate) async fn drive_federation_link(
                 }
                 let _ = in_tx.send(TransportInbound::Closed).await;
             });
-            (
-                TransportSender::OutboundWs(ws_tx),
-                in_rx,
-                rh.abort_handle(),
-                None,
-            )
+            (TransportSender::OutboundWs(ws_tx), in_rx, rh.abort_handle())
         }
-        FederationFrameTransport::IrohBi {
-            send,
-            mut recv,
-            conn: iroh_conn,
+        FederationFrameTransport::IrohBridge {
+            stream,
+            bridge_conn_id,
+            initial_kind,
+            initial_rtt,
         } => {
-            let (initial_kind, initial_rtt) = inspect_iroh_connection_path(&iroh_conn);
-            conn.set_transport_kind(initial_kind).await;
+            conn.set_transport_kind(&initial_kind).await;
             if let Some(rtt) = initial_rtt {
                 conn.latency_ms.store(rtt, Ordering::Relaxed);
             }
             if let Some(ref hid) = outbound_hub_id {
                 let mut rt = state.federation.hub_runtime.write().await;
                 if let Some(entry) = rt.get_mut(hid) {
-                    entry.transport_kind = Some(initial_kind.to_string());
+                    entry.transport_kind = Some(initial_kind.clone());
                     if initial_rtt.is_some() {
                         entry.latency_ms = initial_rtt;
                     }
                 }
             }
+            state
+                .federation
+                .iroh
+                .register_active_link(
+                    bridge_conn_id.clone(),
+                    Arc::clone(&conn),
+                    outbound_hub_id.clone(),
+                )
+                .await;
+            registered_bridge_id = Some(bridge_conn_id);
 
-            // Dedicated reader task guarantees 100% cancel-safety for length-prefixed QUIC reads.
+            let (mut read_half, write_half) = stream.into_split();
             let (in_tx, in_rx) = mpsc::channel::<TransportInbound>(128);
             let rh = tokio::spawn(async move {
                 loop {
-                    match read_length_prefixed_json::<serde_json::Value>(
-                        &mut recv,
+                    match read_length_prefixed_json::<_, serde_json::Value>(
+                        &mut read_half,
                         MAX_FED_FRAME_BYTES,
                     )
                     .await
@@ -312,70 +299,10 @@ pub(crate) async fn drive_federation_link(
                     }
                 }
             });
-
-            // Live path watcher tracks hole-punch upgrade (iroh_relay -> iroh_direct) and RTT.
-            let pw_conn = iroh_conn.clone();
-            let pw_link = Arc::clone(&conn);
-            let pw_state = Arc::clone(&state);
-            let pw_hub_id = outbound_hub_id.clone();
-            let pw = tokio::spawn(async move {
-                let mut stream = pw_conn.paths_stream();
-                while let Some(paths) = stream.next().await {
-                    let selected = paths
-                        .iter()
-                        .find(|p| p.is_selected())
-                        .or_else(|| paths.iter().find(|p| p.is_ip()))
-                        .or_else(|| paths.iter().next());
-                    let Some(path) = selected else {
-                        continue;
-                    };
-                    let kind = if path.is_ip() {
-                        "iroh_direct"
-                    } else {
-                        "iroh_relay"
-                    };
-                    let rtt_ms = path.rtt().as_millis() as u64;
-                    if rtt_ms < 60_000 {
-                        pw_link.latency_ms.store(rtt_ms, Ordering::Relaxed);
-                    }
-                    let changed = pw_link.set_transport_kind(kind).await;
-                    let resolved_hid = match pw_hub_id.as_ref() {
-                        Some(hid) => Some(hid.clone()),
-                        None => {
-                            let nid = pw_link.remote_node_id.read().await.clone();
-                            nid.and_then(|n| {
-                                pw_state
-                                    .store
-                                    .get_remote_hub_by_node_id(&n)
-                                    .ok()
-                                    .flatten()
-                                    .map(|h| h.id)
-                            })
-                        }
-                    };
-                    if let Some(hid) = resolved_hid {
-                        let mut rt = pw_state.federation.hub_runtime.write().await;
-                        if let Some(entry) = rt.get_mut(&hid) {
-                            entry.transport_kind = Some(kind.to_string());
-                            if rtt_ms < 60_000 {
-                                entry.latency_ms = Some(rtt_ms);
-                            }
-                        }
-                    }
-                    if changed {
-                        pw_state.broadcast_ui(WsUiEvent::FederationUpdated);
-                    }
-                }
-            });
-
             (
-                TransportSender::Iroh {
-                    send,
-                    conn: iroh_conn,
-                },
+                TransportSender::IrohBridge(write_half),
                 in_rx,
                 rh.abort_handle(),
-                Some(pw.abort_handle()),
             )
         }
     };
@@ -441,8 +368,8 @@ pub(crate) async fn drive_federation_link(
     }
 
     reader_handle.abort();
-    if let Some(pw) = path_watcher_handle {
-        pw.abort();
+    if let Some(cid) = registered_bridge_id {
+        state.federation.iroh.unregister_active_link(&cid).await;
     }
     conn.fail_all_pending();
 }

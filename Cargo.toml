@@ -5,6 +5,7 @@ members = [
     "crates/flock-store",
     "crates/flock-installer",
     "crates/flock-hub",
+    "crates/flock-iroh-gateway",
     "crates/flock-cli",
     "crates/flock-sessiongraph",
     "crates/flock-assets",
@@ -53,3 +54,8 @@ url = "2.5"
 uuid = { version = "1", features = ["v4", "serde"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 zstd = "0.13"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

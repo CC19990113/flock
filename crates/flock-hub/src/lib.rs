@@ -348,6 +348,11 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             put(federation::update_federation_config_route),
         )
         .route(
+            "/api/v1/federation/iroh/install",
+            post(federation::install_iroh_module_route)
+                .delete(federation::uninstall_iroh_module_route),
+        )
+        .route(
             "/api/v1/federation/tokens",
             post(federation::create_federation_token_route),
         )

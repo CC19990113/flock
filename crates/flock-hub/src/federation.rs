@@ -22,7 +22,8 @@ use flock_core::{
     FederationInboundToken, FederationListenMode, FederationListSessionsRequest,
     FederationNodeInfo, FederationPairRequest, FederationPushEvent, FederationRoomLink,
     FederationStatusResponse, FederationTestResult, FlockError, GoalTaskReportRequest,
-    GoalTaskStatus, HarnessKind, InboundMode, IrohRelayMode, MessageWorkRecordResponse,
+    GoalTaskStatus, HarnessKind, InboundMode, IrohModuleActionResponse, IrohRelayMode,
+    MessageWorkRecordResponse,
     PairInitiateRequest, PairRequestAck, PairRequestPayload, PairRequestStatus,
     PairStatusPollResponse, PeerEndpoint, PeerProfile, RemoteHubMode, RemoteHubRecord,
     RemoteHubSummary, RemotePeerDescriptor, Result, RunState, SendMessageRequest, SessionFilter,
@@ -1185,6 +1186,12 @@ impl FederationManager {
             iroh_home_relay: iroh_snap.home_relay,
             iroh_online: iroh_snap.online,
             iroh_error: iroh_snap.error,
+            iroh_module_installed: iroh_snap.module_installed,
+            iroh_module_path: iroh_snap.module_path,
+            iroh_module_version: iroh_snap.module_version,
+            iroh_module_downloading: iroh_snap.module_downloading,
+            iroh_module_download_progress: iroh_snap.module_download_progress,
+            iroh_module_download_error: iroh_snap.module_download_error,
         })
     }
 
@@ -1544,17 +1551,26 @@ impl FederationManager {
     }
 
     pub async fn ordered_candidate_urls(&self, hub: &RemoteHubRecord) -> Vec<String> {
-        let mut urls = Vec::new();
-        if let Some(rt) = self.hub_runtime.read().await.get(&hub.id)
-            && let Some(ref conn_url) = rt.connected_url
-            && is_valid_federation_url(conn_url)
-        {
-            urls.push(normalize_federation_url(conn_url));
-        }
+        let mut configured = Vec::new();
         for raw in std::iter::once(&hub.url).chain(hub.fallback_urls.iter()) {
             let norm = normalize_federation_url(raw);
-            if is_valid_federation_url(&norm) && !urls.contains(&norm) {
-                urls.push(norm);
+            if is_valid_federation_url(&norm) && !configured.contains(&norm) {
+                configured.push(norm);
+            }
+        }
+        let mut urls = Vec::with_capacity(configured.len());
+        if let Some(rt) = self.hub_runtime.read().await.get(&hub.id)
+            && let Some(ref conn_url) = rt.connected_url
+        {
+            let norm_conn = normalize_federation_url(conn_url);
+            // Only prioritize a previously connected URL if it is still configured on this hub.
+            if configured.contains(&norm_conn) {
+                urls.push(norm_conn);
+            }
+        }
+        for u in configured {
+            if !urls.contains(&u) {
+                urls.push(u);
             }
         }
         urls
@@ -1597,7 +1613,7 @@ impl FederationManager {
                         .await
                     {
                         Ok((u, tk, info_v, peers_v)) => {
-                            iroh_probe_ok = Some((u, Some(tk.to_string()), info_v, peers_v));
+                            iroh_probe_ok = Some((u, Some(tk), info_v, peers_v));
                             break;
                         }
                         Err(e) => {
@@ -1933,6 +1949,8 @@ impl FederationManager {
             )));
         };
         let old_prefix = hub.peer_prefix.clone();
+        let old_url = hub.url.clone();
+        let old_fallbacks = hub.fallback_urls.clone();
         if let Some(name) = patch.display_name {
             let trimmed = name.trim();
             if trimmed.is_empty() {
@@ -1981,6 +1999,18 @@ impl FederationManager {
         if hub.peer_prefix != old_prefix {
             let _ = state.store.delete_peers_for_remote_hub(&hub.id);
         }
+        let urls_changed = hub.url != old_url || hub.fallback_urls != old_fallbacks;
+        if urls_changed {
+            if let Some(conn) = self.outbound_conns.write().await.remove(&hub.id) {
+                conn.fail_all_pending();
+                conn.close_notify.notify_one();
+            }
+            let mut rt = self.hub_runtime.write().await;
+            if let Some(st) = rt.get_mut(&hub.id) {
+                st.connected_url = None;
+                st.transport_kind = None;
+            }
+        }
         if !hub.enabled {
             if let Some(conn) = self.outbound_conns.write().await.remove(&hub.id) {
                 conn.fail_all_pending();
@@ -1991,6 +2021,7 @@ impl FederationManager {
                 st.online = false;
             }
         } else {
+            self.notify_supervisor();
             let _ = self.probe_and_sync_hub(state, &hub.id).await;
         }
         self.notify_supervisor();
@@ -2041,9 +2072,9 @@ impl FederationManager {
             live_bind.starts_with("127.0.0.1:") || live_bind.starts_with("[::1]:");
         let is_iroh_target = is_iroh_url(&target_url);
         let from_url = if is_iroh_target {
-            // Ensure our local Iroh endpoint is bound so the peer receives our reachable iroh:// URI
+            // Ensure our local Iroh sidecar is started so the peer receives our reachable iroh:// URI
             // (and can dial back directly when approving).
-            let _ = self.iroh.ensure_endpoint(state).await;
+            self.iroh.ensure_ready(state).await?;
             let iroh_snap = self.iroh.status_snapshot(&cfg).await;
             if cfg.iroh_relay_mode == IrohRelayMode::Disabled {
                 self.iroh
@@ -6271,6 +6302,20 @@ pub async fn update_federation_config_route(
     let view = state.federation.update_config(req).await?;
     state.broadcast_ui(WsUiEvent::FederationUpdated);
     Ok(Json(view))
+}
+
+pub async fn install_iroh_module_route(
+    State(state): State<Arc<HubState>>,
+) -> ApiResult<IrohModuleActionResponse> {
+    let res = state.federation.iroh.start_install_module(&state).await?;
+    Ok(Json(res))
+}
+
+pub async fn uninstall_iroh_module_route(
+    State(state): State<Arc<HubState>>,
+) -> ApiResult<IrohModuleActionResponse> {
+    let res = state.federation.iroh.uninstall_module(&state).await?;
+    Ok(Json(res))
 }
 
 pub async fn create_federation_token_route(

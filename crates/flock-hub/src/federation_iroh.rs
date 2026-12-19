@@ -1,39 +1,45 @@
 use crate::federation::{cleanup_inbound_conn, FederationLinkConn};
 use crate::federation_transport::{
-    drive_federation_link, inspect_iroh_connection_path, read_length_prefixed_json,
-    write_length_prefixed_json, FederationFrameTransport, MAX_FED_FRAME_BYTES,
-    MAX_PAIR_FRAME_BYTES,
+    drive_federation_link, read_length_prefixed_json, write_length_prefixed_json,
+    FederationFrameTransport, MAX_FED_FRAME_BYTES, MAX_PAIR_FRAME_BYTES,
 };
 use crate::state::HubState;
 use flock_core::{
-    format_iroh_url, fs_util::atomic_write_bytes, is_iroh_url, normalize_federation_url,
-    parse_iroh_url, FederationConfig, FederationFrame, FlockError, IrohPairEnvelope,
-    IrohPairResponse, IrohRelayMode, PairRequestAck, PairRequestPayload, PairStatusPollResponse,
-    Result, WsUiEvent,
+    format_iroh_url, is_iroh_url, normalize_federation_url, FederationConfig, FederationFrame,
+    FlockError, IrohModuleActionResponse, IrohPairEnvelope, IrohPairResponse, IrohRelayMode,
+    PairRequestAck, PairRequestPayload, PairStatusPollResponse, Result, WsUiEvent,
 };
-use iroh::endpoint::{presets, QuicTransportConfig};
-use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex as TokioMutex, Notify, RwLock};
 use uuid::Uuid;
 
 /// ALPN for authenticated bidirectional Flock federation links over Iroh QUIC.
-pub const ALPN_FEDERATION: &[u8] = b"flock/federation/1";
+pub const ALPN_FEDERATION: &str = "flock/federation/1";
 
 /// ALPN for 6-digit consent pairing requests & status polls over Iroh QUIC.
-pub const ALPN_PAIRING: &[u8] = b"flock/pair/1";
+pub const ALPN_PAIRING: &str = "flock/pair/1";
 
-const IROH_CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
+const GITHUB_REPO: &str = "CC19990113/flock";
+const MAX_CTRL_FRAME_BYTES: usize = 64 * 1024;
+const SIDECAR_START_TIMEOUT: Duration = Duration::from_secs(10);
+const IROH_CONNECT_TIMEOUT: Duration = Duration::from_secs(14);
 const IROH_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(6);
-const IROH_PAIR_TIMEOUT: Duration = Duration::from_secs(10);
-const IROH_QUIC_KEEPALIVE: Duration = Duration::from_secs(10);
-const IROH_QUIC_IDLE_TIMEOUT: Duration = Duration::from_secs(25);
+const IROH_PAIR_TIMEOUT: Duration = Duration::from_secs(12);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct IrohEndpointFingerprint {
+    binary_path: PathBuf,
     relay_mode: IrohRelayMode,
     custom_relay_url: Option<String>,
 }
@@ -45,35 +51,120 @@ pub struct IrohStatusSnapshot {
     pub home_relay: Option<String>,
     pub online: bool,
     pub error: Option<String>,
+    pub module_installed: bool,
+    pub module_path: Option<String>,
+    pub module_version: Option<String>,
+    pub module_downloading: bool,
+    pub module_download_progress: Option<u8>,
+    pub module_download_error: Option<String>,
 }
 
-struct ActiveIrohRuntime {
-    endpoint: Endpoint,
+#[derive(Debug, Clone, Default)]
+struct DownloadState {
+    downloading: bool,
+    progress: Option<u8>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct OutboundDialCommand {
+    token: String,
+    conn_id: String,
+    target_url: String,
+    alpn: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct OutboundDialReply {
+    ok: bool,
+    #[serde(default)]
+    transport_kind: Option<String>,
+    #[serde(default)]
+    rtt_ms: Option<u64>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct InboundBridgeHeader {
+    token: String,
+    conn_id: String,
+    alpn: String,
+    remote_id: String,
+    transport_kind: String,
+    #[serde(default)]
+    rtt_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum SidecarStdoutEvent {
+    Ready {
+        control_port: u16,
+        endpoint_id: String,
+        #[serde(default)]
+        home_relay: Option<String>,
+        #[serde(default)]
+        direct_addrs: Vec<String>,
+    },
+    Status {
+        #[serde(default)]
+        home_relay: Option<String>,
+        #[serde(default)]
+        direct_addrs: Vec<String>,
+    },
+    PathUpdate {
+        conn_id: String,
+        transport_kind: String,
+        #[serde(default)]
+        rtt_ms: Option<u64>,
+    },
+}
+
+struct ActiveSidecarRuntime {
     fingerprint: IrohEndpointFingerprint,
-    accept_abort: tokio::task::AbortHandle,
+    control_port: u16,
+    bridge_token: String,
+    endpoint_id: String,
+    home_relay: Option<String>,
+    direct_addrs: Vec<String>,
+    _stdin: ChildStdin,
+    child: Child,
+    stdout_abort: tokio::task::AbortHandle,
+    inbound_abort: tokio::task::AbortHandle,
 }
 
-/// Manages Flock's embedded `iroh` QUIC endpoint lifecycle, key persistence,
-/// inbound ALPN dispatch, and outbound dialing.
+/// Manages Flock's optional, on-demand `flock-iroh-gateway` sidecar binary:
+/// discovery, GitHub Release download with SHA-256 verification, process lifecycle,
+/// loopback TCP bridge, and live path telemetry.
 pub struct IrohGateway {
+    flock_home: PathBuf,
     key_path: PathBuf,
-    runtime: RwLock<Option<ActiveIrohRuntime>>,
+    runtime: RwLock<Option<ActiveSidecarRuntime>>,
     reconcile_lock: TokioMutex<()>,
     last_error: RwLock<Option<String>>,
+    download_state: RwLock<DownloadState>,
+    cached_version: RwLock<Option<(PathBuf, Option<String>)>>,
+    active_links: RwLock<HashMap<String, (Arc<FederationLinkConn>, Option<String>)>>,
     reconcile_notify: Arc<Notify>,
 }
 
 impl IrohGateway {
     pub fn new(config_path: &Path) -> Self {
-        let key_path = config_path
+        let flock_home = config_path
             .parent()
             .unwrap_or_else(|| Path::new("."))
-            .join("iroh.key");
+            .to_path_buf();
+        let key_path = flock_home.join("iroh.key");
         Self {
+            flock_home,
             key_path,
             runtime: RwLock::new(None),
             reconcile_lock: TokioMutex::new(()),
             last_error: RwLock::new(None),
+            download_state: RwLock::new(DownloadState::default()),
+            cached_version: RwLock::new(None),
+            active_links: RwLock::new(HashMap::new()),
             reconcile_notify: Arc::new(Notify::new()),
         }
     }
@@ -86,64 +177,161 @@ impl IrohGateway {
         Arc::clone(&self.reconcile_notify)
     }
 
-    /// Returns a snapshot of the local Iroh endpoint identity, shareable URI, and relay status.
-    pub async fn status_snapshot(&self, cfg: &FederationConfig) -> IrohStatusSnapshot {
-        let err = self.last_error.read().await.clone();
-        let guard = self.runtime.read().await;
-        if let Some(ref rt) = *guard {
-            let eid = rt.endpoint.id().to_string();
-            let home_relay = rt
-                .endpoint
-                .addr()
-                .relay_urls()
-                .next()
-                .map(|u| u.to_string().trim_end_matches('/').to_string());
-            let hint_relay = if cfg.iroh_relay_mode == IrohRelayMode::Custom {
-                cfg.iroh_custom_relay_url.as_deref()
-            } else {
-                None
-            };
-            let iroh_url = format_iroh_url(&eid, hint_relay);
-            return IrohStatusSnapshot {
-                endpoint_id: Some(eid),
-                iroh_url: Some(iroh_url),
-                home_relay,
-                online: true,
-                error: err,
-            };
-        }
-        drop(guard);
+    /// Standard managed install location: `$FLOCK_HOME/bin/flock-iroh-gateway[.exe]`.
+    pub fn managed_binary_path(&self) -> PathBuf {
+        self.flock_home.join("bin").join(gateway_binary_filename())
+    }
 
-        // Even while stopped (e.g. federation disabled), if a key already exists on disk we can
-        // expose the stable EndpointId without binding any network sockets.
-        let cached_eid = read_existing_endpoint_id(&self.key_path);
+    /// Resolves the active `flock-iroh-gateway` executable if installed.
+    pub fn resolve_binary_path(&self) -> Option<PathBuf> {
+        if let Ok(override_path) = std::env::var("FLOCK_IROH_GATEWAY_BIN") {
+            let p = PathBuf::from(override_path.trim());
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        let managed = self.managed_binary_path();
+        if managed.is_file() {
+            return Some(managed);
+        }
+        let bin_name = gateway_binary_filename();
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            let sibling = dir.join(bin_name);
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+            // Support `cargo test` binaries sitting in `target/debug/deps/`.
+            if dir.file_name().and_then(|n| n.to_str()) == Some("deps")
+                && let Some(parent) = dir.parent()
+            {
+                let dev_bin = parent.join(bin_name);
+                if dev_bin.is_file() {
+                    return Some(dev_bin);
+                }
+            }
+        }
+        None
+    }
+
+    async fn probe_binary_version(&self, path: &Path) -> Option<String> {
+        {
+            let guard = self.cached_version.read().await;
+            if let Some((cached_path, cached_ver)) = guard.as_ref()
+                && cached_path == path
+            {
+                return cached_ver.clone();
+            }
+        }
+        let path_owned = path.to_path_buf();
+        let ver = tokio::task::spawn_blocking(move || {
+            let mut cmd = std::process::Command::new(&path_owned);
+            cmd.arg("--version")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
+            let out = cmd.output().ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let txt = String::from_utf8_lossy(&out.stdout);
+            let trimmed = txt.trim();
+            Some(
+                trimmed
+                    .strip_prefix("flock-iroh-gateway ")
+                    .unwrap_or(trimmed)
+                    .trim()
+                    .to_string(),
+            )
+            .filter(|s| !s.is_empty())
+        })
+        .await
+        .ok()
+        .flatten();
+        *self.cached_version.write().await = Some((path.to_path_buf(), ver.clone()));
+        ver
+    }
+
+    pub async fn register_active_link(
+        &self,
+        bridge_conn_id: String,
+        conn: Arc<FederationLinkConn>,
+        outbound_hub_id: Option<String>,
+    ) {
+        self.active_links
+            .write()
+            .await
+            .insert(bridge_conn_id, (conn, outbound_hub_id));
+    }
+
+    pub async fn unregister_active_link(&self, bridge_conn_id: &str) {
+        self.active_links.write().await.remove(bridge_conn_id);
+    }
+
+    /// Returns a snapshot of module installation, download progress, and live endpoint state.
+    pub async fn status_snapshot(&self, cfg: &FederationConfig) -> IrohStatusSnapshot {
+        let dl = self.download_state.read().await.clone();
+        let err = self.last_error.read().await.clone();
+        let bin_path = self.resolve_binary_path();
+        let module_installed = bin_path.is_some();
+        let module_version = match bin_path.as_deref() {
+            Some(p) => self.probe_binary_version(p).await,
+            None => None,
+        };
+        let module_path = bin_path.map(|p| p.to_string_lossy().to_string());
+
         let hint_relay = if cfg.iroh_relay_mode == IrohRelayMode::Custom {
             cfg.iroh_custom_relay_url.as_deref()
         } else {
             None
         };
-        let iroh_url = cached_eid
-            .as_deref()
-            .map(|id| format_iroh_url(id, hint_relay));
+
+        let guard = self.runtime.read().await;
+        if let Some(ref rt) = *guard {
+            let iroh_url = format_iroh_url(&rt.endpoint_id, hint_relay);
+            return IrohStatusSnapshot {
+                endpoint_id: Some(rt.endpoint_id.clone()),
+                iroh_url: Some(iroh_url),
+                home_relay: rt.home_relay.clone(),
+                online: true,
+                error: err,
+                module_installed,
+                module_path,
+                module_version,
+                module_downloading: dl.downloading,
+                module_download_progress: dl.progress,
+                module_download_error: dl.error,
+            };
+        }
+
         IrohStatusSnapshot {
-            endpoint_id: cached_eid,
-            iroh_url,
+            endpoint_id: None,
+            iroh_url: None,
             home_relay: None,
             online: false,
             error: err,
+            module_installed,
+            module_path,
+            module_version,
+            module_downloading: dl.downloading,
+            module_download_progress: dl.progress,
+            module_download_error: dl.error,
         }
     }
 
     /// Returns an `iroh://<EndpointId>?addr=<ip:port>` URL bound to local direct socket address(es).
-    /// Useful for deterministic offline / LAN integration tests when relays are disabled.
     pub async fn local_direct_iroh_url(&self) -> Option<String> {
         let guard = self.runtime.read().await;
         let rt = guard.as_ref()?;
-        let addr = rt.endpoint.addr();
-        let eid = addr.id.to_string();
-        let mut raw = format!("iroh://{eid}");
+        let mut raw = format!("iroh://{}", rt.endpoint_id);
         let mut first = true;
-        for ip in addr.ip_addrs() {
+        for ip in &rt.direct_addrs {
             raw.push(if first { '?' } else { '&' });
             first = false;
             raw.push_str(&format!("addr={ip}"));
@@ -151,11 +339,252 @@ impl IrohGateway {
         Some(normalize_federation_url(&raw))
     }
 
-    /// Reconciles the live `iroh::Endpoint` with current federation config and enabled remote hubs.
-    ///
-    /// Zero-Interference & Privacy: if federation is disabled (or `iroh_enabled` is false) AND
-    /// there is no enabled remote hub using `iroh://`, the endpoint is closed cleanly with zero
-    /// background network activity.
+    /// Starts an asynchronous download & SHA-256 verified installation of `flock-iroh-gateway`.
+    pub async fn start_install_module(&self, state: &Arc<HubState>) -> Result<IrohModuleActionResponse> {
+        if let Some(existing) = self.resolve_binary_path() {
+            let version = self.probe_binary_version(&existing).await;
+            self.notify_reconcile();
+            return Ok(IrohModuleActionResponse {
+                installed: true,
+                downloading: false,
+                path: Some(existing.to_string_lossy().to_string()),
+                version,
+                message: "Iroh gateway module is already installed".to_string(),
+            });
+        }
+
+        {
+            let mut dl = self.download_state.write().await;
+            if dl.downloading {
+                return Ok(IrohModuleActionResponse {
+                    installed: false,
+                    downloading: true,
+                    path: None,
+                    version: None,
+                    message: "Iroh gateway module download is already in progress".to_string(),
+                });
+            }
+            dl.downloading = true;
+            dl.progress = Some(0);
+            dl.error = None;
+        }
+        state.broadcast_ui(WsUiEvent::FederationUpdated);
+
+        let st = Arc::clone(state);
+        tokio::spawn(async move {
+            let res = st.federation.iroh.download_and_install_inner(&st).await;
+            match res {
+                Ok(installed_path) => {
+                    tracing::info!(
+                        path = %installed_path.display(),
+                        "installed optional flock-iroh-gateway module"
+                    );
+                    *st.federation.iroh.cached_version.write().await = None;
+                    {
+                        let mut dl = st.federation.iroh.download_state.write().await;
+                        dl.downloading = false;
+                        dl.progress = Some(100);
+                        dl.error = None;
+                    }
+                    *st.federation.iroh.last_error.write().await = None;
+                    st.federation.notify_supervisor();
+                    st.broadcast_ui(WsUiEvent::FederationUpdated);
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    tracing::warn!("flock-iroh-gateway download failed: {msg}");
+                    {
+                        let mut dl = st.federation.iroh.download_state.write().await;
+                        dl.downloading = false;
+                        dl.progress = None;
+                        dl.error = Some(msg);
+                    }
+                    st.broadcast_ui(WsUiEvent::FederationUpdated);
+                }
+            }
+        });
+
+        Ok(IrohModuleActionResponse {
+            installed: false,
+            downloading: true,
+            path: None,
+            version: None,
+            message: "Started downloading optional Iroh gateway module".to_string(),
+        })
+    }
+
+    /// Stops any running sidecar and deletes the managed `$FLOCK_HOME/bin/flock-iroh-gateway[.exe]`.
+    pub async fn uninstall_module(&self, state: &Arc<HubState>) -> Result<IrohModuleActionResponse> {
+        {
+            let dl = self.download_state.read().await;
+            if dl.downloading {
+                return Err(FlockError::InvalidRequest(
+                    "cannot uninstall while Iroh module download is in progress".to_string(),
+                ));
+            }
+        }
+        let _guard = self.reconcile_lock.lock().await;
+        self.shutdown_locked(state).await;
+
+        let managed = self.managed_binary_path();
+        if managed.is_file() {
+            std::fs::remove_file(&managed).map_err(|e| {
+                FlockError::Internal(format!(
+                    "failed to remove Iroh module at {}: {e}",
+                    managed.display()
+                ))
+            })?;
+        }
+        *self.cached_version.write().await = None;
+        *self.last_error.write().await = None;
+        {
+            let mut dl = self.download_state.write().await;
+            dl.progress = None;
+            dl.error = None;
+        }
+        state.broadcast_ui(WsUiEvent::FederationUpdated);
+
+        let still_present = self.resolve_binary_path();
+        Ok(IrohModuleActionResponse {
+            installed: still_present.is_some(),
+            downloading: false,
+            path: still_present.map(|p| p.to_string_lossy().to_string()),
+            version: None,
+            message: "Uninstalled managed Iroh gateway module".to_string(),
+        })
+    }
+
+    async fn download_and_install_inner(&self, state: &Arc<HubState>) -> Result<PathBuf> {
+        let asset_name = release_asset_name().ok_or_else(|| {
+            FlockError::InvalidRequest(format!(
+                "unsupported platform {}/{} for prebuilt flock-iroh-gateway",
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            ))
+        })?;
+
+        let (download_url, sha256_sums_url) = if let Ok(direct) =
+            std::env::var("FLOCK_IROH_DOWNLOAD_URL")
+            && !direct.trim().is_empty()
+        {
+            (direct.trim().to_string(), None)
+        } else {
+            resolve_github_release_asset(&state.http_client, asset_name).await?
+        };
+
+        let expected_sha = match sha256_sums_url {
+            Some(ref sums_url) => fetch_expected_sha256(&state.http_client, sums_url, asset_name)
+                .await
+                .ok()
+                .flatten(),
+            None => None,
+        };
+
+        let target_path = self.managed_binary_path();
+        if let Some(parent) = target_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                FlockError::Internal(format!("create {} failed: {e}", parent.display()))
+            })?;
+        }
+        let tmp_path = target_path.with_extension("part");
+        let _ = std::fs::remove_file(&tmp_path);
+
+        let mut resp = state
+            .http_client
+            .get(&download_url)
+            .header("User-Agent", format!("flock/{}", env!("CARGO_PKG_VERSION")))
+            .timeout(Duration::from_secs(300))
+            .send()
+            .await
+            .map_err(|e| FlockError::Internal(format!("download request failed: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(FlockError::Internal(format!(
+                "download failed with HTTP {} from {download_url}",
+                resp.status()
+            )));
+        }
+
+        let total_bytes = resp.content_length();
+        let mut downloaded: u64 = 0;
+        let mut last_pct: u8 = 0;
+        let mut hasher = Sha256::new();
+        let mut file = tokio::fs::File::create(&tmp_path).await.map_err(|e| {
+            FlockError::Internal(format!("create temp file {} failed: {e}", tmp_path.display()))
+        })?;
+
+        while let Some(chunk) = match resp.chunk().await {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                return Err(FlockError::Internal(format!(
+                    "download stream interrupted: {e}"
+                )));
+            }
+        } {
+            hasher.update(&chunk);
+            if let Err(e) = file.write_all(&chunk).await {
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                return Err(FlockError::Internal(format!("write download chunk failed: {e}")));
+            }
+            downloaded += chunk.len() as u64;
+            if let Some(total) = total_bytes
+                && total > 0
+            {
+                let pct = ((downloaded.saturating_mul(100)) / total).min(99) as u8;
+                if pct >= last_pct.saturating_add(5) {
+                    last_pct = pct;
+                    self.download_state.write().await.progress = Some(pct);
+                    state.broadcast_ui(WsUiEvent::FederationUpdated);
+                }
+            }
+        }
+        file.flush().await.map_err(|e| {
+            FlockError::Internal(format!("flush temp download file failed: {e}"))
+        })?;
+        drop(file);
+
+        if downloaded < 1024 {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(FlockError::Internal(
+                "downloaded Iroh module file is unexpectedly small".to_string(),
+            ));
+        }
+
+        if let Some(expected) = expected_sha {
+            let actual = hasher
+                .finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>();
+            if !actual.eq_ignore_ascii_case(&expected) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(FlockError::Internal(format!(
+                    "SHA-256 checksum mismatch for {asset_name} (expected {expected}, got {actual})"
+                )));
+            }
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755));
+        }
+
+        if target_path.exists() {
+            let _ = std::fs::remove_file(&target_path);
+        }
+        std::fs::rename(&tmp_path, &target_path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            FlockError::Internal(format!(
+                "finalize Iroh module at {} failed: {e}",
+                target_path.display()
+            ))
+        })?;
+
+        Ok(target_path)
+    }
+
+    /// Reconciles the sidecar process with current federation config, remote hubs, and installation.
     pub async fn reconcile(&self, state: &Arc<HubState>) {
         let _guard = self.reconcile_lock.lock().await;
         let cfg = state.federation.config_snapshot().await;
@@ -176,151 +605,407 @@ impl IrohGateway {
             return;
         }
 
+        let Some(binary_path) = self.resolve_binary_path() else {
+            self.shutdown_locked(state).await;
+            *self.last_error.write().await = None;
+            return;
+        };
+
         let desired_fp = IrohEndpointFingerprint {
+            binary_path,
             relay_mode: cfg.iroh_relay_mode,
             custom_relay_url: cfg.iroh_custom_relay_url.clone(),
         };
 
-        let already_matching = self
-            .runtime
-            .read()
-            .await
-            .as_ref()
-            .is_some_and(|rt| rt.fingerprint == desired_fp);
-        if already_matching {
+        // Check if existing sidecar is still alive with the exact same config fingerprint.
+        let still_alive_matching = {
+            let mut rt_guard = self.runtime.write().await;
+            if let Some(ref mut rt) = *rt_guard {
+                let exited = rt.child.try_wait().ok().flatten().is_some();
+                if exited {
+                    rt.stdout_abort.abort();
+                    rt.inbound_abort.abort();
+                    *rt_guard = None;
+                    false
+                } else {
+                    rt.fingerprint == desired_fp
+                }
+            } else {
+                false
+            }
+        };
+        if still_alive_matching {
             return;
         }
 
         self.shutdown_locked(state).await;
-        match self.start_endpoint_locked(state, &desired_fp).await {
+        match self.start_sidecar_locked(state, &desired_fp).await {
             Ok(()) => {
                 *self.last_error.write().await = None;
                 state.broadcast_ui(WsUiEvent::FederationUpdated);
             }
             Err(e) => {
                 let msg = e.to_string();
-                tracing::warn!("iroh gateway bind failed: {msg}");
+                tracing::warn!("flock-iroh-gateway start failed: {msg}");
                 *self.last_error.write().await = Some(msg);
                 state.broadcast_ui(WsUiEvent::FederationUpdated);
             }
         }
     }
 
-    /// Ensures an `iroh::Endpoint` is active (used for one-shot outbound `iroh://` pairing/probe
-    /// even if inbound `iroh_enabled` was toggled off).
-    pub async fn ensure_endpoint(&self, state: &Arc<HubState>) -> Result<Endpoint> {
-        if let Some(ep) = self
+    /// Ensures the sidecar is started if installed (used before initiating outbound iroh pairing).
+    pub async fn ensure_ready(&self, state: &Arc<HubState>) -> Result<()> {
+        let _ = self.ensure_running(state).await?;
+        Ok(())
+    }
+
+    async fn ensure_running(&self, state: &Arc<HubState>) -> Result<(u16, String)> {
+        if let Some((port, tok)) = self
             .runtime
             .read()
             .await
             .as_ref()
-            .map(|rt| rt.endpoint.clone())
+            .map(|rt| (rt.control_port, rt.bridge_token.clone()))
         {
-            return Ok(ep);
+            return Ok((port, tok));
         }
+
         let _guard = self.reconcile_lock.lock().await;
-        if let Some(ep) = self
+        if let Some((port, tok)) = self
             .runtime
             .read()
             .await
             .as_ref()
-            .map(|rt| rt.endpoint.clone())
+            .map(|rt| (rt.control_port, rt.bridge_token.clone()))
         {
-            return Ok(ep);
+            return Ok((port, tok));
         }
+
+        let Some(binary_path) = self.resolve_binary_path() else {
+            return Err(FlockError::InvalidRequest(
+                "Iroh NAT traversal module is not installed; download it in Federation settings or run 'flock federation iroh install'".to_string(),
+            ));
+        };
         let cfg = state.federation.config_snapshot().await;
         let fp = IrohEndpointFingerprint {
+            binary_path,
             relay_mode: cfg.iroh_relay_mode,
             custom_relay_url: cfg.iroh_custom_relay_url.clone(),
         };
-        self.start_endpoint_locked(state, &fp).await?;
+        self.start_sidecar_locked(state, &fp).await?;
         *self.last_error.write().await = None;
         state.broadcast_ui(WsUiEvent::FederationUpdated);
         self.runtime
             .read()
             .await
             .as_ref()
-            .map(|rt| rt.endpoint.clone())
-            .ok_or_else(|| FlockError::Internal("iroh endpoint unavailable after start".to_string()))
+            .map(|rt| (rt.control_port, rt.bridge_token.clone()))
+            .ok_or_else(|| FlockError::Internal("iroh sidecar unavailable after start".to_string()))
     }
 
     async fn shutdown_locked(&self, state: &Arc<HubState>) {
         let prev = self.runtime.write().await.take();
-        if let Some(rt) = prev {
-            rt.accept_abort.abort();
-            rt.endpoint.close().await;
+        if let Some(mut rt) = prev {
+            rt.stdout_abort.abort();
+            rt.inbound_abort.abort();
+            drop(rt._stdin);
+            let _ = rt.child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(2), rt.child.wait()).await;
             state.broadcast_ui(WsUiEvent::FederationUpdated);
         }
     }
 
-    async fn start_endpoint_locked(
+    async fn start_sidecar_locked(
         &self,
         state: &Arc<HubState>,
         fp: &IrohEndpointFingerprint,
     ) -> Result<()> {
-        let secret_key = load_or_create_secret_key(&self.key_path)?;
-        let mut quic_builder =
-            QuicTransportConfig::builder().keep_alive_interval(IROH_QUIC_KEEPALIVE);
-        if let Ok(idle) = IROH_QUIC_IDLE_TIMEOUT.try_into() {
-            quic_builder = quic_builder.max_idle_timeout(Some(idle));
+        if fp.relay_mode == IrohRelayMode::Custom
+            && fp
+                .custom_relay_url
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+        {
+            return Err(FlockError::InvalidRequest(
+                "iroh_relay_mode is 'custom' but iroh_custom_relay_url is empty".to_string(),
+            ));
         }
-        let quic_cfg = quic_builder.build();
 
-        let builder = match fp.relay_mode {
-            IrohRelayMode::Default => Endpoint::builder(presets::N0)
-                .relay_mode(RelayMode::Default),
-            IrohRelayMode::Custom => {
-                let raw = fp
-                    .custom_relay_url
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        FlockError::InvalidRequest(
-                            "iroh_relay_mode is 'custom' but iroh_custom_relay_url is empty"
-                                .to_string(),
-                        )
-                    })?;
-                let relay_url: RelayUrl = raw.parse().map_err(|e| {
-                    FlockError::InvalidRequest(format!("invalid iroh_custom_relay_url '{raw}': {e}"))
-                })?;
-                Endpoint::builder(presets::N0)
-                    .relay_mode(RelayMode::Custom(RelayMap::from_iter([relay_url])))
-            }
-            IrohRelayMode::Disabled => Endpoint::builder(presets::Minimal)
-                .relay_mode(RelayMode::Disabled),
-        };
-
-        let endpoint = builder
-            .secret_key(secret_key)
-            .alpns(vec![ALPN_FEDERATION.to_vec(), ALPN_PAIRING.to_vec()])
-            .transport_config(quic_cfg)
-            .bind()
-            .await
-            .map_err(|e| FlockError::Internal(format!("bind iroh endpoint failed: {e}")))?;
-
-        tracing::info!(
-            endpoint_id = %endpoint.id(),
-            relay_mode = %fp.relay_mode.as_str(),
-            "iroh federation gateway bound"
+        let inbound_listener = TcpListener::bind("127.0.0.1:0").await.map_err(|e| {
+            FlockError::Internal(format!("bind iroh inbound loopback bridge failed: {e}"))
+        })?;
+        let inbound_port = inbound_listener.local_addr().unwrap().port();
+        let bridge_token = format!(
+            "{}{}",
+            Uuid::new_v4().simple(),
+            Uuid::new_v4().simple()
         );
 
-        let ep_accept = endpoint.clone();
-        let st_accept = Arc::clone(state);
-        let accept_task = tokio::spawn(async move {
-            run_iroh_accept_loop(ep_accept, st_accept).await;
+        let mut cmd = Command::new(&fp.binary_path);
+        cmd.arg("--key-path")
+            .arg(&self.key_path)
+            .arg("--relay-mode")
+            .arg(fp.relay_mode.as_str())
+            .arg("--inbound-port")
+            .arg(inbound_port.to_string())
+            .env("FLOCK_IROH_BRIDGE_TOKEN", &bridge_token)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        if let Some(ref relay) = fp.custom_relay_url
+            && !relay.trim().is_empty()
+        {
+            cmd.arg("--custom-relay-url").arg(relay.trim());
+        }
+        #[cfg(windows)]
+        {
+            cmd.creation_flags(0x0800_0000);
+        }
+
+        let mut child = cmd.spawn().map_err(|e| {
+            FlockError::Internal(format!(
+                "spawn flock-iroh-gateway ({}) failed: {e}",
+                fp.binary_path.display()
+            ))
+        })?;
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| FlockError::Internal("iroh sidecar stdin unavailable".to_string()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| FlockError::Internal("iroh sidecar stdout unavailable".to_string()))?;
+        if let Some(stderr) = child.stderr.take() {
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = reader.next_line().await {
+                    tracing::warn!(target: "flock_iroh_gateway", "{line}");
+                }
+            });
+        }
+
+        let mut stdout_lines = BufReader::new(stdout).lines();
+        let first_line = tokio::time::timeout(SIDECAR_START_TIMEOUT, stdout_lines.next_line())
+            .await
+            .map_err(|_| {
+                let _ = child.start_kill();
+                FlockError::Internal("timed out waiting for flock-iroh-gateway ready".to_string())
+            })?
+            .map_err(|e| {
+                let _ = child.start_kill();
+                FlockError::Internal(format!("read flock-iroh-gateway stdout failed: {e}"))
+            })?
+            .ok_or_else(|| {
+                let _ = child.start_kill();
+                FlockError::Internal("flock-iroh-gateway exited before signaling ready".to_string())
+            })?;
+
+        let ready_evt: SidecarStdoutEvent = serde_json::from_str(&first_line).map_err(|e| {
+            let _ = child.start_kill();
+            FlockError::Internal(format!(
+                "invalid ready JSON from flock-iroh-gateway: {e} ({first_line})"
+            ))
+        })?;
+
+        let (control_port, endpoint_id, home_relay, direct_addrs) = match ready_evt {
+            SidecarStdoutEvent::Ready {
+                control_port,
+                endpoint_id,
+                home_relay,
+                direct_addrs,
+            } => (control_port, endpoint_id, home_relay, direct_addrs),
+            other => {
+                let _ = child.start_kill();
+                return Err(FlockError::Internal(format!(
+                    "expected Ready event from flock-iroh-gateway, got {other:?}"
+                )));
+            }
+        };
+
+        tracing::info!(
+            endpoint_id = %endpoint_id,
+            relay_mode = %fp.relay_mode.as_str(),
+            control_port = control_port,
+            "iroh federation sidecar bound"
+        );
+
+        // Background stdout reader processes live home_relay updates and path_update telemetry.
+        let st_stdout = Arc::clone(state);
+        let stdout_task = tokio::spawn(async move {
+            while let Ok(Some(line)) = stdout_lines.next_line().await {
+                let Ok(evt) = serde_json::from_str::<SidecarStdoutEvent>(&line) else {
+                    continue;
+                };
+                match evt {
+                    SidecarStdoutEvent::Status {
+                        home_relay,
+                        direct_addrs,
+                    } => {
+                        let mut changed = false;
+                        if let Some(ref mut rt) = *st_stdout.federation.iroh.runtime.write().await {
+                            if rt.home_relay != home_relay || rt.direct_addrs != direct_addrs {
+                                rt.home_relay = home_relay;
+                                rt.direct_addrs = direct_addrs;
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            st_stdout.broadcast_ui(WsUiEvent::FederationUpdated);
+                        }
+                    }
+                    SidecarStdoutEvent::PathUpdate {
+                        conn_id,
+                        transport_kind,
+                        rtt_ms,
+                    } => {
+                        let target = st_stdout
+                            .federation
+                            .iroh
+                            .active_links
+                            .read()
+                            .await
+                            .get(&conn_id)
+                            .cloned();
+                        if let Some((link, hub_id_opt)) = target {
+                            if let Some(rtt) = rtt_ms {
+                                link.latency_ms.store(rtt, Ordering::Relaxed);
+                            }
+                            let changed = link.set_transport_kind(&transport_kind).await;
+                            let resolved_hid = match hub_id_opt {
+                                Some(hid) => Some(hid),
+                                None => {
+                                    let nid = link.remote_node_id.read().await.clone();
+                                    nid.and_then(|n| {
+                                        st_stdout
+                                            .store
+                                            .get_remote_hub_by_node_id(&n)
+                                            .ok()
+                                            .flatten()
+                                            .map(|h| h.id)
+                                    })
+                                }
+                            };
+                            if let Some(hid) = resolved_hid {
+                                let mut rt = st_stdout.federation.hub_runtime.write().await;
+                                if let Some(entry) = rt.get_mut(&hid) {
+                                    entry.transport_kind = Some(transport_kind);
+                                    if rtt_ms.is_some() {
+                                        entry.latency_ms = rtt_ms;
+                                    }
+                                }
+                            }
+                            if changed {
+                                st_stdout.broadcast_ui(WsUiEvent::FederationUpdated);
+                            }
+                        }
+                    }
+                    SidecarStdoutEvent::Ready { .. } => {}
+                }
+            }
+            // Sidecar exited; notify reconciler to respawn if still desired.
+            st_stdout.federation.iroh.notify_reconcile();
         });
 
-        *self.runtime.write().await = Some(ActiveIrohRuntime {
-            endpoint,
+        // Inbound loopback bridge listener receives QUIC connections accepted by the sidecar.
+        let st_inbound = Arc::clone(state);
+        let expected_tok = bridge_token.clone();
+        let inbound_task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = inbound_listener.accept().await {
+                let _ = stream.set_nodelay(true);
+                let st = Arc::clone(&st_inbound);
+                let tok = expected_tok.clone();
+                tokio::spawn(async move {
+                    let header: InboundBridgeHeader = match tokio::time::timeout(
+                        IROH_HANDSHAKE_TIMEOUT,
+                        read_length_prefixed_json(&mut stream, MAX_CTRL_FRAME_BYTES),
+                    )
+                    .await
+                    {
+                        Ok(Ok(Some(h))) => h,
+                        _ => return,
+                    };
+                    if !crate::auth::constant_time_eq(&header.token, &tok) {
+                        return;
+                    }
+                    if header.alpn == ALPN_FEDERATION {
+                        handle_inbound_iroh_federation(stream, header, st).await;
+                    } else if header.alpn == ALPN_PAIRING {
+                        handle_inbound_iroh_pairing(stream, header, st).await;
+                    }
+                });
+            }
+        });
+
+        *self.runtime.write().await = Some(ActiveSidecarRuntime {
             fingerprint: fp.clone(),
-            accept_abort: accept_task.abort_handle(),
+            control_port,
+            bridge_token,
+            endpoint_id,
+            home_relay,
+            direct_addrs,
+            _stdin: stdin,
+            child,
+            stdout_abort: stdout_task.abort_handle(),
+            inbound_abort: inbound_task.abort_handle(),
         });
         Ok(())
     }
 
-    /// Dials a remote `iroh://<EndpointId>[?relay=...&addr=...]` hub, performs the mandatory
-    /// bearer-token first-frame authentication handshake, and returns a ready frame transport.
+    async fn open_sidecar_stream(
+        &self,
+        state: &Arc<HubState>,
+        target_url: &str,
+        alpn: &str,
+        conn_id: String,
+        timeout: Duration,
+    ) -> Result<(TcpStream, OutboundDialReply)> {
+        let (control_port, bridge_token) = self.ensure_running(state).await?;
+        let mut stream = tokio::time::timeout(
+            Duration::from_secs(4),
+            TcpStream::connect(("127.0.0.1", control_port)),
+        )
+        .await
+        .map_err(|_| FlockError::Internal("connect to local iroh sidecar timed out".to_string()))?
+        .map_err(|e| FlockError::Internal(format!("connect to local iroh sidecar failed: {e}")))?;
+        let _ = stream.set_nodelay(true);
+
+        write_length_prefixed_json(
+            &mut stream,
+            &OutboundDialCommand {
+                token: bridge_token,
+                conn_id,
+                target_url: target_url.to_string(),
+                alpn: alpn.to_string(),
+            },
+            MAX_CTRL_FRAME_BYTES,
+        )
+        .await?;
+
+        let reply: OutboundDialReply = tokio::time::timeout(
+            timeout,
+            read_length_prefixed_json(&mut stream, MAX_CTRL_FRAME_BYTES),
+        )
+        .await
+        .map_err(|_| FlockError::Internal(format!("iroh dial timeout to {target_url}")))??
+        .ok_or_else(|| {
+            FlockError::Internal("iroh sidecar closed control stream unexpectedly".to_string())
+        })?;
+
+        if !reply.ok {
+            return Err(FlockError::Internal(
+                reply
+                    .error
+                    .unwrap_or_else(|| format!("iroh dial to {target_url} failed")),
+            ));
+        }
+        Ok((stream, reply))
+    }
+
+    /// Dials a remote `iroh://<EndpointId>[?relay=...&addr=...]` hub via the sidecar,
+    /// performs the mandatory bearer-token first-frame Auth handshake, and returns a transport.
     pub async fn dial_federation_link(
         &self,
         state: &Arc<HubState>,
@@ -328,28 +1013,21 @@ impl IrohGateway {
         auth_token: &str,
     ) -> Result<(String, FederationFrameTransport)> {
         let normalized = normalize_federation_url(raw_url);
-        let addr = build_iroh_endpoint_addr(&normalized)?;
-        let endpoint = self.ensure_endpoint(state).await?;
+        let bridge_conn_id = Uuid::new_v4().to_string();
+        let (mut stream, reply) = self
+            .open_sidecar_stream(
+                state,
+                &normalized,
+                ALPN_FEDERATION,
+                bridge_conn_id.clone(),
+                IROH_CONNECT_TIMEOUT,
+            )
+            .await?;
 
-        let conn = tokio::time::timeout(
-            IROH_CONNECT_TIMEOUT,
-            endpoint.connect(addr, ALPN_FEDERATION),
-        )
-        .await
-        .map_err(|_| FlockError::Internal(format!("iroh connect timeout to {normalized}")))?
-        .map_err(|e| FlockError::Internal(format!("iroh connect to {normalized} failed: {e}")))?;
-
-        let (mut send, mut recv) = tokio::time::timeout(IROH_HANDSHAKE_TIMEOUT, conn.open_bi())
-            .await
-            .map_err(|_| FlockError::Internal(format!("iroh open_bi timeout to {normalized}")))?
-            .map_err(|e| FlockError::Internal(format!("iroh open_bi failed: {e}")))?;
-
-        // QUIC bi-streams are lazy: dialer must write the first frame (`Auth`) before the remote
-        // peer's `accept_bi()` resolves.
         tokio::time::timeout(
             IROH_HANDSHAKE_TIMEOUT,
             write_length_prefixed_json(
-                &mut send,
+                &mut stream,
                 &FederationFrame::Auth {
                     token: auth_token.trim().to_string(),
                 },
@@ -361,7 +1039,7 @@ impl IrohGateway {
 
         let auth_resp: FederationFrame = tokio::time::timeout(
             IROH_HANDSHAKE_TIMEOUT,
-            read_length_prefixed_json(&mut recv, MAX_FED_FRAME_BYTES),
+            read_length_prefixed_json(&mut stream, MAX_FED_FRAME_BYTES),
         )
         .await
         .map_err(|_| FlockError::Internal("iroh auth response timeout".to_string()))??
@@ -372,19 +1050,23 @@ impl IrohGateway {
         match auth_resp {
             FederationFrame::AuthResult { ok: true, .. } => Ok((
                 normalized,
-                FederationFrameTransport::IrohBi { send, recv, conn },
+                FederationFrameTransport::IrohBridge {
+                    stream,
+                    bridge_conn_id,
+                    initial_kind: reply
+                        .transport_kind
+                        .unwrap_or_else(|| "iroh_relay".to_string()),
+                    initial_rtt: reply.rtt_ms,
+                },
             )),
-            FederationFrame::AuthResult {
-                ok: false,
-                error,
-            } => {
-                conn.close(1u32.into(), b"auth_rejected");
-                Err(FlockError::PermissionDenied(
-                    error.unwrap_or_else(|| "remote iroh node rejected auth token".to_string()),
-                ))
+            FederationFrame::AuthResult { ok: false, error } => {
+                let _ = stream.shutdown().await;
+                Err(FlockError::PermissionDenied(error.unwrap_or_else(|| {
+                    "remote iroh node rejected auth token".to_string()
+                })))
             }
             _ => {
-                conn.close(2u32.into(), b"protocol_error");
+                let _ = stream.shutdown().await;
                 Err(FlockError::Internal(
                     "unexpected first frame from remote iroh node".to_string(),
                 ))
@@ -392,29 +1074,25 @@ impl IrohGateway {
         }
     }
 
-    /// Performs a one-shot authenticated `info` + `get_peers` probe against an `iroh://` hub
-    /// when no persistent link is currently active.
+    /// Performs a one-shot authenticated `info` + `get_peers` probe against an `iroh://` hub.
     pub async fn probe_over_iroh(
         &self,
         state: &Arc<HubState>,
         raw_url: &str,
         auth_token: &str,
-    ) -> Result<(String, &'static str, Value, Value)> {
+    ) -> Result<(String, String, Value, Value)> {
         let (conn_url, transport) = self
             .dial_federation_link(state, raw_url, auth_token)
             .await?;
-        let FederationFrameTransport::IrohBi {
-            mut send,
-            mut recv,
-            conn,
+        let FederationFrameTransport::IrohBridge {
+            mut stream,
+            initial_kind,
+            ..
         } = transport
         else {
             unreachable!();
         };
 
-        let (transport_kind, _) = inspect_iroh_connection_path(&conn);
-
-        // Send Hello so peer records our node_id before answering RPCs.
         let cfg = state.federation.config_snapshot().await;
         let hello = FederationFrame::Hello {
             node_id: cfg.node_id.clone(),
@@ -424,14 +1102,13 @@ impl IrohGateway {
             callback_url: state.federation.preferred_callback_url(&cfg).await,
             local_peers: Vec::new(),
         };
-        write_length_prefixed_json(&mut send, &hello, MAX_FED_FRAME_BYTES).await?;
+        write_length_prefixed_json(&mut stream, &hello, MAX_FED_FRAME_BYTES).await?;
 
-        let info_val = iroh_oneshot_rpc(&mut send, &mut recv, "info", json!({})).await?;
-        let peers_val = iroh_oneshot_rpc(&mut send, &mut recv, "get_peers", json!({})).await?;
+        let info_val = iroh_oneshot_rpc(&mut stream, "info", json!({})).await?;
+        let peers_val = iroh_oneshot_rpc(&mut stream, "get_peers", json!({})).await?;
 
-        let _ = send.finish();
-        conn.close(0u32.into(), b"probe_done");
-        Ok((conn_url, transport_kind, info_val, peers_val))
+        let _ = stream.shutdown().await;
+        Ok((conn_url, initial_kind, info_val, peers_val))
     }
 
     /// Sends a 6-digit consent pairing request over `b"flock/pair/1"` to an `iroh://` peer.
@@ -486,51 +1163,41 @@ impl IrohGateway {
         target_url: &str,
         envelope: IrohPairEnvelope,
     ) -> Result<IrohPairResponse> {
-        let addr = build_iroh_endpoint_addr(target_url)?;
-        let endpoint = self.ensure_endpoint(state).await?;
-        let conn = tokio::time::timeout(IROH_PAIR_TIMEOUT, endpoint.connect(addr, ALPN_PAIRING))
-            .await
-            .map_err(|_| FlockError::Internal(format!("iroh pair connect timeout to {target_url}")))?
-            .map_err(|e| {
-                FlockError::Internal(format!("iroh pair connect to {target_url} failed: {e}"))
-            })?;
-        let (mut send, mut recv) = tokio::time::timeout(IROH_HANDSHAKE_TIMEOUT, conn.open_bi())
-            .await
-            .map_err(|_| FlockError::Internal("iroh pair open_bi timeout".to_string()))?
-            .map_err(|e| FlockError::Internal(format!("iroh pair open_bi failed: {e}")))?;
+        let (mut stream, _) = self
+            .open_sidecar_stream(
+                state,
+                target_url,
+                ALPN_PAIRING,
+                Uuid::new_v4().to_string(),
+                IROH_PAIR_TIMEOUT,
+            )
+            .await?;
 
         tokio::time::timeout(
             IROH_HANDSHAKE_TIMEOUT,
-            write_length_prefixed_json(&mut send, &envelope, MAX_PAIR_FRAME_BYTES),
+            write_length_prefixed_json(&mut stream, &envelope, MAX_PAIR_FRAME_BYTES),
         )
         .await
         .map_err(|_| FlockError::Internal("iroh pair write timeout".to_string()))??;
-        let _ = send.finish();
+        let _ = stream.shutdown().await;
 
         let resp: IrohPairResponse = tokio::time::timeout(
             IROH_PAIR_TIMEOUT,
-            read_length_prefixed_json(&mut recv, MAX_PAIR_FRAME_BYTES),
+            read_length_prefixed_json(&mut stream, MAX_PAIR_FRAME_BYTES),
         )
         .await
         .map_err(|_| FlockError::Internal("iroh pair read timeout".to_string()))??
         .ok_or_else(|| {
             FlockError::Internal("remote closed iroh pair stream without response".to_string())
         })?;
-
-        conn.close(0u32.into(), b"pair_done");
         Ok(resp)
     }
 }
 
-async fn iroh_oneshot_rpc(
-    send: &mut iroh::endpoint::SendStream,
-    recv: &mut iroh::endpoint::RecvStream,
-    method: &str,
-    params: Value,
-) -> Result<Value> {
+async fn iroh_oneshot_rpc(stream: &mut TcpStream, method: &str, params: Value) -> Result<Value> {
     let rpc_id = Uuid::new_v4().to_string();
     write_length_prefixed_json(
-        send,
+        stream,
         &FederationFrame::RpcRequest {
             rpc_id: rpc_id.clone(),
             method: method.to_string(),
@@ -550,7 +1217,7 @@ async fn iroh_oneshot_rpc(
         }
         let frame: FederationFrame = tokio::time::timeout(
             remaining,
-            read_length_prefixed_json(recv, MAX_FED_FRAME_BYTES),
+            read_length_prefixed_json(stream, MAX_FED_FRAME_BYTES),
         )
         .await
         .map_err(|_| FlockError::Internal(format!("iroh probe RPC '{method}' timed out")))??
@@ -573,7 +1240,6 @@ async fn iroh_oneshot_rpc(
                     error.unwrap_or_else(|| format!("remote iroh RPC '{method}' failed")),
                 ));
             }
-            // Ignore peer's initial Hello / Ping frames while waiting for our probe reply.
             FederationFrame::Hello { .. }
             | FederationFrame::Ping { .. }
             | FederationFrame::Pong { .. }
@@ -583,60 +1249,26 @@ async fn iroh_oneshot_rpc(
     }
 }
 
-async fn run_iroh_accept_loop(endpoint: Endpoint, state: Arc<HubState>) {
-    while let Some(incoming) = endpoint.accept().await {
-        let st = Arc::clone(&state);
-        tokio::spawn(async move {
-            let conn = match incoming.await {
-                Ok(c) => c,
-                Err(e) => {
-                    tracing::debug!("iroh incoming connection handshake failed: {e}");
-                    return;
-                }
-            };
-            let alpn = conn.alpn().to_vec();
-            if alpn.as_slice() == ALPN_FEDERATION {
-                handle_inbound_iroh_federation(conn, st).await;
-            } else if alpn.as_slice() == ALPN_PAIRING {
-                handle_inbound_iroh_pairing(conn, st).await;
-            } else {
-                conn.close(3u32.into(), b"unknown_alpn");
-            }
-        });
-    }
-}
-
-async fn handle_inbound_iroh_federation(conn: iroh::endpoint::Connection, state: Arc<HubState>) {
-    let remote_eid = conn.remote_id().to_string();
-    let (mut send, mut recv) = match tokio::time::timeout(IROH_HANDSHAKE_TIMEOUT, conn.accept_bi())
-        .await
-    {
-        Ok(Ok(pair)) => pair,
-        _ => {
-            conn.close(1u32.into(), b"no_bi_stream");
-            return;
-        }
-    };
-
-    // Mandatory first-frame bearer token authentication.
+async fn handle_inbound_iroh_federation(
+    mut stream: TcpStream,
+    header: InboundBridgeHeader,
+    state: Arc<HubState>,
+) {
     let first_frame = match tokio::time::timeout(
         IROH_HANDSHAKE_TIMEOUT,
-        read_length_prefixed_json::<FederationFrame>(&mut recv, MAX_FED_FRAME_BYTES),
+        read_length_prefixed_json::<_, FederationFrame>(&mut stream, MAX_FED_FRAME_BYTES),
     )
     .await
     {
         Ok(Ok(Some(f))) => f,
-        _ => {
-            conn.close(1u32.into(), b"auth_timeout");
-            return;
-        }
+        _ => return,
     };
 
     let provided_token = match first_frame {
         FederationFrame::Auth { token } => token,
         _ => {
             let _ = write_length_prefixed_json(
-                &mut send,
+                &mut stream,
                 &FederationFrame::AuthResult {
                     ok: false,
                     error: Some("first frame must be Auth".to_string()),
@@ -644,9 +1276,7 @@ async fn handle_inbound_iroh_federation(conn: iroh::endpoint::Connection, state:
                 MAX_FED_FRAME_BYTES,
             )
             .await;
-            let _ = send.finish();
-            let _ = tokio::time::timeout(Duration::from_millis(500), conn.closed()).await;
-            conn.close(1u32.into(), b"auth_required");
+            let _ = stream.shutdown().await;
             return;
         }
     };
@@ -659,7 +1289,7 @@ async fn handle_inbound_iroh_federation(conn: iroh::endpoint::Connection, state:
         Ok(identity) => identity,
         Err(err) => {
             let _ = write_length_prefixed_json(
-                &mut send,
+                &mut stream,
                 &FederationFrame::AuthResult {
                     ok: false,
                     error: Some(err.to_string()),
@@ -667,15 +1297,13 @@ async fn handle_inbound_iroh_federation(conn: iroh::endpoint::Connection, state:
                 MAX_FED_FRAME_BYTES,
             )
             .await;
-            let _ = send.finish();
-            let _ = tokio::time::timeout(Duration::from_millis(500), conn.closed()).await;
-            conn.close(1u32.into(), b"unauthorized");
+            let _ = stream.shutdown().await;
             return;
         }
     };
 
     if write_length_prefixed_json(
-        &mut send,
+        &mut stream,
         &FederationFrame::AuthResult {
             ok: true,
             error: None,
@@ -685,12 +1313,13 @@ async fn handle_inbound_iroh_federation(conn: iroh::endpoint::Connection, state:
     .await
     .is_err()
     {
-        conn.close(1u32.into(), b"auth_ack_failed");
         return;
     }
 
-    let (conn_raw, rx) =
-        FederationLinkConn::new(Some(format!("iroh://{remote_eid}")), Some(caller.token_id.clone()));
+    let (conn_raw, rx) = FederationLinkConn::new(
+        Some(format!("iroh://{}", header.remote_id)),
+        Some(caller.token_id.clone()),
+    );
     let link = Arc::new(conn_raw);
     if let Some(ref nid) = caller.remote_node_id {
         *link.remote_node_id.write().await = Some(nid.clone());
@@ -712,42 +1341,37 @@ async fn handle_inbound_iroh_federation(conn: iroh::endpoint::Connection, state:
         rx,
         None,
         true,
-        FederationFrameTransport::IrohBi { send, recv, conn },
+        FederationFrameTransport::IrohBridge {
+            stream,
+            bridge_conn_id: header.conn_id,
+            initial_kind: header.transport_kind,
+            initial_rtt: header.rtt_ms,
+        },
     )
     .await;
 
     cleanup_inbound_conn(&state, &link).await;
 }
 
-async fn handle_inbound_iroh_pairing(conn: iroh::endpoint::Connection, state: Arc<HubState>) {
-    let remote_eid = conn.remote_id().to_string();
-    let (mut send, mut recv) = match tokio::time::timeout(IROH_HANDSHAKE_TIMEOUT, conn.accept_bi())
-        .await
-    {
-        Ok(Ok(pair)) => pair,
-        _ => {
-            conn.close(1u32.into(), b"no_pair_stream");
-            return;
-        }
-    };
-
+async fn handle_inbound_iroh_pairing(
+    mut stream: TcpStream,
+    header: InboundBridgeHeader,
+    state: Arc<HubState>,
+) {
     let req = match tokio::time::timeout(
         IROH_HANDSHAKE_TIMEOUT,
-        read_length_prefixed_json::<IrohPairEnvelope>(&mut recv, MAX_PAIR_FRAME_BYTES),
+        read_length_prefixed_json::<_, IrohPairEnvelope>(&mut stream, MAX_PAIR_FRAME_BYTES),
     )
     .await
     {
         Ok(Ok(Some(env))) => env,
-        _ => {
-            conn.close(1u32.into(), b"bad_pair_req");
-            return;
-        }
+        _ => return,
     };
 
     let resp = match req {
         IrohPairEnvelope::Request { mut payload } => {
             if payload.from_url.trim().is_empty() {
-                payload.from_url = format!("iroh://{remote_eid}");
+                payload.from_url = format!("iroh://{}", header.remote_id);
             }
             match state
                 .federation
@@ -755,7 +1379,7 @@ async fn handle_inbound_iroh_pairing(conn: iroh::endpoint::Connection, state: Ar
                     &state,
                     payload,
                     None,
-                    Some(format!("iroh:{remote_eid}")),
+                    Some(format!("iroh:{}", header.remote_id)),
                 )
                 .await
             {
@@ -780,68 +1404,122 @@ async fn handle_inbound_iroh_pairing(conn: iroh::endpoint::Connection, state: Ar
         },
     };
 
-    let _ = write_length_prefixed_json(&mut send, &resp, MAX_PAIR_FRAME_BYTES).await;
-    let _ = send.finish();
-    // Briefly wait for the peer to finish reading & close before dropping the connection handle.
-    let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+    let _ = write_length_prefixed_json(&mut stream, &resp, MAX_PAIR_FRAME_BYTES).await;
+    let _ = stream.shutdown().await;
 }
 
-pub fn build_iroh_endpoint_addr(raw_url: &str) -> Result<EndpointAddr> {
-    let parsed = parse_iroh_url(raw_url)?;
-    let eid: EndpointId = parsed.endpoint_id.parse().map_err(|e| {
-        FlockError::InvalidRequest(format!("invalid iroh EndpointId '{}': {e}", parsed.endpoint_id))
-    })?;
-    let mut addr = EndpointAddr::new(eid);
-    for relay in parsed.relay_urls {
-        let relay_url: RelayUrl = relay.parse().map_err(|e| {
-            FlockError::InvalidRequest(format!("invalid iroh relay URL '{relay}': {e}"))
-        })?;
-        addr = addr.with_relay_url(relay_url);
+fn gateway_binary_filename() -> &'static str {
+    if cfg!(windows) {
+        "flock-iroh-gateway.exe"
+    } else {
+        "flock-iroh-gateway"
     }
-    for sock in parsed.direct_addrs {
-        addr = addr.with_ip_addr(sock);
-    }
-    Ok(addr)
 }
 
-fn decode_hex_32(raw: &str) -> Option<[u8; 32]> {
-    let s = raw.trim();
-    if s.len() != 64 {
-        return None;
+pub fn release_asset_name() -> Option<&'static str> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => Some("flock-iroh-gateway-aarch64-apple-darwin"),
+        ("macos", "x86_64") => Some("flock-iroh-gateway-x86_64-apple-darwin"),
+        ("windows", "x86_64") => Some("flock-iroh-gateway-x86_64-pc-windows-msvc.exe"),
+        ("linux", "x86_64") => Some("flock-iroh-gateway-x86_64-unknown-linux-gnu"),
+        _ => None,
     }
-    let mut out = [0u8; 32];
-    for (idx, chunk) in s.as_bytes().chunks_exact(2).enumerate() {
-        let hi = (chunk[0] as char).to_digit(16)?;
-        let lo = (chunk[1] as char).to_digit(16)?;
-        out[idx] = ((hi << 4) | lo) as u8;
-    }
-    Some(out)
 }
 
-fn encode_hex_32(bytes: &[u8; 32]) -> String {
-    let mut out = String::with_capacity(64);
-    for b in bytes {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
-}
+async fn resolve_github_release_asset(
+    client: &reqwest::Client,
+    asset_name: &str,
+) -> Result<(String, Option<String>)> {
+    let ua = format!("flock/{}", env!("CARGO_PKG_VERSION"));
+    let exact_tag = format!("v{}", env!("CARGO_PKG_VERSION"));
+    let exact_url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/tags/{exact_tag}");
 
-fn read_existing_endpoint_id(key_path: &Path) -> Option<String> {
-    let raw = std::fs::read_to_string(key_path).ok()?;
-    let bytes = decode_hex_32(&raw)?;
-    Some(SecretKey::from_bytes(&bytes).public().to_string())
-}
-
-/// Loads the persistent Ed25519 secret key from `$FLOCK_HOME/iroh.key`, or generates and
-/// atomically writes a new `0600` key file if absent.
-pub fn load_or_create_secret_key(key_path: &Path) -> Result<SecretKey> {
-    if let Ok(raw) = std::fs::read_to_string(key_path)
-        && let Some(bytes) = decode_hex_32(&raw)
+    if let Ok(resp) = client
+        .get(&exact_url)
+        .header("User-Agent", &ua)
+        .header("Accept", "application/vnd.github+json")
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        && resp.status().is_success()
+        && let Ok(rel) = resp.json::<Value>().await
+        && let Some(found) = extract_asset_pair(&rel, asset_name)
     {
-        return Ok(SecretKey::from_bytes(&bytes));
+        return Ok(found);
     }
-    let key = SecretKey::generate();
-    let hex = format!("{}\n", encode_hex_32(&key.to_bytes()));
-    atomic_write_bytes(key_path, hex.as_bytes(), None, true)?;
-    Ok(key)
+
+    let list_url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases?per_page=15");
+    let resp = client
+        .get(&list_url)
+        .header("User-Agent", &ua)
+        .header("Accept", "application/vnd.github+json")
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|e| FlockError::Internal(format!("query GitHub releases failed: {e}")))?;
+    if !resp.status().is_success() {
+        return Err(FlockError::Internal(format!(
+            "GitHub releases API returned HTTP {}",
+            resp.status()
+        )));
+    }
+    let releases: Vec<Value> = resp
+        .json()
+        .await
+        .map_err(|e| FlockError::Internal(format!("parse GitHub releases JSON failed: {e}")))?;
+    for rel in releases {
+        if let Some(found) = extract_asset_pair(&rel, asset_name) {
+            return Ok(found);
+        }
+    }
+
+    Err(FlockError::NotFound(format!(
+        "no GitHub release currently publishes '{asset_name}'"
+    )))
+}
+
+fn extract_asset_pair(release: &Value, asset_name: &str) -> Option<(String, Option<String>)> {
+    let assets = release.get("assets")?.as_array()?;
+    let mut main_url: Option<String> = None;
+    let mut sums_url: Option<String> = None;
+    for a in assets {
+        let name = a.get("name").and_then(Value::as_str)?;
+        let dl = a.get("browser_download_url").and_then(Value::as_str)?;
+        if name == asset_name {
+            main_url = Some(dl.to_string());
+        } else if name == "SHA256SUMS.txt" {
+            sums_url = Some(dl.to_string());
+        }
+    }
+    main_url.map(|u| (u, sums_url))
+}
+
+async fn fetch_expected_sha256(
+    client: &reqwest::Client,
+    sums_url: &str,
+    asset_name: &str,
+) -> Result<Option<String>> {
+    let resp = client
+        .get(sums_url)
+        .header("User-Agent", format!("flock/{}", env!("CARGO_PKG_VERSION")))
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|e| FlockError::Internal(format!("fetch SHA256SUMS.txt failed: {e}")))?;
+    if !resp.status().is_success() {
+        return Ok(None);
+    }
+    let text = resp.text().await.unwrap_or_default();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let mut parts = trimmed.split_whitespace();
+        let Some(hash) = parts.next() else { continue };
+        let Some(file) = parts.next() else { continue };
+        let clean_file = file.trim_start_matches('*');
+        if clean_file == asset_name && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Ok(Some(hash.to_ascii_lowercase()));
+        }
+    }
+    Ok(None)
 }

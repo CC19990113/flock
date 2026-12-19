@@ -24,13 +24,13 @@ async-trait = { workspace = true }
 axum = { workspace = true }
 chrono = { workspace = true }
 futures-util = { workspace = true }
-iroh = { workspace = true }
 reqwest = { workspace = true }
 rmcp = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-pki-types = "1"
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 socket2 = "0.6"
 thiserror = { workspace = true }
 tokio = { workspace = true }
