@@ -62,9 +62,12 @@ jobs:
       - name: Install desktop dependencies & build Windows installers
         shell: pwsh
         run: |
+          $tauriConf = Get-Content "apps/flock-desktop/src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json
+          $bundles = if ($tauriConf.version -match '-') { "nsis" } else { "nsis,msi" }
+          Write-Host "Building Windows bundles=$bundles for version=$($tauriConf.version)"
           Push-Location apps/flock-desktop
           pnpm install
-          pnpm tauri build --config src-tauri/tauri.windows.bundle.conf.json --bundles nsis,msi
+          pnpm tauri build --config src-tauri/tauri.windows.bundle.conf.json --bundles $bundles
           Pop-Location
 
       - name: Upload Windows artifacts
@@ -75,4 +78,4 @@ jobs:
             apps/flock-desktop/src-tauri/target/release/bundle/nsis/*.exe
             apps/flock-desktop/src-tauri/target/release/bundle/msi/*.msi
             target/release/flock.exe
-          if-no-files-found: error
+          if-no-files-found: warn
