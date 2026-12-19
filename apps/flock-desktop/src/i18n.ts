@@ -772,6 +772,22 @@ export interface Messages {
     allowAnyTunnelHostDesc: string;
     allowRemoteVerifyLabel: string;
     allowRemoteVerifyDesc: string;
+    irohEnabledLabel: string;
+    irohEnabledDesc: string;
+    irohRelayModeLabel: string;
+    irohRelayDefault: string;
+    irohRelayCustom: string;
+    irohRelayDisabled: string;
+    irohCustomRelayUrlLabel: string;
+    irohCustomRelayUrlPlaceholder: string;
+    irohAddressLabel: string;
+    irohHomeRelayLabel: string;
+    irohOnlineBadge: string;
+    irohOfflineBadge: string;
+    copyIrohUrlBtn: string;
+    transportIrohDirect: string;
+    transportIrohRelay: string;
+    transportWs: string;
     saveConfigBtn: string;
     savingConfigBtn: string;
     configSavedToast: string;
@@ -1839,7 +1855,7 @@ const EN_MESSAGES: Messages = {
     refreshBtn: "Refresh",
     localCardTitle: "Local Node & Tunnel Exposure",
     localCardDesc:
-      "Controls how remote Flock nodes connect to this machine over LAN or NAT traversal tunnels (frp, Cloudflare Tunnel, Tailscale, SSH -L).",
+      "Controls how remote Flock nodes connect to this machine over built-in Iroh P2P NAT traversal, LAN direct, or external tunnels (Tailscale, Cloudflare Tunnel, frp, SSH -L).",
     enabledLabel: "Enable Inbound Federation",
     enabledDesc: "Allow paired or token-authenticated remote Flock nodes to connect and invoke peers here.",
     displayNameLabel: "Node Display Name",
@@ -1848,8 +1864,8 @@ const EN_MESSAGES: Messages = {
     listenLan: "0.0.0.0 All Interfaces (LAN Direct + Tunnel)",
     discoverableLabel: "LAN UDP Auto-Discovery",
     discoverableDesc: "Broadcast node presence on local subnet so nearby machines can discover and pair.",
-    allowLanPairingLabel: "Allow Consent Pairing Requests",
-    allowLanPairingDesc: "Accept incoming pairing requests that require your explicit 6-digit code approval.",
+    allowLanPairingLabel: "Allow Consent Pairing Requests (LAN / Iroh)",
+    allowLanPairingDesc: "Accept incoming pairing requests (LAN or iroh://) that require your explicit 6-digit code approval.",
     externalUrlLabel: "External Tunnel / Public URL",
     externalUrlPlaceholder: "https://mac-flock.trycloudflare.com (optional)",
     allowedHostsLabel: "Allowed Tunnel / Proxy Hostnames (comma-separated)",
@@ -1858,6 +1874,22 @@ const EN_MESSAGES: Messages = {
     allowAnyTunnelHostDesc: "Permit any Host header for Bearer-authenticated requests (useful behind dynamic tunnels; browser Origin remains strictly blocked).",
     allowRemoteVerifyLabel: "Allow Remote Goal verify_cmd",
     allowRemoteVerifyDesc: "Security gate: disabled by default so remote Goals cannot execute shell verify commands on this machine.",
+    irohEnabledLabel: "Built-in P2P NAT Traversal (Iroh QUIC)",
+    irohEnabledDesc: "Zero-TUN, zero-admin encrypted QUIC hole punching with public/custom relay fallback. Inactive with zero outbound network traffic when Federation is disabled.",
+    irohRelayModeLabel: "Iroh Relay Mode",
+    irohRelayDefault: "Default Public Relays (n0, Zero-Server)",
+    irohRelayCustom: "Custom Self-Hosted iroh-relay",
+    irohRelayDisabled: "Disabled (Direct IP / LAN Only)",
+    irohCustomRelayUrlLabel: "Custom iroh-relay URL",
+    irohCustomRelayUrlPlaceholder: "https://relay.example.com",
+    irohAddressLabel: "Iroh P2P Address",
+    irohHomeRelayLabel: "Home Relay",
+    irohOnlineBadge: "Iroh Ready",
+    irohOfflineBadge: "Iroh Inactive",
+    copyIrohUrlBtn: "Copy iroh:// Address",
+    transportIrohDirect: "Iroh Direct",
+    transportIrohRelay: "Iroh Relay",
+    transportWs: "WS",
     saveConfigBtn: "Save Node Settings",
     savingConfigBtn: "Saving...",
     configSavedToast: "Federation settings saved.",
@@ -1884,7 +1916,7 @@ const EN_MESSAGES: Messages = {
     pairingDisabledBadge: "Pairing Off",
     pairPromptPrefixLabel: "Optional peer prefix (e.g. win)",
     pairStartedToast: "Pairing request sent — verification code: {code}",
-    manualPairUrlPlaceholder: "Or enter target Flock URL (e.g. http://192.168.1.50:47200)",
+    manualPairUrlPlaceholder: "Enter target LAN/Tunnel URL or iroh://<EndpointId>",
     manualPairBtn: "Send Pair Request",
     incomingPairTitle: "Incoming Approval Requests ({count})",
     outgoingPairTitle: "Outgoing Pairing Status",
@@ -1907,9 +1939,9 @@ const EN_MESSAGES: Messages = {
     hubPrefixLabel: "Prefix",
     hubModePaired: "Paired",
     hubModeManual: "Manual",
-    hubUrlLabel: "Primary URL (http/https)",
-    hubFallbackUrlsLabel: "Fallback URLs (one per line or comma-separated)",
-    hubFallbackUrlsPlaceholder: "http://192.168.1.88:47200",
+    hubUrlLabel: "Primary URL (http / https / iroh://)",
+    hubFallbackUrlsLabel: "Fallback URLs (LAN, Tunnel, or iroh://; one per line or comma-separated)",
+    hubFallbackUrlsPlaceholder: "iroh://<EndpointId>\nhttp://192.168.1.88:47200",
     hubTokenLabel: "Remote Federation Bearer Token",
     hubTokenKeepPlaceholder: "Leave empty to keep existing token",
     hubAutoSyncLabel: "Auto-sync remote peers into Roster (as prefix:peer)",
@@ -2918,7 +2950,7 @@ const ZH_MESSAGES: Messages = {
     refreshBtn: "刷新状态",
     localCardTitle: "本机节点暴露与内网穿透配置",
     localCardDesc:
-      "配置远端机器如何通过局域网直连或内网穿透隧道（frp / Cloudflare Tunnel / Tailscale / SSH -L）连接本机 Flock。",
+      "配置远端机器如何通过内置 Iroh P2P 内网穿透、局域网直连或外部隧道（Tailscale / Cloudflare Tunnel / frp / SSH -L）连接本机 Flock。",
     enabledLabel: "开启跨机互联入站服务",
     enabledDesc: "允许已配对或持有授权 Token 的远端 Flock 节点连接并调用本机端。",
     displayNameLabel: "本机节点名称",
@@ -2927,8 +2959,8 @@ const ZH_MESSAGES: Messages = {
     listenLan: "0.0.0.0 全网卡（允许局域网直接访问）",
     discoverableLabel: "局域网 UDP 自动发现广播",
     discoverableDesc: "在局域网内定期广播在线信号，便于同网段 Mac / Windows 互相发现。",
-    allowLanPairingLabel: "允许需要同意的配对请求",
-    allowLanPairingDesc: "接收其它机器发来的局域网配对请求（必须经您核对 6 位验证码批准后才建立信任）。",
+    allowLanPairingLabel: "允许需要同意的配对请求（局域网 / Iroh）",
+    allowLanPairingDesc: "接收其它机器经局域网或 iroh:// 发来的配对请求（必须经您核对 6 位验证码批准后才建立信任）。",
     externalUrlLabel: "外部穿透 / 公网回调 URL",
     externalUrlPlaceholder: "例如 https://mac-flock.trycloudflare.com（可选）",
     allowedHostsLabel: "允许的隧道 / 反向代理 Host 域名（逗号分隔，支持通配符）",
@@ -2937,6 +2969,22 @@ const ZH_MESSAGES: Messages = {
     allowAnyTunnelHostDesc: "放行所有携带有效 Bearer Token 的隧道 Host（浏览器 Origin 依然严格拦截防 CSRF）。",
     allowRemoteVerifyLabel: "允许远端 Goal 执行 verify_cmd",
     allowRemoteVerifyDesc: "安全门禁：默认关闭，防止远端下发的 Goal 在本机执行任意 shell 校验命令。",
+    irohEnabledLabel: "内置 P2P 内网穿透网关（Iroh QUIC）",
+    irohEnabledDesc: "零 TUN 虚拟网卡、零管理员权限，自动 UDP/QUIC 打洞直连并支持公共/自建中继兜底；关闭跨机互联时零后台外联。",
+    irohRelayModeLabel: "Iroh 中继模式",
+    irohRelayDefault: "默认公共中继（n0，零服务器开箱即用）",
+    irohRelayCustom: "自定义自建 iroh-relay 中继",
+    irohRelayDisabled: "仅直连（禁用中继服务器）",
+    irohCustomRelayUrlLabel: "自定义 iroh-relay URL",
+    irohCustomRelayUrlPlaceholder: "例如 https://relay.example.com",
+    irohAddressLabel: "本机 Iroh 内网穿透地址",
+    irohHomeRelayLabel: "当前中继",
+    irohOnlineBadge: "Iroh 就绪",
+    irohOfflineBadge: "Iroh 未启动",
+    copyIrohUrlBtn: "复制 iroh:// 地址",
+    transportIrohDirect: "Iroh 直连",
+    transportIrohRelay: "Iroh 中继",
+    transportWs: "WS",
     saveConfigBtn: "保存本机配置",
     savingConfigBtn: "保存中...",
     configSavedToast: "跨机互联配置已保存。",
@@ -2963,7 +3011,7 @@ const ZH_MESSAGES: Messages = {
     pairingDisabledBadge: "未开放配对",
     pairPromptPrefixLabel: "远端节点前缀（可选，如 win）",
     pairStartedToast: "配对请求已发送，请核对验证码：{code}",
-    manualPairUrlPlaceholder: "或直接输入对方局域网 URL（如 http://192.168.1.50:47200）",
+    manualPairUrlPlaceholder: "输入对方局域网/隧道 URL 或 iroh://<EndpointId> 发起跨公网配对",
     manualPairBtn: "发起配对请求",
     incomingPairTitle: "待您审批的入站配对请求 ({count})",
     outgoingPairTitle: "已发起的配对状态",
@@ -2986,9 +3034,9 @@ const ZH_MESSAGES: Messages = {
     hubPrefixLabel: "前缀",
     hubModePaired: "配对互联",
     hubModeManual: "手动直连",
-    hubUrlLabel: "主连接 URL（支持 http:// 与 https://）",
-    hubFallbackUrlsLabel: "备用 URL（支持局域网与隧道地址混填，换行或逗号分隔）",
-    hubFallbackUrlsPlaceholder: "http://192.168.1.88:47200",
+    hubUrlLabel: "主连接 URL（支持 http://、https:// 与 iroh://）",
+    hubFallbackUrlsLabel: "备用 URL（支持局域网、隧道与 iroh:// 混填，换行或逗号分隔）",
+    hubFallbackUrlsPlaceholder: "iroh://<EndpointId>\nhttp://192.168.1.88:47200",
     hubTokenLabel: "对端 Flock 联邦 Token (flk_fed_...)",
     hubTokenKeepPlaceholder: "留空则保持原有凭证不变",
     hubAutoSyncLabel: "自动同步远端可用 AI 端到本地节点名录（如 prefix:claude）",

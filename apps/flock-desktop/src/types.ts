@@ -983,6 +983,7 @@ export interface AddAssetSourceRequest {
 }
 
 export type FederationListenMode = "loopback_only" | "lan_all_interfaces";
+export type IrohRelayMode = "default" | "custom" | "disabled";
 
 export interface FederationInboundTokenSummary {
   id: string;
@@ -1004,6 +1005,9 @@ export interface FederationConfigView {
   allowed_hosts: string[];
   allow_any_tunnel_host: boolean;
   allow_remote_verify_cmd: boolean;
+  iroh_enabled?: boolean;
+  iroh_relay_mode?: IrohRelayMode;
+  iroh_custom_relay_url?: string | null;
   inbound_tokens: FederationInboundTokenSummary[];
 }
 
@@ -1017,6 +1021,9 @@ export interface UpdateFederationConfigRequest {
   allowed_hosts?: string[];
   allow_any_tunnel_host?: boolean;
   allow_remote_verify_cmd?: boolean;
+  iroh_enabled?: boolean;
+  iroh_relay_mode?: IrohRelayMode;
+  iroh_custom_relay_url?: string | null;
 }
 
 export interface CreateFederationTokenRequest {
@@ -1060,6 +1067,7 @@ export interface RemoteHubSummary {
   exposed_remote_peers?: string[] | null;
   online: boolean;
   connected_url?: string | null;
+  transport_kind?: string | null;
   latency_ms?: number | null;
   remote_peers: RemotePeerDescriptor[];
   last_seen_at?: number | null;
@@ -1146,6 +1154,11 @@ export interface FederationStatusResponse {
   discovered_lan_nodes: DiscoveredLanNode[];
   pending_pair_requests: FederationPairRequest[];
   bind_error?: string | null;
+  iroh_endpoint_id?: string | null;
+  iroh_url?: string | null;
+  iroh_home_relay?: string | null;
+  iroh_online?: boolean;
+  iroh_error?: string | null;
 }
 
 export interface FederationNodeInfo {
@@ -1157,12 +1170,16 @@ export interface FederationNodeInfo {
   allow_lan_pairing: boolean;
   external_url?: string | null;
   lan_urls: string[];
+  iroh_endpoint_id?: string | null;
+  iroh_url?: string | null;
+  iroh_home_relay?: string | null;
   peer_count: number;
 }
 
 export interface FederationTestResult {
   ok: boolean;
   connected_url?: string | null;
+  transport_kind?: string | null;
   latency_ms?: number | null;
   node_info?: FederationNodeInfo | null;
   remote_peers: RemotePeerDescriptor[];

@@ -23,6 +23,7 @@ import type {
   CreateFederationTokenResponse,
   FederationListenMode,
   FederationStatusResponse,
+  IrohRelayMode,
   PairRequestsResponse,
   RemoteHubSummary,
 } from "../types";
@@ -78,6 +79,9 @@ export const FederationView: React.FC<FederationViewProps> = ({
   const [allowedHosts, setAllowedHosts] = useState("");
   const [allowAnyTunnelHost, setAllowAnyTunnelHost] = useState(false);
   const [allowRemoteVerifyCmd, setAllowRemoteVerifyCmd] = useState(false);
+  const [irohEnabled, setIrohEnabled] = useState(true);
+  const [irohRelayMode, setIrohRelayMode] = useState<IrohRelayMode>("default");
+  const [irohCustomRelayUrl, setIrohCustomRelayUrl] = useState("");
   const [savingConfig, setSavingConfig] = useState(false);
 
   // Inbound tokens state
@@ -130,6 +134,9 @@ export const FederationView: React.FC<FederationViewProps> = ({
     setAllowedHosts(cfg.allowed_hosts.join(", "));
     setAllowAnyTunnelHost(cfg.allow_any_tunnel_host);
     setAllowRemoteVerifyCmd(cfg.allow_remote_verify_cmd);
+    setIrohEnabled(cfg.iroh_enabled ?? true);
+    setIrohRelayMode(cfg.iroh_relay_mode ?? "default");
+    setIrohCustomRelayUrl(cfg.iroh_custom_relay_url ?? "");
   }, [status]);
 
   const refreshPairRequests = async () => {
@@ -164,6 +171,7 @@ export const FederationView: React.FC<FederationViewProps> = ({
         .map((s) => s.trim())
         .filter((s) => s.length > 0);
       const trimmedExt = externalUrl.trim();
+      const trimmedIrohRelay = irohCustomRelayUrl.trim();
       await api.updateFederationConfig({
         display_name: displayName.trim() || undefined,
         enabled,
@@ -174,6 +182,9 @@ export const FederationView: React.FC<FederationViewProps> = ({
         allowed_hosts: parsedHosts,
         allow_any_tunnel_host: allowAnyTunnelHost,
         allow_remote_verify_cmd: allowRemoteVerifyCmd,
+        iroh_enabled: irohEnabled,
+        iroh_relay_mode: irohRelayMode,
+        iroh_custom_relay_url: trimmedIrohRelay.length > 0 ? trimmedIrohRelay : null,
       });
       await onRefresh();
       toast.success(t.federation.configSavedToast);
@@ -393,6 +404,7 @@ export const FederationView: React.FC<FederationViewProps> = ({
     Boolean(cfg?.enabled && cfg.listen_mode === "lan_all_interfaces" && bindIsLoopback);
   const suggestedConnectUrl =
     cfg?.external_url ||
+    (status?.iroh_online && status.iroh_url ? status.iroh_url : null) ||
     status?.lan_urls[0] ||
     (status?.bind_addr &&
     !status.bind_addr.startsWith("0.0.0.0:") &&
@@ -532,7 +544,72 @@ export const FederationView: React.FC<FederationViewProps> = ({
             </label>
             <UiSwitch id="fed-remote-verify" checked={allowRemoteVerifyCmd} onCheckedChange={setAllowRemoteVerifyCmd} />
           </div>
+
+          <div className="toggle-row">
+            <label htmlFor="fed-iroh-enabled" style={{ flex: 1, cursor: "pointer" }}>
+              <div style={{ fontWeight: 600 }}>{t.federation.irohEnabledLabel}</div>
+              <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                {t.federation.irohEnabledDesc}
+              </div>
+            </label>
+            <UiSwitch id="fed-iroh-enabled" checked={irohEnabled} onCheckedChange={setIrohEnabled} />
+          </div>
         </div>
+
+        {/* Built-in Iroh P2P Address & Relay Status */}
+        {(status?.iroh_url || status?.iroh_error) && (
+          <div
+            style={{
+              padding: "10px 12px",
+              borderRadius: 8,
+              border: `1px solid ${status.iroh_error ? "var(--red)" : "var(--border-subtle)"}`,
+              background: "var(--bg-subtle)",
+              display: "flex",
+              flexDirection: "column",
+              gap: 6,
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <span style={{ fontWeight: 600, fontSize: "var(--text-xs)" }}>
+                  {t.federation.irohAddressLabel}
+                </span>
+                <span className={`pill ${status.iroh_online ? "green" : "slate"}`}>
+                  {status.iroh_online ? t.federation.irohOnlineBadge : t.federation.irohOfflineBadge}
+                </span>
+                {status.iroh_home_relay && (
+                  <span className="pill slate mono">
+                    {t.federation.irohHomeRelayLabel}: {status.iroh_home_relay}
+                  </span>
+                )}
+              </div>
+              {status.iroh_url && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={async () => {
+                    if (status.iroh_url && (await copyText(status.iroh_url))) {
+                      toast.success(t.federation.copiedToast);
+                    }
+                  }}
+                >
+                  <Copy size={12} />
+                  {t.federation.copyIrohUrlBtn}
+                </button>
+              )}
+            </div>
+            {status.iroh_url && (
+              <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", wordBreak: "break-all" }}>
+                {status.iroh_url}
+              </div>
+            )}
+            {status.iroh_error && (
+              <div style={{ fontSize: "var(--text-xs)", color: "var(--red)" }}>
+                {status.iroh_error}
+              </div>
+            )}
+          </div>
+        )}
 
         <div className="form-grid">
           <label className="field">
@@ -581,6 +658,32 @@ export const FederationView: React.FC<FederationViewProps> = ({
               onChange={(e) => setAllowedHosts(e.target.value)}
             />
           </label>
+
+          <div className="field">
+            <span className="field-label">{t.federation.irohRelayModeLabel}</span>
+            <SelectDropdown
+              value={irohRelayMode}
+              options={[
+                { value: "default", label: t.federation.irohRelayDefault },
+                { value: "custom", label: t.federation.irohRelayCustom },
+                { value: "disabled", label: t.federation.irohRelayDisabled },
+              ]}
+              onChange={(v) => setIrohRelayMode(v as IrohRelayMode)}
+              ariaLabel={t.federation.irohRelayModeLabel}
+            />
+          </div>
+
+          {irohRelayMode === "custom" && (
+            <label className="field">
+              <span className="field-label">{t.federation.irohCustomRelayUrlLabel}</span>
+              <input
+                className="input mono"
+                placeholder={t.federation.irohCustomRelayUrlPlaceholder}
+                value={irohCustomRelayUrl}
+                onChange={(e) => setIrohCustomRelayUrl(e.target.value)}
+              />
+            </label>
+          )}
         </div>
 
         {/* Inbound Share Tokens */}
@@ -970,6 +1073,23 @@ export const FederationView: React.FC<FederationViewProps> = ({
                           ? t.federation.hubOnline
                           : t.federation.hubOffline}
                     </span>
+                    {hub.online && hub.transport_kind && (
+                      <span
+                        className={`pill ${
+                          hub.transport_kind === "iroh_direct"
+                            ? "green"
+                            : hub.transport_kind === "iroh_relay"
+                              ? "amber"
+                              : "blue"
+                        }`}
+                      >
+                        {hub.transport_kind === "iroh_direct"
+                          ? t.federation.transportIrohDirect
+                          : hub.transport_kind === "iroh_relay"
+                            ? t.federation.transportIrohRelay
+                            : t.federation.transportWs}
+                      </span>
+                    )}
                     {hub.online && hub.latency_ms != null && (
                       <span className="pill slate mono">
                         {fmt(t.federation.hubLatency, { ms: hub.latency_ms })}
@@ -1080,7 +1200,7 @@ export const FederationView: React.FC<FederationViewProps> = ({
                     required
                     value={hubUrl}
                     onChange={(e) => setHubUrl(e.target.value)}
-                    placeholder="https://win-flock.trycloudflare.com"
+                    placeholder="iroh://<EndpointId> or https://win-flock.trycloudflare.com"
                   />
                 </label>
                 <label className="field">
