@@ -5475,6 +5475,68 @@ pub async fn handle_federation_push_event(
             if room.archived {
                 return Ok(());
             }
+            // Ownership guard: a pushed PeerReply may only target a room that is already
+            // linked to the authenticated source hub/node. Otherwise a paired hub could
+            // inject messages into (and attach a link to) an arbitrary local room.
+            let existing_links = state
+                .store
+                .find_room_links_by_local(&origin_room_id)
+                .unwrap_or_default();
+            let source_hub_rec = source_hub_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|sid| state.store.get_remote_hub(sid).ok().flatten());
+            let source_owns_room = existing_links.iter().any(|link| {
+                let node_ok = source_node_id
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_some_and(|nid| {
+                        link_matches_caller(
+                            &state.store,
+                            link,
+                            FederationCallerContext {
+                                token_id: None,
+                                verified_node_id: Some(nid),
+                            },
+                        )
+                    });
+                let hub_ok = source_hub_id
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_some_and(|sid| link.remote_hub_id == sid)
+                    || source_hub_rec.as_ref().is_some_and(|h| {
+                        h.remote_node_id.is_some()
+                            && link.verified_node_id == h.remote_node_id
+                    });
+                // Legacy token-only callers (no node binding, no outbound hub id) cannot be
+                // attributed to a hub; they may only answer rooms created by *our own*
+                // outbound dispatch to a registered hub (never inbound-token-owned rooms).
+                let legacy_ok = source_node_id.map(str::trim).is_none_or(str::is_empty)
+                    && source_hub_id.map(str::trim).is_none_or(str::is_empty)
+                    && link.origin_token_id.is_none()
+                    && state
+                        .store
+                        .get_remote_hub(&link.remote_hub_id)
+                        .ok()
+                        .flatten()
+                        .is_some();
+                node_ok || hub_ok || legacy_ok
+            });
+            // A hub *we dialed* (outbound socket => trusted `source_hub_id`) may still deliver a
+            // reply into a room that has no federation link yet, but such a reply never
+            // creates a link (no read access is granted). Rooms linked to anyone else are
+            // never writable by a non-matching source.
+            let outbound_unlinked_ok =
+                !source_owns_room && existing_links.is_empty() && source_hub_rec.is_some();
+            if !source_owns_room && !outbound_unlinked_ok {
+                tracing::warn!(
+                    room_id = %origin_room_id,
+                    source_hub_id = ?source_hub_id,
+                    source_node_id = ?source_node_id,
+                    "dropping federation PeerReply for room not linked to source hub/node"
+                );
+                return Ok(());
+            }
             let dedupe_key = message
                 .as_ref()
                 .map(|m| m.id.as_str())
@@ -5545,7 +5607,7 @@ pub async fn handle_federation_push_event(
                 }
             }
 
-            if let Some(hub) = hub_opt {
+            if source_owns_room && let Some(hub) = hub_opt {
                 let _ = state.store.upsert_federation_room_link(&FederationRoomLink {
                     local_room_id: origin_room_id,
                     remote_hub_id: hub.id,
@@ -5871,7 +5933,8 @@ pub(crate) async fn process_federation_frame(
                         Ok(event) => handle_federation_push_event(
                             &st,
                             outbound_hub_id_owned.as_deref(),
-                            caller_nid.as_deref(),
+                            // Never the `Hello`-claimed id: only the credential-verified one.
+                            conn_clone.verified_node_id.as_deref(),
                             event,
                         )
                         .await
@@ -5965,7 +6028,7 @@ pub(crate) async fn process_federation_frame(
         }
         FederationFrame::Event { event } => {
             let st = Arc::clone(state);
-            let caller_nid = conn.remote_node_id.read().await.clone();
+            let caller_nid = conn.verified_node_id.clone();
             let hub_id_owned = outbound_hub_id.map(str::to_string);
             tokio::spawn(async move {
                 if let Err(e) = handle_federation_push_event(

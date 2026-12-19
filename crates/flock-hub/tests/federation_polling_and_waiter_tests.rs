@@ -4,7 +4,7 @@
 
 use flock_core::{
     now_unix_ms, ChatMessage, DeliveryStatus, DispatchPreference, FederationFrame,
-    FederationGoalDispatchRequest, FederationListenMode, FederationRoomLink, HarnessKind,
+    FederationGoalDispatchRequest, FederationListenMode, FederationPushEvent, FederationRoomLink, HarnessKind,
     PeerEndpoint, PeerPermissions, PeerProfile, RunState, SendMessageRequest, SessionRef,
     SessionStrategy, TargetRoute,
 };
@@ -580,7 +580,7 @@ async fn hello_frame_node_id_spoofing_cannot_read_or_hijack_victim_room() {
         .await
         .unwrap();
     assert_eq!(v["messages"].as_array().unwrap().len(), 1);
-    assert_eq!(v["messages"][0]["content"].as_str().unwrap().contains("secret"), true);
+    assert!(v["messages"][0]["content"].as_str().unwrap().contains("secret"));
 
     // The legitimately verified node (no Hello needed) still reuses its room over WS.
     let (ok, res, _) = ws_rpc(
@@ -593,6 +593,74 @@ async fn hello_frame_node_id_spoofing_cannot_read_or_hijack_victim_room() {
     .await;
     assert!(ok);
     assert_eq!(res.unwrap()["remote_room_id"].as_str().unwrap(), victim_room);
+}
+
+#[tokio::test]
+async fn forged_peer_reply_cannot_inject_into_or_link_unowned_rooms() {
+    let node = start_node("peer-reply").await;
+    let (_v_id, tok_victim) = mint_token(&node, "victim", Some("node-victim")).await;
+    let (_a_id, tok_attacker) = mint_token(&node, "attacker", Some("node-attacker")).await;
+
+    let victim_room = dispatch_ok(&node, &tok_victim, "node-victim", "victim-origin", "secret").await;
+    let private_room = node
+        .state
+        .store
+        .ensure_room(None, Some("private local"))
+        .unwrap()
+        .id;
+    let victim_msgs_before = node.state.store.list_room_messages(&victim_room, 50).unwrap().len();
+
+    let push = |token: String, room: String, content: &'static str| {
+        let http = node.http.clone();
+        let url = format!("{}/api/v1/federation/push", node.base_url);
+        async move {
+            http.post(url)
+                .bearer_auth(token)
+                .json(&serde_json::to_value(FederationPushEvent::PeerReply {
+                    origin_room_id: room,
+                    remote_room_id: "attacker-room".into(),
+                    remote_peer_id: "evil".into(),
+                    content: content.into(),
+                    from_session: None,
+                    reply_to: None,
+                    message: None,
+                })
+                .unwrap())
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+
+    for room in [&private_room, &victim_room] {
+        let _ = push(tok_attacker.clone(), room.clone(), "forged").await;
+    }
+
+    // Nothing was inserted anywhere and no link was attached for the attacker.
+    assert!(node.state.store.list_room_messages(&private_room, 50).unwrap().is_empty());
+    assert!(node.state.store.find_room_links_by_local(&private_room).unwrap().is_empty());
+    let victim_msgs = node.state.store.list_room_messages(&victim_room, 50).unwrap();
+    assert_eq!(victim_msgs.len(), victim_msgs_before);
+    assert!(!victim_msgs.iter().any(|m| m.content == "forged"));
+    let victim_links = node.state.store.find_room_links_by_local(&victim_room).unwrap();
+    assert!(victim_links
+        .iter()
+        .all(|l| l.verified_node_id.as_deref() == Some("node-victim")));
+
+    // Attacker polling stays closed for both rooms.
+    assert_denied(poll(&node, &tok_attacker, &private_room, "").await).await;
+    assert_denied(poll(&node, &tok_attacker, &victim_room, "").await).await;
+
+    // The legitimate owner can still push a PeerReply into its own linked room.
+    let ok = push(tok_victim.clone(), victim_room.clone(), "legit-reply").await;
+    assert_eq!(ok.status().as_u16(), 200);
+    assert!(node
+        .state
+        .store
+        .list_room_messages(&victim_room, 50)
+        .unwrap()
+        .iter()
+        .any(|m| m.content == "legit-reply"));
 }
 
 #[tokio::test]

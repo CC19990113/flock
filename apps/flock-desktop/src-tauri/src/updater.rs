@@ -385,7 +385,7 @@ async fn trigger_iroh_module_update_if_available(
 ) -> (bool, Option<String>) {
     let status_url = format!("{base_url}/api/v1/federation/status?check_update=1");
     let status = match crate::with_auth(client.get(&status_url))
-        .timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(8))
         .send()
         .await
     {
