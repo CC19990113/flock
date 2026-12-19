@@ -5,9 +5,9 @@ use crate::federation_transport::{
 };
 use crate::state::HubState;
 use flock_core::{
-    format_iroh_url, is_iroh_url, normalize_federation_url, FederationConfig, FederationFrame,
-    FlockError, IrohModuleActionResponse, IrohPairEnvelope, IrohPairResponse, IrohRelayMode,
-    PairRequestAck, PairRequestPayload, PairStatusPollResponse, Result, WsUiEvent,
+    format_iroh_url, is_iroh_url, is_semver_newer, normalize_federation_url, FederationConfig,
+    FederationFrame, FlockError, IrohModuleActionResponse, IrohPairEnvelope, IrohPairResponse,
+    IrohRelayMode, PairRequestAck, PairRequestPayload, PairStatusPollResponse, Result, WsUiEvent,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -15,9 +15,9 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, ChildStdin, Command};
@@ -36,10 +36,23 @@ const SIDECAR_START_TIMEOUT: Duration = Duration::from_secs(10);
 const IROH_CONNECT_TIMEOUT: Duration = Duration::from_secs(14);
 const IROH_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(6);
 const IROH_PAIR_TIMEOUT: Duration = Duration::from_secs(12);
+/// How long a resolved "latest release" answer is trusted before a background re-check.
+const LATEST_RELEASE_TTL: Duration = Duration::from_secs(30 * 60);
+/// Retry delay after a failed release check (so offline machines do not hammer GitHub).
+const LATEST_RELEASE_RETRY_AFTER: Duration = Duration::from_secs(2 * 60);
+/// Per-request timeout for the release-detection `HEAD` probes.
+const RELEASE_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
+const SWAP_MAX_ATTEMPTS: u32 = 5;
+
+/// `(binary path, mtime, length, probed version)` so that an in-place binary replacement at the
+/// same path invalidates the cached `--version` probe immediately.
+type CachedBinaryVersion = (PathBuf, Option<SystemTime>, Option<u64>, Option<String>);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct IrohEndpointFingerprint {
     binary_path: PathBuf,
+    /// Version reported by the module binary, so an in-place upgrade restarts the sidecar.
+    binary_version: Option<String>,
     relay_mode: IrohRelayMode,
     custom_relay_url: Option<String>,
 }
@@ -57,6 +70,8 @@ pub struct IrohStatusSnapshot {
     pub module_downloading: bool,
     pub module_download_progress: Option<u8>,
     pub module_download_error: Option<String>,
+    pub iroh_module_update_available: bool,
+    pub iroh_module_latest_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -144,7 +159,9 @@ pub struct IrohGateway {
     reconcile_lock: TokioMutex<()>,
     last_error: RwLock<Option<String>>,
     download_state: RwLock<DownloadState>,
-    cached_version: RwLock<Option<(PathBuf, Option<String>)>>,
+    cached_version: RwLock<Option<CachedBinaryVersion>>,
+    cached_latest_release: RwLock<Option<(Instant, Option<String>)>>,
+    release_check_in_flight: AtomicBool,
     active_links: RwLock<HashMap<String, (Arc<FederationLinkConn>, Option<String>)>>,
     reconcile_notify: Arc<Notify>,
 }
@@ -164,6 +181,8 @@ impl IrohGateway {
             last_error: RwLock::new(None),
             download_state: RwLock::new(DownloadState::default()),
             cached_version: RwLock::new(None),
+            cached_latest_release: RwLock::new(None),
+            release_check_in_flight: AtomicBool::new(false),
             active_links: RwLock::new(HashMap::new()),
             reconcile_notify: Arc::new(Notify::new()),
         }
@@ -216,10 +235,16 @@ impl IrohGateway {
     }
 
     async fn probe_binary_version(&self, path: &Path) -> Option<String> {
+        let (mtime, len) = match tokio::fs::metadata(path).await {
+            Ok(m) => (m.modified().ok(), Some(m.len())),
+            Err(_) => (None, None),
+        };
         {
             let guard = self.cached_version.read().await;
-            if let Some((cached_path, cached_ver)) = guard.as_ref()
+            if let Some((cached_path, cached_mtime, cached_len, cached_ver)) = guard.as_ref()
                 && cached_path == path
+                && *cached_mtime == mtime
+                && *cached_len == len
             {
                 return cached_ver.clone();
             }
@@ -254,7 +279,7 @@ impl IrohGateway {
         .await
         .ok()
         .flatten();
-        *self.cached_version.write().await = Some((path.to_path_buf(), ver.clone()));
+        *self.cached_version.write().await = Some((path.to_path_buf(), mtime, len, ver.clone()));
         ver
     }
 
@@ -285,6 +310,18 @@ impl IrohGateway {
             None => None,
         };
         let module_path = bin_path.map(|p| p.to_string_lossy().to_string());
+        // Strictly local: only reads the cache populated by `maybe_refresh_latest_release`.
+        let latest_version = self
+            .cached_latest_release
+            .read()
+            .await
+            .as_ref()
+            .and_then(|(_, v)| v.clone());
+        let update_available = module_installed
+            && match (latest_version.as_deref(), module_version.as_deref()) {
+                (Some(latest), Some(installed)) => is_semver_newer(latest, installed),
+                _ => false,
+            };
 
         let hint_relay = if cfg.iroh_relay_mode == IrohRelayMode::Custom {
             cfg.iroh_custom_relay_url.as_deref()
@@ -307,6 +344,8 @@ impl IrohGateway {
                 module_downloading: dl.downloading,
                 module_download_progress: dl.progress,
                 module_download_error: dl.error,
+                iroh_module_update_available: update_available,
+                iroh_module_latest_version: latest_version,
             };
         }
 
@@ -322,6 +361,8 @@ impl IrohGateway {
             module_downloading: dl.downloading,
             module_download_progress: dl.progress,
             module_download_error: dl.error,
+            iroh_module_update_available: update_available,
+            iroh_module_latest_version: latest_version,
         }
     }
 
@@ -413,6 +454,208 @@ impl IrohGateway {
         })
     }
 
+    /// Records the resolved latest release version, broadcasting a UI refresh when it changed.
+    async fn store_latest_release(
+        &self,
+        state: &Arc<HubState>,
+        latest: Option<String>,
+        stamp: Instant,
+    ) {
+        let changed = {
+            let mut guard = self.cached_latest_release.write().await;
+            let prev = guard.as_ref().and_then(|(_, v)| v.clone());
+            let changed = prev != latest;
+            *guard = Some((stamp, latest));
+            changed
+        };
+        if changed {
+            state.broadcast_ui(WsUiEvent::FederationUpdated);
+        }
+    }
+
+    /// Refreshes the cached latest published Iroh module version (never blocks `status_snapshot`).
+    ///
+    /// Uses only `github.com` redirect `HEAD` probes (no `api.github.com`, so no 60 req/hr limit).
+    /// Honours `FLOCK_IROH_DISABLE_UPDATE_CHECK` and `FLOCK_IROH_LATEST_VERSION` (offline override).
+    pub async fn maybe_refresh_latest_release(&self, state: &Arc<HubState>, force: bool) {
+        if env_flag("FLOCK_IROH_DISABLE_UPDATE_CHECK") {
+            return;
+        }
+        if let Ok(v) = std::env::var("FLOCK_IROH_LATEST_VERSION") {
+            let v = normalize_version_tag(&v);
+            if !v.is_empty() {
+                self.store_latest_release(state, Some(v), Instant::now())
+                    .await;
+                return;
+            }
+        }
+        if !force
+            && let Some((at, _)) = self.cached_latest_release.read().await.as_ref()
+            && at.elapsed() < LATEST_RELEASE_TTL
+        {
+            return;
+        }
+        if self
+            .release_check_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let _guard = InFlightGuard(&self.release_check_in_flight);
+
+        let Some(asset_name) = release_asset_name() else {
+            return;
+        };
+        let pkg_version = env!("CARGO_PKG_VERSION");
+        let latest_url = format!("https://github.com/{GITHUB_REPO}/releases/latest");
+        let (pkg_asset_url, _) = direct_tag_release_urls(&format!("v{pkg_version}"), asset_name);
+        let client = match release_probe_client() {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        let resolved =
+            resolve_latest_release_with_urls(&client, &latest_url, pkg_version, &pkg_asset_url)
+                .await;
+        match resolved {
+            Some(v) => {
+                self.store_latest_release(state, Some(v), Instant::now())
+                    .await
+            }
+            None => {
+                // Keep any previously known version; retry sooner than the full TTL.
+                let prev = self
+                    .cached_latest_release
+                    .read()
+                    .await
+                    .as_ref()
+                    .and_then(|(_, v)| v.clone());
+                let stamp = Instant::now()
+                    .checked_sub(LATEST_RELEASE_TTL - LATEST_RELEASE_RETRY_AFTER)
+                    .unwrap_or_else(Instant::now);
+                self.store_latest_release(state, prev, stamp).await;
+            }
+        }
+    }
+
+    /// Starts an asynchronous in-place upgrade of the managed `flock-iroh-gateway`.
+    ///
+    /// The running sidecar keeps serving while the new binary downloads and is SHA-256 verified;
+    /// only then is it stopped, the binary swapped atomically (with `.bak` rollback), and the
+    /// supervisor notified to restart it on the new version.
+    pub async fn start_update_module(
+        &self,
+        state: &Arc<HubState>,
+    ) -> Result<IrohModuleActionResponse> {
+        let managed = self.managed_binary_path();
+        if let Ok(over) = std::env::var("FLOCK_IROH_GATEWAY_BIN") {
+            let over = over.trim();
+            if !over.is_empty() {
+                let over_path = PathBuf::from(over);
+                let same = over_path == managed
+                    || matches!(
+                        (std::fs::canonicalize(&over_path), std::fs::canonicalize(&managed)),
+                        (Ok(a), Ok(b)) if a == b
+                    );
+                if !same {
+                    return Err(FlockError::InvalidRequest(
+                        "FLOCK_IROH_GATEWAY_BIN overrides the managed Iroh gateway binary; unset it before running in-place update".to_string(),
+                    ));
+                }
+            }
+        }
+
+        if !managed.is_file() {
+            if let Some(other) = self.resolve_binary_path() {
+                return Err(FlockError::InvalidRequest(format!(
+                    "Iroh gateway at {} is not the managed copy; it cannot be updated in place",
+                    other.display()
+                )));
+            }
+            // Nothing installed yet: an update degenerates into a fresh install.
+            return self.start_install_module(state).await;
+        }
+
+        {
+            let mut dl = self.download_state.write().await;
+            if dl.downloading {
+                return Err(FlockError::InvalidRequest(
+                    "Iroh gateway module download is already in progress".to_string(),
+                ));
+            }
+            dl.downloading = true;
+            dl.progress = Some(0);
+            dl.error = None;
+        }
+        state.broadcast_ui(WsUiEvent::FederationUpdated);
+
+        let current_version = self.probe_binary_version(&managed).await;
+        let preferred_tag = self
+            .cached_latest_release
+            .read()
+            .await
+            .as_ref()
+            .and_then(|(_, v)| v.clone());
+
+        let st = Arc::clone(state);
+        tokio::spawn(async move {
+            let gw = &st.federation.iroh;
+            let res = gw
+                .download_and_swap_inner(&st, preferred_tag.as_deref())
+                .await;
+            match res {
+                Ok(path) => {
+                    tracing::info!(
+                        path = %path.display(),
+                        "updated optional flock-iroh-gateway module"
+                    );
+                    {
+                        let mut dl = gw.download_state.write().await;
+                        dl.downloading = false;
+                        dl.progress = Some(100);
+                        dl.error = None;
+                    }
+                    *gw.last_error.write().await = None;
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    tracing::warn!("flock-iroh-gateway update failed: {msg}");
+                    let mut dl = gw.download_state.write().await;
+                    dl.downloading = false;
+                    dl.progress = None;
+                    dl.error = Some(msg);
+                }
+            }
+            st.federation.notify_supervisor();
+            st.broadcast_ui(WsUiEvent::FederationUpdated);
+        });
+
+        Ok(IrohModuleActionResponse {
+            installed: true,
+            downloading: true,
+            path: Some(managed.to_string_lossy().to_string()),
+            version: current_version,
+            message: "Started updating Iroh gateway module".to_string(),
+        })
+    }
+
+    async fn download_and_swap_inner(
+        &self,
+        state: &Arc<HubState>,
+        preferred_tag: Option<&str>,
+    ) -> Result<PathBuf> {
+        let (target, part) = self.download_verified_part(state, preferred_tag).await?;
+        let _guard = self.reconcile_lock.lock().await;
+        self.shutdown_locked(state).await;
+        let swapped = swap_binary_atomically(&target, &part).await;
+        *self.cached_version.write().await = None;
+        if let Err(e) = swapped {
+            let _ = std::fs::remove_file(&part);
+            return Err(e);
+        }
+        Ok(target)
+    }
+
     /// Stops any running sidecar and deletes the managed `$FLOCK_HOME/bin/flock-iroh-gateway[.exe]`.
     pub async fn uninstall_module(&self, state: &Arc<HubState>) -> Result<IrohModuleActionResponse> {
         {
@@ -455,6 +698,27 @@ impl IrohGateway {
     }
 
     async fn download_and_install_inner(&self, state: &Arc<HubState>) -> Result<PathBuf> {
+        let (target_path, tmp_path) = self.download_verified_part(state, None).await?;
+        if target_path.exists() {
+            let _ = std::fs::remove_file(&target_path);
+        }
+        std::fs::rename(&tmp_path, &target_path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            FlockError::Internal(format!(
+                "finalize Iroh module at {} failed: {e}",
+                target_path.display()
+            ))
+        })?;
+        Ok(target_path)
+    }
+
+    /// Downloads the platform gateway asset into `<managed>.part`, verifying `SHA256SUMS.txt`
+    /// when published. Returns `(managed_target, verified_part)` without touching the target.
+    async fn download_verified_part(
+        &self,
+        state: &Arc<HubState>,
+        preferred_tag: Option<&str>,
+    ) -> Result<(PathBuf, PathBuf)> {
         let asset_name = release_asset_name().ok_or_else(|| {
             FlockError::InvalidRequest(format!(
                 "unsupported platform {}/{} for prebuilt flock-iroh-gateway",
@@ -479,7 +743,7 @@ impl IrohGateway {
                 .map_err(|e| FlockError::Internal(format!("download request failed: {e}")))?;
             (r, url, None)
         } else {
-            open_github_release_download(&state.http_client, asset_name, &ua).await?
+            open_github_release_download(&state.http_client, asset_name, &ua, preferred_tag).await?
         };
 
         if !resp.status().is_success() {
@@ -572,18 +836,7 @@ impl IrohGateway {
             let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755));
         }
 
-        if target_path.exists() {
-            let _ = std::fs::remove_file(&target_path);
-        }
-        std::fs::rename(&tmp_path, &target_path).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp_path);
-            FlockError::Internal(format!(
-                "finalize Iroh module at {} failed: {e}",
-                target_path.display()
-            ))
-        })?;
-
-        Ok(target_path)
+        Ok((target_path, tmp_path))
     }
 
     /// Reconciles the sidecar process with current federation config, remote hubs, and installation.
@@ -613,8 +866,10 @@ impl IrohGateway {
             return;
         };
 
+        let binary_version = self.probe_binary_version(&binary_path).await;
         let desired_fp = IrohEndpointFingerprint {
             binary_path,
+            binary_version,
             relay_mode: cfg.iroh_relay_mode,
             custom_relay_url: cfg.iroh_custom_relay_url.clone(),
         };
@@ -689,8 +944,10 @@ impl IrohGateway {
             ));
         };
         let cfg = state.federation.config_snapshot().await;
+        let binary_version = self.probe_binary_version(&binary_path).await;
         let fp = IrohEndpointFingerprint {
             binary_path,
+            binary_version,
             relay_mode: cfg.iroh_relay_mode,
             custom_relay_url: cfg.iroh_custom_relay_url.clone(),
         };
@@ -1429,6 +1686,156 @@ pub fn release_asset_name() -> Option<&'static str> {
     }
 }
 
+fn env_flag(name: &str) -> bool {
+    std::env::var(name)
+        .map(|v| {
+            let v = v.trim();
+            v == "1" || v.eq_ignore_ascii_case("true")
+        })
+        .unwrap_or(false)
+}
+
+fn normalize_version_tag(raw: &str) -> String {
+    raw.trim().trim_start_matches(['v', 'V']).to_string()
+}
+
+/// Clears an `AtomicBool` in-flight flag on drop (including early returns and panics).
+struct InFlightGuard<'a>(&'a AtomicBool);
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+fn release_probe_client() -> std::result::Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(RELEASE_CHECK_TIMEOUT)
+        .build()
+}
+
+/// Extracts the version from a `Location: .../releases/tag/vX.Y.Z` redirect target.
+fn version_from_release_location(location: &str) -> Option<String> {
+    let tag = location.split("/releases/tag/").nth(1)?;
+    let tag = tag.split(['?', '#']).next()?.trim_end_matches('/');
+    let v = normalize_version_tag(tag);
+    if v.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        Some(v)
+    } else {
+        None
+    }
+}
+
+/// Resolves the latest published release version via redirect-only `HEAD` probes.
+///
+/// 1. `HEAD latest_url` (no redirect follow) -> `Location: .../tag/vX.Y.Z`.
+/// 2. Anti-loop guard for unreleased dev builds: only when `pkg_version` is newer than that tag,
+///    `HEAD pkg_asset_url`; promote to `pkg_version` solely on `200`/`302`, so a build whose
+///    release assets are not published never advertises (and loops on) its own version.
+async fn resolve_latest_release_with_urls(
+    client: &reqwest::Client,
+    latest_url: &str,
+    pkg_version: &str,
+    pkg_asset_url: &str,
+) -> Option<String> {
+    let ua = format!("flock/{pkg_version}");
+    let resp = client
+        .head(latest_url)
+        .header("User-Agent", &ua)
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_redirection() {
+        return None;
+    }
+    let location = resp
+        .headers()
+        .get(reqwest::header::LOCATION)?
+        .to_str()
+        .ok()?;
+    let github_latest = version_from_release_location(location)?;
+
+    if is_semver_newer(pkg_version, &github_latest)
+        && let Ok(asset_resp) = client
+            .head(pkg_asset_url)
+            .header("User-Agent", &ua)
+            .send()
+            .await
+        && matches!(asset_resp.status().as_u16(), 200 | 302)
+    {
+        return Some(pkg_version.to_string());
+    }
+    Some(github_latest)
+}
+
+fn backup_path(target: &Path) -> PathBuf {
+    let mut name = target.as_os_str().to_os_string();
+    name.push(".bak");
+    PathBuf::from(name)
+}
+
+fn swap_binary_once<F>(target: &Path, part: &Path, rename_part: F) -> std::io::Result<()>
+where
+    F: Fn(&Path, &Path) -> std::io::Result<()>,
+{
+    let bak = backup_path(target);
+    let had_target = target.exists();
+    if had_target {
+        let _ = std::fs::remove_file(&bak);
+        std::fs::rename(target, &bak)?;
+    }
+    match rename_part(part, target) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&bak);
+            Ok(())
+        }
+        Err(e) => {
+            if had_target && let Err(restore_err) = std::fs::rename(&bak, target) {
+                tracing::error!(
+                    "failed to restore {} from backup after swap failure: {restore_err}",
+                    target.display()
+                );
+            }
+            Err(e)
+        }
+    }
+}
+
+async fn swap_binary_with<F>(target: &Path, part: &Path, rename_part: F) -> Result<()>
+where
+    F: Fn(&Path, &Path) -> std::io::Result<()>,
+{
+    if !part.is_file() {
+        return Err(FlockError::Internal(format!(
+            "verified Iroh module download {} is missing",
+            part.display()
+        )));
+    }
+    let mut last_err = None;
+    for attempt in 0..SWAP_MAX_ATTEMPTS {
+        match swap_binary_once(target, part, &rename_part) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                // Windows may briefly hold the old `.exe` handle after the process exits.
+                tokio::time::sleep(Duration::from_millis(100 * u64::from(attempt + 1))).await;
+            }
+        }
+    }
+    Err(FlockError::Internal(format!(
+        "swap Iroh module at {} failed after {SWAP_MAX_ATTEMPTS} attempts: {}",
+        target.display(),
+        last_err.map(|e| e.to_string()).unwrap_or_default()
+    )))
+}
+
+/// Atomically replaces `target` with `part`, keeping `target.bak` for rollback if the final
+/// rename fails. On success the backup is removed.
+async fn swap_binary_atomically(target: &Path, part: &Path) -> Result<()> {
+    swap_binary_with(target, part, |from, to| std::fs::rename(from, to)).await
+}
+
 fn direct_tag_release_urls(tag: &str, asset_name: &str) -> (String, String) {
     (
         format!("https://github.com/{GITHUB_REPO}/releases/download/{tag}/{asset_name}"),
@@ -1450,12 +1857,18 @@ async fn open_github_release_download(
     client: &reqwest::Client,
     asset_name: &str,
     ua: &str,
+    preferred_tag: Option<&str>,
 ) -> Result<(reqwest::Response, String, Option<String>)> {
     let exact_tag = format!("v{}", env!("CARGO_PKG_VERSION"));
-    let direct_candidates = [
-        direct_tag_release_urls(&exact_tag, asset_name),
-        direct_latest_release_urls(asset_name),
-    ];
+    let mut direct_candidates = Vec::with_capacity(3);
+    if let Some(tag) = preferred_tag.map(str::trim).filter(|t| !t.is_empty()) {
+        let tag = format!("v{}", tag.trim_start_matches(['v', 'V']));
+        if tag != exact_tag {
+            direct_candidates.push(direct_tag_release_urls(&tag, asset_name));
+        }
+    }
+    direct_candidates.push(direct_tag_release_urls(&exact_tag, asset_name));
+    direct_candidates.push(direct_latest_release_urls(asset_name));
 
     for (dl_url, sums_url) in direct_candidates {
         match client
@@ -1620,5 +2033,469 @@ mod tests {
             latest_sums,
             "https://github.com/CC19990113/flock/releases/latest/download/SHA256SUMS.txt"
         );
+    }
+
+    use flock_core::FederationConfig;
+    use flock_store::FlockStore;
+    use tokio::io::AsyncReadExt;
+
+    /// Serializes tests that mutate process-wide environment variables.
+    static ENV_LOCK: TokioMutex<()> = TokioMutex::const_new(());
+
+    fn set_env(k: &str, v: &str) {
+        // SAFETY: all env-mutating tests hold `ENV_LOCK`.
+        unsafe { std::env::set_var(k, v) };
+    }
+
+    fn clear_env(k: &str) {
+        // SAFETY: all env-mutating tests hold `ENV_LOCK`.
+        unsafe { std::env::remove_var(k) };
+    }
+
+    fn clear_iroh_env() {
+        for k in [
+            "FLOCK_IROH_DISABLE_UPDATE_CHECK",
+            "FLOCK_IROH_LATEST_VERSION",
+            "FLOCK_IROH_GATEWAY_BIN",
+            "FLOCK_IROH_DOWNLOAD_URL",
+        ] {
+            clear_env(k);
+        }
+    }
+
+    fn test_state() -> (tempfile::TempDir, Arc<HubState>) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FlockStore::open(dir.path()).unwrap();
+        (dir, HubState::new(store))
+    }
+
+    #[cfg(unix)]
+    fn write_fake_gateway(path: &Path, version: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let tmp = path.with_extension("tmpwrite");
+        std::fs::write(
+            &tmp,
+            format!("#!/bin/sh\necho \"flock-iroh-gateway {version}\"\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(&tmp, path).unwrap();
+    }
+
+    /// Minimal HTTP mock: `routes` maps request path -> (status, optional Location header).
+    async fn spawn_mock_http(
+        routes: Vec<(&'static str, u16, Option<String>)>,
+        body: Vec<u8>,
+    ) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let routes = routes.clone();
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 1024];
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&buf).to_string();
+                    let mut parts = head.lines().next().unwrap_or("").split_whitespace();
+                    let method = parts.next().unwrap_or("").to_string();
+                    let path = parts.next().unwrap_or("").to_string();
+                    let (status, loc) = routes
+                        .iter()
+                        .find(|(p, _, _)| *p == path)
+                        .map(|(_, s, l)| (*s, l.clone()))
+                        .unwrap_or((404, None));
+                    let payload = if method == "GET" && status == 200 {
+                        body.clone()
+                    } else {
+                        Vec::new()
+                    };
+                    let mut resp = format!(
+                        "HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Length: {}\r\n",
+                        payload.len()
+                    );
+                    if let Some(l) = loc {
+                        resp.push_str(&format!("Location: {l}\r\n"));
+                    }
+                    resp.push_str("\r\n");
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(&payload).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[test]
+    fn release_location_parsing() {
+        assert_eq!(
+            version_from_release_location(
+                "https://github.com/CC19990113/flock/releases/tag/v0.3.0"
+            ),
+            Some("0.3.0".to_string())
+        );
+        assert_eq!(
+            version_from_release_location("/CC19990113/flock/releases/tag/v1.2.3-rc.1/"),
+            Some("1.2.3-rc.1".to_string())
+        );
+        assert_eq!(
+            version_from_release_location("https://github.com/CC19990113/flock/releases"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn latest_version_env_override_detects_update_up_to_date_and_downgrade() {
+        let _env = ENV_LOCK.lock().await;
+        clear_iroh_env();
+        let (dir, state) = test_state();
+        let gw = IrohGateway::new(&dir.path().join("federation.json"));
+        let cfg = FederationConfig::default();
+        write_fake_gateway(&gw.managed_binary_path(), "0.2.0");
+
+        let snap = gw.status_snapshot(&cfg).await;
+        assert!(snap.module_installed);
+        assert_eq!(snap.module_version.as_deref(), Some("0.2.0"));
+        assert!(!snap.iroh_module_update_available);
+        assert_eq!(snap.iroh_module_latest_version, None);
+
+        set_env("FLOCK_IROH_LATEST_VERSION", "v0.3.0");
+        gw.maybe_refresh_latest_release(&state, false).await;
+        let snap = gw.status_snapshot(&cfg).await;
+        assert_eq!(snap.iroh_module_latest_version.as_deref(), Some("0.3.0"));
+        assert!(snap.iroh_module_update_available);
+
+        set_env("FLOCK_IROH_LATEST_VERSION", "0.2.0");
+        gw.maybe_refresh_latest_release(&state, false).await;
+        let snap = gw.status_snapshot(&cfg).await;
+        assert_eq!(snap.iroh_module_latest_version.as_deref(), Some("0.2.0"));
+        assert!(!snap.iroh_module_update_available);
+
+        set_env("FLOCK_IROH_LATEST_VERSION", "0.1.0");
+        gw.maybe_refresh_latest_release(&state, true).await;
+        let snap = gw.status_snapshot(&cfg).await;
+        assert_eq!(snap.iroh_module_latest_version.as_deref(), Some("0.1.0"));
+        assert!(
+            !snap.iroh_module_update_available,
+            "downgrade must not be offered"
+        );
+
+        // Disable switch short-circuits before the override or any network access.
+        set_env("FLOCK_IROH_DISABLE_UPDATE_CHECK", "1");
+        set_env("FLOCK_IROH_LATEST_VERSION", "9.9.9");
+        gw.maybe_refresh_latest_release(&state, true).await;
+        let snap = gw.status_snapshot(&cfg).await;
+        assert_eq!(snap.iroh_module_latest_version.as_deref(), Some("0.1.0"));
+        clear_iroh_env();
+    }
+
+    #[tokio::test]
+    async fn not_installed_never_reports_update_available() {
+        let _env = ENV_LOCK.lock().await;
+        clear_iroh_env();
+        let (dir, state) = test_state();
+        let gw = IrohGateway::new(&dir.path().join("federation.json"));
+        set_env("FLOCK_IROH_LATEST_VERSION", "99.0.0");
+        gw.maybe_refresh_latest_release(&state, false).await;
+        clear_iroh_env();
+        let snap = gw.status_snapshot(&FederationConfig::default()).await;
+        if !snap.module_installed {
+            assert!(!snap.iroh_module_update_available);
+        }
+        assert_eq!(snap.iroh_module_latest_version.as_deref(), Some("99.0.0"));
+    }
+
+    #[tokio::test]
+    async fn dev_build_asset_404_keeps_published_latest_and_302_promotes() {
+        let loc = Some("https://github.com/CC19990113/flock/releases/tag/v0.3.0".to_string());
+        let base = spawn_mock_http(
+            vec![
+                ("/releases/latest", 302, loc),
+                ("/dev-asset-404", 404, None),
+                (
+                    "/dev-asset-302",
+                    302,
+                    Some("https://objects.example/x".to_string()),
+                ),
+                ("/dev-asset-200", 200, None),
+            ],
+            Vec::new(),
+        )
+        .await;
+        let client = release_probe_client().unwrap();
+        let latest = format!("{base}/releases/latest");
+
+        // Dev build 0.4.0 whose release assets are not published: stay on 0.3.0 (no update loop).
+        let v = resolve_latest_release_with_urls(
+            &client,
+            &latest,
+            "0.4.0",
+            &format!("{base}/dev-asset-404"),
+        )
+        .await;
+        assert_eq!(v.as_deref(), Some("0.3.0"));
+        let v = resolve_latest_release_with_urls(
+            &client,
+            &latest,
+            "0.4.0",
+            &format!("{base}/dev-asset-302"),
+        )
+        .await;
+        assert_eq!(v.as_deref(), Some("0.4.0"));
+        let v = resolve_latest_release_with_urls(
+            &client,
+            &latest,
+            "0.4.0",
+            &format!("{base}/dev-asset-200"),
+        )
+        .await;
+        assert_eq!(v.as_deref(), Some("0.4.0"));
+        // Unreachable asset probe target errors fail closed to the published tag.
+        let v = resolve_latest_release_with_urls(&client, &latest, "0.4.0", "http://127.0.0.1:1/x")
+            .await;
+        assert_eq!(v.as_deref(), Some("0.3.0"));
+        // Released/older builds never probe the asset (404 route would be irrelevant).
+        let v = resolve_latest_release_with_urls(
+            &client,
+            &latest,
+            "0.3.0",
+            &format!("{base}/dev-asset-302"),
+        )
+        .await;
+        assert_eq!(v.as_deref(), Some("0.3.0"));
+        let v = resolve_latest_release_with_urls(
+            &client,
+            &latest,
+            "0.2.0",
+            &format!("{base}/dev-asset-302"),
+        )
+        .await;
+        assert_eq!(v.as_deref(), Some("0.3.0"));
+        // Non-redirect or unreachable latest endpoint => unknown.
+        let v = resolve_latest_release_with_urls(
+            &client,
+            &format!("{base}/dev-asset-200"),
+            "0.4.0",
+            "http://127.0.0.1:1/x",
+        )
+        .await;
+        assert_eq!(v, None);
+    }
+
+    #[tokio::test]
+    async fn update_rejects_gateway_bin_override() {
+        let _env = ENV_LOCK.lock().await;
+        clear_iroh_env();
+        let (_dir, state) = test_state();
+        set_env(
+            "FLOCK_IROH_GATEWAY_BIN",
+            "/definitely/elsewhere/flock-iroh-gateway",
+        );
+        let res = state.federation.iroh.start_update_module(&state).await;
+        clear_iroh_env();
+        match res {
+            Err(FlockError::InvalidRequest(msg)) => {
+                assert!(msg.contains("FLOCK_IROH_GATEWAY_BIN overrides"), "{msg}");
+            }
+            other => panic!("expected InvalidRequest, got {other:?}"),
+        }
+        assert!(
+            !state
+                .federation
+                .iroh
+                .download_state
+                .read()
+                .await
+                .downloading
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cached_version_invalidates_when_binary_replaced_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let gw = IrohGateway::new(&dir.path().join("federation.json"));
+        let bin = gw.managed_binary_path();
+        write_fake_gateway(&bin, "0.1.0");
+        assert_eq!(
+            gw.probe_binary_version(&bin).await.as_deref(),
+            Some("0.1.0")
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        write_fake_gateway(&bin, "0.10.0");
+        assert_eq!(
+            gw.probe_binary_version(&bin).await.as_deref(),
+            Some("0.10.0")
+        );
+    }
+
+    #[tokio::test]
+    async fn swap_binary_atomically_replaces_and_removes_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("flock-iroh-gateway");
+        let part = dir.path().join("flock-iroh-gateway.part");
+        std::fs::write(&target, b"old-binary").unwrap();
+        std::fs::write(&part, b"new-binary").unwrap();
+        std::fs::write(backup_path(&target), b"stale-backup").unwrap();
+
+        swap_binary_atomically(&target, &part).await.unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new-binary");
+        assert!(!part.exists());
+        assert!(!backup_path(&target).exists());
+
+        // Fresh install (no existing target) also works.
+        let target2 = dir.path().join("fresh");
+        let part2 = dir.path().join("fresh.part");
+        std::fs::write(&part2, b"x").unwrap();
+        swap_binary_atomically(&target2, &part2).await.unwrap();
+        assert_eq!(std::fs::read(&target2).unwrap(), b"x");
+    }
+
+    #[tokio::test]
+    async fn swap_binary_failure_restores_old_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("flock-iroh-gateway");
+        let part = dir.path().join("flock-iroh-gateway.part");
+        std::fs::write(&target, b"old-binary").unwrap();
+        std::fs::write(&part, b"new-binary").unwrap();
+
+        // Injected failure of the final `part -> target` rename must roll back from `.bak`.
+        let err = swap_binary_with(&target, &part, |_, _| {
+            Err(std::io::Error::other("injected rename failure"))
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("injected rename failure"), "{err}");
+        assert_eq!(std::fs::read(&target).unwrap(), b"old-binary");
+        assert!(!backup_path(&target).exists());
+        assert!(part.exists());
+
+        // Missing part fails fast and leaves the old binary untouched.
+        let missing = dir.path().join("missing.part");
+        assert!(swap_binary_atomically(&target, &missing).await.is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"old-binary");
+        assert!(!backup_path(&target).exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn update_module_downloads_verifies_and_swaps_in_place() {
+        let _env = ENV_LOCK.lock().await;
+        clear_iroh_env();
+        let (_dir, state) = test_state();
+        let gw = &state.federation.iroh;
+        let managed = gw.managed_binary_path();
+        write_fake_gateway(&managed, "0.1.0");
+        let new_body = format!(
+            "#!/bin/sh\necho \"flock-iroh-gateway 0.9.0\"\n# {}\n",
+            "x".repeat(2048)
+        )
+        .into_bytes();
+        let base = spawn_mock_http(vec![("/gw", 200, None)], new_body.clone()).await;
+        set_env("FLOCK_IROH_DOWNLOAD_URL", &format!("{base}/gw"));
+
+        let res = gw.start_update_module(&state).await.unwrap();
+        assert!(
+            res.downloading,
+            "downloading must flip true before returning"
+        );
+        assert!(gw.download_state.read().await.downloading);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while gw.download_state.read().await.downloading {
+            assert!(Instant::now() < deadline, "update did not finish");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        clear_iroh_env();
+        let dl = gw.download_state.read().await.clone();
+        assert_eq!(dl.error, None);
+        assert_eq!(std::fs::read(&managed).unwrap(), new_body);
+        assert!(!backup_path(&managed).exists());
+        assert_eq!(
+            gw.probe_binary_version(&managed).await.as_deref(),
+            Some("0.9.0")
+        );
+    }
+
+    #[tokio::test]
+    async fn update_module_download_failure_keeps_old_binary_and_reports_error() {
+        let _env = ENV_LOCK.lock().await;
+        clear_iroh_env();
+        let (_dir, state) = test_state();
+        let gw = &state.federation.iroh;
+        let managed = gw.managed_binary_path();
+        std::fs::create_dir_all(managed.parent().unwrap()).unwrap();
+        std::fs::write(&managed, b"old-binary").unwrap();
+        let base = spawn_mock_http(vec![], Vec::new()).await;
+        set_env("FLOCK_IROH_DOWNLOAD_URL", &format!("{base}/missing"));
+        gw.start_update_module(&state).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while gw.download_state.read().await.downloading {
+            assert!(Instant::now() < deadline, "update did not finish");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        clear_iroh_env();
+        let dl = gw.download_state.read().await.clone();
+        assert!(dl.error.is_some());
+        assert_eq!(std::fs::read(&managed).unwrap(), b"old-binary");
+    }
+
+    #[tokio::test]
+    async fn http_routes_update_and_status_check_update() {
+        let _env = ENV_LOCK.lock().await;
+        clear_iroh_env();
+        let dir = tempfile::tempdir().unwrap();
+        let store = FlockStore::open(dir.path()).unwrap();
+        let state = HubState::with_tokens(store, Some("peer".into()), Some("admin".into()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let st = Arc::clone(&state);
+        tokio::spawn(async move {
+            let _ = crate::serve(listener, st).await;
+        });
+        let client = reqwest::Client::new();
+
+        set_env("FLOCK_IROH_LATEST_VERSION", "v7.7.7");
+        let status: Value = client
+            .get(format!("{base}/api/v1/federation/status?check_update=1"))
+            .bearer_auth("admin")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(status["iroh_module_latest_version"], "7.7.7");
+
+        // Update with a foreign gateway override is a client error, not a 5xx.
+        set_env("FLOCK_IROH_GATEWAY_BIN", "/elsewhere/flock-iroh-gateway");
+        let resp = client
+            .post(format!("{base}/api/v1/federation/iroh/update"))
+            .bearer_auth("admin")
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.status().is_client_error(), "{}", resp.status());
+        clear_iroh_env();
+
+        // Unauthenticated callers are rejected.
+        let resp = client
+            .post(format!("{base}/api/v1/federation/iroh/update"))
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.status().is_client_error());
     }
 }

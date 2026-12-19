@@ -1232,8 +1232,8 @@ impl FederationManager {
             iroh_module_downloading: iroh_snap.module_downloading,
             iroh_module_download_progress: iroh_snap.module_download_progress,
             iroh_module_download_error: iroh_snap.module_download_error,
-            iroh_module_update_available: false,
-            iroh_module_latest_version: None,
+            iroh_module_update_available: iroh_snap.iroh_module_update_available,
+            iroh_module_latest_version: iroh_snap.iroh_module_latest_version,
         })
     }
 
@@ -6488,9 +6488,40 @@ fn spawn_lan_discovery(state: Arc<HubState>) {
 
 pub type ApiResult<T> = std::result::Result<Json<T>, crate::error::HubHttpError>;
 
+#[derive(Debug, Default, Deserialize)]
+pub struct FederationStatusQuery {
+    #[serde(default)]
+    pub check_update: Option<String>,
+}
+
 pub async fn get_federation_status(
     State(state): State<Arc<HubState>>,
+    Query(q): Query<FederationStatusQuery>,
 ) -> ApiResult<FederationStatusResponse> {
+    let force = q.check_update.as_deref().is_some_and(|v| {
+        let v = v.trim();
+        v == "1" || v.eq_ignore_ascii_case("true")
+    });
+    if force {
+        // Explicit check: await briefly (fail-open) so callers see a fresh latest version.
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(6),
+            state
+                .federation
+                .iroh
+                .maybe_refresh_latest_release(&state, true),
+        )
+        .await;
+    } else if state.federation.iroh.resolve_binary_path().is_some() {
+        // Background poll: never delay the status response; only when the module is installed.
+        let st = Arc::clone(&state);
+        tokio::spawn(async move {
+            st.federation
+                .iroh
+                .maybe_refresh_latest_release(&st, false)
+                .await;
+        });
+    }
     let resp = state.federation.build_status_response(&state).await?;
     Ok(Json(resp))
 }
@@ -6508,6 +6539,13 @@ pub async fn install_iroh_module_route(
     State(state): State<Arc<HubState>>,
 ) -> ApiResult<IrohModuleActionResponse> {
     let res = state.federation.iroh.start_install_module(&state).await?;
+    Ok(Json(res))
+}
+
+pub async fn update_iroh_module_route(
+    State(state): State<Arc<HubState>>,
+) -> ApiResult<IrohModuleActionResponse> {
+    let res = state.federation.iroh.start_update_module(&state).await?;
     Ok(Json(res))
 }
 
