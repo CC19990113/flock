@@ -493,6 +493,8 @@ export interface PostUpdateSyncResult {
   applyError?: string | null;
   doctorOk: boolean;
   failedChecks: string[];
+  irohUpdateTriggered?: boolean;
+  irohUpdateTargetVersion?: string | null;
 }
 
 export interface CommandLogEntry {
@@ -1165,6 +1167,8 @@ export interface FederationStatusResponse {
   iroh_module_downloading?: boolean;
   iroh_module_download_progress?: number | null;
   iroh_module_download_error?: string | null;
+  iroh_module_update_available?: boolean;
+  iroh_module_latest_version?: string | null;
 }
 
 export interface IrohModuleActionResponse {

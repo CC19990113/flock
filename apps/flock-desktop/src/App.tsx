@@ -633,9 +633,9 @@ export const App: React.FC = () => {
     [applyHarnessesSnapshot]
   );
 
-  const refreshFederation = useCallback(async () => {
+  const refreshFederation = useCallback(async (opts?: { checkUpdate?: boolean }) => {
     try {
-      const fed = await api.getFederationStatus();
+      const fed = await api.getFederationStatus(opts);
       setFederationStatus(fed);
     } catch {
       // ignore when federation status unavailable
@@ -1342,6 +1342,16 @@ export const App: React.FC = () => {
             }
           );
         }
+        if (res.irohUpdateTriggered) {
+          const ver = res.irohUpdateTargetVersion?.replace(/^v/i, "");
+          toast.info(
+            ver
+              ? fmt(tRef.current.federation.irohPostUpdateSyncToastVersion, { version: ver })
+              : tRef.current.federation.irohPostUpdateSyncToast,
+            { duration: 8000 }
+          );
+          void refreshFederation();
+        }
       } catch {
         if (!cancelled) {
           postUpdateSyncTriggeredRef.current = false;
@@ -1352,7 +1362,7 @@ export const App: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [online, refreshHarnesses]);
+  }, [online, refreshHarnesses, refreshFederation]);
 
   // Re-detect harnesses whenever the window is brought back into focus / un-minimized
   useEffect(() => {

@@ -795,6 +795,13 @@ export interface Messages {
     irohUninstallingBtn: string;
     irohDownloadStartedToast: string;
     irohUninstalledToast: string;
+    irohUpdateBadge: string;
+    irohUpdateBtn: string;
+    irohUpdatingBtn: string;
+    irohUpdateStartedToast: string;
+    irohUpdateFailedToast: string;
+    irohPostUpdateSyncToast: string;
+    irohPostUpdateSyncToastVersion: string;
     copyIrohUrlBtn: string;
     transportIrohDirect: string;
     transportIrohRelay: string;
@@ -1978,6 +1985,14 @@ const EN_MESSAGES: Messages = {
     irohUninstallingBtn: "Uninstalling...",
     irohDownloadStartedToast: "Downloading Iroh P2P module in the background...",
     irohUninstalledToast: "Uninstalled optional Iroh P2P module",
+    irohUpdateBadge: "Update available",
+    irohUpdateBtn: "Update module",
+    irohUpdatingBtn: "Updating {pct}%...",
+    irohUpdateStartedToast: "Updating Iroh P2P module in the background...",
+    irohUpdateFailedToast: "Iroh module update failed: {error}",
+    irohPostUpdateSyncToast: "The Iroh gateway module is updating in the background.",
+    irohPostUpdateSyncToastVersion:
+      "The Iroh gateway module is updating in the background (target v{version}).",
     copyIrohUrlBtn: "Copy iroh:// Address",
     transportIrohDirect: "Iroh Direct",
     transportIrohRelay: "Iroh Relay",
@@ -3279,6 +3294,13 @@ const ZH_MESSAGES: Messages = {
     irohUninstallingBtn: "卸载中...",
     irohDownloadStartedToast: "已开始后台下载 Iroh 穿透模块...",
     irohUninstalledToast: "已卸载可选 Iroh 穿透模块",
+    irohUpdateBadge: "有可用更新",
+    irohUpdateBtn: "一键更新模块",
+    irohUpdatingBtn: "更新中 {pct}%...",
+    irohUpdateStartedToast: "已开始后台更新 Iroh 穿透模块...",
+    irohUpdateFailedToast: "Iroh 穿透模块更新失败：{error}",
+    irohPostUpdateSyncToast: "Iroh 网关模块正在后台更新。",
+    irohPostUpdateSyncToastVersion: "Iroh 网关模块正在后台更新（目标版本 v{version}）。",
     copyIrohUrlBtn: "复制 iroh:// 地址",
     transportIrohDirect: "Iroh 直连",
     transportIrohRelay: "Iroh 中继",

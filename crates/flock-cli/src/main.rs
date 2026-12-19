@@ -378,6 +378,8 @@ enum FederationIrohAction {
     Status,
     /// Download and install the optional flock-iroh-gateway module
     Install,
+    /// Upgrade the installed flock-iroh-gateway module to the latest release
+    Update,
     /// Uninstall the managed flock-iroh-gateway module
     Uninstall,
 }
@@ -1230,6 +1232,7 @@ fn command_label(cmd: &Commands) -> String {
             FederationAction::Iroh { action } => match action {
                 FederationIrohAction::Status => "federation iroh status".to_string(),
                 FederationIrohAction::Install => "federation iroh install".to_string(),
+                FederationIrohAction::Update => "federation iroh update".to_string(),
                 FederationIrohAction::Uninstall => "federation iroh uninstall".to_string(),
             },
         },
@@ -2298,7 +2301,11 @@ async fn run_federation(
 ) -> Result<()> {
     match action {
         FederationAction::Status => {
-            let v: Value = get_json(client, &format!("{base_url}/api/v1/federation/status")).await?;
+            let v: Value = get_json(
+                client,
+                &format!("{base_url}/api/v1/federation/status?check_update=1"),
+            )
+            .await?;
             print_output(&v, json_out, |val| {
                 let cfg = &val["config"];
                 println!(
@@ -2333,6 +2340,7 @@ async fn run_federation(
                     iroh_line.push_str(&format!(" error=\"{ie}\""));
                 }
                 println!("{iroh_line}");
+                print_iroh_update_hint(val);
                 if let Some(urls) = val["lan_urls"].as_array()
                     && !urls.is_empty()
                 {
@@ -2759,8 +2767,11 @@ async fn run_federation(
         }
         FederationAction::Iroh { action } => match action {
             FederationIrohAction::Status => {
-                let v: Value =
-                    get_json(client, &format!("{base_url}/api/v1/federation/status")).await?;
+                let v: Value = get_json(
+                    client,
+                    &format!("{base_url}/api/v1/federation/status?check_update=1"),
+                )
+                .await?;
                 let summary = json!({
                     "installed": v["iroh_module_installed"],
                     "path": v["iroh_module_path"],
@@ -2768,6 +2779,8 @@ async fn run_federation(
                     "downloading": v["iroh_module_downloading"],
                     "download_progress": v["iroh_module_download_progress"],
                     "download_error": v["iroh_module_download_error"],
+                    "update_available": v["iroh_module_update_available"],
+                    "latest_version": v["iroh_module_latest_version"],
                     "enabled": v["config"]["iroh_enabled"],
                     "relay_mode": v["config"]["iroh_relay_mode"],
                     "online": v["iroh_online"],
@@ -2800,6 +2813,71 @@ async fn run_federation(
                     }
                     if let Some(e) = val["download_error"].as_str() {
                         println!("download_error: {e}");
+                    }
+                    if let Some(latest) = val["latest_version"].as_str() {
+                        println!("latest_version: {latest}");
+                    }
+                    let update_available = val["update_available"].as_bool().unwrap_or(false);
+                    println!("update_available: {update_available}");
+                    if update_available {
+                        println!("hint: run `flock federation iroh update` to upgrade the module");
+                    }
+                });
+                Ok(())
+            }
+            FederationIrohAction::Update => {
+                let v: Value = post_json(
+                    client,
+                    &format!("{base_url}/api/v1/federation/iroh/update"),
+                    &json!({}),
+                )
+                .await?;
+                if !json_out {
+                    println!("Updating flock-iroh-gateway module...");
+                }
+                // The module is already installed during an upgrade, so completion is
+                // signalled by `iroh_module_downloading` turning false, never by `installed`.
+                let mut seen_downloading = v["downloading"].as_bool() == Some(true)
+                    || v["iroh_module_downloading"].as_bool() == Some(true);
+                let mut idle_polls = 0u32;
+                let st: Value = loop {
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    let st: Value =
+                        get_json(client, &format!("{base_url}/api/v1/federation/status")).await?;
+                    if st["iroh_module_downloading"].as_bool() == Some(true) {
+                        seen_downloading = true;
+                        idle_polls = 0;
+                        continue;
+                    }
+                    if seen_downloading || st["iroh_module_download_error"].as_str().is_some() {
+                        break st;
+                    }
+                    // Download may not have started yet; allow a short grace window.
+                    idle_polls += 1;
+                    if idle_polls >= 5 {
+                        break st;
+                    }
+                };
+                if let Some(err) = st["iroh_module_download_error"]
+                    .as_str()
+                    .filter(|e| !e.is_empty())
+                {
+                    anyhow::bail!("Iroh module update failed: {err}");
+                }
+                let summary = json!({
+                    "installed": st["iroh_module_installed"],
+                    "version": st["iroh_module_version"],
+                    "path": st["iroh_module_path"],
+                    "update_available": st["iroh_module_update_available"],
+                    "latest_version": st["iroh_module_latest_version"],
+                });
+                print_output(&summary, json_out, |val| {
+                    println!(
+                        "Updated flock-iroh-gateway to version {}",
+                        val["version"].as_str().unwrap_or("unknown")
+                    );
+                    if let Some(p) = val["path"].as_str() {
+                        println!("path: {p}");
                     }
                 });
                 Ok(())
@@ -3753,6 +3831,21 @@ async fn put_json<T: serde::Serialize>(
 
 async fn delete_json(client: &reqwest::Client, url: &str) -> Result<Value> {
     send_json::<Value>(client, reqwest::Method::DELETE, url, None).await
+}
+
+/// Print the latest Iroh module version and an upgrade hint from a federation status payload.
+fn print_iroh_update_hint(status: &Value) {
+    let update_available = status["iroh_module_update_available"]
+        .as_bool()
+        .unwrap_or(false);
+    if let Some(latest) = status["iroh_module_latest_version"].as_str() {
+        println!("iroh_module_latest_version: {latest}");
+    }
+    if update_available {
+        println!(
+            "iroh_module_update_available: true (run `flock federation iroh update` to upgrade)"
+        );
+    }
 }
 
 fn print_output<F: FnOnce(&Value)>(val: &Value, as_json: bool, text_printer: F) {

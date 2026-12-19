@@ -38,7 +38,7 @@ import { UiSwitch } from "./ui/Switch";
 interface FederationViewProps {
   online: boolean;
   status: FederationStatusResponse | null;
-  onRefresh: () => Promise<void>;
+  onRefresh: (opts?: { checkUpdate?: boolean }) => Promise<void>;
 }
 
 async function copyText(text: string): Promise<boolean> {
@@ -186,10 +186,23 @@ export const FederationView: React.FC<FederationViewProps> = ({
     void refreshPairRequests();
   }, [online, status]);
 
+  // Fresh Iroh module update check once when the view opens (not on every poll tick).
+  const updateCheckedRef = useRef(false);
+  useEffect(() => {
+    if (!online) {
+      updateCheckedRef.current = false;
+      return;
+    }
+    if (updateCheckedRef.current) return;
+    updateCheckedRef.current = true;
+    void onRefresh({ checkUpdate: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [online]);
+
   const handleRefreshAll = async () => {
     setRefreshing(true);
     try {
-      await Promise.all([onRefresh(), refreshPairRequests()]);
+      await Promise.all([onRefresh({ checkUpdate: true }), refreshPairRequests()]);
     } finally {
       setRefreshing(false);
     }
@@ -238,6 +251,23 @@ export const FederationView: React.FC<FederationViewProps> = ({
       await onRefresh();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIrohModuleBusy(false);
+    }
+  };
+
+  const handleUpdateIrohModule = async () => {
+    setIrohModuleBusy(true);
+    try {
+      await api.updateFederationIrohModule();
+      toast.success(t.federation.irohUpdateStartedToast);
+      await onRefresh();
+    } catch (err) {
+      toast.error(
+        fmt(t.federation.irohUpdateFailedToast, {
+          error: err instanceof Error ? err.message : String(err),
+        })
+      );
     } finally {
       setIrohModuleBusy(false);
     }
@@ -472,6 +502,10 @@ export const FederationView: React.FC<FederationViewProps> = ({
     !status.bind_addr.startsWith("[::]:")
       ? `http://${status.bind_addr}`
       : "http://127.0.0.1:47200");
+
+  const irohUpdateAvailable = Boolean(
+    status?.iroh_module_installed && status?.iroh_module_update_available
+  );
 
   return (
     <div className="page-scroll" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
@@ -797,6 +831,14 @@ export const FederationView: React.FC<FederationViewProps> = ({
                     {status.iroh_module_version && (
                       <span className="pill slate mono">v{status.iroh_module_version}</span>
                     )}
+                    {irohUpdateAvailable && (
+                      <span className="pill amber">
+                        {t.federation.irohUpdateBadge}
+                        {status.iroh_module_latest_version
+                          ? ` v${status.iroh_module_latest_version.replace(/^v/i, "")}`
+                          : ""}
+                      </span>
+                    )}
                     {status.iroh_home_relay && (
                       <span className="pill slate mono">
                         {t.federation.irohHomeRelayLabel}: {status.iroh_home_relay}
@@ -845,10 +887,25 @@ export const FederationView: React.FC<FederationViewProps> = ({
                         {t.federation.copyIrohUrlBtn}
                       </button>
                     )}
+                    {(irohUpdateAvailable || status.iroh_module_downloading) && (
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        disabled={!online || irohModuleBusy || Boolean(status.iroh_module_downloading)}
+                        onClick={() => void handleUpdateIrohModule()}
+                      >
+                        <Download size={12} />
+                        {status.iroh_module_downloading
+                          ? fmt(t.federation.irohUpdatingBtn, {
+                              pct: status.iroh_module_download_progress ?? 0,
+                            })
+                          : t.federation.irohUpdateBtn}
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="btn btn-sm"
-                      disabled={!online || irohModuleBusy}
+                      disabled={!online || irohModuleBusy || Boolean(status.iroh_module_downloading)}
                       onClick={() => void handleUninstallIrohModule()}
                     >
                       <Trash2 size={11} />

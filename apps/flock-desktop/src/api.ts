@@ -509,8 +509,10 @@ export const api = {
     return request<DaemonLogsResponse>(`/api/v1/logs/daemon${qs ? `?${qs}` : ""}`);
   },
 
-  getFederationStatus: () =>
-    request<FederationStatusResponse>("/api/v1/federation/status"),
+  getFederationStatus: (opts?: { checkUpdate?: boolean }) =>
+    request<FederationStatusResponse>(
+      `/api/v1/federation/status${opts?.checkUpdate ? "?check_update=1" : ""}`
+    ),
   updateFederationConfig: (body: UpdateFederationConfigRequest) =>
     request<FederationConfigView>("/api/v1/federation/config", {
       method: "PUT",
@@ -518,6 +520,11 @@ export const api = {
     }),
   installIrohModule: () =>
     request<IrohModuleActionResponse>("/api/v1/federation/iroh/install", {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+  updateFederationIrohModule: () =>
+    request<IrohModuleActionResponse>("/api/v1/federation/iroh/update", {
       method: "POST",
       body: JSON.stringify({}),
     }),

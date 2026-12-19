@@ -68,6 +68,8 @@ pub struct PostUpdateSyncResult {
     pub apply_error: Option<String>,
     pub doctor_ok: bool,
     pub failed_checks: Vec<String>,
+    pub iroh_update_triggered: bool,
+    pub iroh_update_target_version: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -356,6 +358,77 @@ pub(crate) async fn restart_daemon_service_and_wait(
     wait_for_daemon_health(client, health_url, None, Instant::now() + timeout).await
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct IrohUpdateStatusPayload {
+    #[serde(default)]
+    iroh_module_installed: bool,
+    #[serde(default)]
+    iroh_module_update_available: bool,
+    #[serde(default)]
+    iroh_module_latest_version: Option<String>,
+}
+
+/// Returns the target version when the status payload says an installed Iroh module can be upgraded.
+fn iroh_update_target(status: &IrohUpdateStatusPayload) -> Option<Option<String>> {
+    if status.iroh_module_installed && status.iroh_module_update_available {
+        Some(status.iroh_module_latest_version.clone())
+    } else {
+        None
+    }
+}
+
+/// Best-effort, fail-open: kicks off a background Iroh module upgrade when one is available.
+/// Never returns an error; failures are only logged.
+async fn trigger_iroh_module_update_if_available(
+    client: &reqwest::Client,
+    base_url: &str,
+) -> (bool, Option<String>) {
+    let status_url = format!("{base_url}/api/v1/federation/status?check_update=1");
+    let status = match crate::with_auth(client.get(&status_url))
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => {
+            match resp.json::<IrohUpdateStatusPayload>().await {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("[updater] iroh update check parse failed: {err}");
+                    return (false, None);
+                }
+            }
+        }
+        Ok(resp) => {
+            eprintln!("[updater] iroh update check HTTP {}", resp.status());
+            return (false, None);
+        }
+        Err(err) => {
+            eprintln!("[updater] iroh update check failed: {err}");
+            return (false, None);
+        }
+    };
+    let Some(target) = iroh_update_target(&status) else {
+        return (false, None);
+    };
+    let update_url = format!("{base_url}/api/v1/federation/iroh/update");
+    match crate::with_auth(client.post(&update_url))
+        .json(&serde_json::json!({}))
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => (true, target),
+        Ok(resp) => {
+            eprintln!("[updater] iroh update trigger HTTP {}", resp.status());
+            (false, None)
+        }
+        Err(err) => {
+            eprintln!("[updater] iroh update trigger failed: {err}");
+            (false, None)
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn run_post_update_sync() -> Result<PostUpdateSyncResult, String> {
     let lock = POST_UPDATE_SYNC_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
@@ -374,6 +447,8 @@ pub async fn run_post_update_sync() -> Result<PostUpdateSyncResult, String> {
                 apply_error: None,
                 doctor_ok: true,
                 failed_checks: Vec::new(),
+                iroh_update_triggered: false,
+                iroh_update_target_version: None,
             });
         }
         PostUpdateSyncDecision::FirstInstallNeedsStamp => {
@@ -388,6 +463,8 @@ pub async fn run_post_update_sync() -> Result<PostUpdateSyncResult, String> {
                 apply_error: None,
                 doctor_ok: true,
                 failed_checks: Vec::new(),
+                iroh_update_triggered: false,
+                iroh_update_target_version: None,
             });
         }
         PostUpdateSyncDecision::NeedsSync { previous_version } => previous_version,
@@ -435,6 +512,8 @@ pub async fn run_post_update_sync() -> Result<PostUpdateSyncResult, String> {
             apply_error: Some("flockd is not reachable yet".to_string()),
             doctor_ok: false,
             failed_checks: Vec::new(),
+            iroh_update_triggered: false,
+            iroh_update_target_version: None,
         });
     };
 
@@ -515,6 +594,9 @@ pub async fn run_post_update_sync() -> Result<PostUpdateSyncResult, String> {
         let _ = write_last_synced_version(&flock_home, CURRENT_VERSION);
     }
 
+    let (iroh_update_triggered, iroh_update_target_version) =
+        trigger_iroh_module_update_if_available(&client, &base_url).await;
+
     Ok(PostUpdateSyncResult {
         ran: true,
         previous_version,
@@ -525,6 +607,8 @@ pub async fn run_post_update_sync() -> Result<PostUpdateSyncResult, String> {
         apply_error,
         doctor_ok,
         failed_checks,
+        iroh_update_triggered,
+        iroh_update_target_version,
     })
 }
 
@@ -1321,6 +1405,22 @@ pub fn open_external_url(url: String) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn iroh_update_target_requires_installed_and_update_available() {
+        let st: IrohUpdateStatusPayload = serde_json::from_str(
+            r#"{"iroh_module_installed":true,"iroh_module_update_available":true,"iroh_module_latest_version":"0.3.0","extra":1}"#,
+        )
+        .unwrap();
+        assert_eq!(iroh_update_target(&st), Some(Some("0.3.0".to_string())));
+        let st: IrohUpdateStatusPayload = serde_json::from_str(
+            r#"{"iroh_module_installed":false,"iroh_module_update_available":true}"#,
+        )
+        .unwrap();
+        assert_eq!(iroh_update_target(&st), None);
+        let st: IrohUpdateStatusPayload = serde_json::from_str("{}").unwrap();
+        assert_eq!(iroh_update_target(&st), None);
+    }
 
     #[test]
     fn semver_comparison_handles_v_prefixes_and_upgrades() {
