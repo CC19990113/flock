@@ -82,6 +82,37 @@ pub enum FederationListenMode {
     LanAllInterfaces,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IrohRelayMode {
+    /// Use iroh's default n0 public relay servers (zero-server out-of-the-box).
+    #[default]
+    Default,
+    /// Use a user-configured custom iroh-relay server URL.
+    Custom,
+    /// Disable relay servers (direct IP / LAN paths only).
+    Disabled,
+}
+
+impl IrohRelayMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Custom => "custom",
+            Self::Disabled => "disabled",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "default" | "public" | "n0" => Some(Self::Default),
+            "custom" => Some(Self::Custom),
+            "disabled" | "none" | "off" => Some(Self::Disabled),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FederationInboundToken {
     pub id: String,
@@ -139,6 +170,12 @@ pub struct FederationConfig {
     pub allow_any_tunnel_host: bool,
     #[serde(default)]
     pub allow_remote_verify_cmd: bool,
+    #[serde(default = "default_true_bool")]
+    pub iroh_enabled: bool,
+    #[serde(default)]
+    pub iroh_relay_mode: IrohRelayMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iroh_custom_relay_url: Option<String>,
     #[serde(default)]
     pub inbound_tokens: Vec<FederationInboundToken>,
 }
@@ -160,6 +197,9 @@ impl Default for FederationConfig {
             allowed_hosts: Vec::new(),
             allow_any_tunnel_host: false,
             allow_remote_verify_cmd: false,
+            iroh_enabled: true,
+            iroh_relay_mode: IrohRelayMode::Default,
+            iroh_custom_relay_url: None,
             inbound_tokens: Vec::new(),
         }
     }
@@ -180,6 +220,12 @@ pub struct FederationConfigView {
     pub allowed_hosts: Vec<String>,
     pub allow_any_tunnel_host: bool,
     pub allow_remote_verify_cmd: bool,
+    #[serde(default = "default_true_bool")]
+    pub iroh_enabled: bool,
+    #[serde(default)]
+    pub iroh_relay_mode: IrohRelayMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iroh_custom_relay_url: Option<String>,
     pub inbound_tokens: Vec<FederationInboundTokenSummary>,
 }
 
@@ -196,6 +242,9 @@ impl From<&FederationConfig> for FederationConfigView {
             allowed_hosts: cfg.allowed_hosts.clone(),
             allow_any_tunnel_host: cfg.allow_any_tunnel_host,
             allow_remote_verify_cmd: cfg.allow_remote_verify_cmd,
+            iroh_enabled: cfg.iroh_enabled,
+            iroh_relay_mode: cfg.iroh_relay_mode,
+            iroh_custom_relay_url: cfg.iroh_custom_relay_url.clone(),
             inbound_tokens: cfg.inbound_tokens.iter().map(|t| t.to_summary()).collect(),
         }
     }
@@ -280,6 +329,8 @@ pub struct RemoteHubSummary {
     pub online: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connected_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport_kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latency_ms: Option<u64>,
     #[serde(default)]
@@ -374,6 +425,16 @@ pub struct FederationStatusResponse {
     pub pending_pair_requests: Vec<FederationPairRequest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bind_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iroh_endpoint_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iroh_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iroh_home_relay: Option<String>,
+    #[serde(default)]
+    pub iroh_online: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iroh_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -444,8 +505,158 @@ pub fn normalize_peer_prefix(raw: &str) -> String {
     }
 }
 
+/// Parsed components of an `iroh://<EndpointId>[?relay=<url>&addr=<ip:port>]` URI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedIrohUrl {
+    /// Canonical lowercase 64-char hex Ed25519 public key (`EndpointId`).
+    pub endpoint_id: String,
+    /// Optional relay server URL hints (`http://` or `https://`).
+    pub relay_urls: Vec<String>,
+    /// Optional direct socket address hints (`ip:port`), useful for LAN/offline tests.
+    pub direct_addrs: Vec<std::net::SocketAddr>,
+}
+
+/// Returns `true` if `raw` begins with the `iroh://` scheme (case-insensitive).
+pub fn is_iroh_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("iroh://")
+}
+
+fn percent_encode_query_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        let is_unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
+        if is_unreserved {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn percent_decode_query_component(raw: &str) -> Result<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' => {
+                if i + 2 >= bytes.len() {
+                    return Err(FlockError::InvalidRequest(format!(
+                        "invalid percent-encoding in query '{raw}'"
+                    )));
+                }
+                let hi = (bytes[i + 1] as char).to_digit(16);
+                let lo = (bytes[i + 2] as char).to_digit(16);
+                match (hi, lo) {
+                    (Some(h), Some(l)) => {
+                        out.push(((h << 4) | l) as u8);
+                        i += 3;
+                    }
+                    _ => {
+                        return Err(FlockError::InvalidRequest(format!(
+                            "invalid hex escape in query '{raw}'"
+                        )));
+                    }
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out)
+        .map_err(|e| FlockError::InvalidRequest(format!("invalid UTF-8 in query '{raw}': {e}")))
+}
+
+/// Parses and strictly validates an `iroh://<EndpointId>[?relay=...&addr=...]` URI.
+pub fn parse_iroh_url(raw: &str) -> Result<ParsedIrohUrl> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return Err(FlockError::InvalidRequest(format!(
+            "invalid iroh URL '{raw}': empty or contains whitespace"
+        )));
+    }
+    if !is_iroh_url(trimmed) {
+        return Err(FlockError::InvalidRequest(format!(
+            "invalid iroh URL '{raw}': must start with iroh://"
+        )));
+    }
+    let rest = &trimmed[7..];
+    let (host_part, query_opt) = match rest.split_once('?') {
+        Some((h, q)) => (h, Some(q)),
+        None => (rest, None),
+    };
+    let id_raw = host_part.trim_end_matches('/');
+    if id_raw.len() != 64 || !id_raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(FlockError::InvalidRequest(format!(
+            "invalid iroh EndpointId '{id_raw}': expected 64 hex characters"
+        )));
+    }
+    let endpoint_id = id_raw.to_ascii_lowercase();
+    let mut relay_urls = Vec::new();
+    let mut direct_addrs = Vec::new();
+
+    if let Some(query) = query_opt {
+        for pair in query.split('&').filter(|s| !s.is_empty()) {
+            let Some((k, v)) = pair.split_once('=') else {
+                continue;
+            };
+            let val = percent_decode_query_component(v)?;
+            match k.to_ascii_lowercase().as_str() {
+                "relay" => {
+                    let norm = val.trim().trim_end_matches('/').to_string();
+                    if !is_http_federation_url(&norm) {
+                        return Err(FlockError::InvalidRequest(format!(
+                            "invalid iroh relay hint URL '{norm}'"
+                        )));
+                    }
+                    if !relay_urls.contains(&norm) {
+                        relay_urls.push(norm);
+                    }
+                }
+                "addr" => {
+                    let sock: std::net::SocketAddr = val.trim().parse().map_err(|e| {
+                        FlockError::InvalidRequest(format!(
+                            "invalid iroh direct addr hint '{val}': {e}"
+                        ))
+                    })?;
+                    if !direct_addrs.contains(&sock) {
+                        direct_addrs.push(sock);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    Ok(ParsedIrohUrl {
+        endpoint_id,
+        relay_urls,
+        direct_addrs,
+    })
+}
+
+/// Formats a canonical `iroh://<EndpointId>[?relay=...]` URI.
+pub fn format_iroh_url(endpoint_id: &str, relay_url: Option<&str>) -> String {
+    let id = endpoint_id.trim().to_ascii_lowercase();
+    match relay_url.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(relay) => format!(
+            "iroh://{id}?relay={}",
+            percent_encode_query_component(relay.trim_end_matches('/'))
+        ),
+        None => format!("iroh://{id}"),
+    }
+}
+
 /// Validates that a remote hub URL uses `http://` or `https://` with a non-empty host.
-pub fn is_valid_federation_url(raw: &str) -> bool {
+pub fn is_http_federation_url(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
         return false;
@@ -461,9 +672,33 @@ pub fn is_valid_federation_url(raw: &str) -> bool {
     !host_part.is_empty() && !host_part.starts_with(':')
 }
 
-/// Normalizes a federation base URL (trim trailing `/`).
+/// Validates that a remote hub URL uses `http://`, `https://`, or `iroh://`.
+pub fn is_valid_federation_url(raw: &str) -> bool {
+    is_http_federation_url(raw) || parse_iroh_url(raw).is_ok()
+}
+
+/// Normalizes a federation base URL (trim trailing `/`, canonicalize `iroh://` endpoint ID).
 pub fn normalize_federation_url(raw: &str) -> String {
-    raw.trim().trim_end_matches('/').to_string()
+    let trimmed = raw.trim();
+    if let Ok(parsed) = parse_iroh_url(trimmed) {
+        let mut params = Vec::new();
+        for relay in &parsed.relay_urls {
+            params.push(format!("relay={}", percent_encode_query_component(relay)));
+        }
+        for addr in &parsed.direct_addrs {
+            params.push(format!(
+                "addr={}",
+                percent_encode_query_component(&addr.to_string())
+            ));
+        }
+        if params.is_empty() {
+            format!("iroh://{}", parsed.endpoint_id)
+        } else {
+            format!("iroh://{}?{}", parsed.endpoint_id, params.join("&"))
+        }
+    } else {
+        trimmed.trim_end_matches('/').to_string()
+    }
 }
 
 /// Loads [`FederationConfig`] from disk, generating and persisting defaults if absent.
@@ -504,6 +739,12 @@ pub struct FederationNodeInfo {
     pub external_url: Option<String>,
     #[serde(default)]
     pub lan_urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iroh_endpoint_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iroh_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iroh_home_relay: Option<String>,
     pub peer_count: usize,
 }
 
@@ -527,6 +768,12 @@ pub struct UpdateFederationConfigRequest {
     pub allow_any_tunnel_host: Option<bool>,
     #[serde(default)]
     pub allow_remote_verify_cmd: Option<bool>,
+    #[serde(default)]
+    pub iroh_enabled: Option<bool>,
+    #[serde(default)]
+    pub iroh_relay_mode: Option<IrohRelayMode>,
+    #[serde(default)]
+    pub iroh_custom_relay_url: Option<Option<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -624,6 +871,8 @@ pub struct FederationTestResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connected_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latency_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_info: Option<FederationNodeInfo>,
@@ -633,9 +882,41 @@ pub struct FederationTestResult {
     pub error: Option<String>,
 }
 
+/// Envelope for lightweight pairing requests sent over `b"flock/pair/1"` Iroh ALPN.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum IrohPairEnvelope {
+    Request {
+        payload: PairRequestPayload,
+    },
+    Poll {
+        request_id: String,
+        poll_secret: String,
+    },
+}
+
+/// Response envelope returned on `b"flock/pair/1"` Iroh ALPN streams.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum IrohPairResponse {
+    Ack { ack: PairRequestAck },
+    Status { status: PairStatusPollResponse },
+    Error { message: String },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FederationFrame {
+    /// First-frame bearer token authentication used on non-HTTP transports (e.g. Iroh QUIC).
+    Auth {
+        token: String,
+    },
+    /// Server reply to [`FederationFrame::Auth`].
+    AuthResult {
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
     Hello {
         node_id: String,
         display_name: String,
@@ -845,5 +1126,48 @@ mod tests {
             }
             other => panic!("unexpected frame: {other:?}"),
         }
+    }
+
+    #[test]
+    fn iroh_url_parse_format_and_validation() {
+        let id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let upper_url = format!("iroh://{}/", id.to_ascii_uppercase());
+        assert!(is_iroh_url(&upper_url));
+        assert!(is_valid_federation_url(&upper_url));
+        assert!(!is_http_federation_url(&upper_url));
+        assert_eq!(normalize_federation_url(&upper_url), format!("iroh://{id}"));
+
+        let formatted = format_iroh_url(id, Some("https://relay.example.com/"));
+        assert!(formatted.starts_with(&format!("iroh://{id}?relay=")));
+        let parsed = parse_iroh_url(&formatted).unwrap();
+        assert_eq!(parsed.endpoint_id, id);
+        assert_eq!(parsed.relay_urls, vec!["https://relay.example.com"]);
+        assert!(parsed.direct_addrs.is_empty());
+
+        let with_addr = format!("iroh://{id}?addr=127.0.0.1:47299");
+        let parsed_addr = parse_iroh_url(&with_addr).unwrap();
+        assert_eq!(
+            parsed_addr.direct_addrs,
+            vec!["127.0.0.1:47299".parse::<std::net::SocketAddr>().unwrap()]
+        );
+
+        // Invalid EndpointId length / non-hex / bad relay scheme
+        assert!(parse_iroh_url("iroh://short").is_err());
+        assert!(parse_iroh_url(&format!("iroh://{}?relay=ftp://bad", id)).is_err());
+        assert!(!is_valid_federation_url("iroh://zzzz"));
+    }
+
+    #[test]
+    fn legacy_federation_config_deserializes_with_iroh_defaults() {
+        let legacy_json = r#"{
+            "node_id": "node-abc",
+            "display_name": "Mac",
+            "enabled": true,
+            "listen_mode": "lan_all_interfaces"
+        }"#;
+        let cfg: FederationConfig = serde_json::from_str(legacy_json).unwrap();
+        assert!(cfg.iroh_enabled);
+        assert_eq!(cfg.iroh_relay_mode, IrohRelayMode::Default);
+        assert!(cfg.iroh_custom_relay_url.is_none());
     }
 }
