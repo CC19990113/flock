@@ -315,6 +315,7 @@ pub async fn wait_room_messages(
             &state.store,
             &id,
             exclude.as_deref(),
+            query.session_id.as_deref(),
             query.after_message_id.as_deref(),
             timeout_secs,
         )
@@ -401,6 +402,7 @@ pub async fn wait_goal_events(
             &state.store,
             &detail.goal.room_id,
             exclude.as_deref(),
+            query.session_id.as_deref(),
             after_opt,
             timeout_secs,
         )

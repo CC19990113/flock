@@ -849,6 +849,7 @@ impl FlockMcpServer {
                     &self.state.store,
                     &detail.goal.room_id,
                     caller_peer.as_deref(),
+                    params.session_id.as_deref(),
                     after_opt,
                     timeout_secs,
                 )
@@ -918,6 +919,7 @@ impl FlockMcpServer {
                     &self.state.store,
                     room_id,
                     caller_peer.as_deref(),
+                    params.session_id.as_deref(),
                     params.after_message_id.as_deref(),
                     timeout_secs,
                 )

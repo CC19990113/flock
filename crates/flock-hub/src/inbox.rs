@@ -49,6 +49,27 @@ impl Drop for WaiterGuard {
     }
 }
 
+type RoomPeerWaiterKey = (String, String, Option<String>);
+
+/// Cancel-safe RAII registration of an active `flock_wait_inbox(room_id=...)` caller,
+/// keyed by `(room_id, peer_id, waiter_session_id)`.
+struct RoomPeerWaiterGuard {
+    active: Arc<std::sync::Mutex<HashMap<RoomPeerWaiterKey, usize>>>,
+    key: RoomPeerWaiterKey,
+}
+
+impl Drop for RoomPeerWaiterGuard {
+    fn drop(&mut self) {
+        let mut waiters = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = waiters.get_mut(&self.key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                waiters.remove(&self.key);
+            }
+        }
+    }
+}
+
 /// Daemon-wide pull-inbox and room long-poll hub supporting all 9 Flock peers.
 #[derive(Default)]
 pub struct HubInbox {
@@ -57,6 +78,7 @@ pub struct HubInbox {
     peer_notifiers: Mutex<HashMap<String, Arc<Notify>>>,
     active_room_waiters: Arc<std::sync::Mutex<HashMap<String, usize>>>,
     active_peer_waiters: Arc<std::sync::Mutex<HashMap<String, usize>>>,
+    active_room_peer_waiters: Arc<std::sync::Mutex<HashMap<RoomPeerWaiterKey, usize>>>,
 }
 
 impl HubInbox {
@@ -100,6 +122,53 @@ impl HubInbox {
             active_waiters: Arc::clone(&self.active_peer_waiters),
             key: peer_id.to_string(),
         }
+    }
+
+    fn register_room_peer_waiter(
+        &self,
+        room_id: &str,
+        peer_id: &str,
+        session_id: Option<&str>,
+    ) -> RoomPeerWaiterGuard {
+        let key: RoomPeerWaiterKey = (
+            room_id.to_string(),
+            peer_id.to_string(),
+            session_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        );
+        let mut waiters = self
+            .active_room_peer_waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *waiters.entry(key.clone()).or_insert(0) += 1;
+        RoomPeerWaiterGuard {
+            active: Arc::clone(&self.active_room_peer_waiters),
+            key,
+        }
+    }
+
+    /// True when `peer_id` is actively blocked in `flock_wait_inbox(room_id=...)` for `room_id`.
+    /// With `explicit_session`, only waiters that are session-agnostic or registered for that
+    /// exact session count.
+    pub fn has_room_peer_waiter(
+        &self,
+        room_id: &str,
+        peer_id: &str,
+        explicit_session: Option<&str>,
+    ) -> bool {
+        let explicit = explicit_session.map(str::trim).filter(|s| !s.is_empty());
+        self.active_room_peer_waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|((r, p, wsid), count)| {
+                *count > 0
+                    && r == room_id
+                    && p == peer_id
+                    && (explicit.is_none() || wsid.is_none() || wsid.as_deref() == explicit)
+            })
     }
 
     pub fn has_room_waiter(&self, room_id: &str) -> bool {
@@ -220,6 +289,7 @@ impl HubInbox {
         store: &FlockStore,
         room_id: &str,
         exclude_peer: Option<&str>,
+        waiter_session_id: Option<&str>,
         after_message_id: Option<&str>,
         timeout_secs: u64,
     ) -> Result<HubWaitResult> {
@@ -246,6 +316,10 @@ impl HubInbox {
 
         let notify = self.room_notify(room_id).await;
         let _guard = self.register_room_waiter(room_id);
+        // Held for the whole wait (dropped on return or future cancellation) so enqueue can
+        // absorb replies addressed to this peer instead of spawning a CLI turn.
+        let _peer_guard =
+            exclude_peer.map(|pid| self.register_room_peer_waiter(room_id, pid, waiter_session_id));
         let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs.max(1));
 
         loop {

@@ -661,3 +661,266 @@ async fn goal_dispatch_checks_room_ownership() {
     let link_b = state.store.find_room_links_by_local(&room_b).unwrap();
     assert!(link_b.iter().all(|l| l.origin_token_id.as_deref() == Some("tok-b")));
 }
+
+// ---------------------------------------------------------------------------------------------
+// Task 3: active room waiters + Step 5 fallback
+// ---------------------------------------------------------------------------------------------
+
+fn waiter_state(pref: DispatchPreference) -> (Arc<HubState>, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = FlockStore::open(dir.path()).unwrap();
+    let state = HubState::new(store);
+    state
+        .store
+        .upsert_peer(&custom_peer("tui-peer", pref, true))
+        .unwrap();
+    (state, dir)
+}
+
+fn send_req(room_id: &str, peer: &str, strategy: SessionStrategy) -> SendMessageRequest {
+    SendMessageRequest {
+        from_peer: Some("human".into()),
+        from_session: None,
+        room_id: Some(room_id.to_string()),
+        room_title: None,
+        targets: vec![TargetRoute {
+            peer_id: peer.to_string(),
+            session_strategy: strategy,
+        }],
+        content: "ping".into(),
+        reply_to: None,
+        attachments: None,
+    }
+}
+
+fn spawn_waiter(
+    state: &Arc<HubState>,
+    room: &str,
+    peer: &str,
+    session: Option<&str>,
+) -> tokio::task::JoinHandle<flock_hub::inbox::HubWaitResult> {
+    let st = Arc::clone(state);
+    let (room, peer, session) = (room.to_string(), peer.to_string(), session.map(str::to_string));
+    tokio::spawn(async move {
+        st.hub_inbox()
+            .wait_room_messages(&st.store, &room, Some(&peer), session.as_deref(), None, 20)
+            .await
+            .unwrap()
+    })
+}
+
+async fn wait_for_waiter(state: &Arc<HubState>, room: &str, peer: &str) {
+    for _ in 0..200 {
+        if state.hub_inbox().has_room_peer_waiter(room, peer, None) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("waiter never registered");
+}
+
+#[tokio::test]
+async fn room_peer_waiter_registry_is_session_aware_and_cancel_safe() {
+    let (state, _dir) = waiter_state(DispatchPreference::CliOnly);
+    let room = state.store.ensure_room(None, Some("r")).unwrap();
+    let inbox = state.hub_inbox();
+    assert!(!inbox.has_room_peer_waiter(&room.id, "tui-peer", None));
+
+    let h = spawn_waiter(&state, &room.id, "tui-peer", Some("s1"));
+    wait_for_waiter(&state, &room.id, "tui-peer").await;
+    assert!(inbox.has_room_peer_waiter(&room.id, "tui-peer", None));
+    assert!(inbox.has_room_peer_waiter(&room.id, "tui-peer", Some("s1")));
+    assert!(!inbox.has_room_peer_waiter(&room.id, "tui-peer", Some("s2")));
+    assert!(!inbox.has_room_peer_waiter(&room.id, "other-peer", None));
+    assert!(!inbox.has_room_peer_waiter("other-room", "tui-peer", None));
+
+    // Whitespace session normalises to "session-agnostic".
+    let h2 = spawn_waiter(&state, &room.id, "tui-peer", Some("   "));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(inbox.has_room_peer_waiter(&room.id, "tui-peer", Some("s2")));
+
+    // Dropping (cancelling) the futures releases the registrations.
+    h.abort();
+    h2.abort();
+    for _ in 0..200 {
+        if !inbox.has_room_peer_waiter(&room.id, "tui-peer", None) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!inbox.has_room_peer_waiter(&room.id, "tui-peer", None));
+}
+
+#[tokio::test]
+async fn active_room_waiter_absorbs_auto_and_matching_existing_on_cli_only_peer() {
+    let (state, _dir) = waiter_state(DispatchPreference::CliOnly);
+    let room = state.store.ensure_room(None, Some("r")).unwrap();
+
+    // Auto
+    let waiter = spawn_waiter(&state, &room.id, "tui-peer", Some("sess-1"));
+    wait_for_waiter(&state, &room.id, "tui-peer").await;
+    let t = Instant::now();
+    let resp = flock_hub::queue::validate_and_enqueue(
+        &state,
+        send_req(&room.id, "tui-peer", SessionStrategy::Auto),
+    )
+    .await
+    .unwrap();
+    let d = &resp.deliveries[0];
+    assert_eq!(d.status, DeliveryStatus::Delivered);
+    assert_eq!(d.attempts, 1);
+    let res = tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .expect("waiter must be woken immediately")
+        .unwrap();
+    assert!(t.elapsed() < Duration::from_secs(5));
+    assert!(!res.timed_out);
+    assert_eq!(res.messages.len(), 1);
+    assert_eq!(res.messages[0].id, resp.message_id);
+
+    // Nothing pending for the CLI queue worker, and the pull-inbox queue is not polluted.
+    assert!(state
+        .store
+        .list_deliveries(None, 50)
+        .unwrap()
+        .iter()
+        .all(|d| d.status != DeliveryStatus::Queued));
+    let pull = state.hub_inbox().wait_peer_inbox("tui-peer", 1).await;
+    assert!(pull.timed_out && pull.messages.is_empty());
+
+    // Existing matching the waiter's session.
+    let waiter = spawn_waiter(&state, &room.id, "tui-peer", Some("sess-1"));
+    wait_for_waiter(&state, &room.id, "tui-peer").await;
+    let resp = flock_hub::queue::validate_and_enqueue(
+        &state,
+        send_req(
+            &room.id,
+            "tui-peer",
+            SessionStrategy::Existing {
+                session_id: "sess-1".into(),
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.deliveries[0].status, DeliveryStatus::Delivered);
+    let res = tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(res.messages.len(), 1);
+    let pull = state.hub_inbox().wait_peer_inbox("tui-peer", 1).await;
+    assert!(pull.timed_out && pull.messages.is_empty());
+}
+
+#[tokio::test]
+async fn non_matching_existing_and_new_still_enqueue_for_waiting_peer() {
+    let (state, _dir) = waiter_state(DispatchPreference::CliOnly);
+    let room = state.store.ensure_room(None, Some("r")).unwrap();
+    let waiter = spawn_waiter(&state, &room.id, "tui-peer", Some("sess-1"));
+    wait_for_waiter(&state, &room.id, "tui-peer").await;
+
+    let other = flock_hub::queue::validate_and_enqueue(
+        &state,
+        send_req(
+            &room.id,
+            "tui-peer",
+            SessionStrategy::Existing {
+                session_id: "sess-other".into(),
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(other.deliveries[0].status, DeliveryStatus::Queued);
+
+    let new = flock_hub::queue::validate_and_enqueue(
+        &state,
+        send_req(
+            &room.id,
+            "tui-peer",
+            SessionStrategy::New {
+                title: None,
+                cwd: None,
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(new.deliveries[0].status, DeliveryStatus::Queued);
+    waiter.abort();
+}
+
+#[tokio::test]
+async fn step5_fallback_does_not_hijack_unrelated_idle_session() {
+    let (state, _dir) = waiter_state(DispatchPreference::AppFirst);
+    let mk_session = |peer: &str, sid: &str, ws: &str| SessionRef {
+        peer_id: peer.to_string(),
+        session_id: sid.to_string(),
+        title: None,
+        workspace_path: Some(ws.to_string()),
+        run_state: RunState::Idle,
+        updated_at: now_unix_ms(),
+        summary: None,
+    };
+    state
+        .store
+        .upsert_session(&mk_session("tui-peer", "s-unrelated", "/work/other"))
+        .unwrap();
+    let room = state.store.ensure_room(None, Some("r")).unwrap();
+
+    // Unknown caller workspace + allow_new_session=true -> start fresh, no hijack.
+    let resp = flock_hub::queue::validate_and_enqueue(
+        &state,
+        send_req(&room.id, "tui-peer", SessionStrategy::Auto),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.deliveries[0].target_session, None);
+
+    // New sessions disallowed -> legacy fallback to any Idle session.
+    state
+        .store
+        .upsert_peer(&custom_peer("tui-peer", DispatchPreference::AppFirst, false))
+        .unwrap();
+    let resp = flock_hub::queue::validate_and_enqueue(
+        &state,
+        send_req(&room.id, "tui-peer", SessionStrategy::Auto),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        resp.deliveries[0].target_session.as_deref(),
+        Some("s-unrelated")
+    );
+
+    // Workspace-matching Idle session is preferred even when new sessions are allowed.
+    state
+        .store
+        .upsert_peer(&custom_peer("tui-peer", DispatchPreference::AppFirst, true))
+        .unwrap();
+    state
+        .store
+        .upsert_peer(&custom_peer("caller-peer", DispatchPreference::AppFirst, true))
+        .unwrap();
+    state
+        .store
+        .upsert_session(&mk_session("tui-peer", "s-match", "/work/a"))
+        .unwrap();
+    state
+        .store
+        .upsert_session(&mk_session("caller-peer", "caller-sess", "/work/a/"))
+        .unwrap();
+    // Fresh room: earlier deliveries would otherwise create room-affinity.
+    let room2 = state.store.ensure_room(None, Some("r2")).unwrap();
+    let mut req = send_req(&room2.id, "tui-peer", SessionStrategy::Auto);
+    req.from_peer = Some("caller-peer".into());
+    req.from_session = Some("caller-sess".into());
+    let resp = flock_hub::queue::validate_and_enqueue(&state, req)
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.deliveries[0].target_session.as_deref(),
+        Some("s-match")
+    );
+}

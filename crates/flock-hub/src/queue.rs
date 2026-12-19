@@ -426,7 +426,25 @@ async fn validate_and_enqueue_inner(
         } else {
             false
         };
-        let immediate_delivered = is_human_target || is_pull_inbox_target;
+        // A peer actively blocked in `flock_wait_inbox(room_id=...)` absorbs replies for this
+        // room directly (any dispatch preference, incl. CliOnly TUI peers): no queue / CLI spawn.
+        // Kept independent of `is_pull_inbox_target`, and NOT pushed into `peer_queues`; the
+        // waiter is woken by `notify_room` below.
+        let waiting_room_peer = peer_opt.as_ref().is_some_and(|tp| {
+            if matches!(tp.endpoint, PeerEndpoint::Remote { .. }) {
+                return false;
+            }
+            match &target.session_strategy {
+                SessionStrategy::New { .. } => false,
+                SessionStrategy::Existing { session_id } => state
+                    .hub_inbox
+                    .has_room_peer_waiter(&room.id, &tp.id, Some(session_id)),
+                SessionStrategy::Auto => {
+                    state.hub_inbox.has_room_peer_waiter(&room.id, &tp.id, None)
+                }
+            }
+        });
+        let immediate_delivered = is_human_target || is_pull_inbox_target || waiting_room_peer;
         let delivery = DeliveryRecord {
             id: format!("del-{}", Uuid::new_v4()),
             message_id: message.id.clone(),
@@ -765,10 +783,10 @@ async fn resolve_initial_session(
                 return Ok(Some(sid));
             }
 
+            let caller_workspace = resolve_caller_workspace(state, from_peer, from_session).await;
+
             // 4. Delegate to registered HarnessRuntimeAdapter when present
             if let Some(adapter) = state.runtime_adapter(peer.harness_kind) {
-                let caller_workspace =
-                    resolve_caller_workspace(state, from_peer, from_session).await;
                 let ctx = AdapterRoutingContext {
                     room_id: room_id.to_string(),
                     caller_workspace,
@@ -779,7 +797,23 @@ async fn resolve_initial_session(
 
             let sessions = state.store.list_sessions(Some(&peer.id))?;
 
-            // 5. Fallback: Prefer Idle, then Busy/WaitingApproval, then any non-Offline session
+            // 5. Fallback. Prefer an Idle session in the caller's workspace. When there is no
+            //    workspace match (or no known caller workspace) and new sessions are allowed,
+            //    start a new one instead of hijacking an unrelated session.
+            if let Some(ref ws) = caller_workspace
+                && let Some(m) = sessions.iter().find(|s| {
+                    s.run_state == RunState::Idle
+                        && s.workspace_path
+                            .as_deref()
+                            .is_some_and(|w| workspace_paths_match(w, ws))
+                })
+            {
+                return Ok(Some(m.session_id.clone()));
+            }
+            if peer.permissions.allow_new_session {
+                return Ok(None);
+            }
+            // New sessions disallowed: fall back to any Idle, then any non-Offline session.
             if let Some(idle) = sessions.iter().find(|s| s.run_state == RunState::Idle) {
                 return Ok(Some(idle.session_id.clone()));
             }
@@ -789,6 +823,15 @@ async fn resolve_initial_session(
             Ok(None)
         }
     }
+}
+
+fn workspace_paths_match(a: &str, b: &str) -> bool {
+    fn norm(p: &str) -> String {
+        let t = p.trim().replace('\\', "/");
+        let t = t.trim_end_matches('/');
+        if t.is_empty() { "/".to_string() } else { t.to_string() }
+    }
+    norm(a) == norm(b)
 }
 
 pub fn spawn_queue_worker(state: Arc<HubState>) {
