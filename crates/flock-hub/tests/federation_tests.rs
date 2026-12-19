@@ -7567,3 +7567,116 @@ async fn inbound_dsh_cli_only_skips_30s_idle_wait() {
     assert!(started.elapsed() < Duration::from_secs(3));
     assert_eq!(idle_checks.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn federated_list_sessions_forwards_filter_without_double_offset() {
+    let node_mac = start_federated_node("mac-ls-flt", None).await;
+    let node_win = start_federated_node("win-ls-flt", None).await;
+    let http = reqwest::Client::new();
+
+    enable_federation(
+        &http,
+        &node_win,
+        FederationListenMode::LoopbackOnly,
+        false,
+        Some(&node_win.base_url),
+        vec![],
+        false,
+        false,
+    )
+    .await;
+
+    let base_ts = now_unix_secs();
+    let (_win_ws_tx, _win_inj) = connect_mock_adapter_with_sessions(
+        &format!("ws://127.0.0.1:{}", node_win.addr.port()),
+        &node_win.peer_token,
+        "dsh",
+        vec![
+            SessionRef {
+                peer_id: "dsh".into(),
+                session_id: "sess-4".into(),
+                title: Some("Newest".into()),
+                workspace_path: Some("C:\\repo".into()),
+                run_state: RunState::Idle,
+                summary: None,
+                updated_at: base_ts + 40,
+            },
+            SessionRef {
+                peer_id: "dsh".into(),
+                session_id: "sess-3".into(),
+                title: Some("Second".into()),
+                workspace_path: Some("C:\\repo".into()),
+                run_state: RunState::Idle,
+                summary: None,
+                updated_at: base_ts + 30,
+            },
+            SessionRef {
+                peer_id: "dsh".into(),
+                session_id: "sess-2".into(),
+                title: Some("Third".into()),
+                workspace_path: Some("C:\\repo".into()),
+                run_state: RunState::Idle,
+                summary: None,
+                updated_at: base_ts + 20,
+            },
+            SessionRef {
+                peer_id: "dsh".into(),
+                session_id: "sess-1".into(),
+                title: Some("Oldest".into()),
+                workspace_path: Some("C:\\repo".into()),
+                run_state: RunState::Idle,
+                summary: None,
+                updated_at: base_ts + 10,
+            },
+        ],
+    )
+    .await;
+
+    let tok_res: Value = http
+        .post(format!("{}/api/v1/federation/tokens", node_win.base_url))
+        .bearer_auth(&node_win.admin_token)
+        .json(&json!({ "label": "mac-ls" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let win_tok = tok_res["token"].as_str().unwrap().to_string();
+
+    http.post(format!("{}/api/v1/federation/hubs", node_mac.base_url))
+        .bearer_auth(&node_mac.admin_token)
+        .json(&json!({
+            "display_name": "WinLs",
+            "url": node_win.base_url,
+            "auth_token": win_tok,
+            "peer_prefix": "win",
+            "auto_sync_peers": true
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    assert!(
+        wait_until(Duration::from_secs(5), || async {
+            node_mac.state.store.get_peer("win:dsh").unwrap().is_some()
+        })
+        .await
+    );
+
+    let page = node_mac
+        .state
+        .list_sessions_filtered_for_peer(
+            "win:dsh",
+            &flock_core::SessionFilter {
+                limit: Some(2),
+                offset: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("federated list_sessions should forward filter cleanly");
+    let ids: Vec<&str> = page.iter().map(|s| s.session_id.as_str()).collect();
+    assert_eq!(ids, vec!["sess-3", "sess-2"]);
+    assert!(page.iter().all(|s| s.peer_id == "win:dsh"));
+}

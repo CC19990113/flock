@@ -2094,7 +2094,7 @@ impl FederationManager {
                 "list_sessions",
                 "/api/v1/federation/sessions",
                 &req_payload,
-                Duration::from_secs(4),
+                Duration::from_secs(15),
             )
             .await?
         } else {
@@ -2105,7 +2105,7 @@ impl FederationManager {
                     url.trim_end_matches('/')
                 ))
                 .json(&req_payload)
-                .timeout(Duration::from_secs(4));
+                .timeout(Duration::from_secs(15));
             if let Some(tok) = resolve_standalone_auth_token(state, auth_ref.as_deref()) {
                 req_builder = req_builder.bearer_auth(tok);
             }
@@ -2188,7 +2188,7 @@ impl FederationManager {
         let mut ws_transport_err: Option<FlockError> = None;
         if let Some(conn) = self.get_active_conn_for_hub(&hub).await {
             match conn
-                .send_rpc_classified("get_work_record", rpc_payload, Duration::from_secs(15))
+                .send_rpc_classified("get_work_record", rpc_payload, Duration::from_secs(25))
                 .await
             {
                 Ok(val) => {
@@ -2227,7 +2227,7 @@ impl FederationManager {
             .finish();
         let path = format!("/api/v1/federation/work-record?{encoded_query}");
         let (_, val) = self
-            .http_get_hub(&state.http_client, &hub, &path, Duration::from_secs(15))
+            .http_get_hub(&state.http_client, &hub, &path, Duration::from_secs(25))
             .await
             .map_err(|http_err| match ws_transport_err {
                 Some(ws_err) => merge_ws_and_http_fallback_error(ws_err, http_err),

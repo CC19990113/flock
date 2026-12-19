@@ -1374,11 +1374,10 @@ impl HubState {
         let canonical_id = peer.id.as_str();
 
         if matches!(peer.endpoint, PeerEndpoint::Remote { .. }) {
-            let remote_sessions = self
+            return self
                 .federation
-                .list_remote_sessions(self, &peer, &SessionFilter::default())
-                .await?;
-            return Ok(apply_session_filter(remote_sessions, filter));
+                .list_remote_sessions(self, &peer, filter)
+                .await;
         }
 
         if let Some(adapter) = self.runtime_adapter(peer.harness_kind) {
