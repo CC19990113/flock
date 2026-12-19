@@ -483,7 +483,7 @@ fn percent_decode_simple(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn constant_time_eq(a: &str, b: &str) -> bool {
+pub(crate) fn constant_time_eq(a: &str, b: &str) -> bool {
     let ab = a.as_bytes();
     let bb = b.as_bytes();
     let mut diff = ab.len() ^ bb.len();

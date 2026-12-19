@@ -1,6 +1,8 @@
 pub mod auth;
 pub mod error;
 pub mod federation;
+pub mod federation_iroh;
+pub(crate) mod federation_transport;
 pub mod goal;
 pub mod inbox;
 pub mod mcp;
