@@ -8,6 +8,7 @@ import React, {
 } from "react";
 import {
   Ban,
+  Compass,
   Globe,
   History,
   MessageSquare,
@@ -47,6 +48,10 @@ import { FederationView } from "./components/FederationView";
 import { GoalsView } from "./components/GoalsView";
 import { LogsView } from "./components/LogsView";
 import { McpHubView } from "./components/McpHubView";
+import {
+  OnboardingWizard,
+  type OnboardingJumpTab,
+} from "./components/OnboardingWizard";
 import { RoomsView } from "./components/RoomsView";
 import { RosterView } from "./components/RosterView";
 import { SessionGraphView } from "./components/SessionGraphView";
@@ -289,6 +294,7 @@ function formatGoalAttentionToast(attn: GoalAttentionPayload, t: Messages): stri
 }
 
 const SIDEBAR_COLLAPSED_KEY = "flock.desktop.sidebarCollapsed.v1";
+const ONBOARDING_DONE_KEY = "flock.desktop.onboardingCompleted.v1";
 
 export const App: React.FC = () => {
   const { t, resolvedTheme } = usePreferences();
@@ -359,6 +365,14 @@ export const App: React.FC = () => {
   const [sgProgress, setSgProgress] = useState<SessionGraphProgressPayload | null>(null);
   const [wizardOpen, setWizardOpen] = useState(false);
   const [wizardDismissed, setWizardDismissed] = useState(false);
+  const [onboardingOpen, setOnboardingOpen] = useState<boolean>(() => {
+    if (typeof window === "undefined") return false;
+    try {
+      return window.localStorage.getItem(ONBOARDING_DONE_KEY) !== "1";
+    } catch {
+      return false;
+    }
+  });
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
@@ -1378,7 +1392,7 @@ export const App: React.FC = () => {
         if (setup.progress) {
           setSgProgress(setup.progress);
         }
-        if (!setupCheckedRef.current) {
+        if (!setupCheckedRef.current && !onboardingOpen) {
           setupCheckedRef.current = true;
           if (!setup.initialized && !wizardDismissed) {
             setWizardOpen(true);
@@ -1389,7 +1403,7 @@ export const App: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [online, wizardDismissed]);
+  }, [online, wizardDismissed, onboardingOpen]);
 
   // Polling fallback while SessionGraph sync is running
   useEffect(() => {
@@ -1948,6 +1962,16 @@ export const App: React.FC = () => {
               </Popover.Content>
             </Popover.Portal>
           </Popover.Root>
+          <UiTooltip content={t.app.onboardingTooltip} side="bottom">
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => setOnboardingOpen(true)}
+            >
+              <Compass size={13} />
+              {t.app.onboardingBtn}
+            </button>
+          </UiTooltip>
           <UiTooltip content={t.app.killSwitchTooltip} side="bottom">
             <button
               type="button"
@@ -2325,12 +2349,40 @@ export const App: React.FC = () => {
                 onCheckUpdate={() => void handleCheckUpdate(false)}
                 onInstallUpdate={() => void handleInstallUpdate()}
                 onOpenReleaseUrl={(url) => void handleOpenExternalUrl(url)}
+                onReplayOnboarding={() => setOnboardingOpen(true)}
               />
             )}
           </div>
         </main>
       </div>
       </div>
+
+      <OnboardingWizard
+        open={onboardingOpen}
+        onlinePeersCount={peersOnlineCount}
+        totalPeersCount={visiblePeers.length}
+        integratedHarnessesCount={harnesses.filter((h) => h.applied).length}
+        onSkip={() => {
+          try {
+            window.localStorage.setItem(ONBOARDING_DONE_KEY, "1");
+          } catch {
+            // ignore storage errors
+          }
+          setOnboardingOpen(false);
+        }}
+        onFinish={(jumpTo?: OnboardingJumpTab) => {
+          try {
+            window.localStorage.setItem(ONBOARDING_DONE_KEY, "1");
+          } catch {
+            // ignore storage errors
+          }
+          if (jumpTo) {
+            setupCheckedRef.current = true;
+            switchTab(jumpTo);
+          }
+          setOnboardingOpen(false);
+        }}
+      />
 
       <SessionGraphWizard
         isOpen={wizardOpen}

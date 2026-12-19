@@ -4,6 +4,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Compass,
   Download,
   ExternalLink,
   Globe,
@@ -185,6 +186,7 @@ interface SettingsViewProps {
   onCheckUpdate?: () => void;
   onInstallUpdate?: () => void;
   onOpenReleaseUrl?: (url: string) => void;
+  onReplayOnboarding?: () => void;
 }
 
 function formatUpdateBytes(bytes?: number | null): string {
@@ -202,6 +204,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onCheckUpdate,
   onInstallUpdate,
   onOpenReleaseUrl,
+  onReplayOnboarding,
 }) => {
   const {
     preferences,
@@ -669,14 +672,26 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </div>
             </div>
           </div>
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={resetPreferences}
-          >
-            <RotateCcw size={13} />
-            {t.settings.resetDefaults}
-          </button>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            {onReplayOnboarding && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={onReplayOnboarding}
+              >
+                <Compass size={13} />
+                {t.settings.replayOnboarding}
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={resetPreferences}
+            >
+              <RotateCcw size={13} />
+              {t.settings.resetDefaults}
+            </button>
+          </div>
         </section>
       </div>
     </div>

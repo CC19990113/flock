@@ -1,7 +1,9 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
   Activity,
+  BookOpen,
   Check,
+  ChevronUp,
   Copy,
   Download,
   Globe,
@@ -11,6 +13,7 @@ import {
   Plus,
   Radio,
   RefreshCw,
+  ShieldAlert,
   ShieldCheck,
   Trash2,
   Wifi,
@@ -62,6 +65,10 @@ async function copyText(text: string): Promise<boolean> {
     return false;
   }
 }
+
+const FEDERATION_GUIDE_PREF_KEY = "flock.desktop.federationGuideOpen.v1";
+
+type FederationGuideMode = "iroh" | "lan" | "tunnel";
 
 export const FederationView: React.FC<FederationViewProps> = ({
   online,
@@ -119,7 +126,31 @@ export const FederationView: React.FC<FederationViewProps> = ({
   const [confirmDeleteHub, setConfirmDeleteHub] = useState<RemoteHubSummary | null>(null);
   const [deletingHub, setDeletingHub] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [guideUserPref, setGuideUserPref] = useState<boolean | null>(() => {
+    if (typeof window === "undefined") return null;
+    try {
+      const saved = window.localStorage.getItem(FEDERATION_GUIDE_PREF_KEY);
+      if (saved === "1") return true;
+      if (saved === "0") return false;
+      return null;
+    } catch {
+      return null;
+    }
+  });
+  const [guideMode, setGuideMode] = useState<FederationGuideMode>("iroh");
   const lastSyncedConfigKeyRef = useRef<string>("");
+
+  const guideOpen =
+    guideUserPref !== null ? guideUserPref : (status?.hubs.length ?? 0) === 0;
+
+  const setGuideOpen = (next: boolean) => {
+    setGuideUserPref(next);
+    try {
+      window.localStorage.setItem(FEDERATION_GUIDE_PREF_KEY, next ? "1" : "0");
+    } catch {
+      // ignore storage errors
+    }
+  };
 
   useEffect(() => {
     if (!status) return;
@@ -472,7 +503,15 @@ export const FederationView: React.FC<FederationViewProps> = ({
             </>
           )}
         </div>
-        <div style={{ display: "flex", gap: 8 }}>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => setGuideOpen(!guideOpen)}
+          >
+            <BookOpen size={13} />
+            {guideOpen ? t.federation.guideBtnHide : t.federation.guideBtnShow}
+          </button>
           <button
             type="button"
             className="btn btn-sm"
@@ -493,6 +532,148 @@ export const FederationView: React.FC<FederationViewProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Standalone Remote Federation Usage Guide */}
+      {guideOpen && (() => {
+        const activeSummary =
+          guideMode === "iroh"
+            ? t.federation.guideModeIrohSummary
+            : guideMode === "lan"
+              ? t.federation.guideModeLanSummary
+              : t.federation.guideModeTunnelSummary;
+        const activeSteps =
+          guideMode === "iroh"
+            ? t.federation.guideModeIrohSteps
+            : guideMode === "lan"
+              ? t.federation.guideModeLanSteps
+              : t.federation.guideModeTunnelSteps;
+        return (
+          <section className="card fed-guide-card" aria-label={t.federation.guideTitle}>
+            <div className="fed-guide-header">
+              <div>
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 8,
+                    fontWeight: 650,
+                    fontSize: "var(--text-md)",
+                  }}
+                >
+                  <BookOpen size={16} style={{ color: "var(--blue)" }} />
+                  <span>{t.federation.guideTitle}</span>
+                </div>
+                <div
+                  style={{
+                    fontSize: "var(--text-xs)",
+                    color: "var(--text-muted)",
+                    marginTop: 3,
+                  }}
+                >
+                  {t.federation.guideSubtitle}
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => setGuideOpen(false)}
+              >
+                <ChevronUp size={13} />
+                {t.federation.guideBtnHide}
+              </button>
+            </div>
+
+            <div className="fed-guide-tabs" role="tablist">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={guideMode === "iroh"}
+                className={`fed-guide-tab ${guideMode === "iroh" ? "active" : ""}`}
+                onClick={() => setGuideMode("iroh")}
+              >
+                <Globe size={13} />
+                <span>{t.federation.guideModeIrohTab}</span>
+                <span className="pill green">{t.federation.guideModeIrohBadge}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={guideMode === "lan"}
+                className={`fed-guide-tab ${guideMode === "lan" ? "active" : ""}`}
+                onClick={() => setGuideMode("lan")}
+              >
+                <Wifi size={13} />
+                <span>{t.federation.guideModeLanTab}</span>
+                <span className="pill slate">{t.federation.guideModeLanBadge}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={guideMode === "tunnel"}
+                className={`fed-guide-tab ${guideMode === "tunnel" ? "active" : ""}`}
+                onClick={() => setGuideMode("tunnel")}
+              >
+                <Link2 size={13} />
+                <span>{t.federation.guideModeTunnelTab}</span>
+                <span className="pill slate">{t.federation.guideModeTunnelBadge}</span>
+              </button>
+            </div>
+
+            <div className="fed-guide-summary">{activeSummary}</div>
+
+            <div className="fed-guide-steps">
+              {activeSteps.map((step, idx) => (
+                <div key={step.title} className="fed-guide-step">
+                  <span className="fed-guide-step-num">{idx + 1}</span>
+                  <div>
+                    <div className="fed-guide-step-title">{step.title}</div>
+                    <div className="fed-guide-step-detail">{step.detail}</div>
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            <div className="fed-guide-usage">
+              <div style={{ fontWeight: 650, fontSize: "var(--text-xs)" }}>
+                {t.federation.guideUsageTitle}
+              </div>
+              <div className="fed-guide-usage-grid">
+                {t.federation.guideUsageItems.map((item) => (
+                  <div key={item.label} className="fed-guide-usage-item">
+                    <div
+                      style={{
+                        fontWeight: 600,
+                        fontSize: "var(--text-xs)",
+                        color: "var(--text-primary)",
+                      }}
+                    >
+                      {item.label}
+                    </div>
+                    <div
+                      style={{
+                        marginTop: 3,
+                        fontSize: "var(--text-xs)",
+                        color: "var(--text-muted)",
+                        lineHeight: 1.5,
+                      }}
+                    >
+                      {item.detail}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="fed-guide-security">
+              <ShieldAlert
+                size={14}
+                style={{ color: "var(--amber)", flexShrink: 0, marginTop: 1 }}
+              />
+              <span>{t.federation.guideSecurityNote}</span>
+            </div>
+          </section>
+        );
+      })()}
 
       {status?.bind_error && (
         <div className="banner paused">
