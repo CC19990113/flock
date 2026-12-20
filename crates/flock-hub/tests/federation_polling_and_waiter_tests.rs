@@ -805,9 +805,10 @@ async fn start_node_with_empty_scope_token(name: &str) -> Node {
         flock_adapter_antigravity::AntigravityLayout::from_installer_paths(&asset_paths.installer);
     let agy_adapter = flock_adapter_antigravity::AntigravityRuntimeAdapter::with_layout(agy_layout)
         .without_system_agy_probe();
+    let peer_token = format!("peer-token-{name}");
     let state = HubState::with_all_options_and_tokens(
         store,
-        Some(format!("peer-token-{name}")),
+        Some(peer_token.clone()),
         Some(admin_token.clone()),
         0,
         Arc::new(SessionGraphEngine::new(SessionGraphConfig::isolated(
@@ -833,6 +834,7 @@ async fn start_node_with_empty_scope_token(name: &str) -> Node {
         addr,
         base_url: format!("http://127.0.0.1:{}", addr.port()),
         state,
+        peer_token,
         admin_token,
         http: reqwest::Client::new(),
         _dir: dir,
