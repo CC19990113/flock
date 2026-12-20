@@ -4252,33 +4252,17 @@ pub async fn handle_federation_rpc(
             }
             let req: WrReq = serde_json::from_value(params)
                 .map_err(|e| FlockError::InvalidRequest(format!("invalid work_record params: {e}")))?;
-            let wr = if let Some(sid) = req
-                .session_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                crate::routes::compute_work_record_for_session(
-                    state,
-                    req.source,
-                    sid.to_string(),
-                    req.target_time_ms,
-                    req.message_content,
-                )
-                .await?
-            } else if let (Some(rid), Some(mid)) = (
-                req.room_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-                req.message_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty()),
-            ) {
-                crate::routes::compute_message_work_record(state, rid, mid).await?
-            } else {
-                return Err(FlockError::InvalidRequest(
-                    "get_work_record requires session_id or (room_id and message_id)".to_string(),
-                ));
-            };
+            let wr = resolve_federation_work_record(
+                state,
+                Some(caller),
+                req.room_id.as_deref(),
+                req.message_id.as_deref(),
+                req.source,
+                req.session_id.as_deref(),
+                req.target_time_ms,
+                req.message_content,
+            )
+            .await?;
             Ok(serde_json::to_value(wr)?)
         }
         "dispatch_message" => {
@@ -7090,38 +7074,107 @@ pub struct FederationWorkRecordQuery {
     pub message_content: Option<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn resolve_federation_work_record(
+    state: &HubState,
+    caller: Option<FederationCallerContext<'_>>,
+    room_id: Option<&str>,
+    message_id: Option<&str>,
+    source: Option<String>,
+    session_id: Option<&str>,
+    target_time_ms: Option<i64>,
+    message_content: Option<String>,
+) -> Result<MessageWorkRecordResponse> {
+    let denied = || FlockError::PermissionDenied(ROOM_NOT_ACCESSIBLE_MSG.into());
+    let rid_opt = room_id.map(str::trim).filter(|s| !s.is_empty());
+    let mid_opt = message_id.map(str::trim).filter(|s| !s.is_empty());
+    let sid_opt = session_id.map(str::trim).filter(|s| !s.is_empty());
+
+    if let Some(sid) = sid_opt {
+        if let Some(caller_ctx) = caller {
+            if let Some(rid) = rid_opt {
+                if !caller_owns_room(state, rid, caller_ctx)? {
+                    return Err(denied());
+                }
+                let rooms = state.store.find_room_ids_for_session(sid)?;
+                if !rooms.iter().any(|r| r == rid) {
+                    return Err(denied());
+                }
+            } else {
+                let rooms = state.store.find_room_ids_for_session(sid)?;
+                let mut owns_any = false;
+                for rid in rooms {
+                    if caller_owns_room(state, &rid, caller_ctx)? {
+                        owns_any = true;
+                        break;
+                    }
+                }
+                if !owns_any {
+                    return Err(denied());
+                }
+            }
+        }
+        crate::routes::compute_work_record_for_session(
+            state,
+            source,
+            sid.to_string(),
+            target_time_ms,
+            message_content,
+        )
+        .await
+    } else if let (Some(rid), Some(mid)) = (rid_opt, mid_opt) {
+        if let Some(caller_ctx) = caller
+            && !caller_owns_room(state, rid, caller_ctx)?
+        {
+            return Err(denied());
+        }
+        crate::routes::compute_message_work_record(state, rid, mid).await
+    } else {
+        Err(FlockError::InvalidRequest(
+            "work-record requires session_id or (room_id and message_id)".to_string(),
+        ))
+    }
+}
+
 pub async fn federation_work_record_route(
     Query(q): Query<FederationWorkRecordQuery>,
     State(state): State<Arc<HubState>>,
+    auth_role: Option<Extension<crate::auth::AuthRole>>,
+    fed_id: Option<Extension<crate::auth::FederationCallerIdentity>>,
 ) -> ApiResult<MessageWorkRecordResponse> {
-    let wr = if let Some(sid) = q
-        .session_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        crate::routes::compute_work_record_for_session(
-            &state,
-            q.source,
-            sid.to_string(),
-            q.target_time_ms,
-            q.message_content,
-        )
-        .await?
-    } else if let (Some(rid), Some(mid)) = (
-        q.room_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-        q.message_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty()),
-    ) {
-        crate::routes::compute_message_work_record(&state, rid, mid).await?
+    let is_admin = matches!(
+        auth_role,
+        Some(Extension(crate::auth::AuthRole::Admin))
+    );
+    let caller_opt = if is_admin {
+        None
     } else {
-        return Err(FlockError::InvalidRequest(
-            "work-record requires session_id or (room_id and message_id)".to_string(),
-        )
-        .into());
+        let Some(Extension(ref identity)) = fed_id else {
+            return Err(
+                FlockError::PermissionDenied(ROOM_NOT_ACCESSIBLE_MSG.into()).into(),
+            );
+        };
+        if !state.federation.is_enabled().await {
+            return Err(
+                FlockError::PermissionDenied(ROOM_NOT_ACCESSIBLE_MSG.into()).into(),
+            );
+        }
+        Some(FederationCallerContext {
+            token_id: Some(identity.token_id.as_str()),
+            verified_node_id: identity.remote_node_id.as_deref(),
+        })
     };
+    let wr = resolve_federation_work_record(
+        &state,
+        caller_opt,
+        q.room_id.as_deref(),
+        q.message_id.as_deref(),
+        q.source,
+        q.session_id.as_deref(),
+        q.target_time_ms,
+        q.message_content,
+    )
+    .await?;
     Ok(Json(wr))
 }
 
