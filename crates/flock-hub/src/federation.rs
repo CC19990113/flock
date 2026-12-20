@@ -16,7 +16,8 @@ use flock_core::{
     normalize_federation_url,
     normalize_peer_prefix, now_unix_ms, redact_token_preview, save_federation_config,
     strip_windows_verbatim_prefix, ChatMessage, CloudInboxAckRequest, CloudInboxAckResponse,
-    CloudInboxItem, CloudInboxResponse, CreateFederationTokenRequest,
+    CloudInboxItem, CloudInboxResponse, CloudReplyRequest, CloudReplyResponse,
+    CreateFederationTokenRequest,
     CreateFederationTokenResponse, CreateRemoteHubRequest, DeliveryRecord, DeliveryStatus,
     DiscoveredLanNode, DispatchPreference, FederationConfig, FederationConfigView,
     FederationDispatchRequest, FederationFrame, FederationGoalAnswerRequest,
@@ -7133,6 +7134,283 @@ pub async fn federation_room_messages_route(
         messages,
         next_cursor,
         has_more,
+    }))
+}
+
+fn resolve_cloud_sender_for_reply(
+    state: &HubState,
+    identity: &crate::auth::FederationCallerIdentity,
+    claimed_from_peer: Option<&str>,
+) -> Result<PeerProfile> {
+    let caller_node_id = identity
+        .remote_node_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let caller_token_id = identity.token_id.trim();
+
+    let matches: Vec<PeerProfile> = state
+        .store
+        .list_peers()?
+        .into_iter()
+        .filter(|peer| match &peer.endpoint {
+            PeerEndpoint::CloudPull { node_id, token_id } => {
+                let peer_nid = node_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let peer_tid = token_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(nid) = peer_nid {
+                    caller_node_id == Some(nid)
+                        && peer_tid.is_none_or(|tid| !caller_token_id.is_empty() && tid == caller_token_id)
+                } else if let Some(tid) = peer_tid {
+                    !caller_token_id.is_empty() && tid == caller_token_id
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        })
+        .collect();
+
+    if matches.is_empty() {
+        return Err(FlockError::PermissionDenied(
+            "no CloudPull peer matches this federation caller".to_string(),
+        ));
+    }
+    if matches.len() > 1 {
+        return Err(FlockError::PermissionDenied(
+            "multiple CloudPull peers match this federation caller".to_string(),
+        ));
+    }
+    let sender = matches.into_iter().next().expect("checked len == 1");
+
+    if let Some(raw_claimed) = claimed_from_peer {
+        let trimmed = raw_claimed.trim();
+        if trimmed.is_empty() {
+            return Err(FlockError::PermissionDenied(
+                "claimed from_peer cannot be empty".to_string(),
+            ));
+        }
+        let resolved = state.store.resolve_peer(trimmed)?;
+        if resolved.as_ref().map(|p| &p.id) != Some(&sender.id) {
+            return Err(FlockError::PermissionDenied(format!(
+                "claimed from_peer '{}' does not match authenticated CloudPull peer '{}'",
+                trimmed, sender.id
+            )));
+        }
+    }
+
+    Ok(sender)
+}
+
+/// `POST /api/v1/federation/reply` — restricted reply endpoint for CloudPull peers.
+pub async fn federation_cloud_reply_route(
+    State(state): State<Arc<HubState>>,
+    auth_role: Option<Extension<crate::auth::AuthRole>>,
+    fed_id: Option<Extension<crate::auth::FederationCallerIdentity>>,
+    Json(req): Json<CloudReplyRequest>,
+) -> ApiResult<CloudReplyResponse> {
+    if !state.federation.is_enabled().await {
+        return Err(
+            FlockError::PermissionDenied("federation is disabled on this node".to_string()).into(),
+        );
+    }
+    let Some(Extension(crate::auth::AuthRole::Federation)) = auth_role else {
+        return Err(FlockError::PermissionDenied(
+            "cloud reply requires federation token authentication".to_string(),
+        )
+        .into());
+    };
+    let Some(Extension(identity)) = fed_id else {
+        return Err(FlockError::PermissionDenied(
+            "cloud reply requires federation caller identity".to_string(),
+        )
+        .into());
+    };
+
+    if matches!(req.session_strategy, Some(SessionStrategy::New { .. })) {
+        return Err(FlockError::PermissionDenied(
+            "cloud reply cannot start a new session".to_string(),
+        )
+        .into());
+    }
+
+    let has_attachments = req
+        .attachments
+        .as_ref()
+        .is_some_and(|atts| !atts.is_empty());
+    if req.content.trim().is_empty() && !has_attachments {
+        return Err(FlockError::InvalidRequest("message content cannot be empty".to_string()).into());
+    }
+
+    let sender_peer =
+        resolve_cloud_sender_for_reply(&state, &identity, req.from_peer.as_deref())?;
+
+    let room_id = req.room_id.trim();
+    if room_id.is_empty() {
+        return Err(FlockError::PermissionDenied(ROOM_NOT_ACCESSIBLE_MSG.into()).into());
+    }
+    let Some(room) = state.store.get_room(room_id)? else {
+        return Err(FlockError::PermissionDenied(ROOM_NOT_ACCESSIBLE_MSG.into()).into());
+    };
+
+    if !room.cloud_opt_in_peers.iter().any(|p| p == &sender_peer.id) {
+        return Err(FlockError::PermissionDenied(ROOM_NOT_ACCESSIBLE_MSG.into()).into());
+    }
+
+    let caller_ctx = FederationCallerContext {
+        token_id: Some(identity.token_id.as_str()),
+        verified_node_id: identity.remote_node_id.as_deref(),
+        scopes: Some(identity.scopes.as_slice()),
+    };
+    let owns_or_participates = caller_owns_room(&state, &room.id, caller_ctx)?
+        || state
+            .store
+            .list_room_participant_peers(&room.id)?
+            .iter()
+            .any(|p| p == &sender_peer.id);
+    if !owns_or_participates {
+        return Err(FlockError::PermissionDenied(ROOM_NOT_ACCESSIBLE_MSG.into()).into());
+    }
+
+    if room.archived {
+        return Err(FlockError::InvalidRequest(format!(
+            "room '{}' is archived; unarchive it before sending messages",
+            room.id
+        ))
+        .into());
+    }
+
+    let reply_to = req
+        .reply_to
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let reply_to_msg = if let Some(ref pid) = reply_to {
+        let Some(msg) = state.store.get_message(pid)? else {
+            return Err(
+                FlockError::InvalidRequest(format!("reply_to message '{pid}' not found")).into(),
+            );
+        };
+        if msg.room_id != room.id {
+            return Err(FlockError::PermissionDenied(
+                "reply_to message does not belong to target room".to_string(),
+            )
+            .into());
+        }
+        Some(msg)
+    } else {
+        None
+    };
+
+    let cloud_pull_peer_ids: HashSet<String> = state
+        .store
+        .list_peers()?
+        .into_iter()
+        .filter(|p| matches!(p.endpoint, PeerEndpoint::CloudPull { .. }))
+        .map(|p| p.id)
+        .collect();
+    let original_participants: Vec<String> = state
+        .store
+        .list_room_participant_peers(&room.id)?
+        .into_iter()
+        .filter(|pid| {
+            pid != &sender_peer.id
+                && pid != crate::goal::GOAL_SYSTEM_PEER
+                && !cloud_pull_peer_ids.contains(pid)
+        })
+        .collect();
+
+    let resolved_target = if let Some(tp) = req
+        .target_peer
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let normalized = if tp.eq_ignore_ascii_case("human") {
+            "human".to_string()
+        } else {
+            state
+                .store
+                .resolve_peer(tp)?
+                .map(|p| p.id)
+                .ok_or_else(|| {
+                    FlockError::PermissionDenied(
+                        "target peer is not an original participant in this room".to_string(),
+                    )
+                })?
+        };
+        if !original_participants.iter().any(|p| p == &normalized) {
+            return Err(FlockError::PermissionDenied(
+                "target peer is not an original participant in this room".to_string(),
+            )
+            .into());
+        }
+        normalized
+    } else {
+        reply_to_msg
+            .as_ref()
+            .map(|m| &m.from_peer)
+            .filter(|fp| original_participants.iter().any(|p| p == *fp))
+            .cloned()
+            .or_else(|| original_participants.first().cloned())
+            .ok_or_else(|| {
+                FlockError::InvalidRequest(
+                    "no original participant found in room to reply to".to_string(),
+                )
+            })?
+    };
+
+    let session_strategy = if resolved_target == "human" {
+        SessionStrategy::Auto
+    } else if let Some(sid) = state.store.find_latest_peer_session_in_room(
+        &room.id,
+        &resolved_target,
+        reply_to.as_deref(),
+    )? {
+        SessionStrategy::Existing { session_id: sid }
+    } else if state
+        .hub_inbox
+        .has_room_peer_waiter(&room.id, &resolved_target, None)
+    {
+        SessionStrategy::Auto
+    } else {
+        return Err(FlockError::PermissionDenied(
+            "cloud reply cannot start a new session for target peer without an existing room session"
+                .to_string(),
+        )
+        .into());
+    };
+
+    let resp = crate::queue::validate_and_enqueue(
+        &state,
+        SendMessageRequest {
+            from_peer: Some(sender_peer.id.clone()),
+            from_session: None,
+            room_id: Some(room.id.clone()),
+            room_title: None,
+            targets: vec![TargetRoute {
+                peer_id: resolved_target.clone(),
+                session_strategy,
+            }],
+            content: req.content,
+            reply_to,
+            attachments: req.attachments,
+        },
+    )
+    .await?;
+
+    Ok(Json(CloudReplyResponse {
+        message_id: resp.message_id,
+        room_id: resp.room_id,
+        from_peer: sender_peer.id,
+        target_peer: resolved_target,
+        deliveries: resp.deliveries,
     }))
 }
 

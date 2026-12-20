@@ -488,6 +488,10 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             post(federation::federation_push_route),
         )
         .route(
+            "/api/v1/federation/reply",
+            post(federation::federation_cloud_reply_route),
+        )
+        .route(
             "/api/v1/federation/goals/dispatch",
             post(federation::federation_goal_dispatch_route),
         )

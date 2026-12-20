@@ -3,7 +3,8 @@
 //! and the `resolve_initial_session` Step 5 fallback.
 
 use flock_core::{
-    now_unix_ms, ChatMessage, DeliveryStatus, DispatchPreference, FederationConfig, FederationFrame,
+    now_unix_ms, ChatMessage, DeliveryRecord, DeliveryStatus, DispatchPreference, FederationConfig,
+    FederationFrame,
     FederationGoalDispatchRequest, FederationInboundToken, FederationListenMode, FederationPushEvent,
     FederationRoomLink, HarnessKind, PeerEndpoint, PeerPermissions, PeerProfile, RunState,
     SendMessageRequest, SessionRef, SessionStrategy, TargetRoute, CLOUD_PEER_MINIMAL_SCOPES,
@@ -2587,4 +2588,611 @@ async fn cloud_pull_inbox_authorization_and_fail_closed_checks() {
         .await
         .unwrap();
     assert_eq!(r_noscope.status().as_u16(), 403);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Stage 2 Item 9: POST /api/v1/federation/reply (restricted CloudPull reply)
+// ---------------------------------------------------------------------------------------------
+
+async fn mint_bound_token_with_scopes(
+    node: &Node,
+    label: &str,
+    remote_node_id: Option<&str>,
+    scopes: &[&str],
+) -> (String, String) {
+    let v: Value = node
+        .http
+        .post(format!("{}/api/v1/federation/tokens", node.base_url))
+        .bearer_auth(&node.admin_token)
+        .json(&json!({
+            "label": label,
+            "remote_node_id": remote_node_id,
+            "scopes": scopes,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    (
+        v["summary"]["id"].as_str().unwrap().to_string(),
+        v["token"].as_str().unwrap().to_string(),
+    )
+}
+
+#[tokio::test]
+async fn cloud_reply_succeeds_to_original_participant_existing_session() {
+    let node = start_node("cloud-reply-ok").await;
+    let (_tok_id, muse_tok) =
+        mint_bound_token_with_scopes(&node, "muse", Some("muse-node"), CLOUD_PEER_MINIMAL_SCOPES)
+            .await;
+    node.state
+        .store
+        .upsert_peer(&cloud_pull_peer("muse", Some("muse-node"), None))
+        .unwrap();
+
+    // Local-initiated room opted in for "muse", where "fed-target" spoke from "sess-target-1"
+    // and delivered to "muse".
+    let room = node
+        .state
+        .store
+        .ensure_room(Some("room-cloud-ok"), Some("Cloud Reply OK"))
+        .unwrap();
+    node.state
+        .store
+        .set_room_cloud_opt_in_peers(&room.id, &["muse".to_string()])
+        .unwrap();
+
+    let origin_msg = ChatMessage {
+        id: "msg-origin-1".to_string(),
+        room_id: room.id.clone(),
+        from_peer: "fed-target".to_string(),
+        from_session: Some("sess-target-1".to_string()),
+        content: "hello muse".to_string(),
+        reply_to: None,
+        hop_count: 1,
+        attachments: Vec::new(),
+        created_at: now_unix_ms() - 10_000,
+    };
+    node.state.store.insert_message(&origin_msg).unwrap();
+    node.state
+        .store
+        .insert_delivery(&DeliveryRecord {
+            id: "del-to-muse-1".to_string(),
+            message_id: origin_msg.id.clone(),
+            room_id: room.id.clone(),
+            from_peer: "fed-target".to_string(),
+            target_peer: "muse".to_string(),
+            target_session: None,
+            session_strategy: SessionStrategy::Auto,
+            status: DeliveryStatus::Delivered,
+            attempts: 1,
+            last_error: None,
+            debounce_until: None,
+            next_retry_at: None,
+            created_at: origin_msg.created_at,
+            updated_at: origin_msg.created_at,
+            delivered_at: Some(origin_msg.created_at),
+            lease_until: None,
+        })
+        .unwrap();
+
+    // Omit target_peer & from_peer: auto-resolves sender="muse" and target="fed-target" with Existing session.
+    let resp = node
+        .http
+        .post(format!("{}/api/v1/federation/reply", node.base_url))
+        .bearer_auth(&muse_tok)
+        .json(&json!({
+            "room_id": room.id,
+            "content": "reply from cloud",
+            "reply_to": origin_msg.id,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["room_id"], room.id);
+    assert_eq!(body["from_peer"], "muse");
+    assert_eq!(body["target_peer"], "fed-target");
+    assert_eq!(body["deliveries"][0]["target_peer"], "fed-target");
+    assert_eq!(body["deliveries"][0]["target_session"], "sess-target-1");
+    assert_eq!(
+        body["deliveries"][0]["session_strategy"],
+        json!({ "kind": "existing", "session_id": "sess-target-1" })
+    );
+
+    // Also verify token_id-bound CloudPull peer (node_id=None) works when explicit from_peer matches.
+    let (tok2_id, tok2) =
+        mint_bound_token_with_scopes(&node, "muse-tok", None, CLOUD_PEER_MINIMAL_SCOPES).await;
+    node.state
+        .store
+        .upsert_peer(&cloud_pull_peer("muse-tok-peer", None, Some(&tok2_id)))
+        .unwrap();
+    node.state
+        .store
+        .set_room_cloud_opt_in_peers(&room.id, &["muse".to_string(), "muse-tok-peer".to_string()])
+        .unwrap();
+    node.state
+        .store
+        .upsert_federation_room_link(&FederationRoomLink {
+            local_room_id: room.id.clone(),
+            remote_hub_id: tok2_id.clone(),
+            remote_room_id: "remote-r-tok".to_string(),
+            local_peer_id: "fed-target".to_string(),
+            remote_peer_id: "muse-tok-peer".to_string(),
+            origin_token_id: Some(tok2_id.clone()),
+            verified_node_id: None,
+            updated_at: now_unix_ms(),
+        })
+        .unwrap();
+
+    let resp2 = node
+        .http
+        .post(format!("{}/api/v1/federation/reply", node.base_url))
+        .bearer_auth(&tok2)
+        .json(&json!({
+            "room_id": room.id,
+            "from_peer": "muse-tok-peer",
+            "target_peer": "fed-target",
+            "content": "reply via token-bound cloud peer",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp2.status().as_u16(), 200);
+    let body2: Value = resp2.json().await.unwrap();
+    assert_eq!(body2["from_peer"], "muse-tok-peer");
+    assert_eq!(body2["target_peer"], "fed-target");
+}
+
+#[tokio::test]
+async fn cloud_reply_rejects_unowned_or_missing_or_non_opt_in_room_with_403() {
+    let node = start_node("cloud-reply-room-guards").await;
+    let (_tok_id, muse_tok) =
+        mint_bound_token_with_scopes(&node, "muse", Some("muse-node"), CLOUD_PEER_MINIMAL_SCOPES)
+            .await;
+    node.state
+        .store
+        .upsert_peer(&cloud_pull_peer("muse", Some("muse-node"), None))
+        .unwrap();
+
+    // 1. Missing room -> 403 (anti-enumeration)
+    let missing = node
+        .http
+        .post(format!("{}/api/v1/federation/reply", node.base_url))
+        .bearer_auth(&muse_tok)
+        .json(&json!({
+            "room_id": "no-such-room",
+            "content": "hello",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status().as_u16(), 403);
+    let missing_body: Value = missing.json().await.unwrap();
+    assert_eq!(missing_body["error"], DENIED_MSG);
+
+    // 2. Unowned room (even if cloud_opt_in_peers includes "muse", caller has no link & never participated) -> 403
+    let unowned = node
+        .state
+        .store
+        .ensure_room(Some("room-unowned"), Some("Unowned"))
+        .unwrap();
+    node.state
+        .store
+        .set_room_cloud_opt_in_peers(&unowned.id, &["muse".to_string()])
+        .unwrap();
+    node.state
+        .store
+        .insert_message(&ChatMessage {
+            id: "msg-unowned-1".to_string(),
+            room_id: unowned.id.clone(),
+            from_peer: "fed-target".to_string(),
+            from_session: Some("sess-unowned".to_string()),
+            content: "private".to_string(),
+            reply_to: None,
+            hop_count: 1,
+            attachments: Vec::new(),
+            created_at: now_unix_ms() - 10_000,
+        })
+        .unwrap();
+    let unowned_resp = node
+        .http
+        .post(format!("{}/api/v1/federation/reply", node.base_url))
+        .bearer_auth(&muse_tok)
+        .json(&json!({
+            "room_id": unowned.id,
+            "content": "sneaky",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unowned_resp.status().as_u16(), 403);
+    let unowned_body: Value = unowned_resp.json().await.unwrap();
+    assert_eq!(unowned_body["error"], DENIED_MSG);
+
+    // 3. Owned room (via link) WITHOUT opt-in -> 403
+    let no_opt_in = node
+        .state
+        .store
+        .ensure_room(Some("room-no-opt-in"), Some("No Opt In"))
+        .unwrap();
+    node.state
+        .store
+        .upsert_federation_room_link(&FederationRoomLink {
+            local_room_id: no_opt_in.id.clone(),
+            remote_hub_id: "muse-node".to_string(),
+            remote_room_id: "remote-no-opt".to_string(),
+            local_peer_id: "fed-target".to_string(),
+            remote_peer_id: "muse".to_string(),
+            origin_token_id: None,
+            verified_node_id: Some("muse-node".to_string()),
+            updated_at: now_unix_ms(),
+        })
+        .unwrap();
+    node.state
+        .store
+        .insert_message(&ChatMessage {
+            id: "msg-no-opt-1".to_string(),
+            room_id: no_opt_in.id.clone(),
+            from_peer: "fed-target".to_string(),
+            from_session: Some("sess-no-opt".to_string()),
+            content: "hi".to_string(),
+            reply_to: None,
+            hop_count: 1,
+            attachments: Vec::new(),
+            created_at: now_unix_ms() - 10_000,
+        })
+        .unwrap();
+    let no_opt_resp = node
+        .http
+        .post(format!("{}/api/v1/federation/reply", node.base_url))
+        .bearer_auth(&muse_tok)
+        .json(&json!({
+            "room_id": no_opt_in.id,
+            "content": "blocked without opt in",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_opt_resp.status().as_u16(), 403);
+    let no_opt_body: Value = no_opt_resp.json().await.unwrap();
+    assert_eq!(no_opt_body["error"], DENIED_MSG);
+}
+
+#[tokio::test]
+async fn cloud_reply_rejects_non_participant_peer_and_other_cloud_peers_with_403() {
+    let node = start_node("cloud-reply-participant").await;
+    let (_tok_id, muse_tok) =
+        mint_bound_token_with_scopes(&node, "muse", Some("muse-node"), CLOUD_PEER_MINIMAL_SCOPES)
+            .await;
+    node.state
+        .store
+        .upsert_peer(&cloud_pull_peer("muse", Some("muse-node"), None))
+        .unwrap();
+    node.state
+        .store
+        .upsert_peer(&cloud_pull_peer("other-cloud", Some("other-cloud-node"), None))
+        .unwrap();
+    node.state
+        .store
+        .upsert_peer(&custom_peer("bystander", DispatchPreference::AppFirst, true))
+        .unwrap();
+
+    let room = node
+        .state
+        .store
+        .ensure_room(Some("room-part-guard"), Some("Participant Guard"))
+        .unwrap();
+    node.state
+        .store
+        .set_room_cloud_opt_in_peers(&room.id, &["muse".to_string()])
+        .unwrap();
+    let msg = ChatMessage {
+        id: "msg-part-1".to_string(),
+        room_id: room.id.clone(),
+        from_peer: "fed-target".to_string(),
+        from_session: Some("sess-part-1".to_string()),
+        content: "hi".to_string(),
+        reply_to: None,
+        hop_count: 1,
+        attachments: Vec::new(),
+        created_at: now_unix_ms() - 10_000,
+    };
+    node.state.store.insert_message(&msg).unwrap();
+    node.state
+        .store
+        .insert_delivery(&DeliveryRecord {
+            id: "del-part-muse".to_string(),
+            message_id: msg.id.clone(),
+            room_id: room.id.clone(),
+            from_peer: "fed-target".to_string(),
+            target_peer: "muse".to_string(),
+            target_session: None,
+            session_strategy: SessionStrategy::Auto,
+            status: DeliveryStatus::Delivered,
+            attempts: 1,
+            last_error: None,
+            debounce_until: None,
+            next_retry_at: None,
+            created_at: msg.created_at,
+            updated_at: msg.created_at,
+            delivered_at: Some(msg.created_at),
+            lease_until: None,
+        })
+        .unwrap();
+    node.state
+        .store
+        .insert_delivery(&DeliveryRecord {
+            id: "del-part-other-cloud".to_string(),
+            message_id: msg.id.clone(),
+            room_id: room.id.clone(),
+            from_peer: "fed-target".to_string(),
+            target_peer: "other-cloud".to_string(),
+            target_session: None,
+            session_strategy: SessionStrategy::Auto,
+            status: DeliveryStatus::Delivered,
+            attempts: 1,
+            last_error: None,
+            debounce_until: None,
+            next_retry_at: None,
+            created_at: msg.created_at,
+            updated_at: msg.created_at,
+            delivered_at: Some(msg.created_at),
+            lease_until: None,
+        })
+        .unwrap();
+
+    // Non-participant peer -> 403
+    let bystander_resp = node
+        .http
+        .post(format!("{}/api/v1/federation/reply", node.base_url))
+        .bearer_auth(&muse_tok)
+        .json(&json!({
+            "room_id": room.id,
+            "target_peer": "bystander",
+            "content": "ping bystander",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bystander_resp.status().as_u16(), 403);
+
+    // Other CloudPull peer excluded from original participants -> 403
+    let other_cloud_resp = node
+        .http
+        .post(format!("{}/api/v1/federation/reply", node.base_url))
+        .bearer_auth(&muse_tok)
+        .json(&json!({
+            "room_id": room.id,
+            "target_peer": "other-cloud",
+            "content": "ping other cloud",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(other_cloud_resp.status().as_u16(), 403);
+}
+
+#[tokio::test]
+async fn cloud_reply_rejects_new_session_and_missing_session_without_waiter_then_allows_waiter() {
+    let node = start_node("cloud-reply-session-guard").await;
+    let (_tok_id, muse_tok) =
+        mint_bound_token_with_scopes(&node, "muse", Some("muse-node"), CLOUD_PEER_MINIMAL_SCOPES)
+            .await;
+    node.state
+        .store
+        .upsert_peer(&cloud_pull_peer("muse", Some("muse-node"), None))
+        .unwrap();
+
+    let room = node
+        .state
+        .store
+        .ensure_room(Some("room-no-session"), Some("No Session"))
+        .unwrap();
+    node.state
+        .store
+        .set_room_cloud_opt_in_peers(&room.id, &["muse".to_string()])
+        .unwrap();
+    let msg = ChatMessage {
+        id: "msg-nosess-1".to_string(),
+        room_id: room.id.clone(),
+        from_peer: "fed-target".to_string(),
+        from_session: None,
+        content: "hi without session".to_string(),
+        reply_to: None,
+        hop_count: 1,
+        attachments: Vec::new(),
+        created_at: now_unix_ms() - 10_000,
+    };
+    node.state.store.insert_message(&msg).unwrap();
+    node.state
+        .store
+        .insert_delivery(&DeliveryRecord {
+            id: "del-nosess-muse".to_string(),
+            message_id: msg.id.clone(),
+            room_id: room.id.clone(),
+            from_peer: "fed-target".to_string(),
+            target_peer: "muse".to_string(),
+            target_session: None,
+            session_strategy: SessionStrategy::Auto,
+            status: DeliveryStatus::Delivered,
+            attempts: 1,
+            last_error: None,
+            debounce_until: None,
+            next_retry_at: None,
+            created_at: msg.created_at,
+            updated_at: msg.created_at,
+            delivered_at: Some(msg.created_at),
+            lease_until: None,
+        })
+        .unwrap();
+
+    // 1. Explicit SessionStrategy::New -> 403
+    let new_strat_resp = node
+        .http
+        .post(format!("{}/api/v1/federation/reply", node.base_url))
+        .bearer_auth(&muse_tok)
+        .json(&json!({
+            "room_id": room.id,
+            "target_peer": "fed-target",
+            "content": "force new",
+            "session_strategy": { "kind": "new" },
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(new_strat_resp.status().as_u16(), 403);
+
+    // 2. Target peer has no existing room session and no active room waiter -> 403
+    let no_sess_resp = node
+        .http
+        .post(format!("{}/api/v1/federation/reply", node.base_url))
+        .bearer_auth(&muse_tok)
+        .json(&json!({
+            "room_id": room.id,
+            "target_peer": "fed-target",
+            "content": "no session yet",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_sess_resp.status().as_u16(), 403);
+
+    // 3. With an active room waiter for "fed-target", reply succeeds via SessionStrategy::Auto
+    let waiter = spawn_waiter(&node.state, &room.id, "fed-target", None);
+    wait_for_waiter(&node.state, &room.id, "fed-target").await;
+    let waiter_ok = node
+        .http
+        .post(format!("{}/api/v1/federation/reply", node.base_url))
+        .bearer_auth(&muse_tok)
+        .json(&json!({
+            "room_id": room.id,
+            "target_peer": "fed-target",
+            "content": "reply to waiting target",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(waiter_ok.status().as_u16(), 200);
+    let wait_res = tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        wait_res
+            .messages
+            .iter()
+            .any(|m| m.content == "reply to waiting target"),
+        "expected room waiter to receive cloud reply"
+    );
+}
+
+#[tokio::test]
+async fn cloud_reply_rejects_spoofed_from_peer_and_non_federation_auth_with_403() {
+    let node = start_node("cloud-reply-spoof").await;
+    let (_tok_id, muse_tok) =
+        mint_bound_token_with_scopes(&node, "muse", Some("muse-node"), CLOUD_PEER_MINIMAL_SCOPES)
+            .await;
+    let (_info_id, info_only_tok) =
+        mint_bound_token_with_scopes(&node, "info-only", Some("muse-node"), &["federation:info"])
+            .await;
+    node.state
+        .store
+        .upsert_peer(&cloud_pull_peer("muse", Some("muse-node"), None))
+        .unwrap();
+
+    let room = node
+        .state
+        .store
+        .ensure_room(Some("room-spoof"), Some("Spoof"))
+        .unwrap();
+    node.state
+        .store
+        .set_room_cloud_opt_in_peers(&room.id, &["muse".to_string()])
+        .unwrap();
+    let msg = ChatMessage {
+        id: "msg-spoof-1".to_string(),
+        room_id: room.id.clone(),
+        from_peer: "fed-target".to_string(),
+        from_session: Some("sess-spoof-1".to_string()),
+        content: "hello".to_string(),
+        reply_to: None,
+        hop_count: 1,
+        attachments: Vec::new(),
+        created_at: now_unix_ms() - 10_000,
+    };
+    node.state.store.insert_message(&msg).unwrap();
+    node.state
+        .store
+        .insert_delivery(&DeliveryRecord {
+            id: "del-spoof-muse".to_string(),
+            message_id: msg.id.clone(),
+            room_id: room.id.clone(),
+            from_peer: "fed-target".to_string(),
+            target_peer: "muse".to_string(),
+            target_session: None,
+            session_strategy: SessionStrategy::Auto,
+            status: DeliveryStatus::Delivered,
+            attempts: 1,
+            last_error: None,
+            debounce_until: None,
+            next_retry_at: None,
+            created_at: msg.created_at,
+            updated_at: msg.created_at,
+            delivered_at: Some(msg.created_at),
+            lease_until: None,
+        })
+        .unwrap();
+
+    // Spoofed from_peer ("fed-target" / "human") -> 403
+    for bad_from in ["fed-target", "human", "nonexistent-peer"] {
+        let spoof_resp = node
+            .http
+            .post(format!("{}/api/v1/federation/reply", node.base_url))
+            .bearer_auth(&muse_tok)
+            .json(&json!({
+                "room_id": room.id,
+                "from_peer": bad_from,
+                "content": "spoofed sender",
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            spoof_resp.status().as_u16(),
+            403,
+            "spoofed from_peer '{bad_from}' must return 403"
+        );
+    }
+
+    // Token lacking cloud:reply scope -> 403
+    let no_scope = node
+        .http
+        .post(format!("{}/api/v1/federation/reply", node.base_url))
+        .bearer_auth(&info_only_tok)
+        .json(&json!({
+            "room_id": room.id,
+            "content": "missing scope",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_lacks_scope(no_scope, "cloud:reply").await;
+
+    // Admin token (non-Federation auth role) -> 403
+    let admin_resp = node
+        .http
+        .post(format!("{}/api/v1/federation/reply", node.base_url))
+        .bearer_auth(&node.admin_token)
+        .json(&json!({
+            "room_id": room.id,
+            "content": "admin not allowed",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin_resp.status().as_u16(), 403);
 }
