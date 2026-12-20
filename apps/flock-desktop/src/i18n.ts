@@ -852,6 +852,8 @@ export interface Messages {
     copyConnectSnippetBtn: string;
     copiedToast: string;
     revokeTokenBtn: string;
+    confirmRevokeTokenTitle: string;
+    confirmRevokeTokenDesc: string;
     noTokensHint: string;
     lanTitle: string;
     lanDesc: string;
@@ -2079,6 +2081,9 @@ const EN_MESSAGES: Messages = {
     copyConnectSnippetBtn: "Copy CLI Add Command",
     copiedToast: "Copied to clipboard",
     revokeTokenBtn: "Revoke",
+    confirmRevokeTokenTitle: "Revoke Inbound Token",
+    confirmRevokeTokenDesc:
+      "Revoke \"{label}\" ({preview})? Any remote node or connector using this token will immediately lose access. This cannot be undone.",
     noTokensHint: "No inbound share tokens yet.",
     lanTitle: "LAN Auto-Discovery & Consent Pairing",
     lanDesc: "Nearby machines running Flock appear here automatically. Pairing always requires recipient approval.",
@@ -3422,6 +3427,9 @@ const ZH_MESSAGES: Messages = {
     copyConnectSnippetBtn: "复制 CLI 添加命令",
     copiedToast: "已复制到剪贴板",
     revokeTokenBtn: "吊销",
+    confirmRevokeTokenTitle: "吊销入站凭证",
+    confirmRevokeTokenDesc:
+      "确定吊销「{label}」（{preview}）吗？使用该凭证的远端节点或连接器将立即失效，此操作不可撤销。",
     noTokensHint: "暂未生成入站凭证。",
     lanTitle: "局域网自动发现与授权配对",
     lanDesc: "同局域网内开启跨机发现的节点会自动出现在下方；发起配对必须经对方人工批准。",
