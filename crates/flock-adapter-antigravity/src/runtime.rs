@@ -26,7 +26,7 @@ use crate::summaries_db::{
     AntigravitySessionOrigin, detect_session_origin, read_all_summaries,
     resolve_project_id_for_cwd,
 };
-use crate::transcript::{event_to_stream_deltas, parse_transcript_line};
+use crate::transcript::{TranscriptEventKind, event_to_stream_deltas, parse_transcript_line};
 use async_trait::async_trait;
 use chrono::DateTime;
 use flock_core::{
@@ -44,7 +44,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, Instant};
-use tokio::sync::{Mutex, Notify, RwLock, broadcast, watch};
+use tokio::sync::{Mutex, Notify, RwLock, broadcast, mpsc, watch};
 use tokio::task::JoinSet;
 
 const AGY_TAIL_POLL_INTERVAL: Duration = Duration::from_millis(350);
@@ -402,13 +402,111 @@ impl AntigravityInbox {
 
 /// Near-real-time tailer for Antigravity `transcript.jsonl`, emitting `Thinking`, `ToolCall`,
 /// `ToolResult` (including `("MODEL", "GENERIC")`), and `Text` deltas via the unified
+/// Final assistant reply captured from an Antigravity GUI turn's `transcript.jsonl` on `Stop`.
+///
+/// Consumed by `flock-hub` as a fallback only when the agent did not already post a reply to the
+/// room via `flock_send` during that turn.
+#[derive(Debug, Clone)]
+pub struct AntigravityTurnReply {
+    pub peer_id: String,
+    pub session_id: String,
+    pub room_id: String,
+    pub reply_to: String,
+    pub source_from_peer: String,
+    pub source_hop_count: u32,
+    pub dispatch_started_at: i64,
+    pub content: String,
+}
+
+struct TailTurnState {
+    peer_id: String,
+    conversation_id: String,
+    room_id: String,
+    message_id: String,
+    source_from_peer: String,
+    source_hop_count: u32,
+    dispatch_started_at: i64,
+    path: PathBuf,
+    offset: u64,
+    line_counter: usize,
+    last_assistant_text: Option<String>,
+    ui_tx: Option<broadcast::Sender<WsUiEvent>>,
+}
+
+struct ActiveTailEntry {
+    stop_tx: watch::Sender<bool>,
+    state: Arc<std::sync::Mutex<TailTurnState>>,
+}
+
+fn process_tail_lines(state: &Arc<std::sync::Mutex<TailTurnState>>) {
+    let (path, mut offset, mut line_counter, peer_id, conversation_id, room_id, message_id, ui_tx) = {
+        let Ok(guard) = state.lock() else {
+            return;
+        };
+        (
+            guard.path.clone(),
+            guard.offset,
+            guard.line_counter,
+            guard.peer_id.clone(),
+            guard.conversation_id.clone(),
+            guard.room_id.clone(),
+            guard.message_id.clone(),
+            guard.ui_tx.clone(),
+        )
+    };
+
+    let appended = read_appended_complete_lines(&path, &mut offset);
+    if appended.is_empty() {
+        return;
+    }
+
+    let mut latest_text: Option<String> = None;
+    for line in appended {
+        if let Some(event) = parse_transcript_line(&line, line_counter, None) {
+            if let TranscriptEventKind::PlannerResponse {
+                content: Some(ref c),
+                ..
+            } = event.kind
+            {
+                let trimmed = c.trim();
+                if !trimmed.is_empty() {
+                    latest_text = Some(trimmed.to_string());
+                }
+            }
+            if let Some(ref tx) = ui_tx {
+                let deltas = event_to_stream_deltas(
+                    &event,
+                    &peer_id,
+                    &conversation_id,
+                    Some(&room_id),
+                    Some(&message_id),
+                );
+                for delta in deltas {
+                    let _ = tx.send(WsUiEvent::StreamDelta(delta));
+                }
+            }
+        }
+        line_counter += 1;
+    }
+
+    if let Ok(mut guard) = state.lock() {
+        guard.offset = offset;
+        guard.line_counter = line_counter;
+        if let Some(text) = latest_text {
+            guard.last_assistant_text = Some(text);
+        }
+    }
+}
+
+/// Manages per-conversation `transcript.jsonl` tailers using the unified
 /// [`crate::transcript`] parser.
 #[derive(Default)]
 pub struct AntigravityTailManager {
-    active: Mutex<HashMap<String, watch::Sender<bool>>>,
+    active: Mutex<HashMap<String, ActiveTailEntry>>,
 }
 
 impl AntigravityTailManager {
+    #[allow(clippy::too_many_arguments)]
     pub async fn start_tail_at_path(
         &self,
         ui_tx: broadcast::Sender<WsUiEvent>,
@@ -419,24 +517,71 @@ impl AntigravityTailManager {
         path: PathBuf,
         from_start: bool,
     ) {
-        let (tx, mut rx) = watch::channel(false);
-        {
-            let mut map = self.active.lock().await;
-            if let Some(prev) = map.insert(conversation_id.clone(), tx) {
-                let _ = prev.send(true);
-            }
-        }
+        self.start_tail_with_reply_tracking(
+            Some(ui_tx),
+            peer_id,
+            conversation_id,
+            room_id,
+            message_id,
+            String::new(),
+            0,
+            now_unix_ms(),
+            path,
+            from_start,
+        )
+        .await;
+    }
 
-        let mut offset: u64 = if from_start {
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_tail_with_reply_tracking(
+        &self,
+        ui_tx: Option<broadcast::Sender<WsUiEvent>>,
+        peer_id: String,
+        conversation_id: String,
+        room_id: String,
+        message_id: String,
+        source_from_peer: String,
+        source_hop_count: u32,
+        dispatch_started_at: i64,
+        path: PathBuf,
+        from_start: bool,
+    ) {
+        let (tx, mut rx) = watch::channel(false);
+        let initial_offset: u64 = if from_start {
             0
         } else {
             std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0)
         };
+        let state = Arc::new(std::sync::Mutex::new(TailTurnState {
+            peer_id,
+            conversation_id: conversation_id.clone(),
+            room_id,
+            message_id,
+            source_from_peer,
+            source_hop_count,
+            dispatch_started_at,
+            path,
+            offset: initial_offset,
+            line_counter: 0,
+            last_assistant_text: None,
+            ui_tx,
+        }));
+        {
+            let mut map = self.active.lock().await;
+            if let Some(prev) = map.insert(
+                conversation_id.clone(),
+                ActiveTailEntry {
+                    stop_tx: tx,
+                    state: Arc::clone(&state),
+                },
+            ) {
+                let _ = prev.stop_tx.send(true);
+            }
+        }
 
         tokio::spawn(async move {
             let started_at = Instant::now();
             let mut last_activity = Instant::now();
-            let mut line_counter: usize = 0;
 
             loop {
                 if *rx.borrow() {
@@ -448,24 +593,11 @@ impl AntigravityTailManager {
                     break;
                 }
 
-                let appended = read_appended_complete_lines(&path, &mut offset);
-                if !appended.is_empty() {
+                let prev_offset = state.lock().map(|g| g.offset).unwrap_or(0);
+                process_tail_lines(&state);
+                let new_offset = state.lock().map(|g| g.offset).unwrap_or(prev_offset);
+                if new_offset != prev_offset {
                     last_activity = Instant::now();
-                    for line in appended {
-                        if let Some(event) = parse_transcript_line(&line, line_counter, None) {
-                            let deltas = event_to_stream_deltas(
-                                &event,
-                                &peer_id,
-                                &conversation_id,
-                                Some(&room_id),
-                                Some(&message_id),
-                            );
-                            for delta in deltas {
-                                let _ = ui_tx.send(WsUiEvent::StreamDelta(delta));
-                            }
-                        }
-                        line_counter += 1;
-                    }
                 }
 
                 tokio::select! {
@@ -480,11 +612,28 @@ impl AntigravityTailManager {
         });
     }
 
-    pub async fn stop_tail(&self, conversation_id: &str) {
-        let mut map = self.active.lock().await;
-        if let Some(tx) = map.remove(conversation_id) {
-            let _ = tx.send(true);
+    /// Stops tailing `conversation_id`, synchronously flushes any newly appended complete
+    /// transcript lines (eliminating poll-interval races with `Stop`), and returns the final
+    /// assistant reply text if one was recorded for this Flock-dispatched turn.
+    pub async fn stop_tail(&self, conversation_id: &str) -> Option<AntigravityTurnReply> {
+        let entry = self.active.lock().await.remove(conversation_id)?;
+        let _ = entry.stop_tx.send(true);
+        process_tail_lines(&entry.state);
+        let guard = entry.state.lock().ok()?;
+        let content = guard.last_assistant_text.as_deref()?.trim().to_string();
+        if content.is_empty() {
+            return None;
         }
+        Some(AntigravityTurnReply {
+            peer_id: guard.peer_id.clone(),
+            session_id: guard.conversation_id.clone(),
+            room_id: guard.room_id.clone(),
+            reply_to: guard.message_id.clone(),
+            source_from_peer: guard.source_from_peer.clone(),
+            source_hop_count: guard.source_hop_count,
+            dispatch_started_at: guard.dispatch_started_at,
+            content,
+        })
     }
 
     pub async fn is_tailing(&self, conversation_id: &str) -> bool {
@@ -501,6 +650,7 @@ pub struct AntigravityRuntimeAdapter {
     tailer: AntigravityTailManager,
     store: Option<FlockStore>,
     ui_tx: Option<broadcast::Sender<WsUiEvent>>,
+    turn_reply_tx: Option<mpsc::UnboundedSender<AntigravityTurnReply>>,
     queue_notify: Option<Arc<Notify>>,
     agy_bin_override: Option<PathBuf>,
     probe_system_agy: bool,
@@ -530,6 +680,7 @@ impl AntigravityRuntimeAdapter {
             tailer: AntigravityTailManager::default(),
             store: None,
             ui_tx: None,
+            turn_reply_tx: None,
             queue_notify: None,
             agy_bin_override: None,
             probe_system_agy: true,
@@ -545,6 +696,14 @@ impl AntigravityRuntimeAdapter {
 
     pub fn with_ui_tx(mut self, ui_tx: broadcast::Sender<WsUiEvent>) -> Self {
         self.ui_tx = Some(ui_tx);
+        self
+    }
+
+    pub fn with_turn_reply_tx(
+        mut self,
+        tx: mpsc::UnboundedSender<AntigravityTurnReply>,
+    ) -> Self {
+        self.turn_reply_tx = Some(tx);
         self
     }
 
@@ -829,11 +988,18 @@ impl AntigravityRuntimeAdapter {
                             ANTIGRAVITY_PEER_ID,
                             &state,
                         ));
+                        if let Some(prev_reply) = self.tailer.stop_tail(conv_id).await {
+                            self.emit_turn_reply(prev_reply);
+                        }
+                        let last = drained.last().unwrap_or(&drained[0]);
                         self.maybe_start_tail(
                             ANTIGRAVITY_PEER_ID,
                             conv_id,
-                            &drained[0].room_id,
-                            &drained[0].id,
+                            &last.room_id,
+                            &last.id,
+                            &last.from_peer,
+                            last.hop_count,
+                            now_unix_ms(),
                             transcript_path,
                             false,
                         )
@@ -858,7 +1024,9 @@ impl AntigravityRuntimeAdapter {
                         ANTIGRAVITY_PEER_ID,
                         &state,
                     ));
-                    self.tailer.stop_tail(conv_id).await;
+                    if let Some(reply) = self.tailer.stop_tail(conv_id).await {
+                        self.emit_turn_reply(reply);
+                    }
                     self.notify_queue();
                 }
 
@@ -868,18 +1036,28 @@ impl AntigravityRuntimeAdapter {
         }
     }
 
+    fn emit_turn_reply(&self, reply: AntigravityTurnReply) {
+        if let Some(ref tx) = self.turn_reply_tx {
+            let _ = tx.send(reply);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn maybe_start_tail(
         &self,
         peer_id: &str,
         conversation_id: &str,
         room_id: &str,
         message_id: &str,
+        source_from_peer: &str,
+        source_hop_count: u32,
+        dispatch_started_at: i64,
         explicit_transcript_path: Option<PathBuf>,
         from_start: bool,
     ) {
-        let Some(ref ui_tx) = self.ui_tx else {
+        if self.ui_tx.is_none() && self.turn_reply_tx.is_none() {
             return;
-        };
+        }
         if !validate_session_id(conversation_id) {
             return;
         }
@@ -890,12 +1068,15 @@ impl AntigravityRuntimeAdapter {
             return;
         };
         self.tailer
-            .start_tail_at_path(
-                ui_tx.clone(),
+            .start_tail_with_reply_tracking(
+                self.ui_tx.clone(),
                 peer_id.to_string(),
                 conversation_id.to_string(),
                 room_id.to_string(),
                 message_id.to_string(),
+                source_from_peer.to_string(),
+                source_hop_count,
+                dispatch_started_at,
                 path,
                 from_start,
             )
@@ -1149,9 +1330,19 @@ impl AntigravityRuntimeAdapter {
             }
         };
 
-        if let Some(first) = req.messages.first() {
-            self.maybe_start_tail(&req.peer.id, &conv_id, &req.room_id, &first.id, None, true)
-                .await;
+        if let Some(last) = req.messages.last() {
+            self.maybe_start_tail(
+                &req.peer.id,
+                &conv_id,
+                &req.room_id,
+                &last.id,
+                &last.from_peer,
+                last.hop_count,
+                now_unix_ms(),
+                None,
+                true,
+            )
+            .await;
         }
 
         Ok(Some(AdapterDispatchOutcome {
@@ -1506,7 +1697,7 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
                 self.inbox
                     .push_messages(&req.session_key, req.messages.clone())
                     .await;
-                if let Some(first) = req.messages.first() {
+                if let Some(last) = req.messages.last() {
                     let transcript_override = self
                         .registry
                         .get_live_session(&req.session_key)
@@ -1516,7 +1707,10 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
                         &req.peer.id,
                         &req.session_key,
                         &req.room_id,
-                        &first.id,
+                        &last.id,
+                        &last.from_peer,
+                        last.hop_count,
+                        now_unix_ms(),
                         transcript_override,
                         false,
                     )
@@ -1966,10 +2160,43 @@ fn resolve_dispatch_cwd(req: &AdapterDispatchRequest) -> Option<String> {
         .map(str::to_string)
 }
 
+fn format_reply_instructions(room_id: &str, reply_to: &str, from_peer: &str) -> String {
+    if from_peer.eq_ignore_ascii_case("human") || from_peer.starts_with("remote:") {
+        format!(
+            "[Flock reply instructions: You MUST post your final answer back to room {room_id} by calling flock_send with room_id=\"{room_id}\", reply_to=\"{reply_to}\", from_peer=\"antigravity\", from_session=\"<your conversationId>\", and targets=[{{\"peer_id\": \"human\"}}]. Plain chat output alone may not reach remote callers.]"
+        )
+    } else {
+        format!(
+            "[Flock reply instructions: Post your final answer back to room {room_id} by calling flock_send with room_id=\"{room_id}\", reply_to=\"{reply_to}\", from_peer=\"antigravity\", from_session=\"<your conversationId>\", and targets=[{{\"peer_id\": \"{from_peer}\"}}] (use {{\"peer_id\": \"human\"}} if the sender is not listed in flock_roster).]"
+        )
+    }
+}
+
 fn format_dispatch_prompt(req: &AdapterDispatchRequest) -> String {
     let mut lines = vec![format!("[Flock room {}]", req.room_id)];
     for msg in &req.messages {
-        lines.push(format!("From {}: {}", msg.from_peer, msg.content));
+        match msg
+            .from_session
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(sid) => lines.push(format!(
+                "From @{} (session: {sid}, message_id: {}): {}",
+                msg.from_peer, msg.id, msg.content
+            )),
+            None => lines.push(format!(
+                "From @{} (message_id: {}): {}",
+                msg.from_peer, msg.id, msg.content
+            )),
+        }
+    }
+    if let Some(last) = req.messages.last() {
+        lines.push(format_reply_instructions(
+            &req.room_id,
+            &last.id,
+            &last.from_peer,
+        ));
     }
     lines.join("\n")
 }
@@ -1981,8 +2208,15 @@ fn format_hook_continue_reason(messages: &[ChatMessage]) -> String {
     ];
     for msg in messages {
         out.push(format!(
-            "[room={} from={}] {}",
-            msg.room_id, msg.from_peer, msg.content
+            "[room={} from={} message_id={}] {}",
+            msg.room_id, msg.from_peer, msg.id, msg.content
+        ));
+    }
+    if let Some(last) = messages.last() {
+        out.push(format_reply_instructions(
+            &last.room_id,
+            &last.id,
+            &last.from_peer,
         ));
     }
     out.join("\n")
@@ -2030,4 +2264,74 @@ fn read_appended_complete_lines(path: &Path, offset: &mut u64) -> Vec<String> {
         .filter(|l| !l.is_empty())
         .map(str::to_owned)
         .collect()
+}
+
+#[cfg(test)]
+mod prompt_tests {
+    use super::*;
+
+    fn mk_msg(id: &str, room_id: &str, from_peer: &str, content: &str) -> ChatMessage {
+        ChatMessage {
+            id: id.to_string(),
+            room_id: room_id.to_string(),
+            from_peer: from_peer.to_string(),
+            from_session: None,
+            content: content.to_string(),
+            reply_to: None,
+            hop_count: 0,
+            attachments: Vec::new(),
+            created_at: 1,
+        }
+    }
+
+    fn mk_req(msg: ChatMessage) -> AdapterDispatchRequest {
+        AdapterDispatchRequest {
+            peer: PeerProfile {
+                id: "antigravity".to_string(),
+                display_name: "Antigravity".to_string(),
+                aliases: Vec::new(),
+                harness_kind: HarnessKind::Antigravity,
+                capabilities: vec!["coding".to_string()],
+                description: "Antigravity".to_string(),
+                endpoint: flock_core::PeerEndpoint::Local,
+                permissions: flock_core::PeerPermissions::default(),
+            },
+            room_id: msg.room_id.clone(),
+            session_key: "conv-1".to_string(),
+            is_new_session: true,
+            strategy: SessionStrategy::Auto,
+            messages: vec![msg],
+            caller_workspace: None,
+            timeout_secs: Some(60),
+        }
+    }
+
+    #[test]
+    fn format_dispatch_prompt_includes_message_id_and_human_target_for_remote() {
+        let req = mk_req(mk_msg("msg-42", "room-abc", "remote:muse:muse", "ping"));
+        let prompt = format_dispatch_prompt(&req);
+        assert!(prompt.contains("[Flock room room-abc]"));
+        assert!(prompt.contains("message_id: msg-42"));
+        assert!(prompt.contains("flock_send"));
+        assert!(prompt.contains(r#"reply_to="msg-42""#));
+        assert!(prompt.contains(r#"targets=[{"peer_id": "human"}]"#));
+    }
+
+    #[test]
+    fn format_dispatch_prompt_uses_peer_target_for_local_peer() {
+        let mut msg = mk_msg("msg-99", "room-local", "claude", "review");
+        msg.from_session = Some("sess-7".to_string());
+        let prompt = format_dispatch_prompt(&mk_req(msg));
+        assert!(prompt.contains("session: sess-7, message_id: msg-99"));
+        assert!(prompt.contains(r#"targets=[{"peer_id": "claude"}]"#));
+    }
+
+    #[test]
+    fn format_hook_continue_reason_includes_message_id_and_remote_target_hint() {
+        let msgs = vec![mk_msg("msg-77", "room-x", "remote:muse:muse", "hello")];
+        let reason = format_hook_continue_reason(&msgs);
+        assert!(reason.contains("message_id=msg-77"));
+        assert!(reason.contains(r#"reply_to="msg-77""#));
+        assert!(reason.contains(r#"targets=[{"peer_id": "human"}]"#));
+    }
 }

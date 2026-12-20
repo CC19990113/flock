@@ -1414,48 +1414,18 @@ pub(crate) async fn dispatch_runtime_adapter_with_timeout_or_busy(
     let delivered_session = (!actual_sid.is_empty()).then(|| actual_sid.to_string());
 
     if let Some(ref reply) = outcome.direct_reply {
-        let reply_trimmed = reply.trim();
-        let already_posted = should_skip_cli_stdout_reply(
-            &state.store,
-            &first_msg.room_id,
+        post_direct_reply_if_missing(
+            state,
             &peer.id,
+            delivered_session.clone(),
+            &first_msg.room_id,
+            &first_msg.id,
+            &first_msg.from_peer,
+            first_msg.hop_count,
             dispatch_started_at,
-        );
-        if !reply_trimmed.is_empty() && !already_posted {
-            let reply_msg = ChatMessage {
-                id: format!("msg-{}", Uuid::new_v4()),
-                room_id: first_msg.room_id.clone(),
-                from_peer: peer.id.clone(),
-                from_session: delivered_session.clone(),
-                content: reply_trimmed.to_string(),
-                reply_to: Some(first_msg.id.clone()),
-                hop_count: first_msg.hop_count.saturating_add(1),
-                attachments: Vec::new(),
-                created_at: now_unix_ms(),
-            };
-            state.store.insert_message(&reply_msg)?;
-            state.broadcast_ui(WsUiEvent::MessageCreated(reply_msg.clone()));
-            state.hub_inbox.notify_room(&reply_msg.room_id).await;
-            {
-                let fed_state = Arc::clone(state);
-                let fed_msg = reply_msg.clone();
-                tokio::spawn(async move {
-                    fed_state
-                        .federation
-                        .mirror_local_message_to_federation(&fed_state, &fed_msg, &HashSet::new())
-                        .await;
-                });
-            }
-            if !first_msg.from_peer.eq_ignore_ascii_case("human")
-                && first_msg.from_peer != peer.id
-                && state.hub_inbox.has_peer_waiter(&first_msg.from_peer)
-            {
-                state
-                    .hub_inbox
-                    .push_peer_messages(&first_msg.from_peer, vec![reply_msg])
-                    .await;
-            }
-        }
+            reply,
+        )
+        .await?;
     }
 
     if outcome.channel == "cli" {
@@ -1484,6 +1454,68 @@ pub(crate) async fn dispatch_runtime_adapter_with_timeout_or_busy(
         session_id: delivered_session,
         channel: outcome.channel,
     })
+}
+
+/// Posts a turn's final assistant reply back into `room_id` if the peer has not already posted
+/// a message to that room via `flock_send` since `dispatch_started_at`.
+///
+/// Shared by CLI `direct_reply` completions and Antigravity GUI `Stop`-hook transcript fallback.
+/// Returns `Ok(true)` when a fallback message was inserted.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn post_direct_reply_if_missing(
+    state: &Arc<HubState>,
+    peer_id: &str,
+    session_id: Option<String>,
+    room_id: &str,
+    reply_to: &str,
+    source_from_peer: &str,
+    source_hop_count: u32,
+    dispatch_started_at: i64,
+    reply_content: &str,
+) -> Result<bool> {
+    let reply_trimmed = reply_content.trim();
+    if reply_trimmed.is_empty() {
+        return Ok(false);
+    }
+    if should_skip_cli_stdout_reply(&state.store, room_id, peer_id, dispatch_started_at) {
+        return Ok(false);
+    }
+    let reply_msg = ChatMessage {
+        id: format!("msg-{}", Uuid::new_v4()),
+        room_id: room_id.to_string(),
+        from_peer: peer_id.to_string(),
+        from_session: session_id,
+        content: reply_trimmed.to_string(),
+        reply_to: (!reply_to.trim().is_empty()).then(|| reply_to.to_string()),
+        hop_count: source_hop_count.saturating_add(1),
+        attachments: Vec::new(),
+        created_at: now_unix_ms(),
+    };
+    state.store.insert_message(&reply_msg)?;
+    state.broadcast_ui(WsUiEvent::MessageCreated(reply_msg.clone()));
+    state.hub_inbox.notify_room(&reply_msg.room_id).await;
+    {
+        let fed_state = Arc::clone(state);
+        let fed_msg = reply_msg.clone();
+        tokio::spawn(async move {
+            fed_state
+                .federation
+                .mirror_local_message_to_federation(&fed_state, &fed_msg, &HashSet::new())
+                .await;
+        });
+    }
+    if !source_from_peer.trim().is_empty()
+        && !source_from_peer.eq_ignore_ascii_case("human")
+        && source_from_peer != peer_id
+        && state.hub_inbox.has_peer_waiter(source_from_peer)
+    {
+        state
+            .hub_inbox
+            .push_peer_messages(source_from_peer, vec![reply_msg])
+            .await;
+    }
+    state.schedule_background_index();
+    Ok(true)
 }
 
 fn derive_room_title_from_content(content: &str) -> Option<String> {

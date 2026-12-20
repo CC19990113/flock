@@ -992,3 +992,164 @@ async fn step5_fallback_does_not_hijack_unrelated_idle_session() {
         Some("s-match")
     );
 }
+
+#[tokio::test]
+async fn antigravity_stop_fallback_wakes_muse_poller_and_dedupes_flock_send() {
+    let node = start_node("agy-stop-fallback").await;
+    let (_tok_id, token) = mint_token(&node, "muse", None).await;
+    let disp = node
+        .http
+        .post(format!("{}/api/v1/federation/dispatch", node.base_url))
+        .bearer_auth(&token)
+        .json(&dispatch_body("muse-ext-room", "fed-target", None, "hello"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(disp.status().as_u16(), 200);
+    let disp_json: Value = disp.json().await.unwrap();
+    let room_id = disp_json["remote_room_id"].as_str().unwrap().to_string();
+    let in_msg_id = disp_json["message_id"].as_str().unwrap().to_string();
+
+    let transcript = node._dir.path().join("agy-transcript.jsonl");
+    std::fs::write(&transcript, "").unwrap();
+    let dispatch_started = now_unix_ms().saturating_sub(5);
+
+    // Case A: Agent ends GUI turn WITHOUT calling flock_send -> Stop hook posts fallback & wakes poller.
+    let poll_http = node.http.clone();
+    let poll_url = format!(
+        "{}/api/v1/federation/rooms/{room_id}/messages?after_message_id={in_msg_id}&wait_ms=4000",
+        node.base_url
+    );
+    let poll_tok = token.clone();
+    let poll_task = tokio::spawn(async move {
+        let start = Instant::now();
+        let resp = poll_http
+            .get(poll_url)
+            .bearer_auth(&poll_tok)
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status().as_u16();
+        let body: Value = resp.json().await.unwrap();
+        (status, body, start.elapsed())
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let agy = node.state.antigravity_adapter();
+    agy.tailer()
+        .start_tail_with_reply_tracking(
+            None,
+            "antigravity".to_string(),
+            "conv-agy-a".to_string(),
+            room_id.clone(),
+            in_msg_id.clone(),
+            "remote:muse:muse".to_string(),
+            0,
+            dispatch_started,
+            transcript.clone(),
+            true,
+        )
+        .await;
+    std::fs::write(
+        &transcript,
+        "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"thinking\":\"t\",\"content\":\"Fallback reply OK\"}\n",
+    )
+    .unwrap();
+    agy.handle_hook(
+        "Stop",
+        &flock_adapter_antigravity::AntigravityHookPayload {
+            conversation_id: Some("conv-agy-a".to_string()),
+            fully_idle: Some(true),
+            continuation_active: Some(false),
+            transcript_path: Some(transcript.to_string_lossy().to_string()),
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+
+    let (status, body, elapsed) = poll_task.await.unwrap();
+    assert_eq!(status, 200);
+    assert!(elapsed < Duration::from_secs(2), "elapsed={elapsed:?}");
+    let msgs = body["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0]["from_peer"], "antigravity");
+    assert_eq!(msgs[0]["content"], "Fallback reply OK");
+
+    // Case B: Agent ALREADY posted via flock_send during the turn -> Stop hook MUST NOT duplicate.
+    let room_b = node.state.store.ensure_room(None, Some("dedupe")).unwrap();
+    let in_b = ChatMessage {
+        id: "msg-in-b".to_string(),
+        room_id: room_b.id.clone(),
+        from_peer: "remote:muse:muse".to_string(),
+        from_session: None,
+        content: "ping".to_string(),
+        reply_to: None,
+        hop_count: 0,
+        attachments: Vec::new(),
+        created_at: now_unix_ms() - 20,
+    };
+    node.state.store.insert_message(&in_b).unwrap();
+    let turn_start_b = now_unix_ms() - 10;
+    let transcript_b = node._dir.path().join("agy-transcript-b.jsonl");
+    std::fs::write(&transcript_b, "").unwrap();
+
+    agy.tailer()
+        .start_tail_with_reply_tracking(
+            None,
+            "antigravity".to_string(),
+            "conv-agy-b".to_string(),
+            room_b.id.clone(),
+            in_b.id.clone(),
+            "remote:muse:muse".to_string(),
+            0,
+            turn_start_b,
+            transcript_b.clone(),
+            true,
+        )
+        .await;
+
+    // Simulate flock_send posting the real reply first.
+    node.state
+        .store
+        .insert_message(&ChatMessage {
+            id: "msg-real-reply".to_string(),
+            room_id: room_b.id.clone(),
+            from_peer: "antigravity".to_string(),
+            from_session: Some("conv-agy-b".to_string()),
+            content: "Sent via flock_send".to_string(),
+            reply_to: Some(in_b.id.clone()),
+            hop_count: 1,
+            attachments: Vec::new(),
+            created_at: now_unix_ms(),
+        })
+        .unwrap();
+    std::fs::write(
+        &transcript_b,
+        "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"content\":\"Same text at Stop\"}\n",
+    )
+    .unwrap();
+    agy.handle_hook(
+        "Stop",
+        &flock_adapter_antigravity::AntigravityHookPayload {
+            conversation_id: Some("conv-agy-b".to_string()),
+            fully_idle: Some(true),
+            continuation_active: Some(false),
+            transcript_path: Some(transcript_b.to_string_lossy().to_string()),
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let room_b_msgs = node.state.store.list_room_messages(&room_b.id, 10).unwrap();
+    let agy_msgs: Vec<_> = room_b_msgs
+        .iter()
+        .filter(|m| m.from_peer == "antigravity")
+        .collect();
+    assert_eq!(agy_msgs.len(), 1);
+    assert_eq!(agy_msgs[0].content, "Sent via flock_send");
+}

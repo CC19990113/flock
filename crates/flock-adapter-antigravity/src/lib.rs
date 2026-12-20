@@ -41,8 +41,8 @@ pub use routes::{
 };
 pub use runtime::{
     AntigravityEnvEntry, AntigravityInbox, AntigravityRegistry, AntigravityRuntimeAdapter,
-    AntigravityTailManager, HookSessionState, create_conversation, get_conversation,
-    list_conversations,
+    AntigravityTailManager, AntigravityTurnReply, HookSessionState, create_conversation,
+    get_conversation, list_conversations,
 };
 pub use sessiongraph::AntigravitySessionScanner;
 pub use summaries_db::{

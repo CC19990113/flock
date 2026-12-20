@@ -622,10 +622,12 @@ impl HubState {
         let goal_notify = Arc::new(Notify::new());
         let hub_inbox = Arc::new(HubInbox::new());
         let ws_bus = Arc::new(WsAdapterBus::new());
+        let (agy_reply_tx, mut agy_reply_rx) = tokio::sync::mpsc::unbounded_channel();
         let antigravity_adapter = Arc::new(
             agy_adapter
                 .with_store(store.clone())
                 .with_ui_tx(ui_tx.clone())
+                .with_turn_reply_tx(agy_reply_tx)
                 .with_queue_notify(Arc::clone(&queue_notify))
                 .with_http_client(http_client.clone()),
         );
@@ -759,7 +761,7 @@ impl HubState {
         let mcp_hub = McpHubRuntime::new(asset_paths.clone(), http_client.clone());
         let federation =
             FederationManager::new(asset_paths.installer.flock_home.join("federation.json"));
-        Arc::new(Self {
+        let state = Arc::new(Self {
             store,
             started_at: Instant::now(),
             http_client,
@@ -795,7 +797,37 @@ impl HubState {
             daemon_log_path,
             command_log_last_seq: Arc::new(AtomicI64::new(0)),
             federation,
-        })
+        });
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let weak_state = Arc::downgrade(&state);
+            handle.spawn(async move {
+                while let Some(reply) = agy_reply_rx.recv().await {
+                    let Some(st) = weak_state.upgrade() else {
+                        break;
+                    };
+                    if let Err(err) = crate::queue::post_direct_reply_if_missing(
+                        &st,
+                        &reply.peer_id,
+                        Some(reply.session_id),
+                        &reply.room_id,
+                        &reply.reply_to,
+                        &reply.source_from_peer,
+                        reply.source_hop_count,
+                        reply.dispatch_started_at,
+                        &reply.content,
+                    )
+                    .await
+                    {
+                        tracing::warn!(
+                            room_id = %reply.room_id,
+                            error = %err,
+                            "failed to post fallback Antigravity GUI reply"
+                        );
+                    }
+                }
+            });
+        }
+        state
     }
 
     /// Best-effort asynchronous command/tool log persistence and live UI broadcast.

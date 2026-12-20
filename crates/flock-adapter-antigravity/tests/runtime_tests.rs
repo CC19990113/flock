@@ -1495,3 +1495,100 @@ async fn auto_session_still_prefers_active_waiter_even_for_other_workspace() {
 
     wait_task.abort();
 }
+
+#[tokio::test]
+async fn stop_hook_flushes_final_assistant_reply_only_for_flock_tracked_turns() {
+    let tmp = TempDir::new().unwrap();
+    let transcript = tmp.path().join("transcript.jsonl");
+    fs::write(&transcript, "").unwrap();
+
+    let (reply_tx, mut reply_rx) = tokio::sync::mpsc::unbounded_channel();
+    let layout = AntigravityLayout::from_roots(tmp.path().join("home"), tmp.path().join("gemini"));
+    let adapter = AntigravityRuntimeAdapter::with_layout(layout)
+        .with_turn_reply_tx(reply_tx)
+        .without_system_agy_probe();
+
+    // Non-Flock local conversation: Stop must emit NOTHING.
+    let _ = adapter
+        .handle_hook(
+            "Stop",
+            &AntigravityHookPayload {
+                conversation_id: Some("conv-local-private".to_string()),
+                fully_idle: Some(true),
+                continuation_active: Some(false),
+                transcript_path: Some(transcript.to_string_lossy().to_string()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(reply_rx.try_recv().is_err());
+
+    // Flock-tracked turn: start tailing without ui_tx (verifying reply fallback works standalone).
+    adapter
+        .tailer()
+        .start_tail_with_reply_tracking(
+            None,
+            "antigravity".to_string(),
+            "conv-flock-gui".to_string(),
+            "room-muse-1".to_string(),
+            "msg-in-1".to_string(),
+            "remote:muse:muse".to_string(),
+            1,
+            123456,
+            transcript.clone(),
+            true,
+        )
+        .await;
+
+    // Append thinking, tool call/result, and final assistant text immediately before Stop
+    // (no sleep — verifies Stop synchronously flushes transcript.jsonl with zero poll race).
+    {
+        let mut f = fs::OpenOptions::new().append(true).open(&transcript).unwrap();
+        writeln!(
+            f,
+            r#"{{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","thinking":"Secret internal reasoning","tool_calls":[{{"id":"c1","name":"read_file","args":{{"Path":"a.rs"}}}}]}}"#
+        )
+        .unwrap();
+        writeln!(
+            f,
+            r#"{{"step_index":2,"source":"MODEL","type":"GENERIC","call_id":"c1","name":"read_file","content":"internal file text"}}"#
+        )
+        .unwrap();
+        writeln!(
+            f,
+            r#"{{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","thinking":"More thought","content":"  Mac GUI fallback OK  "}}"#
+        )
+        .unwrap();
+        f.flush().unwrap();
+    }
+
+    let _ = adapter
+        .handle_hook(
+            "Stop",
+            &AntigravityHookPayload {
+                conversation_id: Some("conv-flock-gui".to_string()),
+                fully_idle: Some(true),
+                continuation_active: Some(false),
+                transcript_path: Some(transcript.to_string_lossy().to_string()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let reply = reply_rx
+        .try_recv()
+        .expect("Stop hook must emit flushed final assistant reply");
+    assert_eq!(reply.peer_id, "antigravity");
+    assert_eq!(reply.session_id, "conv-flock-gui");
+    assert_eq!(reply.room_id, "room-muse-1");
+    assert_eq!(reply.reply_to, "msg-in-1");
+    assert_eq!(reply.source_from_peer, "remote:muse:muse");
+    assert_eq!(reply.source_hop_count, 1);
+    assert_eq!(reply.dispatch_started_at, 123456);
+    assert_eq!(reply.content, "Mac GUI fallback OK");
+    assert!(!adapter.tailer().is_tailing("conv-flock-gui").await);
+}

@@ -68,7 +68,7 @@ Use `flock_wait_inbox` for **both** normal chats and Goal DAGs:
 ## Step 4: Handle Incoming Replies Cleanly
 
 - Call `flock_room_history(room_id)` if you need fuller thread context before answering.
-- When answering a `@human` room message, reply via `flock_send` with `targets: [{"peer_id": "human"}]`, `room_id`, `reply_to`, `from_peer: "antigravity"`, and `from_session`.
+- When answering any incoming Flock room message (`[Flock room ...]`, `[Flock message from ...]`, or `[Flock incoming message(s) ...]`), reply via `flock_send` with `room_id`, `reply_to` (`message_id`), `from_peer: "antigravity"`, and `from_session`. Use `targets: [{"peer_id": "human"}]` when the sender is `human`, starts with `remote:` (e.g. `remote:muse:muse`), or is not in `flock_roster`.
 - Follow anti-echo etiquette: only call `flock_send` back when you have substantive results, data, or a concrete follow-up — never send empty acknowledgments.
 
 ## Goal DAGs (`flock_goal`)
