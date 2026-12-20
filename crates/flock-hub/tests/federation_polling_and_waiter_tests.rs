@@ -2031,6 +2031,72 @@ async fn federation_http_query_token_rejected_when_grace_disabled() {
     assert!(bearer_ok.headers().get("x-flock-deprecation").is_none());
 }
 
+#[tokio::test]
+async fn federation_ws_query_token_grace_emits_deprecation_and_rejects_when_disabled() {
+    let node = start_node("qtok-ws").await;
+    let (_id, tok) = mint_token(&node, "ws-qtok", Some("node-ws-qtok")).await;
+
+    // 1. Grace mode (default): /ws/federation?token=... upgrades with deprecation headers.
+    let ws_query_url = format!(
+        "ws://127.0.0.1:{}/ws/federation?token={}",
+        node.addr.port(),
+        tok
+    );
+    let (ws_stream, resp) = connect_async(&ws_query_url)
+        .await
+        .expect("grace mode must still accept ?token= on /ws/federation");
+    assert_eq!(
+        resp.headers()
+            .get("x-flock-deprecation")
+            .and_then(|v| v.to_str().ok()),
+        Some("query-token-on-federation-http")
+    );
+    let warning = resp
+        .headers()
+        .get("warning")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        warning.contains("?token= on federation HTTP is deprecated"),
+        "expected Warning header on /ws/federation?token=, got: {warning:?}"
+    );
+    drop(ws_stream);
+
+    // 2. Disable grace: /ws/federation?token=... is rejected with 401.
+    let patch = node
+        .http
+        .put(format!("{}/api/v1/federation/config", node.base_url))
+        .bearer_auth(&node.admin_token)
+        .json(&json!({ "allow_query_token_grace": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patch.status().as_u16(), 200);
+
+    let ws_err = connect_async(&ws_query_url)
+        .await
+        .expect_err("/ws/federation?token= must be rejected when grace is off");
+    match ws_err {
+        tokio_tungstenite::tungstenite::Error::Http(err_resp) => {
+            assert_eq!(err_resp.status().as_u16(), 401);
+        }
+        other => panic!("expected HTTP 401 rejection on /ws/federation?token=, got: {other:?}"),
+    }
+
+    // 3. Authorization: Bearer on /ws/federation still succeeds without deprecation.
+    let mut bearer_req = format!("ws://127.0.0.1:{}/ws/federation", node.addr.port())
+        .into_client_request()
+        .unwrap();
+    bearer_req
+        .headers_mut()
+        .insert("Authorization", format!("Bearer {tok}").parse().unwrap());
+    let (ws_ok, ok_resp) = connect_async(bearer_req)
+        .await
+        .expect("Authorization: Bearer on /ws/federation must succeed");
+    assert!(ok_resp.headers().get("x-flock-deprecation").is_none());
+    drop(ws_ok);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Task 6/7: CloudPull room opt-in guard + durable queue isolation
 // ---------------------------------------------------------------------------------------------

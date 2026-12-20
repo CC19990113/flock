@@ -359,8 +359,9 @@ pub fn required_federation_scope(path: &str) -> Option<&'static str> {
 /// - Matching `federation.inbound_tokens` (when `federation.enabled`) -> [`AuthRole::Federation`]
 ///   (restricted strictly to federation protocol endpoints).
 ///
-/// On `/api/v1/federation/*` only, auth that arrives solely via `?token=` is gated by
-/// [`FederationConfig::allow_query_token_grace`] (and env `FLOCK_FEDERATION_REJECT_QUERY_TOKEN=1`).
+/// On `/api/v1/federation/*` and `/ws/federation`, auth that arrives solely via `?token=` is
+/// gated by [`FederationConfig::allow_query_token_grace`] (and env
+/// `FLOCK_FEDERATION_REJECT_QUERY_TOKEN=1`).
 /// Local `/mcp`, `/ws/ui`, and `/ws/adapter/*` keep accepting query tokens without deprecation.
 pub async fn bearer_auth_middleware(
     State(state): State<Arc<HubState>>,
@@ -388,7 +389,7 @@ pub async fn bearer_auth_middleware(
     let query_only = from_bearer.is_none() && from_query.is_some();
     let mut deprecate_query_token = false;
 
-    if query_only && path.starts_with("/api/v1/federation/") {
+    if query_only && (path.starts_with("/api/v1/federation/") || path == "/ws/federation") {
         let fed_cfg = state.federation.config_snapshot().await;
         let env_reject = std::env::var("FLOCK_FEDERATION_REJECT_QUERY_TOKEN")
             .ok()
@@ -397,7 +398,7 @@ pub async fn bearer_auth_middleware(
         let grace_active = fed_cfg.allow_query_token_grace && !env_reject;
         if !grace_active {
             return unauthorized(
-                "query ?token= is disabled on federation HTTP endpoints; use Authorization: Bearer",
+                "query ?token= is disabled on federation HTTP/WS endpoints; use Authorization: Bearer",
             );
         }
         deprecate_query_token = true;
