@@ -3473,6 +3473,7 @@ async fn test_stop_hook_bridge_skips_when_waiter_active_and_respects_permissions
                 created_at: now,
                 updated_at: now,
                 delivered_at: None,
+                lease_until: None,
             })
             .unwrap();
     };

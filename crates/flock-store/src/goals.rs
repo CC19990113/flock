@@ -1664,6 +1664,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             goal_id: Some(goal_id.to_string()),
+            cloud_opt_in_peers: Vec::new(),
         };
         let goal = Goal {
             id: goal_id.to_string(),

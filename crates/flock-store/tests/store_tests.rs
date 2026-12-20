@@ -92,6 +92,7 @@ fn test_peers_sessions_rooms_fts_and_recovery() {
         created_at: now_unix_ms(),
         updated_at: now_unix_ms(),
         delivered_at: None,
+        lease_until: None,
     };
     store.insert_delivery(&delivery).unwrap();
     let recovered = store.recover_deliveries_on_boot().unwrap();
@@ -357,6 +358,7 @@ fn test_delivery_retry_scheduling_and_manual_retry() {
             created_at: 100,
             updated_at: 100,
             delivered_at: None,
+            lease_until: None,
         })
         .unwrap();
 
@@ -842,4 +844,144 @@ url = "http://127.0.0.1:47299"
         reopened.get_peer("remote_box").unwrap().unwrap().harness_kind,
         HarnessKind::Remote
     );
+}
+
+#[test]
+fn cloud_pull_opt_in_claim_lease_reclaim_boot_recovery_and_idempotent_ack() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = FlockStore::open(dir.path()).unwrap();
+
+    let cloud_peer = PeerProfile {
+        id: "muse".to_string(),
+        display_name: "Muse Cloud".to_string(),
+        aliases: Vec::new(),
+        harness_kind: HarnessKind::Cloud,
+        capabilities: vec!["chat".to_string()],
+        description: "Cloud pull peer".to_string(),
+        endpoint: PeerEndpoint::CloudPull {
+            node_id: Some("muse".to_string()),
+            token_id: None,
+        },
+        permissions: PeerPermissions {
+            can_be_called: false,
+            ..PeerPermissions::default()
+        },
+    };
+    store.upsert_peer(&cloud_peer).unwrap();
+
+    let room = store.ensure_room(Some("room-cloud-1"), Some("Cloud Room")).unwrap();
+    assert!(room.cloud_opt_in_peers.is_empty());
+
+    let msg = ChatMessage {
+        id: "msg-c1".to_string(),
+        room_id: room.id.clone(),
+        from_peer: "antigravity".to_string(),
+        from_session: Some("agy-s1".to_string()),
+        content: "hello cloud".to_string(),
+        reply_to: None,
+        hop_count: 1,
+        attachments: Vec::new(),
+        created_at: 1_000,
+    };
+    store.insert_message(&msg).unwrap();
+    store
+        .insert_delivery(&DeliveryRecord {
+            id: "del-c1".to_string(),
+            message_id: msg.id.clone(),
+            room_id: room.id.clone(),
+            from_peer: "antigravity".to_string(),
+            target_peer: "muse".to_string(),
+            target_session: None,
+            session_strategy: SessionStrategy::Auto,
+            status: DeliveryStatus::Queued,
+            attempts: 0,
+            last_error: None,
+            debounce_until: None,
+            next_retry_at: None,
+            created_at: 1_000,
+            updated_at: 1_000,
+            delivered_at: None,
+            lease_until: None,
+        })
+        .unwrap();
+
+    // Without room opt-in, claim returns empty
+    assert!(store
+        .claim_cloud_inbox_deliveries("muse", 10, 30_000, 2_000)
+        .unwrap()
+        .is_empty());
+
+    // Opt in room for "muse", persists across reopen
+    let opted = store
+        .set_room_cloud_opt_in_peers(&room.id, &["muse".to_string(), "muse".to_string()])
+        .unwrap()
+        .unwrap();
+    assert_eq!(opted.cloud_opt_in_peers, vec!["muse".to_string()]);
+    drop(store);
+
+    let store = FlockStore::open(dir.path()).unwrap();
+    assert_eq!(
+        store.get_room(&room.id).unwrap().unwrap().cloud_opt_in_peers,
+        vec!["muse".to_string()]
+    );
+    assert_eq!(
+        store.get_peer("muse").unwrap().unwrap().harness_kind,
+        HarnessKind::Cloud
+    );
+
+    // Claim transitions to Dispatched + lease_until, unacked count = 1
+    let claimed = store
+        .claim_cloud_inbox_deliveries("muse", 10, 5_000, 10_000)
+        .unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].0.id, "del-c1");
+    assert_eq!(claimed[0].0.status, DeliveryStatus::Dispatched);
+    assert_eq!(claimed[0].0.attempts, 1);
+    assert_eq!(claimed[0].0.lease_until, Some(15_000));
+    assert_eq!(store.count_unacked_deliveries(Some("muse")).unwrap(), 1);
+
+    // Re-claiming before lease expiry returns empty
+    assert!(store
+        .claim_cloud_inbox_deliveries("muse", 10, 5_000, 14_999)
+        .unwrap()
+        .is_empty());
+
+    // At/after lease expiry, reclaim rolls back to Queued and re-claim increments attempts with same delivery.id
+    let reclaimed_claim = store
+        .claim_cloud_inbox_deliveries("muse", 10, 5_000, 15_000)
+        .unwrap();
+    assert_eq!(reclaimed_claim.len(), 1);
+    assert_eq!(reclaimed_claim[0].0.id, "del-c1");
+    assert_eq!(reclaimed_claim[0].0.attempts, 2);
+    assert_eq!(reclaimed_claim[0].0.lease_until, Some(20_000));
+
+    // Boot recovery rolls Dispatched back to Queued and clears lease_until
+    let recovered = store.recover_deliveries_on_boot().unwrap();
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].status, DeliveryStatus::Queued);
+    assert_eq!(recovered[0].lease_until, None);
+    assert_eq!(store.count_unacked_deliveries(Some("muse")).unwrap(), 0);
+
+    // Re-claim then ack idempotently; wrong target_peer rejected
+    let _ = store
+        .claim_cloud_inbox_deliveries("muse", 10, 5_000, 21_000)
+        .unwrap();
+    assert!(matches!(
+        store.ack_cloud_deliveries("other-bot", &["del-c1".to_string()], 22_000),
+        Err(flock_core::FlockError::PermissionDenied(_))
+    ));
+    let ack1 = store
+        .ack_cloud_deliveries("muse", &["del-c1".to_string()], 22_000)
+        .unwrap();
+    assert_eq!(ack1.acked_ids, vec!["del-c1".to_string()]);
+    assert!(ack1.already_delivered_ids.is_empty());
+    assert_eq!(store.count_unacked_deliveries(Some("muse")).unwrap(), 0);
+
+    // Idempotent second ack does not fail or overwrite delivered_at
+    let ack2 = store
+        .ack_cloud_deliveries("muse", &["del-c1".to_string()], 99_000)
+        .unwrap();
+    assert!(ack2.acked_ids.is_empty());
+    assert_eq!(ack2.already_delivered_ids, vec!["del-c1".to_string()]);
+    assert_eq!(store.get_delivery("del-c1").unwrap().unwrap().delivered_at, Some(22_000));
 }
