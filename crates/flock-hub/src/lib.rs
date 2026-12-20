@@ -462,6 +462,7 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         .route("/ws/adapter/{peer_id}", get(ws::ws_adapter_handler))
         .route("/ws/federation", get(federation::ws_federation_handler))
         .route("/api/v1/federation/info", get(federation::federation_info_route))
+        .route("/api/v1/federation/skill", get(federation::federation_skill_route))
         .route("/api/v1/federation/peers", get(federation::federation_peers_route))
         .route(
             "/api/v1/federation/sessions",

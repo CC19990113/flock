@@ -1070,6 +1070,8 @@ pub struct FederationNodeInfo {
     pub iroh_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub iroh_home_relay: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_skill_url: Option<String>,
     pub peer_count: usize,
 }
 

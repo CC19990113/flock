@@ -3481,3 +3481,70 @@ async fn cloud_peer_ttl_is_5m_and_other_federation_endpoints_mark_online() {
     assert_eq!(reply_resp.status().as_u16(), 200);
     assert!(node2.state.is_peer_online(&peer2).await);
 }
+
+#[tokio::test]
+async fn federation_skill_endpoint_self_discovers_and_enforces_info_scope() {
+    let node = start_node("cloud-skill").await;
+    let (_tok_id, muse_tok) =
+        mint_bound_token_with_scopes(&node, "muse", Some("muse-skill"), CLOUD_PEER_MINIMAL_SCOPES)
+            .await;
+    let peer = cloud_pull_peer("muse", Some("muse-skill"), None);
+    node.state.store.upsert_peer(&peer).unwrap();
+
+    // /info advertises cloud_skill_url
+    let info_resp = node
+        .http
+        .get(format!("{}/api/v1/federation/info", node.base_url))
+        .bearer_auth(&muse_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(info_resp.status().as_u16(), 200);
+    let info_json: Value = info_resp.json().await.unwrap();
+    assert_eq!(info_json["cloud_skill_url"], "/api/v1/federation/skill");
+
+    // /skill returns markdown with key rules and touches CloudPull peer online state
+    let node2 = start_node("cloud-skill-hb").await;
+    let (_tok_id2, muse_tok2) = mint_bound_token_with_scopes(
+        &node2,
+        "muse",
+        Some("muse-skill-hb"),
+        CLOUD_PEER_MINIMAL_SCOPES,
+    )
+    .await;
+    let peer2 = cloud_pull_peer("muse", Some("muse-skill-hb"), None);
+    node2.state.store.upsert_peer(&peer2).unwrap();
+    assert!(!node2.state.is_peer_online(&peer2).await);
+
+    let skill_resp = node2
+        .http
+        .get(format!("{}/api/v1/federation/skill", node2.base_url))
+        .bearer_auth(&muse_tok2)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(skill_resp.status().as_u16(), 200);
+    let ct = skill_resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(ct.contains("text/markdown"), "unexpected content-type: {ct}");
+    let body = skill_resp.text().await.unwrap();
+    assert!(body.contains("/api/v1/federation/inbox"));
+    assert!(body.contains("reply_to"));
+    assert!(node2.state.is_peer_online(&peer2).await);
+
+    // Token lacking `federation:info` scope is rejected with 403
+    let (_no_info_id, no_info_tok) =
+        mint_bound_token_with_scopes(&node2, "no-info", Some("no-info-skill"), &["cloud:reply"])
+            .await;
+    let denied = node2
+        .http
+        .get(format!("{}/api/v1/federation/skill", node2.base_url))
+        .bearer_auth(&no_info_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status().as_u16(), 403);
+}

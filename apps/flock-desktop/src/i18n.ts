@@ -850,6 +850,8 @@ export interface Messages {
     tokenCreatedHint: string;
     copyTokenBtn: string;
     copyConnectSnippetBtn: string;
+    copyCloudGuideBtn: string;
+    cloudGuidePromptTemplate: string;
     copiedToast: string;
     revokeTokenBtn: string;
     confirmRevokeTokenTitle: string;
@@ -2079,6 +2081,9 @@ const EN_MESSAGES: Messages = {
     tokenCreatedHint: "Copy this token or the CLI command now — it will be masked afterwards.",
     copyTokenBtn: "Copy Token",
     copyConnectSnippetBtn: "Copy CLI Add Command",
+    copyCloudGuideBtn: "Copy Cloud Agent Guide",
+    cloudGuidePromptTemplate:
+      "Connect to this Flock node ({url}). First fetch GET {url}/api/v1/federation/skill with header `Authorization: Bearer <your-token>` (store the token securely in your vault or env; never paste it into chat/rooms) and follow all protocol rules, especially passing `reply_to: item.message_id` on POST /api/v1/federation/reply.",
     copiedToast: "Copied to clipboard",
     revokeTokenBtn: "Revoke",
     confirmRevokeTokenTitle: "Revoke Inbound Token",
@@ -3425,6 +3430,9 @@ const ZH_MESSAGES: Messages = {
     tokenCreatedHint: "请立即复制凭证或一键添加命令，之后列表仅保留脱敏预览。",
     copyTokenBtn: "复制 Token",
     copyConnectSnippetBtn: "复制 CLI 添加命令",
+    copyCloudGuideBtn: "复制云端接入引导",
+    cloudGuidePromptTemplate:
+      "请接入这个 Flock 节点（{url}）。先携带请求头 `Authorization: Bearer <你的 token>` 调用 GET {url}/api/v1/federation/skill（token 请存保险箱或环境变量，绝不要发进聊天或房间），按返回的协议规范执行，尤其是调 POST /api/v1/federation/reply 时务必带上 `reply_to: item.message_id`。",
     copiedToast: "已复制到剪贴板",
     revokeTokenBtn: "吊销",
     confirmRevokeTokenTitle: "吊销入站凭证",

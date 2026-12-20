@@ -1169,6 +1169,21 @@ export const FederationView: React.FC<FederationViewProps> = ({
                   <Copy size={11} />
                   {t.federation.copyConnectSnippetBtn}
                 </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={async () => {
+                    const guide = fmt(t.federation.cloudGuidePromptTemplate, {
+                      url: suggestedConnectUrl,
+                    });
+                    if (await copyText(guide)) {
+                      toast.success(t.federation.copiedToast);
+                    }
+                  }}
+                >
+                  <Copy size={11} />
+                  {t.federation.copyCloudGuideBtn}
+                </button>
               </div>
             </div>
           )}

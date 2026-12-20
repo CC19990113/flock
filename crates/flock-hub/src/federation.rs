@@ -1178,6 +1178,7 @@ impl FederationManager {
             iroh_endpoint_id: iroh_snap.endpoint_id,
             iroh_url: iroh_snap.iroh_url,
             iroh_home_relay: iroh_snap.home_relay,
+            cloud_skill_url: Some("/api/v1/federation/skill".to_string()),
             peer_count: local_peers.len(),
         }
     }
@@ -7018,6 +7019,8 @@ async fn touch_matching_cloud_peer_for_identity(
     }
 }
 
+const CLOUD_PEER_SKILL_MD: &str = include_str!("../../../adapters/cloud-peer-flock/SKILL.md");
+
 pub async fn federation_info_route(
     State(state): State<Arc<HubState>>,
     fed_id: Option<Extension<crate::auth::FederationCallerIdentity>>,
@@ -7026,6 +7029,29 @@ pub async fn federation_info_route(
         touch_matching_cloud_peer_for_identity(&state, &identity).await;
     }
     Ok(Json(state.federation.build_node_info(&state).await))
+}
+
+/// `GET /api/v1/federation/skill` — serves the canonical Cloud Peer `SKILL.md` for self-discovery.
+pub async fn federation_skill_route(
+    State(state): State<Arc<HubState>>,
+    fed_id: Option<Extension<crate::auth::FederationCallerIdentity>>,
+) -> std::result::Result<impl axum::response::IntoResponse, crate::error::HubHttpError> {
+    if !state.federation.is_enabled().await {
+        return Err(FlockError::PermissionDenied(
+            "federation is disabled on this node".to_string(),
+        )
+        .into());
+    }
+    if let Some(Extension(identity)) = fed_id {
+        touch_matching_cloud_peer_for_identity(&state, &identity).await;
+    }
+    Ok((
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/markdown; charset=utf-8",
+        )],
+        CLOUD_PEER_SKILL_MD,
+    ))
 }
 
 pub async fn federation_peers_route(
