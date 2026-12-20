@@ -1231,6 +1231,35 @@ impl FlockStore {
         .map_err(|e| FlockError::Storage(e.to_string()))
     }
 
+    /// Returns distinct local `room_id`s in which `session_id` participated (via `messages.from_session`,
+    /// `deliveries.target_session`, or `federation_inbound_tasks.worker_session_id`).
+    pub fn find_room_ids_for_session(&self, session_id: &str) -> Result<Vec<String>> {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT DISTINCT room_id FROM (
+                     SELECT room_id FROM messages WHERE from_session = ?1
+                     UNION
+                     SELECT room_id FROM deliveries WHERE target_session = ?1
+                     UNION
+                     SELECT local_room_id AS room_id FROM federation_inbound_tasks WHERE worker_session_id = ?1
+                 )",
+            )
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![sid], |row| row.get::<_, String>(0))
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| FlockError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
     pub fn list_room_messages(&self, room_id: &str, limit: usize) -> Result<Vec<ChatMessage>> {
         let conn = self.lock_conn()?;
         let mut stmt = conn

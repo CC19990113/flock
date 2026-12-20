@@ -1512,3 +1512,127 @@ async fn antigravity_stop_fallback_wakes_muse_poller_and_dedupes_flock_send() {
     assert_eq!(agy_msgs.len(), 1);
     assert_eq!(agy_msgs[0].content, "Sent via flock_send");
 }
+
+#[tokio::test]
+async fn work_record_enforces_room_ownership_on_http_and_rpc() {
+    let node = start_node("wr-ownership").await;
+    let (_tid_a, tok_a) = mint_token(&node, "caller-a", Some("node-a")).await;
+    let (_tid_b, tok_b) = mint_token(&node, "caller-b", Some("node-b")).await;
+
+    // 1. Private local room + private session (not linked to any federation caller)
+    let private_room = node
+        .state
+        .store
+        .ensure_room(None, Some("Private Room"))
+        .unwrap();
+    let private_msg = ChatMessage {
+        id: "msg-priv-wr".to_string(),
+        room_id: private_room.id.clone(),
+        from_peer: "antigravity".to_string(),
+        from_session: Some("sess-private-only".to_string()),
+        content: "secret".to_string(),
+        reply_to: None,
+        hop_count: 0,
+        attachments: Vec::new(),
+        created_at: now_unix_ms(),
+    };
+    node.state.store.insert_message(&private_msg).unwrap();
+
+    // 2. Room owned by caller A via dispatch + message with session_id="sess-owned-a"
+    let d_resp = node
+        .http
+        .post(format!("{}/api/v1/federation/dispatch", node.base_url))
+        .bearer_auth(&tok_a)
+        .json(&dispatch_body("ext-wr-a", "fed-target", None, "hi"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(d_resp.status().as_u16(), 200);
+    let room_a = d_resp.json::<Value>().await.unwrap()["remote_room_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let msg_a = ChatMessage {
+        id: "msg-owned-wr-a".to_string(),
+        room_id: room_a.clone(),
+        from_peer: "fed-target".to_string(),
+        from_session: Some("sess-owned-a".to_string()),
+        content: "done".to_string(),
+        reply_to: None,
+        hop_count: 1,
+        attachments: Vec::new(),
+        created_at: now_unix_ms(),
+    };
+    node.state.store.insert_message(&msg_a).unwrap();
+
+    // HTTP checks: caller B denied on private room, private session, and caller A's room/session.
+    for query in [
+        format!("room_id={}&message_id={}", private_room.id, private_msg.id),
+        "session_id=sess-private-only".to_string(),
+        "session_id=sess-nonexistent".to_string(),
+        format!("room_id={room_a}&message_id={}", msg_a.id),
+        "session_id=sess-owned-a".to_string(),
+        format!("room_id={room_a}&session_id=sess-private-only"),
+    ] {
+        let resp = node
+            .http
+            .get(format!("{}/api/v1/federation/work-record?{query}", node.base_url))
+            .bearer_auth(&tok_b)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 403, "caller B should get 403 for {query}");
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(
+            body["error"].as_str(),
+            Some(format!("permission denied: {DENIED_MSG}").as_str())
+        );
+    }
+
+    // Caller A succeeds on its own room+message and session_id (with and without room_id).
+    for query in [
+        format!("room_id={room_a}&message_id={}", msg_a.id),
+        "session_id=sess-owned-a".to_string(),
+        format!("room_id={room_a}&session_id=sess-owned-a"),
+    ] {
+        let resp = node
+            .http
+            .get(format!("{}/api/v1/federation/work-record?{query}", node.base_url))
+            .bearer_auth(&tok_a)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "caller A should get 200 for {query}");
+    }
+
+    // WS RPC checks: caller B denied, caller A allowed.
+    let ctx_b = FederationCallerContext {
+        token_id: None,
+        verified_node_id: Some("node-b"),
+    };
+    let err_b = flock_hub::federation::handle_federation_rpc(
+        &node.state,
+        true,
+        ctx_b,
+        "get_work_record",
+        json!({ "session_id": "sess-owned-a" }),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err_b, flock_core::FlockError::PermissionDenied(_)));
+
+    let ctx_a = FederationCallerContext {
+        token_id: None,
+        verified_node_id: Some("node-a"),
+    };
+    let ok_a = flock_hub::federation::handle_federation_rpc(
+        &node.state,
+        true,
+        ctx_a,
+        "get_work_record",
+        json!({ "room_id": room_a, "message_id": msg_a.id }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok_a["session_id"].as_str(), Some("sess-owned-a"));
+}
