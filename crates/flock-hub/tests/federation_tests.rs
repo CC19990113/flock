@@ -7068,6 +7068,7 @@ async fn inbound_dispatch_aborts_prior_turn_before_upsert_and_guards_stale_repor
         flock_hub::federation::FederationCallerContext {
             token_id: None,
             verified_node_id: Some("origin-1"),
+            scopes: None,
         },
         "goal_dispatch",
         serde_json::to_value(&req1).unwrap(),
@@ -7096,6 +7097,7 @@ async fn inbound_dispatch_aborts_prior_turn_before_upsert_and_guards_stale_repor
         flock_hub::federation::FederationCallerContext {
             token_id: None,
             verified_node_id: Some("origin-1"),
+            scopes: None,
         },
         "goal_dispatch",
         serde_json::to_value(&req2).unwrap(),
@@ -7558,6 +7560,7 @@ async fn inbound_dsh_cli_only_skips_30s_idle_wait() {
         flock_hub::federation::FederationCallerContext {
             token_id: None,
             verified_node_id: Some("origin-1"),
+            scopes: None,
         },
         "goal_dispatch",
         serde_json::to_value(&req).unwrap(),
@@ -7744,6 +7747,7 @@ async fn iroh_federation_auth_rejects_invalid_token_and_disabled_node() {
         .create_inbound_token(flock_core::CreateFederationTokenRequest {
             label: "node-a".to_string(),
             remote_node_id: None,
+            scopes: None,
         })
         .await
         .unwrap()
@@ -7854,6 +7858,7 @@ async fn iroh_federation_rpc_list_sessions_probe_and_dispatch_e2e() {
         .create_inbound_token(flock_core::CreateFederationTokenRequest {
             label: "mac-iroh".to_string(),
             remote_node_id: None,
+            scopes: None,
         })
         .await
         .unwrap()
@@ -8037,6 +8042,7 @@ async fn iroh_federation_goal_needs_input_answer_e2e() {
         .create_inbound_token(flock_core::CreateFederationTokenRequest {
             label: "mac-goal-iroh".to_string(),
             remote_node_id: None,
+            scopes: None,
         })
         .await
         .unwrap()
@@ -8300,6 +8306,7 @@ async fn ws_half_open_timeout_triggers_reconnect_and_protects_writes() {
         .create_inbound_token(flock_core::CreateFederationTokenRequest {
             label: "mac-ho".to_string(),
             remote_node_id: None,
+            scopes: None,
         })
         .await
         .unwrap()

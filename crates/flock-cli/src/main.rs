@@ -2538,6 +2538,7 @@ async fn run_federation(
                 let req = CreateFederationTokenRequest {
                     label,
                     remote_node_id: node_id,
+                    scopes: None,
                 };
                 let v: Value =
                     post_json(client, &format!("{base_url}/api/v1/federation/tokens"), &req)

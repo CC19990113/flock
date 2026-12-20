@@ -3,10 +3,10 @@
 //! and the `resolve_initial_session` Step 5 fallback.
 
 use flock_core::{
-    now_unix_ms, ChatMessage, DeliveryStatus, DispatchPreference, FederationFrame,
-    FederationGoalDispatchRequest, FederationListenMode, FederationPushEvent, FederationRoomLink, HarnessKind,
-    PeerEndpoint, PeerPermissions, PeerProfile, RunState, SendMessageRequest, SessionRef,
-    SessionStrategy, TargetRoute,
+    now_unix_ms, ChatMessage, DeliveryStatus, DispatchPreference, FederationConfig, FederationFrame,
+    FederationGoalDispatchRequest, FederationInboundToken, FederationListenMode, FederationPushEvent,
+    FederationRoomLink, HarnessKind, PeerEndpoint, PeerPermissions, PeerProfile, RunState,
+    SendMessageRequest, SessionRef, SessionStrategy, TargetRoute, CLOUD_PEER_MINIMAL_SCOPES,
 };
 use flock_hub::federation::FederationCallerContext;
 use flock_hub::{serve, HubState};
@@ -701,10 +701,12 @@ async fn goal_dispatch_checks_room_ownership() {
     let ctx_a = FederationCallerContext {
         token_id: Some("tok-a"),
         verified_node_id: None,
+        scopes: None,
     };
     let ctx_b = FederationCallerContext {
         token_id: Some("tok-b"),
         verified_node_id: None,
+        scopes: None,
     };
     async fn call(
         state: &Arc<HubState>,
@@ -728,6 +730,363 @@ async fn goal_dispatch_checks_room_ownership() {
     assert!(link_a.iter().all(|l| l.origin_token_id.as_deref() == Some("tok-a")));
     let link_b = state.store.find_room_links_by_local(&room_b).unwrap();
     assert!(link_b.iter().all(|l| l.origin_token_id.as_deref() == Some("tok-b")));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Stage 1.1: federation token scopes enforcement
+// ---------------------------------------------------------------------------------------------
+
+async fn mint_token_with_scopes(
+    node: &Node,
+    label: &str,
+    scopes: Option<&[&str]>,
+) -> Value {
+    let mut body = json!({ "label": label });
+    if let Some(scopes) = scopes {
+        body["scopes"] = json!(scopes);
+    }
+    node.http
+        .post(format!("{}/api/v1/federation/tokens", node.base_url))
+        .bearer_auth(&node.admin_token)
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+async fn assert_lacks_scope(resp: reqwest::Response, scope: &str) {
+    assert_eq!(resp.status().as_u16(), 403);
+    let body: Value = resp.json().await.unwrap();
+    let err = body["error"].as_str().unwrap_or_default();
+    assert!(
+        err.contains("lacks required scope") && err.contains(scope),
+        "expected scope denial for '{scope}', got: {body}"
+    );
+}
+
+async fn start_node_with_empty_scope_token(name: &str) -> Node {
+    use flock_sessiongraph::{SessionGraphConfig, SessionGraphEngine};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = FlockStore::open(dir.path()).unwrap();
+    let admin_token = format!("admin-token-{name}");
+    let asset_paths = flock_assets::AssetPaths::for_sandbox(
+        dir.path().join("home"),
+        dir.path().join("flock"),
+        dir.path().join("dsh"),
+        dir.path().join("gemini"),
+        dir.path().join("repo"),
+    );
+    let cfg = FederationConfig {
+        display_name: "Polling".to_string(),
+        enabled: true,
+        listen_mode: FederationListenMode::LoopbackOnly,
+        discoverable: false,
+        allow_lan_pairing: false,
+        inbound_tokens: vec![FederationInboundToken {
+            id: "ftok-empty".to_string(),
+            label: "empty-scopes".to_string(),
+            token: "flk_fed_empty_scopes_marker_token".to_string(),
+            created_at: now_unix_ms(),
+            remote_node_id: None,
+            scopes: Vec::new(),
+        }],
+        ..Default::default()
+    };
+    flock_core::save_federation_config(&dir.path().join("flock").join("federation.json"), &cfg)
+        .unwrap();
+    let agy_layout =
+        flock_adapter_antigravity::AntigravityLayout::from_installer_paths(&asset_paths.installer);
+    let agy_adapter = flock_adapter_antigravity::AntigravityRuntimeAdapter::with_layout(agy_layout)
+        .without_system_agy_probe();
+    let state = HubState::with_all_options_and_tokens(
+        store,
+        Some(format!("peer-token-{name}")),
+        Some(admin_token.clone()),
+        0,
+        Arc::new(SessionGraphEngine::new(SessionGraphConfig::isolated(
+            dir.path().join("sessiongraph.db"),
+        ))),
+        dir.path().join("sg-cfg.json"),
+        Arc::new(flock_hub::state::LiveHarnessManager),
+        asset_paths,
+        agy_adapter,
+    );
+    state
+        .store
+        .upsert_peer(&custom_peer("fed-target", DispatchPreference::AppFirst, true))
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let st = Arc::clone(&state);
+    tokio::spawn(async move {
+        let _ = serve(listener, st).await;
+    });
+    Node {
+        addr,
+        base_url: format!("http://127.0.0.1:{}", addr.port()),
+        state,
+        admin_token,
+        http: reqwest::Client::new(),
+        _dir: dir,
+    }
+}
+
+#[tokio::test]
+async fn token_creation_defaults_and_validates_scopes() {
+    let node = start_node("scopes-create").await;
+
+    let default = mint_token_with_scopes(&node, "default", None).await;
+    assert_eq!(default["summary"]["scopes"], json!(["federation"]));
+
+    let minimal: Vec<&str> = CLOUD_PEER_MINIMAL_SCOPES.to_vec();
+    let trimmed = mint_token_with_scopes(&node, "muse", Some(&minimal)).await;
+    assert_eq!(trimmed["summary"]["scopes"], json!(minimal));
+
+    // Explicit empty list and unknown scopes are rejected with InvalidRequest (400).
+    let empty = node
+        .http
+        .post(format!("{}/api/v1/federation/tokens", node.base_url))
+        .bearer_auth(&node.admin_token)
+        .json(&json!({ "label": "empty", "scopes": [] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty.status().as_u16(), 400);
+    let empty_body: Value = empty.json().await.unwrap();
+    assert!(empty_body["error"].as_str().unwrap().contains("cannot be empty"));
+
+    let unknown = node
+        .http
+        .post(format!("{}/api/v1/federation/tokens", node.base_url))
+        .bearer_auth(&node.admin_token)
+        .json(&json!({ "label": "bad", "scopes": ["federation:nope"] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown.status().as_u16(), 400);
+    let unknown_body: Value = unknown.json().await.unwrap();
+    assert!(unknown_body["error"].as_str().unwrap().contains("unknown federation scope"));
+}
+
+#[tokio::test]
+async fn default_and_minimal_scopes_enforced_per_endpoint() {
+    let node = start_node("scopes-enforce").await;
+    let (_id, full_token) = mint_token(&node, "legacy-default", None).await;
+    let minimal: Vec<&str> = CLOUD_PEER_MINIMAL_SCOPES.to_vec();
+    let minimal_resp = mint_token_with_scopes(&node, "muse", Some(&minimal)).await;
+    let minimal_token = minimal_resp["token"].as_str().unwrap().to_string();
+
+    // Default ["federation"] (legacy omission) reaches every federation endpoint.
+    for path in [
+        "/api/v1/federation/info",
+        "/api/v1/federation/peers",
+    ] {
+        let resp = node
+            .http
+            .get(format!("{}{path}", node.base_url))
+            .bearer_auth(&full_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "default token GET {path}");
+    }
+    let room = dispatch_ok(&node, &full_token, "node-full", "origin-full", "hello").await;
+    let sessions = node
+        .http
+        .post(format!("{}/api/v1/federation/sessions", node.base_url))
+        .bearer_auth(&full_token)
+        .json(&json!({ "peer_id": "fed-target" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sessions.status().as_u16(), 200);
+    let sg = node
+        .http
+        .post(format!("{}/api/v1/federation/sessiongraph/query", node.base_url))
+        .bearer_auth(&full_token)
+        .json(&json!({ "operation": "status" }))
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(sg.status().as_u16(), 403, "default token sessiongraph");
+    let work_record = node
+        .http
+        .get(format!(
+            "{}/api/v1/federation/work-record?room_id={room}&message_id=missing",
+            node.base_url
+        ))
+        .bearer_auth(&full_token)
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(work_record.status().as_u16(), 403);
+    let push = node
+        .http
+        .post(format!("{}/api/v1/federation/push", node.base_url))
+        .bearer_auth(&full_token)
+        .json(&json!({
+            "kind": "peer_reply",
+            "origin_room_id": "no-such-room",
+            "remote_room_id": "r",
+            "remote_peer_id": "p",
+            "content": "hi"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(push.status().as_u16(), 200, "default token push");
+    let goal_cancel = node
+        .http
+        .post(format!("{}/api/v1/federation/goals/cancel", node.base_url))
+        .bearer_auth(&full_token)
+        .json(&json!({ "task_id": "none", "target_peer_id": "fed-target" }))
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(goal_cancel.status().as_u16(), 403);
+    let (ws_ok, _, ws_err) = ws_rpc(&node, &full_token, "node-full", "get_peers", json!({})).await;
+    assert!(ws_ok, "default token websocket RPC should work: {ws_err:?}");
+
+    // Minimal muse scopes: info/peers/dispatch/rooms:read allowed.
+    for path in [
+        "/api/v1/federation/info",
+        "/api/v1/federation/peers",
+    ] {
+        let resp = node
+            .http
+            .get(format!("{}{path}", node.base_url))
+            .bearer_auth(&minimal_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "minimal token GET {path}");
+    }
+    let muse_room = dispatch_ok(&node, &minimal_token, "node-muse", "origin-muse", "hi").await;
+    let poll_resp = poll(&node, &minimal_token, &muse_room, "").await;
+    assert_eq!(poll_resp.status().as_u16(), 200, "minimal token rooms:read");
+
+    // Minimal muse scopes: goals/sessiongraph/push/ws denied with 403.
+    let goal = node
+        .http
+        .post(format!("{}/api/v1/federation/goals/cancel", node.base_url))
+        .bearer_auth(&minimal_token)
+        .json(&json!({ "task_id": "none", "target_peer_id": "fed-target" }))
+        .send()
+        .await
+        .unwrap();
+    assert_lacks_scope(goal, "federation:goals").await;
+
+    let sg = node
+        .http
+        .post(format!("{}/api/v1/federation/sessiongraph/query", node.base_url))
+        .bearer_auth(&minimal_token)
+        .json(&json!({ "operation": "status" }))
+        .send()
+        .await
+        .unwrap();
+    assert_lacks_scope(sg, "federation:sessiongraph").await;
+
+    let push = node
+        .http
+        .post(format!("{}/api/v1/federation/push", node.base_url))
+        .bearer_auth(&minimal_token)
+        .json(&json!({
+            "kind": "peer_reply",
+            "origin_room_id": "no-such-room",
+            "remote_room_id": "r",
+            "remote_peer_id": "p",
+            "content": "hi"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_lacks_scope(push, "federation:push").await;
+
+    let url = format!("ws://127.0.0.1:{}/ws/federation", node.addr.port());
+    let mut ws_req = url.into_client_request().unwrap();
+    ws_req
+        .headers_mut()
+        .insert("Authorization", format!("Bearer {minimal_token}").parse().unwrap());
+    let ws_err = match connect_async(ws_req).await {
+        Ok(_) => panic!("minimal token must not open /ws/federation"),
+        Err(err) => err,
+    };
+    match ws_err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status().as_u16(), 403);
+            let body = resp.body().as_deref().unwrap_or_default();
+            let text = String::from_utf8_lossy(body);
+            assert!(
+                text.contains("lacks required scope") && text.contains("federation:ws"),
+                "unexpected ws denial: {text}"
+            );
+        }
+        other => panic!("expected HTTP 403 handshake rejection, got: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn restricted_ws_token_is_enforced_per_rpc_method() {
+    let node = start_node("scopes-ws-method").await;
+    let resp = mint_token_with_scopes(
+        &node,
+        "ws-info-only",
+        Some(&["federation:ws", "federation:info"]),
+    )
+    .await;
+    let token = resp["token"].as_str().unwrap().to_string();
+
+    let (ok, result, err) = ws_rpc(&node, &token, "node-ws", "info", json!({})).await;
+    assert!(ok, "info RPC should be allowed: {err:?}");
+    assert!(result.is_some());
+
+    let (ok, _, err) = ws_rpc(
+        &node,
+        &token,
+        "node-ws",
+        "get_peers",
+        json!({}),
+    )
+    .await;
+    assert!(!ok, "get_peers should be denied for info-only token");
+    assert!(
+        err.as_deref()
+            .is_some_and(|e| e.contains("lacks required scope") && e.contains("federation:peers")),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn empty_scope_token_is_denied_everywhere() {
+    let node = start_node_with_empty_scope_token("scopes-empty").await;
+    let token = "flk_fed_empty_scopes_marker_token";
+
+    for path in [
+        "/api/v1/federation/info",
+        "/api/v1/federation/peers",
+    ] {
+        let resp = node
+            .http
+            .get(format!("{}{path}", node.base_url))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+        let scope = if path.ends_with("info") {
+            "federation:info"
+        } else {
+            "federation:peers"
+        };
+        assert_lacks_scope(resp, scope).await;
+    }
+
+    let dispatch_resp = dispatch(&node, token, "node-empty", "origin-empty", None, "hi").await;
+    assert_lacks_scope(dispatch_resp, "federation:dispatch").await;
 }
 
 // ---------------------------------------------------------------------------------------------
