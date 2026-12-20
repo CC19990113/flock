@@ -10,7 +10,8 @@ use axum::{
     Json,
 };
 use flock_core::{
-    federation_scopes_allow, FederationConfig, FederationListenMode, CLOUD_INBOX, DISPATCH, GOALS,
+    federation_scopes_allow, FederationConfig, FederationListenMode, CLOUD_INBOX, CLOUD_REPLY,
+    DISPATCH, GOALS,
     INFO, PEERS, PUSH, ROOMS_READ, SESSIONS, SESSIONGRAPH, WS, WORK_RECORD,
 };
 use serde_json::json;
@@ -316,6 +317,7 @@ fn is_federation_protocol_route(path: &str) -> bool {
                 | "/api/v1/federation/work-record"
                 | "/api/v1/federation/dispatch"
                 | "/api/v1/federation/push"
+                | "/api/v1/federation/reply"
                 | "/api/v1/federation/goals/dispatch"
                 | "/api/v1/federation/goals/answer"
                 | "/api/v1/federation/goals/cancel"
@@ -340,6 +342,7 @@ pub fn required_federation_scope(path: &str) -> Option<&'static str> {
         "/api/v1/federation/dispatch" => Some(DISPATCH),
         "/api/v1/federation/push" => Some(PUSH),
         "/api/v1/federation/inbox" | "/api/v1/federation/inbox/ack" => Some(CLOUD_INBOX),
+        "/api/v1/federation/reply" => Some(CLOUD_REPLY),
         _ if path.starts_with("/api/v1/federation/goals/") => Some(GOALS),
         _ => path
             .strip_prefix("/api/v1/federation/rooms/")
@@ -686,6 +689,11 @@ mod tests {
         assert_eq!(
             required_federation_scope("/api/v1/federation/push"),
             Some(PUSH)
+        );
+        assert!(is_federation_protocol_route("/api/v1/federation/reply"));
+        assert_eq!(
+            required_federation_scope("/api/v1/federation/reply"),
+            Some(CLOUD_REPLY)
         );
         assert_eq!(
             required_federation_scope("/api/v1/federation/goals/dispatch"),
