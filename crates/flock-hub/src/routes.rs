@@ -73,9 +73,32 @@ pub async fn list_peers(State(state): State<Arc<HubState>>) -> ApiResult<Vec<Pee
 pub async fn upsert_peer(
     Path(id): Path<String>,
     State(state): State<Arc<HubState>>,
-    Json(mut profile): Json<PeerProfile>,
+    Json(raw): Json<Value>,
 ) -> ApiResult<PeerStatusSummary> {
+    let explicit_can_be_called = raw
+        .get("permissions")
+        .and_then(|p| p.get("can_be_called"))
+        .is_some();
+    let mut profile: PeerProfile = serde_json::from_value(raw).map_err(|e| {
+        FlockError::InvalidRequest(format!("invalid peer payload: {e}"))
+    })?;
+    let existed = state.store.get_peer(&id)?.is_some();
     profile.id = id.clone();
+    if let PeerEndpoint::CloudPull { node_id, token_id } = &mut profile.endpoint {
+        *node_id = node_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        *token_id = token_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if !existed && !explicit_can_be_called {
+            profile.permissions.can_be_called = false;
+        }
+    }
     if let PeerEndpoint::Remote {
         url,
         auth_ref,
@@ -202,10 +225,37 @@ pub async fn update_room(
     State(state): State<Arc<HubState>>,
     Json(req): Json<UpdateRoomRequest>,
 ) -> ApiResult<Room> {
-    let room = state
+    let canonical_opt_in = if let Some(ref peers) = req.cloud_opt_in_peers {
+        let mut canonical = Vec::with_capacity(peers.len());
+        for raw in peers {
+            let trimmed = raw.trim();
+            let peer = state
+                .store
+                .resolve_peer(trimmed)?
+                .ok_or_else(|| FlockError::InvalidRequest(format!("unknown cloud peer '{raw}'")))?;
+            if !matches!(peer.endpoint, PeerEndpoint::CloudPull { .. }) {
+                return Err(FlockError::InvalidRequest(format!(
+                    "peer '{}' is not a CloudPull peer",
+                    peer.id
+                ))
+                .into());
+            }
+            canonical.push(peer.id);
+        }
+        Some(canonical)
+    } else {
+        None
+    };
+    let mut room = state
         .store
         .update_room(&id, req.title.as_deref(), req.archived)?
         .ok_or_else(|| FlockError::NotFound(format!("unknown room '{id}'")))?;
+    if let Some(canonical) = canonical_opt_in {
+        room = state
+            .store
+            .set_room_cloud_opt_in_peers(&id, &canonical)?
+            .ok_or_else(|| FlockError::NotFound(format!("unknown room '{id}'")))?;
+    }
     state.broadcast_ui(WsUiEvent::RoomUpdated(room.clone()));
     Ok(Json(room))
 }
