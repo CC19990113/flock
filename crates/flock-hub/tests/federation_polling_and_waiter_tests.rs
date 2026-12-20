@@ -2367,18 +2367,11 @@ async fn cloud_pull_inbox_long_poll_wakeup_lease_recovery_ack_and_status() {
 
     // Simulate expired lease -> next inbox poll atomically rolls back to Queued and re-claims same delivery_id.
     let expired_ts = now_unix_ms() - 100;
-    node.state
+    assert!(node
+        .state
         .store
-        .update_delivery(
-            &del1.id,
-            DeliveryStatus::Dispatched,
-            None,
-            None,
-            None,
-            Some(Some(expired_ts)),
-            None,
-        )
-        .unwrap();
+        .set_delivery_lease_until(&del1.id, Some(expired_ts))
+        .unwrap());
 
     let reclaimed_resp = node
         .http
@@ -2772,7 +2765,7 @@ async fn cloud_reply_rejects_unowned_or_missing_or_non_opt_in_room_with_403() {
         .unwrap();
     assert_eq!(missing.status().as_u16(), 403);
     let missing_body: Value = missing.json().await.unwrap();
-    assert_eq!(missing_body["error"], DENIED_MSG);
+    assert_eq!(missing_body["error"], format!("permission denied: {DENIED_MSG}"));
 
     // 2. Unowned room (even if cloud_opt_in_peers includes "muse", caller has no link & never participated) -> 403
     let unowned = node
@@ -2811,7 +2804,7 @@ async fn cloud_reply_rejects_unowned_or_missing_or_non_opt_in_room_with_403() {
         .unwrap();
     assert_eq!(unowned_resp.status().as_u16(), 403);
     let unowned_body: Value = unowned_resp.json().await.unwrap();
-    assert_eq!(unowned_body["error"], DENIED_MSG);
+    assert_eq!(unowned_body["error"], format!("permission denied: {DENIED_MSG}"));
 
     // 3. Owned room (via link) WITHOUT opt-in -> 403
     let no_opt_in = node
@@ -2859,7 +2852,7 @@ async fn cloud_reply_rejects_unowned_or_missing_or_non_opt_in_room_with_403() {
         .unwrap();
     assert_eq!(no_opt_resp.status().as_u16(), 403);
     let no_opt_body: Value = no_opt_resp.json().await.unwrap();
-    assert_eq!(no_opt_body["error"], DENIED_MSG);
+    assert_eq!(no_opt_body["error"], format!("permission denied: {DENIED_MSG}"));
 }
 
 #[tokio::test]
