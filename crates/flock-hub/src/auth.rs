@@ -2,7 +2,7 @@ use crate::state::HubState;
 use axum::{
     extract::{Request, State},
     http::{
-        header::{AUTHORIZATION, HOST, ORIGIN},
+        header::{AUTHORIZATION, HOST, ORIGIN, HeaderName},
         HeaderValue, Method, StatusCode,
     },
     middleware::Next,
@@ -352,6 +352,10 @@ pub fn required_federation_scope(path: &str) -> Option<&'static str> {
 /// - Matching `state.auth_token`  -> [`AuthRole::Peer`] (blocked from `/api/v1/federation/*` and `/ws/federation`)
 /// - Matching `federation.inbound_tokens` (when `federation.enabled`) -> [`AuthRole::Federation`]
 ///   (restricted strictly to federation protocol endpoints).
+///
+/// On `/api/v1/federation/*` only, auth that arrives solely via `?token=` is gated by
+/// [`FederationConfig::allow_query_token_grace`] (and env `FLOCK_FEDERATION_REJECT_QUERY_TOKEN=1`).
+/// Local `/mcp`, `/ws/ui`, and `/ws/adapter/*` keep accepting query tokens without deprecation.
 pub async fn bearer_auth_middleware(
     State(state): State<Arc<HubState>>,
     mut req: Request,
@@ -372,14 +376,33 @@ pub async fn bearer_auth_middleware(
         return forbidden("LAN pairing is disabled on this node");
     }
 
-    let provided = extract_bearer_token(&req).or_else(|| extract_query_token(&req));
+    let from_bearer = extract_bearer_token(&req);
+    let from_query = extract_query_token(&req);
+    let provided = from_bearer.clone().or_else(|| from_query.clone());
+    let query_only = from_bearer.is_none() && from_query.is_some();
+    let mut deprecate_query_token = false;
+
+    if query_only && path.starts_with("/api/v1/federation/") {
+        let fed_cfg = state.federation.config_snapshot().await;
+        let env_reject = std::env::var("FLOCK_FEDERATION_REJECT_QUERY_TOKEN")
+            .ok()
+            .as_deref()
+            == Some("1");
+        let grace_active = fed_cfg.allow_query_token_grace && !env_reject;
+        if !grace_active {
+            return unauthorized(
+                "query ?token= is disabled on federation HTTP endpoints; use Authorization: Bearer",
+            );
+        }
+        deprecate_query_token = true;
+    }
 
     if let Some(ref tok) = provided {
         if let Some(ref admin_expected) = state.admin_token
             && constant_time_eq(tok, admin_expected)
         {
             req.extensions_mut().insert(AuthRole::Admin);
-            return next.run(req).await;
+            return proceed_after_auth(req, next, deprecate_query_token, &path).await;
         }
 
         if let Some(ref peer_expected) = state.auth_token
@@ -389,7 +412,7 @@ pub async fn bearer_auth_middleware(
                 return forbidden("local peer token cannot access federation endpoints");
             }
             req.extensions_mut().insert(AuthRole::Peer);
-            return next.run(req).await;
+            return proceed_after_auth(req, next, deprecate_query_token, &path).await;
         }
 
         let fed_cfg = state.federation.config_snapshot().await;
@@ -417,7 +440,7 @@ pub async fn bearer_auth_middleware(
                 remote_node_id: matched.remote_node_id.clone(),
                 scopes: matched.scopes.clone(),
             });
-            return next.run(req).await;
+            return proceed_after_auth(req, next, deprecate_query_token, &path).await;
         }
     }
 
@@ -451,10 +474,35 @@ pub async fn bearer_auth_middleware(
             AuthRole::Admin
         };
         req.extensions_mut().insert(role);
-        return next.run(req).await;
+        return proceed_after_auth(req, next, deprecate_query_token, &path).await;
     }
 
     unauthorized("missing or invalid bearer token")
+}
+
+async fn proceed_after_auth(
+    req: Request,
+    next: Next,
+    deprecate_query_token: bool,
+    path: &str,
+) -> Response {
+    if !deprecate_query_token {
+        return next.run(req).await;
+    }
+    tracing::warn!(
+        path = %path,
+        "deprecated ?token= query parameter on federation HTTP endpoint; switch to Authorization: Bearer"
+    );
+    let mut resp = next.run(req).await;
+    resp.headers_mut().insert(
+        HeaderName::from_static("x-flock-deprecation"),
+        HeaderValue::from_static("query-token-on-federation-http"),
+    );
+    resp.headers_mut().insert(
+        HeaderName::from_static("warning"),
+        HeaderValue::from_static("299 - \"?token= on federation HTTP is deprecated\""),
+    );
+    resp
 }
 
 /// Route-level guard requiring [`AuthRole::Admin`] (human/management credentials).

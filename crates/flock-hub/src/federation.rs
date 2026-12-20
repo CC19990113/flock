@@ -868,6 +868,9 @@ impl FederationManager {
             if let Some(relay_mode) = patch.iroh_relay_mode {
                 cfg.iroh_relay_mode = relay_mode;
             }
+            if let Some(allow_query_token_grace) = patch.allow_query_token_grace {
+                cfg.allow_query_token_grace = allow_query_token_grace;
+            }
             if let Some(custom_relay_opt) = patch.iroh_custom_relay_url {
                 match custom_relay_opt {
                     None => cfg.iroh_custom_relay_url = None,

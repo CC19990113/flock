@@ -2487,6 +2487,7 @@ async fn run_federation(
                 iroh_enabled: iroh,
                 iroh_relay_mode: relay_mode_patch,
                 iroh_custom_relay_url: iroh_relay_url_patch,
+                allow_query_token_grace: None,
             };
             let v: Value =
                 put_json(client, &format!("{base_url}/api/v1/federation/config"), &req).await?;

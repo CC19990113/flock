@@ -1010,6 +1010,7 @@ export interface FederationConfigView {
   iroh_enabled?: boolean;
   iroh_relay_mode?: IrohRelayMode;
   iroh_custom_relay_url?: string | null;
+  allow_query_token_grace?: boolean;
   inbound_tokens: FederationInboundTokenSummary[];
 }
 
@@ -1026,6 +1027,7 @@ export interface UpdateFederationConfigRequest {
   iroh_enabled?: boolean;
   iroh_relay_mode?: IrohRelayMode;
   iroh_custom_relay_url?: string | null;
+  allow_query_token_grace?: boolean;
 }
 
 export interface CreateFederationTokenRequest {
