@@ -20,8 +20,9 @@ use flock_core::{
     CreateFederationTokenRequest, CreateRemoteHubRequest, FederationListenMode, IrohRelayMode,
     GoalControlRequest, GoalDetail, GoalTaskReportRequest, GoalTaskStatus, HarnessTarget,
     PairInitiateRequest, SendMessageRequest, SessionStrategy, TargetRoute,
-    UpdateFederationConfigRequest, COMMAND_LOG_MAX_COMMAND_LINE_BYTES,
-    COMMAND_LOG_MAX_OUTPUT_BYTES, DEFAULT_FLOCK_ADDR,
+    UpdateFederationConfigRequest, CLOUD_PEER_MINIMAL_SCOPES, COMMAND_LOG_MAX_COMMAND_LINE_BYTES,
+    COMMAND_LOG_MAX_OUTPUT_BYTES, DEFAULT_FLOCK_ADDR, FEDERATION_FULL,
+    normalize_federation_scopes,
 };
 use flock_installer::{InstallerAdapterRegistry, InstallerPaths};
 use flock_store::{CommandLogStore, FlockStore};
@@ -393,6 +394,12 @@ enum FederationTokenAction {
         label: String,
         #[arg(long)]
         node_id: Option<String>,
+        /// Comma-separated token scopes (e.g. federation:info,cloud:inbox)
+        #[arg(long)]
+        scopes: Option<String>,
+        /// Scope preset: full | cloud-peer
+        #[arg(long)]
+        preset: Option<String>,
     },
     /// Revoke an inbound federation token by ID
     Revoke { id: String },
@@ -513,6 +520,14 @@ enum RoomsAction {
         room_id: String,
         #[arg(long, default_value_t = 50)]
         limit: usize,
+    },
+    /// Enable or disable CloudPull opt-in for a peer in a room
+    CloudOptIn {
+        room_id: String,
+        peer_id: String,
+        /// Remove the peer from this room's cloud opt-in list
+        #[arg(long)]
+        off: bool,
     },
 }
 
@@ -1162,6 +1177,7 @@ fn command_label(cmd: &Commands) -> String {
         Commands::Peers => "peers".to_string(),
         Commands::Rooms { action } => match action {
             Some(RoomsAction::History { .. }) => "rooms history".to_string(),
+            Some(RoomsAction::CloudOptIn { .. }) => "rooms cloud-opt-in".to_string(),
             _ => "rooms list".to_string(),
         },
         Commands::Search(_) => "search".to_string(),
@@ -1626,6 +1642,55 @@ async fn execute_command(
                                 m["content"].as_str().unwrap_or("")
                             );
                         }
+                    }
+                });
+                Ok(())
+            }
+            RoomsAction::CloudOptIn {
+                room_id,
+                peer_id,
+                off,
+            } => {
+                let rooms = get_json(client, &format!("{base_url}/api/v1/rooms")).await?;
+                let room = rooms
+                    .as_array()
+                    .and_then(|arr| {
+                        arr.iter()
+                            .find(|r| r["id"].as_str() == Some(room_id.as_str()))
+                    })
+                    .ok_or_else(|| anyhow::anyhow!("unknown room '{room_id}'"))?;
+                let mut opt_in: Vec<String> = room["cloud_opt_in_peers"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if off {
+                    opt_in.retain(|p| p != &peer_id);
+                } else if !opt_in.iter().any(|p| p == &peer_id) {
+                    opt_in.push(peer_id.clone());
+                }
+                let body = json!({ "cloud_opt_in_peers": opt_in });
+                let url = format!(
+                    "{base_url}/api/v1/rooms/{}",
+                    urlencoding_simple(&room_id)
+                );
+                let v: Value =
+                    send_json(client, reqwest::Method::PATCH, &url, Some(&body)).await?;
+                print_output(&v, json_out, |val| {
+                    let peers: Vec<&str> = match val["cloud_opt_in_peers"].as_array() {
+                        Some(arr) => arr.iter().filter_map(|x| x.as_str()).collect(),
+                        None => opt_in.iter().map(String::as_str).collect(),
+                    };
+                    if peers.is_empty() {
+                        println!("Cloud opt-in peers for room {room_id}: (none)");
+                    } else {
+                        println!(
+                            "Cloud opt-in peers for room {room_id}: {}",
+                            peers.join(", ")
+                        );
                     }
                 });
                 Ok(())
@@ -2522,12 +2587,22 @@ async fn run_federation(
                             println!("No federation tokens configured.");
                         } else {
                             for t in arr {
+                                let scopes = t["scopes"]
+                                    .as_array()
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(|x| x.as_str())
+                                            .collect::<Vec<_>>()
+                                            .join(",")
+                                    })
+                                    .unwrap_or_default();
                                 println!(
-                                    "{}  {}  {}  node={}",
+                                    "{}  {}  {}  node={}  scopes=[{}]",
                                     t["id"].as_str().unwrap_or(""),
                                     t["label"].as_str().unwrap_or(""),
                                     t["token_preview"].as_str().unwrap_or(""),
                                     t["remote_node_id"].as_str().unwrap_or("-"),
+                                    scopes,
                                 );
                             }
                         }
@@ -2535,20 +2610,71 @@ async fn run_federation(
                 });
                 Ok(())
             }
-            FederationTokenAction::Create { label, node_id } => {
+            FederationTokenAction::Create {
+                label,
+                node_id,
+                scopes,
+                preset,
+            } => {
+                let mut scopes_patch: Option<Vec<String>> = match (scopes, preset) {
+                    (Some(_), Some(_)) => {
+                        anyhow::bail!("use either --scopes or --preset, not both")
+                    }
+                    (Some(raw), None) => {
+                        let parsed: Vec<String> = raw
+                            .split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        if parsed.is_empty() {
+                            anyhow::bail!("--scopes requires at least one comma-separated scope");
+                        }
+                        Some(parsed)
+                    }
+                    (None, Some(preset)) => match preset.trim().to_ascii_lowercase().as_str() {
+                        "full" => Some(vec![FEDERATION_FULL.to_string()]),
+                        "cloud-peer" | "cloud_peer" => Some(
+                            CLOUD_PEER_MINIMAL_SCOPES
+                                .iter()
+                                .map(|s| (*s).to_string())
+                                .collect(),
+                        ),
+                        other => anyhow::bail!(
+                            "unknown --preset '{other}' (expected: full | cloud-peer)"
+                        ),
+                    },
+                    (None, None) => None,
+                };
+                if let Some(raw_scopes) = scopes_patch.take() {
+                    scopes_patch = Some(
+                        normalize_federation_scopes(Some(raw_scopes))
+                            .map_err(|e| anyhow::anyhow!(e.to_string()))?,
+                    );
+                }
                 let req = CreateFederationTokenRequest {
                     label,
                     remote_node_id: node_id,
-                    scopes: None,
+                    scopes: scopes_patch,
                 };
                 let v: Value =
                     post_json(client, &format!("{base_url}/api/v1/federation/tokens"), &req)
                         .await?;
                 print_output(&v, json_out, |val| {
+                    let scopes_display = val["summary"]["scopes"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.as_str())
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        })
+                        .unwrap_or_default();
                     println!(
-                        "Created token id={} label=\"{}\"\nToken (save now, shown once): {}",
+                        "Created token id={} label=\"{}\" node={} scopes=[{}]\nToken (save now, shown once): {}",
                         val["summary"]["id"].as_str().unwrap_or(""),
                         val["summary"]["label"].as_str().unwrap_or(""),
+                        val["summary"]["remote_node_id"].as_str().unwrap_or("-"),
+                        scopes_display,
                         val["token"].as_str().unwrap_or(""),
                     );
                 });

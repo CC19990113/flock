@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Plus, Save, Shield, Trash2, Users } from "lucide-react";
+import { AlertTriangle, Plus, Save, Shield, Trash2, Users } from "lucide-react";
 import { toast } from "sonner";
-import { api } from "../api";
+import { api, formatDateTime } from "../api";
 import { usePreferences } from "../PreferencesContext";
 import {
   getHarnessLabel,
@@ -20,6 +20,7 @@ import type {
   ElicitationPolicy,
   HarnessDetection,
   HarnessKind,
+  PeerEndpoint,
   PeerProfile,
   PeerStatusSummary,
 } from "../types";
@@ -74,6 +75,13 @@ function toPeerProfile(found: PeerStatusSummary): PeerProfile {
   };
 }
 
+function isCloudPullEndpoint(peer: {
+  harness_kind: HarnessKind;
+  endpoint: PeerEndpoint;
+}): boolean {
+  return peer.endpoint.kind === "cloud_pull" || peer.harness_kind === "cloud";
+}
+
 export const RosterView: React.FC<RosterViewProps> = ({
   peers,
   harnesses,
@@ -81,7 +89,7 @@ export const RosterView: React.FC<RosterViewProps> = ({
   onDeletePeer,
   peerAvatars,
 }) => {
-  const { t } = usePreferences();
+  const { t, resolvedLocale } = usePreferences();
   const [selectedId, setSelectedId] = useState<string>("");
   const [draft, setDraft] = useState<PeerProfile | null>(null);
   const [isNew, setIsNew] = useState(false);
@@ -169,6 +177,13 @@ export const RosterView: React.FC<RosterViewProps> = ({
     const defaultId = getHarnessMeta(kind).defaultPeerId;
     return peerAvatars[defaultId];
   };
+
+  const draftIsCloudPull = draft !== null && isCloudPullEndpoint(draft);
+  const selectedCloudPeer = useMemo(() => {
+    if (!draft || isNew) return undefined;
+    const found = peers.find((p) => p.id === draft.id);
+    return found && isCloudPullEndpoint(found) ? found : undefined;
+  }, [peers, draft, isNew]);
 
   useEffect(() => {
     if (isNew) return;
@@ -452,7 +467,13 @@ export const RosterView: React.FC<RosterViewProps> = ({
                   draft.endpoint.remote_peer_id?.trim() || undefined,
                 auth_ref: draft.endpoint.auth_ref?.trim() || undefined,
               }
-            : draft.endpoint,
+            : draft.endpoint.kind === "cloud_pull"
+              ? {
+                  ...draft.endpoint,
+                  node_id: draft.endpoint.node_id?.trim() || undefined,
+                  token_id: draft.endpoint.token_id?.trim() || undefined,
+                }
+              : draft.endpoint,
         permissions: {
           ...draft.permissions,
           allowed_callers: callers.length > 0 ? callers : null,
@@ -583,7 +604,7 @@ export const RosterView: React.FC<RosterViewProps> = ({
 
   const harnessKindOptions: DropdownOption[] = useMemo(
     () =>
-      [...LOCAL_HARNESS_KINDS, "remote" as HarnessKind].map((kind) => ({
+      [...LOCAL_HARNESS_KINDS, "remote" as HarnessKind, "cloud" as HarnessKind].map((kind) => ({
         value: kind,
         label: getHarnessLabel(t, kind),
         description: kind,
@@ -614,6 +635,9 @@ export const RosterView: React.FC<RosterViewProps> = ({
           {peers.map((peer) => {
             const visualKind = resolvePeerHarnessKind(peer.id, peers);
             const meta = getHarnessMeta(visualKind);
+            const isCloudPeer = isCloudPullEndpoint(peer);
+            const busy =
+              Boolean(peer.busy) || (peer.unacked_deliveries ?? 0) > 0;
             return (
               <button
                 key={peer.id}
@@ -658,6 +682,29 @@ export const RosterView: React.FC<RosterViewProps> = ({
                         {t.roster.remoteBadge}
                       </span>
                     )}
+                    {isCloudPeer && (
+                      <span
+                        className="pill"
+                        style={{
+                          fontSize: 10,
+                          padding: "1px 6px",
+                          background: "rgba(245, 158, 11, 0.14)",
+                          color: "#d97706",
+                        }}
+                      >
+                        {t.roster.cloudBadge}
+                      </span>
+                    )}
+                    {isCloudPeer && busy && (
+                      <span className="pill amber" style={{ fontSize: 10, padding: "1px 6px" }}>
+                        {t.roster.cloudBusyBadge}
+                        {(peer.unacked_deliveries ?? 0) > 0
+                          ? ` · ${fmt(t.roster.cloudUnackedLabel, {
+                              count: peer.unacked_deliveries ?? 0,
+                            })}`
+                          : ""}
+                      </span>
+                    )}
                     <span className={`pill ${meta.tone}`}>
                       {getHarnessShortLabel(t, visualKind)}
                     </span>
@@ -671,10 +718,14 @@ export const RosterView: React.FC<RosterViewProps> = ({
                       : ""}
                   </span>
                   <span>
-                    {fmt(t.roster.peerSubStats, {
-                      sessions: peer.active_sessions,
-                      queued: peer.queued_deliveries,
-                    })}
+                    {isCloudPeer && peer.last_poll_at
+                      ? fmt(t.roster.cloudLastPollLabel, {
+                          time: formatDateTime(peer.last_poll_at, resolvedLocale),
+                        })
+                      : fmt(t.roster.peerSubStats, {
+                          sessions: peer.active_sessions,
+                          queued: peer.queued_deliveries,
+                        })}
                   </span>
                 </div>
               </button>
@@ -720,6 +771,17 @@ export const RosterView: React.FC<RosterViewProps> = ({
                     {draft.endpoint.kind === "remote" && (
                       <span className="pill teal">{t.roster.remoteBadge}</span>
                     )}
+                    {draftIsCloudPull && (
+                      <span
+                        className="pill"
+                        style={{
+                          background: "rgba(245, 158, 11, 0.14)",
+                          color: "#d97706",
+                        }}
+                      >
+                        {t.roster.cloudBadge}
+                      </span>
+                    )}
                   </div>
                   <div className="mono" style={{ color: "var(--text-muted)" }}>
                     @{draft.id || "new-peer"} · {draft.harness_kind}
@@ -747,6 +809,85 @@ export const RosterView: React.FC<RosterViewProps> = ({
                   </button>
                 </div>
               </div>
+
+              {draftIsCloudPull && (
+                <div
+                  role="alert"
+                  style={{
+                    marginBottom: 14,
+                    padding: 10,
+                    borderRadius: 8,
+                    border: "1px solid var(--amber)",
+                    background: "var(--amber-soft)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 4,
+                  }}
+                >
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 6,
+                      fontWeight: 650,
+                      fontSize: "var(--text-sm)",
+                    }}
+                  >
+                    <AlertTriangle size={14} />
+                    <span>{t.roster.cloudWarningTitle}</span>
+                  </div>
+                  <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                    {t.roster.cloudWarningDesc}
+                  </div>
+                </div>
+              )}
+
+              {selectedCloudPeer && (
+                <div
+                  style={{
+                    marginBottom: 14,
+                    padding: 10,
+                    borderRadius: 8,
+                    background: "var(--bg-subtle)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 6,
+                    fontSize: "var(--text-xs)",
+                  }}
+                >
+                  <div style={{ fontWeight: 650, color: "var(--text-secondary)" }}>
+                    {t.roster.cloudStatusTitle}
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <span className={`pill ${selectedCloudPeer.online ? "green" : "slate"}`}>
+                      {selectedCloudPeer.online
+                        ? t.roster.cloudStatusOnline
+                        : t.roster.cloudStatusOffline}
+                    </span>
+                    {(selectedCloudPeer.busy ||
+                      (selectedCloudPeer.unacked_deliveries ?? 0) > 0) && (
+                      <span className="pill amber">
+                        {t.roster.cloudBusyBadge}
+                        {(selectedCloudPeer.unacked_deliveries ?? 0) > 0
+                          ? ` · ${fmt(t.roster.cloudUnackedLabel, {
+                              count: selectedCloudPeer.unacked_deliveries ?? 0,
+                            })}`
+                          : ""}
+                      </span>
+                    )}
+                    <span style={{ color: "var(--text-muted)" }}>
+                      {selectedCloudPeer.last_poll_at
+                        ? fmt(t.roster.cloudLastPollLabel, {
+                            time: formatDateTime(
+                              selectedCloudPeer.last_poll_at,
+                              resolvedLocale
+                            ),
+                          })
+                        : t.roster.cloudNeverPolled}
+                    </span>
+                  </div>
+                </div>
+              )}
 
               {!isNew &&
                 draft.endpoint.kind === "remote" &&
@@ -825,20 +966,78 @@ export const RosterView: React.FC<RosterViewProps> = ({
                       ariaLabel={t.roster.harnessKindLabel}
                       onChange={(val) => {
                         const kind = val as HarnessKind;
+                        let nextEndpoint: PeerEndpoint;
+                        if (kind === "cloud") {
+                          nextEndpoint =
+                            draft.endpoint.kind === "cloud_pull"
+                              ? draft.endpoint
+                              : { kind: "cloud_pull" };
+                        } else if (kind === "remote") {
+                          nextEndpoint =
+                            draft.endpoint.kind === "remote"
+                              ? draft.endpoint
+                              : { kind: "remote", url: "" };
+                        } else {
+                          nextEndpoint = { kind: "local" };
+                        }
                         setDraft({
                           ...draft,
                           harness_kind: kind,
-                          endpoint:
-                            kind === "remote"
-                              ? draft.endpoint.kind === "remote"
-                                ? draft.endpoint
-                                : { kind: "remote", url: "" }
-                              : { kind: "local" },
+                          endpoint: nextEndpoint,
+                          permissions:
+                            kind === "cloud"
+                              ? { ...draft.permissions, can_be_called: false }
+                              : draft.permissions,
                         });
                       }}
                     />
                   </div>
                 )}
+
+                {draft.endpoint.kind === "cloud_pull" &&
+                  (() => {
+                    const cloudEndpoint = draft.endpoint;
+                    return (
+                      <>
+                        <label className="field">
+                          <span className="field-label">{t.roster.cloudNodeIdLabel}</span>
+                          <input
+                            className="input mono"
+                            value={cloudEndpoint.node_id ?? ""}
+                            placeholder={t.roster.cloudNodeIdPlaceholder}
+                            onChange={(e) =>
+                              setDraft({
+                                ...draft,
+                                endpoint: {
+                                  ...cloudEndpoint,
+                                  node_id: e.target.value || undefined,
+                                },
+                              })
+                            }
+                          />
+                        </label>
+
+                        <label className="field">
+                          <span className="field-label">{t.roster.cloudTokenIdLabel}</span>
+                          <input
+                            className="input mono"
+                            value={cloudEndpoint.token_id ?? ""}
+                            placeholder={t.roster.cloudTokenIdPlaceholder}
+                            onChange={(e) =>
+                              setDraft({
+                                ...draft,
+                                endpoint: {
+                                  ...cloudEndpoint,
+                                  token_id: e.target.value || undefined,
+                                },
+                              })
+                            }
+                          />
+                          <span className="field-hint">{t.roster.cloudTokenIdHint}</span>
+                        </label>
+                      </>
+                    );
+                  })()}
 
                 {draft.endpoint.kind === "remote" &&
                   (isNew || !draft.endpoint.remote_hub_id) && (() => {

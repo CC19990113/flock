@@ -22,6 +22,7 @@ const HARNESS_MONOGRAM: Record<HarnessKind, string> = {
   qoder: "QD",
   kimi: "KM",
   remote: "RM",
+  cloud: "CP",
 };
 
 export const PeerAvatar: React.FC<PeerAvatarProps> = ({

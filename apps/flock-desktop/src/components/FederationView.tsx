@@ -68,6 +68,18 @@ async function copyText(text: string): Promise<boolean> {
 
 const FEDERATION_GUIDE_PREF_KEY = "flock.desktop.federationGuideOpen.v1";
 
+const FULL_FEDERATION_SCOPES = ["federation"];
+const CLOUD_PEER_MINIMAL_SCOPES = [
+  "federation:info",
+  "federation:peers",
+  "federation:dispatch",
+  "federation:rooms:read",
+  "cloud:inbox",
+  "cloud:reply",
+];
+
+type TokenScopePreset = "full" | "cloud_peer";
+
 type FederationGuideMode = "iroh" | "lan" | "tunnel";
 
 export const FederationView: React.FC<FederationViewProps> = ({
@@ -95,6 +107,9 @@ export const FederationView: React.FC<FederationViewProps> = ({
 
   // Inbound tokens state
   const [newTokenLabel, setNewTokenLabel] = useState("");
+  const [newTokenRemoteNodeId, setNewTokenRemoteNodeId] = useState("");
+  const [newTokenScopePreset, setNewTokenScopePreset] =
+    useState<TokenScopePreset>("full");
   const [creatingToken, setCreatingToken] = useState(false);
   const [createdToken, setCreatedToken] = useState<CreateFederationTokenResponse | null>(null);
   const [revokingTokenId, setRevokingTokenId] = useState<string | null>(null);
@@ -289,11 +304,20 @@ export const FederationView: React.FC<FederationViewProps> = ({
   const handleCreateToken = async (e: React.FormEvent) => {
     e.preventDefault();
     const label = newTokenLabel.trim() || "remote-node";
+    const remoteNodeId = newTokenRemoteNodeId.trim();
     setCreatingToken(true);
     try {
-      const res = await api.createFederationToken({ label });
+      const res = await api.createFederationToken({
+        label,
+        ...(remoteNodeId ? { remote_node_id: remoteNodeId } : {}),
+        scopes:
+          newTokenScopePreset === "cloud_peer"
+            ? [...CLOUD_PEER_MINIMAL_SCOPES]
+            : [...FULL_FEDERATION_SCOPES],
+      });
       setCreatedToken(res);
       setNewTokenLabel("");
+      setNewTokenRemoteNodeId("");
       await onRefresh();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
@@ -1038,14 +1062,49 @@ export const FederationView: React.FC<FederationViewProps> = ({
               <KeyRound size={14} />
               <span>{t.federation.tokensTitle}</span>
             </div>
-            <div style={{ display: "flex", gap: 8 }}>
+            <div
+              style={{
+                display: "flex",
+                gap: 8,
+                flexWrap: "wrap",
+                alignItems: "center",
+              }}
+            >
               <input
                 className="input"
-                style={{ width: 220 }}
+                style={{ width: 200 }}
                 placeholder={t.federation.tokenLabelPlaceholder}
                 value={newTokenLabel}
                 onChange={(e) => setNewTokenLabel(e.target.value)}
               />
+              <input
+                className="input mono"
+                style={{ width: 190 }}
+                aria-label={t.federation.tokenRemoteNodeLabel}
+                placeholder={t.federation.tokenRemoteNodePlaceholder}
+                value={newTokenRemoteNodeId}
+                onChange={(e) => setNewTokenRemoteNodeId(e.target.value)}
+              />
+              <div style={{ minWidth: 200 }}>
+                <SelectDropdown
+                  value={newTokenScopePreset}
+                  options={[
+                    {
+                      value: "full",
+                      label: t.federation.tokenScopePresetFull,
+                      description: t.federation.tokenScopePresetFullDesc,
+                    },
+                    {
+                      value: "cloud_peer",
+                      label: t.federation.tokenScopePresetCloudPeer,
+                      description: t.federation.tokenScopePresetCloudPeerDesc,
+                    },
+                  ]}
+                  onChange={(v) => setNewTokenScopePreset(v as TokenScopePreset)}
+                  ariaLabel={t.federation.tokenScopePresetLabel}
+                  size="sm"
+                />
+              </div>
               <button
                 type="button"
                 className="btn btn-sm"
@@ -1131,6 +1190,24 @@ export const FederationView: React.FC<FederationViewProps> = ({
                   <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", minWidth: 0 }}>
                     <span style={{ fontWeight: 600, fontSize: "var(--text-sm)" }}>{tok.label}</span>
                     <span className="pill slate mono">{tok.token_preview}</span>
+                    {tok.remote_node_id && (
+                      <span className="pill blue mono">
+                        {fmt(t.federation.tokenRemoteNodeBadgePrefix, {
+                          id: tok.remote_node_id,
+                        })}
+                      </span>
+                    )}
+                    {(tok.scopes?.length ? tok.scopes : FULL_FEDERATION_SCOPES).map(
+                      (scope) => (
+                        <span
+                          key={scope}
+                          className="pill slate mono"
+                          title={t.federation.tokenScopesLabel}
+                        >
+                          {scope}
+                        </span>
+                      )
+                    )}
                     <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
                       {formatDateTime(tok.created_at, resolvedLocale)}
                     </span>
