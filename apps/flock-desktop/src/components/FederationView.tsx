@@ -25,6 +25,7 @@ import { fmt } from "../i18n";
 import { usePreferences } from "../PreferencesContext";
 import type {
   CreateFederationTokenResponse,
+  FederationInboundTokenSummary,
   FederationListenMode,
   FederationStatusResponse,
   IrohRelayMode,
@@ -113,6 +114,8 @@ export const FederationView: React.FC<FederationViewProps> = ({
   const [creatingToken, setCreatingToken] = useState(false);
   const [createdToken, setCreatedToken] = useState<CreateFederationTokenResponse | null>(null);
   const [revokingTokenId, setRevokingTokenId] = useState<string | null>(null);
+  const [confirmRevokeToken, setConfirmRevokeToken] =
+    useState<FederationInboundTokenSummary | null>(null);
 
   // LAN pairing state
   const [pairRequests, setPairRequests] = useState<PairRequestsResponse>({
@@ -334,6 +337,7 @@ export const FederationView: React.FC<FederationViewProps> = ({
       if (createdToken?.summary.id === id) {
         setCreatedToken(null);
       }
+      setConfirmRevokeToken(null);
       await onRefresh();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
@@ -1217,7 +1221,7 @@ export const FederationView: React.FC<FederationViewProps> = ({
                     type="button"
                     className="btn btn-danger btn-sm"
                     disabled={revokingTokenId === tok.id}
-                    onClick={() => void handleRevokeToken(tok.id)}
+                    onClick={() => setConfirmRevokeToken(tok)}
                   >
                     <Trash2 size={11} />
                     {t.federation.revokeTokenBtn}
@@ -1706,6 +1710,31 @@ export const FederationView: React.FC<FederationViewProps> = ({
         destructive
         busy={deletingHub}
         onConfirm={handleDeleteHub}
+      />
+
+      <ConfirmDialog
+        open={confirmRevokeToken !== null}
+        onOpenChange={(open) => {
+          if (!open && revokingTokenId === null) setConfirmRevokeToken(null);
+        }}
+        title={t.federation.confirmRevokeTokenTitle}
+        description={
+          confirmRevokeToken
+            ? fmt(t.federation.confirmRevokeTokenDesc, {
+                label: confirmRevokeToken.label || confirmRevokeToken.id,
+                preview: confirmRevokeToken.token_preview,
+              })
+            : ""
+        }
+        confirmLabel={t.federation.revokeTokenBtn}
+        cancelLabel={t.federation.cancelBtn}
+        destructive
+        busy={revokingTokenId !== null}
+        onConfirm={() => {
+          if (confirmRevokeToken) {
+            return handleRevokeToken(confirmRevokeToken.id);
+          }
+        }}
       />
     </div>
   );
