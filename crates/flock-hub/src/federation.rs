@@ -12,7 +12,7 @@ use axum::{
 };
 use flock_core::{
     flock_discovery_port, generate_federation_token, is_http_federation_url, is_iroh_url,
-    is_valid_federation_url, load_federation_config, normalize_federation_scopes,
+    is_valid_federation_url, load_federation_config, resolve_requested_federation_scopes,
     normalize_federation_url,
     normalize_peer_prefix, now_unix_ms, redact_token_preview, save_federation_config,
     strip_windows_verbatim_prefix, ChatMessage, CloudInboxAckRequest, CloudInboxAckResponse,
@@ -1018,7 +1018,7 @@ impl FederationManager {
                 "token label cannot be empty".to_string(),
             ));
         }
-        let scopes = normalize_federation_scopes(req.scopes)?;
+        let scopes = resolve_requested_federation_scopes(req.scopes, req.preset.as_deref())?;
         let token = generate_federation_token();
         let entry = FederationInboundToken {
             id: format!("ftok-{}", Uuid::new_v4().simple()),

@@ -2616,7 +2616,7 @@ async fn run_federation(
                 scopes,
                 preset,
             } => {
-                let mut scopes_patch: Option<Vec<String>> = match (scopes, preset) {
+                let mut scopes_patch: Option<Vec<String>> = match (scopes, preset.as_deref()) {
                     (Some(_), Some(_)) => {
                         anyhow::bail!("use either --scopes or --preset, not both")
                     }
@@ -2631,7 +2631,7 @@ async fn run_federation(
                         }
                         Some(parsed)
                     }
-                    (None, Some(preset)) => match preset.trim().to_ascii_lowercase().as_str() {
+                    (None, Some(preset_str)) => match preset_str.trim().to_ascii_lowercase().as_str() {
                         "full" => Some(vec![FEDERATION_FULL.to_string()]),
                         "cloud-peer" | "cloud_peer" => Some(
                             CLOUD_PEER_MINIMAL_SCOPES
@@ -2655,6 +2655,7 @@ async fn run_federation(
                     label,
                     remote_node_id: node_id,
                     scopes: scopes_patch,
+                    preset,
                 };
                 let v: Value =
                     post_json(client, &format!("{base_url}/api/v1/federation/tokens"), &req)

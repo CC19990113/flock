@@ -102,13 +102,13 @@ async fn start_node(name: &str) -> Node {
     node
 }
 
-/// Returns `(token_id, bearer_token)`.
+/// Returns `(token_id, bearer_token)` with full `"federation"` scope for general hub-to-hub tests.
 async fn mint_token(node: &Node, label: &str, remote_node_id: Option<&str>) -> (String, String) {
     let v: Value = node
         .http
         .post(format!("{}/api/v1/federation/tokens", node.base_url))
         .bearer_auth(&node.admin_token)
-        .json(&json!({ "label": label, "remote_node_id": remote_node_id }))
+        .json(&json!({ "label": label, "remote_node_id": remote_node_id, "preset": "full" }))
         .send()
         .await
         .unwrap()
@@ -846,10 +846,51 @@ async fn start_node_with_empty_scope_token(name: &str) -> Node {
 async fn token_creation_defaults_and_validates_scopes() {
     let node = start_node("scopes-create").await;
 
-    let default = mint_token_with_scopes(&node, "default", None).await;
-    assert_eq!(default["summary"]["scopes"], json!(["federation"]));
-
+    // Omitting `scopes` (and `preset`) defaults to minimal CloudPull scopes.
     let minimal: Vec<&str> = CLOUD_PEER_MINIMAL_SCOPES.to_vec();
+    let default = mint_token_with_scopes(&node, "default", None).await;
+    assert_eq!(default["summary"]["scopes"], json!(minimal));
+
+    let full_preset: Value = node
+        .http
+        .post(format!("{}/api/v1/federation/tokens", node.base_url))
+        .bearer_auth(&node.admin_token)
+        .json(&json!({ "label": "full", "preset": "full" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(full_preset["summary"]["scopes"], json!(["federation"]));
+
+    let cloud_preset: Value = node
+        .http
+        .post(format!("{}/api/v1/federation/tokens", node.base_url))
+        .bearer_auth(&node.admin_token)
+        .json(&json!({ "label": "muse-preset", "preset": "cloud-peer" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cloud_preset["summary"]["scopes"], json!(minimal));
+
+    let cloud_escalate = node
+        .http
+        .post(format!("{}/api/v1/federation/tokens", node.base_url))
+        .bearer_auth(&node.admin_token)
+        .json(&json!({
+            "label": "muse-escalate",
+            "preset": "cloud-peer",
+            "scopes": ["federation"]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cloud_escalate.status().as_u16(), 400);
+
     let trimmed = mint_token_with_scopes(&node, "muse", Some(&minimal)).await;
     assert_eq!(trimmed["summary"]["scopes"], json!(minimal));
 
@@ -882,9 +923,9 @@ async fn token_creation_defaults_and_validates_scopes() {
 #[tokio::test]
 async fn default_and_minimal_scopes_enforced_per_endpoint() {
     let node = start_node("scopes-enforce").await;
-    let (_id, full_token) = mint_token(&node, "legacy-default", None).await;
-    let minimal: Vec<&str> = CLOUD_PEER_MINIMAL_SCOPES.to_vec();
-    let minimal_resp = mint_token_with_scopes(&node, "muse", Some(&minimal)).await;
+    let (_id, full_token) = mint_token(&node, "full", None).await;
+    // Omitting `scopes` produces minimal CloudPull scopes by default.
+    let minimal_resp = mint_token_with_scopes(&node, "muse", None).await;
     let minimal_token = minimal_resp["token"].as_str().unwrap().to_string();
 
     // Default ["federation"] (legacy omission) reaches every federation endpoint.

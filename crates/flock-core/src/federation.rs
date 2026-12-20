@@ -157,9 +157,12 @@ pub const KNOWN_FEDERATION_SCOPES: &[&str] = &[
     "*",
 ];
 
-/// Legacy federation.json entries omitted `scopes` entirely; treat them as full-access tokens.
+/// Tokens that omit `scopes` default to the minimal CloudPull scope set (least privilege).
 pub fn default_federation_scopes() -> Vec<String> {
-    vec![FEDERATION_FULL.to_string()]
+    CLOUD_PEER_MINIMAL_SCOPES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
 }
 
 /// Returns true when `scopes` grants access to the endpoint/method requiring `required`.
@@ -173,7 +176,8 @@ pub fn federation_scopes_allow(scopes: &[String], required: &str) -> bool {
 }
 
 /// Validates and normalizes requested token scopes.
-/// `None` selects the default full `federation` scope; an explicit empty or unknown list is rejected.
+/// `None` selects [`default_federation_scopes`] (minimal CloudPull scope set);
+/// an explicit empty or unknown list is rejected.
 pub fn normalize_federation_scopes(scopes: Option<Vec<String>>) -> Result<Vec<String>> {
     let Some(raw_scopes) = scopes else {
         return Ok(default_federation_scopes());
@@ -201,6 +205,47 @@ pub fn normalize_federation_scopes(scopes: Option<Vec<String>>) -> Result<Vec<St
         ));
     }
     Ok(normalized)
+}
+
+/// Resolves token scopes from optional explicit `scopes` and optional `preset` (`"full"` | `"cloud-peer"`).
+/// When `preset` is `"cloud-peer"` / `"cloud_peer"`, minimal scopes are enforced and any broader
+/// explicit scope is rejected. When both `scopes` and `preset` are omitted, returns minimal scopes.
+pub fn resolve_requested_federation_scopes(
+    scopes: Option<Vec<String>>,
+    preset: Option<&str>,
+) -> Result<Vec<String>> {
+    match preset.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw_preset) => match raw_preset.to_ascii_lowercase().as_str() {
+            "cloud-peer" | "cloud_peer" => {
+                if let Some(explicit) = scopes {
+                    let normalized = normalize_federation_scopes(Some(explicit))?;
+                    if normalized
+                        .iter()
+                        .any(|s| !CLOUD_PEER_MINIMAL_SCOPES.contains(&s.as_str()))
+                    {
+                        return Err(FlockError::InvalidRequest(
+                            "cloud-peer preset enforces minimal scopes and cannot include broader scopes"
+                                .to_string(),
+                        ));
+                    }
+                    Ok(normalized)
+                } else {
+                    Ok(default_federation_scopes())
+                }
+            }
+            "full" => {
+                if let Some(explicit) = scopes {
+                    normalize_federation_scopes(Some(explicit))
+                } else {
+                    Ok(vec![FEDERATION_FULL.to_string()])
+                }
+            }
+            other => Err(FlockError::InvalidRequest(format!(
+                "unknown federation token preset '{other}' (expected: full | cloud-peer)"
+            ))),
+        },
+        None => normalize_federation_scopes(scopes),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1056,6 +1101,8 @@ pub struct CreateFederationTokenRequest {
     pub remote_node_id: Option<String>,
     #[serde(default)]
     pub scopes: Option<Vec<String>>,
+    #[serde(default)]
+    pub preset: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1592,9 +1639,15 @@ mod tests {
             "created_at": 1700000000
         }"#;
         let legacy: FederationInboundToken = serde_json::from_str(legacy_json).unwrap();
-        assert_eq!(legacy.scopes, vec!["federation".to_string()]);
+        let expected_minimal: Vec<String> = CLOUD_PEER_MINIMAL_SCOPES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert_eq!(legacy.scopes, expected_minimal);
         assert!(federation_scopes_allow(&legacy.scopes, INFO));
-        assert!(federation_scopes_allow(&legacy.scopes, PUSH));
+        assert!(federation_scopes_allow(&legacy.scopes, CLOUD_INBOX));
+        assert!(!federation_scopes_allow(&legacy.scopes, PUSH));
+        assert!(!federation_scopes_allow(&legacy.scopes, WS));
 
         let empty_json = r#"{
             "id": "ftok-2",
@@ -1611,10 +1664,31 @@ mod tests {
 
     #[test]
     fn normalize_federation_scopes_validates_and_defaults() {
+        let minimal: Vec<String> = CLOUD_PEER_MINIMAL_SCOPES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert_eq!(normalize_federation_scopes(None).unwrap(), minimal);
         assert_eq!(
-            normalize_federation_scopes(None).unwrap(),
+            resolve_requested_federation_scopes(None, Some("cloud-peer")).unwrap(),
+            minimal
+        );
+        assert_eq!(
+            resolve_requested_federation_scopes(None, Some("full")).unwrap(),
             vec!["federation".to_string()]
         );
+        assert!(matches!(
+            resolve_requested_federation_scopes(
+                Some(vec!["federation".to_string()]),
+                Some("cloud-peer")
+            )
+            .unwrap_err(),
+            FlockError::InvalidRequest(_)
+        ));
+        assert!(matches!(
+            resolve_requested_federation_scopes(None, Some("unknown")).unwrap_err(),
+            FlockError::InvalidRequest(_)
+        ));
         assert_eq!(
             normalize_federation_scopes(Some(vec![
                 " federation:info ".to_string(),
@@ -1632,10 +1706,6 @@ mod tests {
             let err = normalize_federation_scopes(bad).unwrap_err();
             assert!(matches!(err, FlockError::InvalidRequest(_)));
         }
-        let minimal: Vec<String> = CLOUD_PEER_MINIMAL_SCOPES
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
         let normalized = normalize_federation_scopes(Some(minimal.clone())).unwrap();
         assert_eq!(normalized, minimal);
         assert!(federation_scopes_allow(&normalized, INFO));

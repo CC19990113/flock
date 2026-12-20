@@ -628,7 +628,7 @@ async fn manual_hub_ws_messaging_streaming_sessions_and_sessiongraph() {
     let tok_res: Value = http
         .post(format!("{}/api/v1/federation/tokens", node_win.base_url))
         .bearer_auth(&node_win.admin_token)
-        .json(&json!({ "label": "mac-manual" }))
+        .json(&json!({ "label": "mac-manual", "preset": "full" }))
         .send()
         .await
         .unwrap()
@@ -947,7 +947,7 @@ async fn cross_machine_goal_dag_lifecycle_needs_input_answer_cancel_and_verify_g
     let tok_res: Value = http
         .post(format!("{}/api/v1/federation/tokens", node_win.base_url))
         .bearer_auth(&node_win.admin_token)
-        .json(&json!({ "label": "mac-goal" }))
+        .json(&json!({ "label": "mac-goal", "preset": "full" }))
         .send()
         .await
         .unwrap()
@@ -1354,7 +1354,7 @@ async fn nat_inbound_ws_reverse_rpc_http_push_fallback_and_token_revocation() {
     let srv_tok: Value = http
         .post(format!("{}/api/v1/federation/tokens", node_srv.base_url))
         .bearer_auth(&node_srv.admin_token)
-        .json(&json!({ "label": "nat-laptop" }))
+        .json(&json!({ "label": "nat-laptop", "preset": "full" }))
         .send()
         .await
         .unwrap()
@@ -1368,7 +1368,7 @@ async fn nat_inbound_ws_reverse_rpc_http_push_fallback_and_token_revocation() {
     let nat_tok: Value = http
         .post(format!("{}/api/v1/federation/tokens", node_nat.base_url))
         .bearer_auth(&node_nat.admin_token)
-        .json(&json!({ "label": "public-srv" }))
+        .json(&json!({ "label": "public-srv", "preset": "full" }))
         .send()
         .await
         .unwrap()
@@ -1638,7 +1638,7 @@ async fn remote_cli_turn_finished_executes_verify_cmd_on_worker_not_origin() {
     let mac_tok: Value = http
         .post(format!("{}/api/v1/federation/tokens", node_mac.base_url))
         .bearer_auth(&node_mac.admin_token)
-        .json(&json!({ "label": "win-worker" }))
+        .json(&json!({ "label": "win-worker", "preset": "full" }))
         .send()
         .await
         .unwrap()
@@ -1648,7 +1648,7 @@ async fn remote_cli_turn_finished_executes_verify_cmd_on_worker_not_origin() {
     let win_tok: Value = http
         .post(format!("{}/api/v1/federation/tokens", node_win.base_url))
         .bearer_auth(&node_win.admin_token)
-        .json(&json!({ "label": "mac-origin" }))
+        .json(&json!({ "label": "mac-origin", "preset": "full" }))
         .send()
         .await
         .unwrap()
@@ -2278,7 +2278,7 @@ async fn standalone_remote_peer_auth_ref_redacted_and_preserved_on_update() {
     let tok_res: Value = http
         .post(format!("{}/api/v1/federation/tokens", target_node.base_url))
         .bearer_auth(&target_node.admin_token)
-        .json(&json!({ "label": "standalone-caller" }))
+        .json(&json!({ "label": "standalone-caller", "preset": "full" }))
         .send()
         .await
         .unwrap()
@@ -2927,7 +2927,7 @@ async fn federated_cli_needs_input_answer_preserves_inbound_task() {
     let tok_res: Value = http
         .post(format!("{win_base_url}/api/v1/federation/tokens"))
         .bearer_auth(&win_admin_token)
-        .json(&json!({ "label": "mac-cli" }))
+        .json(&json!({ "label": "mac-cli", "preset": "full" }))
         .send()
         .await
         .unwrap()
@@ -3110,7 +3110,7 @@ async fn federated_reply_infers_missing_from_session_for_peer_reply_and_local_st
     let tok_res: Value = http
         .post(format!("{}/api/v1/federation/tokens", node_win.base_url))
         .bearer_auth(&node_win.admin_token)
-        .json(&json!({ "label": "mac-fsess" }))
+        .json(&json!({ "label": "mac-fsess", "preset": "full" }))
         .send()
         .await
         .unwrap()
@@ -3310,7 +3310,7 @@ async fn push_event_rpc_acks_when_outbound_disabled_and_remote_rpc_error_not_rep
     let tok_res: Value = http
         .post(format!("{}/api/v1/federation/tokens", node_public.base_url))
         .bearer_auth(&node_public.admin_token)
-        .json(&json!({ "label": "nat-ack" }))
+        .json(&json!({ "label": "nat-ack", "preset": "full" }))
         .send()
         .await
         .unwrap()
@@ -3558,7 +3558,7 @@ async fn tailscale_magicdns_host_allowed_on_federation_routes_and_blocked_on_loc
     let tok_resp: Value = http
         .post(format!("{}/api/v1/federation/tokens", node.base_url))
         .bearer_auth(&node.admin_token)
-        .json(&json!({ "label": "ts-peer" }))
+        .json(&json!({ "label": "ts-peer", "preset": "full" }))
         .send()
         .await
         .unwrap()
@@ -4073,7 +4073,7 @@ async fn federated_sessiongraph_ws_timeout_not_masked_by_http_fallback_and_succe
     let srv_tok: Value = http
         .post(format!("{}/api/v1/federation/tokens", node_srv.base_url))
         .bearer_auth(&node_srv.admin_token)
-        .json(&json!({ "label": "cli" }))
+        .json(&json!({ "label": "cli", "preset": "full" }))
         .send()
         .await
         .unwrap()
@@ -4185,7 +4185,7 @@ async fn ordered_candidate_urls_skips_synthetic_ws_inbound_and_http_fallback_ski
     let srv_tok: Value = http
         .post(format!("{}/api/v1/federation/tokens", node_srv.base_url))
         .bearer_auth(&node_srv.admin_token)
-        .json(&json!({ "label": "nat" }))
+        .json(&json!({ "label": "nat", "preset": "full" }))
         .send()
         .await
         .unwrap()
@@ -4377,7 +4377,7 @@ async fn federated_dispatch_no_double_wrap_and_origin_room_id_flock_send_mirrors
     let win_tok: Value = http
         .post(format!("{}/api/v1/federation/tokens", node_win.base_url))
         .bearer_auth(&node_win.admin_token)
-        .json(&json!({ "label": "mac" }))
+        .json(&json!({ "label": "mac", "preset": "full" }))
         .send()
         .await
         .unwrap()
@@ -4389,7 +4389,7 @@ async fn federated_dispatch_no_double_wrap_and_origin_room_id_flock_send_mirrors
     let mac_tok: Value = http
         .post(format!("{}/api/v1/federation/tokens", node_mac.base_url))
         .bearer_auth(&node_mac.admin_token)
-        .json(&json!({ "label": "win" }))
+        .json(&json!({ "label": "win", "preset": "full" }))
         .send()
         .await
         .unwrap()
@@ -4886,7 +4886,7 @@ async fn federated_goal_answer_rapid_reply_waits_for_inflight_cli_turn_and_resum
     let tok_res: Value = http
         .post(format!("{win_base_url}/api/v1/federation/tokens"))
         .bearer_auth(&win_admin_token)
-        .json(&json!({ "label": "mac-rapid" }))
+        .json(&json!({ "label": "mac-rapid", "preset": "full" }))
         .send()
         .await
         .unwrap()
@@ -5322,7 +5322,7 @@ async fn federated_goal_answer_survives_turn1_post_report_exit_error_and_grace_t
         let tok_res: Value = http
             .post(format!("{win_base_url}/api/v1/federation/tokens"))
             .bearer_auth(&win_admin_token)
-            .json(&json!({ "label": format!("mac-edge-{idx}") }))
+            .json(&json!({ "label": format!("mac-edge-{idx}"), "preset": "full" }))
             .send()
             .await
             .unwrap()
@@ -5637,7 +5637,7 @@ async fn federated_goal_cancel_during_answer_handoff_aborts_both_turns() {
     let tok_res: Value = http
         .post(format!("{win_base_url}/api/v1/federation/tokens"))
         .bearer_auth(&win_admin_token)
-        .json(&json!({ "label": "mac-cancel-ho" }))
+        .json(&json!({ "label": "mac-cancel-ho", "preset": "full" }))
         .send()
         .await
         .unwrap()
@@ -6034,7 +6034,7 @@ async fn federated_goal_retry_resets_stale_worker_session_id_and_avoids_busy_col
     let tok_res: Value = http
         .post(format!("{win_base_url}/api/v1/federation/tokens"))
         .bearer_auth(&win_admin_token)
-        .json(&json!({ "label": "mac-retry" }))
+        .json(&json!({ "label": "mac-retry", "preset": "full" }))
         .send()
         .await
         .unwrap()
@@ -6394,7 +6394,7 @@ async fn federated_goal_dsh_rapid_answer_waits_for_session_idle() {
     let tok_res: Value = http
         .post(format!("{win_base_url}/api/v1/federation/tokens"))
         .bearer_auth(&win_admin_token)
-        .json(&json!({ "label": "mac-dsh" }))
+        .json(&json!({ "label": "mac-dsh", "preset": "full" }))
         .send()
         .await
         .unwrap()
@@ -6736,7 +6736,7 @@ async fn federated_goal_answer_rejects_premature_and_duplicate_without_breaking_
     let tok_res: Value = http
         .post(format!("{win_base_url}/api/v1/federation/tokens"))
         .bearer_auth(&win_admin_token)
-        .json(&json!({ "label": "mac-multi" }))
+        .json(&json!({ "label": "mac-multi", "preset": "full" }))
         .send()
         .await
         .unwrap()
@@ -7662,7 +7662,7 @@ async fn federated_list_sessions_forwards_filter_without_double_offset() {
     let tok_res: Value = http
         .post(format!("{}/api/v1/federation/tokens", node_win.base_url))
         .bearer_auth(&node_win.admin_token)
-        .json(&json!({ "label": "mac-ls" }))
+        .json(&json!({ "label": "mac-ls", "preset": "full" }))
         .send()
         .await
         .unwrap()
@@ -7763,6 +7763,7 @@ async fn iroh_federation_auth_rejects_invalid_token_and_disabled_node() {
             label: "node-a".to_string(),
             remote_node_id: None,
             scopes: None,
+            preset: Some("full".to_string()),
         })
         .await
         .unwrap()
@@ -7874,6 +7875,7 @@ async fn iroh_federation_rpc_list_sessions_probe_and_dispatch_e2e() {
             label: "mac-iroh".to_string(),
             remote_node_id: None,
             scopes: None,
+            preset: Some("full".to_string()),
         })
         .await
         .unwrap()
@@ -8058,6 +8060,7 @@ async fn iroh_federation_goal_needs_input_answer_e2e() {
             label: "mac-goal-iroh".to_string(),
             remote_node_id: None,
             scopes: None,
+            preset: Some("full".to_string()),
         })
         .await
         .unwrap()
@@ -8322,6 +8325,7 @@ async fn ws_half_open_timeout_triggers_reconnect_and_protects_writes() {
             label: "mac-ho".to_string(),
             remote_node_id: None,
             scopes: None,
+            preset: Some("full".to_string()),
         })
         .await
         .unwrap()
