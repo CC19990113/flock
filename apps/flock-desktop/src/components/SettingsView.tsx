@@ -261,7 +261,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <span>
                   {t.settings.update.currentVersionLabel}:{" "}
                   <strong className="mono">
-                    v{updateInfo?.currentVersion ?? currentVersion ?? "0.3.0"}
+                    v{updateInfo?.currentVersion ?? currentVersion ?? "0.3.1-beta.1"}
                   </strong>
                 </span>
                 {updateInfo && (
