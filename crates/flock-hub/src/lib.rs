@@ -500,6 +500,14 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             post(federation::federation_goal_cancel_route),
         )
         .route(
+            "/api/v1/federation/inbox",
+            get(federation::federation_cloud_inbox_route),
+        )
+        .route(
+            "/api/v1/federation/inbox/ack",
+            post(federation::federation_cloud_inbox_ack_route),
+        )
+        .route(
             "/api/v1/federation/pair/request",
             post(federation::incoming_pair_request_route),
         )

@@ -15,7 +15,8 @@ use flock_core::{
     is_valid_federation_url, load_federation_config, normalize_federation_scopes,
     normalize_federation_url,
     normalize_peer_prefix, now_unix_ms, redact_token_preview, save_federation_config,
-    strip_windows_verbatim_prefix, ChatMessage, CreateFederationTokenRequest,
+    strip_windows_verbatim_prefix, ChatMessage, CloudInboxAckRequest, CloudInboxAckResponse,
+    CloudInboxItem, CloudInboxResponse, CreateFederationTokenRequest,
     CreateFederationTokenResponse, CreateRemoteHubRequest, DeliveryRecord, DeliveryStatus,
     DiscoveredLanNode, DispatchPreference, FederationConfig, FederationConfigView,
     FederationDispatchRequest, FederationFrame, FederationGoalAnswerRequest,
@@ -516,6 +517,7 @@ pub struct FederationManager {
     pub hub_runtime: RwLock<HashMap<String, HubRuntimeState>>,
     pub iroh: Arc<crate::federation_iroh::IrohGateway>,
     standalone_online: RwLock<HashMap<String, (bool, i64)>>,
+    cloud_peer_last_poll_at: RwLock<HashMap<String, i64>>,
     outbound_pairs: RwLock<HashMap<String, OutboundPairTracker>>,
     active_inbound_tasks: StdMutex<HashMap<String, Vec<ActiveInboundGoalEntry>>>,
     next_inbound_turn_id: AtomicU64,
@@ -546,6 +548,7 @@ impl FederationManager {
             hub_runtime: RwLock::new(HashMap::new()),
             iroh,
             standalone_online: RwLock::new(HashMap::new()),
+            cloud_peer_last_poll_at: RwLock::new(HashMap::new()),
             outbound_pairs: RwLock::new(HashMap::new()),
             active_inbound_tasks: StdMutex::new(HashMap::new()),
             next_inbound_turn_id: AtomicU64::new(0),
@@ -720,6 +723,43 @@ impl FederationManager {
 
     pub async fn clear_standalone_online(&self, peer_id: &str) {
         self.standalone_online.write().await.remove(peer_id);
+    }
+
+    pub fn cloud_peer_online_ttl_ms() -> i64 {
+        std::env::var("FLOCK_CLOUD_PEER_TTL_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(90_000)
+    }
+
+    pub async fn record_cloud_poll(&self, peer_id: &str) -> (i64, bool) {
+        let now = now_unix_ms();
+        let ttl = Self::cloud_peer_online_ttl_ms();
+        let mut guard = self.cloud_peer_last_poll_at.write().await;
+        let was_online = guard
+            .get(peer_id)
+            .is_some_and(|&prev| now.saturating_sub(prev) <= ttl);
+        guard.insert(peer_id.to_string(), now);
+        (now, !was_online)
+    }
+
+    pub async fn cloud_peer_last_poll_at(&self, peer_id: &str) -> Option<i64> {
+        self.cloud_peer_last_poll_at
+            .read()
+            .await
+            .get(peer_id)
+            .copied()
+    }
+
+    pub async fn is_cloud_peer_online(&self, peer_id: &str) -> bool {
+        let ttl = Self::cloud_peer_online_ttl_ms();
+        let now = now_unix_ms();
+        self.cloud_peer_last_poll_at
+            .read()
+            .await
+            .get(peer_id)
+            .is_some_and(|&ts| now.saturating_sub(ts) <= ttl)
     }
 
     pub async fn desired_listen_addr(&self, port: u16) -> String {
@@ -7093,6 +7133,207 @@ pub async fn federation_room_messages_route(
         messages,
         next_cursor,
         has_more,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CloudInboxQuery {
+    #[serde(default)]
+    pub target_peer: String,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub wait_ms: Option<u64>,
+    #[serde(default)]
+    pub lease_ms: Option<u64>,
+}
+
+async fn require_cloud_federation_caller(
+    state: &HubState,
+    auth_role: Option<Extension<crate::auth::AuthRole>>,
+    fed_id: Option<Extension<crate::auth::FederationCallerIdentity>>,
+) -> Result<crate::auth::FederationCallerIdentity> {
+    if !state.federation.is_enabled().await {
+        return Err(FlockError::PermissionDenied(
+            "federation is disabled on this node".to_string(),
+        ));
+    }
+    if !matches!(auth_role, Some(Extension(crate::auth::AuthRole::Federation))) {
+        return Err(FlockError::PermissionDenied(
+            "federation token required for CloudPull inbox endpoints".to_string(),
+        ));
+    }
+    let Some(Extension(identity)) = fed_id else {
+        return Err(FlockError::PermissionDenied(
+            "missing federation caller identity".to_string(),
+        ));
+    };
+    Ok(identity)
+}
+
+pub async fn authorize_cloud_peer_caller(
+    state: &HubState,
+    identity: &crate::auth::FederationCallerIdentity,
+    target_peer: &str,
+) -> Result<PeerProfile> {
+    let trimmed = target_peer.trim();
+    if trimmed.is_empty() {
+        return Err(FlockError::InvalidRequest(
+            "target_peer is required".to_string(),
+        ));
+    }
+    let peer = state
+        .store
+        .resolve_peer(trimmed)?
+        .ok_or_else(|| FlockError::NotFound(format!("unknown target peer '{trimmed}'")))?;
+    let PeerEndpoint::CloudPull { node_id, token_id } = &peer.endpoint else {
+        return Err(FlockError::PermissionDenied(format!(
+            "peer '{}' is not configured for CloudPull",
+            peer.id
+        )));
+    };
+    let bound_node = node_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let bound_token = token_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let authorized = if let Some(nid) = bound_node {
+        identity.remote_node_id.as_deref().map(str::trim) == Some(nid)
+    } else if let Some(tid) = bound_token {
+        identity.token_id == tid
+    } else {
+        false
+    };
+    if !authorized {
+        return Err(FlockError::PermissionDenied(format!(
+            "federation caller is not authorized for CloudPull peer '{}'",
+            peer.id
+        )));
+    }
+    Ok(peer)
+}
+
+/// `GET /api/v1/federation/inbox` — lease-based long-poll claim endpoint for `CloudPull` peers.
+pub async fn federation_cloud_inbox_route(
+    State(state): State<Arc<HubState>>,
+    auth_role: Option<Extension<crate::auth::AuthRole>>,
+    fed_id: Option<Extension<crate::auth::FederationCallerIdentity>>,
+    Query(q): Query<CloudInboxQuery>,
+) -> ApiResult<CloudInboxResponse> {
+    let identity = require_cloud_federation_caller(&state, auth_role, fed_id).await?;
+    let peer = authorize_cloud_peer_caller(&state, &identity, &q.target_peer).await?;
+
+    let (_, transitioned_online) = state.federation.record_cloud_poll(&peer.id).await;
+    if transitioned_online {
+        state.broadcast_peer_update(&peer.id).await;
+    }
+
+    let limit = q.limit.unwrap_or(20).clamp(1, 50);
+    let lease_ms = q.lease_ms.unwrap_or(60_000).clamp(5_000, 300_000) as i64;
+    let wait_ms = q.wait_ms.unwrap_or(0).min(30_000);
+
+    let (claimed, server_time_ms) = if wait_ms > 0 {
+        let notify = state.hub_inbox.cloud_peer_notify(&peer.id).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
+        loop {
+            // Enable wakeup registration BEFORE claiming so deliveries inserted concurrently are never lost.
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let now = now_unix_ms();
+            let batch = state
+                .store
+                .claim_cloud_inbox_deliveries(&peer.id, limit, lease_ms, now)?;
+            if !batch.is_empty() {
+                break (batch, now);
+            }
+
+            tokio::select! {
+                _ = &mut notified => {
+                    let _ = state.federation.record_cloud_poll(&peer.id).await;
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    let _ = state.federation.record_cloud_poll(&peer.id).await;
+                    let final_now = now_unix_ms();
+                    let final_batch = state
+                        .store
+                        .claim_cloud_inbox_deliveries(&peer.id, limit, lease_ms, final_now)?;
+                    break (final_batch, final_now);
+                }
+            }
+        }
+    } else {
+        let now = now_unix_ms();
+        (
+            state
+                .store
+                .claim_cloud_inbox_deliveries(&peer.id, limit, lease_ms, now)?,
+            now,
+        )
+    };
+
+    if !claimed.is_empty() {
+        for (delivery, _, _) in &claimed {
+            state.broadcast_ui(WsUiEvent::DeliveryUpdated(delivery.clone()));
+        }
+        state.broadcast_peer_update(&peer.id).await;
+    }
+
+    let items = claimed
+        .into_iter()
+        .map(|(d, msg, room)| CloudInboxItem {
+            delivery_id: d.id,
+            message_id: msg.id,
+            room_id: room.id,
+            room_title: room.title,
+            from_peer: msg.from_peer,
+            from_session: msg.from_session,
+            target_peer: d.target_peer,
+            content: msg.content,
+            reply_to: msg.reply_to,
+            hop_count: msg.hop_count,
+            attachments: msg.attachments,
+            created_at: msg.created_at,
+            attempts: d.attempts,
+            lease_until: d.lease_until.unwrap_or(server_time_ms + lease_ms),
+        })
+        .collect();
+
+    Ok(Json(CloudInboxResponse {
+        peer_id: peer.id,
+        items,
+        server_time_ms,
+    }))
+}
+
+/// `POST /api/v1/federation/inbox/ack` — idempotently acknowledges claimed `CloudPull` deliveries.
+pub async fn federation_cloud_inbox_ack_route(
+    State(state): State<Arc<HubState>>,
+    auth_role: Option<Extension<crate::auth::AuthRole>>,
+    fed_id: Option<Extension<crate::auth::FederationCallerIdentity>>,
+    Json(req): Json<CloudInboxAckRequest>,
+) -> ApiResult<CloudInboxAckResponse> {
+    let identity = require_cloud_federation_caller(&state, auth_role, fed_id).await?;
+    let peer = authorize_cloud_peer_caller(&state, &identity, &req.target_peer).await?;
+
+    let _ = state.federation.record_cloud_poll(&peer.id).await;
+
+    let mut all_ids = req.delivery_ids;
+    if let Some(single) = req.delivery_id {
+        all_ids.push(single);
+    }
+
+    let ack_res = state
+        .store
+        .ack_cloud_deliveries(&peer.id, &all_ids, now_unix_ms())?;
+
+    for updated in ack_res.updated_deliveries {
+        state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated));
+    }
+    state.broadcast_peer_update(&peer.id).await;
+
+    Ok(Json(CloudInboxAckResponse {
+        peer_id: peer.id,
+        acked_ids: ack_res.acked_ids,
+        already_delivered_ids: ack_res.already_delivered_ids,
     }))
 }
 
