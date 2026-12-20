@@ -1045,6 +1045,7 @@ export interface CreateFederationTokenRequest {
   label: string;
   remote_node_id?: string;
   scopes?: string[];
+  preset?: "full" | "cloud_peer";
 }
 
 export interface CreateFederationTokenResponse {

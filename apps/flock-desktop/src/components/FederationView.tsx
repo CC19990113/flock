@@ -109,7 +109,7 @@ export const FederationView: React.FC<FederationViewProps> = ({
   const [newTokenLabel, setNewTokenLabel] = useState("");
   const [newTokenRemoteNodeId, setNewTokenRemoteNodeId] = useState("");
   const [newTokenScopePreset, setNewTokenScopePreset] =
-    useState<TokenScopePreset>("full");
+    useState<TokenScopePreset>("cloud_peer");
   const [creatingToken, setCreatingToken] = useState(false);
   const [createdToken, setCreatedToken] = useState<CreateFederationTokenResponse | null>(null);
   const [revokingTokenId, setRevokingTokenId] = useState<string | null>(null);
@@ -310,6 +310,7 @@ export const FederationView: React.FC<FederationViewProps> = ({
       const res = await api.createFederationToken({
         label,
         ...(remoteNodeId ? { remote_node_id: remoteNodeId } : {}),
+        preset: newTokenScopePreset,
         scopes:
           newTokenScopePreset === "cloud_peer"
             ? [...CLOUD_PEER_MINIMAL_SCOPES]
@@ -1197,7 +1198,7 @@ export const FederationView: React.FC<FederationViewProps> = ({
                         })}
                       </span>
                     )}
-                    {(tok.scopes?.length ? tok.scopes : FULL_FEDERATION_SCOPES).map(
+                    {(tok.scopes ?? []).map(
                       (scope) => (
                         <span
                           key={scope}
