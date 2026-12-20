@@ -10,8 +10,8 @@ use axum::{
     Json,
 };
 use flock_core::{
-    federation_scopes_allow, FederationConfig, FederationListenMode, DISPATCH, GOALS, INFO, PEERS,
-    PUSH, ROOMS_READ, SESSIONS, SESSIONGRAPH, WS, WORK_RECORD,
+    federation_scopes_allow, FederationConfig, FederationListenMode, CLOUD_INBOX, DISPATCH, GOALS,
+    INFO, PEERS, PUSH, ROOMS_READ, SESSIONS, SESSIONGRAPH, WS, WORK_RECORD,
 };
 use serde_json::json;
 use std::net::IpAddr;
@@ -319,6 +319,8 @@ fn is_federation_protocol_route(path: &str) -> bool {
                 | "/api/v1/federation/goals/dispatch"
                 | "/api/v1/federation/goals/answer"
                 | "/api/v1/federation/goals/cancel"
+                | "/api/v1/federation/inbox"
+                | "/api/v1/federation/inbox/ack"
         )
         || path
             .strip_prefix("/api/v1/federation/rooms/")
@@ -337,6 +339,7 @@ pub fn required_federation_scope(path: &str) -> Option<&'static str> {
         "/api/v1/federation/work-record" => Some(WORK_RECORD),
         "/api/v1/federation/dispatch" => Some(DISPATCH),
         "/api/v1/federation/push" => Some(PUSH),
+        "/api/v1/federation/inbox" | "/api/v1/federation/inbox/ack" => Some(CLOUD_INBOX),
         _ if path.starts_with("/api/v1/federation/goals/") => Some(GOALS),
         _ => path
             .strip_prefix("/api/v1/federation/rooms/")
@@ -692,6 +695,16 @@ mod tests {
             required_federation_scope("/api/v1/federation/goals/cancel"),
             Some(GOALS)
         );
+        assert_eq!(
+            required_federation_scope("/api/v1/federation/inbox"),
+            Some(CLOUD_INBOX)
+        );
+        assert_eq!(
+            required_federation_scope("/api/v1/federation/inbox/ack"),
+            Some(CLOUD_INBOX)
+        );
+        assert!(is_federation_protocol_route("/api/v1/federation/inbox"));
+        assert!(is_federation_protocol_route("/api/v1/federation/inbox/ack"));
         assert_eq!(
             required_federation_scope("/api/v1/federation/rooms/room-1/messages"),
             Some(ROOMS_READ)

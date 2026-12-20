@@ -1926,7 +1926,6 @@ fn cloud_peer(id: &str, can_be_called: bool) -> PeerProfile {
         },
     }
 }
-
 fn cloud_send_req(room_id: Option<&str>, target: &str) -> SendMessageRequest {
     SendMessageRequest {
         from_peer: Some("human".into()),
@@ -2148,4 +2147,444 @@ async fn upsert_cloud_pull_peer_sanitizes_endpoint_and_defaults_uncallable() {
             token_id: None,
         }
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// CloudPull inbox long-poll, ack, lease recovery, authorization, and heartbeat status
+// ---------------------------------------------------------------------------------------------
+
+async fn mint_scoped_token(
+    node: &Node,
+    label: &str,
+    remote_node_id: Option<&str>,
+    scopes: &[&str],
+) -> (String, String) {
+    let v: Value = node
+        .http
+        .post(format!("{}/api/v1/federation/tokens", node.base_url))
+        .bearer_auth(&node.admin_token)
+        .json(&json!({
+            "label": label,
+            "remote_node_id": remote_node_id,
+            "scopes": scopes,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    (
+        v["summary"]["id"].as_str().unwrap().to_string(),
+        v["token"].as_str().unwrap().to_string(),
+    )
+}
+
+fn cloud_pull_peer(id: &str, node_id: Option<&str>, token_id: Option<&str>) -> PeerProfile {
+    PeerProfile {
+        id: id.to_string(),
+        display_name: format!("Cloud {id}"),
+        aliases: Vec::new(),
+        harness_kind: HarnessKind::Cloud,
+        capabilities: vec!["chat".to_string()],
+        description: "CloudPull test peer".to_string(),
+        endpoint: PeerEndpoint::CloudPull {
+            node_id: node_id.map(str::to_string),
+            token_id: token_id.map(str::to_string),
+        },
+        permissions: PeerPermissions {
+            can_be_called: false,
+            ..PeerPermissions::default()
+        },
+    }
+}
+
+fn insert_cloud_delivery(
+    store: &FlockStore,
+    room_id: &str,
+    from_peer: &str,
+    target_peer: &str,
+    content: &str,
+) -> (ChatMessage, flock_core::DeliveryRecord) {
+    let now = now_unix_ms();
+    let msg = ChatMessage {
+        id: format!("msg-{}", uuid::Uuid::new_v4()),
+        room_id: room_id.to_string(),
+        from_peer: from_peer.to_string(),
+        from_session: Some("sess-1".to_string()),
+        content: content.to_string(),
+        reply_to: None,
+        hop_count: 1,
+        attachments: Vec::new(),
+        created_at: now,
+    };
+    store.insert_message(&msg).unwrap();
+    let delivery = flock_core::DeliveryRecord {
+        id: format!("del-{}", uuid::Uuid::new_v4()),
+        message_id: msg.id.clone(),
+        room_id: room_id.to_string(),
+        from_peer: from_peer.to_string(),
+        target_peer: target_peer.to_string(),
+        target_session: None,
+        session_strategy: SessionStrategy::Auto,
+        status: DeliveryStatus::Queued,
+        attempts: 0,
+        last_error: None,
+        debounce_until: None,
+        next_retry_at: None,
+        created_at: now,
+        updated_at: now,
+        delivered_at: None,
+        lease_until: None,
+    };
+    store.insert_delivery(&delivery).unwrap();
+    (msg, delivery)
+}
+
+#[tokio::test]
+async fn cloud_pull_inbox_long_poll_wakeup_lease_recovery_ack_and_status() {
+    let node = start_node("cloud-e2e").await;
+    node.state
+        .store
+        .upsert_peer(&cloud_pull_peer("muse", Some("muse-node"), None))
+        .unwrap();
+    let (_tok_id, muse_tok) = mint_scoped_token(
+        &node,
+        "muse",
+        Some("muse-node"),
+        CLOUD_PEER_MINIMAL_SCOPES,
+    )
+    .await;
+
+    // Before first poll: CloudPull peer is offline with no last_poll_at and pull_inbox capabilities.
+    let initial_summaries = node.state.build_peer_summaries().await.unwrap();
+    let muse_init = initial_summaries
+        .iter()
+        .find(|p| p.profile.id == "muse")
+        .unwrap();
+    assert!(!muse_init.online);
+    assert_eq!(muse_init.last_poll_at, None);
+    assert_eq!(muse_init.inbound_mode, flock_core::InboundMode::PullInbox);
+    assert!(!muse_init.can_push_inbound);
+    assert!(muse_init.supports_pull_inbox);
+    assert!(!muse_init.busy);
+    assert_eq!(muse_init.unacked_deliveries, 0);
+
+    // Create two rooms: one opted in for muse, one NOT opted in.
+    let opted_room = node
+        .state
+        .store
+        .ensure_room(Some("room-cloud-optin"), Some("Opted Room"))
+        .unwrap();
+    node.state
+        .store
+        .set_room_cloud_opt_in_peers(&opted_room.id, &["muse".to_string()])
+        .unwrap();
+    let non_opted_room = node
+        .state
+        .store
+        .ensure_room(Some("room-local-only"), Some("Local Room"))
+        .unwrap();
+
+    // Non-opted delivery must not be claimed.
+    let (_ignored_msg, _ignored_del) =
+        insert_cloud_delivery(&node.state.store, &non_opted_room.id, "fed-target", "muse", "secret");
+
+    // Start long-poll BEFORE inserting opted-in delivery.
+    let http = node.http.clone();
+    let url = format!(
+        "{}/api/v1/federation/inbox?target_peer=muse&wait_ms=5000&lease_ms=5000",
+        node.base_url
+    );
+    let tok_clone = muse_tok.clone();
+    let started = Instant::now();
+    let poll_task = tokio::spawn(async move {
+        http.get(&url)
+            .bearer_auth(&tok_clone)
+            .send()
+            .await
+            .unwrap()
+    });
+
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let (msg1, del1) =
+        insert_cloud_delivery(&node.state.store, &opted_room.id, "fed-target", "muse", "ping muse");
+    node.state
+        .hub_inbox
+        .cloud_peer_notify("muse")
+        .await
+        .notify_waiters();
+
+    let resp = poll_task.await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "long-poll should wake up promptly instead of waiting full timeout"
+    );
+    assert_eq!(resp.status().as_u16(), 200);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["peer_id"], "muse");
+    let items = body["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["delivery_id"], del1.id);
+    assert_eq!(items[0]["message_id"], msg1.id);
+    assert_eq!(items[0]["room_id"], opted_room.id);
+    assert_eq!(items[0]["room_title"], "Opted Room");
+    assert_eq!(items[0]["from_peer"], "fed-target");
+    assert_eq!(items[0]["target_peer"], "muse");
+    assert_eq!(items[0]["content"], "ping muse");
+    assert_eq!(items[0]["attempts"], 1);
+    let lease_until = items[0]["lease_until"].as_i64().unwrap();
+    assert!(lease_until > body["server_time_ms"].as_i64().unwrap());
+
+    // Delivery is now Dispatched with lease_until, and peer summary shows online + busy = true.
+    let stored = node.state.store.get_delivery(&del1.id).unwrap().unwrap();
+    assert_eq!(stored.status, DeliveryStatus::Dispatched);
+    assert_eq!(stored.lease_until, Some(lease_until));
+
+    let summaries = node.state.build_peer_summaries().await.unwrap();
+    let muse_summary = summaries.iter().find(|p| p.profile.id == "muse").unwrap();
+    assert!(muse_summary.online);
+    assert!(muse_summary.last_poll_at.is_some());
+    assert_eq!(muse_summary.unacked_deliveries, 1);
+    assert!(muse_summary.busy);
+
+    // Polling again while lease is active returns empty.
+    let active_poll: Value = node
+        .http
+        .get(format!(
+            "{}/api/v1/federation/inbox?target_peer=muse",
+            node.base_url
+        ))
+        .bearer_auth(&muse_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(active_poll["items"].as_array().unwrap().is_empty());
+
+    // Simulate expired lease -> next inbox poll atomically rolls back to Queued and re-claims same delivery_id.
+    let expired_ts = now_unix_ms() - 100;
+    node.state
+        .store
+        .update_delivery(
+            &del1.id,
+            DeliveryStatus::Dispatched,
+            None,
+            None,
+            None,
+            Some(Some(expired_ts)),
+            None,
+        )
+        .unwrap();
+
+    let reclaimed_resp = node
+        .http
+        .get(format!(
+            "{}/api/v1/federation/inbox?target_peer=muse&lease_ms=5000",
+            node.base_url
+        ))
+        .bearer_auth(&muse_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reclaimed_resp.status().as_u16(), 200);
+    let reclaimed_body: Value = reclaimed_resp.json().await.unwrap();
+    let reclaimed_items = reclaimed_body["items"].as_array().unwrap();
+    assert_eq!(reclaimed_items.len(), 1);
+    assert_eq!(reclaimed_items[0]["delivery_id"], del1.id);
+    assert_eq!(reclaimed_items[0]["attempts"], 2);
+
+    // Acknowledge -> Delivered + busy = false; second ack is idempotent.
+    let ack_resp = node
+        .http
+        .post(format!("{}/api/v1/federation/inbox/ack", node.base_url))
+        .bearer_auth(&muse_tok)
+        .json(&json!({
+            "target_peer": "muse",
+            "delivery_id": del1.id,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ack_resp.status().as_u16(), 200);
+    let ack_body: Value = ack_resp.json().await.unwrap();
+    assert_eq!(ack_body["peer_id"], "muse");
+    assert_eq!(ack_body["acked_ids"], json!([del1.id]));
+    assert!(ack_body.get("already_delivered_ids").is_none());
+
+    let after_ack = node.state.store.get_delivery(&del1.id).unwrap().unwrap();
+    assert_eq!(after_ack.status, DeliveryStatus::Delivered);
+    assert_eq!(after_ack.lease_until, None);
+    assert!(after_ack.delivered_at.is_some());
+
+    let summaries_after = node.state.build_peer_summaries().await.unwrap();
+    let muse_after = summaries_after
+        .iter()
+        .find(|p| p.profile.id == "muse")
+        .unwrap();
+    assert!(muse_after.online);
+    assert_eq!(muse_after.unacked_deliveries, 0);
+    assert!(!muse_after.busy);
+
+    // Idempotent re-ack.
+    let reack_resp = node
+        .http
+        .post(format!("{}/api/v1/federation/inbox/ack", node.base_url))
+        .bearer_auth(&muse_tok)
+        .json(&json!({
+            "target_peer": "muse",
+            "delivery_ids": [del1.id],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reack_resp.status().as_u16(), 200);
+    let reack_body: Value = reack_resp.json().await.unwrap();
+    assert_eq!(reack_body["acked_ids"], json!([]));
+    assert_eq!(reack_body["already_delivered_ids"], json!([del1.id]));
+}
+
+#[tokio::test]
+async fn cloud_pull_inbox_authorization_and_fail_closed_checks() {
+    let node = start_node("cloud-auth").await;
+    let (tok_a_id, tok_a) =
+        mint_scoped_token(&node, "A", Some("node-a"), CLOUD_PEER_MINIMAL_SCOPES).await;
+    let (_tok_b_id, tok_b) =
+        mint_scoped_token(&node, "B", Some("node-b"), CLOUD_PEER_MINIMAL_SCOPES).await;
+    let (_tok_none_id, tok_none) =
+        mint_scoped_token(&node, "NoNode", None, CLOUD_PEER_MINIMAL_SCOPES).await;
+
+    node.state
+        .store
+        .upsert_peer(&cloud_pull_peer("cloud-node-bound", Some("node-a"), None))
+        .unwrap();
+    node.state
+        .store
+        .upsert_peer(&cloud_pull_peer(
+            "cloud-token-bound",
+            None,
+            Some(&tok_a_id),
+        ))
+        .unwrap();
+    node.state
+        .store
+        .upsert_peer(&cloud_pull_peer("cloud-unbound", None, None))
+        .unwrap();
+
+    // Wrong node_id or missing node_id -> 403.
+    let r1 = node
+        .http
+        .get(format!(
+            "{}/api/v1/federation/inbox?target_peer=cloud-node-bound",
+            node.base_url
+        ))
+        .bearer_auth(&tok_b)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status().as_u16(), 403);
+
+    let r2 = node
+        .http
+        .get(format!(
+            "{}/api/v1/federation/inbox?target_peer=cloud-node-bound",
+            node.base_url
+        ))
+        .bearer_auth(&tok_none)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status().as_u16(), 403);
+
+    // Ack with mismatched target_peer -> 403.
+    let r_ack_mismatch = node
+        .http
+        .post(format!("{}/api/v1/federation/inbox/ack", node.base_url))
+        .bearer_auth(&tok_b)
+        .json(&json!({ "target_peer": "cloud-node-bound", "delivery_ids": ["del-x"] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ack_mismatch.status().as_u16(), 403);
+
+    // Token-id bound CloudPull peer allows matching token_id, rejects others.
+    let r_tok_ok = node
+        .http
+        .get(format!(
+            "{}/api/v1/federation/inbox?target_peer=cloud-token-bound",
+            node.base_url
+        ))
+        .bearer_auth(&tok_a)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_tok_ok.status().as_u16(), 200);
+
+    let r_tok_bad = node
+        .http
+        .get(format!(
+            "{}/api/v1/federation/inbox?target_peer=cloud-token-bound",
+            node.base_url
+        ))
+        .bearer_auth(&tok_b)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_tok_bad.status().as_u16(), 403);
+
+    // Unbound CloudPull peer fails closed (403).
+    let r_unbound = node
+        .http
+        .get(format!(
+            "{}/api/v1/federation/inbox?target_peer=cloud-unbound",
+            node.base_url
+        ))
+        .bearer_auth(&tok_a)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_unbound.status().as_u16(), 403);
+
+    // Non-CloudPull local peer -> 403.
+    let r_local = node
+        .http
+        .get(format!(
+            "{}/api/v1/federation/inbox?target_peer=fed-target",
+            node.base_url
+        ))
+        .bearer_auth(&tok_a)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_local.status().as_u16(), 403);
+
+    // Admin token cannot call CloudPull federation inbox -> 403.
+    let r_admin = node
+        .http
+        .get(format!(
+            "{}/api/v1/federation/inbox?target_peer=cloud-node-bound",
+            node.base_url
+        ))
+        .bearer_auth(&node.admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_admin.status().as_u16(), 403);
+
+    // Token without cloud:inbox scope -> 403.
+    let (_no_scope_id, tok_no_scope) =
+        mint_scoped_token(&node, "NoScope", Some("node-a"), &["federation:info"]).await;
+    let r_noscope = node
+        .http
+        .get(format!(
+            "{}/api/v1/federation/inbox?target_peer=cloud-node-bound",
+            node.base_url
+        ))
+        .bearer_auth(&tok_no_scope)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_noscope.status().as_u16(), 403);
 }

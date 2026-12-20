@@ -1267,6 +1267,9 @@ impl HubState {
     }
 
     pub async fn is_peer_online(&self, peer: &PeerProfile) -> bool {
+        if matches!(peer.endpoint, PeerEndpoint::CloudPull { .. }) {
+            return self.federation.is_cloud_peer_online(&peer.id).await;
+        }
         if matches!(peer.endpoint, PeerEndpoint::Remote { .. })
             || peer.harness_kind == HarnessKind::Remote
         {
@@ -1280,6 +1283,9 @@ impl HubState {
 
     /// Returns `true` when `peer` currently supports active inbound push delivery (GUI hooks/WS or headless CLI).
     pub async fn can_peer_push_inbound(&self, peer: &PeerProfile) -> bool {
+        if matches!(peer.endpoint, PeerEndpoint::CloudPull { .. }) {
+            return false;
+        }
         if matches!(peer.endpoint, PeerEndpoint::Remote { .. })
             || peer.harness_kind == HarnessKind::Remote
         {
@@ -1295,6 +1301,9 @@ impl HubState {
         &self,
         peer: &PeerProfile,
     ) -> (InboundMode, bool, bool) {
+        if matches!(peer.endpoint, PeerEndpoint::CloudPull { .. }) {
+            return (InboundMode::PullInbox, false, true);
+        }
         if matches!(peer.endpoint, PeerEndpoint::Remote { .. })
             || peer.harness_kind == HarnessKind::Remote
         {
@@ -1332,35 +1341,48 @@ impl HubState {
         (inbound_mode, can_push, supports_pull_inbox)
     }
 
+    async fn build_peer_summary(&self, profile: PeerProfile) -> Result<PeerStatusSummary> {
+        let is_cloud = matches!(profile.endpoint, PeerEndpoint::CloudPull { .. });
+        let is_remote = matches!(profile.endpoint, PeerEndpoint::Remote { .. });
+        let online = self.is_peer_online(&profile).await;
+        let (inbound_mode, can_push_inbound, supports_pull_inbox) =
+            self.peer_inbound_capabilities(&profile).await;
+        let (active_sessions, busy, unacked_deliveries, last_poll_at) = if is_remote {
+            let active = self.federation.remote_peer_capabilities(&profile).await.3;
+            (active, false, 0, None)
+        } else if is_cloud {
+            let unacked = self.store.count_unacked_deliveries(Some(&profile.id))?;
+            let last_poll = self.federation.cloud_peer_last_poll_at(&profile.id).await;
+            (0, unacked > 0, unacked, last_poll)
+        } else {
+            let sessions = self.store.list_sessions(Some(&profile.id))?;
+            let active = sessions
+                .iter()
+                .filter(|s| s.run_state != RunState::Offline)
+                .count();
+            let busy = sessions.iter().any(|s| s.run_state == RunState::Busy);
+            (active, busy, 0, None)
+        };
+        let queued_deliveries = self.store.count_queued_deliveries(Some(&profile.id))?;
+        Ok(PeerStatusSummary {
+            profile: redact_peer_profile(profile),
+            online,
+            active_sessions,
+            queued_deliveries,
+            inbound_mode,
+            can_push_inbound,
+            supports_pull_inbox,
+            busy,
+            unacked_deliveries,
+            last_poll_at,
+        })
+    }
+
     pub async fn build_peer_summaries(&self) -> Result<Vec<PeerStatusSummary>> {
         let peers = self.store.list_peers()?;
         let mut out = Vec::with_capacity(peers.len());
         for profile in peers {
-            let online = self.is_peer_online(&profile).await;
-            let (inbound_mode, can_push_inbound, supports_pull_inbox) =
-                self.peer_inbound_capabilities(&profile).await;
-            let active_sessions = if matches!(profile.endpoint, PeerEndpoint::Remote { .. }) {
-                self.federation.remote_peer_capabilities(&profile).await.3
-            } else {
-                let sessions = self.store.list_sessions(Some(&profile.id))?;
-                sessions
-                    .iter()
-                    .filter(|s| s.run_state != RunState::Offline)
-                    .count()
-            };
-            let queued_deliveries = self.store.count_queued_deliveries(Some(&profile.id))?;
-            out.push(PeerStatusSummary {
-                profile: redact_peer_profile(profile),
-                online,
-                active_sessions,
-                queued_deliveries,
-                inbound_mode,
-                can_push_inbound,
-                supports_pull_inbox,
-                busy: false,
-                unacked_deliveries: 0,
-                last_poll_at: None,
-            });
+            out.push(self.build_peer_summary(profile).await?);
         }
         Ok(out)
     }
@@ -1368,39 +1390,11 @@ impl HubState {
     pub async fn broadcast_peer_update(&self, peer_id: &str) {
         if let Ok(Some(profile)) = self.store.get_peer(peer_id) {
             let is_remote = matches!(profile.endpoint, PeerEndpoint::Remote { .. });
-            let online = self.is_peer_online(&profile).await;
-            let (inbound_mode, can_push_inbound, supports_pull_inbox) =
-                self.peer_inbound_capabilities(&profile).await;
-            let active_sessions = if is_remote {
-                self.federation.remote_peer_capabilities(&profile).await.3
-            } else {
-                let sessions = self
-                    .store
-                    .list_sessions(Some(&profile.id))
-                    .unwrap_or_default();
-                sessions
-                    .iter()
-                    .filter(|s| s.run_state != RunState::Offline)
-                    .count()
-            };
-            let queued_deliveries = self
-                .store
-                .count_queued_deliveries(Some(&profile.id))
-                .unwrap_or(0);
-            self.broadcast_ui(WsUiEvent::PeerUpdated(PeerStatusSummary {
-                profile: redact_peer_profile(profile),
-                online,
-                active_sessions,
-                queued_deliveries,
-                inbound_mode,
-                can_push_inbound,
-                supports_pull_inbox,
-                busy: false,
-                unacked_deliveries: 0,
-                last_poll_at: None,
-            }));
-            if !is_remote {
-                self.federation.notify_local_peers_changed();
+            if let Ok(summary) = self.build_peer_summary(profile).await {
+                self.broadcast_ui(WsUiEvent::PeerUpdated(summary));
+                if !is_remote {
+                    self.federation.notify_local_peers_changed();
+                }
             }
         }
     }
