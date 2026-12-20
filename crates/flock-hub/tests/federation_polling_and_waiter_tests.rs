@@ -25,6 +25,7 @@ struct Node {
     addr: std::net::SocketAddr,
     base_url: String,
     state: Arc<HubState>,
+    peer_token: String,
     admin_token: String,
     http: reqwest::Client,
     _dir: tempfile::TempDir,
@@ -51,10 +52,11 @@ fn custom_peer(id: &str, pref: DispatchPreference, allow_new_session: bool) -> P
 async fn start_node(name: &str) -> Node {
     let dir = tempfile::tempdir().unwrap();
     let store = FlockStore::open(dir.path()).unwrap();
+    let peer_token = format!("peer-token-{name}");
     let admin_token = format!("admin-token-{name}");
     let state = HubState::with_tokens(
         store,
-        Some(format!("peer-token-{name}")),
+        Some(peer_token.clone()),
         Some(admin_token.clone()),
     );
     state
@@ -72,6 +74,7 @@ async fn start_node(name: &str) -> Node {
         addr,
         base_url: format!("http://127.0.0.1:{}", addr.port()),
         state,
+        peer_token,
         admin_token,
         http: reqwest::Client::new(),
         _dir: dir,
@@ -1741,4 +1744,160 @@ async fn verified_node_id_blocks_hello_and_dispatch_spoofing_and_survives_rotati
 
     let _ = ws_v.close(None).await;
     let _ = ws_m.close(None).await;
+}
+
+fn assert_no_query_token_deprecation(headers: &reqwest::header::HeaderMap) {
+    assert!(
+        headers.get("x-flock-deprecation").is_none(),
+        "local routes must not emit X-Flock-Deprecation for ?token="
+    );
+    if let Some(warning) = headers.get("warning").and_then(|v| v.to_str().ok()) {
+        assert!(
+            !warning.contains("?token= on federation HTTP is deprecated"),
+            "local routes must not emit federation query-token Warning header: {warning}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn local_routes_accept_query_token_without_deprecation() {
+    let node = start_node("qtok-local").await;
+
+    let mcp = node
+        .http
+        .post(format!(
+            "{}/mcp?peer=fed-target&token={}",
+            node.base_url, node.peer_token
+        ))
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "qtok-test", "version": "0.1.0" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(
+        mcp.status().as_u16(),
+        401,
+        "local /mcp must still accept ?token=: {}",
+        mcp.status()
+    );
+    assert_no_query_token_deprecation(mcp.headers());
+
+    let ui_url = format!(
+        "ws://127.0.0.1:{}/ws/ui?token={}",
+        node.addr.port(),
+        node.admin_token
+    );
+    let (_ws_ui, ui_resp) = connect_async(ui_url).await.expect("/ws/ui ?token=");
+    assert!(
+        ui_resp.headers().get("x-flock-deprecation").is_none(),
+        "/ws/ui must not emit X-Flock-Deprecation for ?token="
+    );
+
+    let adapter_url = format!(
+        "ws://127.0.0.1:{}/ws/adapter/fed-target?token={}",
+        node.addr.port(),
+        node.peer_token
+    );
+    let (_ws_ad, ad_resp) = connect_async(adapter_url)
+        .await
+        .expect("/ws/adapter ?token=");
+    assert!(
+        ad_resp.headers().get("x-flock-deprecation").is_none(),
+        "/ws/adapter must not emit X-Flock-Deprecation for ?token="
+    );
+}
+
+#[tokio::test]
+async fn federation_http_query_token_grace_emits_deprecation() {
+    let node = start_node("qtok-grace").await;
+    let (_id, tok) = mint_token(&node, "grace", None).await;
+
+    let resp = node
+        .http
+        .get(format!(
+            "{}/api/v1/federation/info?token={}",
+            node.base_url, tok
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status().as_u16(),
+        200,
+        "grace mode must still accept ?token= on federation HTTP"
+    );
+    assert_eq!(
+        resp.headers()
+            .get("x-flock-deprecation")
+            .and_then(|v| v.to_str().ok()),
+        Some("query-token-on-federation-http")
+    );
+    let warning = resp
+        .headers()
+        .get("warning")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        warning.contains("?token= on federation HTTP is deprecated"),
+        "expected Warning header, got: {warning:?}"
+    );
+}
+
+#[tokio::test]
+async fn federation_http_query_token_rejected_when_grace_disabled() {
+    let node = start_node("qtok-hard").await;
+    let (_id, tok) = mint_token(&node, "hard", None).await;
+
+    let patch = node
+        .http
+        .put(format!("{}/api/v1/federation/config", node.base_url))
+        .bearer_auth(&node.admin_token)
+        .json(&json!({ "allow_query_token_grace": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patch.status().as_u16(), 200);
+    let view: Value = patch.json().await.unwrap();
+    assert_eq!(view["allow_query_token_grace"], false);
+
+    let rejected = node
+        .http
+        .get(format!(
+            "{}/api/v1/federation/info?token={}",
+            node.base_url, tok
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status().as_u16(), 401);
+    let body: Value = rejected.json().await.unwrap();
+    let err = body["error"].as_str().unwrap_or("");
+    assert!(
+        err.contains("query ?token= is disabled on federation HTTP"),
+        "unexpected error body: {body}"
+    );
+
+    let bearer_ok = node
+        .http
+        .get(format!("{}/api/v1/federation/info", node.base_url))
+        .bearer_auth(&tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        bearer_ok.status().as_u16(),
+        200,
+        "Authorization: Bearer must still succeed when query-token grace is off"
+    );
+    assert!(bearer_ok.headers().get("x-flock-deprecation").is_none());
 }

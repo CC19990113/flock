@@ -265,6 +265,12 @@ pub struct FederationConfig {
     pub iroh_relay_mode: IrohRelayMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub iroh_custom_relay_url: Option<String>,
+    /// When true (default), federation HTTP still accepts `?token=` with a deprecation
+    /// warning during the short transition. Set false (or env
+    /// `FLOCK_FEDERATION_REJECT_QUERY_TOKEN=1`) to hard-reject query-token auth on
+    /// `/api/v1/federation/*` only. Local `/mcp` and `/ws/*` are unaffected.
+    #[serde(default = "default_true_bool")]
+    pub allow_query_token_grace: bool,
     #[serde(default)]
     pub inbound_tokens: Vec<FederationInboundToken>,
 }
@@ -289,6 +295,7 @@ impl Default for FederationConfig {
             iroh_enabled: true,
             iroh_relay_mode: IrohRelayMode::Default,
             iroh_custom_relay_url: None,
+            allow_query_token_grace: true,
             inbound_tokens: Vec::new(),
         }
     }
@@ -315,6 +322,8 @@ pub struct FederationConfigView {
     pub iroh_relay_mode: IrohRelayMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub iroh_custom_relay_url: Option<String>,
+    #[serde(default = "default_true_bool")]
+    pub allow_query_token_grace: bool,
     pub inbound_tokens: Vec<FederationInboundTokenSummary>,
 }
 
@@ -334,6 +343,7 @@ impl From<&FederationConfig> for FederationConfigView {
             iroh_enabled: cfg.iroh_enabled,
             iroh_relay_mode: cfg.iroh_relay_mode,
             iroh_custom_relay_url: cfg.iroh_custom_relay_url.clone(),
+            allow_query_token_grace: cfg.allow_query_token_grace,
             inbound_tokens: cfg.inbound_tokens.iter().map(|t| t.to_summary()).collect(),
         }
     }
@@ -1034,6 +1044,8 @@ pub struct UpdateFederationConfigRequest {
     pub iroh_relay_mode: Option<IrohRelayMode>,
     #[serde(default)]
     pub iroh_custom_relay_url: Option<Option<String>>,
+    #[serde(default)]
+    pub allow_query_token_grace: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1431,6 +1443,7 @@ mod tests {
         assert!(cfg.iroh_enabled);
         assert_eq!(cfg.iroh_relay_mode, IrohRelayMode::Default);
         assert!(cfg.iroh_custom_relay_url.is_none());
+        assert!(cfg.allow_query_token_grace);
     }
 
     #[test]
