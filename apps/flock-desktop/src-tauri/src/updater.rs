@@ -15,6 +15,11 @@ static POST_UPDATE_SYNC_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new()
 
 const GITHUB_LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/CC19990113/flock/releases/latest";
+const GITHUB_RELEASES_LIST_URL: &str =
+    "https://api.github.com/repos/CC19990113/flock/releases?per_page=15";
+const GITHUB_REPO_WEB_BASE_URL: &str = "https://github.com/CC19990113/flock";
+const GITHUB_WEB_LATEST_RELEASE_URL: &str =
+    "https://github.com/CC19990113/flock/releases/latest";
 const ALLOWED_DOWNLOAD_PREFIXES: &[&str] = &[
     "https://github.com/CC19990113/flock/",
     "https://api.github.com/repos/CC19990113/flock/",
@@ -612,17 +617,21 @@ pub async fn run_post_update_sync() -> Result<PostUpdateSyncResult, String> {
     })
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct GithubRelease {
     tag_name: String,
     html_url: String,
     published_at: Option<String>,
     body: Option<String>,
     #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
     assets: Vec<GithubAsset>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct GithubAsset {
     name: String,
     size: u64,
@@ -630,23 +639,135 @@ struct GithubAsset {
 }
 
 fn strip_v_prefix(raw: &str) -> &str {
-    raw.trim().trim_start_matches(['v', 'V'])
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed)
 }
 
-fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
-    let core = strip_v_prefix(raw).split('-').next()?.split('+').next()?;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreReleaseId<'a> {
+    Numeric(u64),
+    AlphaNum(&'a str),
+}
+
+impl Ord for PreReleaseId<'_> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (self, other) {
+            (Self::Numeric(a), Self::Numeric(b)) => a.cmp(b),
+            (Self::Numeric(_), Self::AlphaNum(_)) => Ordering::Less,
+            (Self::AlphaNum(_), Self::Numeric(_)) => Ordering::Greater,
+            (Self::AlphaNum(a), Self::AlphaNum(b)) => a.as_bytes().cmp(b.as_bytes()),
+        }
+    }
+}
+
+impl PartialOrd for PreReleaseId<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedSemVer<'a> {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    prerelease: Vec<PreReleaseId<'a>>,
+}
+
+impl Ord for ParsedSemVer<'_> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        let core_cmp =
+            (self.major, self.minor, self.patch).cmp(&(other.major, other.minor, other.patch));
+        if core_cmp != Ordering::Equal {
+            return core_cmp;
+        }
+        match (self.prerelease.is_empty(), other.prerelease.is_empty()) {
+            (true, true) => Ordering::Equal,
+            (true, false) => Ordering::Greater,
+            (false, true) => Ordering::Less,
+            (false, false) => {
+                for (a, b) in self.prerelease.iter().zip(other.prerelease.iter()) {
+                    let ord = a.cmp(b);
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                }
+                self.prerelease.len().cmp(&other.prerelease.len())
+            }
+        }
+    }
+}
+
+impl PartialOrd for ParsedSemVer<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn parse_semver_u64(raw: &str) -> Option<u64> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if raw.len() > 1 && raw.starts_with('0') {
+        return None;
+    }
+    raw.parse::<u64>().ok()
+}
+
+fn parse_semver(raw: &str) -> Option<ParsedSemVer<'_>> {
+    let without_v = strip_v_prefix(raw);
+    let without_build = without_v
+        .split_once('+')
+        .map(|(before, _)| before)
+        .unwrap_or(without_v);
+    let (core, pre_opt) = match without_build.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (without_build, None),
+    };
     let mut parts = core.split('.');
-    let major = parts.next()?.parse::<u64>().ok()?;
-    let minor = parts.next()?.parse::<u64>().ok()?;
-    let patch = parts.next()?.parse::<u64>().ok()?;
+    let major = parse_semver_u64(parts.next()?)?;
+    let minor = parse_semver_u64(parts.next()?)?;
+    let patch = parse_semver_u64(parts.next()?)?;
     if parts.next().is_some() {
         return None;
     }
-    Some((major, minor, patch))
+
+    let mut prerelease = Vec::new();
+    if let Some(pre) = pre_opt {
+        if pre.is_empty() {
+            return None;
+        }
+        for id in pre.split('.') {
+            if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+                return None;
+            }
+            if id.bytes().all(|b| b.is_ascii_digit()) {
+                prerelease.push(PreReleaseId::Numeric(parse_semver_u64(id)?));
+            } else {
+                prerelease.push(PreReleaseId::AlphaNum(id));
+            }
+        }
+    }
+
+    Some(ParsedSemVer {
+        major,
+        minor,
+        patch,
+        prerelease,
+    })
+}
+
+pub(crate) fn is_prerelease_version(raw: &str) -> bool {
+    parse_semver(raw).is_some_and(|v| !v.prerelease.is_empty())
 }
 
 pub(crate) fn is_newer_version(current: &str, latest: &str) -> bool {
-    match (parse_semver_tuple(current), parse_semver_tuple(latest)) {
+    match (parse_semver(current), parse_semver(latest)) {
         (Some(c), Some(l)) => l > c,
         _ => false,
     }
@@ -746,16 +867,116 @@ fn emit_progress(
     );
 }
 
-#[tauri::command]
-pub async fn check_app_update() -> Result<UpdateCheckResult, String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(12))
-        .build()
-        .map_err(|e| format!("Failed to initialize HTTP client: {e}"))?;
+fn select_best_release<'a>(
+    current_version: &str,
+    releases: &'a [GithubRelease],
+) -> Option<&'a GithubRelease> {
+    let include_prereleases = is_prerelease_version(current_version);
+    let mut best: Option<(ParsedSemVer<'a>, &'a GithubRelease)> = None;
+    for release in releases {
+        if release.draft || (release.prerelease && !include_prereleases) {
+            continue;
+        }
+        let Some(ver) = parse_semver(&release.tag_name) else {
+            continue;
+        };
+        let is_better = match best.as_ref() {
+            None => true,
+            Some((best_ver, _)) => ver > *best_ver,
+        };
+        if is_better {
+            best = Some((ver, release));
+        }
+    }
+    best.map(|(_, release)| release)
+}
+
+fn build_update_check_result(
+    current_version: &str,
+    release: &GithubRelease,
+    os: &str,
+    arch: &str,
+) -> UpdateCheckResult {
+    let latest_version = strip_v_prefix(&release.tag_name).to_string();
+    let has_update = is_newer_version(current_version, &latest_version);
+
+    let desired_name = expected_asset_name(&latest_version, os, arch);
+    let matched_asset = desired_name.as_ref().and_then(|target| {
+        release.assets.iter().find(|a| a.name == *target)
+    });
+    let sha256_url = release
+        .assets
+        .iter()
+        .find(|a| a.name == "SHA256SUMS.txt")
+        .map(|a| a.browser_download_url.clone());
+
+    let can_install_in_app = matched_asset.is_some()
+        && sha256_url.is_some()
+        && matches!(os, "macos" | "windows");
+
+    UpdateCheckResult {
+        current_version: current_version.to_string(),
+        latest_version,
+        has_update,
+        release_url: release.html_url.clone(),
+        published_at: release.published_at.clone(),
+        notes: release.body.clone(),
+        asset_name: matched_asset.map(|a| a.name.clone()),
+        asset_size: matched_asset.map(|a| a.size),
+        download_url: matched_asset.map(|a| a.browser_download_url.clone()),
+        sha256_url,
+        can_install_in_app,
+    }
+}
+
+fn extract_tag_from_release_redirect(location: &str) -> Option<String> {
+    let without_fragment = location.split('#').next().unwrap_or(location);
+    let without_query = without_fragment
+        .split('?')
+        .next()
+        .unwrap_or(without_fragment);
+    let (_, after) = without_query.split_once("/releases/tag/")?;
+    let tag = after.trim().trim_end_matches('/');
+    if tag.is_empty()
+        || tag.contains('/')
+        || tag.contains('\\')
+        || tag.contains("..")
+        || tag.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    parse_semver(tag)?;
+    Some(tag.to_string())
+}
+
+async fn fetch_release_from_api(
+    client: &reqwest::Client,
+    current_version: &str,
+) -> Result<GithubRelease, String> {
+    let user_agent = format!("Flock-Desktop/{current_version}");
+    let include_prereleases = is_prerelease_version(current_version);
+
+    if include_prereleases {
+        if let Ok(resp) = client
+            .get(GITHUB_RELEASES_LIST_URL)
+            .header("User-Agent", &user_agent)
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(releases) = resp.json::<Vec<GithubRelease>>().await {
+                    if let Some(selected) = select_best_release(current_version, &releases) {
+                        return Ok(selected.clone());
+                    }
+                }
+            }
+        }
+    }
 
     let resp = client
         .get(GITHUB_LATEST_RELEASE_URL)
-        .header("User-Agent", format!("Flock-Desktop/{CURRENT_VERSION}"))
+        .header("User-Agent", &user_agent)
         .header("Accept", "application/vnd.github+json")
         .send()
         .await
@@ -770,43 +991,140 @@ pub async fn check_app_update() -> Result<UpdateCheckResult, String> {
         .await
         .map_err(|e| format!("Failed to parse release metadata: {e}"))?;
 
-    let latest_version = strip_v_prefix(&release.tag_name).to_string();
-    let has_update = is_newer_version(CURRENT_VERSION, &latest_version);
+    if release.draft || (release.prerelease && !include_prereleases) {
+        return Err("Latest GitHub release is not eligible for this update channel".to_string());
+    }
 
-    let desired_name = expected_asset_name(
-        &latest_version,
-        std::env::consts::OS,
-        std::env::consts::ARCH,
-    );
-    let matched_asset = desired_name.as_ref().and_then(|target| {
-        release
-            .assets
-            .iter()
-            .find(|a| a.name == *target)
-    });
-    let sha256_url = release
-        .assets
-        .iter()
-        .find(|a| a.name == "SHA256SUMS.txt")
-        .map(|a| a.browser_download_url.clone());
+    Ok(release)
+}
 
-    let can_install_in_app = matched_asset.is_some()
-        && sha256_url.is_some()
-        && cfg!(any(target_os = "macos", target_os = "windows"));
+async fn check_update_via_web_fallback(
+    follow_client: &reqwest::Client,
+    current_version: &str,
+    latest_url: &str,
+    repo_web_base_url: &str,
+    os: &str,
+    arch: &str,
+) -> Result<UpdateCheckResult, String> {
+    let no_redirect_client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(12))
+        .build()
+        .map_err(|e| format!("Failed to initialize fallback HTTP client: {e}"))?;
+    let user_agent = format!("Flock-Desktop/{current_version}");
+
+    let mut location = no_redirect_client
+        .head(latest_url)
+        .header("User-Agent", &user_agent)
+        .send()
+        .await
+        .ok()
+        .filter(|r| r.status().is_redirection())
+        .and_then(|r| {
+            r.headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(ToOwned::to_owned)
+        });
+
+    if location.is_none() {
+        let resp = no_redirect_client
+            .get(latest_url)
+            .header("User-Agent", &user_agent)
+            .send()
+            .await
+            .map_err(|e| format!("Fallback redirect probe failed: {e}"))?;
+        if !resp.status().is_redirection() {
+            return Err(format!(
+                "Fallback redirect probe returned HTTP {}",
+                resp.status()
+            ));
+        }
+        location = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map(ToOwned::to_owned);
+    }
+
+    let loc = location.ok_or_else(|| "Fallback redirect missing Location header".to_string())?;
+    let tag = extract_tag_from_release_redirect(&loc)
+        .ok_or_else(|| "Fallback redirect did not contain a valid SemVer release tag".to_string())?;
+
+    let latest_version = strip_v_prefix(&tag).to_string();
+    let has_update = is_newer_version(current_version, &latest_version);
+    let base = repo_web_base_url.trim_end_matches('/');
+    let release_url = format!("{base}/releases/tag/{tag}");
+
+    let mut asset_name = None;
+    let mut download_url = None;
+    let mut sha256_url = None;
+    let mut can_install_in_app = false;
+
+    if has_update {
+        if let Some(desired_asset) = expected_asset_name(&latest_version, os, arch) {
+            let candidate_sha_url = format!("{base}/releases/download/{tag}/SHA256SUMS.txt");
+            let candidate_dl_url = format!("{base}/releases/download/{tag}/{desired_asset}");
+            if let Ok(sum_resp) = follow_client
+                .get(&candidate_sha_url)
+                .header("User-Agent", &user_agent)
+                .send()
+                .await
+            {
+                if sum_resp.status().is_success() {
+                    if let Ok(sums_text) = sum_resp.text().await {
+                        if parse_sha256_for_asset(&sums_text, &desired_asset).is_some() {
+                            asset_name = Some(desired_asset);
+                            download_url = Some(candidate_dl_url);
+                            sha256_url = Some(candidate_sha_url);
+                            can_install_in_app = matches!(os, "macos" | "windows");
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     Ok(UpdateCheckResult {
-        current_version: CURRENT_VERSION.to_string(),
+        current_version: current_version.to_string(),
         latest_version,
         has_update,
-        release_url: release.html_url,
-        published_at: release.published_at,
-        notes: release.body,
-        asset_name: matched_asset.map(|a| a.name.clone()),
-        asset_size: matched_asset.map(|a| a.size),
-        download_url: matched_asset.map(|a| a.browser_download_url.clone()),
+        release_url,
+        published_at: None,
+        notes: None,
+        asset_name,
+        asset_size: None,
+        download_url,
         sha256_url,
         can_install_in_app,
     })
+}
+
+#[tauri::command]
+pub async fn check_app_update() -> Result<UpdateCheckResult, String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .build()
+        .map_err(|e| format!("Failed to initialize HTTP client: {e}"))?;
+
+    match fetch_release_from_api(&client, CURRENT_VERSION).await {
+        Ok(release) => Ok(build_update_check_result(
+            CURRENT_VERSION,
+            &release,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+        )),
+        Err(api_err) => check_update_via_web_fallback(
+            &client,
+            CURRENT_VERSION,
+            GITHUB_WEB_LATEST_RELEASE_URL,
+            GITHUB_REPO_WEB_BASE_URL,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+        )
+        .await
+        .map_err(|fallback_err| format!("{api_err} (fallback failed: {fallback_err})")),
+    }
 }
 
 #[tauri::command]
@@ -1430,6 +1748,208 @@ mod tests {
         assert!(!is_newer_version("0.2.6", "0.2.6"));
         assert!(!is_newer_version("0.2.6", "v0.2.5"));
         assert!(!is_newer_version("bad", "0.2.6"));
+
+        // Prerelease -> stable upgrade
+        assert!(is_newer_version("0.3.1-beta.1", "0.3.1"));
+        assert!(is_newer_version("v0.3.1-beta.1", "v0.3.1"));
+        assert!(is_newer_version("V0.3.1-beta.1", "0.3.1"));
+        assert!(!is_newer_version("0.3.1", "0.3.1-beta.1"));
+
+        // Prerelease numeric & lexical ordering
+        assert!(is_newer_version("0.3.1-beta.1", "0.3.1-beta.2"));
+        assert!(is_newer_version("0.3.1-beta.2", "0.3.1-beta.10"));
+        assert!(!is_newer_version("0.3.1-beta.10", "0.3.1-beta.2"));
+        assert!(is_newer_version("0.3.1-beta.10", "0.3.1-rc.1"));
+        assert!(is_newer_version("0.3.1-rc.1", "0.3.1"));
+        assert!(is_newer_version("1.0.0-1", "1.0.0-alpha"));
+        assert!(!is_newer_version("1.0.0-alpha", "1.0.0-1"));
+        assert!(is_newer_version("1.0.0-alpha", "1.0.0-alpha.1"));
+        assert!(is_newer_version("1.0.0-alpha.1", "1.0.0-alpha.beta"));
+
+        // Build metadata ignored
+        assert!(!is_newer_version("0.3.1+build.1", "0.3.1+build.2"));
+        assert!(is_newer_version("0.3.1-beta.1+sha.1", "0.3.1+build.9"));
+
+        // Malformed inputs rejected
+        assert!(!is_newer_version("0.2.0", "vv0.3.1"));
+        assert!(!is_newer_version("0.2.0", "01.2.3"));
+        assert!(!is_newer_version("0.2.0", "0.3.1-"));
+        assert!(!is_newer_version("0.2.0", "0.3.1-01"));
+        assert!(!is_newer_version("0.2.0", "0.3.1-alpha..1"));
+
+        assert!(is_prerelease_version("0.3.1-beta.1"));
+        assert!(is_prerelease_version("v0.3.1-rc.1+sha.abc"));
+        assert!(!is_prerelease_version("0.3.1"));
+        assert!(!is_prerelease_version("bad"));
+    }
+
+    fn make_release(tag: &str, draft: bool, prerelease: bool) -> GithubRelease {
+        GithubRelease {
+            tag_name: tag.to_string(),
+            html_url: format!("https://github.com/CC19990113/flock/releases/tag/{tag}"),
+            published_at: None,
+            body: None,
+            draft,
+            prerelease,
+            assets: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn select_best_release_respects_prerelease_channel_and_skips_drafts() {
+        let only_beta_and_draft = vec![
+            make_release("v0.4.0", true, false),
+            make_release("v0.3.1-beta.2", false, true),
+            make_release("v0.3.0", false, false),
+        ];
+        // Stable ignores drafts and prereleases
+        assert_eq!(
+            select_best_release("0.3.0", &only_beta_and_draft).map(|r| r.tag_name.as_str()),
+            Some("v0.3.0")
+        );
+        // Prerelease picks newer beta over older stable, still skipping drafts
+        assert_eq!(
+            select_best_release("0.3.1-beta.1", &only_beta_and_draft).map(|r| r.tag_name.as_str()),
+            Some("v0.3.1-beta.2")
+        );
+
+        let with_stable = vec![
+            make_release("v0.3.1-beta.2", false, true),
+            make_release("v0.3.1", false, false),
+            make_release("v0.3.2", true, false),
+        ];
+        assert_eq!(
+            select_best_release("0.3.1-beta.1", &with_stable).map(|r| r.tag_name.as_str()),
+            Some("v0.3.1")
+        );
+        assert_eq!(
+            select_best_release("0.3.0", &with_stable).map(|r| r.tag_name.as_str()),
+            Some("v0.3.1")
+        );
+    }
+
+    #[test]
+    fn extract_tag_from_release_redirect_parses_and_validates_tags() {
+        assert_eq!(
+            extract_tag_from_release_redirect(
+                "https://github.com/CC19990113/flock/releases/tag/v0.3.1"
+            )
+            .as_deref(),
+            Some("v0.3.1")
+        );
+        assert_eq!(
+            extract_tag_from_release_redirect(
+                "/CC19990113/flock/releases/tag/v0.3.1-beta.2/?ref=app#top"
+            )
+            .as_deref(),
+            Some("v0.3.1-beta.2")
+        );
+        assert_eq!(
+            extract_tag_from_release_redirect("https://github.com/CC19990113/flock/releases"),
+            None
+        );
+        assert_eq!(
+            extract_tag_from_release_redirect(
+                "https://github.com/CC19990113/flock/releases/tag/../v0.3.1"
+            ),
+            None
+        );
+        assert_eq!(
+            extract_tag_from_release_redirect(
+                "https://github.com/CC19990113/flock/releases/tag/not-a-semver"
+            ),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn web_fallback_detects_prerelease_to_stable_upgrade_and_verifies_sha256sums() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}/CC19990113/flock");
+        let latest_url = format!("{base_url}/releases/latest");
+        let sums_body =
+            "dcb8d838ea715943fc114c82f1ce57ed11223344556677889900aabbccddeeff  Flock_0.3.1_x64-setup.exe\n";
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let sums = sums_body.to_string();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+
+                    let resp = if path.ends_with("/releases/latest") {
+                        "HTTP/1.1 302 Found\r\nLocation: /CC19990113/flock/releases/tag/v0.3.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    } else if path.ends_with("/releases/download/v0.3.1/SHA256SUMS.txt") {
+                        let body = if method == "HEAD" { "" } else { sums.as_str() };
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            sums.len(),
+                            body
+                        )
+                    } else {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    };
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let win_res = check_update_via_web_fallback(
+            &client,
+            "0.3.1-beta.1",
+            &latest_url,
+            &base_url,
+            "windows",
+            "x86_64",
+        )
+        .await
+        .unwrap();
+        assert!(win_res.has_update);
+        assert_eq!(win_res.current_version, "0.3.1-beta.1");
+        assert_eq!(win_res.latest_version, "0.3.1");
+        assert!(win_res.can_install_in_app);
+        assert_eq!(
+            win_res.asset_name.as_deref(),
+            Some("Flock_0.3.1_x64-setup.exe")
+        );
+        assert_eq!(
+            win_res.download_url.as_deref(),
+            Some(format!("{base_url}/releases/download/v0.3.1/Flock_0.3.1_x64-setup.exe").as_str())
+        );
+        assert_eq!(
+            win_res.sha256_url.as_deref(),
+            Some(format!("{base_url}/releases/download/v0.3.1/SHA256SUMS.txt").as_str())
+        );
+
+        let mac_res = check_update_via_web_fallback(
+            &client,
+            "0.3.1-beta.1",
+            &latest_url,
+            &base_url,
+            "macos",
+            "aarch64",
+        )
+        .await
+        .unwrap();
+        assert!(mac_res.has_update);
+        assert_eq!(mac_res.latest_version, "0.3.1");
+        assert!(!mac_res.can_install_in_app);
+        assert_eq!(mac_res.asset_name, None);
+
+        server.abort();
     }
 
     #[test]
