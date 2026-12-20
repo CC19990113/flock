@@ -1,7 +1,8 @@
 use crate::adapter::InboundMode;
 use crate::fs_util::atomic_write_bytes;
 use crate::types::{
-    ChatMessage, GoalTaskStatus, HarnessKind, Room, SessionFilter, SessionStrategy,
+    Attachment, ChatMessage, DeliveryRecord, GoalTaskStatus, HarnessKind, Room, SessionFilter,
+    SessionStrategy,
 };
 use crate::wire::StreamDeltaPayload;
 use crate::{FlockError, Result};
@@ -1154,6 +1155,84 @@ pub struct FederationTestResult {
     pub remote_peers: Vec<RemotePeerDescriptor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+/// Single claimed delivery item returned by `GET /api/v1/federation/inbox`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudInboxItem {
+    pub delivery_id: String,
+    pub message_id: String,
+    pub room_id: String,
+    pub room_title: String,
+    pub from_peer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_session: Option<String>,
+    pub target_peer: String,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
+    #[serde(default)]
+    pub hop_count: u32,
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
+    pub created_at: i64,
+    pub attempts: u32,
+    pub lease_until: i64,
+}
+
+/// Response returned by `GET /api/v1/federation/inbox`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudInboxResponse {
+    pub peer_id: String,
+    pub items: Vec<CloudInboxItem>,
+    pub server_time_ms: i64,
+}
+
+/// Request body for `POST /api/v1/federation/inbox/ack`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudInboxAckRequest {
+    pub target_peer: String,
+    #[serde(default)]
+    pub delivery_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_id: Option<String>,
+}
+
+/// Response returned by `POST /api/v1/federation/inbox/ack`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudInboxAckResponse {
+    pub peer_id: String,
+    pub acked_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub already_delivered_ids: Vec<String>,
+}
+
+/// Restricted reply request for `POST /api/v1/federation/reply`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudReplyRequest {
+    pub room_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_peer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_peer: Option<String>,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachments: Option<Vec<Attachment>>,
+    /// Present only to explicitly reject `SessionStrategy::New` attempts if sent by callers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_strategy: Option<SessionStrategy>,
+}
+
+/// Response returned by `POST /api/v1/federation/reply`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudReplyResponse {
+    pub message_id: String,
+    pub room_id: String,
+    pub from_peer: String,
+    pub target_peer: String,
+    pub deliveries: Vec<DeliveryRecord>,
 }
 
 /// Envelope for lightweight pairing requests sent over `b"flock/pair/1"` Iroh ALPN.
