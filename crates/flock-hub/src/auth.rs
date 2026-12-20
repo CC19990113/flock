@@ -311,6 +311,7 @@ fn is_federation_protocol_route(path: &str) -> bool {
         || matches!(
             path,
             "/api/v1/federation/info"
+                | "/api/v1/federation/skill"
                 | "/api/v1/federation/peers"
                 | "/api/v1/federation/sessions"
                 | "/api/v1/federation/sessiongraph/query"
@@ -334,7 +335,7 @@ fn is_federation_protocol_route(path: &str) -> bool {
 pub fn required_federation_scope(path: &str) -> Option<&'static str> {
     match path {
         "/ws/federation" => Some(WS),
-        "/api/v1/federation/info" => Some(INFO),
+        "/api/v1/federation/info" | "/api/v1/federation/skill" => Some(INFO),
         "/api/v1/federation/peers" => Some(PEERS),
         "/api/v1/federation/sessions" => Some(SESSIONS),
         "/api/v1/federation/sessiongraph/query" => Some(SESSIONGRAPH),
@@ -670,6 +671,11 @@ mod tests {
     fn federation_routes_map_to_scopes() {
         assert_eq!(required_federation_scope("/ws/federation"), Some(WS));
         assert_eq!(required_federation_scope("/api/v1/federation/info"), Some(INFO));
+        assert!(is_federation_protocol_route("/api/v1/federation/skill"));
+        assert_eq!(
+            required_federation_scope("/api/v1/federation/skill"),
+            Some(INFO)
+        );
         assert_eq!(required_federation_scope("/api/v1/federation/peers"), Some(PEERS));
         assert_eq!(
             required_federation_scope("/api/v1/federation/sessions"),
