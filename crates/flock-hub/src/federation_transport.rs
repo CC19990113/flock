@@ -333,6 +333,10 @@ pub(crate) async fn drive_federation_link(
     let mut next_ping = tokio::time::Instant::now() + FED_WS_PING_INTERVAL;
 
     loop {
+        if conn.disconnected.load(Ordering::Acquire) {
+            sender.close_gracefully().await;
+            break;
+        }
         let watchdog = last_inbound + FED_WS_PONG_TIMEOUT;
         tokio::select! {
             _ = conn.close_notify.notified() => {
