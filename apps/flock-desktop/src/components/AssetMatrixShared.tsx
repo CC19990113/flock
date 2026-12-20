@@ -42,7 +42,7 @@ export function formatSourceHarnessLabel(
 
 export function toAssetPeerId(raw?: string | null): string | null {
   const meta = getHarnessMeta(raw);
-  if (meta.kind === "remote") return null;
+  if (meta.kind === "remote" || meta.kind === "cloud") return null;
   return meta.defaultPeerId;
 }
 

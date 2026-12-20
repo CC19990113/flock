@@ -89,6 +89,13 @@ const HARNESS_META: Record<HarnessKind, HarnessVisualMeta> = {
     tone: "slate",
     colorVar: "var(--text-secondary)",
   },
+  cloud: {
+    kind: "cloud",
+    target: "all",
+    defaultPeerId: "cloud",
+    tone: "teal",
+    colorVar: "var(--teal)",
+  },
 };
 
 export const LOCAL_HARNESS_KINDS: HarnessKind[] = [
@@ -177,6 +184,14 @@ export function normalizeHarnessKind(raw?: string | null): HarnessKind {
   ) {
     return "kimi";
   }
+  if (
+    norm === "cloud" ||
+    norm === "cloud_pull" ||
+    norm === "cloudpull" ||
+    norm === "cloud_peer"
+  ) {
+    return "cloud";
+  }
   return "remote";
 }
 
@@ -188,7 +203,9 @@ export function toHarnessTarget(id: string): HarnessTarget {
   const norm = id.trim().toLowerCase().replace(/-/g, "_");
   if (norm === "all") return "all";
   const kind = normalizeHarnessKind(norm);
-  return kind === "remote" ? "all" : HARNESS_META[kind].target;
+  return kind === "remote" || kind === "cloud"
+    ? "all"
+    : HARNESS_META[kind].target;
 }
 
 export function getHarnessLabel(t: Messages, raw?: string | null): string {
@@ -215,6 +232,9 @@ export function resolvePeerHarnessKind(
 ): HarnessKind {
   const matched = peers.find((p) => p.id === peerId);
   if (matched) {
+    if (matched.endpoint.kind === "cloud_pull") {
+      return "cloud";
+    }
     if (
       matched.harness_kind === "remote" &&
       matched.endpoint.kind === "remote" &&

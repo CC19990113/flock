@@ -117,6 +117,12 @@ export interface Messages {
     copiedSessionToast: string;
     openFailedToast: string;
     scrollToBottom: string;
+    cloudOptInTitle: string;
+    cloudOptInWarning: string;
+    cloudOptInToggleAria: string;
+    cloudOptInBadge: string;
+    cloudOptInSavedToast: string;
+    cloudOptInFailedToast: string;
     workRecord: {
       toggle: string;
       liveLabel: string;
@@ -202,6 +208,21 @@ export interface Messages {
     remoteAuthRefKeepPlaceholder: string;
     remoteAuthRefHint: string;
     remoteAuthConfiguredValue: string;
+    cloudBadge: string;
+    cloudWarningTitle: string;
+    cloudWarningDesc: string;
+    cloudNodeIdLabel: string;
+    cloudNodeIdPlaceholder: string;
+    cloudTokenIdLabel: string;
+    cloudTokenIdPlaceholder: string;
+    cloudTokenIdHint: string;
+    cloudStatusTitle: string;
+    cloudStatusOnline: string;
+    cloudStatusOffline: string;
+    cloudBusyBadge: string;
+    cloudUnackedLabel: string;
+    cloudLastPollLabel: string;
+    cloudNeverPolled: string;
   };
   harnesses: {
     headerTitle: string;
@@ -815,6 +836,15 @@ export interface Messages {
     nodeIdLabel: string;
     tokensTitle: string;
     tokenLabelPlaceholder: string;
+    tokenRemoteNodeLabel: string;
+    tokenRemoteNodePlaceholder: string;
+    tokenScopePresetLabel: string;
+    tokenScopePresetFull: string;
+    tokenScopePresetFullDesc: string;
+    tokenScopePresetCloudPeer: string;
+    tokenScopePresetCloudPeerDesc: string;
+    tokenScopesLabel: string;
+    tokenRemoteNodeBadgePrefix: string;
     createTokenBtn: string;
     tokenCreatedTitle: string;
     tokenCreatedHint: string;
@@ -1101,6 +1131,13 @@ const EN_MESSAGES: Messages = {
     copiedSessionToast: "Copied session ID to clipboard",
     openFailedToast: "Failed to open target app",
     scrollToBottom: "Scroll to bottom",
+    cloudOptInTitle: "Cloud Opt-In (per room)",
+    cloudOptInWarning:
+      "Messages sent to opted-in cloud peers leave this machine and are uploaded to the cloud. Only this room is opted in.",
+    cloudOptInToggleAria: "Toggle cloud opt-in for {peer}",
+    cloudOptInBadge: "Cloud {count}",
+    cloudOptInSavedToast: "Updated cloud opt-in for this room.",
+    cloudOptInFailedToast: "Failed to update cloud opt-in: {error}",
     workRecord: {
       toggle: "Work log",
       liveLabel: "Working trace",
@@ -1211,6 +1248,23 @@ const EN_MESSAGES: Messages = {
     remoteAuthRefKeepPlaceholder: "Saved token configured (leave blank to keep)",
     remoteAuthRefHint: "Supports raw Bearer token, hub:<id>, env:VAR, or file:/path.",
     remoteAuthConfiguredValue: "Configured (redacted)",
+    cloudBadge: "Cloud Pull",
+    cloudWarningTitle: "Cloud Pull Peer — Content Leaves This Machine",
+    cloudWarningDesc:
+      "Messages sent to this peer are uploaded to the cloud. Delivery also requires explicit per-room opt-in; unless a room opts in, messages stay local.",
+    cloudNodeIdLabel: "Cloud Node ID",
+    cloudNodeIdPlaceholder: "Remote cloud node_id (optional)",
+    cloudTokenIdLabel: "Token ID (optional)",
+    cloudTokenIdPlaceholder: "Cloud inbox token_id (optional)",
+    cloudTokenIdHint:
+      "Identifies the cloud-side endpoint/token used for pull inbox polling. Stores communication identity only.",
+    cloudStatusTitle: "CloudPull Runtime Status",
+    cloudStatusOnline: "Online",
+    cloudStatusOffline: "Offline",
+    cloudBusyBadge: "Busy",
+    cloudUnackedLabel: "{count} unacked",
+    cloudLastPollLabel: "Last poll: {time}",
+    cloudNeverPolled: "Never polled",
   },
   harnesses: {
     headerTitle: "Harness Detection & Zero-Interference Installer",
@@ -1257,6 +1311,7 @@ const EN_MESSAGES: Messages = {
       qoder: "Qoder",
       kimi: "Kimi Code",
       remote: "Remote Peer",
+      cloud: "Cloud Peer",
     },
     shortLabels: {
       antigravity: "Antigravity",
@@ -1269,6 +1324,7 @@ const EN_MESSAGES: Messages = {
       qoder: "Qoder",
       kimi: "Kimi Code",
       remote: "Remote",
+      cloud: "Cloud",
     },
     dismiss: "Dismiss",
     phase2Badge: "Phase 2 Preview",
@@ -2006,6 +2062,16 @@ const EN_MESSAGES: Messages = {
     nodeIdLabel: "Node ID",
     tokensTitle: "Inbound Share Tokens (Manual Remote Add)",
     tokenLabelPlaceholder: "Token label (e.g. Windows Work PC)",
+    tokenRemoteNodeLabel: "Remote Node ID (optional)",
+    tokenRemoteNodePlaceholder: "Pin token to a remote node_id",
+    tokenScopePresetLabel: "Scope Preset",
+    tokenScopePresetFull: "Full Federation",
+    tokenScopePresetFullDesc: "Grants all federation endpoints (default)",
+    tokenScopePresetCloudPeer: "Cloud Peer Minimal",
+    tokenScopePresetCloudPeerDesc:
+      "Only info, peers, dispatch, rooms:read, cloud:inbox, cloud:reply",
+    tokenScopesLabel: "Scopes",
+    tokenRemoteNodeBadgePrefix: "node: {id}",
     createTokenBtn: "Generate Token",
     tokenCreatedTitle: "New Federation Token (shown once)",
     tokenCreatedHint: "Copy this token or the CLI command now — it will be masked afterwards.",
@@ -2415,6 +2481,13 @@ const ZH_MESSAGES: Messages = {
     copiedSessionToast: "已复制会话 ID 到剪贴板",
     openFailedToast: "打开原端失败",
     scrollToBottom: "回到底部",
+    cloudOptInTitle: "云端授权（按房间）",
+    cloudOptInWarning:
+      "发送给已授权云端节点的消息会离开本机并上传至云端。仅当前房间生效。",
+    cloudOptInToggleAria: "切换 {peer} 的云端授权",
+    cloudOptInBadge: "云端 {count}",
+    cloudOptInSavedToast: "已更新当前房间的云端授权。",
+    cloudOptInFailedToast: "更新云端授权失败：{error}",
     workRecord: {
       toggle: "工作记录",
       liveLabel: "执行轨迹",
@@ -2524,6 +2597,22 @@ const ZH_MESSAGES: Messages = {
     remoteAuthRefKeepPlaceholder: "已保存鉴权凭证（留空则保持不变）",
     remoteAuthRefHint: "支持明文 Bearer token、hub:<id>、env:VAR 或 file:/path。",
     remoteAuthConfiguredValue: "已配置（已脱敏）",
+    cloudBadge: "云端拉取",
+    cloudWarningTitle: "云端拉取节点 — 消息将离开本机",
+    cloudWarningDesc:
+      "发送到此节点的消息会上传至云端。投递还要求按房间显式授权；未授权的房间中的消息不会离开本机。",
+    cloudNodeIdLabel: "云端 Node ID",
+    cloudNodeIdPlaceholder: "远端云端 node_id（可选）",
+    cloudTokenIdLabel: "Token ID（可选）",
+    cloudTokenIdPlaceholder: "云端收件箱 token_id（可选）",
+    cloudTokenIdHint: "标识云端拉取收件箱轮询所用的端点/凭证，仅保存通信身份信息。",
+    cloudStatusTitle: "CloudPull 运行状态",
+    cloudStatusOnline: "在线",
+    cloudStatusOffline: "离线",
+    cloudBusyBadge: "忙碌",
+    cloudUnackedLabel: "{count} 条未确认",
+    cloudLastPollLabel: "最近轮询：{time}",
+    cloudNeverPolled: "尚未轮询",
   },
   harnesses: {
     headerTitle: "Harness 检测与零侵入安装器",
@@ -2570,6 +2659,7 @@ const ZH_MESSAGES: Messages = {
       qoder: "Qoder",
       kimi: "Kimi Code",
       remote: "远程节点",
+      cloud: "云端节点",
     },
     shortLabels: {
       antigravity: "Antigravity",
@@ -2582,6 +2672,7 @@ const ZH_MESSAGES: Messages = {
       qoder: "Qoder",
       kimi: "Kimi Code",
       remote: "远程",
+      cloud: "云端",
     },
     dismiss: "知道了",
     phase2Badge: "Phase 2 规划",
@@ -3314,6 +3405,16 @@ const ZH_MESSAGES: Messages = {
     nodeIdLabel: "Node ID",
     tokensTitle: "入站连接凭证（用于手动添加远端连接）",
     tokenLabelPlaceholder: "凭证备注名（如 Windows 台式机）",
+    tokenRemoteNodeLabel: "远端 Node ID（可选）",
+    tokenRemoteNodePlaceholder: "将凭证绑定到指定远端 node_id",
+    tokenScopePresetLabel: "权限范围预设",
+    tokenScopePresetFull: "完整联邦权限",
+    tokenScopePresetFullDesc: "授予全部联邦端点访问权限（默认）",
+    tokenScopePresetCloudPeer: "云端节点最小权限",
+    tokenScopePresetCloudPeerDesc:
+      "仅含 info、peers、dispatch、rooms:read、cloud:inbox、cloud:reply",
+    tokenScopesLabel: "权限范围",
+    tokenRemoteNodeBadgePrefix: "节点：{id}",
     createTokenBtn: "生成新凭证",
     tokenCreatedTitle: "新凭证已生成（仅完整展示一次）",
     tokenCreatedHint: "请立即复制凭证或一键添加命令，之后列表仅保留脱敏预览。",

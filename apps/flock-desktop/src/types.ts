@@ -8,7 +8,8 @@ export type HarnessKind =
   | "zcode"
   | "qoder"
   | "kimi"
-  | "remote";
+  | "remote"
+  | "cloud";
 
 export type PeerEndpoint =
   | { kind: "local" }
@@ -19,6 +20,11 @@ export type PeerEndpoint =
       remote_hub_id?: string | null;
       remote_peer_id?: string | null;
       remote_harness_kind?: HarnessKind | null;
+    }
+  | {
+      kind: "cloud_pull";
+      node_id?: string;
+      token_id?: string;
     };
 
 export type DispatchPreference = "app_first" | "app_only" | "cli_only";
@@ -63,6 +69,9 @@ export interface PeerStatusSummary extends PeerProfile {
   inbound_mode?: InboundMode;
   can_push_inbound?: boolean;
   supports_pull_inbox?: boolean;
+  busy?: boolean;
+  unacked_deliveries?: number;
+  last_poll_at?: number;
 }
 
 export type RunState = "idle" | "busy" | "waiting_approval" | "offline";
@@ -110,11 +119,13 @@ export interface Room {
   created_at: number;
   updated_at: number;
   goal_id?: string | null;
+  cloud_opt_in_peers?: string[];
 }
 
 export interface UpdateRoomRequest {
   title?: string;
   archived?: boolean;
+  cloud_opt_in_peers?: string[];
 }
 
 export interface SessionFilter {
@@ -1033,6 +1044,7 @@ export interface UpdateFederationConfigRequest {
 export interface CreateFederationTokenRequest {
   label: string;
   remote_node_id?: string;
+  scopes?: string[];
 }
 
 export interface CreateFederationTokenResponse {

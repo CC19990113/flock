@@ -5,6 +5,7 @@ import {
   ArchiveRestore,
   ArrowDown,
   Check,
+  Cloud,
   Copy,
   ExternalLink,
   Pencil,
@@ -157,6 +158,10 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [busyDeliveryId, setBusyDeliveryId] = useState<string | null>(null);
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
+  const [cloudOptInOverrides, setCloudOptInOverrides] = useState<
+    Record<string, string[]>
+  >({});
+  const [cloudOptInBusyPeer, setCloudOptInBusyPeer] = useState<string | null>(null);
 
   const timelineRef = useRef<HTMLDivElement | null>(null);
   const stickyBottomRef = useRef(true);
@@ -208,6 +213,48 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
     () => rooms.filter((r) => r.archived).length,
     [rooms]
   );
+
+  const cloudPullPeers = useMemo(
+    () =>
+      peers.filter(
+        (p) => p.endpoint.kind === "cloud_pull" || p.harness_kind === "cloud"
+      ),
+    [peers]
+  );
+
+  const currentCloudOptIn = useMemo(() => {
+    if (!currentRoom) return [];
+    return (
+      cloudOptInOverrides[currentRoom.id] ??
+      currentRoom.cloud_opt_in_peers ??
+      []
+    );
+  }, [currentRoom, cloudOptInOverrides]);
+
+  const showCloudOptInSection =
+    Boolean(selectedRoomId && currentRoom) &&
+    (cloudPullPeers.length > 0 || currentCloudOptIn.length > 0);
+
+  const orphanCloudOptInIds = useMemo(
+    () =>
+      currentCloudOptIn.filter(
+        (id) => !cloudPullPeers.some((p) => p.id === id)
+      ),
+    [currentCloudOptIn, cloudPullPeers]
+  );
+
+  useEffect(() => {
+    if (!currentRoom) return;
+    const server = currentRoom.cloud_opt_in_peers ?? [];
+    setCloudOptInOverrides((prev) => {
+      const pending = prev[currentRoom.id];
+      if (!pending) return prev;
+      if (JSON.stringify(pending) !== JSON.stringify(server)) return prev;
+      const next = { ...prev };
+      delete next[currentRoom.id];
+      return next;
+    });
+  }, [currentRoom]);
 
   const sortedRooms = useMemo(() => {
     const visible = showArchived ? rooms : rooms.filter((r) => !r.archived);
@@ -419,6 +466,31 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
     }
   };
 
+  const handleToggleCloudOptIn = async (peerId: string, enabled: boolean) => {
+    if (!currentRoom || roomActionBusy || cloudOptInBusyPeer) return;
+    const roomId = currentRoom.id;
+    const base =
+      cloudOptInOverrides[roomId] ?? currentRoom.cloud_opt_in_peers ?? [];
+    const next = enabled
+      ? Array.from(new Set([...base, peerId]))
+      : base.filter((id) => id !== peerId);
+    setCloudOptInOverrides((prev) => ({ ...prev, [roomId]: next }));
+    setCloudOptInBusyPeer(peerId);
+    try {
+      await onUpdateRoom(roomId, { cloud_opt_in_peers: next });
+      showToast(t.rooms.cloudOptInSavedToast);
+    } catch (err) {
+      setCloudOptInOverrides((prev) => ({ ...prev, [roomId]: base }));
+      showToast(
+        fmt(t.rooms.cloudOptInFailedToast, {
+          error: err instanceof Error ? err.message : String(err),
+        })
+      );
+    } finally {
+      setCloudOptInBusyPeer(null);
+    }
+  };
+
   const handleToggleArchive = async (targetRoom: Room | null = currentRoom) => {
     if (!targetRoom || roomActionBusy) return;
     const nextArchived = !targetRoom.archived;
@@ -551,6 +623,21 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
               >
                 <div className="list-row-top">
                   <span className="list-row-title">{room.title || room.id}</span>
+                  {(room.cloud_opt_in_peers?.length ?? 0) > 0 && (
+                    <span
+                      className="pill"
+                      style={{
+                        fontSize: 10,
+                        padding: "1px 6px",
+                        background: "rgba(245, 158, 11, 0.14)",
+                        color: "#d97706",
+                      }}
+                    >
+                      {fmt(t.rooms.cloudOptInBadge, {
+                        count: room.cloud_opt_in_peers?.length ?? 0,
+                      })}
+                    </span>
+                  )}
                   {room.archived && (
                     <span className="pill slate">{t.rooms.archivedBadge}</span>
                   )}
@@ -735,6 +822,126 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
             )}
           </div>
         </div>
+
+        {/* Per-Room CloudPull Opt-In Bar */}
+        {showCloudOptInSection && currentRoom && (
+          <div
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              gap: 6,
+              padding: "8px 18px",
+              background: "var(--amber-soft)",
+              borderBottom: "1px solid var(--border-subtle)",
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+              <Cloud size={13} />
+              <span style={{ fontWeight: 650, fontSize: "var(--text-sm)" }}>
+                {t.rooms.cloudOptInTitle}
+              </span>
+              <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                room_id: {currentRoom.id}
+              </span>
+            </div>
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 6,
+                fontSize: "var(--text-xs)",
+                color: "var(--text-secondary)",
+              }}
+            >
+              <AlertTriangle size={12} />
+              <span>{t.rooms.cloudOptInWarning}</span>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+              {cloudPullPeers.map((peer) => {
+                const checked = currentCloudOptIn.includes(peer.id);
+                const switchId = `room-cloud-optin-${currentRoom.id}-${peer.id}`;
+                return (
+                  <div
+                    key={peer.id}
+                    style={{ display: "flex", alignItems: "center", gap: 6 }}
+                  >
+                    <label
+                      htmlFor={switchId}
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 6,
+                        cursor: "pointer",
+                        fontSize: "var(--text-sm)",
+                      }}
+                    >
+                      <PeerAvatar
+                        peerId={peer.id}
+                        harnessKind="cloud"
+                        size={18}
+                      />
+                      <span style={{ fontWeight: 600 }}>
+                        {peer.display_name || peer.id}
+                      </span>
+                      <span className="mono" style={{ color: "var(--text-muted)" }}>
+                        @{peer.id}
+                      </span>
+                    </label>
+                    <UiSwitch
+                      id={switchId}
+                      checked={checked}
+                      disabled={
+                        roomActionBusy || cloudOptInBusyPeer === peer.id
+                      }
+                      onCheckedChange={(next) =>
+                        void handleToggleCloudOptIn(peer.id, next)
+                      }
+                      ariaLabel={fmt(t.rooms.cloudOptInToggleAria, {
+                        peer: peer.id,
+                      })}
+                    />
+                  </div>
+                );
+              })}
+              {orphanCloudOptInIds.map((peerId) => {
+                const switchId = `room-cloud-optin-${currentRoom.id}-${peerId}`;
+                return (
+                  <div
+                    key={peerId}
+                    style={{ display: "flex", alignItems: "center", gap: 6 }}
+                  >
+                    <label
+                      htmlFor={switchId}
+                      className="mono"
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 6,
+                        cursor: "pointer",
+                        fontSize: "var(--text-sm)",
+                      }}
+                    >
+                      <span style={{ fontWeight: 600 }}>@{peerId}</span>
+                    </label>
+                    <UiSwitch
+                      id={switchId}
+                      checked
+                      disabled={
+                        roomActionBusy || cloudOptInBusyPeer === peerId
+                      }
+                      onCheckedChange={(next) =>
+                        void handleToggleCloudOptIn(peerId, next)
+                      }
+                      ariaLabel={fmt(t.rooms.cloudOptInToggleAria, {
+                        peer: peerId,
+                      })}
+                    />
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         {/* Room Message Search Bar */}
         <form
