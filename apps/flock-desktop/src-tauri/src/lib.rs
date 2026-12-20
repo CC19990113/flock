@@ -3018,9 +3018,6 @@ pub fn run() {
                     }
                 });
 
-            #[cfg(target_os = "macos")]
-            let builder = builder.icon_templated(tray_icon);
-            #[cfg(not(target_os = "macos"))]
             let builder = builder.icon(tray_icon);
 
             let tray = builder.build(app)?;
