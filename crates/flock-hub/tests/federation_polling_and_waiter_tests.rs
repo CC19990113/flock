@@ -1903,3 +1903,249 @@ async fn federation_http_query_token_rejected_when_grace_disabled() {
     );
     assert!(bearer_ok.headers().get("x-flock-deprecation").is_none());
 }
+
+// ---------------------------------------------------------------------------------------------
+// Task 6/7: CloudPull room opt-in guard + durable queue isolation
+// ---------------------------------------------------------------------------------------------
+
+fn cloud_peer(id: &str, can_be_called: bool) -> PeerProfile {
+    PeerProfile {
+        id: id.to_string(),
+        display_name: id.to_string(),
+        aliases: Vec::new(),
+        harness_kind: HarnessKind::Cloud,
+        capabilities: Vec::new(),
+        description: String::new(),
+        endpoint: PeerEndpoint::CloudPull {
+            node_id: Some("cloud-node".into()),
+            token_id: Some("cloud-token".into()),
+        },
+        permissions: PeerPermissions {
+            can_be_called,
+            ..PeerPermissions::default()
+        },
+    }
+}
+
+fn cloud_send_req(room_id: Option<&str>, target: &str) -> SendMessageRequest {
+    SendMessageRequest {
+        from_peer: Some("human".into()),
+        from_session: None,
+        room_id: room_id.map(str::to_string),
+        room_title: Some("cloud room".into()),
+        targets: vec![TargetRoute {
+            peer_id: target.to_string(),
+            session_strategy: SessionStrategy::Auto,
+        }],
+        content: "cloud ping".into(),
+        reply_to: None,
+        attachments: None,
+    }
+}
+
+#[tokio::test]
+async fn cloud_pull_can_be_called_false_rejects_send_before_creating_room() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = HubState::new(FlockStore::open(dir.path()).unwrap());
+    state.store.upsert_peer(&cloud_peer("muse", false)).unwrap();
+
+    let err = flock_hub::queue::validate_and_enqueue(
+        &state,
+        cloud_send_req(Some("room-missing"), "muse"),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, flock_core::FlockError::PermissionDenied(_)),
+        "unexpected error: {err:?}"
+    );
+    assert!(state.store.list_rooms().unwrap().is_empty());
+    assert!(state.store.list_deliveries(None, 50).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn cloud_pull_room_without_opt_in_rejects_send_without_side_effects() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = HubState::new(FlockStore::open(dir.path()).unwrap());
+    state.store.upsert_peer(&cloud_peer("muse", true)).unwrap();
+
+    // New room: reject before ensure_room, so no orphan room is created.
+    let err = flock_hub::queue::validate_and_enqueue(&state, cloud_send_req(None, "muse"))
+        .await
+        .unwrap_err();
+    match &err {
+        flock_core::FlockError::PermissionDenied(msg) => {
+            assert!(msg.contains("has not opted in for cloud peer 'muse'"), "{msg}");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert!(state.store.list_rooms().unwrap().is_empty());
+    assert!(state.store.list_deliveries(None, 50).unwrap().is_empty());
+
+    // Existing room without opt-in: reject without inserting message or delivery.
+    let room = state.store.ensure_room(None, Some("existing")).unwrap();
+    let err = flock_hub::queue::validate_and_enqueue(
+        &state,
+        cloud_send_req(Some(&room.id), "muse"),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, flock_core::FlockError::PermissionDenied(_)),
+        "unexpected error: {err:?}"
+    );
+    assert!(state.store.list_room_messages(&room.id, 50).unwrap().is_empty());
+    assert!(state.store.list_deliveries(None, 50).unwrap().is_empty());
+    assert_eq!(state.store.list_rooms().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn patch_room_cloud_opt_in_enqueues_queued_cloud_delivery() {
+    let node = start_node("cloud-optin").await;
+    node.state.store.upsert_peer(&cloud_peer("muse", true)).unwrap();
+    let room = node.state.store.ensure_room(None, Some("r")).unwrap();
+
+    // Non-CloudPull peers are rejected by the admin PATCH route.
+    let bad = node
+        .http
+        .patch(format!("{}/api/v1/rooms/{}", node.base_url, room.id))
+        .bearer_auth(&node.admin_token)
+        .json(&json!({ "cloud_opt_in_peers": ["fed-target"] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status().as_u16(), 400);
+
+    let resp = node
+        .http
+        .patch(format!("{}/api/v1/rooms/{}", node.base_url, room.id))
+        .bearer_auth(&node.admin_token)
+        .json(&json!({ "cloud_opt_in_peers": [" muse "] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let patched: Value = resp.json().await.unwrap();
+    assert_eq!(patched["cloud_opt_in_peers"], json!(["muse"]));
+
+    let sent = flock_hub::queue::validate_and_enqueue(
+        &node.state,
+        cloud_send_req(Some(&room.id), "muse"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sent.deliveries.len(), 1);
+    let d = &sent.deliveries[0];
+    assert_eq!(d.status, DeliveryStatus::Queued);
+    assert_eq!(d.attempts, 0);
+    assert!(d.delivered_at.is_none());
+    assert!(d.lease_until.is_none());
+
+    // HubInbox wakeup-only: the pull-inbox queue must stay empty.
+    let pull = node.state.hub_inbox().wait_peer_inbox("muse", 1).await;
+    assert!(pull.timed_out && pull.messages.is_empty());
+}
+
+#[tokio::test]
+async fn queue_tick_never_advances_or_fails_cloud_pull_deliveries() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = HubState::new(FlockStore::open(dir.path()).unwrap());
+    state.store.upsert_peer(&cloud_peer("muse", true)).unwrap();
+    let room = state.store.ensure_room(None, Some("r")).unwrap();
+    state
+        .store
+        .set_room_cloud_opt_in_peers(&room.id, &["muse".to_string()])
+        .unwrap();
+
+    let resp = flock_hub::queue::validate_and_enqueue(
+        &state,
+        cloud_send_req(Some(&room.id), "muse"),
+    )
+    .await
+    .unwrap();
+    let delivery_id = resp.deliveries[0].id.clone();
+
+    // Active tick must leave CloudPull deliveries Queued (never WaitingIdle/Debouncing/Failed).
+    let _ = flock_hub::queue::run_queue_tick(&state).await.unwrap();
+    let d = state.store.get_delivery(&delivery_id).unwrap().unwrap();
+    assert_eq!(d.status, DeliveryStatus::Queued);
+    assert_eq!(d.attempts, 0);
+    assert!(d.last_error.is_none());
+    assert!(d.lease_until.is_none());
+
+    // Paused tick must also leave them Queued.
+    state.store.set_paused(true).unwrap();
+    let _ = flock_hub::queue::run_queue_tick(&state).await.unwrap();
+    let d = state.store.get_delivery(&delivery_id).unwrap().unwrap();
+    assert_eq!(d.status, DeliveryStatus::Queued);
+    assert_eq!(d.attempts, 0);
+    assert!(d.last_error.is_none());
+
+    state.store.set_paused(false).unwrap();
+    let _ = flock_hub::queue::run_queue_tick(&state).await.unwrap();
+    let d = state.store.get_delivery(&delivery_id).unwrap().unwrap();
+    assert_eq!(d.status, DeliveryStatus::Queued);
+}
+
+#[tokio::test]
+async fn upsert_cloud_pull_peer_sanitizes_endpoint_and_defaults_uncallable() {
+    let node = start_node("cloud-upsert").await;
+    let resp = node
+        .http
+        .put(format!("{}/api/v1/peers/cloudy", node.base_url))
+        .bearer_auth(&node.admin_token)
+        .json(&json!({
+            "id": "cloudy",
+            "display_name": "Cloudy",
+            "harness_kind": "cloud",
+            "endpoint": {
+                "kind": "cloud_pull",
+                "node_id": "  node-1  ",
+                "token_id": "  tok-1  "
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let stored = node.state.store.get_peer("cloudy").unwrap().unwrap();
+    assert!(!stored.permissions.can_be_called);
+    assert_eq!(
+        stored.endpoint,
+        PeerEndpoint::CloudPull {
+            node_id: Some("node-1".into()),
+            token_id: Some("tok-1".into()),
+        }
+    );
+
+    // Explicit can_be_called is preserved when provided.
+    let explicit = node
+        .http
+        .put(format!("{}/api/v1/peers/cloudy-explicit", node.base_url))
+        .bearer_auth(&node.admin_token)
+        .json(&json!({
+            "id": "cloudy-explicit",
+            "display_name": "Cloudy Explicit",
+            "harness_kind": "cloud",
+            "endpoint": { "kind": "cloud_pull", "node_id": " ", "token_id": "" },
+            "permissions": { "can_be_called": true }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(explicit.status().as_u16(), 200);
+    let stored = node
+        .state
+        .store
+        .get_peer("cloudy-explicit")
+        .unwrap()
+        .unwrap();
+    assert!(stored.permissions.can_be_called);
+    assert_eq!(
+        stored.endpoint,
+        PeerEndpoint::CloudPull {
+            node_id: None,
+            token_id: None,
+        }
+    );
+}

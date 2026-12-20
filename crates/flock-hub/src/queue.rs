@@ -144,10 +144,40 @@ async fn validate_and_enqueue_inner(
         None
     };
 
-    let existed = resolved_room_id
+    let existing_room_before = resolved_room_id
         .as_deref()
-        .and_then(|id| state.store.get_room(id).ok().flatten())
-        .is_some();
+        .and_then(|id| state.store.get_room(id).ok().flatten());
+    let existed = existing_room_before.is_some();
+
+    // Pre-enqueue guard: validate callability and CloudPull room opt-in BEFORE ensure_room(),
+    // so a rejected send can never create an orphan room or partial state.
+    for target in &req.targets {
+        if target.peer_id.trim().eq_ignore_ascii_case("human") {
+            continue;
+        }
+        let target_peer = state
+            .store
+            .resolve_peer(&target.peer_id)?
+            .ok_or_else(|| FlockError::NotFound(format!("unknown target peer '{}'", target.peer_id)))?;
+        if !target_peer.permissions.can_be_called {
+            return Err(FlockError::PermissionDenied(format!(
+                "target peer '{}' has can_be_called=false",
+                target_peer.id
+            )));
+        }
+        if matches!(target_peer.endpoint, PeerEndpoint::CloudPull { .. }) {
+            let room_label = resolved_room_id.as_deref().unwrap_or("<new>");
+            let opted_in = existing_room_before.as_ref().is_some_and(|room| {
+                room.cloud_opt_in_peers.iter().any(|p| p == &target_peer.id)
+            });
+            if !opted_in {
+                return Err(FlockError::PermissionDenied(format!(
+                    "room '{}' has not opted in for cloud peer '{}'",
+                    room_label, target_peer.id
+                )));
+            }
+        }
+    }
 
     let mut room = state
         .store
@@ -158,6 +188,24 @@ async fn validate_and_enqueue_inner(
             "room '{}' is archived; unarchive it before sending messages",
             room.id
         )));
+    }
+
+    // Re-verify CloudPull opt-in against the persisted room before mutating anything.
+    for target in &req.targets {
+        if target.peer_id.trim().eq_ignore_ascii_case("human") {
+            continue;
+        }
+        let Some(target_peer) = state.store.resolve_peer(&target.peer_id)? else {
+            continue;
+        };
+        if matches!(target_peer.endpoint, PeerEndpoint::CloudPull { .. })
+            && !room.cloud_opt_in_peers.iter().any(|p| p == &target_peer.id)
+        {
+            return Err(FlockError::PermissionDenied(format!(
+                "room '{}' has not opted in for cloud peer '{}'",
+                room.id, target_peer.id
+            )));
+        }
     }
 
     if existed {
@@ -416,34 +464,45 @@ async fn validate_and_enqueue_inner(
     let mut has_queued = false;
     for (target, peer_opt, resolved_session) in validated_targets {
         let is_human_target = peer_opt.is_none();
+        let is_cloud_pull_target = peer_opt
+            .as_ref()
+            .is_some_and(|tp| matches!(tp.endpoint, PeerEndpoint::CloudPull { .. }));
         let is_pull_inbox_target = if let Some(ref target_peer) = peer_opt {
-            let can_push = state.can_peer_push_inbound(target_peer).await;
-            let force_cli =
-                target_peer.permissions.dispatch_preference == DispatchPreference::CliOnly;
-            let waiting_pull = state.hub_inbox.has_peer_waiter(&target_peer.id)
-                && matches!(target.session_strategy, SessionStrategy::Auto);
-            (!can_push && !force_cli) || waiting_pull
+            if is_cloud_pull_target {
+                false
+            } else {
+                let can_push = state.can_peer_push_inbound(target_peer).await;
+                let force_cli =
+                    target_peer.permissions.dispatch_preference == DispatchPreference::CliOnly;
+                let waiting_pull = state.hub_inbox.has_peer_waiter(&target_peer.id)
+                    && matches!(target.session_strategy, SessionStrategy::Auto);
+                (!can_push && !force_cli) || waiting_pull
+            }
         } else {
             false
         };
         // A peer actively blocked in `flock_wait_inbox(room_id=...)` absorbs replies for this
         // room directly (any dispatch preference, incl. CliOnly TUI peers): no queue / CLI spawn.
         // Kept independent of `is_pull_inbox_target`, and NOT pushed into `peer_queues`; the
-        // waiter is woken by `notify_room` below.
-        let waiting_room_peer = peer_opt.as_ref().is_some_and(|tp| {
-            if matches!(tp.endpoint, PeerEndpoint::Remote { .. }) {
-                return false;
-            }
-            match &target.session_strategy {
-                SessionStrategy::New { .. } => false,
-                SessionStrategy::Existing { session_id } => state
-                    .hub_inbox
-                    .has_room_peer_waiter(&room.id, &tp.id, Some(session_id)),
-                SessionStrategy::Auto => {
-                    state.hub_inbox.has_room_peer_waiter(&room.id, &tp.id, None)
+        // waiter is woken by `notify_room` below. CloudPull peers are strictly pull-based.
+        let waiting_room_peer = if is_cloud_pull_target {
+            false
+        } else {
+            peer_opt.as_ref().is_some_and(|tp| {
+                if matches!(tp.endpoint, PeerEndpoint::Remote { .. }) {
+                    return false;
                 }
-            }
-        });
+                match &target.session_strategy {
+                    SessionStrategy::New { .. } => false,
+                    SessionStrategy::Existing { session_id } => state
+                        .hub_inbox
+                        .has_room_peer_waiter(&room.id, &tp.id, Some(session_id)),
+                    SessionStrategy::Auto => {
+                        state.hub_inbox.has_room_peer_waiter(&room.id, &tp.id, None)
+                    }
+                }
+            })
+        };
         let immediate_delivered = is_human_target || is_pull_inbox_target || waiting_room_peer;
         let delivery = DeliveryRecord {
             id: format!("del-{}", Uuid::new_v4()),
@@ -474,7 +533,13 @@ async fn validate_and_enqueue_inner(
         };
         state.store.insert_delivery(&delivery)?;
         state.broadcast_ui(WsUiEvent::DeliveryUpdated(delivery.clone()));
-        if is_pull_inbox_target {
+        if is_cloud_pull_target {
+            // Wakeup only: durable CloudPull deliveries stay Queued until claimed via inbox poll.
+            state
+                .hub_inbox
+                .notify_cloud_peer(&delivery.target_peer)
+                .await;
+        } else if is_pull_inbox_target {
             state
                 .hub_inbox
                 .push_peer_messages(&delivery.target_peer, vec![message.clone()])
@@ -495,6 +560,15 @@ async fn validate_and_enqueue_inner(
         room_id: room.id,
         deliveries,
     })
+}
+
+fn delivery_targets_cloud_pull(state: &HubState, d: &DeliveryRecord) -> bool {
+    state
+        .store
+        .get_peer(&d.target_peer)
+        .ok()
+        .flatten()
+        .is_some_and(|p| matches!(p.endpoint, PeerEndpoint::CloudPull { .. }))
 }
 
 fn is_new_session_key(session_key: &str) -> bool {
@@ -870,6 +944,12 @@ pub fn spawn_queue_worker(state: Arc<HubState>) {
 /// batch should be re-evaluated for dispatch.
 pub async fn run_queue_tick(state: &Arc<HubState>) -> Result<Option<Instant>> {
     let paused = state.store.is_paused()?;
+    let reclaimed = state.store.reclaim_expired_cloud_leases(now_unix_ms())?;
+    for d in reclaimed {
+        state.broadcast_ui(WsUiEvent::DeliveryUpdated(d.clone()));
+        state.hub_inbox.notify_cloud_peer(&d.target_peer).await;
+        state.broadcast_peer_update(&d.target_peer).await;
+    }
     let pending = state.store.list_pending_deliveries()?;
     if pending.is_empty() {
         return Ok(None);
@@ -877,6 +957,9 @@ pub async fn run_queue_tick(state: &Arc<HubState>) -> Result<Option<Instant>> {
 
     if paused {
         for d in pending {
+            if delivery_targets_cloud_pull(state, &d) {
+                continue;
+            }
             if d.status == DeliveryStatus::Debouncing || d.status == DeliveryStatus::Queued {
                 if let Some(updated) = state.store.update_delivery(
                     &d.id,
@@ -903,6 +986,10 @@ pub async fn run_queue_tick(state: &Arc<HubState>) -> Result<Option<Instant>> {
     // Group by (target_peer, session_key)
     let mut groups: BTreeMap<(String, String), Vec<DeliveryRecord>> = BTreeMap::new();
     for mut d in pending {
+        // CloudPull deliveries are owned by the pull inbox (/federation/inbox), never push tick.
+        if delivery_targets_cloud_pull(state, &d) {
+            continue;
+        }
         if let Some(retry_at) = d.next_retry_at {
             if retry_at > now_ms {
                 earliest_deadline_ms =
@@ -1087,6 +1174,9 @@ async fn refresh_runtime_adapter_states(state: &Arc<HubState>, pending: &[Delive
         let Ok(Some(peer)) = state.store.get_peer(&peer_id) else {
             continue;
         };
+        if matches!(peer.endpoint, PeerEndpoint::CloudPull { .. }) {
+            continue;
+        }
         let Some(adapter) = state.runtime_adapter(peer.harness_kind) else {
             continue;
         };

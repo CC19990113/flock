@@ -1,7 +1,7 @@
 use crate::state::HubState;
 use flock_core::{
-    now_unix_ms, ChatMessage, DeliveryStatus, FlockError, GoalDetail, GoalTaskStatus, Result,
-    RunState, WsUiEvent,
+    now_unix_ms, ChatMessage, DeliveryStatus, FlockError, GoalDetail, GoalTaskStatus,
+    PeerEndpoint, Result, RunState, WsUiEvent,
 };
 use flock_store::FlockStore;
 use serde_json::{json, Value};
@@ -76,6 +76,7 @@ pub struct HubInbox {
     room_notifiers: Mutex<HashMap<String, Arc<Notify>>>,
     peer_queues: Mutex<HashMap<String, VecDeque<ChatMessage>>>,
     peer_notifiers: Mutex<HashMap<String, Arc<Notify>>>,
+    cloud_peer_notifiers: Mutex<HashMap<String, Arc<Notify>>>,
     active_room_waiters: Arc<std::sync::Mutex<HashMap<String, usize>>>,
     active_peer_waiters: Arc<std::sync::Mutex<HashMap<String, usize>>>,
     active_room_peer_waiters: Arc<std::sync::Mutex<HashMap<RoomPeerWaiterKey, usize>>>,
@@ -98,6 +99,20 @@ impl HubInbox {
         map.entry(peer_id.to_string())
             .or_insert_with(|| Arc::new(Notify::new()))
             .clone()
+    }
+
+    pub async fn cloud_peer_notify(&self, peer_id: &str) -> Arc<Notify> {
+        let mut map = self.cloud_peer_notifiers.lock().await;
+        map.entry(peer_id.to_string())
+            .or_insert_with(|| Arc::new(Notify::new()))
+            .clone()
+    }
+
+    /// Wakes waiters for durable CloudPull deliveries targeted at `peer_id`.
+    /// Strictly a Notify wakeup: never enqueues into or touches `peer_queues`.
+    pub async fn notify_cloud_peer(&self, peer_id: &str) {
+        let notify = self.cloud_peer_notify(peer_id).await;
+        notify.notify_waiters();
     }
 
     fn register_room_waiter(&self, room_id: &str) -> WaiterGuard {
@@ -495,6 +510,15 @@ pub async fn ack_consumed_room_deliveries(
 ) {
     let trimmed_peer = peer_id.trim();
     if trimmed_peer.is_empty() || message_ids.is_empty() {
+        return;
+    }
+    if state
+        .store
+        .resolve_peer(trimmed_peer)
+        .ok()
+        .flatten()
+        .is_some_and(|p| matches!(p.endpoint, PeerEndpoint::CloudPull { .. }))
+    {
         return;
     }
     let session_opt = session_id.map(str::trim).filter(|s| !s.is_empty());
