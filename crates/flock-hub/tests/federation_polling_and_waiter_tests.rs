@@ -3381,3 +3381,103 @@ async fn cloud_reply_rejects_spoofed_from_peer_and_non_federation_auth_with_403(
         .unwrap();
     assert_eq!(admin_resp.status().as_u16(), 403);
 }
+
+#[tokio::test]
+async fn cloud_peer_ttl_is_5m_and_other_federation_endpoints_mark_online() {
+    assert_eq!(
+        flock_hub::federation::FederationManager::cloud_peer_online_ttl_ms(),
+        300_000
+    );
+
+    let node = start_node("cloud-heartbeat-routes").await;
+    let (_tok_id, muse_tok) =
+        mint_bound_token_with_scopes(&node, "muse", Some("muse-hb"), CLOUD_PEER_MINIMAL_SCOPES)
+            .await;
+    let peer = cloud_pull_peer("muse", Some("muse-hb"), None);
+    node.state.store.upsert_peer(&peer).unwrap();
+
+    // Before any authenticated call, CloudPull peer is offline.
+    assert!(!node.state.is_peer_online(&peer).await);
+
+    // Calling GET /api/v1/federation/info marks the bound CloudPull peer online.
+    let info_resp = node
+        .http
+        .get(format!("{}/api/v1/federation/info", node.base_url))
+        .bearer_auth(&muse_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(info_resp.status().as_u16(), 200);
+    assert!(node.state.is_peer_online(&peer).await);
+
+    // Fresh node: POST /api/v1/federation/reply also marks the CloudPull peer online.
+    let node2 = start_node("cloud-heartbeat-reply").await;
+    let (_tok_id2, muse_tok2) =
+        mint_bound_token_with_scopes(&node2, "muse", Some("muse-hb2"), CLOUD_PEER_MINIMAL_SCOPES)
+            .await;
+    let peer2 = cloud_pull_peer("muse", Some("muse-hb2"), None);
+    node2.state.store.upsert_peer(&peer2).unwrap();
+    let room = node2
+        .state
+        .store
+        .ensure_room(Some("room-cloud-hb"), Some("HB"))
+        .unwrap();
+    node2
+        .state
+        .store
+        .set_room_cloud_opt_in_peers(&room.id, &["muse".to_string()])
+        .unwrap();
+    node2
+        .state
+        .store
+        .insert_message(&ChatMessage {
+            id: "msg-hb-in".to_string(),
+            room_id: room.id.clone(),
+            from_peer: "human".to_string(),
+            from_session: None,
+            content: "hi".to_string(),
+            reply_to: None,
+            hop_count: 0,
+            attachments: Vec::new(),
+            created_at: now_unix_ms() - 10,
+        })
+        .unwrap();
+    node2
+        .state
+        .store
+        .insert_delivery(&flock_core::DeliveryRecord {
+            id: "del-hb-in".to_string(),
+            message_id: "msg-hb-in".to_string(),
+            room_id: room.id.clone(),
+            from_peer: "human".to_string(),
+            target_peer: "muse".to_string(),
+            target_session: None,
+            session_strategy: SessionStrategy::Auto,
+            status: DeliveryStatus::Queued,
+            attempts: 0,
+            last_error: None,
+            debounce_until: None,
+            next_retry_at: None,
+            lease_until: None,
+            created_at: now_unix_ms() - 10,
+            updated_at: now_unix_ms() - 10,
+            delivered_at: None,
+        })
+        .unwrap();
+    assert!(!node2.state.is_peer_online(&peer2).await);
+
+    let reply_resp = node2
+        .http
+        .post(format!("{}/api/v1/federation/reply", node2.base_url))
+        .bearer_auth(&muse_tok2)
+        .json(&json!({
+            "room_id": room.id,
+            "content": "pong",
+            "reply_to": "msg-hb-in",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply_resp.status().as_u16(), 200);
+    assert!(node2.state.is_peer_online(&peer2).await);
+}

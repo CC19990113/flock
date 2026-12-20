@@ -731,7 +731,7 @@ impl FederationManager {
             .ok()
             .and_then(|v| v.trim().parse::<i64>().ok())
             .filter(|v| *v > 0)
-            .unwrap_or(90_000)
+            .unwrap_or(300_000)
     }
 
     pub async fn record_cloud_poll(&self, peer_id: &str) -> (i64, bool) {
@@ -6980,15 +6980,61 @@ fn federation_caller_ctx(
     }
 }
 
+async fn touch_cloud_peer_activity(state: &Arc<HubState>, peer_id: &str) {
+    let (_, transitioned_online) = state.federation.record_cloud_poll(peer_id).await;
+    if transitioned_online {
+        state.broadcast_peer_update(peer_id).await;
+    }
+}
+
+async fn touch_matching_cloud_peer_for_identity(
+    state: &Arc<HubState>,
+    identity: &crate::auth::FederationCallerIdentity,
+) {
+    let Ok(peers) = state.store.list_peers() else {
+        return;
+    };
+    let caller_node = identity
+        .remote_node_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    for peer in peers {
+        let PeerEndpoint::CloudPull { node_id, token_id } = &peer.endpoint else {
+            continue;
+        };
+        let bound_node = node_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let bound_token = token_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let matches = if let Some(nid) = bound_node {
+            caller_node == Some(nid)
+        } else if let Some(tid) = bound_token {
+            identity.token_id == tid
+        } else {
+            false
+        };
+        if matches {
+            touch_cloud_peer_activity(state, &peer.id).await;
+        }
+    }
+}
+
 pub async fn federation_info_route(
     State(state): State<Arc<HubState>>,
+    fed_id: Option<Extension<crate::auth::FederationCallerIdentity>>,
 ) -> ApiResult<FederationNodeInfo> {
+    if let Some(Extension(identity)) = fed_id {
+        touch_matching_cloud_peer_for_identity(&state, &identity).await;
+    }
     Ok(Json(state.federation.build_node_info(&state).await))
 }
 
 pub async fn federation_peers_route(
     State(state): State<Arc<HubState>>,
+    fed_id: Option<Extension<crate::auth::FederationCallerIdentity>>,
 ) -> ApiResult<Value> {
+    if let Some(Extension(identity)) = fed_id {
+        touch_matching_cloud_peer_for_identity(&state, &identity).await;
+    }
     let peers = build_local_peer_descriptors(&state).await;
     Ok(Json(json!({ "peers": peers })))
 }
@@ -7132,6 +7178,7 @@ pub async fn federation_room_messages_route(
     let Some(Extension(identity)) = fed_id else {
         return Err(denied().into());
     };
+    touch_matching_cloud_peer_for_identity(&state, &identity).await;
     let caller = FederationCallerContext {
         token_id: Some(identity.token_id.as_str()),
         verified_node_id: identity.remote_node_id.as_deref(),
@@ -7293,6 +7340,7 @@ pub async fn federation_cloud_reply_route(
 
     let sender_peer =
         resolve_cloud_sender_for_reply(&state, &identity, req.from_peer.as_deref())?;
+    touch_cloud_peer_activity(&state, &sender_peer.id).await;
 
     let room_id = req.room_id.trim();
     if room_id.is_empty() {
@@ -7636,7 +7684,7 @@ pub async fn federation_cloud_inbox_ack_route(
     let identity = require_cloud_federation_caller(&state, auth_role, fed_id).await?;
     let peer = authorize_cloud_peer_caller(&state, &identity, &req.target_peer).await?;
 
-    let _ = state.federation.record_cloud_poll(&peer.id).await;
+    touch_cloud_peer_activity(&state, &peer.id).await;
 
     let mut all_ids = req.delivery_ids;
     if let Some(single) = req.delivery_id {
