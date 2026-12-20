@@ -43,6 +43,7 @@ import {
 import { usePreferences } from "./PreferencesContext";
 import { fmt, type Messages } from "./i18n";
 import { getHarnessLabel, getHarnessMeta } from "./harnesses";
+import flockLogoUrl from "./assets/flock-logo.png";
 import { HarnessesView } from "./components/HarnessesView";
 import { FederationView } from "./components/FederationView";
 import { GoalsView } from "./components/GoalsView";
@@ -1766,11 +1767,13 @@ export const App: React.FC = () => {
               aria-hidden="true"
               data-tauri-drag-region={tauriEnv ? "" : undefined}
             >
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.3" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M3 10l5-4 5 4" />
-                <path d="M3 16l4-3 4 3" />
-                <path d="M11 19l4-3 5 3" />
-              </svg>
+              <img
+                src={flockLogoUrl}
+                alt=""
+                className="brand-mark-img"
+                draggable={false}
+                data-tauri-drag-region={tauriEnv ? "" : undefined}
+              />
             </div>
             {!sidebarCollapsed && (
               <div
