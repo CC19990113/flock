@@ -136,6 +136,8 @@ pub enum HarnessKind {
     Kimi,
     #[serde(alias = "Remote")]
     Remote,
+    #[serde(rename = "cloud", alias = "cloud_pull", alias = "Cloud", alias = "CloudPull")]
+    Cloud,
 }
 
 impl HarnessKind {
@@ -171,6 +173,7 @@ impl fmt::Display for HarnessKind {
             Self::Qoder => "qoder",
             Self::Kimi => "kimi",
             Self::Remote => "remote",
+            Self::Cloud => "cloud",
         };
         f.write_str(s)
     }
@@ -191,6 +194,14 @@ pub enum PeerEndpoint {
         remote_peer_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         remote_harness_kind: Option<HarnessKind>,
+    },
+    /// External cloud peer polled via `GET /api/v1/federation/inbox` (`inbound_mode = pull_inbox`).
+    /// Zero-Interference: stores communication identity only (never model/provider/key/proxy/preset).
+    CloudPull {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        node_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token_id: Option<String>,
     },
 }
 
@@ -759,6 +770,8 @@ pub struct Room {
     pub updated_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cloud_opt_in_peers: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -808,6 +821,8 @@ pub struct DeliveryRecord {
     pub updated_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivered_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_until: Option<i64>,
 }
 
 // --- Shared Harness / Installer Types ---

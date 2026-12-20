@@ -31,6 +31,12 @@ pub struct PeerStatusSummary {
     pub can_push_inbound: bool,
     #[serde(default = "default_true_bool")]
     pub supports_pull_inbox: bool,
+    #[serde(default)]
+    pub busy: bool,
+    #[serde(default)]
+    pub unacked_deliveries: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_poll_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -279,6 +285,8 @@ pub struct UpdateRoomRequest {
     pub title: Option<String>,
     #[serde(default)]
     pub archived: Option<bool>,
+    #[serde(default)]
+    pub cloud_opt_in_peers: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
