@@ -1609,6 +1609,7 @@ async fn work_record_enforces_room_ownership_on_http_and_rpc() {
     let ctx_b = FederationCallerContext {
         token_id: None,
         verified_node_id: Some("node-b"),
+        scopes: None,
     };
     let err_b = flock_hub::federation::handle_federation_rpc(
         &node.state,
@@ -1624,6 +1625,7 @@ async fn work_record_enforces_room_ownership_on_http_and_rpc() {
     let ctx_a = FederationCallerContext {
         token_id: None,
         verified_node_id: Some("node-a"),
+        scopes: None,
     };
     let ok_a = flock_hub::federation::handle_federation_rpc(
         &node.state,
@@ -1635,4 +1637,108 @@ async fn work_record_enforces_room_ownership_on_http_and_rpc() {
     .await
     .unwrap();
     assert_eq!(ok_a["session_id"].as_str(), Some("sess-owned-a"));
+}
+
+#[tokio::test]
+async fn verified_node_id_blocks_hello_and_dispatch_spoofing_and_survives_rotation() {
+    let node = start_node("verified-node-binding").await;
+    let (tok_muse_1, secret_muse_1) = mint_token(&node, "muse", Some("muse")).await;
+    let (_tok_victim, secret_victim) = mint_token(&node, "victim", Some("node-victim")).await;
+
+    // 1. Victim connects WS; Muse connects WS claiming Hello.node_id="node-victim" -> must NOT hijack victim!
+    let ws_url = format!(
+        "ws://127.0.0.1:{}/ws/federation",
+        node.addr.port()
+    );
+    let mut req_v = ws_url.clone().into_client_request().unwrap();
+    req_v.headers_mut().insert(
+        "Authorization",
+        format!("Bearer {secret_victim}").parse().unwrap(),
+    );
+    let (mut ws_v, _) = connect_async(req_v).await.unwrap();
+
+    let mut req_m = ws_url.into_client_request().unwrap();
+    req_m.headers_mut().insert(
+        "Authorization",
+        format!("Bearer {secret_muse_1}").parse().unwrap(),
+    );
+    let (mut ws_m, _) = connect_async(req_m).await.unwrap();
+
+    let hello_spoof = serde_json::to_string(&FederationFrame::Hello {
+        node_id: "node-victim".to_string(),
+        display_name: "Spoofer".to_string(),
+        os: "linux".to_string(),
+        version: "0.3.1".to_string(),
+        callback_url: None,
+        local_peers: Vec::new(),
+    })
+    .unwrap();
+    ws_m.send(WsMsg::Text(hello_spoof.into())).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Victim's inbound connection is still intact and Muse's connection is keyed under "muse".
+    assert!(
+        node.state
+            .federation
+            .get_active_conn_for_node("node-victim", &node.state)
+            .await
+            .is_some_and(|c| c.verified_node_id.as_deref() == Some("node-victim"))
+    );
+    assert!(
+        node.state
+            .federation
+            .get_active_conn_for_node("muse", &node.state)
+            .await
+            .is_some_and(|c| c.verified_node_id.as_deref() == Some("muse"))
+    );
+
+    // 2. Spoofed origin_node_id in HTTP dispatch is overridden by server-injected verified_node_id="muse".
+    let d_resp = node
+        .http
+        .post(format!("{}/api/v1/federation/dispatch", node.base_url))
+        .bearer_auth(&secret_muse_1)
+        .json(&json!({
+            "origin_node_id": "node-victim",
+            "origin_room_id": "muse-ext-spoof-test",
+            "origin_peer_id": "muse",
+            "target_peer_id": "fed-target",
+            "session_strategy": "auto",
+            "content": "hello from muse"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(d_resp.status().as_u16(), 200);
+    let d_json: Value = d_resp.json().await.unwrap();
+    let local_room = d_json["remote_room_id"].as_str().unwrap().to_string();
+
+    let links = node.state.store.find_room_links_by_local(&local_room).unwrap();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].remote_hub_id, "muse");
+    assert_eq!(links[0].verified_node_id.as_deref(), Some("muse"));
+    let msgs = node.state.store.list_room_messages(&local_room, 10).unwrap();
+    assert_eq!(msgs[0].from_peer, "remote:muse:muse");
+
+    // 3. Rotate muse token: mint new token bound to remote_node_id="muse", revoke old token -> room still polls.
+    let (_tok_muse_2, secret_muse_2) = mint_token(&node, "muse-v2", Some("muse")).await;
+    assert!(node
+        .state
+        .federation
+        .revoke_inbound_token(&tok_muse_1)
+        .await
+        .unwrap());
+    let poll_ok = node
+        .http
+        .get(format!(
+            "{}/api/v1/federation/rooms/{local_room}/messages",
+            node.base_url
+        ))
+        .bearer_auth(&secret_muse_2)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(poll_ok.status().as_u16(), 200);
+
+    let _ = ws_v.close(None).await;
+    let _ = ws_m.close(None).await;
 }

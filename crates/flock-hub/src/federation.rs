@@ -4313,12 +4313,7 @@ async fn handle_inbound_dispatch(
     caller: FederationCallerContext<'_>,
     req: FederationDispatchRequest,
 ) -> Result<Value> {
-    let origin_node_id = caller
-        .verified_node_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(req.origin_node_id.trim())
-        .to_string();
+    let origin_node_id = resolve_inbound_origin_node_id(caller, &req.origin_node_id, "dispatch");
 
     let target_peer = state
         .store
@@ -4424,17 +4419,38 @@ async fn handle_inbound_dispatch(
     }))
 }
 
+fn resolve_inbound_origin_node_id(
+    caller: FederationCallerContext<'_>,
+    claimed_origin: &str,
+    context: &str,
+) -> String {
+    if let Some(verified) = caller
+        .verified_node_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let claimed = claimed_origin.trim();
+        if !claimed.is_empty() && claimed != verified {
+            tracing::warn!(
+                context = %context,
+                claimed_origin_node_id = %claimed,
+                verified_node_id = %verified,
+                "ignoring self-reported origin_node_id; using credential-verified node_id"
+            );
+        }
+        verified.to_string()
+    } else {
+        claimed_origin.trim().to_string()
+    }
+}
+
 async fn handle_inbound_goal_dispatch(
     state: &Arc<HubState>,
     caller: FederationCallerContext<'_>,
     req: FederationGoalDispatchRequest,
 ) -> Result<Value> {
-    let origin_node_id = caller
-        .verified_node_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(req.origin_node_id.trim())
-        .to_string();
+    let origin_node_id =
+        resolve_inbound_origin_node_id(caller, &req.origin_node_id, "goal_dispatch");
 
     let cfg = state.federation.config_snapshot().await;
     if req
@@ -5852,7 +5868,25 @@ pub(crate) async fn process_federation_frame(
             callback_url: _,
             local_peers,
         } => {
-            *conn.remote_node_id.write().await = Some(node_id.clone());
+            let effective_node_id = if is_inbound_socket
+                && let Some(verified) = conn
+                    .verified_node_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                if node_id.trim() != verified {
+                    tracing::warn!(
+                        claimed_hello_node_id = %node_id,
+                        verified_node_id = %verified,
+                        "ignoring self-reported Hello.node_id on inbound federation socket; enforcing credential-verified node_id"
+                    );
+                }
+                verified.to_string()
+            } else {
+                node_id.clone()
+            };
+            *conn.remote_node_id.write().await = Some(effective_node_id.clone());
             let mut resolved_hub = outbound_hub_id
                 .and_then(|hid| state.store.get_remote_hub(hid).ok().flatten());
             if is_inbound_socket {
@@ -5861,7 +5895,7 @@ pub(crate) async fn process_federation_frame(
                     .inbound_conns
                     .write()
                     .await
-                    .insert(node_id.clone(), Arc::clone(conn));
+                    .insert(effective_node_id.clone(), Arc::clone(conn));
                 if let Some(prev) = old
                     && prev.conn_id != conn.conn_id
                 {
@@ -5871,7 +5905,7 @@ pub(crate) async fn process_federation_frame(
                 if resolved_hub.is_none() {
                     resolved_hub = state
                         .store
-                        .get_remote_hub_by_node_id(&node_id)
+                        .get_remote_hub_by_node_id(&effective_node_id)
                         .ok()
                         .flatten();
                 }
@@ -5889,17 +5923,17 @@ pub(crate) async fn process_federation_frame(
                     if tk.is_some() {
                         entry.transport_kind = tk;
                     }
-                    entry.remote_node_id = Some(node_id.clone());
+                    entry.remote_node_id = Some(effective_node_id.clone());
                     entry.os = Some(os.clone());
                     entry.remote_peers = local_peers.clone();
                     entry.last_seen_at = Some(now_unix_ms());
                     entry.last_error = None;
                 }
-                hub.remote_node_id = Some(node_id.clone());
+                hub.remote_node_id = Some(effective_node_id.clone());
                 hub.os = Some(os.clone());
                 let _ = state.store.update_remote_hub_status(
                     &hid,
-                    Some(&node_id),
+                    Some(&effective_node_id),
                     Some(&os),
                     Some(now_unix_ms()),
                     None,
