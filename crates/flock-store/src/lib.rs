@@ -1834,6 +1834,21 @@ impl FlockStore {
         Ok(count.max(0) as usize)
     }
 
+    pub fn set_delivery_lease_until(
+        &self,
+        delivery_id: &str,
+        lease_until: Option<i64>,
+    ) -> Result<bool> {
+        let conn = self.lock_conn()?;
+        let affected = conn
+            .execute(
+                "UPDATE deliveries SET lease_until = ?2 WHERE id = ?1",
+                params![delivery_id, lease_until],
+            )
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(affected > 0)
+    }
+
     /// Reclaims `Dispatched` deliveries whose `lease_until` has expired (`<= now_ms`),
     /// rolling them back to `Queued` with `lease_until = NULL`.
     pub fn reclaim_expired_cloud_leases(&self, now_ms: i64) -> Result<Vec<DeliveryRecord>> {
