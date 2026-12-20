@@ -4999,6 +4999,7 @@ fn spawn_inbound_goal_worker(
             updated_at: now,
             delivered_at: None,
             next_retry_at: None,
+            lease_until: None,
         };
 
         let dispatch_res: Result<(Option<String>, String)> =

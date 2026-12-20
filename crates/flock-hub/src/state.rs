@@ -70,7 +70,7 @@ pub fn sessiongraph_source_for_harness(kind: HarnessKind) -> Option<&'static str
         HarnessKind::ZCode => Some("zcode"),
         HarnessKind::Qoder => Some("qoder"),
         HarnessKind::Kimi => Some("kimi"),
-        HarnessKind::Remote => None,
+        HarnessKind::Remote | HarnessKind::Cloud => None,
     }
 }
 
@@ -1357,6 +1357,9 @@ impl HubState {
                 inbound_mode,
                 can_push_inbound,
                 supports_pull_inbox,
+                busy: false,
+                unacked_deliveries: 0,
+                last_poll_at: None,
             });
         }
         Ok(out)
@@ -1392,6 +1395,9 @@ impl HubState {
                 inbound_mode,
                 can_push_inbound,
                 supports_pull_inbox,
+                busy: false,
+                unacked_deliveries: 0,
+                last_poll_at: None,
             }));
             if !is_remote {
                 self.federation.notify_local_peers_changed();

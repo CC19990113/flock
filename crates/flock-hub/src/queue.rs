@@ -470,6 +470,7 @@ async fn validate_and_enqueue_inner(
             } else {
                 None
             },
+            lease_until: None,
         };
         state.store.insert_delivery(&delivery)?;
         state.broadcast_ui(WsUiEvent::DeliveryUpdated(delivery.clone()));
@@ -1176,7 +1177,7 @@ async fn dispatch_batch(
                 )
                 .await
         }
-        PeerEndpoint::Local => {
+        PeerEndpoint::Local | PeerEndpoint::CloudPull { .. } => {
             let prompt_text = format_batched_prompt(&messages);
             if let Some(adapter) = state.runtime_adapter(peer.harness_kind) {
                 dispatch_runtime_adapter(
@@ -1944,6 +1945,7 @@ mod tests {
             created_at: 1_001,
             updated_at: 1_002,
             delivered_at: Some(1_002),
+            lease_until: None,
         }).unwrap();
 
         let state = Arc::new(HubState::new(store));
@@ -2014,6 +2016,7 @@ mod tests {
             created_at: 1_001,
             updated_at: 1_002,
             delivered_at: Some(1_002),
+            lease_until: None,
         }).unwrap();
         // Legacy poisoned row already in DB (e.g. before sanitization)
         store.insert_message(&ChatMessage {
@@ -2044,6 +2047,7 @@ mod tests {
             created_at: 2_001,
             updated_at: 2_002,
             delivered_at: None,
+            lease_until: None,
         }).unwrap();
 
         let state = Arc::new(HubState::new(store));
@@ -2097,6 +2101,7 @@ mod tests {
             created_at: 1_001,
             updated_at: 1_001,
             delivered_at: None,
+            lease_until: None,
         }).unwrap();
 
         let state = Arc::new(HubState::new(store));

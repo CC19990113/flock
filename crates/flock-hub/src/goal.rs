@@ -493,6 +493,7 @@ pub async fn validate_and_create_goal(
         created_at: now,
         updated_at: now,
         goal_id: Some(goal_id.clone()),
+        cloud_opt_in_peers: Vec::new(),
     };
 
     let goal = Goal {
@@ -554,7 +555,7 @@ pub async fn validate_and_create_goal(
                 };
                 (raw_task_ws, lock_scope)
             }
-            PeerEndpoint::Local => {
+            PeerEndpoint::Local | PeerEndpoint::CloudPull { .. } => {
                 if let Some(ref tws) = raw_task_ws {
                     let canon = std::fs::canonicalize(tws).map_err(|e| {
                         FlockError::InvalidRequest(format!(
@@ -973,6 +974,7 @@ async fn dispatch_claimed_task(
         updated_at: now,
         delivered_at: None,
         next_retry_at: None,
+        lease_until: None,
     };
 
     let _ = state.store.record_task_dispatch_binding(
@@ -1030,7 +1032,7 @@ async fn dispatch_claimed_task(
                     .map(|()| (ephemeral_delivery.target_session.clone(), "remote".to_string()))
             }
         }
-        PeerEndpoint::Local => {
+        PeerEndpoint::Local | PeerEndpoint::CloudPull { .. } => {
             if let Some(adapter) = state.runtime_adapter(peer.harness_kind) {
                 let is_doomed_dispatch = !adapter.is_online(&peer).await
                     || (peer.harness_kind == HarnessKind::DshDesktop
