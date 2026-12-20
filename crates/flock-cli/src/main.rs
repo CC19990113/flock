@@ -308,6 +308,9 @@ enum FederationAction {
         allow_any_tunnel_host: Option<bool>,
         #[arg(long)]
         allow_remote_verify_cmd: Option<bool>,
+        /// Allow inbound tokens without bound remote_node_id to self-report identity (default: false)
+        #[arg(long)]
+        allow_unbound_node_identity: Option<bool>,
         /// Comma-separated allowed Host headers (replaces existing list when provided)
         #[arg(long)]
         allowed_hosts: Option<String>,
@@ -2496,6 +2499,7 @@ async fn run_federation(
             clear_external_url,
             allow_any_tunnel_host,
             allow_remote_verify_cmd,
+            allow_unbound_node_identity,
             allowed_hosts,
             iroh,
             iroh_relay_mode,
@@ -2553,6 +2557,7 @@ async fn run_federation(
                 iroh_relay_mode: relay_mode_patch,
                 iroh_custom_relay_url: iroh_relay_url_patch,
                 allow_query_token_grace: None,
+                allow_unbound_node_identity,
             };
             let v: Value =
                 put_json(client, &format!("{base_url}/api/v1/federation/config"), &req).await?;

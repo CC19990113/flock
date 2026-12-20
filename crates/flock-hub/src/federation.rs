@@ -912,6 +912,9 @@ impl FederationManager {
             if let Some(allow_query_token_grace) = patch.allow_query_token_grace {
                 cfg.allow_query_token_grace = allow_query_token_grace;
             }
+            if let Some(allow_unbound) = patch.allow_unbound_node_identity {
+                cfg.allow_unbound_node_identity = allow_unbound;
+            }
             if let Some(custom_relay_opt) = patch.iroh_custom_relay_url {
                 match custom_relay_opt {
                     None => cfg.iroh_custom_relay_url = None,
@@ -4357,7 +4360,13 @@ async fn handle_inbound_dispatch(
     caller: FederationCallerContext<'_>,
     req: FederationDispatchRequest,
 ) -> Result<Value> {
-    let origin_node_id = resolve_inbound_origin_node_id(caller, &req.origin_node_id, "dispatch");
+    let cfg = state.federation.config_snapshot().await;
+    let origin_node_id = resolve_inbound_origin_node_id(
+        caller,
+        &req.origin_node_id,
+        cfg.allow_unbound_node_identity,
+        "dispatch",
+    )?;
 
     let target_peer = state
         .store
@@ -4466,8 +4475,9 @@ async fn handle_inbound_dispatch(
 fn resolve_inbound_origin_node_id(
     caller: FederationCallerContext<'_>,
     claimed_origin: &str,
+    allow_unbound_node_identity: bool,
     context: &str,
-) -> String {
+) -> Result<String> {
     if let Some(verified) = caller
         .verified_node_id
         .map(str::trim)
@@ -4482,10 +4492,27 @@ fn resolve_inbound_origin_node_id(
                 "ignoring self-reported origin_node_id; using credential-verified node_id"
             );
         }
-        verified.to_string()
-    } else {
-        claimed_origin.trim().to_string()
+        return Ok(verified.to_string());
     }
+    let claimed = claimed_origin.trim();
+    if !allow_unbound_node_identity {
+        tracing::warn!(
+            context = %context,
+            token_id = ?caller.token_id,
+            claimed_origin_node_id = %claimed,
+            "rejecting self-reported origin_node_id: token has no bound remote_node_id"
+        );
+        return Err(FlockError::PermissionDenied(
+            "federation token has no bound remote_node_id; self-reported origin_node_id is rejected"
+                .to_string(),
+        ));
+    }
+    if claimed.is_empty() {
+        return Err(FlockError::InvalidRequest(
+            "origin_node_id cannot be empty when token has no bound remote_node_id".to_string(),
+        ));
+    }
+    Ok(claimed.to_string())
 }
 
 async fn handle_inbound_goal_dispatch(
@@ -4493,10 +4520,13 @@ async fn handle_inbound_goal_dispatch(
     caller: FederationCallerContext<'_>,
     req: FederationGoalDispatchRequest,
 ) -> Result<Value> {
-    let origin_node_id =
-        resolve_inbound_origin_node_id(caller, &req.origin_node_id, "goal_dispatch");
-
     let cfg = state.federation.config_snapshot().await;
+    let origin_node_id = resolve_inbound_origin_node_id(
+        caller,
+        &req.origin_node_id,
+        cfg.allow_unbound_node_identity,
+        "goal_dispatch",
+    )?;
     if req
         .verify_cmd
         .as_deref()
@@ -5913,21 +5943,35 @@ pub(crate) async fn process_federation_frame(
             callback_url: _,
             local_peers,
         } => {
-            let effective_node_id = if is_inbound_socket
-                && let Some(verified) = conn
+            let effective_node_id = if is_inbound_socket {
+                if let Some(verified) = conn
                     .verified_node_id
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-            {
-                if node_id.trim() != verified {
-                    tracing::warn!(
-                        claimed_hello_node_id = %node_id,
-                        verified_node_id = %verified,
-                        "ignoring self-reported Hello.node_id on inbound federation socket; enforcing credential-verified node_id"
-                    );
+                {
+                    if node_id.trim() != verified {
+                        tracing::warn!(
+                            claimed_hello_node_id = %node_id,
+                            verified_node_id = %verified,
+                            "ignoring self-reported Hello.node_id on inbound federation socket; enforcing credential-verified node_id"
+                        );
+                    }
+                    verified.to_string()
+                } else {
+                    let cfg = state.federation.config_snapshot().await;
+                    if !cfg.allow_unbound_node_identity {
+                        tracing::warn!(
+                            token_id = ?conn.token_id,
+                            claimed_hello_node_id = %node_id,
+                            "rejecting self-reported Hello.node_id on inbound federation socket: token has no bound remote_node_id"
+                        );
+                        conn.fail_all_pending();
+                        conn.close_notify.notify_one();
+                        return;
+                    }
+                    node_id.clone()
                 }
-                verified.to_string()
             } else {
                 node_id.clone()
             };

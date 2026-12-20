@@ -221,8 +221,8 @@ fn chat_msg(room_id: &str, content: &str) -> ChatMessage {
 #[tokio::test]
 async fn target_room_id_requires_ownership_and_errors_are_uniform() {
     let node = start_node("own").await;
-    let (_a_id, tok_a) = mint_token(&node, "A", None).await;
-    let (_b_id, tok_b) = mint_token(&node, "B", None).await;
+    let (_a_id, tok_a) = mint_token(&node, "A", Some("node-a")).await;
+    let (_b_id, tok_b) = mint_token(&node, "B", Some("node-b")).await;
 
     let room_a = dispatch_ok(&node, &tok_a, "node-a", "origin-a", "hello from A").await;
     let private_room = node
@@ -273,8 +273,8 @@ async fn target_room_id_requires_ownership_and_errors_are_uniform() {
 #[tokio::test]
 async fn polling_is_owner_only_federation_only_and_uniform() {
     let node = start_node("poll").await;
-    let (_a_id, tok_a) = mint_token(&node, "A", None).await;
-    let (_b_id, tok_b) = mint_token(&node, "B", None).await;
+    let (_a_id, tok_a) = mint_token(&node, "A", Some("node-a")).await;
+    let (_b_id, tok_b) = mint_token(&node, "B", Some("node-b")).await;
     let room_a = dispatch_ok(&node, &tok_a, "node-a", "origin-a", "first").await;
 
     // Owner reads its room.
@@ -322,6 +322,15 @@ async fn polling_is_owner_only_federation_only_and_uniform() {
 #[tokio::test]
 async fn multi_token_same_origin_room_id_is_isolated() {
     let node = start_node("multi").await;
+    // Legacy compatibility mode: unbound tokens isolate rooms by origin_token_id.
+    node.state
+        .federation
+        .update_config(flock_core::UpdateFederationConfigRequest {
+            allow_unbound_node_identity: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
     let (a_id, tok_a) = mint_token(&node, "A", None).await;
     let (b_id, tok_b) = mint_token(&node, "B", None).await;
 
@@ -414,7 +423,7 @@ async fn legacy_unmigrated_link_matches_by_remote_hub_id() {
 #[tokio::test]
 async fn long_poll_wakes_on_new_message_and_times_out_with_cursor() {
     let node = Arc::new(start_node("longpoll").await);
-    let (_a, tok_a) = mint_token(&node, "A", None).await;
+    let (_a, tok_a) = mint_token(&node, "A", Some("node-a")).await;
     let room = dispatch_ok(&node, &tok_a, "node-a", "origin-a", "seed").await;
     let first: Value = poll(&node, &tok_a, &room, "").await.json().await.unwrap();
     let last_id = first["next_cursor"].as_str().unwrap().to_string();
@@ -477,7 +486,7 @@ async fn long_poll_wakes_on_new_message_and_times_out_with_cursor() {
 #[tokio::test]
 async fn after_message_id_from_another_room_is_bad_request() {
     let node = start_node("anchor").await;
-    let (_a, tok_a) = mint_token(&node, "A", None).await;
+    let (_a, tok_a) = mint_token(&node, "A", Some("node-a")).await;
     let room1 = dispatch_ok(&node, &tok_a, "node-a", "origin-1", "one").await;
     let room2 = dispatch_ok(&node, &tok_a, "node-a", "origin-2", "two").await;
     let v: Value = poll(&node, &tok_a, &room2, "").await.json().await.unwrap();
@@ -547,11 +556,49 @@ async fn ws_rpc(
 async fn hello_frame_node_id_spoofing_cannot_read_or_hijack_victim_room() {
     let node = start_node("spoof").await;
     let (_v_id, tok_victim) = mint_token(&node, "victim", Some("node-victim")).await;
-    let (_s_id, tok_spoofer) = mint_token(&node, "spoofer", None).await;
+    let (_u_id, tok_unbound) = mint_token(&node, "unbound", None).await;
+    let (_s_id, tok_spoofer) = mint_token(&node, "spoofer", Some("node-spoofer")).await;
 
     let victim_room = dispatch_ok(&node, &tok_victim, "node-victim", "victim-origin", "secret").await;
 
-    // Spoofer claims the victim's node id in `Hello`, then tries to write into the victim room.
+    // An unbound token self-reporting Hello.node_id is rejected and disconnected by default.
+    let ws_url = format!("ws://127.0.0.1:{}/ws/federation", node.addr.port());
+    let mut unbound_req = ws_url.into_client_request().unwrap();
+    unbound_req.headers_mut().insert(
+        "Authorization",
+        format!("Bearer {tok_unbound}").parse().unwrap(),
+    );
+    let (mut ws_u, _) = connect_async(unbound_req).await.unwrap();
+    let hello_u = FederationFrame::Hello {
+        node_id: "node-victim".to_string(),
+        display_name: "unbound".into(),
+        os: "linux".into(),
+        version: "0.0.0".into(),
+        callback_url: None,
+        local_peers: vec![],
+    };
+    ws_u.send(WsMsg::Text(serde_json::to_string(&hello_u).unwrap().into()))
+        .await
+        .unwrap();
+    let mut terminated = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while let Ok(item) = tokio::time::timeout_at(deadline, ws_u.next()).await {
+        match item {
+            None | Some(Ok(WsMsg::Close(_))) | Some(Err(_)) => {
+                terminated = true;
+                break;
+            }
+            Some(Ok(WsMsg::Text(txt))) if txt.contains("\"type\":\"hello\"") => continue,
+            other => panic!("unexpected frame on unbound WS after Hello: {other:?}"),
+        }
+    }
+    assert!(terminated, "unbound Hello must terminate socket");
+    // Unbound token HTTP dispatch with self-reported origin_node_id is also rejected.
+    let unbound_disp = dispatch(&node, &tok_unbound, "node-victim", "spoof-origin", None, "x").await;
+    assert_eq!(unbound_disp.status().as_u16(), 403);
+
+    // Bound spoofer claiming the victim's node id in `Hello` is forced to its verified node_id,
+    // so it cannot write into the victim room.
     let (ok, _res, err) = ws_rpc(
         &node,
         &tok_spoofer,
@@ -704,14 +751,29 @@ async fn goal_dispatch_checks_room_ownership() {
     };
     let ctx_a = FederationCallerContext {
         token_id: Some("tok-a"),
-        verified_node_id: None,
+        verified_node_id: Some("node-a"),
         scopes: None,
     };
     let ctx_b = FederationCallerContext {
         token_id: Some("tok-b"),
-        verified_node_id: None,
+        verified_node_id: Some("node-b"),
         scopes: None,
     };
+    // Also verify unbound token without allow_unbound_node_identity is rejected on goal_dispatch.
+    let unbound_err = flock_hub::federation::handle_federation_rpc(
+        &state,
+        true,
+        FederationCallerContext {
+            token_id: Some("tok-unbound"),
+            verified_node_id: None,
+            scopes: None,
+        },
+        "goal_dispatch",
+        serde_json::to_value(req("gtask-unbound")).unwrap(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(unbound_err, flock_core::FlockError::PermissionDenied(_)));
     async fn call(
         state: &Arc<HubState>,
         ctx: FederationCallerContext<'_>,
@@ -731,9 +793,13 @@ async fn goal_dispatch_checks_room_ownership() {
     assert_eq!(call(&state, ctx_a, body("gtask-a2")).await, room_a, "owner reuses its own room");
 
     let link_a = state.store.find_room_links_by_local(&room_a).unwrap();
-    assert!(link_a.iter().all(|l| l.origin_token_id.as_deref() == Some("tok-a")));
+    assert!(link_a
+        .iter()
+        .all(|l| l.verified_node_id.as_deref() == Some("node-a")));
     let link_b = state.store.find_room_links_by_local(&room_b).unwrap();
-    assert!(link_b.iter().all(|l| l.origin_token_id.as_deref() == Some("tok-b")));
+    assert!(link_b
+        .iter()
+        .all(|l| l.verified_node_id.as_deref() == Some("node-b")));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -923,9 +989,19 @@ async fn token_creation_defaults_and_validates_scopes() {
 #[tokio::test]
 async fn default_and_minimal_scopes_enforced_per_endpoint() {
     let node = start_node("scopes-enforce").await;
-    let (_id, full_token) = mint_token(&node, "full", None).await;
+    let (_id, full_token) = mint_token(&node, "full", Some("node-full")).await;
     // Omitting `scopes` produces minimal CloudPull scopes by default.
-    let minimal_resp = mint_token_with_scopes(&node, "muse", None).await;
+    let minimal_resp: Value = node
+        .http
+        .post(format!("{}/api/v1/federation/tokens", node.base_url))
+        .bearer_auth(&node.admin_token)
+        .json(&json!({ "label": "muse", "remote_node_id": "node-muse" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     let minimal_token = minimal_resp["token"].as_str().unwrap().to_string();
 
     // Default ["federation"] (legacy omission) reaches every federation endpoint.
@@ -1080,12 +1156,21 @@ async fn default_and_minimal_scopes_enforced_per_endpoint() {
 #[tokio::test]
 async fn restricted_ws_token_is_enforced_per_rpc_method() {
     let node = start_node("scopes-ws-method").await;
-    let resp = mint_token_with_scopes(
-        &node,
-        "ws-info-only",
-        Some(&["federation:ws", "federation:info"]),
-    )
-    .await;
+    let resp: Value = node
+        .http
+        .post(format!("{}/api/v1/federation/tokens", node.base_url))
+        .bearer_auth(&node.admin_token)
+        .json(&json!({
+            "label": "ws-info-only",
+            "remote_node_id": "node-ws",
+            "scopes": ["federation:ws", "federation:info"],
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     let token = resp["token"].as_str().unwrap().to_string();
 
     let (ok, result, err) = ws_rpc(&node, &token, "node-ws", "info", json!({})).await;
@@ -1402,7 +1487,7 @@ async fn step5_fallback_does_not_hijack_unrelated_idle_session() {
 #[tokio::test]
 async fn antigravity_stop_fallback_wakes_muse_poller_and_dedupes_flock_send() {
     let node = start_node("agy-stop-fallback").await;
-    let (_tok_id, token) = mint_token(&node, "muse", None).await;
+    let (_tok_id, token) = mint_token(&node, "muse", Some("node-a")).await;
     let disp = node
         .http
         .post(format!("{}/api/v1/federation/dispatch", node.base_url))

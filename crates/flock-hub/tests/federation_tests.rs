@@ -625,10 +625,11 @@ async fn manual_hub_ws_messaging_streaming_sessions_and_sessiongraph() {
     .await;
 
     // Generate inbound token on Win & manually add Win on Mac (no remote consent needed)
+    let mac_node_id = node_mac.state.federation.config_snapshot().await.node_id;
     let tok_res: Value = http
         .post(format!("{}/api/v1/federation/tokens", node_win.base_url))
         .bearer_auth(&node_win.admin_token)
-        .json(&json!({ "label": "mac-manual", "preset": "full" }))
+        .json(&json!({ "label": "mac-manual", "remote_node_id": mac_node_id, "preset": "full" }))
         .send()
         .await
         .unwrap()
@@ -944,10 +945,11 @@ async fn cross_machine_goal_dag_lifecycle_needs_input_answer_cancel_and_verify_g
     )
     .await;
 
+    let mac_node_id = node_mac.state.federation.config_snapshot().await.node_id;
     let tok_res: Value = http
         .post(format!("{}/api/v1/federation/tokens", node_win.base_url))
         .bearer_auth(&node_win.admin_token)
-        .json(&json!({ "label": "mac-goal", "preset": "full" }))
+        .json(&json!({ "label": "mac-goal", "remote_node_id": mac_node_id, "preset": "full" }))
         .send()
         .await
         .unwrap()
@@ -1350,7 +1352,7 @@ async fn nat_inbound_ws_reverse_rpc_http_push_fallback_and_token_revocation() {
     )
     .await;
 
-    // 1. Server creates a manual token WITHOUT remote_node_id (UI default)
+    // 1. Server creates a manual token WITHOUT remote_node_id (legacy unbound token).
     let srv_tok: Value = http
         .post(format!("{}/api/v1/federation/tokens", node_srv.base_url))
         .bearer_auth(&node_srv.admin_token)
@@ -1364,11 +1366,27 @@ async fn nat_inbound_ws_reverse_rpc_http_push_fallback_and_token_revocation() {
     let srv_token_id = srv_tok["summary"]["id"].as_str().unwrap().to_string();
     let srv_secret = srv_tok["token"].as_str().unwrap().to_string();
 
+    // Verify default-reject: with allow_unbound_node_identity=false, NAT's self-reported Hello is rejected.
+    let srv_node_id = node_srv.state.federation.config_snapshot().await.node_id;
+    let nat_node_id = node_nat.state.federation.config_snapshot().await.node_id;
+    assert!(!node_srv.state.federation.config_snapshot().await.allow_unbound_node_identity);
+
+    // Enable compatibility switch allow_unbound_node_identity=true so legacy unbound token succeeds.
+    node_srv
+        .state
+        .federation
+        .update_config(flock_core::UpdateFederationConfigRequest {
+            allow_unbound_node_identity: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
     // NAT client creates a manual token as well and adds Server as a hub -> establishes outbound WS to Server
     let nat_tok: Value = http
         .post(format!("{}/api/v1/federation/tokens", node_nat.base_url))
         .bearer_auth(&node_nat.admin_token)
-        .json(&json!({ "label": "public-srv", "preset": "full" }))
+        .json(&json!({ "label": "public-srv", "remote_node_id": srv_node_id, "preset": "full" }))
         .send()
         .await
         .unwrap()
@@ -1394,8 +1412,6 @@ async fn nat_inbound_ws_reverse_rpc_http_push_fallback_and_token_revocation() {
         .await
         .unwrap();
     assert_eq!(nat_add_srv["online"], json!(true));
-    let srv_node_id = node_srv.state.federation.config_snapshot().await.node_id;
-    let nat_node_id = node_nat.state.federation.config_snapshot().await.node_id;
 
     // 2. Server registers NAT hub with an unreachable HTTP URL (simulating behind NAT) + NAT's node_id
     //    Wait for inbound Hello from NAT client to register NAT online and sync nat:dsh via inbound WS!
@@ -1635,10 +1651,12 @@ async fn remote_cli_turn_finished_executes_verify_cmd_on_worker_not_origin() {
     )
     .await;
 
+    let mac_node_id = node_mac.state.federation.config_snapshot().await.node_id;
+    let win_node_id = node_win.state.federation.config_snapshot().await.node_id;
     let mac_tok: Value = http
         .post(format!("{}/api/v1/federation/tokens", node_mac.base_url))
         .bearer_auth(&node_mac.admin_token)
-        .json(&json!({ "label": "win-worker", "preset": "full" }))
+        .json(&json!({ "label": "win-worker", "remote_node_id": win_node_id, "preset": "full" }))
         .send()
         .await
         .unwrap()
@@ -1648,7 +1666,7 @@ async fn remote_cli_turn_finished_executes_verify_cmd_on_worker_not_origin() {
     let win_tok: Value = http
         .post(format!("{}/api/v1/federation/tokens", node_win.base_url))
         .bearer_auth(&node_win.admin_token)
-        .json(&json!({ "label": "mac-origin", "preset": "full" }))
+        .json(&json!({ "label": "mac-origin", "remote_node_id": mac_node_id, "preset": "full" }))
         .send()
         .await
         .unwrap()
@@ -2924,10 +2942,11 @@ async fn federated_cli_needs_input_answer_preserves_inbound_task() {
         .await
         .unwrap();
 
+    let mac_node_id = node_mac.state.federation.config_snapshot().await.node_id;
     let tok_res: Value = http
         .post(format!("{win_base_url}/api/v1/federation/tokens"))
         .bearer_auth(&win_admin_token)
-        .json(&json!({ "label": "mac-cli", "preset": "full" }))
+        .json(&json!({ "label": "mac-cli", "remote_node_id": mac_node_id, "preset": "full" }))
         .send()
         .await
         .unwrap()
@@ -3107,10 +3126,11 @@ async fn federated_reply_infers_missing_from_session_for_peer_reply_and_local_st
     )
     .await;
 
+    let mac_node_id = node_mac.state.federation.config_snapshot().await.node_id;
     let tok_res: Value = http
         .post(format!("{}/api/v1/federation/tokens", node_win.base_url))
         .bearer_auth(&node_win.admin_token)
-        .json(&json!({ "label": "mac-fsess", "preset": "full" }))
+        .json(&json!({ "label": "mac-fsess", "remote_node_id": mac_node_id, "preset": "full" }))
         .send()
         .await
         .unwrap()
@@ -3307,10 +3327,11 @@ async fn push_event_rpc_acks_when_outbound_disabled_and_remote_rpc_error_not_rep
     .await;
     // Note: `node_nat` deliberately keeps `enabled: false` (NAT outbound-only client).
 
+    let nat_node_id = node_nat.state.federation.config_snapshot().await.node_id;
     let tok_res: Value = http
         .post(format!("{}/api/v1/federation/tokens", node_public.base_url))
         .bearer_auth(&node_public.admin_token)
-        .json(&json!({ "label": "nat-ack", "preset": "full" }))
+        .json(&json!({ "label": "nat-ack", "remote_node_id": nat_node_id, "preset": "full" }))
         .send()
         .await
         .unwrap()
@@ -4070,10 +4091,11 @@ async fn federated_sessiongraph_ws_timeout_not_masked_by_http_fallback_and_succe
         false,
     )
     .await;
+    let cli_node_id = node_cli.state.federation.config_snapshot().await.node_id;
     let srv_tok: Value = http
         .post(format!("{}/api/v1/federation/tokens", node_srv.base_url))
         .bearer_auth(&node_srv.admin_token)
-        .json(&json!({ "label": "cli", "preset": "full" }))
+        .json(&json!({ "label": "cli", "remote_node_id": cli_node_id, "preset": "full" }))
         .send()
         .await
         .unwrap()
@@ -4182,10 +4204,11 @@ async fn ordered_candidate_urls_skips_synthetic_ws_inbound_and_http_fallback_ski
     )
     .await;
 
+    let nat_node_id = node_nat.state.federation.config_snapshot().await.node_id;
     let srv_tok: Value = http
         .post(format!("{}/api/v1/federation/tokens", node_srv.base_url))
         .bearer_auth(&node_srv.admin_token)
-        .json(&json!({ "label": "nat", "preset": "full" }))
+        .json(&json!({ "label": "nat", "remote_node_id": nat_node_id, "preset": "full" }))
         .send()
         .await
         .unwrap()
@@ -4374,10 +4397,12 @@ async fn federated_dispatch_no_double_wrap_and_origin_room_id_flock_send_mirrors
     )
     .await;
 
+    let mac_node_id = node_mac.state.federation.config_snapshot().await.node_id;
+    let win_node_id = node_win.state.federation.config_snapshot().await.node_id;
     let win_tok: Value = http
         .post(format!("{}/api/v1/federation/tokens", node_win.base_url))
         .bearer_auth(&node_win.admin_token)
-        .json(&json!({ "label": "mac", "preset": "full" }))
+        .json(&json!({ "label": "mac", "remote_node_id": mac_node_id, "preset": "full" }))
         .send()
         .await
         .unwrap()
@@ -4389,7 +4414,7 @@ async fn federated_dispatch_no_double_wrap_and_origin_room_id_flock_send_mirrors
     let mac_tok: Value = http
         .post(format!("{}/api/v1/federation/tokens", node_mac.base_url))
         .bearer_auth(&node_mac.admin_token)
-        .json(&json!({ "label": "win", "preset": "full" }))
+        .json(&json!({ "label": "win", "remote_node_id": win_node_id, "preset": "full" }))
         .send()
         .await
         .unwrap()
@@ -4883,10 +4908,11 @@ async fn federated_goal_answer_rapid_reply_waits_for_inflight_cli_turn_and_resum
         .send()
         .await
         .unwrap();
+    let mac_node_id = node_mac.state.federation.config_snapshot().await.node_id;
     let tok_res: Value = http
         .post(format!("{win_base_url}/api/v1/federation/tokens"))
         .bearer_auth(&win_admin_token)
-        .json(&json!({ "label": "mac-rapid", "preset": "full" }))
+        .json(&json!({ "label": "mac-rapid", "remote_node_id": mac_node_id, "preset": "full" }))
         .send()
         .await
         .unwrap()
@@ -5319,10 +5345,11 @@ async fn federated_goal_answer_survives_turn1_post_report_exit_error_and_grace_t
             .send()
             .await
             .unwrap();
+        let mac_node_id = node_mac.state.federation.config_snapshot().await.node_id;
         let tok_res: Value = http
             .post(format!("{win_base_url}/api/v1/federation/tokens"))
             .bearer_auth(&win_admin_token)
-            .json(&json!({ "label": format!("mac-edge-{idx}"), "preset": "full" }))
+            .json(&json!({ "label": format!("mac-edge-{idx}"), "remote_node_id": mac_node_id, "preset": "full" }))
             .send()
             .await
             .unwrap()
@@ -5634,10 +5661,11 @@ async fn federated_goal_cancel_during_answer_handoff_aborts_both_turns() {
         .send()
         .await
         .unwrap();
+    let mac_node_id = node_mac.state.federation.config_snapshot().await.node_id;
     let tok_res: Value = http
         .post(format!("{win_base_url}/api/v1/federation/tokens"))
         .bearer_auth(&win_admin_token)
-        .json(&json!({ "label": "mac-cancel-ho", "preset": "full" }))
+        .json(&json!({ "label": "mac-cancel-ho", "remote_node_id": mac_node_id, "preset": "full" }))
         .send()
         .await
         .unwrap()
@@ -6031,10 +6059,11 @@ async fn federated_goal_retry_resets_stale_worker_session_id_and_avoids_busy_col
         .send()
         .await
         .unwrap();
+    let mac_node_id = node_mac.state.federation.config_snapshot().await.node_id;
     let tok_res: Value = http
         .post(format!("{win_base_url}/api/v1/federation/tokens"))
         .bearer_auth(&win_admin_token)
-        .json(&json!({ "label": "mac-retry", "preset": "full" }))
+        .json(&json!({ "label": "mac-retry", "remote_node_id": mac_node_id, "preset": "full" }))
         .send()
         .await
         .unwrap()
@@ -6391,10 +6420,11 @@ async fn federated_goal_dsh_rapid_answer_waits_for_session_idle() {
         .send()
         .await
         .unwrap();
+    let mac_node_id = node_mac.state.federation.config_snapshot().await.node_id;
     let tok_res: Value = http
         .post(format!("{win_base_url}/api/v1/federation/tokens"))
         .bearer_auth(&win_admin_token)
-        .json(&json!({ "label": "mac-dsh", "preset": "full" }))
+        .json(&json!({ "label": "mac-dsh", "remote_node_id": mac_node_id, "preset": "full" }))
         .send()
         .await
         .unwrap()
@@ -6733,10 +6763,11 @@ async fn federated_goal_answer_rejects_premature_and_duplicate_without_breaking_
         .send()
         .await
         .unwrap();
+    let mac_node_id = node_mac.state.federation.config_snapshot().await.node_id;
     let tok_res: Value = http
         .post(format!("{win_base_url}/api/v1/federation/tokens"))
         .bearer_auth(&win_admin_token)
-        .json(&json!({ "label": "mac-multi", "preset": "full" }))
+        .json(&json!({ "label": "mac-multi", "remote_node_id": mac_node_id, "preset": "full" }))
         .send()
         .await
         .unwrap()
@@ -7659,10 +7690,11 @@ async fn federated_list_sessions_forwards_filter_without_double_offset() {
     )
     .await;
 
+    let mac_node_id = node_mac.state.federation.config_snapshot().await.node_id;
     let tok_res: Value = http
         .post(format!("{}/api/v1/federation/tokens", node_win.base_url))
         .bearer_auth(&node_win.admin_token)
-        .json(&json!({ "label": "mac-ls", "preset": "full" }))
+        .json(&json!({ "label": "mac-ls", "remote_node_id": mac_node_id, "preset": "full" }))
         .send()
         .await
         .unwrap()
@@ -7868,12 +7900,13 @@ async fn iroh_federation_rpc_list_sessions_probe_and_dispatch_e2e() {
     )
     .await;
 
+    let mac_node_id = node_mac.state.federation.config_snapshot().await.node_id;
     let win_tok = node_win
         .state
         .federation
         .create_inbound_token(flock_core::CreateFederationTokenRequest {
             label: "mac-iroh".to_string(),
-            remote_node_id: None,
+            remote_node_id: Some(mac_node_id),
             scopes: None,
             preset: Some("full".to_string()),
         })
@@ -8053,12 +8086,13 @@ async fn iroh_federation_goal_needs_input_answer_e2e() {
     )
     .await;
 
+    let mac_node_id = node_mac.state.federation.config_snapshot().await.node_id;
     let win_tok = node_win
         .state
         .federation
         .create_inbound_token(flock_core::CreateFederationTokenRequest {
             label: "mac-goal-iroh".to_string(),
-            remote_node_id: None,
+            remote_node_id: Some(mac_node_id),
             scopes: None,
             preset: Some("full".to_string()),
         })
@@ -8318,12 +8352,13 @@ async fn ws_half_open_timeout_triggers_reconnect_and_protects_writes() {
             .unwrap();
     }
 
+    let mac_node_id = node_mac.state.federation.config_snapshot().await.node_id;
     let win_tok = node_win
         .state
         .federation
         .create_inbound_token(flock_core::CreateFederationTokenRequest {
             label: "mac-ho".to_string(),
-            remote_node_id: None,
+            remote_node_id: Some(mac_node_id),
             scopes: None,
             preset: Some("full".to_string()),
         })

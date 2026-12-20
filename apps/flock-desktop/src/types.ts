@@ -1022,6 +1022,7 @@ export interface FederationConfigView {
   iroh_relay_mode?: IrohRelayMode;
   iroh_custom_relay_url?: string | null;
   allow_query_token_grace?: boolean;
+  allow_unbound_node_identity?: boolean;
   inbound_tokens: FederationInboundTokenSummary[];
 }
 
@@ -1039,6 +1040,7 @@ export interface UpdateFederationConfigRequest {
   iroh_relay_mode?: IrohRelayMode;
   iroh_custom_relay_url?: string | null;
   allow_query_token_grace?: boolean;
+  allow_unbound_node_identity?: boolean;
 }
 
 export interface CreateFederationTokenRequest {

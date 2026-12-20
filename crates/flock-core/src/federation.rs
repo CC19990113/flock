@@ -317,6 +317,11 @@ pub struct FederationConfig {
     /// `/api/v1/federation/*` only. Local `/mcp` and `/ws/*` are unaffected.
     #[serde(default = "default_true_bool")]
     pub allow_query_token_grace: bool,
+    /// When false (default), inbound federation callers whose token has no bound
+    /// `remote_node_id` cannot self-report an identity via `Hello.node_id` or `origin_node_id`.
+    /// Set true only for legacy compatibility with unbound hub-to-hub tokens.
+    #[serde(default)]
+    pub allow_unbound_node_identity: bool,
     #[serde(default)]
     pub inbound_tokens: Vec<FederationInboundToken>,
 }
@@ -342,6 +347,7 @@ impl Default for FederationConfig {
             iroh_relay_mode: IrohRelayMode::Default,
             iroh_custom_relay_url: None,
             allow_query_token_grace: true,
+            allow_unbound_node_identity: false,
             inbound_tokens: Vec::new(),
         }
     }
@@ -370,6 +376,8 @@ pub struct FederationConfigView {
     pub iroh_custom_relay_url: Option<String>,
     #[serde(default = "default_true_bool")]
     pub allow_query_token_grace: bool,
+    #[serde(default)]
+    pub allow_unbound_node_identity: bool,
     pub inbound_tokens: Vec<FederationInboundTokenSummary>,
 }
 
@@ -390,6 +398,7 @@ impl From<&FederationConfig> for FederationConfigView {
             iroh_relay_mode: cfg.iroh_relay_mode,
             iroh_custom_relay_url: cfg.iroh_custom_relay_url.clone(),
             allow_query_token_grace: cfg.allow_query_token_grace,
+            allow_unbound_node_identity: cfg.allow_unbound_node_identity,
             inbound_tokens: cfg.inbound_tokens.iter().map(|t| t.to_summary()).collect(),
         }
     }
@@ -1092,6 +1101,8 @@ pub struct UpdateFederationConfigRequest {
     pub iroh_custom_relay_url: Option<Option<String>>,
     #[serde(default)]
     pub allow_query_token_grace: Option<bool>,
+    #[serde(default)]
+    pub allow_unbound_node_identity: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1570,6 +1581,7 @@ mod tests {
         assert_eq!(cfg.iroh_relay_mode, IrohRelayMode::Default);
         assert!(cfg.iroh_custom_relay_url.is_none());
         assert!(cfg.allow_query_token_grace);
+        assert!(!cfg.allow_unbound_node_identity);
     }
 
     #[test]
