@@ -9,7 +9,10 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use flock_core::{FederationConfig, FederationListenMode};
+use flock_core::{
+    federation_scopes_allow, FederationConfig, FederationListenMode, DISPATCH, GOALS, INFO, PEERS,
+    PUSH, ROOMS_READ, SESSIONS, SESSIONGRAPH, WS, WORK_RECORD,
+};
 use serde_json::json;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -323,6 +326,26 @@ fn is_federation_protocol_route(path: &str) -> bool {
             .is_some_and(|id| !id.is_empty() && !id.contains('/') && !id.contains(".."))
 }
 
+/// Returns the scope required to call a federation protocol route.
+pub fn required_federation_scope(path: &str) -> Option<&'static str> {
+    match path {
+        "/ws/federation" => Some(WS),
+        "/api/v1/federation/info" => Some(INFO),
+        "/api/v1/federation/peers" => Some(PEERS),
+        "/api/v1/federation/sessions" => Some(SESSIONS),
+        "/api/v1/federation/sessiongraph/query" => Some(SESSIONGRAPH),
+        "/api/v1/federation/work-record" => Some(WORK_RECORD),
+        "/api/v1/federation/dispatch" => Some(DISPATCH),
+        "/api/v1/federation/push" => Some(PUSH),
+        _ if path.starts_with("/api/v1/federation/goals/") => Some(GOALS),
+        _ => path
+            .strip_prefix("/api/v1/federation/rooms/")
+            .and_then(|r| r.strip_suffix("/messages"))
+            .filter(|id| !id.is_empty() && !id.contains('/') && !id.contains(".."))
+            .map(|_| ROOMS_READ),
+    }
+}
+
 /// Enforces Bearer token authentication (`Authorization: Bearer <token>` or `?token=<token>`)
 /// on all routes except `GET /healthz` and enabled LAN pairing handshakes, and injects [`AuthRole`]:
 /// - Matching `state.admin_token` -> [`AuthRole::Admin`]
@@ -378,6 +401,14 @@ pub async fn bearer_auth_middleware(
         {
             if !is_federation_protocol_route(&path) {
                 return forbidden("federation token is restricted to federation endpoints");
+            }
+            let Some(required_scope) = required_federation_scope(&path) else {
+                return forbidden("federation token is restricted to federation endpoints");
+            };
+            if !federation_scopes_allow(&matched.scopes, required_scope) {
+                return forbidden(&format!(
+                    "federation token lacks required scope '{required_scope}'"
+                ));
             }
             req.extensions_mut().insert(AuthRole::Federation);
             req.extensions_mut().insert(FederationCallerIdentity {
@@ -578,6 +609,50 @@ mod tests {
         assert!(is_federation_protocol_route(
             "/api/v1/federation/rooms/a_b-C.9/messages"
         ));
+    }
+
+    #[test]
+    fn federation_routes_map_to_scopes() {
+        assert_eq!(required_federation_scope("/ws/federation"), Some(WS));
+        assert_eq!(required_federation_scope("/api/v1/federation/info"), Some(INFO));
+        assert_eq!(required_federation_scope("/api/v1/federation/peers"), Some(PEERS));
+        assert_eq!(
+            required_federation_scope("/api/v1/federation/sessions"),
+            Some(SESSIONS)
+        );
+        assert_eq!(
+            required_federation_scope("/api/v1/federation/sessiongraph/query"),
+            Some(SESSIONGRAPH)
+        );
+        assert_eq!(
+            required_federation_scope("/api/v1/federation/work-record"),
+            Some(WORK_RECORD)
+        );
+        assert_eq!(
+            required_federation_scope("/api/v1/federation/dispatch"),
+            Some(DISPATCH)
+        );
+        assert_eq!(
+            required_federation_scope("/api/v1/federation/push"),
+            Some(PUSH)
+        );
+        assert_eq!(
+            required_federation_scope("/api/v1/federation/goals/dispatch"),
+            Some(GOALS)
+        );
+        assert_eq!(
+            required_federation_scope("/api/v1/federation/goals/cancel"),
+            Some(GOALS)
+        );
+        assert_eq!(
+            required_federation_scope("/api/v1/federation/rooms/room-1/messages"),
+            Some(ROOMS_READ)
+        );
+        assert_eq!(
+            required_federation_scope("/api/v1/federation/rooms/a/b/messages"),
+            None
+        );
+        assert_eq!(required_federation_scope("/api/v1/rooms/room-1/messages"), None);
     }
 
     #[test]

@@ -12,7 +12,8 @@ use axum::{
 };
 use flock_core::{
     flock_discovery_port, generate_federation_token, is_http_federation_url, is_iroh_url,
-    is_valid_federation_url, load_federation_config, normalize_federation_url,
+    is_valid_federation_url, load_federation_config, normalize_federation_scopes,
+    normalize_federation_url,
     normalize_peer_prefix, now_unix_ms, redact_token_preview, save_federation_config,
     strip_windows_verbatim_prefix, ChatMessage, CreateFederationTokenRequest,
     CreateFederationTokenResponse, CreateRemoteHubRequest, DeliveryRecord, DeliveryStatus,
@@ -29,6 +30,7 @@ use flock_core::{
     RemoteHubSummary, RemotePeerDescriptor, Result, RunState, SendMessageRequest, SessionFilter,
     SessionRef, SessionStrategy, StoredPairRequest, TargetRoute, UpdateFederationConfigRequest,
     UpdateRemoteHubRequest, WsAdapterTransport, WsUiEvent,
+    FEDERATION_FULL, DISPATCH, GOALS, INFO, PEERS, PUSH, SESSIONS, SESSIONGRAPH, WORK_RECORD,
 };
 use flock_sessiongraph::{IndexRequest, SessionGraphError, SessionGraphQuery};
 use rustls::pki_types::ServerName;
@@ -157,6 +159,8 @@ impl Drop for PendingRpcGuard {
 pub struct FederationLinkConn {
     pub conn_id: Uuid,
     pub token_id: Option<String>,
+    /// Scopes granted to an inbound peer token. `None` means unrestricted (outbound/admin).
+    pub scopes: Option<Vec<String>>,
     pub tx: mpsc::Sender<FederationFrame>,
     pub pending_rpcs: PendingFedRpcMap,
     pub disconnected: Arc<AtomicBool>,
@@ -183,6 +187,7 @@ impl FederationLinkConn {
             Self {
                 conn_id: Uuid::new_v4(),
                 token_id,
+                scopes: None,
                 tx,
                 pending_rpcs: Arc::new(StdMutex::new(HashMap::new())),
                 disconnected: Arc::new(AtomicBool::new(false)),
@@ -969,6 +974,7 @@ impl FederationManager {
                 "token label cannot be empty".to_string(),
             ));
         }
+        let scopes = normalize_federation_scopes(req.scopes)?;
         let token = generate_federation_token();
         let entry = FederationInboundToken {
             id: format!("ftok-{}", Uuid::new_v4().simple()),
@@ -981,7 +987,7 @@ impl FederationManager {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string),
-            scopes: vec!["federation".to_string()],
+            scopes,
         };
         let summary = entry.to_summary();
         let mut cfg = self.config.write().await;
@@ -1009,7 +1015,7 @@ impl FederationManager {
             token,
             created_at: now_unix_ms(),
             remote_node_id,
-            scopes: vec!["federation".to_string()],
+            scopes: vec![FEDERATION_FULL.to_string()],
         });
         save_federation_config(&self.config_path, &cfg)
     }
@@ -4061,6 +4067,35 @@ async fn poll_outbound_pairing(
 pub struct FederationCallerContext<'a> {
     pub token_id: Option<&'a str>,
     pub verified_node_id: Option<&'a str>,
+    /// Token scopes for restricted callers; `None` means unrestricted (admin / trusted outbound).
+    pub scopes: Option<&'a [String]>,
+}
+
+/// Scope required for a federation JSON-RPC method (`None` for scope-free heartbeats).
+pub fn rpc_method_required_scope(method: &str) -> Option<&'static str> {
+    match method {
+        "ping" => None,
+        "info" => Some(INFO),
+        "get_peers" => Some(PEERS),
+        "list_sessions" => Some(SESSIONS),
+        "sessiongraph_query" => Some(SESSIONGRAPH),
+        "get_work_record" => Some(WORK_RECORD),
+        "dispatch_message" => Some(DISPATCH),
+        "push_event" => Some(PUSH),
+        "goal_dispatch" | "goal_answer" | "goal_cancel" => Some(GOALS),
+        _ => None,
+    }
+}
+
+fn check_caller_scope(scopes: Option<&[String]>, required: &str) -> Result<()> {
+    if let Some(granted) = scopes
+        && !flock_core::federation_scopes_allow(granted, required)
+    {
+        return Err(FlockError::PermissionDenied(format!(
+            "federation token lacks required scope '{required}'"
+        )));
+    }
+    Ok(())
 }
 
 /// Returns whether `link` belongs to `caller`.
@@ -4151,6 +4186,9 @@ pub async fn handle_federation_rpc(
         return Err(FlockError::PermissionDenied(
             "federation inbound execution is disabled on this node".to_string(),
         ));
+    }
+    if let Some(required) = rpc_method_required_scope(method) {
+        check_caller_scope(caller.scopes, required)?;
     }
     match method {
         "ping" => {
@@ -5432,8 +5470,10 @@ pub async fn handle_federation_push_event(
     state: &Arc<HubState>,
     source_hub_id: Option<&str>,
     source_node_id: Option<&str>,
+    caller_scopes: Option<&[String]>,
     event: FederationPushEvent,
 ) -> Result<()> {
+    check_caller_scope(caller_scopes, PUSH)?;
     match event {
         FederationPushEvent::PeersSnapshot { node_id, peers } => {
             let hub_opt = if let Some(hid) = source_hub_id {
@@ -5497,6 +5537,7 @@ pub async fn handle_federation_push_event(
                             FederationCallerContext {
                                 token_id: None,
                                 verified_node_id: Some(nid),
+                                scopes: None,
                             },
                         )
                     });
@@ -5740,11 +5781,12 @@ async fn handle_inbound_federation_ws(
     state: Arc<HubState>,
     caller: crate::auth::FederationCallerIdentity,
 ) {
-    let (conn_raw, rx) = FederationLinkConn::new(
+    let (mut conn_raw, rx) = FederationLinkConn::new(
         None,
         Some(caller.token_id.clone()),
         caller.remote_node_id.clone(),
     );
+    conn_raw.scopes = Some(caller.scopes.clone());
     let conn = Arc::new(conn_raw);
     if let Some(ref nid) = caller.remote_node_id {
         *conn.remote_node_id.write().await = Some(nid.clone());
@@ -5935,6 +5977,11 @@ pub(crate) async fn process_federation_frame(
                             outbound_hub_id_owned.as_deref(),
                             // Never the `Hello`-claimed id: only the credential-verified one.
                             conn_clone.verified_node_id.as_deref(),
+                            if is_inbound_socket {
+                                conn_clone.scopes.as_deref()
+                            } else {
+                                None
+                            },
                             event,
                         )
                         .await
@@ -5990,11 +6037,13 @@ pub(crate) async fn process_federation_frame(
                     FederationCallerContext {
                         token_id: conn_clone.token_id.as_deref(),
                         verified_node_id: conn_clone.verified_node_id.as_deref(),
+                        scopes: conn_clone.scopes.as_deref(),
                     }
                 } else {
                     FederationCallerContext {
                         token_id: None,
                         verified_node_id: if allow_exec { caller_nid.as_deref() } else { None },
+                        scopes: None,
                     }
                 };
                 let res = handle_federation_rpc(
@@ -6030,11 +6079,17 @@ pub(crate) async fn process_federation_frame(
             let st = Arc::clone(state);
             let caller_nid = conn.verified_node_id.clone();
             let hub_id_owned = outbound_hub_id.map(str::to_string);
+            let caller_scopes = if is_inbound_socket {
+                conn.scopes.clone()
+            } else {
+                None
+            };
             tokio::spawn(async move {
                 if let Err(e) = handle_federation_push_event(
                     &st,
                     hub_id_owned.as_deref(),
                     caller_nid.as_deref(),
+                    caller_scopes.as_deref(),
                     event,
                 )
                 .await
@@ -6812,6 +6867,7 @@ fn federation_caller_ctx(
         Some(i) => FederationCallerContext {
             token_id: Some(i.token_id.as_str()),
             verified_node_id: i.remote_node_id.as_deref(),
+            scopes: Some(i.scopes.as_slice()),
         },
         None => FederationCallerContext::default(),
     }
@@ -6887,7 +6943,9 @@ pub async fn federation_push_route(
     Json(event): Json<FederationPushEvent>,
 ) -> ApiResult<Value> {
     let caller_nid = federation_caller_ctx(fed_id.as_ref().map(|e| &e.0)).verified_node_id;
-    handle_federation_push_event(&state, None, caller_nid, event).await?;
+    let caller_scopes = fed_id.as_ref().map(|e| e.0.scopes.clone());
+    handle_federation_push_event(&state, None, caller_nid, caller_scopes.as_deref(), event)
+        .await?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -6970,6 +7028,7 @@ pub async fn federation_room_messages_route(
     let caller = FederationCallerContext {
         token_id: Some(identity.token_id.as_str()),
         verified_node_id: identity.remote_node_id.as_deref(),
+        scopes: Some(identity.scopes.as_slice()),
     };
     if !caller_owns_room(&state, &room_id, caller)? {
         return Err(denied().into());
