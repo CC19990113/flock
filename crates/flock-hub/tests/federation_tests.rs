@@ -1499,6 +1499,21 @@ async fn nat_inbound_ws_reverse_rpc_http_push_fallback_and_token_revocation() {
         let guard = nat_injected.lock().unwrap();
         guard[0].1["room_id"].as_str().unwrap().to_string()
     };
+    node_nat
+        .state
+        .store
+        .insert_message(&flock_core::ChatMessage {
+            id: "msg-nat-reply-local".to_string(),
+            room_id: nat_room_id.clone(),
+            from_peer: "dsh".to_string(),
+            from_session: Some("nat-sess-1".to_string()),
+            content: "Reply via HTTP fallback".to_string(),
+            reply_to: None,
+            hop_count: 1,
+            attachments: Vec::new(),
+            created_at: flock_core::now_unix_ms(),
+        })
+        .unwrap();
     drop(nat_ws_tx);
 
     // 4. Simulate HTTP fallback /api/v1/federation/push using srv_secret (whose token has remote_node_id: None!)
@@ -8348,6 +8363,7 @@ async fn ws_half_open_timeout_triggers_reconnect_and_protects_writes() {
                 transport_kind: tokio::sync::RwLock::new(Some("ws".to_string())),
                 remote_node_id: tokio::sync::RwLock::new(None),
                 verified_node_id: None,
+                scopes: None,
                 last_ping_sent_ms: std::sync::atomic::AtomicI64::new(0),
                 last_inbound_ms: std::sync::atomic::AtomicI64::new(
                     flock_core::now_unix_ms() - 20_000,

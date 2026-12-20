@@ -7199,6 +7199,7 @@ pub async fn federation_work_record_route(
         Some(FederationCallerContext {
             token_id: Some(identity.token_id.as_str()),
             verified_node_id: identity.remote_node_id.as_deref(),
+            scopes: Some(&identity.scopes),
         })
     };
     let wr = resolve_federation_work_record(

@@ -652,6 +652,7 @@ async fn init_and_spawn_workers(state: &Arc<HubState>) {
         }
     }
     spawn_queue_worker(Arc::clone(state));
+    state.spawn_antigravity_reply_worker();
     goal::spawn_goal_worker(Arc::clone(state));
     spawn_command_log_watcher(Arc::clone(state));
     federation::spawn_federation_workers(Arc::clone(state));
