@@ -6,14 +6,16 @@
 //! transcript + work-record parsing to the unified [`crate::transcript`] parser.
 
 use crate::layout::{APP_DATA_DIR_NAMES, AntigravityLayout, validate_session_id};
-use crate::summaries_db::{ConversationSummary, read_summaries_from_paths};
+use crate::summaries_db::{
+    ConversationSummary, read_registered_workspaces, read_summaries_from_paths,
+};
 use crate::transcript::{
     TranscriptEventKind, extract_work_record_from_transcript, infer_workspace_from_paths,
     parse_transcript_file,
 };
 use flock_sessiongraph::{
-    DiscoveredPayload, DiscoveredSession, ParseLimits, ParsedEntry, ParsedSession,
-    SessionGraphConfig, SessionSourceScanner, WorkRecordRequest, WorkRecordResult,
+    DiscoveredPayload, DiscoveredSession, DiscoveredWorkspace, ParseLimits, ParsedEntry,
+    ParsedSession, SessionGraphConfig, SessionSourceScanner, WorkRecordRequest, WorkRecordResult,
 };
 use std::collections::HashMap;
 use std::fs;
@@ -129,6 +131,30 @@ impl SessionSourceScanner for AntigravitySessionScanner {
         let mut out: Vec<DiscoveredSession> = by_id.into_values().collect();
         out.sort_by(|a, b| a.id_fallback.cmp(&b.id_fallback));
         out
+    }
+
+    fn scan_workspaces(&self, config: &SessionGraphConfig) -> Vec<DiscoveredWorkspace> {
+        let projects_dir = if let Some(ref layout) = self.layout {
+            layout.projects_dir()
+        } else if let Some(root) = config.antigravity_root.as_deref() {
+            if let Some(gemini_home) = detect_gemini_home_from_brain_root(root) {
+                AntigravityLayout::from_gemini_home(gemini_home).projects_dir()
+            } else {
+                return Vec::new();
+            }
+        } else {
+            return Vec::new();
+        };
+
+        read_registered_workspaces(&projects_dir)
+            .into_iter()
+            .map(|ws| DiscoveredWorkspace {
+                source: "antigravity",
+                workspace: ws.workspace_path,
+                name: ws.name,
+                updated_at: ws.updated_at_ms,
+            })
+            .collect()
     }
 
     fn parse(

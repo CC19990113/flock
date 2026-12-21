@@ -47,6 +47,15 @@ pub struct DiscoveredSession {
     pub payload: DiscoveredPayload,
 }
 
+/// One registered/known workspace discovered by a [`SessionSourceScanner`] (even before any session exists).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredWorkspace {
+    pub source: &'static str,
+    pub workspace: String,
+    pub name: Option<String>,
+    pub updated_at: i64,
+}
+
 /// Extensible trait for discovering and parsing sessions from a harness or message store.
 pub trait SessionSourceScanner: Send + Sync {
     /// Short identifier stored in `session.source` (e.g. `"dsh"`, `"antigravity"`, `"flock_rooms"`).
@@ -64,6 +73,12 @@ pub trait SessionSourceScanner: Send + Sync {
 
     /// Discover available sessions from this source under `config`.
     fn scan(&self, config: &SessionGraphConfig) -> Vec<DiscoveredSession>;
+
+    /// Discover registered/known workspaces from this source (e.g. IDE project registries)
+    /// even if no conversation log exists yet.
+    fn scan_workspaces(&self, _config: &SessionGraphConfig) -> Vec<DiscoveredWorkspace> {
+        Vec::new()
+    }
 
     /// Parse one discovered session into normalized entries.
     fn parse(

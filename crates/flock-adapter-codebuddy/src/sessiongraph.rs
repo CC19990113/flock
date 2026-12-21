@@ -18,8 +18,8 @@ use crate::session_log::{
     read_codebuddy_db_snapshot, to_parsed_session,
 };
 use flock_sessiongraph::{
-    DiscoveredPayload, DiscoveredSession, ParseLimits, ParsedEntry, ParsedSession,
-    SessionGraphConfig, SessionSourceScanner, WorkRecordRequest, WorkRecordResult,
+    DiscoveredPayload, DiscoveredSession, DiscoveredWorkspace, ParseLimits, ParsedEntry,
+    ParsedSession, SessionGraphConfig, SessionSourceScanner, WorkRecordRequest, WorkRecordResult,
 };
 use std::collections::HashSet;
 use std::fs;
@@ -69,6 +69,49 @@ impl SessionSourceScanner for CodeBuddySessionScanner {
     fn scan(&self, _config: &SessionGraphConfig) -> Vec<DiscoveredSession> {
         let layout = self.resolve_layout();
         scan_codebuddy_sessions_with_layout(&layout)
+    }
+
+    fn scan_workspaces(&self, _config: &SessionGraphConfig) -> Vec<DiscoveredWorkspace> {
+        let projects_dir = self.resolve_layout().projects_dir();
+        let Ok(entries) = fs::read_dir(&projects_dir) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for entry in entries.flatten() {
+            if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            let slug = entry.file_name().to_string_lossy().into_owned();
+            if slug.starts_with('.') {
+                continue;
+            }
+            let decoded = decode_workspace_slug(&slug);
+            let trimmed = decoded.trim();
+            if trimmed.is_empty() || !Path::new(trimmed).is_dir() {
+                continue;
+            }
+            let norm = trimmed.replace('\\', "/").trim_end_matches('/').to_owned();
+            if !seen.insert(norm) {
+                continue;
+            }
+            let updated_at = fs::metadata(entry.path())
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            out.push(DiscoveredWorkspace {
+                source: CODEBUDDY_SESSIONGRAPH_SOURCE_ID,
+                workspace: trimmed.to_owned(),
+                name: Path::new(trimmed)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned()),
+                updated_at,
+            });
+        }
+        out.sort_by(|a, b| a.workspace.cmp(&b.workspace));
+        out
     }
 
     fn parse(

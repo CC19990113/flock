@@ -17,9 +17,10 @@ use crate::session_log::{
     scan_global_vscdb_composers, scan_workspace_storage_composers, to_parsed_session,
 };
 use flock_sessiongraph::{
-    DiscoveredPayload, DiscoveredSession, ParseLimits, ParsedEntry, ParsedSession,
-    SessionGraphConfig, SessionSourceScanner, WorkRecordRequest, WorkRecordResult,
+    DiscoveredPayload, DiscoveredSession, DiscoveredWorkspace, ParseLimits, ParsedEntry,
+    ParsedSession, SessionGraphConfig, SessionSourceScanner, WorkRecordRequest, WorkRecordResult,
 };
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
@@ -69,6 +70,11 @@ impl SessionSourceScanner for GrokSessionScanner {
     fn scan(&self, _config: &SessionGraphConfig) -> Vec<DiscoveredSession> {
         let layout = self.resolve_layout();
         scan_grok_sessions_with_layout(&layout)
+    }
+
+    fn scan_workspaces(&self, _config: &SessionGraphConfig) -> Vec<DiscoveredWorkspace> {
+        let layout = self.resolve_layout();
+        scan_grok_registered_workspaces(&layout)
     }
 
     fn parse(
@@ -399,4 +405,116 @@ fn mtime_millis(metadata: &fs::Metadata) -> i64 {
         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|duration| duration.as_millis() as i64)
         .unwrap_or(0)
+}
+
+fn decode_cursor_folder_uri(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let rest = if let Some(r) = trimmed.strip_prefix("file://") {
+        r
+    } else if trimmed.starts_with('/') {
+        return Some(trimmed.to_owned());
+    } else {
+        return None;
+    };
+    let path_part = rest.strip_prefix("localhost").unwrap_or(rest);
+    let bytes = path_part.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(h), Some(l)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push((h * 16 + l) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    let decoded = String::from_utf8(out).ok()?;
+    let decoded = decoded.trim();
+    if decoded.is_empty() {
+        None
+    } else {
+        Some(decoded.to_owned())
+    }
+}
+
+/// Strictly read-only scan of existing Cursor / Grok Build workspaces from
+/// `workspaceStorage/*/workspace.json` and `<cursor_dir>/projects/*`.
+pub fn scan_grok_registered_workspaces(layout: &GrokLayout) -> Vec<DiscoveredWorkspace> {
+    let mut by_key: HashMap<String, DiscoveredWorkspace> = HashMap::new();
+    let mut record = |workspace: &str, updated_at: i64| {
+        let trimmed = workspace.trim();
+        if trimmed.is_empty() || !Path::new(trimmed).is_dir() {
+            return;
+        }
+        let key = trimmed.replace('\\', "/").trim_end_matches('/').to_owned();
+        let entry = by_key.entry(key).or_insert_with(|| DiscoveredWorkspace {
+            source: GROK_PEER_ID,
+            workspace: trimmed.to_owned(),
+            name: Path::new(trimmed)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned()),
+            updated_at: 0,
+        });
+        if updated_at > entry.updated_at {
+            entry.updated_at = updated_at;
+        }
+    };
+
+    let ws_storage = layout.workspace_storage_dir();
+    if let Ok(entries) = fs::read_dir(&ws_storage) {
+        for entry in entries.flatten() {
+            let ws_json = entry.path().join("workspace.json");
+            if !ws_json.is_file() {
+                continue;
+            }
+            let mtime = fs::metadata(&ws_json).map(|m| mtime_millis(&m)).unwrap_or(0);
+            let Ok(raw) = fs::read_to_string(&ws_json) else {
+                continue;
+            };
+            let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            if let Some(folder) = val.get("folder").and_then(Value::as_str)
+                && let Some(decoded) = decode_cursor_folder_uri(folder)
+            {
+                record(&decoded, mtime);
+            }
+        }
+    }
+
+    let (_, acp_by_slug) = load_acp_session_metadata(&layout.cursor_dir);
+    let projects_dir = layout.projects_dir();
+    if let Ok(entries) = fs::read_dir(&projects_dir) {
+        for entry in entries.flatten() {
+            if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            let project_dir = entry.path();
+            let slug = entry.file_name().to_string_lossy().into_owned();
+            if slug.starts_with('.') {
+                continue;
+            }
+            let cwd = resolve_project_cwd(&project_dir, &slug, &acp_by_slug);
+            if !cwd.trim().is_empty() {
+                let mtime = fs::metadata(&project_dir)
+                    .map(|m| mtime_millis(&m))
+                    .unwrap_or(0);
+                record(&cwd, mtime);
+            }
+        }
+    }
+
+    let mut out: Vec<DiscoveredWorkspace> = by_key.into_values().collect();
+    out.sort_by(|a, b| a.workspace.cmp(&b.workspace));
+    out
 }

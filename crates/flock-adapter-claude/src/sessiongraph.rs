@@ -16,9 +16,10 @@ use crate::session_log::{
     to_parsed_session,
 };
 use flock_sessiongraph::{
-    DiscoveredPayload, DiscoveredSession, ParseLimits, ParsedSession, SessionGraphConfig,
-    SessionSourceScanner, WorkRecordRequest, WorkRecordResult,
+    DiscoveredPayload, DiscoveredSession, DiscoveredWorkspace, ParseLimits, ParsedSession,
+    SessionGraphConfig, SessionSourceScanner, WorkRecordRequest, WorkRecordResult,
 };
+use serde_json::Value;
 use std::collections::HashSet;
 use std::fs;
 use std::io::ErrorKind;
@@ -97,6 +98,57 @@ impl SessionSourceScanner for ClaudeSessionScanner {
 
         found.sort_by(|a, b| a.file_path.cmp(&b.file_path));
         found
+    }
+
+    fn scan_workspaces(&self, _config: &SessionGraphConfig) -> Vec<DiscoveredWorkspace> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for claude_home in &self.resolve_claude_roots() {
+            let ide_dir = claude_home.join("ide");
+            let Ok(entries) = fs::read_dir(&ide_dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("lock") {
+                    continue;
+                }
+                let updated_at = fs::metadata(&path)
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                let Ok(raw) = fs::read_to_string(&path) else {
+                    continue;
+                };
+                let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+                    continue;
+                };
+                let Some(folders) = val.get("workspaceFolders").and_then(Value::as_array) else {
+                    continue;
+                };
+                for folder in folders.iter().filter_map(Value::as_str) {
+                    let trimmed = folder.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let norm = trimmed.replace('\\', "/").trim_end_matches('/').to_owned();
+                    if seen.insert(norm) {
+                        out.push(DiscoveredWorkspace {
+                            source: CLAUDE_PEER_ID,
+                            workspace: trimmed.to_owned(),
+                            name: Path::new(trimmed)
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned()),
+                            updated_at,
+                        });
+                    }
+                }
+            }
+        }
+        out.sort_by(|a, b| a.workspace.cmp(&b.workspace));
+        out
     }
 
     fn parse(
