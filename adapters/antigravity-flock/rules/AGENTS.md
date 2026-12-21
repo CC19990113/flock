@@ -37,10 +37,10 @@ Flock's Antigravity plugin ships native lifecycle hooks (`hooks.json`) that auto
 Before calling another harness (`dsh`, `chatgpt`, `claude`, `grok`, `codebuddy_cn`, `zcode`, `qoder`, `kimi`, or any registered peer):
 
 1. Check `flock_roster` first. Do not send if `global_paused` is `true` or if the target peer has `can_be_called: false` or `online: false`.
-2. Discover workspaces and sessions with `flock_list_sessions(peer_id, ...)` (and `flock_sessiongraph` for older cross-harness context) to choose the right `session_strategy`:
+2. Discover workspaces and sessions with `flock_list_sessions(peer_id, ...)` (returns both `sessions` and known `workspaces`, including registered IDE projects) and `flock_sessiongraph(operation="workspaces", source=...)` to choose the right `session_strategy`:
    - **Existing session (`{"kind": "existing", "session_id": "<id>"}`)**: Resume an ongoing topic or matching `workspace_path` when `allow_reuse_session` is `true`. Prefer `idle` sessions; messages to `busy` sessions wait safely in Flock's Busy-Aware Idle Debounce Queue.
-   - **New session (`{"kind": "new", "title": "...", "cwd": "/abs/workspace/path"}`)**: Start fresh for unrelated tasks, workspaces without a matching session, or when `allow_reuse_session` is `false` (and `allow_new_session` is `true`). Always pass `cwd` for workspace-scoped tasks.
-   - **Auto (`{"kind": "auto"}`)**: Let `flockd` pick the best active/idle session automatically.
+   - **New session (`{"kind": "new", "title": "...", "cwd": "/abs/workspace/path"}`)**: Start fresh for unrelated tasks, workspaces without a matching session, or when `allow_reuse_session` is `false` (and `allow_new_session` is `true`). **Always pass `cwd` for workspace/repository-scoped tasks** — do NOT use bare `auto`, or the target may open in a temporary/scratch directory.
+   - **Auto (`{"kind": "auto"}`)**: Only for non-workspace chats or continuing an existing room thread. `flock_send` returns explicit `hints` when a coding peer is invoked without `cwd` or `session_id`.
 3. Activate the `flock` skill whenever initiating a multi-harness exchange or waiting for peer replies in the current conversation.
 
 ## Anti-Echo & Etiquette

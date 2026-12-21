@@ -555,11 +555,117 @@ async fn validate_and_enqueue_inner(
     }
     state.schedule_background_index();
 
+    let hints = build_send_workspace_hints(&state, &deliveries).await;
+
     Ok(SendMessageResponse {
         message_id: message.id,
         room_id: room.id,
         deliveries,
+        hints,
     })
+}
+
+pub(crate) fn is_scratch_or_sentinel_workspace(path: &str) -> bool {
+    let lower = path
+        .trim()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    if lower.is_empty() || lower == "antigravity" {
+        return true;
+    }
+    (lower.contains("/.gemini/antigravity/brain/")
+        || lower.contains("/.gemini/antigravity-cli/brain/")
+        || lower.contains("/.gemini/antigravity-ide/brain/"))
+        && lower.ends_with("/scratch")
+}
+
+async fn build_send_workspace_hints(
+    state: &Arc<HubState>,
+    deliveries: &[DeliveryRecord],
+) -> Vec<String> {
+    let mut hints = Vec::new();
+    let mut seen_peers = std::collections::HashSet::new();
+    for d in deliveries {
+        if d.target_peer.eq_ignore_ascii_case("human") {
+            continue;
+        }
+        let Ok(Some(peer)) = state.store.get_peer(&d.target_peer) else {
+            continue;
+        };
+        if matches!(peer.harness_kind, flock_core::HarnessKind::Cloud) {
+            continue;
+        }
+        if !seen_peers.insert(peer.id.clone()) {
+            continue;
+        }
+
+        let sg_src = crate::state::sessiongraph_source_for_harness(peer.harness_kind)
+            .unwrap_or(peer.id.as_str());
+
+        match &d.session_strategy {
+            SessionStrategy::Existing { session_id } => {
+                if let Some(adapter) = state.runtime_adapter(peer.harness_kind)
+                    && !adapter.can_resume_session(&peer, session_id).await
+                {
+                    hints.push(format!(
+                        "Target '{}' session '{}' is an idle Desktop App session without an active flock_wait_inbox listener (delivery will park in waiting_idle). For immediate execution, pass session_strategy={{\"kind\":\"new\",\"cwd\":\"/abs/workspace/path\"}}.",
+                        peer.id, session_id
+                    ));
+                }
+            }
+            SessionStrategy::New { cwd: None, .. } => {
+                hints.push(format_missing_workspace_hint(state, &peer, sg_src).await);
+            }
+            SessionStrategy::Auto => {
+                let pinned_non_scratch = match d.target_session.as_deref() {
+                    Some(sid) => state
+                        .resolve_session_workspace(&peer.id, sid)
+                        .await
+                        .is_some_and(|w| !is_scratch_or_sentinel_workspace(&w)),
+                    None => false,
+                };
+                if !pinned_non_scratch {
+                    hints.push(format_missing_workspace_hint(state, &peer, sg_src).await);
+                }
+            }
+            SessionStrategy::New { cwd: Some(c), .. } if c.trim().is_empty() => {
+                hints.push(format_missing_workspace_hint(state, &peer, sg_src).await);
+            }
+            SessionStrategy::New { cwd: Some(_), .. } => {}
+        }
+    }
+    hints
+}
+
+async fn format_missing_workspace_hint(
+    state: &Arc<HubState>,
+    peer: &PeerProfile,
+    sg_src: &str,
+) -> String {
+    let mut base = format!(
+        "Target '{}' was invoked without an explicit workspace cwd or session_id; it may open in a temporary/scratch directory instead of a project workspace. Discover workspaces with flock_list_sessions(peer_id='{}') or flock_sessiongraph(operation='workspaces', source='{}'), then pass session_strategy={{\"kind\":\"new\",\"cwd\":\"/abs/workspace/path\"}} or {{\"kind\":\"existing\",\"session_id\":\"...\"}}.",
+        peer.id, peer.id, sg_src
+    );
+    if !matches!(peer.endpoint, PeerEndpoint::Remote { .. }) {
+        let stored_sessions = state.store.list_sessions(Some(&peer.id)).unwrap_or_default();
+        let ws_vals = state
+            .list_known_workspaces_for_peer(&peer.id, &stored_sessions, 5)
+            .await;
+        let samples: Vec<String> = ws_vals
+            .into_iter()
+            .filter_map(|v| {
+                v.get("workspace")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+            })
+            .take(5)
+            .collect();
+        if !samples.is_empty() {
+            base.push_str(&format!(" Known workspaces: {:?}.", samples));
+        }
+    }
+    base
 }
 
 fn delivery_targets_cloud_pull(state: &HubState, d: &DeliveryRecord) -> bool {
@@ -764,6 +870,8 @@ async fn resolve_initial_session(
             let room_msgs = state.store.list_room_messages(room_id, 50)?;
             let recent_deliveries = state.store.list_deliveries(None, 200)?;
 
+            let mut fallback_room_workspace: Option<String> = None;
+
             // 1. Reply-to affinity: if replying to a specific message from `peer`, route back to its `from_session`
             if let Some(parent_id) = reply_to {
                 if let Some(parent) = state.store.get_message(parent_id)? {
@@ -777,21 +885,37 @@ async fn resolve_initial_session(
                                 &room_msgs,
                                 &recent_deliveries,
                             ) {
-                                return Ok(Some(sid));
+                                let can_resume = if peer.permissions.allow_new_session
+                                    && let Some(adapter) = state.runtime_adapter(peer.harness_kind)
+                                {
+                                    adapter.can_resume_session(peer, &sid).await
+                                } else {
+                                    true
+                                };
+                                if can_resume {
+                                    return Ok(Some(sid));
+                                }
+                                if fallback_room_workspace.is_none()
+                                    && let Some(ws) =
+                                        state.resolve_session_workspace(&peer.id, &sid).await
+                                    && !is_scratch_or_sentinel_workspace(&ws)
+                                {
+                                    fallback_room_workspace = Some(ws);
+                                }
                             }
                         }
                     }
                 }
             }
 
-            // 2. Room history affinity: newest message in this room originating from `peer`
-            if let Some(sid) = room_msgs
+            // 2. Room history affinity: newest resumable message in this room originating from `peer`
+            for sid in room_msgs
                 .iter()
                 .rev()
                 .filter(|m| m.from_peer == peer.id)
                 .filter_map(|m| m.from_session.as_ref())
                 .map(|s| s.trim())
-                .find(|sid| {
+                .filter(|sid| {
                     !sid.is_empty()
                         && !is_session_owned_by_other_peer(
                             state,
@@ -802,13 +926,27 @@ async fn resolve_initial_session(
                             &recent_deliveries,
                         )
                 })
-                .map(str::to_string)
             {
-                return Ok(Some(sid));
+                let can_resume = if peer.permissions.allow_new_session
+                    && let Some(adapter) = state.runtime_adapter(peer.harness_kind)
+                {
+                    adapter.can_resume_session(peer, sid).await
+                } else {
+                    true
+                };
+                if can_resume {
+                    return Ok(Some(sid.to_string()));
+                }
+                if fallback_room_workspace.is_none()
+                    && let Some(ws) = state.resolve_session_workspace(&peer.id, sid).await
+                    && !is_scratch_or_sentinel_workspace(&ws)
+                {
+                    fallback_room_workspace = Some(ws);
+                }
             }
 
-            // 3. Room delivery affinity: prefer Delivered deliveries in this room targeting `peer`
-            if let Some(sid) = recent_deliveries
+            // 3. Room delivery affinity: prefer Delivered resumable deliveries in this room targeting `peer`
+            for sid in recent_deliveries
                 .iter()
                 .filter(|d| {
                     d.room_id == room_id
@@ -817,7 +955,7 @@ async fn resolve_initial_session(
                 })
                 .filter_map(|d| d.target_session.as_deref())
                 .map(str::trim)
-                .find(|sid| {
+                .filter(|sid| {
                     !sid.is_empty()
                         && !is_session_owned_by_other_peer(
                             state,
@@ -828,11 +966,25 @@ async fn resolve_initial_session(
                             &recent_deliveries,
                         )
                 })
-                .map(str::to_string)
             {
-                return Ok(Some(sid));
+                let can_resume = if peer.permissions.allow_new_session
+                    && let Some(adapter) = state.runtime_adapter(peer.harness_kind)
+                {
+                    adapter.can_resume_session(peer, sid).await
+                } else {
+                    true
+                };
+                if can_resume {
+                    return Ok(Some(sid.to_string()));
+                }
+                if fallback_room_workspace.is_none()
+                    && let Some(ws) = state.resolve_session_workspace(&peer.id, sid).await
+                    && !is_scratch_or_sentinel_workspace(&ws)
+                {
+                    fallback_room_workspace = Some(ws);
+                }
             }
-            if let Some(sid) = recent_deliveries
+            for sid in recent_deliveries
                 .iter()
                 .filter(|d| {
                     d.room_id == room_id
@@ -842,7 +994,7 @@ async fn resolve_initial_session(
                 })
                 .filter_map(|d| d.target_session.as_deref())
                 .map(str::trim)
-                .find(|sid| {
+                .filter(|sid| {
                     !sid.is_empty()
                         && !is_session_owned_by_other_peer(
                             state,
@@ -853,12 +1005,28 @@ async fn resolve_initial_session(
                             &recent_deliveries,
                         )
                 })
-                .map(str::to_string)
             {
-                return Ok(Some(sid));
+                let can_resume = if peer.permissions.allow_new_session
+                    && let Some(adapter) = state.runtime_adapter(peer.harness_kind)
+                {
+                    adapter.can_resume_session(peer, sid).await
+                } else {
+                    true
+                };
+                if can_resume {
+                    return Ok(Some(sid.to_string()));
+                }
+                if fallback_room_workspace.is_none()
+                    && let Some(ws) = state.resolve_session_workspace(&peer.id, sid).await
+                    && !is_scratch_or_sentinel_workspace(&ws)
+                {
+                    fallback_room_workspace = Some(ws);
+                }
             }
 
-            let caller_workspace = resolve_caller_workspace(state, from_peer, from_session).await;
+            let caller_workspace = resolve_caller_workspace(state, from_peer, from_session)
+                .await
+                .or(fallback_room_workspace);
 
             // 4. Delegate to registered HarnessRuntimeAdapter when present
             if let Some(adapter) = state.runtime_adapter(peer.harness_kind) {
@@ -1061,7 +1229,21 @@ pub async fn run_queue_tick(state: &Arc<HubState>) -> Result<Option<Instant>> {
             continue;
         };
 
-        let is_idle = is_target_idle(state, &peer, &session_key).await?;
+        let mut is_idle = is_target_idle(state, &peer, &session_key).await?;
+        // Unblock `Auto` deliveries pinned to an idle unlistened App-only session by letting
+        // them proceed into dispatch, where the adapter can open a fresh visible conversation.
+        if !is_idle
+            && !is_new_session_key(&session_key)
+            && peer.permissions.allow_new_session
+            && deliveries
+                .iter()
+                .all(|d| matches!(d.session_strategy, SessionStrategy::Auto))
+            && let Some(adapter) = state.runtime_adapter(peer.harness_kind)
+            && adapter.is_online(&peer).await
+            && !adapter.can_resume_session(&peer, &session_key).await
+        {
+            is_idle = true;
+        }
         if !is_idle {
             // Busy / WaitingApproval / Offline -> reset any Debouncing back to WaitingIdle!
             for d in deliveries {
@@ -2257,5 +2439,251 @@ mod tests {
         assert!(batch.contains("First part"));
         assert!(batch.contains("Follow-up reply"));
         assert!(batch.contains("spec.md (file:///spec.md)"));
+    }
+
+    #[tokio::test]
+    async fn send_returns_explicit_workspace_hints_when_missing_cwd_or_session() {
+        let store = FlockStore::open_in_memory().unwrap();
+        let agy = test_peer("antigravity", flock_core::HarnessKind::Antigravity);
+        let codex = test_peer("chatgpt", flock_core::HarnessKind::ChatGpt);
+        store.upsert_peer(&agy).unwrap();
+        store.upsert_peer(&codex).unwrap();
+        store
+            .upsert_session(&SessionRef {
+                peer_id: "antigravity".to_string(),
+                session_id: "agy-ws-1".to_string(),
+                title: Some("flock".to_string()),
+                workspace_path: Some("/Users/dev/flock".to_string()),
+                run_state: RunState::Idle,
+                updated_at: 100,
+                summary: None,
+            })
+            .unwrap();
+        let state = Arc::new(HubState::new(store));
+
+        // 1. Bare `auto` with no workspace -> explicit hint returned with known workspace.
+        let bare_auto = validate_and_enqueue(
+            &state,
+            SendMessageRequest {
+                from_peer: Some("chatgpt".to_string()),
+                from_session: None,
+                room_id: None,
+                room_title: Some("Hint test".to_string()),
+                targets: vec![TargetRoute {
+                    peer_id: "antigravity".to_string(),
+                    session_strategy: SessionStrategy::Auto,
+                }],
+                content: "check /Users/dev/flock".to_string(),
+                reply_to: None,
+                attachments: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(bare_auto.hints.len(), 1);
+        assert!(bare_auto.hints[0].contains("flock_list_sessions"));
+        assert!(bare_auto.hints[0].contains("session_strategy"));
+        assert!(bare_auto.hints[0].contains("/Users/dev/flock"));
+
+        // 2. Explicit `new` with `cwd` -> no hint.
+        let with_cwd = validate_and_enqueue(
+            &state,
+            SendMessageRequest {
+                from_peer: Some("chatgpt".to_string()),
+                from_session: None,
+                room_id: None,
+                room_title: Some("Cwd test".to_string()),
+                targets: vec![TargetRoute {
+                    peer_id: "antigravity".to_string(),
+                    session_strategy: SessionStrategy::New {
+                        title: Some("Work".to_string()),
+                        cwd: Some("/Users/dev/flock".to_string()),
+                    },
+                }],
+                content: "do work".to_string(),
+                reply_to: None,
+                attachments: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(with_cwd.hints.is_empty());
+
+        // 3. Explicit `existing` pointing to a resumable session -> no hint.
+        let with_existing = validate_and_enqueue(
+            &state,
+            SendMessageRequest {
+                from_peer: Some("chatgpt".to_string()),
+                from_session: None,
+                room_id: None,
+                room_title: Some("Existing test".to_string()),
+                targets: vec![TargetRoute {
+                    peer_id: "antigravity".to_string(),
+                    session_strategy: SessionStrategy::Existing {
+                        session_id: "agy-ws-1".to_string(),
+                    },
+                }],
+                content: "continue".to_string(),
+                reply_to: None,
+                attachments: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(with_existing.hints.is_empty());
+    }
+
+    #[test]
+    fn scratch_workspace_detection_matches_antigravity_scratch_only() {
+        assert!(is_scratch_or_sentinel_workspace("antigravity"));
+        assert!(is_scratch_or_sentinel_workspace(
+            "/Users/admin/.gemini/antigravity/brain/96c97aac-c4ab/scratch"
+        ));
+        assert!(is_scratch_or_sentinel_workspace(
+            "C:\\Users\\dev\\.gemini\\antigravity-cli\\brain\\abc\\scratch\\"
+        ));
+        assert!(!is_scratch_or_sentinel_workspace("/Users/admin/www/flock"));
+        assert!(!is_scratch_or_sentinel_workspace(
+            "/Users/admin/www/my-scratch"
+        ));
+    }
+
+    #[tokio::test]
+    async fn auto_skips_unresumable_app_only_session_while_existing_warns() {
+        struct UnresumableAppAdapter;
+
+        #[async_trait::async_trait]
+        impl flock_core::HarnessRuntimeAdapter for UnresumableAppAdapter {
+            fn kind(&self) -> flock_core::HarnessKind {
+                flock_core::HarnessKind::Antigravity
+            }
+            fn capabilities(&self) -> flock_core::AdapterCapabilities {
+                flock_core::AdapterCapabilities::default()
+            }
+            async fn is_online(&self, _peer: &PeerProfile) -> bool {
+                true
+            }
+            async fn list_sessions(
+                &self,
+                _peer: &PeerProfile,
+                _filter: &flock_core::SessionFilter,
+            ) -> flock_core::Result<Vec<SessionRef>> {
+                Ok(Vec::new())
+            }
+            async fn resolve_auto_session(
+                &self,
+                _peer: &PeerProfile,
+                _ctx: &AdapterRoutingContext,
+            ) -> flock_core::Result<Option<String>> {
+                Ok(None)
+            }
+            async fn refresh_session_states(
+                &self,
+                _peer: &PeerProfile,
+                _session_ids: &[String],
+            ) -> flock_core::Result<Vec<SessionRef>> {
+                Ok(Vec::new())
+            }
+            async fn is_session_idle(
+                &self,
+                _peer: &PeerProfile,
+                _session_key: &str,
+            ) -> flock_core::Result<bool> {
+                Ok(false)
+            }
+            async fn can_resume_session(&self, _peer: &PeerProfile, session_key: &str) -> bool {
+                session_key != "app-only-idle"
+            }
+            async fn dispatch(
+                &self,
+                req: AdapterDispatchRequest,
+            ) -> flock_core::Result<flock_core::AdapterDispatchOutcome> {
+                Ok(flock_core::AdapterDispatchOutcome {
+                    actual_session_id: req.session_key,
+                    channel: "app_ls".to_string(),
+                    delivered: true,
+                    defer_reason: None,
+                    direct_reply: None,
+                })
+            }
+        }
+
+        let store = FlockStore::open_in_memory().unwrap();
+        let agy = test_peer("antigravity", flock_core::HarnessKind::Antigravity);
+        let codex = test_peer("chatgpt", flock_core::HarnessKind::ChatGpt);
+        store.upsert_peer(&agy).unwrap();
+        store.upsert_peer(&codex).unwrap();
+        store
+            .upsert_session(&SessionRef {
+                peer_id: "antigravity".to_string(),
+                session_id: "app-only-idle".to_string(),
+                title: Some("App only".to_string()),
+                workspace_path: Some("/Users/dev/project-x".to_string()),
+                run_state: RunState::Idle,
+                updated_at: 100,
+                summary: None,
+            })
+            .unwrap();
+        store.ensure_room(Some("room-app-only"), Some("App")).unwrap();
+        store
+            .insert_message(&ChatMessage {
+                id: "msg-app-1".to_string(),
+                room_id: "room-app-only".to_string(),
+                from_peer: "antigravity".to_string(),
+                from_session: Some("app-only-idle".to_string()),
+                content: "initial".to_string(),
+                reply_to: None,
+                hop_count: 1,
+                attachments: Vec::new(),
+                created_at: 1000,
+            })
+            .unwrap();
+
+        let mut state = HubState::new(store);
+        Arc::get_mut(&mut state)
+            .expect("exclusive Arc in test")
+            .runtime_adapters
+            .insert(
+                flock_core::HarnessKind::Antigravity,
+                Arc::new(UnresumableAppAdapter),
+            );
+
+        // 1. `Auto` follow-up skips the unresumable AppOnly session so it won't deadlock in WaitingIdle.
+        let resolved = resolve_initial_session(
+            &state,
+            &agy,
+            &SessionStrategy::Auto,
+            "room-app-only",
+            Some("msg-app-1"),
+            "chatgpt",
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolved, None);
+
+        // 2. Explicit `Existing` targeting the unresumable AppOnly session stays pinned and emits waiting_idle hint.
+        let resp = validate_and_enqueue(
+            &state,
+            SendMessageRequest {
+                from_peer: Some("chatgpt".to_string()),
+                from_session: None,
+                room_id: Some("room-app-only".to_string()),
+                room_title: None,
+                targets: vec![TargetRoute {
+                    peer_id: "antigravity".to_string(),
+                    session_strategy: SessionStrategy::Existing {
+                        session_id: "app-only-idle".to_string(),
+                    },
+                }],
+                content: "follow up".to_string(),
+                reply_to: None,
+                attachments: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.deliveries[0].target_session.as_deref(), Some("app-only-idle"));
+        assert!(resp.hints.iter().any(|h| h.contains("waiting_idle")));
     }
 }

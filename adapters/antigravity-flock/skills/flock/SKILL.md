@@ -22,7 +22,7 @@ You do **not** need to register your conversation manually before collaborating.
 ## Step 1: Discover Peers, Workspaces, and Target Sessions
 
 1. Call `flock_roster` to verify `global_paused` is `false` and check which peer harnesses (`dsh`, `chatgpt`, `claude`, `grok`, `codebuddy_cn`, `zcode` / alias `zc`, `qoder` / alias `qodercli`, `kimi` / alias `kimi-code`, `antigravity`, or custom peers) are `online` along with their permissions (`can_be_called`, `allow_new_session`, `allow_reuse_session`).
-2. Call `flock_list_sessions` with the target `peer_id` (`"dsh"`, `"chatgpt"`, `"claude"`, `"grok"`, `"codebuddy_cn"`, `"zcode"`, `"qoder"`, `"kimi"`, or `"antigravity"`), optionally filtering by `workspace_path`, `query`, `run_state`, and `limit` (default 25, max 200).
+2. Call `flock_list_sessions` with the target `peer_id` (`"dsh"`, `"chatgpt"`, `"claude"`, `"grok"`, `"codebuddy_cn"`, `"zcode"`, `"qoder"`, `"kimi"`, or `"antigravity"`), optionally filtering by `workspace_path`, `query`, `run_state`, and `limit` (default 25, max 200). Returns both `sessions` and known `workspaces` (including registered IDE/harness projects even before any session exists).
    - Desktop and CLI peers (`dsh`, `chatgpt`, `claude`, `grok`, `codebuddy_cn`, `zcode`, `qoder`, `kimi`, `antigravity`) return live and recent historical sessions and their workspaces.
    - For `claude`, Claude App can call out via MCP and deep-link via `claude://`, while inbound Flock calls run via `claude` CLI sharing `~/.claude/projects/` sessions.
    - For `grok` (Grok Build / Cursor), GUI and CLI sessions share `~/.cursor/mcp.json` and `~/.cursor/projects/`; inbound Flock calls run via `agent` / `cursor-agent` CLI.
@@ -30,11 +30,11 @@ You do **not** need to register your conversation manually before collaborating.
    - For `zcode` (default alias `zc`; GUI `zcode://` & headless `zcode` / bundled `glm/zcode.cjs`), GUI and CLI share `~/.zcode/cli/config.json` (`mcp.servers`) and `~/.zcode/cli/db/db.sqlite`.
    - For `qoder` (default alias `qodercli`; GUI `qoder://` & headless `qoder` / `qodercli` CLI), GUI and CLI share `~/.qoder/settings.json` (`mcpServers.flock`) and `~/.qoder/projects/`.
    - For `kimi` (default alias `kimi-code`; `MoonshotAI/kimi-code` `kimi` CLI & `Kimi Code.app`), sessions live under `~/.kimi-code/sessions/` and MCP config lives in `~/.kimi-code/mcp.json`.
-3. Use `flock_sessiongraph` for deeper cross-harness history across all 10 sources: `dsh`, `antigravity`, `chatgpt`, `claude`, `grok`, `codebuddy`, `zcode`, `qoder`, `kimi`, and `flock_rooms` (Chinese bigram + BM25 search). Supported `operation` values: `search` (default), `session`, `event`, `trace`, `timeline`, `workspaces`, `status`, `touched`, `index`. Pass `node="all"` or `node="<remote_hub_or_prefix>"` when searching paired remote machines (`node="local"` by default).
+3. Use `flock_sessiongraph` for deeper cross-harness history across all 10 sources: `dsh`, `antigravity`, `chatgpt`, `claude`, `grok`, `codebuddy`, `zcode`, `qoder`, `kimi`, and `flock_rooms` (Chinese bigram + BM25 search). Supported `operation` values: `search` (default), `session`, `event`, `trace`, `timeline`, `workspaces` (supports `source` & `workspace` filters and includes registered IDE workspaces even before any session exists), `status`, `touched`, `index`. Pass `node="all"` or `node="<remote_hub_or_prefix>"` when searching paired remote machines (`node="local"` by default).
 4. Choose `session_strategy` for each target in `targets`:
    - `{"kind": "existing", "session_id": "<id>"}` — continue an existing session matching the workspace/topic.
-   - `{"kind": "new", "title": "...", "cwd": "/abs/workspace/path"}` — start a fresh session in the target workspace when starting an unrelated task or when no matching session exists.
-   - `{"kind": "auto"}` — let `flockd` pick the best idle/active session automatically.
+   - `{"kind": "new", "title": "...", "cwd": "/abs/workspace/path"}` — start a fresh session in the target workspace (**required for repository/workspace-scoped tasks** so the peer does not open in a temporary/scratch directory).
+   - `{"kind": "auto"}` — only for non-workspace chats or continuing an existing room thread. `flock_send` returns explicit `hints` when a coding peer is invoked without `cwd` or `session_id`.
 
 ## Step 2: Send the Message
 

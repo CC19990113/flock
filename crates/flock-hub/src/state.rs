@@ -1534,6 +1534,87 @@ impl HubState {
         merged
     }
 
+    /// Lists known non-scratch workspaces for `peer_id` by combining `sessions` and
+    /// SessionGraph's `workspaces` operation (which includes registered IDE projects).
+    pub async fn list_known_workspaces_for_peer(
+        &self,
+        peer_id: &str,
+        sessions: &[SessionRef],
+        limit: usize,
+    ) -> Vec<Value> {
+        let mut by_key: HashMap<String, Value> = HashMap::new();
+        let norm_key = |p: &str| {
+            let t = p.trim().replace('\\', "/");
+            let t = t.trim_end_matches('/');
+            if cfg!(windows) {
+                t.to_ascii_lowercase()
+            } else {
+                t.to_owned()
+            }
+        };
+
+        let sg_source = self
+            .store
+            .get_peer(peer_id)
+            .ok()
+            .flatten()
+            .and_then(|p| sessiongraph_source_for_harness(p.harness_kind));
+
+        if let Some(source) = sg_source {
+            let sg = Arc::clone(&self.sessiongraph);
+            let src = source.to_string();
+            let res = tokio::task::spawn_blocking(move || {
+                sg.query(SessionGraphQuery {
+                    operation: Some("workspaces".to_string()),
+                    source: Some(src),
+                    limit: Some(limit.max(1)),
+                    ..SessionGraphQuery::default()
+                })
+            })
+            .await;
+            if let Ok(Ok(val)) = res
+                && let Some(arr) = val.get("workspaces").and_then(Value::as_array)
+            {
+                for item in arr {
+                    if let Some(ws) = item.get("workspace").and_then(Value::as_str) {
+                        let trimmed = ws.trim();
+                        if !trimmed.is_empty()
+                            && !crate::queue::is_scratch_or_sentinel_workspace(trimmed)
+                        {
+                            by_key.insert(norm_key(trimmed), item.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        for s in sessions {
+            if let Some(ws) = s.workspace_path.as_deref() {
+                let trimmed = ws.trim();
+                if !trimmed.is_empty() && !crate::queue::is_scratch_or_sentinel_workspace(trimmed) {
+                    let key = norm_key(trimmed);
+                    by_key.entry(key).or_insert_with(|| {
+                        serde_json::json!({
+                            "workspace": trimmed,
+                            "sessions": 1,
+                            "lastAt": s.updated_at.saturating_mul(1000),
+                            "registered": false,
+                        })
+                    });
+                }
+            }
+        }
+
+        let mut out: Vec<Value> = by_key.into_values().collect();
+        out.sort_by(|a, b| {
+            let tb = b.get("lastAt").and_then(Value::as_i64).unwrap_or(0);
+            let ta = a.get("lastAt").and_then(Value::as_i64).unwrap_or(0);
+            tb.cmp(&ta)
+        });
+        out.truncate(limit);
+        out
+    }
+
     /// Resolves a session's working directory (`cwd`) from `flock-store` first,
     /// falling back to `SessionGraphEngine` metadata when available.
     pub async fn resolve_session_workspace(

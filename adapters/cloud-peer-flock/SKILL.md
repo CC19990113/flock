@@ -90,9 +90,10 @@ Use this flow when you initiate a task toward a local peer (e.g. `antigravity`, 
      "origin_peer_id": "<your_peer_id>",
      "target_peer_id": "antigravity",
      "content": "<clear task instruction>",
-     "session_strategy": { "kind": "auto" }
+     "session_strategy": { "kind": "new", "title": "<short title>", "cwd": "/abs/target/workspace" }
    }
    ```
+   - **Always pass `session_strategy.cwd` (or `{"kind":"existing","session_id":"..."}`) for repository/workspace-scoped tasks** instead of bare `{"kind":"auto"}`, otherwise the target agent may open in a temporary/scratch directory.
    - Response returns `remote_room_id` and `message_id`.
    - Reuse `origin_room_id` to continue the same isolated `[Remote]` room.
    - Passing `target_room_id` only succeeds if that room is already owned by your token/node (otherwise `403`).

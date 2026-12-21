@@ -263,7 +263,7 @@ pub struct McpAttachment {
 pub struct McpTargetRoute {
     /// Target peer ID or configured alias (e.g. "dsh", "antigravity", "chatgpt", "claude" or alias "cc", "grok", "codebuddy_cn", "zcode" / "zc", "qoder" / "qodercli", "kimi" / "kimi-code", or "human" when replying directly to a human-initiated room message).
     pub peer_id: String,
-    /// Session routing strategy: "auto", {"kind":"auto"}, {"kind":"new","title":"...","cwd":"..."}, or {"kind":"existing","session_id":"..."}.
+    /// Session routing strategy. For repository/workspace tasks, avoid bare "auto": discover workspaces via `flock_list_sessions` or `flock_sessiongraph(operation="workspaces", source=...)` and pass {"kind":"new","title":"...","cwd":"/abs/workspace/path"} or {"kind":"existing","session_id":"..."}. Otherwise the target may open in a temporary/scratch workspace.
     #[serde(default)]
     pub session_strategy: Option<Value>,
 }
@@ -580,7 +580,7 @@ impl FlockMcpServer {
         }))
     }
 
-    #[tool(description = "List known sessions/conversations and their Idle/Busy state for a given Flock peer ID or alias (enriched with SessionGraph history; `updated_at` is Unix seconds), with optional workspace_path, query, run_state, limit, and offset filters.")]
+    #[tool(description = "List known sessions/conversations (with Idle/Busy state) and known `workspaces` (including registered IDE/harness projects even before any session exists) for a given Flock peer ID or alias. `updated_at` is Unix seconds.")]
     pub async fn flock_list_sessions(
         &self,
         Parameters(params): Parameters<ListSessionsParams>,
@@ -612,13 +612,18 @@ impl FlockMcpServer {
             .list_sessions_filtered_for_peer(&canonical_peer_id, &filter)
             .await
             .map_err(map_flock_err)?;
+        let workspaces = self
+            .state
+            .list_known_workspaces_for_peer(&canonical_peer_id, &sessions, 25)
+            .await;
         json_result(json!({
             "peer_id": canonical_peer_id,
             "sessions": sessions,
+            "workspaces": workspaces,
         }))
     }
 
-    #[tool(description = "Send a non-blocking message to one or more Flock peer targets (by peer ID or configured alias, or \"human\" to post a reply directly into the Flock Room UI). Enforces permissions, hop limit, echo guard, and Busy-Aware Idle debounce delivery.")]
+    #[tool(description = "Send a non-blocking message to one or more Flock peer targets (by peer ID or alias, or \"human\"). IMPORTANT for coding/repo tasks: call `flock_list_sessions` or `flock_sessiongraph(operation=\"workspaces\", source=...)` first and pass explicit `session_strategy: {\"kind\":\"new\",\"cwd\":\"/abs/path\"}` or `{\"kind\":\"existing\",\"session_id\":\"...\"}` instead of bare \"auto\", otherwise the target may open in a temporary/scratch directory. Responses include `hints` when workspace info is missing.")]
     pub async fn flock_send(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -746,7 +751,7 @@ impl FlockMcpServer {
         }))
     }
 
-    #[tool(description = "Query or index the cross-harness SessionGraph across local and connected remote Flock machines (dsh, antigravity, chatgpt, claude, grok, codebuddy, zcode, qoder, kimi, flock_rooms). Supports operations: search (default), session, event, trace, timeline, workspaces, status, touched, index, and optional `node` ('all', 'local', or remote hub prefix/ID).")]
+    #[tool(description = "Query or index the cross-harness SessionGraph across local and connected remote Flock machines (dsh, antigravity, chatgpt, claude, grok, codebuddy, zcode, qoder, kimi, flock_rooms). Supports operations: search (default), session, event, trace, timeline, workspaces (supports `source` & `workspace` filters and includes registered IDE/harness workspaces even before any session exists), status, touched, index, and optional `node` ('all', 'local', or remote hub prefix/ID).")]
     pub async fn flock_sessiongraph(
         &self,
         Parameters(params): Parameters<SessionGraphParams>,

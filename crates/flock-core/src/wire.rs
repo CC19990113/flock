@@ -71,6 +71,8 @@ pub struct SendMessageResponse {
     pub message_id: String,
     pub room_id: String,
     pub deliveries: Vec<DeliveryRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hints: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
