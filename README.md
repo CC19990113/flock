@@ -124,7 +124,31 @@ flowchart LR
 
 ---
 
-## Downloads & Installation (macOS & Windows)
+## Downloads & Installation (Desktop, Standalone CLI & npm)
+
+### Standalone CLI & Local Web Console (macOS, Linux & Windows)
+Run Flock headlessly without installing the desktop app — includes all 9 adapters, MCP gateway, SessionGraph, Goal DAG, and an embedded **loopback-only Web Console** (`flock web`):
+
+```bash
+# Via npm (exposes both `flock` and `agent-flock` commands; Node >= 18)
+npm install -g agent-flock
+# or try without global install
+npx agent-flock --help
+
+# Or via one-line installer (SHA-256 verified)
+curl -fsSL https://raw.githubusercontent.com/CC19990113/flock/master/scripts/install.sh | sh
+# Windows PowerShell:
+# irm https://raw.githubusercontent.com/CC19990113/flock/master/scripts/install.ps1 | iex
+
+# 3-step setup
+flock init                                   # Detect local AI CLIs, wire Flock, start daemon
+flock web                                    # Open the local Web Console in your browser (--no-open for SSH)
+flock federation invite create               # Share a 10-min one-time flock-invite:// code
+flock federation connect <flock-invite://..> # Pair bidirectionally with another computer
+flock self-update                            # Upgrade standalone CLI in place
+```
+
+### Desktop App Installers (macOS & Windows)
 
 Prebuilt installers bundle **Flock Desktop**, **`flock` CLI (including `flockd`)**, and self-contained adapter assets—no Rust or Node toolchain required. Download from **[GitHub Releases](https://github.com/CC19990113/flock/releases/latest)** (verified with `SHA256SUMS.txt`):
 
