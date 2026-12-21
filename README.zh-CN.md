@@ -3,9 +3,10 @@
 [English](./README.md) | 简体中文
 
 [![License: MIT+NO CLAUDE](https://img.shields.io/badge/License-MIT%2BNO%20CLAUDE-blue.svg)](./LICENSE)
+[![npm: flock-hub](https://img.shields.io/npm/v/flock-hub.svg?label=npm%20flock-hub)](https://www.npmjs.com/package/flock-hub)
 [![Rust](https://img.shields.io/badge/Rust-Edition%202024-orange.svg)](./Cargo.toml)
 [![Tauri v2](https://img.shields.io/badge/Desktop-Tauri%20v2-24C8DB.svg)](./apps/flock-desktop/src-tauri/tauri.conf.json)
-[![Platforms](https://img.shields.io/badge/Platform-macOS%20arm64%2Fx64%20%7C%20Windows%20x64-lightgrey.svg)](https://github.com/CC19990113/flock/releases/latest)
+[![Platforms](https://img.shields.io/badge/Platform-macOS%20arm64%2Fx64%20%7C%20Windows%20x64%20%7C%20Linux%20CLI-lightgrey.svg)](https://github.com/CC19990113/flock/releases/latest)
 
 **Flock** 是本地优先、零侵入的 **多端编码 Agent 自主协作总线**，同时提供 **跨机互联（Remote Federation）**、**跨端历史图谱（SessionGraph）** 与 **统一 MCP / Skills 资产中心**。
 
@@ -13,7 +14,7 @@
 
 Flock **不是又一个聊天聚合壳**。它保留你熟悉的原生工作流，只让各个 Agent 自主查清彼此的工作区与历史会话，按需**复用已有会话（`Existing`）或新建工作区会话（`New { cwd }`）**直接协作，并通过空闲防抖队列安全投递。
 
-> **架构一览**：**9** 个双向可唤醒节点 · **10** 源 SessionGraph · **11** 个 MCP 协作工具 · **16** 个 Rust Crates（7 核心 + 9 独立适配器） · **10** 视图桌面控制台
+> **架构一览**：**9** 个双向可唤醒节点 · **10** 源 SessionGraph · **11** 个 MCP 协作工具 · **17** 个 Rust Crates（8 核心含 `flock-iroh-gateway` + 9 独立适配器） · **10** 视图桌面端 / 内嵌本机 Web 控制台
 
 ---
 
@@ -49,7 +50,8 @@ flowchart LR
 - **人类专属命令审批门禁**：非人类发起且包含 `verify_cmd` 的目标自动停在 `pending_approval`，仅限人类在桌面端或 CLI 审批（支持 `--skip-verify` 拒绝命令、仅跑任务），防止 Peer 伪造自批。
 
 ### 3. 原生跨机互联（Remote Federation）
-- **两种组网方式**：局域网支持 UDP `:47201` 自动发现与 6 位验证码人工配对；跨网支持内网穿透 / Tailscale 隧道（`https://` / `wss://` + `flk_fed_*` 凭证 + 主备 URL 故障转移），并自动过滤 Clash / Surge 等代理 TUN 假 IP（`198.18.0.0/15`）。
+- **一键双向邀请码 + 内置 Iroh P2P 穿透**：基于按需下载的 `flock-iroh-gateway` 零 TUN 网关与 10 分钟一次性 `flock-invite://v1/...` 连接码，粘贴一次自动完成双向绑定与节点同步（`ALPN_PAIRING` / HTTP/HTTPS 双支持）；桌面端「跨机互联」已拆分为 **电脑互连 / 云端 AI 接入 / 高级设置** 3 个清晰 Tab，并暴露 `GET /api/v1/federation/skill` 云端接入引导（`CloudPull`）。
+- **局域网与隧道兼容**：同时保留局域网 UDP `:47201` 自动发现与 6 位验证码配对、内网穿透 / Tailscale 隧道（`https://` / `wss://` + `flk_fed_*` 凭证 + 主备 URL 故障转移），并自动过滤 Clash / Surge 等代理 TUN 假 IP（`198.18.0.0/15`）。
 - **透明远端协同**：已配对机器的节点以 `<prefix>:<peer>`（如 `win:claude`）挂载到本地名录，原生支持跨机房间镜像、`flock_sessiongraph(node="all")` 联邦检索以及带任务级 `workspace_path` 的跨机 Goal DAG。
 
 ### 4. 10 源跨端历史图谱（SessionGraph）
@@ -60,9 +62,10 @@ flowchart LR
 - 通过 3 个扁平代理工具（`flock_mcp_list` / `flock_mcp_schema` / `flock_mcp_call`）统一代理下游 `stdio`、Streamable HTTP 与 SSE MCP 服务，避免在 9 个客户端里重复维护配置。
 - 支持按需拉起、默认 `600s` 空闲自动回收与按服务长驻保活（`keep_alive`）、Schema 缓存、外部已有资产可逆接管回滚及宿主独占不可移植过滤。
 
-### 6. 桌面控制台与隔离运行日志
+### 6. 桌面端、内嵌 Web 控制台与隔离运行日志
 - **Flock Desktop（Tauri v2 + React）**：提供 10 个视图（实时房间、长期目标、跨端历史检索、节点名录、跨机互联、接入管理、MCP、Skills、日志、设置）；支持只读流式直播、可折叠思考步骤、Sticky 贴底滚动、内联取消/重试、`open_in_harness` 直达原端、3 套风格（`Instrument` / `Graphite` / `Ledger`）× 浅/深 6 主题、`48px` 可折叠导航（`⌘B` / `Ctrl+B`）与中英双语。
-- **静默自更新与自动体检**：内置 `SHA256SUMS.txt` 强制校验的一键更新（Windows NSIS `/S` 静默升级、macOS 原子替换 `.app` 并重启服务），版本升级后自动同步适配器并静默运行 `doctor` 体检。
+- **内嵌纯回环 Web 控制台（`flock web` / `flock ui`）**：独立 `flock` CLI 内嵌完整前端（零外部文件依赖），仅放行本机回环 `Host`（非回环一律 `403`），通过 30 秒一次性 `?code=` 兑换会话令牌（永不在 URL 中暴露永久 `admin.token`），无头服务器可加 `--no-open` 配合 SSH `-L` 端口转发使用。
+- **静默自更新与自动体检**：桌面端内置完整 SemVer 2.0.0 预发布比较、`api.github.com` 限流兜底与 `SHA256SUMS.txt` 强制校验的一键更新（Windows NSIS `/S` 静默升级、macOS 原子替换 `.app` 并重启服务）；独立 CLI 支持 `flock self-update [--check]` 原地校验升级，升级后自动同步适配器并静默运行 `doctor` 体检。
 - **隔离运行日志（`logs.db`）**：独立 `$FLOCK_HOME/logs/logs.db` 记录 CLI / MCP / Hook / Worker 调用与守护进程日志（默认保留 3 天，Hook 保留 24 小时；条目上限非 Hook `2000` / Hook `300`），全链路密钥脱敏，支持级别筛选与游标分页。
 
 <details>
@@ -166,9 +169,12 @@ flock self-update                            # 原地升级独立 CLI
 ## CLI 快速上手
 
 ```bash
-# 1. 启动守护进程（默认 127.0.0.1:47200）或安装为 macOS LaunchAgent
-flock daemon
-flock service install && flock service status
+# 1. 一键初始化（扫描接入并启动服务）、打开 Web 控制台与跨平台服务管理
+flock init
+flock web                                    # 浏览器打开本地控制台（alias: ui；SSH 加 --no-open）
+flock daemon                                 # 前台启动守护进程（默认 127.0.0.1:47200）
+flock service install && flock service status # 跨平台：macOS launchd / Linux systemd --user / Windows schtasks
+flock self-update --check                    # 检查独立 CLI 新版（去掉 --check 原地升级）
 
 # 2. 探测本机 Harness、预览零侵入变更、应用并体检
 flock detect
@@ -188,6 +194,9 @@ flock goal approve <goal_id>                 # 加 --skip-verify 可跳过命令
 
 # 5. 跨机互联（Remote Federation）
 flock federation status
+flock federation invite create --label "Win PC" # 生成 10 分钟一次性 flock-invite:// 连接码
+flock federation connect <flock-invite://...>   # 粘贴连接码双向自动打通（可选 --prefix win）
+flock federation iroh install && flock federation iroh status # 安装/查看可选 Iroh P2P 网关
 flock federation enable
 flock federation config --listen lan         # 局域网配对需切至 0.0.0.0:47200
 flock federation discover                    # 局域网自动发现（UDP :47201）
@@ -241,23 +250,24 @@ flowchart LR
 ```
 
 ### 目录概览
-- **核心 7 Crates**：
-  - [`crates/flock-core`](./crates/flock-core) — 领域模型、Trait 边界、原子写、零侵入守卫、联邦协议 DTO 与脱敏工具。
+- **核心 8 Crates**：
+  - [`crates/flock-core`](./crates/flock-core) — 领域模型、Trait 边界、原子写、零侵入守卫、联邦与 `flock-invite://` 编解码 DTO 及脱敏工具。
   - [`crates/flock-store`](./crates/flock-store) — `flock.db`（SQLite WAL + FTS5）、Goal DAG 锁、联邦映射表、运行日志库与 `peers.toml` 同步。
   - [`crates/flock-sessiongraph`](./crates/flock-sessiongraph) — 可插拔 `SessionSourceScanner`、中文二元组 + BM25、9 合 1 查询与工作记录提取。
   - [`crates/flock-installer`](./crates/flock-installer) — 可插拔 `HarnessInstallerAdapter`、`detect` / `apply` / `rollback` / `doctor` 与 `stash.json`。
   - [`crates/flock-assets`](./crates/flock-assets) — 可插拔 `HarnessAssetProvider`、统一 MCP / Skills 资产库与 `assets-stash.json`。
-  - [`crates/flock-hub`](./crates/flock-hub) — Axum HTTP/WS、`WsAdapterBus`、`/mcp`（11 工具）、Goal DAG、联邦网关、`McpHubRuntime` 与防抖队列。
-  - [`crates/flock-cli`](./crates/flock-cli) — `flock` CLI 与 `flockd` 守护进程（`service`、`goal`、`federation`、`mcp`、`skill`、`sessiongraph`、`wait-inbox`、`agy`）。
-- **独立适配器 9 Crates**：`crates/flock-adapter-{antigravity,dsh,codex,claude,grok,codebuddy,zcode,qoder,kimi}`。
-- **原生插件与桌面端**：[`adapters/antigravity-flock`](./adapters/antigravity-flock)、[`adapters/dsh-plugin-flock`](./adapters/dsh-plugin-flock) 与 [`apps/flock-desktop`](./apps/flock-desktop)。
+  - [`crates/flock-hub`](./crates/flock-hub) — Axum HTTP/WS、`WsAdapterBus`、`/mcp`（11 工具）、内嵌回环 Web 控制台（`web_ui.rs`）、Goal DAG、联邦网关、`McpHubRuntime` 与防抖队列。
+  - [`crates/flock-iroh-gateway`](./crates/flock-iroh-gateway) — 可选按需下载的 Iroh P2P QUIC 内网穿透侧车网关（`ALPN_PAIRING` + 中继兜底）。
+  - [`crates/flock-cli`](./crates/flock-cli) — 零外部文件独立 `flock` CLI 与 `flockd` 守护进程（`init`、`web`/`ui`、`self-update`、`service`、`goal`、`federation`、`mcp`、`skill`、`sessiongraph`、`wait-inbox`、`agy`）。
+- **独立适配器 9 Crates**：`crates/flock-adapter-{antigravity,dsh,codex,claude,grok,codebuddy,zcode,qoder,kimi}`（其中 Antigravity 适配器运行资源已通过 `include_bytes!` 内嵌进二进制）。
+- **原生插件、分发包与桌面端**：[`adapters/antigravity-flock`](./adapters/antigravity-flock)、[`adapters/dsh-plugin-flock`](./adapters/dsh-plugin-flock)、[`adapters/cloud-peer-flock`](./adapters/cloud-peer-flock)（云端 AI 接入 Skill）、[`packages/flock-hub`](./packages/flock-hub)（npm 分发包）、[`scripts/install.sh`](./scripts/install.sh) / [`scripts/install.ps1`](./scripts/install.ps1) 与 [`apps/flock-desktop`](./apps/flock-desktop)。
 
 ---
 
 ## 零侵入红线与安全设计
 
 - **严格零侵入（Zero-Interference Invariant）**：Flock 仅管理通信路由、只读历史索引与用户主动启用的 MCP / Skill 同步，**绝不读取、写入或暴露任何修改目标端模型、provider、代理、API Key 或 preset 的参数与接口**；所有配置变更均带逐字节守卫与 `stash.json` / `assets-stash.json` 原子回滚。
-- **双 Token 与进程隔离**：`auth.token`（`0600`）仅用于 AI Peer 调用 `/mcp`；`admin.token`（`0600`）仅由 Desktop 与 `flock` CLI 持有，绝不写入任何 AI 配置文件，且拉起 CLI 子进程时强制剥离 `FLOCK_ADMIN_TOKEN`。
+- **双 Token、进程隔离与回环 Web 控制台**：`auth.token`（`0600`）仅用于 AI Peer 调用 `/mcp`；`admin.token`（`0600`）仅由 Desktop 与 `flock` CLI 持有，绝不写入任何 AI 配置文件，且拉起 CLI 子进程时强制剥离 `FLOCK_ADMIN_TOKEN`。内嵌 Web 控制台（`/`、`/assets/*`、`/api/v1/ui/exchange`）严格限制回环 `Host` 访问（非回环一律 `403`），仅接受 30 秒一次性 `?code=` 兑换会话并立即 `replaceState` 抹除 URL 参数，永不在地址栏暴露永久 `admin.token`。
 - **本地硬化与联邦白名单**：默认仅监听 `127.0.0.1:47200`（启用局域网模式可热重绑 `0.0.0.0:47200`）并校验 `Host` / `Origin`；非回环 `Host` **仅放行 `/healthz` 与联邦协议路由**（管理端、`/mcp`、`/ws/ui`、`/api/v1/logs/*` 一律拒绝）；`flk_fed_*` 入站凭证仅限联邦协议且 `allow_remote_verify_cmd` 默认关闭；`$FLOCK_HOME/logs/` 强制 `0700`、`logs.db` 与敏感资产文件强制 `0600`；桌面端启用严格 CSP，日志全链路密钥脱敏。
 
 <details>
@@ -287,6 +297,7 @@ cargo test --workspace
 cargo test --manifest-path apps/flock-desktop/src-tauri/Cargo.toml
 pnpm --dir adapters/dsh-plugin-flock install && pnpm --dir adapters/dsh-plugin-flock typecheck && pnpm --dir adapters/dsh-plugin-flock build && pnpm --dir adapters/dsh-plugin-flock test
 node --test adapters/antigravity-flock/scripts/flock-mcp-bridge.test.mjs
+node --test packages/flock-hub/tests/download.test.mjs
 pnpm --dir apps/flock-desktop install && pnpm --dir apps/flock-desktop build
 ```
 
@@ -296,12 +307,17 @@ pnpm --dir apps/flock-desktop install && pnpm --dir apps/flock-desktop build
 # 产物：dist/Flock_<version>_<arch>.dmg
 ```
 
+### 打包 5 平台独立 CLI
+由 [`.github/workflows/build-cli.yml`](./.github/workflows/build-cli.yml) 并行构建 macOS（`arm64` / `x86_64`）、Linux（`x86_64` / `arm64`）与 Windows（`x86_64`）单文件二进制及 `SHA256SUMS-cli.txt`（自动先构建 `apps/flock-desktop/dist` 并通过 `FLOCK_WEB_DIST_DIR` 内嵌 Web 控制台）。
+
 ### 打包 Windows `.exe` / `.msi`
-由 [`.github/workflows/build-windows.yml`](./.github/workflows/build-windows.yml) 在 `windows-latest` 原生构建，或本机参考 workflow 拷贝 `flock.exe` 与 `adapters/`（含 `dsh-plugin-flock/node_modules/ws`）至 `apps/flock-desktop/src-tauri/win-resources/` 后执行：
+由 [`.github/workflows/build-windows.yml`](./.github/workflows/build-windows.yml) 在 `windows-latest` 原生构建（先构建 Web 控制台 `dist` 再编译 `flock.exe`），或本机参考 workflow 拷贝 `flock.exe` 与 `adapters/`（含 `dsh-plugin-flock/node_modules/ws`）至 `apps/flock-desktop/src-tauri/win-resources/` 后执行：
 ```powershell
 cd adapters/dsh-plugin-flock; pnpm install; pnpm build; cd ../..
+cd apps/flock-desktop; pnpm install; pnpm build; cd ../..
+$env:FLOCK_WEB_DIST_DIR="$PWD\apps\flock-desktop\dist"
 cargo build --release -p flock-cli
-cd apps/flock-desktop; pnpm install; pnpm tauri build --config src-tauri/tauri.windows.bundle.conf.json --bundles nsis,msi
+cd apps/flock-desktop; pnpm tauri build --config src-tauri/tauri.windows.bundle.conf.json --bundles nsis,msi
 ```
 
 ---
