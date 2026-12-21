@@ -11,6 +11,7 @@ pub mod queue;
 pub mod routes;
 pub mod state;
 pub mod stdio_cmd;
+pub mod web_ui;
 pub mod ws;
 
 use axum::{
@@ -397,6 +398,7 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             "/api/v1/federation/invites/connect",
             post(federation::redeem_federation_invite_client_route),
         )
+        .route("/api/v1/ui/session", post(web_ui::create_ui_session_route))
         .route(
             "/api/v1/federation/pair/initiate",
             post(federation::initiate_pairing_route),
@@ -418,6 +420,11 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         .with_state(Arc::clone(&state));
 
     Router::new()
+        .route("/", get(web_ui::serve_index_route))
+        .route("/index.html", get(web_ui::serve_index_route))
+        .route("/favicon.png", get(web_ui::serve_favicon_route))
+        .route("/assets/{*path}", get(web_ui::serve_asset_route))
+        .route("/api/v1/ui/exchange", post(web_ui::exchange_ui_session_route))
         .route("/healthz", get(routes::healthz))
         .route("/api/v1/status", get(routes::status))
         .route("/api/v1/peers", get(routes::list_peers))

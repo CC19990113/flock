@@ -91,6 +91,40 @@ export function isTauriEnv(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
+const WEB_SESSION_TOKEN_KEY = "flock.web.adminToken";
+
+if (
+  typeof window !== "undefined" &&
+  !isTauriEnv() &&
+  (window.location.protocol === "http:" || window.location.protocol === "https:")
+) {
+  baseHttpUrl = window.location.origin;
+  const wsProto = window.location.protocol === "https:" ? "wss:" : "ws:";
+  baseWsUrl = `${wsProto}//${window.location.host}/ws/ui`;
+}
+
+export function setWebSessionToken(token: string, isAdmin = true): void {
+  const trimmed = token.trim();
+  if (!trimmed) return;
+  authToken = trimmed;
+  adminTokenReady = isAdmin;
+  try {
+    window.sessionStorage.setItem(WEB_SESSION_TOKEN_KEY, trimmed);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function clearWebSessionToken(): void {
+  authToken = null;
+  adminTokenReady = false;
+  try {
+    window.sessionStorage.removeItem(WEB_SESSION_TOKEN_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export async function initDaemonUrls(): Promise<{
   httpUrl: string;
   wsUrl: string;
@@ -116,6 +150,41 @@ export async function initDaemonUrls(): Promise<{
       adminTokenReady = Boolean(res?.isAdminToken);
     } catch {
       // Fallback to defaults
+    }
+  } else if (typeof window !== "undefined") {
+    const params = new URLSearchParams(window.location.search);
+    const code = params.get("code")?.trim();
+    if (code) {
+      // Scrub ?code= from URL immediately so it never lingers in browser history.
+      params.delete("code");
+      const qs = params.toString();
+      const nextUrl = `${window.location.pathname}${qs ? `?${qs}` : ""}${window.location.hash}`;
+      window.history.replaceState(null, "", nextUrl);
+      try {
+        const resp = await fetch(`${baseHttpUrl}/api/v1/ui/exchange`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ code }),
+        });
+        if (resp.ok) {
+          const data = (await resp.json()) as { token?: string; is_admin?: boolean };
+          if (data?.token && data.token.trim().length > 0) {
+            setWebSessionToken(data.token, Boolean(data.is_admin));
+          }
+        }
+      } catch {
+        // Leave authToken empty so the Unlock card is displayed.
+      }
+    } else if (!authToken) {
+      try {
+        const saved = window.sessionStorage.getItem(WEB_SESSION_TOKEN_KEY);
+        if (saved && saved.trim().length > 0) {
+          authToken = saved.trim();
+          adminTokenReady = true;
+        }
+      } catch {
+        // ignore storage errors
+      }
     }
   }
   return { httpUrl: baseHttpUrl, wsUrl: baseWsUrl, authToken, isAdminToken: adminTokenReady };

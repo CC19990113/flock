@@ -311,6 +311,15 @@ fn is_public_invite_redeem_route(method: &Method, path: &str) -> bool {
     method == Method::POST && path == "/api/v1/federation/invites/redeem"
 }
 
+fn is_loopback_web_ui_route(method: &Method, path: &str) -> bool {
+    (method == Method::GET
+        && (path == "/"
+            || path == "/index.html"
+            || path == "/favicon.png"
+            || (path.starts_with("/assets/") && !path.contains(".."))))
+        || (method == Method::POST && path == "/api/v1/ui/exchange")
+}
+
 fn is_federation_protocol_route(path: &str) -> bool {
     path == "/ws/federation"
         || matches!(
@@ -395,6 +404,14 @@ pub async fn bearer_auth_middleware(
             return next.run(req).await;
         }
         return forbidden("federation is disabled on this node");
+    }
+
+    if is_loopback_web_ui_route(&method, &path) {
+        let is_loopback = req.extensions().get::<LoopbackHost>().is_some_and(|h| h.0);
+        if is_loopback {
+            return next.run(req).await;
+        }
+        return forbidden("Web UI is restricted to loopback addresses");
     }
 
     let from_bearer = extract_bearer_token(&req);

@@ -39,6 +39,7 @@ import {
   hasAdminToken,
   initDaemonUrls,
   isTauriEnv,
+  setWebSessionToken,
 } from "./api";
 import { usePreferences } from "./PreferencesContext";
 import { fmt, type Messages } from "./i18n";
@@ -321,6 +322,8 @@ export const App: React.FC = () => {
   const [online, setOnline] = useState(false);
   const [reconnecting, setReconnecting] = useState(true);
   const [authSyncing, setAuthSyncing] = useState(false);
+  const [webUnlockInput, setWebUnlockInput] = useState("");
+  const [webUnlockReady, setWebUnlockReady] = useState(() => isTauriEnv());
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [uptimeSecs, setUptimeSecs] = useState<number>(0);
   const [paused, setPaused] = useState(false);
@@ -1142,6 +1145,9 @@ export const App: React.FC = () => {
 
     initDaemonUrls().then(() => {
       if (disposed) return;
+      if (!isTauriEnv()) {
+        setWebUnlockReady(true);
+      }
       void refreshAll();
       void connectWs();
     });
@@ -1728,6 +1734,78 @@ export const App: React.FC = () => {
       icon: <Settings size={14} />,
     },
   ];
+
+  const showWebUnlockCard =
+    !tauriEnv && webUnlockReady && (!getAuthToken() || authSyncing);
+
+  if (showWebUnlockCard) {
+    return (
+      <div
+        style={{
+          position: "fixed",
+          inset: 0,
+          display: "grid",
+          placeItems: "center",
+          padding: 24,
+          background: "var(--bg-canvas)",
+          color: "var(--text-primary)",
+        }}
+      >
+        <form
+          className="card"
+          style={{
+            width: "100%",
+            maxWidth: 440,
+            display: "flex",
+            flexDirection: "column",
+            gap: 14,
+            padding: 24,
+          }}
+          onSubmit={(e) => {
+            e.preventDefault();
+            const tok = webUnlockInput.trim();
+            if (!tok) return;
+            setWebSessionToken(tok, true);
+            setWebUnlockInput("");
+            setAuthSyncing(false);
+            void refreshAll();
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+            <div className="brand-mark" aria-hidden="true">
+              <img src={flockLogoUrl} alt="" className="brand-mark-img" draggable={false} />
+            </div>
+            <div>
+              <div style={{ fontWeight: 700, fontSize: "var(--text-md)" }}>
+                {t.app.webUnlockTitle}
+              </div>
+              <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                {t.app.webUnlockHint}
+              </div>
+            </div>
+          </div>
+          <div style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)", lineHeight: 1.55 }}>
+            {t.app.webUnlockDesc}
+          </div>
+          <input
+            type="password"
+            className="input mono"
+            placeholder={t.app.webUnlockPlaceholder}
+            value={webUnlockInput}
+            onChange={(e) => setWebUnlockInput(e.target.value)}
+            autoFocus
+          />
+          <button
+            type="submit"
+            className="btn btn-primary"
+            disabled={!webUnlockInput.trim()}
+          >
+            {t.app.webUnlockBtn}
+          </button>
+        </form>
+      </div>
+    );
+  }
 
   return (
     <UiTooltipProvider>

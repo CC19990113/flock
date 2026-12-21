@@ -54,6 +54,11 @@ export interface Messages {
     offlineDescAfter: string;
     authSyncTitle: string;
     authSyncDesc: string;
+    webUnlockTitle: string;
+    webUnlockDesc: string;
+    webUnlockPlaceholder: string;
+    webUnlockBtn: string;
+    webUnlockHint: string;
     retry: string;
     killSwitchBannerTitle: string;
     killSwitchBannerDesc: string;
@@ -1109,6 +1114,11 @@ const EN_MESSAGES: Messages = {
     offlineDescAfter: "if not auto-launched.",
     authSyncTitle: "Syncing admin credentials with flockd...",
     authSyncDesc: "flockd is online, refreshing desktop admin.token for live updates and human approvals.",
+    webUnlockTitle: "Unlock Local Web Console",
+    webUnlockDesc: "Run `flock web` in your terminal to open with a one-time link, or paste your local admin token below.",
+    webUnlockPlaceholder: "Paste token from ~/.config/flock/admin.token",
+    webUnlockBtn: "Unlock Console",
+    webUnlockHint: "Stored only in this browser tab's sessionStorage and restricted to localhost.",
     retry: "Retry",
     killSwitchBannerTitle: "Global Kill Switch Active:",
     killSwitchBannerDesc:
@@ -2514,6 +2524,11 @@ const ZH_MESSAGES: Messages = {
     offlineDescAfter: "启动。",
     authSyncTitle: "正在同步管理员凭证...",
     authSyncDesc: "flockd 守护进程已在线，正在重新加载桌面端 admin.token 以恢复实时连接与人类审批权限。",
+    webUnlockTitle: "解锁本地 Web 控制台",
+    webUnlockDesc: "请在终端运行 `flock web` 用一次性链接自动登录，或在下方粘贴本机 admin.token 解锁。",
+    webUnlockPlaceholder: "粘贴 ~/.config/flock/admin.token 中的令牌",
+    webUnlockBtn: "解锁控制台",
+    webUnlockHint: "仅保存在当前浏览器标签页的 sessionStorage 中，且仅允许本机环回访问。",
     retry: "重试",
     killSwitchBannerTitle: "全局熔断已开启：",
     killSwitchBannerDesc: "自治路由与队列投递已全部暂停，直到手动恢复。",
