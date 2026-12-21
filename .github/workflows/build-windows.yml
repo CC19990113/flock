@@ -31,7 +31,17 @@ jobs:
           pnpm build
           Pop-Location
 
+      - name: Build embedded Web Console dist
+        shell: pwsh
+        run: |
+          Push-Location apps/flock-desktop
+          pnpm install
+          pnpm build
+          Pop-Location
+
       - name: Build flock-cli (Windows release)
+        env:
+          FLOCK_WEB_DIST_DIR: ${{ github.workspace }}/apps/flock-desktop/dist
         run: cargo build --release -p flock-cli
 
       - name: Build optional flock-iroh-gateway sidecar (Windows release)

@@ -39,10 +39,12 @@ case "${TARGET_ARCH}" in
     ;;
 esac
 
-echo "[package-macos-app] Step 1/6: Building adapters/dsh-plugin-flock..."
+echo "[package-macos-app] Step 1/6: Building adapters/dsh-plugin-flock and Web Console dist..."
 (cd "${REPO_ROOT}/adapters/dsh-plugin-flock" && pnpm build)
+(cd "${REPO_ROOT}/apps/flock-desktop" && pnpm build)
 
 echo "[package-macos-app] Step 2/6: Building flock-cli (release, target=${TARGET_ARCH})..."
+export FLOCK_WEB_DIST_DIR="${REPO_ROOT}/apps/flock-desktop/dist"
 case "${TARGET_ARCH}" in
   universal)
     (cd "${REPO_ROOT}" && cargo build --release --target aarch64-apple-darwin -p flock-cli)
