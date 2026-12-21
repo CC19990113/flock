@@ -6,8 +6,9 @@ use crate::federation_transport::{
 use crate::state::HubState;
 use flock_core::{
     format_iroh_url, is_iroh_url, is_semver_newer, normalize_federation_url, FederationConfig,
-    FederationFrame, FlockError, IrohModuleActionResponse, IrohPairEnvelope, IrohPairResponse,
-    IrohRelayMode, PairRequestAck, PairRequestPayload, PairStatusPollResponse, Result, WsUiEvent,
+    FederationFrame, FlockError, InviteRedeemWireRequest, InviteRedeemWireResponse,
+    IrohModuleActionResponse, IrohPairEnvelope, IrohPairResponse, IrohRelayMode, PairRequestAck,
+    PairRequestPayload, PairStatusPollResponse, Result, WsUiEvent,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -1416,6 +1417,25 @@ impl IrohGateway {
         }
     }
 
+    /// Redeems a one-time `flock-invite://` code over `b"flock/pair/1"` to an `iroh://` peer.
+    pub async fn redeem_invite_over_iroh(
+        &self,
+        state: &Arc<HubState>,
+        target_url: &str,
+        payload: InviteRedeemWireRequest,
+    ) -> Result<InviteRedeemWireResponse> {
+        let resp = self
+            .send_pair_envelope(state, target_url, IrohPairEnvelope::RedeemInvite { payload })
+            .await?;
+        match resp {
+            IrohPairResponse::InviteRedeemed { response } => Ok(response),
+            IrohPairResponse::Error { message } => Err(FlockError::PermissionDenied(message)),
+            other => Err(FlockError::Internal(format!(
+                "unexpected iroh invite redeem response: {other:?}"
+            ))),
+        }
+    }
+
     async fn send_pair_envelope(
         &self,
         state: &Arc<HubState>,
@@ -1663,6 +1683,21 @@ async fn handle_inbound_iroh_pairing(
                 message: e.to_string(),
             },
         },
+        IrohPairEnvelope::RedeemInvite { mut payload } => {
+            if payload.from_url.trim().is_empty() {
+                payload.from_url = format!("iroh://{}", header.remote_id);
+            }
+            match state
+                .federation
+                .handle_incoming_invite_redeem(&state, payload, None)
+                .await
+            {
+                Ok(response) => IrohPairResponse::InviteRedeemed { response },
+                Err(e) => IrohPairResponse::Error {
+                    message: e.to_string(),
+                },
+            }
+        }
     };
 
     let _ = write_length_prefixed_json(&mut stream, &resp, MAX_PAIR_FRAME_BYTES).await;

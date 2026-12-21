@@ -8484,3 +8484,180 @@ async fn ws_half_open_timeout_triggers_reconnect_and_protects_writes() {
         "idempotent list_sessions should succeed via HTTP fallback after tearing down stale WS: {ls_res:?}"
     );
 }
+
+#[tokio::test]
+async fn one_time_invite_connects_two_hubs_bidirectionally_and_blocks_replay() {
+    let node_a = start_federated_node("inv-a", None).await;
+    let node_b = start_federated_node("inv-b", None).await;
+    let http = reqwest::Client::new();
+
+    // Intentionally keep allow_lan_pairing = false to confirm one-time invites do not require LAN pairing.
+    enable_federation(
+        &http,
+        &node_a,
+        FederationListenMode::LoopbackOnly,
+        false,
+        Some(&node_a.base_url),
+        vec![],
+        false,
+        false,
+    )
+    .await;
+    enable_federation(
+        &http,
+        &node_b,
+        FederationListenMode::LoopbackOnly,
+        false,
+        Some(&node_b.base_url),
+        vec![],
+        false,
+        false,
+    )
+    .await;
+
+    let node_a_id = node_a.state.federation.config_snapshot().await.node_id;
+    let node_b_id = node_b.state.federation.config_snapshot().await.node_id;
+
+    // 1. Create a one-time invite on Hub A.
+    let create_resp = http
+        .post(format!("{}/api/v1/federation/invites", node_a.base_url))
+        .bearer_auth(&node_a.admin_token)
+        .json(&json!({ "label": "To WinBox" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status().as_u16(), 200);
+    let created: flock_core::CreateFederationInviteResponse = create_resp.json().await.unwrap();
+    assert!(created
+        .invite_code
+        .starts_with(flock_core::FEDERATION_INVITE_PREFIX));
+
+    // Active invite should be listed before consumption.
+    let listed_before: Vec<flock_core::FederationInviteSummary> = http
+        .get(format!("{}/api/v1/federation/invites", node_a.base_url))
+        .bearer_auth(&node_a.admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(listed_before.len(), 1);
+    assert_eq!(listed_before[0].invite_id, created.summary.invite_id);
+
+    // 2. Redeem from Hub B via single connect call.
+    let connect_resp = http
+        .post(format!(
+            "{}/api/v1/federation/invites/connect",
+            node_b.base_url
+        ))
+        .bearer_auth(&node_b.admin_token)
+        .json(&json!({
+            "invite_code": created.invite_code,
+            "peer_prefix": "hub_a"
+        }))
+        .send()
+        .await
+        .unwrap();
+    let connect_status = connect_resp.status().as_u16();
+    let connect_body = connect_resp.text().await.unwrap();
+    assert_eq!(connect_status, 200, "connect failed: {connect_body}");
+    let redeemed: flock_core::RedeemFederationInviteResult =
+        serde_json::from_str(&connect_body).unwrap();
+    assert_eq!(redeemed.hub.remote_node_id.as_deref(), Some(node_a_id.as_str()));
+    assert_eq!(redeemed.hub.peer_prefix, "hub_a");
+    assert!(redeemed.bidirectional);
+
+    // 3. Hub A must now have Hub B registered bidirectionally with bound remote_node_id.
+    let hubs_on_a = node_a
+        .state
+        .federation
+        .list_hub_summaries(&node_a.state)
+        .await
+        .unwrap();
+    assert_eq!(hubs_on_a.len(), 1);
+    assert_eq!(
+        hubs_on_a[0].remote_node_id.as_deref(),
+        Some(node_b_id.as_str())
+    );
+
+    // Consumed invite must disappear from active list.
+    let listed_after: Vec<flock_core::FederationInviteSummary> = http
+        .get(format!("{}/api/v1/federation/invites", node_a.base_url))
+        .bearer_auth(&node_a.admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(listed_after.is_empty());
+
+    // 4. Replaying the same invite code must be rejected.
+    let replay_resp = http
+        .post(format!(
+            "{}/api/v1/federation/invites/connect",
+            node_b.base_url
+        ))
+        .bearer_auth(&node_b.admin_token)
+        .json(&json!({ "invite_code": created.invite_code }))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        !replay_resp.status().is_success(),
+        "replayed invite must be rejected"
+    );
+
+    // 5. Tampered secret must be rejected.
+    let fresh_resp: flock_core::CreateFederationInviteResponse = http
+        .post(format!("{}/api/v1/federation/invites", node_a.base_url))
+        .bearer_auth(&node_a.admin_token)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mut tampered_payload =
+        flock_core::decode_federation_invite(&fresh_resp.invite_code).unwrap();
+    tampered_payload.secret = "flk_inv_tampered".to_string();
+    let tampered_code = flock_core::encode_federation_invite(&tampered_payload).unwrap();
+    let tamper_resp = http
+        .post(format!(
+            "{}/api/v1/federation/invites/connect",
+            node_b.base_url
+        ))
+        .bearer_auth(&node_b.admin_token)
+        .json(&json!({ "invite_code": tampered_code }))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        !tamper_resp.status().is_success(),
+        "tampered invite secret must be rejected"
+    );
+
+    // 6. Revoking the unused invite removes it.
+    let revoke_resp = http
+        .delete(format!(
+            "{}/api/v1/federation/invites/{}",
+            node_a.base_url, fresh_resp.summary.invite_id
+        ))
+        .bearer_auth(&node_a.admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoke_resp.status().as_u16(), 200);
+    let listed_final: Vec<flock_core::FederationInviteSummary> = http
+        .get(format!("{}/api/v1/federation/invites", node_a.base_url))
+        .bearer_auth(&node_a.admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(listed_final.is_empty());
+}

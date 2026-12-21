@@ -281,7 +281,8 @@ pub async fn host_origin_middleware(
         let path = req.uri().path();
         let allowed = (method == Method::GET && path == "/healthz")
             || is_federation_protocol_route(path)
-            || is_public_lan_pairing_route(method, path);
+            || is_public_lan_pairing_route(method, path)
+            || is_public_invite_redeem_route(method, path);
         if !allowed {
             return forbidden("non-loopback Host is restricted to federation endpoints");
         }
@@ -304,6 +305,10 @@ fn is_public_lan_pairing_route(method: &Method, path: &str) -> bool {
             && path
                 .strip_prefix("/api/v1/federation/pair/status/")
                 .is_some_and(|id| !id.is_empty() && !id.contains('/') && !id.contains("..")))
+}
+
+fn is_public_invite_redeem_route(method: &Method, path: &str) -> bool {
+    method == Method::POST && path == "/api/v1/federation/invites/redeem"
 }
 
 fn is_federation_protocol_route(path: &str) -> bool {
@@ -382,6 +387,14 @@ pub async fn bearer_auth_middleware(
             return next.run(req).await;
         }
         return forbidden("LAN pairing is disabled on this node");
+    }
+
+    if is_public_invite_redeem_route(&method, &path) {
+        let cfg = state.federation.config_snapshot().await;
+        if cfg.enabled {
+            return next.run(req).await;
+        }
+        return forbidden("federation is disabled on this node");
     }
 
     let from_bearer = extract_bearer_token(&req);

@@ -11,24 +11,29 @@ use axum::{
     Json,
 };
 use flock_core::{
-    flock_discovery_port, generate_federation_token, is_http_federation_url, is_iroh_url,
+    decode_federation_invite, encode_federation_invite, flock_discovery_port,
+    generate_federation_token, is_http_federation_url, is_iroh_url,
     is_valid_federation_url, load_federation_config, resolve_requested_federation_scopes,
     normalize_federation_url,
     normalize_peer_prefix, now_unix_ms, redact_token_preview, save_federation_config,
     strip_windows_verbatim_prefix, ChatMessage, CloudInboxAckRequest, CloudInboxAckResponse,
     CloudInboxItem, CloudInboxResponse, CloudReplyRequest, CloudReplyResponse,
+    CreateFederationInviteRequest, CreateFederationInviteResponse,
     CreateFederationTokenRequest,
     CreateFederationTokenResponse, CreateRemoteHubRequest, DeliveryRecord, DeliveryStatus,
     DiscoveredLanNode, DispatchPreference, FederationConfig, FederationConfigView,
     FederationDispatchRequest, FederationFrame, FederationGoalAnswerRequest,
     FederationGoalCancelRequest, FederationGoalDispatchRequest, FederationInboundTask,
-    FederationInboundToken, FederationListenMode, FederationListSessionsRequest,
+    FederationInboundToken, FederationInvitePayload, FederationInviteSummary,
+    FederationListenMode, FederationListSessionsRequest,
     FederationNodeInfo, FederationPairRequest, FederationPushEvent, FederationRoomLink,
     FederationRoomMessagesResponse, FederationStatusResponse, FederationTestResult, FlockError, GoalTaskReportRequest,
-    GoalTaskStatus, HarnessKind, InboundMode, IrohModuleActionResponse, IrohRelayMode,
+    GoalTaskStatus, HarnessKind, InboundMode, InviteRedeemWireRequest, InviteRedeemWireResponse,
+    IrohModuleActionResponse, IrohRelayMode,
     MessageWorkRecordResponse,
     PairInitiateRequest, PairRequestAck, PairRequestPayload, PairRequestStatus,
-    PairStatusPollResponse, PeerEndpoint, PeerProfile, RemoteHubMode, RemoteHubRecord,
+    PairStatusPollResponse, PeerEndpoint, PeerProfile, RedeemFederationInviteClientRequest,
+    RedeemFederationInviteResult, RemoteHubMode, RemoteHubRecord,
     RemoteHubSummary, RemotePeerDescriptor, Result, RunState, SendMessageRequest, SessionFilter,
     SessionRef, SessionStrategy, StoredPairRequest, TargetRoute, UpdateFederationConfigRequest,
     UpdateRemoteHubRequest, WsAdapterTransport, WsUiEvent,
@@ -58,6 +63,16 @@ use uuid::Uuid;
 const DISCOVERY_MAGIC: &str = "flock-lan-v1";
 const LAN_NODE_TTL_MS: i64 = 18_000;
 const PAIR_REQUEST_TTL_MS: i64 = 300_000;
+const INVITE_DEFAULT_TTL_SECS: u64 = 600;
+const INVITE_MIN_TTL_SECS: u64 = 60;
+const INVITE_MAX_TTL_SECS: u64 = 3600;
+const MAX_ACTIVE_INVITES: usize = 20;
+
+#[derive(Debug, Clone)]
+struct PendingInviteRecord {
+    summary: FederationInviteSummary,
+    secret: String,
+}
 const MAX_PENDING_PAIR_REQUESTS: usize = 20;
 pub(crate) const FED_WS_PING_INTERVAL: Duration = Duration::from_secs(10);
 pub(crate) const FED_WS_PONG_TIMEOUT: Duration = Duration::from_secs(22);
@@ -520,6 +535,7 @@ pub struct FederationManager {
     standalone_online: RwLock<HashMap<String, (bool, i64)>>,
     cloud_peer_last_poll_at: RwLock<HashMap<String, i64>>,
     outbound_pairs: RwLock<HashMap<String, OutboundPairTracker>>,
+    pending_invites: RwLock<HashMap<String, PendingInviteRecord>>,
     active_inbound_tasks: StdMutex<HashMap<String, Vec<ActiveInboundGoalEntry>>>,
     next_inbound_turn_id: AtomicU64,
     inbound_lease_timeouts: StdMutex<HashMap<String, u64>>,
@@ -551,6 +567,7 @@ impl FederationManager {
             standalone_online: RwLock::new(HashMap::new()),
             cloud_peer_last_poll_at: RwLock::new(HashMap::new()),
             outbound_pairs: RwLock::new(HashMap::new()),
+            pending_invites: RwLock::new(HashMap::new()),
             active_inbound_tasks: StdMutex::new(HashMap::new()),
             next_inbound_turn_id: AtomicU64::new(0),
             inbound_lease_timeouts: StdMutex::new(HashMap::new()),
@@ -2177,6 +2194,470 @@ impl FederationManager {
     // ------------------------------------------------------------------------
     // LAN Pairing Protocol (Discovery + Mutual Consent)
     // ------------------------------------------------------------------------
+
+    async fn collect_local_reachable_urls(
+        &self,
+        state: &Arc<HubState>,
+        cfg: &FederationConfig,
+        prefer_iroh: bool,
+    ) -> (Option<String>, Vec<String>) {
+        let mut candidates: Vec<String> = Vec::new();
+        let mut push_unique = |raw: &str| {
+            let norm = normalize_federation_url(raw);
+            if is_valid_federation_url(&norm) && !candidates.contains(&norm) {
+                candidates.push(norm);
+            }
+        };
+
+        if prefer_iroh && cfg.iroh_enabled {
+            let _ = self.iroh.ensure_ready(state).await;
+            let iroh_snap = self.iroh.status_snapshot(cfg).await;
+            let chosen_iroh = if cfg.iroh_relay_mode == IrohRelayMode::Disabled {
+                self.iroh.local_direct_iroh_url().await.or(iroh_snap.iroh_url)
+            } else {
+                iroh_snap.iroh_url
+            };
+            if let Some(u) = chosen_iroh {
+                push_unique(&u);
+            }
+        }
+
+        if let Some(ref ext) = cfg.external_url {
+            push_unique(ext);
+        }
+
+        let live_bind = self.live_bind_addr().await;
+        let bind_is_loopback =
+            live_bind.starts_with("127.0.0.1:") || live_bind.starts_with("[::1]:");
+        if !bind_is_loopback {
+            for u in self.lan_urls() {
+                push_unique(&u);
+            }
+        }
+
+        if candidates.is_empty() {
+            (None, Vec::new())
+        } else {
+            let primary = candidates.remove(0);
+            (Some(primary), candidates)
+        }
+    }
+
+    pub async fn create_invite(
+        &self,
+        state: &Arc<HubState>,
+        req: CreateFederationInviteRequest,
+    ) -> Result<CreateFederationInviteResponse> {
+        let initial_cfg = self.config_snapshot().await;
+        let iroh_installed = self.iroh.resolve_binary_path().is_some();
+        if !initial_cfg.enabled || (iroh_installed && !initial_cfg.iroh_enabled) {
+            let _ = self
+                .update_config(UpdateFederationConfigRequest {
+                    enabled: Some(true),
+                    iroh_enabled: iroh_installed.then_some(true),
+                    ..Default::default()
+                })
+                .await?;
+        }
+        let cfg = self.config_snapshot().await;
+
+        let (primary_opt, fallback_urls) =
+            self.collect_local_reachable_urls(state, &cfg, true).await;
+        let Some(url) = primary_opt else {
+            return Err(FlockError::InvalidRequest(
+                "No reachable address available: install the Iroh P2P module or configure an external/LAN URL first".to_string(),
+            ));
+        };
+
+        let invite_id = format!("inv-{}", Uuid::new_v4().simple());
+        let secret = format!(
+            "flk_inv_{}{}",
+            Uuid::new_v4().simple(),
+            Uuid::new_v4().simple()
+        );
+        let ttl_secs = req
+            .ttl_secs
+            .unwrap_or(INVITE_DEFAULT_TTL_SECS)
+            .clamp(INVITE_MIN_TTL_SECS, INVITE_MAX_TTL_SECS);
+        let now = now_unix_ms();
+        let expires_at = now + (ttl_secs as i64) * 1000;
+        let label = req
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("One-time Connect")
+            .to_string();
+
+        let summary = FederationInviteSummary {
+            invite_id: invite_id.clone(),
+            label,
+            url: url.clone(),
+            fallback_urls: fallback_urls.clone(),
+            created_at: now,
+            expires_at,
+            consumed: false,
+        };
+        let payload = FederationInvitePayload {
+            v: 1,
+            invite_id: invite_id.clone(),
+            secret: secret.clone(),
+            node_id: cfg.node_id,
+            name: cfg.display_name,
+            os: std::env::consts::OS.to_string(),
+            url,
+            fallback_urls,
+            expires_at,
+        };
+        let invite_code = encode_federation_invite(&payload)?;
+
+        {
+            let mut guard = self.pending_invites.write().await;
+            guard.retain(|_, rec| !rec.summary.consumed && rec.summary.expires_at > now);
+            while guard.len() >= MAX_ACTIVE_INVITES {
+                let oldest_key = guard
+                    .iter()
+                    .min_by_key(|(_, rec)| rec.summary.created_at)
+                    .map(|(k, _)| k.clone());
+                if let Some(k) = oldest_key {
+                    guard.remove(&k);
+                } else {
+                    break;
+                }
+            }
+            guard.insert(
+                invite_id,
+                PendingInviteRecord {
+                    summary: summary.clone(),
+                    secret,
+                },
+            );
+        }
+
+        state.broadcast_ui(WsUiEvent::FederationUpdated);
+        Ok(CreateFederationInviteResponse {
+            summary,
+            invite_code,
+        })
+    }
+
+    pub async fn list_active_invites(&self) -> Vec<FederationInviteSummary> {
+        let now = now_unix_ms();
+        let mut guard = self.pending_invites.write().await;
+        guard.retain(|_, rec| !rec.summary.consumed && rec.summary.expires_at > now);
+        let mut list: Vec<FederationInviteSummary> =
+            guard.values().map(|r| r.summary.clone()).collect();
+        list.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        list
+    }
+
+    pub async fn revoke_invite(&self, state: &HubState, invite_id: &str) -> bool {
+        let removed = self
+            .pending_invites
+            .write()
+            .await
+            .remove(invite_id.trim())
+            .is_some();
+        if removed {
+            state.broadcast_ui(WsUiEvent::FederationUpdated);
+        }
+        removed
+    }
+
+    pub async fn handle_incoming_invite_redeem(
+        &self,
+        state: &Arc<HubState>,
+        payload: InviteRedeemWireRequest,
+        remote_ip: Option<IpAddr>,
+    ) -> Result<InviteRedeemWireResponse> {
+        let cfg = self.config_snapshot().await;
+        if !cfg.enabled {
+            return Err(FlockError::PermissionDenied(
+                "federation is disabled on this node".to_string(),
+            ));
+        }
+
+        let from_node_id = payload.from_node_id.trim();
+        let from_name = payload.from_name.trim();
+        let callback_token = payload.callback_token.trim();
+        if from_node_id.is_empty() || from_name.is_empty() || callback_token.is_empty() {
+            return Err(FlockError::InvalidRequest(
+                "from_node_id, from_name, and callback_token cannot be empty".to_string(),
+            ));
+        }
+        if from_node_id == cfg.node_id {
+            return Err(FlockError::InvalidRequest(
+                "cannot connect a node to itself".to_string(),
+            ));
+        }
+
+        let now = now_unix_ms();
+        {
+            let mut guard = self.pending_invites.write().await;
+            guard.retain(|_, rec| !rec.summary.consumed && rec.summary.expires_at > now);
+            let inv_id = payload.invite_id.trim();
+            let Some(rec) = guard.get(inv_id) else {
+                return Err(FlockError::PermissionDenied(
+                    "invite code is invalid, expired, or already used".to_string(),
+                ));
+            };
+            if !crate::auth::constant_time_eq(payload.secret.trim(), &rec.secret) {
+                return Err(FlockError::PermissionDenied(
+                    "invite code is invalid, expired, or already used".to_string(),
+                ));
+            }
+            guard.remove(inv_id);
+        }
+
+        let issued_token = generate_federation_token();
+        self.add_paired_inbound_token(
+            format!("Connected: {from_name}"),
+            issued_token.clone(),
+            Some(from_node_id.to_string()),
+        )
+        .await?;
+
+        let callback_url = {
+            let trimmed = payload.from_url.trim();
+            if is_valid_federation_url(trimmed) {
+                Some(normalize_federation_url(trimmed))
+            } else {
+                remote_ip.map(|ip| format!("http://{ip}:47200"))
+            }
+        };
+
+        if let Some(url) = callback_url {
+            let mut fallback_urls = Vec::new();
+            for fb in &payload.from_fallback_urls {
+                let nfb = normalize_federation_url(fb);
+                if is_valid_federation_url(&nfb) && nfb != url && !fallback_urls.contains(&nfb) {
+                    fallback_urls.push(nfb);
+                }
+            }
+            let existing = state.store.get_remote_hub_by_node_id(from_node_id)?;
+            let hub_id = existing
+                .as_ref()
+                .map(|h| h.id.clone())
+                .unwrap_or_else(|| format!("hub-{}", Uuid::new_v4().simple()));
+            let prefix = existing
+                .as_ref()
+                .map(|h| h.peer_prefix.clone())
+                .unwrap_or_else(|| {
+                    ensure_unique_peer_prefix(state, from_name, Some(&hub_id))
+                        .unwrap_or_else(|_| "peer".to_string())
+                });
+            let hub = RemoteHubRecord {
+                id: hub_id,
+                remote_node_id: Some(from_node_id.to_string()),
+                display_name: from_name.to_string(),
+                os: Some(payload.from_os.trim().to_string()),
+                url,
+                fallback_urls,
+                auth_token: callback_token.to_string(),
+                peer_prefix: prefix,
+                mode: RemoteHubMode::Paired,
+                enabled: true,
+                auto_sync_peers: true,
+                exposed_remote_peers: None,
+                last_seen_at: Some(now),
+                last_error: None,
+                created_at: existing.map(|h| h.created_at).unwrap_or(now),
+                updated_at: now,
+            };
+            state.store.upsert_remote_hub(&hub)?;
+            self.notify_supervisor();
+        }
+
+        state.broadcast_ui(WsUiEvent::FederationUpdated);
+        Ok(InviteRedeemWireResponse {
+            target_node_id: cfg.node_id,
+            target_name: cfg.display_name,
+            target_os: std::env::consts::OS.to_string(),
+            issued_token,
+        })
+    }
+
+    pub async fn redeem_invite_client(
+        &self,
+        state: &Arc<HubState>,
+        req: RedeemFederationInviteClientRequest,
+    ) -> Result<RedeemFederationInviteResult> {
+        let payload = decode_federation_invite(&req.invite_code)?;
+        let now = now_unix_ms();
+        if payload.expires_at <= now {
+            return Err(FlockError::InvalidRequest(
+                "invite code has expired; ask the other computer to generate a new one".to_string(),
+            ));
+        }
+
+        let initial_cfg = self.config_snapshot().await;
+        if payload.node_id == initial_cfg.node_id {
+            return Err(FlockError::InvalidRequest(
+                "cannot connect a node to itself".to_string(),
+            ));
+        }
+
+        let iroh_installed = self.iroh.resolve_binary_path().is_some();
+        if !initial_cfg.enabled || (iroh_installed && !initial_cfg.iroh_enabled) {
+            let _ = self
+                .update_config(UpdateFederationConfigRequest {
+                    enabled: Some(true),
+                    iroh_enabled: iroh_installed.then_some(true),
+                    ..Default::default()
+                })
+                .await?;
+        }
+        let cfg = self.config_snapshot().await;
+
+        let mut candidates = vec![payload.url.clone()];
+        for fb in &payload.fallback_urls {
+            if !candidates.contains(fb) {
+                candidates.push(fb.clone());
+            }
+        }
+        let prefer_iroh = candidates.iter().any(|u| is_iroh_url(u)) || cfg.iroh_enabled;
+        let (from_url_opt, from_fallback_urls) = self
+            .collect_local_reachable_urls(state, &cfg, prefer_iroh)
+            .await;
+
+        let callback_token = generate_federation_token();
+        self.add_paired_inbound_token(
+            format!("Connected: {}", payload.name),
+            callback_token.clone(),
+            Some(payload.node_id.clone()),
+        )
+        .await?;
+
+        let wire_req = InviteRedeemWireRequest {
+            invite_id: payload.invite_id.clone(),
+            secret: payload.secret.clone(),
+            from_node_id: cfg.node_id.clone(),
+            from_name: cfg.display_name.clone(),
+            from_os: std::env::consts::OS.to_string(),
+            from_url: from_url_opt.clone().unwrap_or_default(),
+            from_fallback_urls,
+            callback_token: callback_token.clone(),
+        };
+
+        let mut connected: Option<(String, InviteRedeemWireResponse)> = None;
+        let mut last_err: Option<FlockError> = None;
+        for candidate in &candidates {
+            let attempt = if is_iroh_url(candidate) {
+                self.iroh
+                    .redeem_invite_over_iroh(state, candidate, wire_req.clone())
+                    .await
+            } else {
+                let endpoint = format!("{candidate}/api/v1/federation/invites/redeem");
+                match state
+                    .http_client
+                    .post(&endpoint)
+                    .json(&wire_req)
+                    .timeout(Duration::from_secs(8))
+                    .send()
+                    .await
+                {
+                    Ok(resp) if resp.status().is_success() => {
+                        resp.json::<InviteRedeemWireResponse>().await.map_err(|e| {
+                            FlockError::Internal(format!(
+                                "invalid invite redeem response from {candidate}: {e}"
+                            ))
+                        })
+                    }
+                    Ok(resp) => {
+                        let st = resp.status();
+                        let body = resp.text().await.unwrap_or_default();
+                        Err(FlockError::PermissionDenied(format!(
+                            "target rejected invite code ({st}): {body}"
+                        )))
+                    }
+                    Err(e) => Err(FlockError::Internal(format!(
+                        "invite redeem request to {candidate} failed: {e}"
+                    ))),
+                }
+            };
+            match attempt {
+                Ok(resp) => {
+                    connected = Some((candidate.clone(), resp));
+                    break;
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                }
+            }
+        }
+
+        let Some((winning_url, wire_resp)) = connected else {
+            self.remove_pending_pair_token(&callback_token).await;
+            return Err(last_err.unwrap_or_else(|| {
+                FlockError::Internal("failed to reach remote computer using invite code".to_string())
+            }));
+        };
+
+        let fallback_urls: Vec<String> = candidates
+            .into_iter()
+            .filter(|u| u != &winning_url)
+            .collect();
+        let existing = state
+            .store
+            .get_remote_hub_by_node_id(&wire_resp.target_node_id)?;
+        let hub_id = existing
+            .as_ref()
+            .map(|h| h.id.clone())
+            .unwrap_or_else(|| format!("hub-{}", Uuid::new_v4().simple()));
+        let explicit_prefix = req
+            .peer_prefix
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let peer_prefix = if let Some(p) = explicit_prefix {
+            ensure_unique_peer_prefix(state, p, Some(&hub_id))?
+        } else if let Some(ref ex) = existing {
+            ex.peer_prefix.clone()
+        } else {
+            ensure_unique_peer_prefix(state, &wire_resp.target_name, Some(&hub_id))
+                .unwrap_or_else(|_| "peer".to_string())
+        };
+
+        let hub = RemoteHubRecord {
+            id: hub_id.clone(),
+            remote_node_id: Some(wire_resp.target_node_id.clone()),
+            display_name: wire_resp.target_name.clone(),
+            os: Some(wire_resp.target_os.clone()),
+            url: winning_url,
+            fallback_urls,
+            auth_token: wire_resp.issued_token,
+            peer_prefix,
+            mode: RemoteHubMode::Paired,
+            enabled: true,
+            auto_sync_peers: true,
+            exposed_remote_peers: None,
+            last_seen_at: Some(now),
+            last_error: None,
+            created_at: existing.map(|h| h.created_at).unwrap_or(now),
+            updated_at: now,
+        };
+        state.store.upsert_remote_hub(&hub)?;
+        let synced_peers = self
+            .probe_and_sync_hub(state, &hub_id)
+            .await
+            .map(|r| r.remote_peers.len())
+            .unwrap_or(0);
+        self.notify_supervisor();
+        state.broadcast_ui(WsUiEvent::FederationUpdated);
+
+        let summary = self
+            .list_hub_summaries(state)
+            .await?
+            .into_iter()
+            .find(|h| h.id == hub_id)
+            .ok_or_else(|| FlockError::Internal("connected hub missing after upsert".to_string()))?;
+
+        Ok(RedeemFederationInviteResult {
+            hub: summary,
+            synced_peers,
+            bidirectional: from_url_opt.is_some(),
+        })
+    }
 
     pub async fn initiate_lan_pairing(
         &self,
@@ -6924,6 +7405,49 @@ pub async fn reject_pair_request_route(
 ) -> ApiResult<FederationPairRequest> {
     let req = state.federation.reject_pair_request(&state, &id).await?;
     Ok(Json(req))
+}
+
+pub async fn list_federation_invites_route(
+    State(state): State<Arc<HubState>>,
+) -> ApiResult<Vec<FederationInviteSummary>> {
+    Ok(Json(state.federation.list_active_invites().await))
+}
+
+pub async fn create_federation_invite_route(
+    State(state): State<Arc<HubState>>,
+    Json(req): Json<CreateFederationInviteRequest>,
+) -> ApiResult<CreateFederationInviteResponse> {
+    let resp = state.federation.create_invite(&state, req).await?;
+    Ok(Json(resp))
+}
+
+pub async fn revoke_federation_invite_route(
+    Path(id): Path<String>,
+    State(state): State<Arc<HubState>>,
+) -> ApiResult<Value> {
+    let revoked = state.federation.revoke_invite(&state, &id).await;
+    Ok(Json(json!({ "revoked": revoked, "id": id })))
+}
+
+pub async fn redeem_federation_invite_client_route(
+    State(state): State<Arc<HubState>>,
+    Json(req): Json<RedeemFederationInviteClientRequest>,
+) -> ApiResult<RedeemFederationInviteResult> {
+    let resp = state.federation.redeem_invite_client(&state, req).await?;
+    Ok(Json(resp))
+}
+
+pub async fn incoming_invite_redeem_route(
+    State(state): State<Arc<HubState>>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    Json(payload): Json<InviteRedeemWireRequest>,
+) -> ApiResult<InviteRedeemWireResponse> {
+    let ip = connect_info.map(|c| c.0 .0.ip());
+    let resp = state
+        .federation
+        .handle_incoming_invite_redeem(&state, payload, ip)
+        .await?;
+    Ok(Json(resp))
 }
 
 pub async fn incoming_pair_request_route(

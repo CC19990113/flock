@@ -385,6 +385,19 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             get(federation::list_lan_nodes_route),
         )
         .route(
+            "/api/v1/federation/invites",
+            get(federation::list_federation_invites_route)
+                .post(federation::create_federation_invite_route),
+        )
+        .route(
+            "/api/v1/federation/invites/{id}",
+            axum::routing::delete(federation::revoke_federation_invite_route),
+        )
+        .route(
+            "/api/v1/federation/invites/connect",
+            post(federation::redeem_federation_invite_client_route),
+        )
+        .route(
             "/api/v1/federation/pair/initiate",
             post(federation::initiate_pairing_route),
         )
@@ -511,6 +524,10 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         .route(
             "/api/v1/federation/inbox/ack",
             post(federation::federation_cloud_inbox_ack_route),
+        )
+        .route(
+            "/api/v1/federation/invites/redeem",
+            post(federation::incoming_invite_redeem_route),
         )
         .route(
             "/api/v1/federation/pair/request",
