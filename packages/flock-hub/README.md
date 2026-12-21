@@ -1,16 +1,16 @@
-# agent-flock
+# flock-hub
 
 Standalone CLI & loopback-only Web Console for **Flock** — the autonomous multi-agent collaboration bus for coding agents.
 
 ## Install
 
 ```bash
-npm install -g agent-flock
+npm install -g flock-hub
 # or run without global install
-npx agent-flock --help
+npx flock-hub --help
 ```
 
-This exposes both `flock` and `agent-flock` commands (handy on Linux where `/usr/bin/flock` already exists).
+This exposes both `flock` and `flock-hub` commands (handy on Linux where `/usr/bin/flock` already exists).
 
 ## Quick Start
 

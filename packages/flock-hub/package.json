@@ -1,5 +1,5 @@
 {
-  "name": "agent-flock",
+  "name": "flock-hub",
   "version": "0.3.2",
   "description": "Standalone Flock CLI & local Web Console — autonomous multi-agent collaboration bus for coding agents.",
   "type": "module",
@@ -8,11 +8,15 @@
   "repository": {
     "type": "git",
     "url": "git+https://github.com/CC19990113/flock.git",
-    "directory": "packages/agent-flock"
+    "directory": "packages/flock-hub"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
   },
   "bin": {
     "flock": "bin/flock.js",
-    "agent-flock": "bin/flock.js"
+    "flock-hub": "bin/flock.js"
   },
   "files": [
     "bin",

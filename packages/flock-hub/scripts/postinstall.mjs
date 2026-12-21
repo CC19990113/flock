@@ -14,7 +14,7 @@ try {
   await ensureBinary({ destPath: dest });
 } catch (err) {
   console.warn(
-    `[agent-flock] Binary download skipped during install (${err?.message || err}). ` +
+    `[flock-hub] Binary download skipped during install (${err?.message || err}). ` +
       `It will retry automatically on first run of \`flock\`.`
   );
 }

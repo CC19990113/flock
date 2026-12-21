@@ -130,10 +130,10 @@ flowchart LR
 无需安装桌面客户端，单文件即可运行完整总线（9 端适配器、MCP 网关、SessionGraph、Goal DAG），并内置**仅限本机环回访问的 Web 控制台**（`flock web`）：
 
 ```bash
-# 通过 npm 安装（同时注册 flock 与 agent-flock 双命令；Node >= 18）
-npm install -g agent-flock
+# 通过 npm 安装（同时注册 flock 与 flock-hub 双命令；Node >= 18）
+npm install -g flock-hub
 # 或免全局安装直接体验
-npx agent-flock --help
+npx flock-hub --help
 
 # 或一行脚本安装（严格校验 SHA-256）
 curl -fsSL https://raw.githubusercontent.com/CC19990113/flock/master/scripts/install.sh | sh

@@ -8,7 +8,7 @@ async function main() {
   const binPath = override || getVendorBinaryPath();
 
   if (!override && !fs.existsSync(binPath)) {
-    console.error("[agent-flock] Downloading standalone Flock CLI binary...");
+    console.error("[flock-hub] Downloading standalone Flock CLI binary...");
     await ensureBinary({ destPath: binPath });
   }
 
@@ -24,7 +24,7 @@ async function main() {
   }
 
   child.on("error", (err) => {
-    console.error(`[agent-flock] Failed to execute ${binPath}: ${err.message}`);
+    console.error(`[flock-hub] Failed to execute ${binPath}: ${err.message}`);
     process.exit(1);
   });
 
@@ -38,6 +38,6 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error(`[agent-flock] ${err?.message || err}`);
+  console.error(`[flock-hub] ${err?.message || err}`);
   process.exit(1);
 });

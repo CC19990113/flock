@@ -30,7 +30,7 @@ export function resolvePlatformTarget(platform = process.platform, arch = proces
   if (platform === "win32" && arch === "x64") {
     return { target: "x86_64-pc-windows-msvc", ext: "zip", binName: "flock.exe" };
   }
-  throw new Error(`Unsupported platform for agent-flock: ${platform}/${arch}`);
+  throw new Error(`Unsupported platform for flock-hub: ${platform}/${arch}`);
 }
 
 export function archiveNameFor(version, platform = process.platform, arch = process.arch) {
@@ -61,7 +61,7 @@ export function getVendorBinaryPath(platform = process.platform) {
 
 async function fetchBuffer(url) {
   const resp = await fetch(url, {
-    headers: { "User-Agent": "agent-flock-npm-installer" },
+    headers: { "User-Agent": "flock-hub-npm-installer" },
     redirect: "follow",
   });
   if (!resp.ok) {
@@ -160,7 +160,7 @@ export async function downloadBinary({
     throw new Error(`SHA-256 mismatch for ${archive}: expected ${expectedSha}, got ${actualSha}`);
   }
 
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-flock-"));
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "flock-hub-"));
   try {
     const archivePath = path.join(tmpDir, archive);
     fs.writeFileSync(archivePath, archiveBuf);
