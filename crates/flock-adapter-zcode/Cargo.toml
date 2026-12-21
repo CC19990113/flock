@@ -2,7 +2,7 @@
 name = "flock-adapter-zcode"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 authors.workspace = true
 description = "Self-contained ZCode (ZCode.app Desktop & headless zcode CLI) bidirectional adapter crate for Flock"
 

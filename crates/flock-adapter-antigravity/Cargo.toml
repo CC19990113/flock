@@ -2,7 +2,7 @@
 name = "flock-adapter-antigravity"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 authors.workspace = true
 description = "Self-contained Antigravity harness adapter for Flock (layout, summaries DB, transcript parser, SessionGraph scanner, installer, assets, CLI stream, runtime, HTTP routes)"
 

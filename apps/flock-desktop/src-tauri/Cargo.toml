@@ -6,6 +6,7 @@ version = "0.3.1"
 description = "Flock Desktop — Local AI Harness Communication Console"
 authors = ["Flock"]
 edition = "2021"
+license-file = "../../../LICENSE"
 
 [lib]
 name = "flock_desktop_lib"

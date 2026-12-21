@@ -2,7 +2,7 @@
 name = "flock-adapter-grok"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 authors.workspace = true
 description = "Self-contained Grok Build (formerly Cursor) adapter crate for Flock (layout, JSON zero-interference installer, JSONL & read-only state.vscdb SessionGraph scanner, assets, headless CLI stream & runtime)"
 
