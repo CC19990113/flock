@@ -5680,6 +5680,69 @@ tr:last-child td {
   line-height: 1.5;
 }
 
+.fed-header-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.fed-quick-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: 14px;
+}
+
+.fed-invite-code-box {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--green);
+  background: var(--green-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.fed-invite-code-value {
+  font-size: var(--text-xs);
+  line-height: 1.45;
+  word-break: break-all;
+  max-height: 92px;
+  overflow-y: auto;
+  padding: 7px 9px;
+  border-radius: 6px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+}
+
+.fed-collapsible-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+}
+
+.fed-cloud-intro {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--blue) 28%, var(--border-subtle));
+  background: color-mix(in srgb, var(--blue) 7%, var(--bg-subtle));
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+  line-height: 1.55;
+}
+
 @media (max-width: 900px) {
   .fed-guide-steps,
   .fed-guide-usage-grid {

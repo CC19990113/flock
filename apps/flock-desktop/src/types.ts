@@ -1211,6 +1211,27 @@ export interface FederationNodeInfo {
   peer_count: number;
 }
 
+export interface FederationInviteSummary {
+  invite_id: string;
+  label: string;
+  url: string;
+  fallback_urls: string[];
+  created_at: number;
+  expires_at: number;
+  consumed: boolean;
+}
+
+export interface CreateFederationInviteResponse {
+  summary: FederationInviteSummary;
+  invite_code: string;
+}
+
+export interface RedeemFederationInviteResult {
+  hub: RemoteHubSummary;
+  synced_peers: number;
+  bidirectional: boolean;
+}
+
 export interface FederationTestResult {
   ok: boolean;
   connected_url?: string | null;

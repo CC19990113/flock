@@ -6,6 +6,7 @@ import type {
   AssetMutationResult,
   ChatMessage,
   CommandLogsResponse,
+  CreateFederationInviteResponse,
   CreateFederationTokenRequest,
   CreateFederationTokenResponse,
   CreateGoalRequest,
@@ -16,6 +17,7 @@ import type {
   DoctorReport,
   ExternalSourceInfo,
   FederationConfigView,
+  FederationInviteSummary,
   FederationPairRequest,
   FederationStatusResponse,
   FederationTestResult,
@@ -43,6 +45,7 @@ import type {
   PairRequestsResponse,
   PeerProfile,
   PeerStatusSummary,
+  RedeemFederationInviteResult,
   RemoteHubSummary,
   RollbackMcpRequest,
   RollbackSkillRequest,
@@ -569,6 +572,23 @@ export const api = {
       `/api/v1/federation/hubs/${encodeURIComponent(id)}/sync`,
       { method: "POST" }
     ),
+  listFederationInvites: () =>
+    request<FederationInviteSummary[]>("/api/v1/federation/invites"),
+  createFederationInvite: (body?: { label?: string; ttl_secs?: number }) =>
+    request<CreateFederationInviteResponse>("/api/v1/federation/invites", {
+      method: "POST",
+      body: JSON.stringify(body ?? {}),
+    }),
+  revokeFederationInvite: (id: string) =>
+    request<{ revoked: boolean; id: string }>(
+      `/api/v1/federation/invites/${encodeURIComponent(id)}`,
+      { method: "DELETE" }
+    ),
+  connectFederationInvite: (body: { invite_code: string; peer_prefix?: string }) =>
+    request<RedeemFederationInviteResult>("/api/v1/federation/invites/connect", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
   listLanNodes: () =>
     request<DiscoveredLanNode[]>("/api/v1/federation/lan-nodes"),
   initiatePairing: (body: { target_url: string; peer_prefix?: string }) =>
