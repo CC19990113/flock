@@ -124,7 +124,31 @@ flowchart LR
 
 ---
 
-## 下载与安装（macOS & Windows）
+## 下载与安装（桌面版、纯 CLI 与 npm）
+
+### 纯 CLI 与内置 Web 控制台（macOS / Linux / Windows）
+无需安装桌面客户端，单文件即可运行完整总线（9 端适配器、MCP 网关、SessionGraph、Goal DAG），并内置**仅限本机环回访问的 Web 控制台**（`flock web`）：
+
+```bash
+# 通过 npm 安装（同时注册 flock 与 agent-flock 双命令；Node >= 18）
+npm install -g agent-flock
+# 或免全局安装直接体验
+npx agent-flock --help
+
+# 或一行脚本安装（严格校验 SHA-256）
+curl -fsSL https://raw.githubusercontent.com/CC19990113/flock/master/scripts/install.sh | sh
+# Windows PowerShell：
+# irm https://raw.githubusercontent.com/CC19990113/flock/master/scripts/install.ps1 | iex
+
+# 3 步快速上手
+flock init                                   # 自动扫描本机 AI CLI、接入并启动后台守护进程
+flock web                                    # 在浏览器打开本地 Web 控制台（SSH 无头加 --no-open）
+flock federation invite create               # 生成 10 分钟一次性 flock-invite:// 连接码
+flock federation connect <flock-invite://..> # 粘贴连接码双向自动打通另一台电脑
+flock self-update                            # 原地升级独立 CLI
+```
+
+### 桌面端安装包（macOS & Windows）
 
 预编译安装包已内置 **Flock Desktop**、**`flock` CLI（含 `flockd`）** 与自包含适配器资源，无需本地配置 Rust 或 Node 环境。前往 **[GitHub Releases](https://github.com/CC19990113/flock/releases/latest)** 下载（附 `SHA256SUMS.txt` 校验）：
 

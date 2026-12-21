@@ -1,0 +1,40 @@
+{
+  "name": "agent-flock",
+  "version": "0.3.1",
+  "description": "Standalone Flock CLI & local Web Console — autonomous multi-agent collaboration bus for coding agents.",
+  "type": "module",
+  "license": "LicenseRef-MITNC-1.0",
+  "homepage": "https://github.com/CC19990113/flock",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/CC19990113/flock.git",
+    "directory": "packages/agent-flock"
+  },
+  "bin": {
+    "flock": "bin/flock.js",
+    "agent-flock": "bin/flock.js"
+  },
+  "files": [
+    "bin",
+    "lib",
+    "scripts",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "postinstall": "node scripts/postinstall.mjs",
+    "test": "node --test tests/download.test.mjs"
+  },
+  "keywords": [
+    "flock",
+    "agent",
+    "mcp",
+    "claude",
+    "codex",
+    "multi-agent",
+    "collaboration",
+    "cli"
+  ]
+}
