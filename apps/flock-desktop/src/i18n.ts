@@ -775,6 +775,52 @@ export interface Messages {
     daemonRepeatTooltip: string;
   };
   federation: {
+    tabComputers: string;
+    tabCloudAi: string;
+    tabAdvanced: string;
+    statusEnabledBadge: string;
+    statusDisabledBadge: string;
+    statusConnectedCount: string;
+    inviteCreateTitle: string;
+    inviteCreateDesc: string;
+    inviteLabelPlaceholder: string;
+    inviteGenerateBtn: string;
+    inviteGeneratingBtn: string;
+    inviteCopyCodeBtn: string;
+    inviteCreatedTitle: string;
+    inviteCreatedHint: string;
+    inviteActiveListTitle: string;
+    inviteExpiresAt: string;
+    inviteRevokeBtn: string;
+    inviteRevokedToast: string;
+    inviteNeedP2pHint: string;
+    inviteRedeemTitle: string;
+    inviteRedeemDesc: string;
+    inviteCodePlaceholder: string;
+    invitePrefixPlaceholder: string;
+    inviteConnectBtn: string;
+    inviteConnectingBtn: string;
+    inviteConnectedToast: string;
+    inviteConnectedOneWayToast: string;
+    moreComputersToggle: string;
+    moreComputersDesc: string;
+    cloudIntroText: string;
+    cloudUrlCardTitle: string;
+    cloudUrlCardDesc: string;
+    cloudUrlPlaceholder: string;
+    cloudUrlSaveBtn: string;
+    cloudUrlSavedToast: string;
+    cloudUrlInvalidToast: string;
+    cloudKitCardTitle: string;
+    cloudKitCardDesc: string;
+    cloudAgentNamePlaceholder: string;
+    cloudGenerateKitBtn: string;
+    cloudGeneratingKitBtn: string;
+    cloudKitCreatedTitle: string;
+    cloudKitCreatedHint: string;
+    cloudCopyFullKitBtn: string;
+    cloudTokensTitle: string;
+    cloudNoTokensHint: string;
     refreshBtn: string;
     localCardTitle: string;
     localCardDesc: string;
@@ -2002,6 +2048,52 @@ const EN_MESSAGES: Messages = {
     daemonRepeatTooltip: "Repeated {count} times ({from} – {to})",
   },
   federation: {
+    tabComputers: "Computers",
+    tabCloudAi: "Cloud AI",
+    tabAdvanced: "Advanced",
+    statusEnabledBadge: "Federation On",
+    statusDisabledBadge: "Federation Off",
+    statusConnectedCount: "{count} connected",
+    inviteCreateTitle: "Let Another Computer Connect",
+    inviteCreateDesc: "One click turns on direct P2P and creates a 10-minute, single-use invite code. Send it to your other computer.",
+    inviteLabelPlaceholder: "Note (optional, e.g. Office Mac)",
+    inviteGenerateBtn: "Generate Connect Code",
+    inviteGeneratingBtn: "Generating...",
+    inviteCopyCodeBtn: "Copy & Send",
+    inviteCreatedTitle: "One-Time Connect Code Ready",
+    inviteCreatedHint: "Valid for 10 minutes, single use. Paste it on the other computer to connect both directions automatically.",
+    inviteActiveListTitle: "Unused Codes ({count})",
+    inviteExpiresAt: "Expires {time}",
+    inviteRevokeBtn: "Revoke",
+    inviteRevokedToast: "Connect code revoked",
+    inviteNeedP2pHint: "Download the free P2P module first so two computers can connect directly across networks with zero server setup.",
+    inviteRedeemTitle: "Connect to Another Computer",
+    inviteRedeemDesc: "Paste the flock-invite:// code from the other computer. Both sides bind and sync automatically.",
+    inviteCodePlaceholder: "Paste flock-invite://v1/... here",
+    invitePrefixPlaceholder: "Short alias (optional, e.g. win / mac)",
+    inviteConnectBtn: "Connect Now",
+    inviteConnectingBtn: "Connecting...",
+    inviteConnectedToast: "Connected bidirectionally to {name} ({count} peers synced)",
+    inviteConnectedOneWayToast: "Connected to {name} ({count} peers synced). Enable P2P or an external URL here for reverse access.",
+    moreComputersToggle: "More: Same Wi-Fi Nearby Computers & P2P Module",
+    moreComputersDesc: "LAN discovery, manual 6-digit pairing, and built-in Iroh P2P module updates.",
+    cloudIntroText: "Cloud AI agents (like Muse) cannot speak direct P2P — they connect via a standard HTTPS address (such as Tailscale Serve or Cloudflare Tunnel). For Mac ↔ Windows computers, just use the Computers tab.",
+    cloudUrlCardTitle: "1. HTTPS Tunnel Address",
+    cloudUrlCardDesc: "Enter your public HTTPS address once. Saving automatically adds its hostname to the allowlist — no manual Host header config needed.",
+    cloudUrlPlaceholder: "https://your-mac.tailnet.ts.net",
+    cloudUrlSaveBtn: "Save Address",
+    cloudUrlSavedToast: "Saved HTTPS address and updated allowed host automatically.",
+    cloudUrlInvalidToast: "Please enter a valid http:// or https:// URL.",
+    cloudKitCardTitle: "2. Generate Cloud Agent Connect Kit",
+    cloudAgentNamePlaceholder: "Agent name (e.g. muse)",
+    cloudKitCardDesc: "Creates a least-privilege token pinned to the agent name, paired with the skill discovery guide.",
+    cloudGenerateKitBtn: "Generate Connect Kit",
+    cloudGeneratingKitBtn: "Generating...",
+    cloudKitCreatedTitle: "Cloud Connect Kit Ready (token shown once)",
+    cloudKitCreatedHint: "Save the token into your cloud agent's vault or env — never paste it into public chats or rooms.",
+    cloudCopyFullKitBtn: "Copy Full Connect Info",
+    cloudTokensTitle: "Issued Cloud Credentials",
+    cloudNoTokensHint: "No cloud AI credentials yet.",
     refreshBtn: "Refresh",
     localCardTitle: "Local Node & Tunnel Exposure",
     localCardDesc:
@@ -2012,8 +2104,8 @@ const EN_MESSAGES: Messages = {
     listenModeLabel: "Listen Interface",
     listenLoopback: "127.0.0.1 Only (Loopback / Local Tunnel)",
     listenLan: "0.0.0.0 All Interfaces (LAN Direct + Tunnel)",
-    discoverableLabel: "LAN UDP Auto-Discovery",
-    discoverableDesc: "Broadcast node presence on local subnet so nearby machines can discover and pair.",
+    discoverableLabel: "Same Wi-Fi Auto-Discovery",
+    discoverableDesc: "Say hello on local Wi-Fi so nearby Mac/Windows devices show up automatically (like AirDrop). Not needed across different networks.",
     allowLanPairingLabel: "Allow Consent Pairing Requests (LAN / Iroh)",
     allowLanPairingDesc: "Accept incoming pairing requests (LAN or iroh://) that require your explicit 6-digit code approval.",
     externalUrlLabel: "External Tunnel / Public URL",
@@ -3352,6 +3444,52 @@ const ZH_MESSAGES: Messages = {
     daemonRepeatTooltip: "连续重复 {count} 次（{from} – {to}）",
   },
   federation: {
+    tabComputers: "电脑互连",
+    tabCloudAi: "云端 AI 接入",
+    tabAdvanced: "高级设置",
+    statusEnabledBadge: "互联已开启",
+    statusDisabledBadge: "互联未开启",
+    statusConnectedCount: "已连 {count} 台",
+    inviteCreateTitle: "让另一台电脑连我",
+    inviteCreateDesc: "点一下自动开启跨网直连，生成 10 分钟内有效、仅限一次的连接码，直接发给对方即可。",
+    inviteLabelPlaceholder: "备注（可选，如 家里 Windows）",
+    inviteGenerateBtn: "一键生成连接码",
+    inviteGeneratingBtn: "生成中...",
+    inviteCopyCodeBtn: "一键复制发给对方",
+    inviteCreatedTitle: "一次性连接码已生成",
+    inviteCreatedHint: "10 分钟内有效，用过即作废。对方粘贴后自动完成双向绑定与节点同步，不用两边来回抄。",
+    inviteActiveListTitle: "待使用的连接码 ({count})",
+    inviteExpiresAt: "{time} 过期",
+    inviteRevokeBtn: "撤回",
+    inviteRevokedToast: "已撤回连接码",
+    inviteNeedP2pHint: "先点一次下载内置 P2P 直连模块，之后两台电脑跨网就能直接互联，不用公网 IP 或 Tailscale。",
+    inviteRedeemTitle: "连到另一台电脑",
+    inviteRedeemDesc: "把对方发来的 flock-invite:// 连接码粘到这里，点一下自动双向打通。",
+    inviteCodePlaceholder: "粘贴 flock-invite://v1/... 连接码",
+    invitePrefixPlaceholder: "简称别名（可选，如 win / mac）",
+    inviteConnectBtn: "一键连接",
+    inviteConnectingBtn: "正在连接...",
+    inviteConnectedToast: "已与 {name} 建立双向连接（同步 {count} 个节点）",
+    inviteConnectedOneWayToast: "已连上 {name}（同步 {count} 个节点）；若需对方主动反连，请在本机开启 P2P 或填写外网地址。",
+    moreComputersToggle: "更多：同 Wi-Fi 附近电脑与 P2P 直连模块",
+    moreComputersDesc: "查看同局域网自动发现的电脑、6 位码配对，或升级/卸载内置 Iroh 模块。",
+    cloudIntroText: "只有接云端 AI（如 Muse）时才需要 HTTPS 地址（例如 Tailscale Serve / Cloudflare Tunnel），因为云端没有 P2P 直连协议。两台电脑互连直接用「电脑互连」页即可。",
+    cloudUrlCardTitle: "1. 公网 / 隧道 HTTPS 地址",
+    cloudUrlCardDesc: "填一次 HTTPS 域名并保存，系统会自动把域名加入允许列表，不用再手敲 Host 白名单。",
+    cloudUrlPlaceholder: "https://your-mac.tailnet.ts.net",
+    cloudUrlSaveBtn: "保存地址",
+    cloudUrlSavedToast: "已保存 HTTPS 地址，并自动将该域名加入允许列表。",
+    cloudUrlInvalidToast: "请输入有效的 http:// 或 https:// 地址。",
+    cloudKitCardTitle: "2. 一键生成云端 AI 接入包",
+    cloudAgentNamePlaceholder: "AI 名称（如 muse）",
+    cloudKitCardDesc: "自动签发最小权限凭证并绑定节点名，同时附上协议引导地址。",
+    cloudGenerateKitBtn: "生成最小权限接入包",
+    cloudGeneratingKitBtn: "生成中...",
+    cloudKitCreatedTitle: "云端接入包已生成（凭证仅完整展示一次）",
+    cloudKitCreatedHint: "请把凭证存入云端连接器的保险箱或环境变量，切勿粘贴进群聊或房间。",
+    cloudCopyFullKitBtn: "一键复制完整接入信息",
+    cloudTokensTitle: "已签发的云端凭证",
+    cloudNoTokensHint: "暂未签发云端 AI 凭证。",
     refreshBtn: "刷新状态",
     localCardTitle: "本机节点暴露与内网穿透配置",
     localCardDesc:
@@ -3362,8 +3500,8 @@ const ZH_MESSAGES: Messages = {
     listenModeLabel: "监听网卡模式",
     listenLoopback: "仅 127.0.0.1（推荐配合本地隧道 / SSH -L）",
     listenLan: "0.0.0.0 全网卡（允许局域网直接访问）",
-    discoverableLabel: "局域网 UDP 自动发现广播",
-    discoverableDesc: "在局域网内定期广播在线信号，便于同网段 Mac / Windows 互相发现。",
+    discoverableLabel: "同 Wi-Fi 自动发现附近的电脑",
+    discoverableDesc: "类似 AirDrop，在同一个 Wi-Fi 下向附近电脑打招呼方便直接配对；跨网互连无需开启。",
     allowLanPairingLabel: "允许需要同意的配对请求（局域网 / Iroh）",
     allowLanPairingDesc: "接收其它机器经局域网或 iroh:// 发来的配对请求（必须经您核对 6 位验证码批准后才建立信任）。",
     externalUrlLabel: "外部穿透 / 公网回调 URL",
