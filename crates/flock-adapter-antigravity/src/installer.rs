@@ -40,6 +40,51 @@ pub struct AntigravityAdapterStash {
     pub restore_on_rollback: bool,
 }
 
+/// Embedded fallback copy of `adapters/antigravity-flock` runtime files so the
+/// standalone `flock` CLI can install/doctor Antigravity without a repo checkout or `Flock.app`.
+const EMBEDDED_ANTIGRAVITY_FILES: &[(&str, &[u8], bool)] = &[
+    (
+        "plugin.json",
+        include_bytes!("../../../adapters/antigravity-flock/plugin.json"),
+        false,
+    ),
+    (
+        "mcp_config.json",
+        include_bytes!("../../../adapters/antigravity-flock/mcp_config.json"),
+        false,
+    ),
+    (
+        "hooks.json",
+        include_bytes!("../../../adapters/antigravity-flock/hooks.json"),
+        false,
+    ),
+    (
+        "assets/logo.svg",
+        include_bytes!("../../../adapters/antigravity-flock/assets/logo.svg"),
+        false,
+    ),
+    (
+        "rules/AGENTS.md",
+        include_bytes!("../../../adapters/antigravity-flock/rules/AGENTS.md"),
+        false,
+    ),
+    (
+        "scripts/flock-hook.mjs",
+        include_bytes!("../../../adapters/antigravity-flock/scripts/flock-hook.mjs"),
+        true,
+    ),
+    (
+        "scripts/flock-mcp-bridge.mjs",
+        include_bytes!("../../../adapters/antigravity-flock/scripts/flock-mcp-bridge.mjs"),
+        true,
+    ),
+    (
+        "skills/flock/SKILL.md",
+        include_bytes!("../../../adapters/antigravity-flock/skills/flock/SKILL.md"),
+        false,
+    ),
+];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FileEntry {
     bytes: Vec<u8>,
@@ -162,13 +207,10 @@ impl HarnessInstallerAdapter for AntigravityInstallerAdapter {
         shared_backup: Option<&Path>,
     ) -> Result<ApplyResult> {
         let layout = AntigravityLayout::from_installer_paths(paths);
-        let src = paths.antigravity_adapter_src()?;
-        if !src.is_dir() || !src.join("plugin.json").is_file() {
-            return Err(FlockError::NotFound(format!(
-                "Antigravity adapter source not found at {}",
-                src.display()
-            )));
-        }
+        let disk_src = paths
+            .antigravity_adapter_src()
+            .ok()
+            .filter(|src| src.is_dir() && src.join("plugin.json").is_file());
 
         let dest = layout.plugin_dest_dir();
         if layout.is_forbidden_path(&dest) {
@@ -183,7 +225,10 @@ impl HarnessInstallerAdapter for AntigravityInstallerAdapter {
         } else {
             load_or_create_auth_token(&paths.flock_home)?
         };
-        let src_files = collect_prepared_source_files(&src, &dest, &token)?;
+        let src_files = match disk_src {
+            Some(ref src) => collect_prepared_source_files(src, &dest, &token)?,
+            None => collect_prepared_embedded_files(&dest, &token)?,
+        };
         let dest_files = if dest.exists() {
             collect_dir_files(&dest)?
         } else {
@@ -538,31 +583,40 @@ impl HarnessInstallerAdapter for AntigravityInstallerAdapter {
             target: Some(ANTIGRAVITY_PEER_ID.to_string()),
         });
 
-        // Drift check against source adapter when repo_root / bundled adapters exist.
-        if let Ok(src) = paths.antigravity_adapter_src() {
-            if src.is_dir() && src.join("plugin.json").is_file() {
-                if let Some(ref tok) = auth_token {
-                    if let (Ok(expected), Ok(actual)) = (
-                        collect_prepared_source_files(&src, &dest, tok),
-                        collect_dir_files(&dest),
-                    ) {
-                        let synced = files_equal_content(&expected, &actual);
-                        checks.push(DoctorCheck {
-                            name: "antigravity_drift".to_string(),
-                            ok: synced,
-                            message: if synced {
-                                "Installed Antigravity plugin matches source adapter".to_string()
-                            } else {
-                                format!(
-                                    "Installed Antigravity plugin at {} has drifted from source {}; run `flock apply antigravity`",
-                                    dest.display(),
-                                    src.display()
-                                )
-                            },
-                            target: Some(ANTIGRAVITY_PEER_ID.to_string()),
-                        });
-                    }
-                }
+        // Drift check against disk source adapter (or embedded bundle in standalone CLI mode).
+        if let Some(ref tok) = auth_token {
+            let disk_src = paths
+                .antigravity_adapter_src()
+                .ok()
+                .filter(|src| src.is_dir() && src.join("plugin.json").is_file());
+            let expected_res = match disk_src {
+                Some(ref src) => (
+                    collect_prepared_source_files(src, &dest, tok),
+                    format!("source {}", src.display()),
+                    "source adapter".to_string(),
+                ),
+                None => (
+                    collect_prepared_embedded_files(&dest, tok),
+                    "embedded adapter".to_string(),
+                    "embedded adapter".to_string(),
+                ),
+            };
+            if let (Ok(expected), Ok(actual)) = (expected_res.0, collect_dir_files(&dest)) {
+                let synced = files_equal_content(&expected, &actual);
+                checks.push(DoctorCheck {
+                    name: "antigravity_drift".to_string(),
+                    ok: synced,
+                    message: if synced {
+                        format!("Installed Antigravity plugin matches {}", expected_res.2)
+                    } else {
+                        format!(
+                            "Installed Antigravity plugin at {} has drifted from {}; run `flock apply antigravity`",
+                            dest.display(),
+                            expected_res.1
+                        )
+                    },
+                    target: Some(ANTIGRAVITY_PEER_ID.to_string()),
+                });
             }
         }
 
@@ -772,6 +826,32 @@ fn inspect_flock_mcp_config(raw: &[u8], dest: &Path, expected_token: Option<&str
         legacy_url,
         error_message: None,
     }
+}
+
+fn load_embedded_source_files() -> BTreeMap<PathBuf, FileEntry> {
+    let mut map = BTreeMap::new();
+    for (rel, bytes, executable) in EMBEDDED_ANTIGRAVITY_FILES {
+        map.insert(
+            PathBuf::from(rel),
+            FileEntry {
+                bytes: bytes.to_vec(),
+                executable: *executable,
+            },
+        );
+    }
+    map
+}
+
+fn collect_prepared_embedded_files(
+    dest: &Path,
+    token: &str,
+) -> Result<BTreeMap<PathBuf, FileEntry>> {
+    let mut files = load_embedded_source_files();
+    let mcp_rel = PathBuf::from("mcp_config.json");
+    if let Some(entry) = files.get_mut(&mcp_rel) {
+        entry.bytes = prepare_mcp_config_for_dest(&entry.bytes, dest, token)?;
+    }
+    Ok(files)
 }
 
 fn collect_prepared_source_files(
@@ -1231,6 +1311,45 @@ mod tests {
             plugin_chk.message.contains("token=***REDACTED***"),
             "expected redacted token in message: {}",
             plugin_chk.message
+        );
+    }
+
+    #[test]
+    fn standalone_apply_and_doctor_use_embedded_bundle_without_repo_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let flock_home = dir.path().join("flock");
+        let dsh_home = dir.path().join("dsh");
+        let gemini_home = dir.path().join("gemini");
+        let mut paths = flock_assets::AssetPaths::for_sandbox(
+            home,
+            flock_home,
+            dsh_home,
+            gemini_home.clone(),
+            dir.path().join("no-repo"),
+        )
+        .installer;
+        paths.repo_root = None;
+
+        let adapter = AntigravityInstallerAdapter::new();
+        let applied = adapter.apply(&paths, false, None).unwrap();
+        assert!(applied.changed);
+        let dest = gemini_home.join("config/plugins/flock");
+        assert!(dest.join("plugin.json").is_file());
+        assert!(dest.join("hooks.json").is_file());
+        assert!(dest.join("scripts/flock-hook.mjs").is_file());
+        assert!(dest.join("scripts/flock-mcp-bridge.mjs").is_file());
+
+        let checks = adapter.doctor(&paths).unwrap();
+        let drift = checks
+            .iter()
+            .find(|c| c.name == "antigravity_drift")
+            .unwrap();
+        assert!(drift.ok, "expected embedded drift ok: {drift:?}");
+        assert!(
+            drift.message.contains("embedded adapter"),
+            "unexpected message: {}",
+            drift.message
         );
     }
 }

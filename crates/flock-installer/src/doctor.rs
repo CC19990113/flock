@@ -56,12 +56,27 @@ pub(crate) fn doctor_global_prefix_checks(paths: &InstallerPaths) -> Vec<DoctorC
             });
         }
         (Err(e), _) | (_, Err(e)) => {
-            checks.push(DoctorCheck {
-                name: "source_adapters".to_string(),
-                ok: false,
-                message: e.to_string(),
-                target: None,
-            });
+            let dsh_in_use = paths.dsh_profile_dir().exists()
+                || paths.dsh_node_modules_link().exists()
+                || load_stash(paths)
+                    .ok()
+                    .is_some_and(|s| s.dsh_desktop.is_some());
+            if dsh_in_use {
+                checks.push(DoctorCheck {
+                    name: "source_adapters".to_string(),
+                    ok: false,
+                    message: e.to_string(),
+                    target: None,
+                });
+            } else {
+                checks.push(DoctorCheck {
+                    name: "source_adapters".to_string(),
+                    ok: true,
+                    message: "standalone CLI mode (embedded antigravity adapter; DSH Desktop not installed)"
+                        .to_string(),
+                    target: None,
+                });
+            }
         }
     }
     checks
@@ -312,5 +327,46 @@ pub(crate) fn doctor_descriptor(
             (checks, false)
         }
         HarnessIntegrationKind::ExternalAdapter => (Vec::new(), false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn standalone_doctor_source_adapters_ok_without_dsh_and_fails_with_dsh() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = InstallerPaths {
+            home_dir: dir.path().join("home"),
+            flock_home: dir.path().join("flock"),
+            gemini_home: dir.path().join("gemini"),
+            dsh_home: dir.path().join("dsh"),
+            repo_root: None,
+            dsh_app: None,
+            antigravity_app: None,
+            path_env: None,
+            extra_bin_dirs: Vec::<PathBuf>::new(),
+            probe_processes: false,
+        };
+        fs::create_dir_all(&paths.flock_home).unwrap();
+
+        let checks_no_dsh = doctor_global_prefix_checks(&paths);
+        let src_ok = checks_no_dsh
+            .iter()
+            .find(|c| c.name == "source_adapters")
+            .unwrap();
+        assert!(src_ok.ok, "expected ok in standalone mode: {src_ok:?}");
+        assert!(src_ok.message.contains("standalone CLI mode"));
+
+        paths.dsh_home = dir.path().join("dsh-installed");
+        fs::create_dir_all(paths.dsh_profile_dir()).unwrap();
+        let checks_with_dsh = doctor_global_prefix_checks(&paths);
+        let src_fail = checks_with_dsh
+            .iter()
+            .find(|c| c.name == "source_adapters")
+            .unwrap();
+        assert!(!src_fail.ok, "expected fail when DSH exists without source: {src_fail:?}");
     }
 }
