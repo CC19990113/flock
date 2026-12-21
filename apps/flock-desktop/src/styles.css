@@ -516,9 +516,7 @@ select {
   width: 24px;
   height: 24px;
   border-radius: 7px;
-  background: var(--brand-mark-bg);
-  color: var(--brand-mark-fg);
-  border: 1px solid var(--border-subtle);
+  background: transparent;
   display: grid;
   place-items: center;
   overflow: hidden;
