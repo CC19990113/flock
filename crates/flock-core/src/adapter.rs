@@ -156,6 +156,14 @@ pub trait HarnessRuntimeAdapter: Send + Sync {
     /// Returns `true` when `session_key` is idle and safe to receive a new prompt batch.
     async fn is_session_idle(&self, peer: &PeerProfile, session_key: &str) -> Result<bool>;
 
+    /// Returns `true` when `session_key` can be woken/resumed directly without waiting for a
+    /// manual user turn or active `flock_wait_inbox` listener. Returns `false` for Desktop
+    /// App-only sessions that cannot be resumed via CLI, allowing `SessionStrategy::Auto` to
+    /// fall back to creating a new conversation when `allow_new_session` is enabled.
+    async fn can_resume_session(&self, _peer: &PeerProfile, _session_key: &str) -> bool {
+        true
+    }
+
     /// Dispatches one debounced batch of room messages to the harness.
     async fn dispatch(&self, req: AdapterDispatchRequest) -> Result<AdapterDispatchOutcome>;
 

@@ -1251,6 +1251,37 @@ impl AntigravityRuntimeAdapter {
             .await
     }
 
+    async fn resolve_non_scratch_session_workspace(
+        &self,
+        peer_id: &str,
+        session_id: &str,
+    ) -> Option<String> {
+        let filter_ws = |raw: Option<String>| -> Option<String> {
+            let s = raw?;
+            let t = s.trim();
+            if t.is_empty() || is_antigravity_scratch_workspace(t) {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        };
+        if let Some(live) = self.registry.get_live_session(session_id).await
+            && let Some(ws) = filter_ws(live.workspace_path)
+        {
+            return Some(ws);
+        }
+        if let Some(ref store) = self.store
+            && let Ok(Some(stored)) = store.get_session(peer_id, session_id)
+            && let Some(ws) = filter_ws(stored.workspace_path)
+        {
+            return Some(ws);
+        }
+        let summaries = read_all_summaries(&self.layout);
+        summaries
+            .get(session_id)
+            .and_then(|s| filter_ws(s.primary_workspace.clone()))
+    }
+
     async fn try_dispatch_app_new_conversation(
         &self,
         req: &AdapterDispatchRequest,
@@ -1262,7 +1293,10 @@ impl AntigravityRuntimeAdapter {
         else {
             return Ok(None);
         };
-        let cwd = resolve_dispatch_cwd(req);
+        let mut cwd = resolve_dispatch_cwd(req);
+        if cwd.is_none() && !req.is_new_session {
+            cwd = self.resolve_non_scratch_session_workspace(&req.peer.id, &req.session_key).await;
+        }
         let resolved_project_id = cwd
             .as_deref()
             .and_then(|dir| resolve_project_id_for_cwd(&self.layout.projects_dir(), dir))
@@ -1667,6 +1701,18 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
             return Ok(sum.run_state == RunState::Idle);
         }
         Ok(true)
+    }
+
+    async fn can_resume_session(&self, peer: &PeerProfile, session_key: &str) -> bool {
+        if peer.permissions.dispatch_preference == DispatchPreference::CliOnly {
+            return true;
+        }
+        if self.inbox.has_waiter(session_key).await
+            || self.registry.is_active_hook_turn(session_key).await
+        {
+            return true;
+        }
+        !self.is_app_only_session(session_key).await
     }
 
     async fn dispatch(&self, req: AdapterDispatchRequest) -> Result<AdapterDispatchOutcome> {
@@ -2140,6 +2186,21 @@ fn workspace_matches(actual: &str, filter: &str) -> bool {
     let a = a.trim_end_matches('/');
     let f = f.trim_end_matches('/');
     a == f || a.starts_with(&format!("{f}/")) || f.starts_with(&format!("{a}/"))
+}
+
+fn is_antigravity_scratch_workspace(path: &str) -> bool {
+    let lower = path
+        .trim()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    if lower.is_empty() || lower == "antigravity" {
+        return true;
+    }
+    (lower.contains("/.gemini/antigravity/brain/")
+        || lower.contains("/.gemini/antigravity-cli/brain/")
+        || lower.contains("/.gemini/antigravity-ide/brain/"))
+        && lower.ends_with("/scratch")
 }
 
 fn resolve_dispatch_cwd(req: &AdapterDispatchRequest) -> Option<String> {
