@@ -939,18 +939,51 @@ export const FederationView: React.FC<FederationViewProps> = ({
 
   return (
     <div className="page-scroll" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      {/* Compact Header Strip + 3-Tab Switcher */}
+      {/* Compact Single-Row Header Toolbar: Tabs Left, Status Right */}
       <div className="fed-header-strip">
+        <div className="fed-subtabs" role="tablist" aria-label={t.federation.tabComputers}>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "computers"}
+            className={`fed-subtab-btn ${activeTab === "computers" ? "active" : ""}`}
+            onClick={() => setActiveTab("computers")}
+          >
+            <Laptop size={13} />
+            <span>{t.federation.tabComputers}</span>
+            {pendingIncoming.length > 0 && (
+              <span className="pill amber" style={{ marginLeft: 2, padding: "0 5px" }}>
+                {pendingIncoming.length}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "cloud"}
+            className={`fed-subtab-btn ${activeTab === "cloud" ? "active" : ""}`}
+            onClick={() => setActiveTab("cloud")}
+          >
+            <Cloud size={13} />
+            <span>{t.federation.tabCloudAi}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "advanced"}
+            className={`fed-subtab-btn ${activeTab === "advanced" ? "active" : ""}`}
+            onClick={() => setActiveTab("advanced")}
+          >
+            <Settings2 size={13} />
+            <span>{t.federation.tabAdvanced}</span>
+          </button>
+        </div>
+
         <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
           {status && (
             <>
-              <span className="pill slate" style={{ fontWeight: 650 }}>
+              <span className="pill slate" style={{ fontWeight: 600 }}>
                 {status.config.display_name}
-              </span>
-              <span className={`pill ${status.config.enabled ? "green" : "slate"}`}>
-                {status.config.enabled
-                  ? t.federation.statusEnabledBadge
-                  : t.federation.statusDisabledBadge}
               </span>
               <span
                 className={`pill ${
@@ -960,7 +993,17 @@ export const FederationView: React.FC<FederationViewProps> = ({
                       ? "slate"
                       : "amber"
                 }`}
+                style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
               >
+                <span
+                  className={`dot ${
+                    status.iroh_online
+                      ? "green"
+                      : status.iroh_module_installed
+                        ? "gray"
+                        : "amber"
+                  }`}
+                />
                 {status.iroh_online
                   ? t.federation.irohOnlineBadge
                   : status.iroh_module_installed
@@ -972,46 +1015,6 @@ export const FederationView: React.FC<FederationViewProps> = ({
               </span>
             </>
           )}
-        </div>
-
-        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-          <div className="segmented" role="tablist" aria-label={t.federation.tabComputers}>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === "computers"}
-              className={`segmented-btn ${activeTab === "computers" ? "active" : ""}`}
-              onClick={() => setActiveTab("computers")}
-            >
-              <Laptop size={12} />
-              <span>{t.federation.tabComputers}</span>
-              {pendingIncoming.length > 0 && (
-                <span className="pill amber" style={{ marginLeft: 2, padding: "0 5px" }}>
-                  {pendingIncoming.length}
-                </span>
-              )}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === "cloud"}
-              className={`segmented-btn ${activeTab === "cloud" ? "active" : ""}`}
-              onClick={() => setActiveTab("cloud")}
-            >
-              <Cloud size={12} />
-              <span>{t.federation.tabCloudAi}</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === "advanced"}
-              className={`segmented-btn ${activeTab === "advanced" ? "active" : ""}`}
-              onClick={() => setActiveTab("advanced")}
-            >
-              <Settings2 size={12} />
-              <span>{t.federation.tabAdvanced}</span>
-            </button>
-          </div>
           <button
             type="button"
             className="btn btn-sm"
@@ -1123,10 +1126,10 @@ export const FederationView: React.FC<FederationViewProps> = ({
                 </div>
               </div>
 
-              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+              <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
                 <input
                   className="input"
-                  style={{ flex: "1 1 180px" }}
+                  style={{ flex: "1 1 0", minWidth: 0 }}
                   placeholder={t.federation.inviteLabelPlaceholder}
                   value={inviteLabel}
                   onChange={(e) => setInviteLabel(e.target.value)}
@@ -1134,6 +1137,7 @@ export const FederationView: React.FC<FederationViewProps> = ({
                 <button
                   type="button"
                   className="btn btn-primary btn-sm"
+                  style={{ flexShrink: 0, whiteSpace: "nowrap" }}
                   disabled={!online || creatingInvite || !canGenerateInvite}
                   onClick={() => void handleCreateInvite()}
                 >
@@ -1143,17 +1147,12 @@ export const FederationView: React.FC<FederationViewProps> = ({
               </div>
 
               {generatedInvite && (
-                <div className="fed-invite-code-box">
-                  <div style={{ fontWeight: 650, fontSize: "var(--text-sm)" }}>
-                    {t.federation.inviteCreatedTitle}
-                  </div>
-                  <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                    {t.federation.inviteCreatedHint}
-                  </div>
-                  <div className="fed-invite-code-value mono">
-                    {generatedInvite.invite_code}
-                  </div>
-                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                <div className="fed-invite-result">
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 650, fontSize: "var(--text-sm)", color: "var(--green)" }}>
+                      <Check size={14} />
+                      <span>{t.federation.inviteCreatedTitle}</span>
+                    </div>
                     <button
                       type="button"
                       className="btn btn-primary btn-sm"
@@ -1167,6 +1166,20 @@ export const FederationView: React.FC<FederationViewProps> = ({
                       {t.federation.inviteCopyCodeBtn}
                     </button>
                   </div>
+                  <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                    {t.federation.inviteCreatedHint}
+                  </div>
+                  <div
+                    className="fed-invite-code-line mono"
+                    title={generatedInvite.invite_code}
+                    onClick={async () => {
+                      if (await copyText(generatedInvite.invite_code)) {
+                        toast.success(t.federation.copiedToast);
+                      }
+                    }}
+                  >
+                    {generatedInvite.invite_code}
+                  </div>
                 </div>
               )}
 
@@ -1175,39 +1188,34 @@ export const FederationView: React.FC<FederationViewProps> = ({
                   <div style={{ fontSize: "var(--text-xs)", fontWeight: 600, color: "var(--text-muted)" }}>
                     {fmt(t.federation.inviteActiveListTitle, { count: activeInvites.length })}
                   </div>
-                  {activeInvites.map((inv) => (
-                    <div
-                      key={inv.invite_id}
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: 8,
-                        padding: "6px 10px",
-                        borderRadius: 7,
-                        background: "var(--bg-subtle)",
-                        fontSize: "var(--text-xs)",
-                      }}
-                    >
-                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                        <span style={{ fontWeight: 600 }}>{inv.label}</span>
-                        <span className="pill slate mono">
-                          {fmt(t.federation.inviteExpiresAt, {
-                            time: formatDateTime(inv.expires_at, resolvedLocale),
-                          })}
-                        </span>
+                  {activeInvites.map((inv) => {
+                    const displayLabel =
+                      inv.label === "One-time Connect"
+                        ? t.federation.inviteDefaultLabel
+                        : inv.label;
+                    return (
+                      <div key={inv.invite_id} className="fed-invite-row">
+                        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", minWidth: 0 }}>
+                          <span style={{ fontWeight: 600 }}>{displayLabel}</span>
+                          <span className="pill slate mono">
+                            {fmt(t.federation.inviteExpiresAt, {
+                              time: formatDateTime(inv.expires_at, resolvedLocale),
+                            })}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          style={{ flexShrink: 0 }}
+                          disabled={revokingInviteId === inv.invite_id}
+                          onClick={() => void handleRevokeInvite(inv.invite_id)}
+                        >
+                          <Trash2 size={11} />
+                          {t.federation.inviteRevokeBtn}
+                        </button>
                       </div>
-                      <button
-                        type="button"
-                        className="btn btn-danger btn-sm"
-                        disabled={revokingInviteId === inv.invite_id}
-                        onClick={() => void handleRevokeInvite(inv.invite_id)}
-                      >
-                        <Trash2 size={11} />
-                        {t.federation.inviteRevokeBtn}
-                      </button>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </section>
@@ -1228,19 +1236,17 @@ export const FederationView: React.FC<FederationViewProps> = ({
                 </div>
               </div>
 
-              <textarea
+              <input
                 className="input mono"
-                rows={3}
-                style={{ resize: "vertical" }}
                 placeholder={t.federation.inviteCodePlaceholder}
                 value={connectCodeInput}
                 onChange={(e) => setConnectCodeInput(e.target.value)}
               />
 
-              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+              <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
                 <input
                   className="input mono"
-                  style={{ flex: "1 1 160px" }}
+                  style={{ flex: "1 1 0", minWidth: 0 }}
                   placeholder={t.federation.invitePrefixPlaceholder}
                   value={connectPrefixInput}
                   onChange={(e) => setConnectPrefixInput(e.target.value)}
@@ -1248,6 +1254,7 @@ export const FederationView: React.FC<FederationViewProps> = ({
                 <button
                   type="submit"
                   className="btn btn-primary btn-sm"
+                  style={{ flexShrink: 0, whiteSpace: "nowrap" }}
                   disabled={!online || connectingInvite || !connectCodeInput.trim()}
                 >
                   <Check size={13} />
@@ -1640,14 +1647,25 @@ export const FederationView: React.FC<FederationViewProps> = ({
             </div>
 
             {createdCloudKit && (
-              <div className="fed-invite-code-box">
+              <div className="fed-invite-result">
                 <div style={{ fontWeight: 650, fontSize: "var(--text-sm)" }}>
                   {t.federation.cloudKitCreatedTitle} — {createdCloudKit.summary.label}
                 </div>
                 <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
                   {t.federation.cloudKitCreatedHint}
                 </div>
-                <div className="fed-invite-code-value mono">
+                <div
+                  className="mono"
+                  style={{
+                    fontSize: "var(--text-xs)",
+                    lineHeight: 1.55,
+                    wordBreak: "break-all",
+                    padding: "8px 10px",
+                    borderRadius: 6,
+                    background: "var(--bg-canvas)",
+                    border: "1px solid var(--border-subtle)",
+                  }}
+                >
                   <div>Base URL: {cloudBaseUrl}</div>
                   <div>Node ID: {createdCloudKit.summary.remote_node_id || createdCloudKit.summary.label}</div>
                   <div>Token: {createdCloudKit.token}</div>
