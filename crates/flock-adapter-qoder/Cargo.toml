@@ -2,7 +2,7 @@
 name = "flock-adapter-qoder"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 authors.workspace = true
 description = "Self-contained Qoder (Qoder Desktop & qoder/qodercli CLI) adapter crate for Flock (layout, JSON zero-interference installer, project JSONL SessionGraph scanner, assets, headless stream-json CLI & runtime)"
 

@@ -2,7 +2,7 @@
 name = "flock-adapter-dsh"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 authors.workspace = true
 description = "Self-contained DeepSeek Harness (DSH) Desktop adapter for Flock (layout, unified zstd session log parser, SessionGraph scanner, installer, assets, WebSocket runtime)"
 

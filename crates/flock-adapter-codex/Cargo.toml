@@ -2,7 +2,7 @@
 name = "flock-adapter-codex"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 authors.workspace = true
 description = "Self-contained OpenAI Codex CLI adapter crate for Flock (layout, TOML zero-interference installer, rollout session log parser & SessionGraph scanner, assets, headless CLI stream & runtime)"
 

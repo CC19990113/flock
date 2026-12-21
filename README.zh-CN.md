@@ -2,7 +2,7 @@
 
 [English](./README.md) | 简体中文
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![License: MIT+NO CLAUDE](https://img.shields.io/badge/License-MIT%2BNO%20CLAUDE-blue.svg)](./LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-Edition%202024-orange.svg)](./Cargo.toml)
 [![Tauri v2](https://img.shields.io/badge/Desktop-Tauri%20v2-24C8DB.svg)](./apps/flock-desktop/src-tauri/tauri.conf.json)
 [![Platforms](https://img.shields.io/badge/Platform-macOS%20arm64%2Fx64%20%7C%20Windows%20x64-lightgrey.svg)](https://github.com/CC19990113/flock/releases/latest)
@@ -284,4 +284,4 @@ cd apps/flock-desktop; pnpm install; pnpm tauri build --config src-tauri/tauri.w
 
 ## 开源协议
 
-[MIT](./LICENSE)
+[MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE)（`LicenseRef-MITNC-1.0`）
