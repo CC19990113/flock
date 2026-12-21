@@ -12,3 +12,5 @@ apps/flock-desktop/src-tauri/gen/
 .env
 *.token
 .codegraph/
+任务进度.md
+docs/双端协作开发指南.md
