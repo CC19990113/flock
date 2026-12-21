@@ -17,16 +17,17 @@ use flock_core::{
     launchd_plist_path, load_federation_config, load_or_create_admin_token,
     load_or_create_auth_token, lock_path, logs_dir, now_unix_ms, pid_path, read_admin_token,
     read_auth_token, redact_secrets, sanitize_argv, truncate_utf8_bytes, CommandLogEntry,
-    CreateFederationTokenRequest, CreateRemoteHubRequest, FederationListenMode, IrohRelayMode,
-    GoalControlRequest, GoalDetail, GoalTaskReportRequest, GoalTaskStatus, HarnessTarget,
-    PairInitiateRequest, SendMessageRequest, SessionStrategy, TargetRoute,
-    UpdateFederationConfigRequest, CLOUD_PEER_MINIMAL_SCOPES, COMMAND_LOG_MAX_COMMAND_LINE_BYTES,
-    COMMAND_LOG_MAX_OUTPUT_BYTES, DEFAULT_FLOCK_ADDR, FEDERATION_FULL,
-    normalize_federation_scopes,
+    CreateFederationInviteRequest, CreateFederationTokenRequest, CreateRemoteHubRequest,
+    FederationListenMode, GoalControlRequest, GoalDetail, GoalTaskReportRequest, GoalTaskStatus,
+    HarnessTarget, IrohRelayMode, PairInitiateRequest, RedeemFederationInviteClientRequest,
+    SendMessageRequest, SessionStrategy, TargetRoute, UpdateFederationConfigRequest,
+    CLOUD_PEER_MINIMAL_SCOPES, COMMAND_LOG_MAX_COMMAND_LINE_BYTES, COMMAND_LOG_MAX_OUTPUT_BYTES,
+    DEFAULT_FLOCK_ADDR, FEDERATION_FULL, is_semver_newer, normalize_federation_scopes,
 };
 use flock_installer::{InstallerAdapterRegistry, InstallerPaths};
 use flock_store::{CommandLogStore, FlockStore};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -194,10 +195,38 @@ enum Commands {
         #[arg(long)]
         addr: Option<String>,
     },
-    /// Manage the macOS LaunchAgent service (ai.flock.daemon)
+    /// Manage the background flockd daemon service (launchd / systemd --user / schtasks)
     Service {
         #[command(subcommand)]
         action: ServiceAction,
+    },
+    /// One-command setup: detect installed AI harnesses, apply Flock configs, start service, and run doctor
+    Init {
+        /// Non-interactive mode (apply all detected harnesses automatically)
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// Preview detected harnesses and planned changes without modifying files or starting services
+        #[arg(long)]
+        dry_run: bool,
+        /// Do not install/start the background daemon service
+        #[arg(long)]
+        no_service: bool,
+    },
+    /// Open the embedded local Web Console in your default browser (loopback-only)
+    #[command(visible_alias = "ui")]
+    Web {
+        /// Print the one-time bootstrap URL instead of launching a browser
+        #[arg(long)]
+        no_open: bool,
+        /// Fail if the local daemon is not running instead of auto-starting it
+        #[arg(long)]
+        no_start: bool,
+    },
+    /// Check for or install the latest standalone flock CLI from GitHub Releases
+    SelfUpdate {
+        /// Check for a newer version without downloading or replacing the binary
+        #[arg(long)]
+        check: bool,
     },
     /// Query live flockd daemon status
     Status,
@@ -369,11 +398,41 @@ enum FederationAction {
     Approve { request_id: String },
     /// Reject an incoming LAN pairing request
     Reject { request_id: String },
+    /// Create, list, or revoke one-time flock-invite:// connection codes
+    Invite {
+        #[command(subcommand)]
+        action: FederationInviteAction,
+    },
+    /// Redeem a one-time flock-invite:// connection code for bidirectional federation
+    Connect {
+        /// One-time invite code (flock-invite://v1/...)
+        invite_code: String,
+        /// Optional alias prefix for synced remote peers (e.g. win, mac)
+        #[arg(long)]
+        prefix: Option<String>,
+    },
     /// Manage the optional on-demand Iroh P2P NAT traversal module
     Iroh {
         #[command(subcommand)]
         action: FederationIrohAction,
     },
+}
+
+#[derive(Subcommand)]
+enum FederationInviteAction {
+    /// Generate a one-time flock-invite:// connection code
+    Create {
+        /// Optional human-readable label (e.g. "Office Windows")
+        #[arg(long)]
+        label: Option<String>,
+        /// Validity window in seconds (default: 600)
+        #[arg(long, default_value_t = 600)]
+        ttl: u64,
+    },
+    /// List active unconsumed invite codes
+    List,
+    /// Revoke an active invite code by ID
+    Revoke { id: String },
 }
 
 #[derive(Subcommand)]
@@ -1172,6 +1231,9 @@ fn command_label(cmd: &Commands) -> String {
             ServiceAction::Status => "service status".to_string(),
             ServiceAction::Logs { .. } => "service logs".to_string(),
         },
+        Commands::Init { .. } => "init".to_string(),
+        Commands::Web { .. } => "web".to_string(),
+        Commands::SelfUpdate { .. } => "self-update".to_string(),
         Commands::Status => "status".to_string(),
         Commands::Detect => "detect".to_string(),
         Commands::Apply { .. } => "apply".to_string(),
@@ -1248,6 +1310,12 @@ fn command_label(cmd: &Commands) -> String {
             FederationAction::Requests => "federation requests".to_string(),
             FederationAction::Approve { .. } => "federation approve".to_string(),
             FederationAction::Reject { .. } => "federation reject".to_string(),
+            FederationAction::Invite { action } => match action {
+                FederationInviteAction::Create { .. } => "federation invite create".to_string(),
+                FederationInviteAction::List => "federation invite list".to_string(),
+                FederationInviteAction::Revoke { .. } => "federation invite revoke".to_string(),
+            },
+            FederationAction::Connect { .. } => "federation connect".to_string(),
             FederationAction::Iroh { action } => match action {
                 FederationIrohAction::Status => "federation iroh status".to_string(),
                 FederationIrohAction::Install => "federation iroh install".to_string(),
@@ -1436,6 +1504,13 @@ async fn execute_command(
     match command {
         Commands::Daemon { .. } => unreachable!("handled in main"),
         Commands::Service { action } => run_service(action, client, base_url, json_out).await,
+        Commands::Init {
+            yes,
+            dry_run,
+            no_service,
+        } => run_init(yes, dry_run, no_service, client, base_url, json_out).await,
+        Commands::Web { no_open, no_start } => run_web(no_open, no_start, client, base_url, json_out).await,
+        Commands::SelfUpdate { check } => run_self_update(check, json_out).await,
         Commands::Status => {
             let v: Value = get_json(client, &format!("{base_url}/api/v1/status")).await?;
             print_output(&v, json_out, |val| {
@@ -2899,6 +2974,90 @@ async fn run_federation(
             });
             Ok(())
         }
+        FederationAction::Invite { action } => match action {
+            FederationInviteAction::Create { label, ttl } => {
+                let req = CreateFederationInviteRequest {
+                    label,
+                    ttl_secs: Some(ttl),
+                };
+                let v: Value =
+                    post_json(client, &format!("{base_url}/api/v1/federation/invites"), &req)
+                        .await?;
+                print_output(&v, json_out, |val| {
+                    let invite_id = val["summary"]["invite_id"].as_str().unwrap_or("");
+                    let invite_label = val["summary"]["label"].as_str().unwrap_or("");
+                    let expires_at = val["summary"]["expires_at"].as_i64().unwrap_or(0);
+                    let code = val["invite_code"].as_str().unwrap_or("");
+                    println!("Created one-time federation invite {invite_id} (label={invite_label}, expires_at={expires_at})");
+                    println!("{code}");
+                });
+                Ok(())
+            }
+            FederationInviteAction::List => {
+                let v: Value =
+                    get_json(client, &format!("{base_url}/api/v1/federation/invites")).await?;
+                print_output(&v, json_out, |val| {
+                    if let Some(arr) = val.as_array() {
+                        if arr.is_empty() {
+                            println!("No active federation invites.");
+                        } else {
+                            for item in arr {
+                                println!(
+                                    "{}  label=\"{}\"  expires_at={}  consumed={}  url={}",
+                                    item["invite_id"].as_str().unwrap_or(""),
+                                    item["label"].as_str().unwrap_or(""),
+                                    item["expires_at"],
+                                    item["consumed"],
+                                    item["url"].as_str().unwrap_or(""),
+                                );
+                            }
+                        }
+                    }
+                });
+                Ok(())
+            }
+            FederationInviteAction::Revoke { id } => {
+                let url = format!(
+                    "{base_url}/api/v1/federation/invites/{}",
+                    urlencoding_simple(&id)
+                );
+                let v: Value = delete_json(client, &url).await?;
+                print_output(&v, json_out, |val| {
+                    println!(
+                        "Revoked federation invite {} (revoked={})",
+                        val["id"].as_str().unwrap_or(&id),
+                        val["revoked"],
+                    );
+                });
+                Ok(())
+            }
+        },
+        FederationAction::Connect {
+            invite_code,
+            prefix,
+        } => {
+            let req = RedeemFederationInviteClientRequest {
+                invite_code,
+                peer_prefix: prefix,
+            };
+            let v: Value = post_json(
+                client,
+                &format!("{base_url}/api/v1/federation/invites/connect"),
+                &req,
+            )
+            .await?;
+            print_output(&v, json_out, |val| {
+                let hub_name = val["hub"]["name"].as_str().unwrap_or("");
+                let hub_id = val["hub"]["id"].as_str().unwrap_or("");
+                let prefix_out = val["hub"]["peer_prefix"].as_str().unwrap_or("");
+                let synced = val["synced_peers"].as_u64().unwrap_or(0);
+                let bidirectional = val["bidirectional"].as_bool().unwrap_or(false);
+                println!(
+                    "Connected to \"{hub_name}\" ({hub_id}, prefix={prefix_out}, synced_peers={synced}, bidirectional={bidirectional})"
+                );
+            });
+            Ok(())
+        }
         FederationAction::Iroh { action } => match action {
             FederationIrohAction::Status => {
                 let v: Value = get_json(
@@ -3158,7 +3317,29 @@ async fn run_daemon(addr_override: Option<String>) -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 async fn run_service(
+    action: ServiceAction,
+    client: &reqwest::Client,
+    base_url: &str,
+    as_json: bool,
+) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        run_service_macos(action, client, base_url, as_json).await
+    }
+    #[cfg(target_os = "linux")]
+    {
+        run_service_linux(action, client, base_url, as_json).await
+    }
+    #[cfg(target_os = "windows")]
+    {
+        run_service_windows(action, client, base_url, as_json).await
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn run_service_macos(
     action: ServiceAction,
     client: &reqwest::Client,
     base_url: &str,
@@ -3345,16 +3526,853 @@ fn xml_escape(s: &str) -> String {
 
 const LAUNCHD_ASSOC_BUNDLE_ID: &str = "ai.flock.desktop";
 
+fn resolve_launchd_executable_for(
+    current: &Path,
+    app_bundled: &Path,
+    prefer_app_bundle: bool,
+) -> PathBuf {
+    let current_str = current.to_string_lossy();
+    let in_app_bundle = current_str.contains("Flock.app/Contents/MacOS")
+        || current_str.starts_with("/Applications/Flock.app/");
+    if (in_app_bundle || prefer_app_bundle) && app_bundled.is_file() {
+        if let Ok(canon) = app_bundled.canonicalize() {
+            return canon;
+        }
+        return app_bundled.to_path_buf();
+    }
+    current.to_path_buf()
+}
+
 fn resolve_launchd_executable() -> Result<PathBuf> {
     let current = std::env::current_exe()?.canonicalize()?;
     let app_bundled = Path::new("/Applications/Flock.app/Contents/MacOS/flock");
-    if app_bundled.is_file() {
-        if let Ok(canon) = app_bundled.canonicalize() {
-            return Ok(canon);
-        }
-        return Ok(app_bundled.to_path_buf());
+    let prefer_app = std::env::var("FLOCK_USE_APP_BUNDLE")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    Ok(resolve_launchd_executable_for(&current, app_bundled, prefer_app))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn systemd_escape_arg(s: &str) -> String {
+    let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn build_systemd_unit(exe_path: &Path, flock_home_override: Option<&Path>) -> String {
+    let exe = systemd_escape_arg(&exe_path.display().to_string());
+    let mut env_lines = String::new();
+    if let Some(fh) = flock_home_override {
+        env_lines.push_str(&format!(
+            "Environment=\"FLOCK_HOME={}\"\n",
+            fh.display()
+                .to_string()
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+        ));
     }
-    Ok(current)
+    format!(
+        "[Unit]\n\
+Description=Flock Multi-Harness Communication Hub Daemon\n\
+After=network-online.target\n\
+\n\
+[Service]\n\
+Type=simple\n\
+ExecStart={exe} daemon\n\
+Restart=on-failure\n\
+RestartSec=2\n\
+{env_lines}\n\
+[Install]\n\
+WantedBy=default.target\n"
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn systemd_unit_path() -> Result<PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .ok_or_else(|| anyhow::anyhow!("cannot determine HOME or XDG_CONFIG_HOME"))?;
+    Ok(base.join("systemd/user/flock.service"))
+}
+
+#[cfg(target_os = "linux")]
+async fn run_service_linux(
+    action: ServiceAction,
+    client: &reqwest::Client,
+    base_url: &str,
+    as_json: bool,
+) -> Result<()> {
+    let unit_path = systemd_unit_path()?;
+    match action {
+        ServiceAction::Install => {
+            let exe = std::env::current_exe()?.canonicalize()?;
+            if let Some(parent) = unit_path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let flock_home_override = std::env::var_os("FLOCK_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from);
+            let unit = build_systemd_unit(&exe, flock_home_override.as_deref());
+            std::fs::write(&unit_path, unit.as_bytes())?;
+
+            let reload = Command::new("systemctl")
+                .args(["--user", "daemon-reload"])
+                .output()
+                .context("failed to execute systemctl --user daemon-reload")?;
+            if !reload.status.success() {
+                anyhow::bail!(
+                    "systemctl --user daemon-reload failed: {}",
+                    String::from_utf8_lossy(&reload.stderr).trim()
+                );
+            }
+            let enable = Command::new("systemctl")
+                .args(["--user", "enable", "--now", "flock.service"])
+                .output()
+                .context("failed to execute systemctl --user enable --now flock.service")?;
+            if !enable.status.success() {
+                anyhow::bail!(
+                    "systemctl --user enable --now failed: {}",
+                    String::from_utf8_lossy(&enable.stderr).trim()
+                );
+            }
+            let val = json!({
+                "installed": true,
+                "manager": "systemd-user",
+                "unit": unit_path,
+                "executable": exe,
+            });
+            print_output(&val, as_json, |_| {
+                println!("Installed and started systemd user unit flock.service");
+                println!("unit: {}", unit_path.display());
+            });
+            Ok(())
+        }
+        ServiceAction::Uninstall => {
+            let _ = Command::new("systemctl")
+                .args(["--user", "disable", "--now", "flock.service"])
+                .output();
+            let removed = if unit_path.exists() {
+                std::fs::remove_file(&unit_path)?;
+                true
+            } else {
+                false
+            };
+            let _ = Command::new("systemctl")
+                .args(["--user", "daemon-reload"])
+                .output();
+            let val = json!({
+                "uninstalled": true,
+                "manager": "systemd-user",
+                "removed_unit": removed,
+                "unit": unit_path,
+            });
+            print_output(&val, as_json, |_| {
+                println!("Uninstalled flock.service (removed_unit={removed})");
+            });
+            Ok(())
+        }
+        ServiceAction::Restart => {
+            let out = Command::new("systemctl")
+                .args(["--user", "restart", "flock.service"])
+                .output()
+                .context("failed to execute systemctl --user restart flock.service")?;
+            if !out.status.success() {
+                anyhow::bail!(
+                    "systemctl --user restart failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+            let val = json!({ "restarted": true, "manager": "systemd-user" });
+            print_output(&val, as_json, |_| {
+                println!("Restarted systemd user unit flock.service");
+            });
+            Ok(())
+        }
+        ServiceAction::Status => {
+            let unit_exists = unit_path.is_file();
+            let active = Command::new("systemctl")
+                .args(["--user", "is-active", "flock.service"])
+                .output()
+                .is_ok_and(|o| o.status.success());
+            let daemon_reachable = check_healthz(client, base_url).await;
+            let val = json!({
+                "manager": "systemd-user",
+                "unit": unit_path,
+                "unit_exists": unit_exists,
+                "service_active": active,
+                "daemon_reachable": daemon_reachable,
+            });
+            print_output(&val, as_json, |_| {
+                println!("manager:          systemd-user");
+                println!("unit:             {} (exists={unit_exists})", unit_path.display());
+                println!("service_active:   {active}");
+                println!("daemon_reachable: {daemon_reachable}");
+            });
+            Ok(())
+        }
+        ServiceAction::Logs { lines, launchd: _ } => {
+            let flockd_log = logs_dir().join("flockd.log");
+            let tail_lines = if flockd_log.exists() {
+                let raw = std::fs::read_to_string(&flockd_log)?;
+                let all: Vec<&str> = raw.lines().collect();
+                let start = all.len().saturating_sub(lines);
+                all[start..].iter().map(|s| (*s).to_string()).collect::<Vec<_>>()
+            } else {
+                let out = Command::new("journalctl")
+                    .args(["--user", "-u", "flock.service", "-n", &lines.to_string(), "--no-pager"])
+                    .output();
+                out.map(|o| {
+                    String::from_utf8_lossy(&o.stdout)
+                        .lines()
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
+            };
+            let val = json!({ "path": flockd_log, "lines": tail_lines });
+            print_output(&val, as_json, |_| {
+                for line in &tail_lines {
+                    println!("{line}");
+                }
+            });
+            Ok(())
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+async fn run_service_windows(
+    action: ServiceAction,
+    client: &reqwest::Client,
+    base_url: &str,
+    as_json: bool,
+) -> Result<()> {
+    const TASK_NAME: &str = "FlockDaemon";
+    match action {
+        ServiceAction::Install => {
+            let exe = std::env::current_exe()?.canonicalize()?;
+            let task_cmd = format!("\"{}\" daemon", exe.display());
+            let create = Command::new("schtasks")
+                .args([
+                    "/Create", "/F", "/SC", "ONLOGON", "/TN", TASK_NAME, "/TR", &task_cmd,
+                ])
+                .output()
+                .context("failed to execute schtasks /Create")?;
+            if !create.status.success() {
+                anyhow::bail!(
+                    "schtasks /Create failed: {}",
+                    String::from_utf8_lossy(&create.stderr).trim()
+                );
+            }
+            spawn_detached_daemon(&exe)?;
+            let val = json!({
+                "installed": true,
+                "manager": "schtasks",
+                "task_name": TASK_NAME,
+                "executable": exe,
+            });
+            print_output(&val, as_json, |_| {
+                println!("Installed scheduled task {TASK_NAME} and started flockd");
+            });
+            Ok(())
+        }
+        ServiceAction::Uninstall => {
+            let out = Command::new("schtasks")
+                .args(["/Delete", "/F", "/TN", TASK_NAME])
+                .output();
+            let removed = out.as_ref().is_ok_and(|o| o.status.success());
+            let val = json!({
+                "uninstalled": true,
+                "manager": "schtasks",
+                "task_name": TASK_NAME,
+                "removed_task": removed,
+            });
+            print_output(&val, as_json, |_| {
+                println!("Uninstalled scheduled task {TASK_NAME} (removed={removed})");
+            });
+            Ok(())
+        }
+        ServiceAction::Restart => {
+            let exe = std::env::current_exe()?.canonicalize()?;
+            let _ = Command::new("schtasks")
+                .args(["/End", "/TN", TASK_NAME])
+                .output();
+            spawn_detached_daemon(&exe)?;
+            let val = json!({ "restarted": true, "manager": "schtasks", "task_name": TASK_NAME });
+            print_output(&val, as_json, |_| {
+                println!("Restarted flockd via {TASK_NAME}");
+            });
+            Ok(())
+        }
+        ServiceAction::Status => {
+            let registered = Command::new("schtasks")
+                .args(["/Query", "/TN", TASK_NAME])
+                .output()
+                .is_ok_and(|o| o.status.success());
+            let daemon_reachable = check_healthz(client, base_url).await;
+            let val = json!({
+                "manager": "schtasks",
+                "task_name": TASK_NAME,
+                "task_registered": registered,
+                "daemon_reachable": daemon_reachable,
+            });
+            print_output(&val, as_json, |_| {
+                println!("manager:          schtasks");
+                println!("task_name:        {TASK_NAME} (registered={registered})");
+                println!("daemon_reachable: {daemon_reachable}");
+            });
+            Ok(())
+        }
+        ServiceAction::Logs { lines, launchd: _ } => {
+            let flockd_log = logs_dir().join("flockd.log");
+            let tail_lines = if flockd_log.exists() {
+                let raw = std::fs::read_to_string(&flockd_log)?;
+                let all: Vec<&str> = raw.lines().collect();
+                let start = all.len().saturating_sub(lines);
+                all[start..].iter().map(|s| (*s).to_string()).collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            let val = json!({ "path": flockd_log, "lines": tail_lines });
+            print_output(&val, as_json, |_| {
+                println!("=== {} ===", flockd_log.display());
+                for line in &tail_lines {
+                    println!("{line}");
+                }
+            });
+            Ok(())
+        }
+    }
+}
+
+async fn check_healthz(client: &reqwest::Client, base_url: &str) -> bool {
+    client
+        .get(format!("{base_url}/healthz"))
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await
+        .is_ok_and(|r| r.status().is_success())
+}
+
+fn spawn_detached_daemon(exe: &Path) -> Result<()> {
+    let mut cmd = Command::new(exe);
+    cmd.arg("daemon")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            cmd.pre_exec(|| {
+                let _ = libc_setsid();
+                Ok(())
+            });
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+    }
+    cmd.spawn()
+        .with_context(|| format!("failed to spawn detached daemon {}", exe.display()))?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn libc_setsid() -> i32 {
+    unsafe extern "C" {
+        fn setsid() -> i32;
+    }
+    unsafe { setsid() }
+}
+
+async fn run_init(
+    _yes: bool,
+    dry_run: bool,
+    no_service: bool,
+    client: &reqwest::Client,
+    base_url: &str,
+    as_json: bool,
+) -> Result<()> {
+    let paths = InstallerPaths::from_env();
+    let registry = build_installer_registry();
+    let detections = registry.detect_all(&paths)?;
+
+    let mut applied_targets: Vec<Value> = Vec::new();
+    let mut skipped_targets: Vec<Value> = Vec::new();
+    let mut seen_targets = std::collections::BTreeSet::new();
+
+    for d in &detections {
+        if !d.installed || d.applied {
+            continue;
+        }
+        let target: Option<HarnessTarget> =
+            serde_json::from_value(Value::String(d.id.clone())).ok();
+        let Some(target) = target else {
+            skipped_targets.push(json!({
+                "id": d.id,
+                "reason": "unsupported target mapping",
+            }));
+            continue;
+        };
+        if !seen_targets.insert(format!("{target:?}")) {
+            continue;
+        }
+        if dry_run {
+            applied_targets.push(json!({
+                "id": d.id,
+                "dry_run": true,
+                "changed": false,
+                "message": "would apply Flock integration",
+            }));
+            continue;
+        }
+        match registry.apply_target(&paths, target, false) {
+            Ok(res) => {
+                applied_targets.push(json!({
+                    "id": d.id,
+                    "dry_run": false,
+                    "changed": res.changed,
+                    "needs_restart": res.needs_restart,
+                    "message": res.message,
+                }));
+            }
+            Err(err) => {
+                skipped_targets.push(json!({
+                    "id": d.id,
+                    "reason": err.to_string(),
+                }));
+            }
+        }
+    }
+
+    let mut service_status = "skipped".to_string();
+    let mut daemon_reachable = check_healthz(client, base_url).await;
+    if !dry_run && !no_service && !daemon_reachable {
+        match run_service(ServiceAction::Install, client, base_url, true).await {
+            Ok(()) => {
+                service_status = "installed".to_string();
+                for _ in 0..25 {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    if check_healthz(client, base_url).await {
+                        daemon_reachable = true;
+                        break;
+                    }
+                }
+            }
+            Err(err) => {
+                service_status = format!("unavailable: {err}");
+            }
+        }
+    } else if daemon_reachable {
+        service_status = "already_running".to_string();
+    }
+
+    let report = registry.doctor(&paths)?;
+    let failed_checks = report.checks.iter().filter(|c| !c.ok).count();
+    let val = json!({
+        "dry_run": dry_run,
+        "detected": detections,
+        "applied": applied_targets,
+        "skipped": skipped_targets,
+        "service_status": service_status,
+        "daemon_reachable": daemon_reachable,
+        "doctor_checks": report.checks,
+        "doctor_failed": failed_checks,
+        "next_steps": [
+            "flock web",
+            "flock federation invite create --label \"My Other PC\"",
+            "flock federation connect <flock-invite://v1/...>",
+        ],
+    });
+    print_output(&val, as_json, |_| {
+        println!(
+            "Flock init complete (dry_run={dry_run}, applied={}, skipped={}, daemon_reachable={daemon_reachable})",
+            applied_targets.len(),
+            skipped_targets.len(),
+        );
+        for item in &applied_targets {
+            println!(
+                "  [+] {}: {}",
+                item["id"].as_str().unwrap_or(""),
+                item["message"].as_str().unwrap_or(""),
+            );
+        }
+        for item in &skipped_targets {
+            println!(
+                "  [!] {} skipped: {}",
+                item["id"].as_str().unwrap_or(""),
+                item["reason"].as_str().unwrap_or(""),
+            );
+        }
+        println!("service: {service_status}");
+        if service_status.starts_with("unavailable:") {
+            println!("hint: start daemon in foreground with `flock daemon`");
+        }
+        println!(
+            "doctor: {} ok / {} failed",
+            report.checks.len().saturating_sub(failed_checks),
+            failed_checks
+        );
+        for c in report.checks.iter().filter(|c| !c.ok) {
+            println!("  [FAIL] {}: {}", c.name, c.message);
+        }
+        println!("\nNext steps:");
+        println!("  flock web                                         # open local Web Console");
+        println!("  flock federation invite create --label \"Office\"   # generate one-time invite code");
+        println!("  flock federation connect <invite-code>            # connect to another computer");
+    });
+    Ok(())
+}
+
+async fn run_web(
+    no_open: bool,
+    no_start: bool,
+    client: &reqwest::Client,
+    base_url: &str,
+    as_json: bool,
+) -> Result<()> {
+    let mut reachable = check_healthz(client, base_url).await;
+    if !reachable {
+        if no_start {
+            anyhow::bail!(
+                "flockd is not reachable at {base_url}; start it with `flock daemon` or `flock service install`"
+            );
+        }
+        let exe = std::env::current_exe()?.canonicalize()?;
+        spawn_detached_daemon(&exe)?;
+        for _ in 0..25 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if check_healthz(client, base_url).await {
+                reachable = true;
+                break;
+            }
+        }
+        if !reachable {
+            anyhow::bail!(
+                "started flockd ({}) but {base_url}/healthz did not become ready within 5s",
+                exe.display()
+            );
+        }
+    }
+
+    // Re-read token AFTER daemon boot so a fresh FLOCK_HOME picks up the newly generated admin.token.
+    let admin_token = resolve_cli_auth_token().ok_or_else(|| {
+        anyhow::anyhow!(
+            "admin token not found in {}; start flockd first or set FLOCK_ADMIN_TOKEN",
+            flock_home().display()
+        )
+    })?;
+    let resp = client
+        .post(format!("{base_url}/api/v1/ui/session"))
+        .bearer_auth(&admin_token)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .context("failed to request one-time Web Console session code")?;
+    let status = resp.status();
+    let body: Value = resp.json().await.unwrap_or(Value::Null);
+    if !status.is_success() {
+        let msg = body["error"].as_str().unwrap_or("request failed");
+        anyhow::bail!("HTTP {status} creating Web Console session: {msg}");
+    }
+
+    let code = body["code"].as_str().unwrap_or("");
+    let expires_at = body["expires_at"].as_i64().unwrap_or(0);
+    let url = body["url"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{}/?code={code}", base_url.trim_end_matches('/')));
+
+    let mut opened = false;
+    if !no_open {
+        opened = open_url_in_browser(&url);
+    }
+
+    let val = json!({
+        "url": url,
+        "code": code,
+        "expires_at": expires_at,
+        "expires_in_secs": 30,
+        "opened": opened,
+        "loopback_only": true,
+    });
+    print_output(&val, as_json, |_| {
+        println!("Local Web Console (loopback-only, one-time URL valid 30s):");
+        println!("{url}");
+        if no_open {
+            let port = base_url
+                .rsplit_once(':')
+                .and_then(|(_, p)| p.split('/').next())
+                .and_then(|p| p.parse::<u16>().ok())
+                .unwrap_or(47200);
+            println!("Remote SSH hint: ssh -L {port}:127.0.0.1:{port} <user>@<host>");
+        } else if !opened {
+            println!("(could not launch browser automatically; open the URL above manually)");
+        }
+    });
+    Ok(())
+}
+
+fn open_url_in_browser(url: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open").arg(url).status().is_ok_and(|s| s.success())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Command::new("xdg-open").arg(url).status().is_ok_and(|s| s.success())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let escaped = url.replace('\'', "''");
+        Command::new("powershell")
+            .args(["-NoProfile", "-Command", &format!("Start-Process '{escaped}'")])
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = url;
+        false
+    }
+}
+
+const CLI_RELEASES_LATEST_URL: &str = "https://github.com/CC19990113/flock/releases/latest";
+const CLI_RELEASE_DOWNLOAD_BASE: &str = "https://github.com/CC19990113/flock/releases/download";
+
+fn extract_tag_from_redirect(location: &str) -> Option<String> {
+    let idx = location.find("/releases/tag/")?;
+    let rest = &location[idx + "/releases/tag/".len()..];
+    let tag = rest
+        .split(['?', '#', '/'])
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    Some(tag.to_string())
+}
+
+fn cli_release_archive_name(version: &str, os: &str, arch: &str) -> Result<String> {
+    let ver = version.trim().trim_start_matches(['v', 'V']);
+    let (target, ext) = match (os, arch) {
+        ("macos", "aarch64") => ("aarch64-apple-darwin", "tar.gz"),
+        ("macos", "x86_64") => ("x86_64-apple-darwin", "tar.gz"),
+        ("linux", "x86_64") => ("x86_64-unknown-linux-gnu", "tar.gz"),
+        ("linux", "aarch64") => ("aarch64-unknown-linux-gnu", "tar.gz"),
+        ("windows", "x86_64") => ("x86_64-pc-windows-msvc", "zip"),
+        _ => anyhow::bail!("unsupported platform for self-update: {os}/{arch}"),
+    };
+    Ok(format!("flock-v{ver}-{target}.{ext}"))
+}
+
+fn parse_sha256_manifest(manifest: &str, asset_name: &str) -> Option<String> {
+    for line in manifest.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let hash = parts.next()?;
+        let name = parts.next()?;
+        let normalized_name = name.trim_start_matches('*');
+        if normalized_name == asset_name
+            && hash.len() == 64
+            && hash.chars().all(|c| c.is_ascii_hexdigit())
+        {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn bytes_to_hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+async fn run_self_update(check: bool, as_json: bool) -> Result<()> {
+    let current_ver = env!("CARGO_PKG_VERSION");
+    let ua = format!("flock-cli/{current_ver}");
+    let probe_client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(&ua)
+        .timeout(Duration::from_secs(20))
+        .build()?;
+    let dl_client = reqwest::Client::builder()
+        .user_agent(&ua)
+        .timeout(Duration::from_secs(120))
+        .build()?;
+
+    let resp = probe_client
+        .get(CLI_RELEASES_LATEST_URL)
+        .send()
+        .await
+        .context("failed to probe GitHub Releases latest tag")?;
+    let location = resp
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| anyhow::anyhow!("missing Location header from releases/latest (HTTP {})", resp.status()))?;
+    let tag = extract_tag_from_redirect(location)
+        .ok_or_else(|| anyhow::anyhow!("unexpected releases/latest redirect location: {location}"))?;
+    let latest_ver = tag.trim_start_matches(['v', 'V']);
+    let update_available = is_semver_newer(latest_ver, current_ver);
+
+    if check || !update_available {
+        let val = json!({
+            "current_version": current_ver,
+            "latest_version": latest_ver,
+            "tag": tag,
+            "update_available": update_available,
+            "updated": false,
+        });
+        print_output(&val, as_json, |_| {
+            if update_available {
+                println!("Update available: v{current_ver} -> v{latest_ver} (run `flock self-update`)");
+            } else {
+                println!("flock v{current_ver} is up to date (latest: v{latest_ver}).");
+            }
+        });
+        return Ok(());
+    }
+
+    let archive = cli_release_archive_name(latest_ver, std::env::consts::OS, std::env::consts::ARCH)?;
+    let base = format!("{CLI_RELEASE_DOWNLOAD_BASE}/{tag}");
+    let mut sums_text = None;
+    for name in ["SHA256SUMS-cli.txt", "SHA256SUMS.txt"] {
+        let r = dl_client.get(format!("{base}/{name}")).send().await;
+        if let Ok(resp) = r
+            && resp.status().is_success()
+            && let Ok(txt) = resp.text().await
+        {
+            sums_text = Some(txt);
+            break;
+        }
+    }
+    let sums_text = sums_text.ok_or_else(|| {
+        anyhow::anyhow!("failed to download SHA256SUMS-cli.txt or SHA256SUMS.txt for {tag}")
+    })?;
+    let expected_sha = parse_sha256_manifest(&sums_text, &archive).ok_or_else(|| {
+        anyhow::anyhow!("checksum entry for {archive} not found in release {tag}")
+    })?;
+
+    let archive_resp = dl_client
+        .get(format!("{base}/{archive}"))
+        .send()
+        .await
+        .with_context(|| format!("failed to download {archive}"))?;
+    if !archive_resp.status().is_success() {
+        anyhow::bail!("HTTP {} downloading {archive}", archive_resp.status());
+    }
+    let bytes = archive_resp.bytes().await?;
+    let actual_sha = bytes_to_hex_lower(&Sha256::digest(&bytes));
+    if actual_sha != expected_sha {
+        anyhow::bail!(
+            "SHA-256 mismatch for {archive}: expected {expected_sha}, got {actual_sha}"
+        );
+    }
+
+    let tmp_dir = std::env::temp_dir().join(format!("flock-self-update-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp_dir)?;
+    let archive_path = tmp_dir.join(&archive);
+    std::fs::write(&archive_path, &bytes)?;
+
+    let extracted_bin = if archive.ends_with(".zip") {
+        let file = File::open(&archive_path)?;
+        let mut zip = zip::ZipArchive::new(file)?;
+        let mut found = None;
+        for i in 0..zip.len() {
+            let mut entry = zip.by_index(i)?;
+            let name = entry.name().to_string();
+            if name == "flock.exe" || name.ends_with("/flock.exe") {
+                let out_path = tmp_dir.join("flock.exe");
+                let mut out_file = File::create(&out_path)?;
+                std::io::copy(&mut entry, &mut out_file)?;
+                found = Some(out_path);
+                break;
+            }
+        }
+        found.ok_or_else(|| anyhow::anyhow!("flock.exe not found inside {archive}"))?
+    } else {
+        let status = Command::new("tar")
+            .args(["-xzf"])
+            .arg(&archive_path)
+            .args(["-C"])
+            .arg(&tmp_dir)
+            .status()
+            .context("failed to execute tar")?;
+        if !status.success() {
+            anyhow::bail!("tar extraction failed for {archive}");
+        }
+        let bin = tmp_dir.join("flock");
+        if !bin.is_file() {
+            anyhow::bail!("extracted flock binary not found in {}", tmp_dir.display());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&bin)?.permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&bin, perms)?;
+        }
+        bin
+    };
+
+    let current_exe = std::env::current_exe()?.canonicalize()?;
+    let backup_exe = current_exe.with_extension("bak");
+    let staged_exe = current_exe.with_extension("new");
+    let _ = std::fs::remove_file(&backup_exe);
+    let _ = std::fs::remove_file(&staged_exe);
+    std::fs::copy(&extracted_bin, &staged_exe)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&staged_exe)?.permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&staged_exe, perms)?;
+    }
+
+    if let Err(err) = std::fs::rename(&current_exe, &backup_exe) {
+        let _ = std::fs::remove_file(&staged_exe);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err(err).context("failed to back up current flock executable");
+    }
+    if let Err(err) = std::fs::rename(&staged_exe, &current_exe) {
+        let _ = std::fs::rename(&backup_exe, &current_exe);
+        let _ = std::fs::remove_file(&staged_exe);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err(err).context("failed to replace flock executable; rolled back");
+    }
+    let _ = std::fs::remove_file(&backup_exe);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    let val = json!({
+        "current_version": current_ver,
+        "latest_version": latest_ver,
+        "tag": tag,
+        "update_available": true,
+        "updated": true,
+        "path": current_exe,
+    });
+    print_output(&val, as_json, |_| {
+        println!(
+            "Updated flock v{current_ver} -> v{latest_ver} at {}",
+            current_exe.display()
+        );
+    });
+    Ok(())
 }
 
 fn build_launchd_plist(
@@ -4850,5 +5868,160 @@ mod tests {
             }
             _ => panic!("expected Commands::Sessiongraph"),
         }
+    }
+
+    #[test]
+    fn parses_new_standalone_cli_commands() {
+        let init = Cli::try_parse_from(["flock", "init", "--yes", "--dry-run", "--no-service"]).unwrap();
+        assert!(matches!(
+            init.command,
+            Commands::Init {
+                yes: true,
+                dry_run: true,
+                no_service: true
+            }
+        ));
+
+        let web = Cli::try_parse_from(["flock", "web", "--no-open"]).unwrap();
+        assert!(matches!(
+            web.command,
+            Commands::Web {
+                no_open: true,
+                no_start: false
+            }
+        ));
+
+        let ui = Cli::try_parse_from(["flock", "ui", "--no-start"]).unwrap();
+        assert!(matches!(
+            ui.command,
+            Commands::Web {
+                no_open: false,
+                no_start: true
+            }
+        ));
+
+        let su = Cli::try_parse_from(["flock", "self-update", "--check"]).unwrap();
+        assert!(matches!(su.command, Commands::SelfUpdate { check: true }));
+
+        let inv_create = Cli::try_parse_from([
+            "flock",
+            "federation",
+            "invite",
+            "create",
+            "--label",
+            "test",
+            "--ttl",
+            "300",
+        ])
+        .unwrap();
+        match inv_create.command {
+            Commands::Federation {
+                action:
+                    FederationAction::Invite {
+                        action: FederationInviteAction::Create { label, ttl },
+                    },
+            } => {
+                assert_eq!(label.as_deref(), Some("test"));
+                assert_eq!(ttl, 300);
+            }
+            _ => panic!("expected invite create"),
+        }
+
+        assert!(Cli::try_parse_from(["flock", "federation", "invite", "list"]).is_ok());
+        assert!(Cli::try_parse_from(["flock", "federation", "invite", "revoke", "inv-1"]).is_ok());
+
+        let conn = Cli::try_parse_from([
+            "flock",
+            "federation",
+            "connect",
+            "flock-invite://v1/abc",
+            "--prefix",
+            "win",
+        ])
+        .unwrap();
+        match conn.command {
+            Commands::Federation {
+                action:
+                    FederationAction::Connect {
+                        invite_code,
+                        prefix,
+                    },
+            } => {
+                assert_eq!(invite_code, "flock-invite://v1/abc");
+                assert_eq!(prefix.as_deref(), Some("win"));
+            }
+            _ => panic!("expected federation connect"),
+        }
+    }
+
+    #[test]
+    fn resolve_launchd_executable_keeps_standalone_binary_separate() {
+        let tmp = std::env::temp_dir().join(format!("flock-launchd-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let app_bin = tmp.join("Flock.app/Contents/MacOS/flock");
+        let standalone = tmp.join("bin/flock");
+        std::fs::create_dir_all(app_bin.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(standalone.parent().unwrap()).unwrap();
+        std::fs::write(&app_bin, b"app").unwrap();
+        std::fs::write(&standalone, b"cli").unwrap();
+
+        let chosen_standalone = resolve_launchd_executable_for(&standalone, &app_bin, false);
+        assert_eq!(chosen_standalone, standalone);
+
+        let chosen_pref = resolve_launchd_executable_for(&standalone, &app_bin, true);
+        assert_eq!(chosen_pref, app_bin.canonicalize().unwrap());
+
+        let chosen_in_app = resolve_launchd_executable_for(&app_bin, &app_bin, false);
+        assert_eq!(chosen_in_app, app_bin.canonicalize().unwrap());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn systemd_unit_and_self_update_helpers() {
+        let unit = build_systemd_unit(
+            Path::new("/usr/local/bin/flock"),
+            Some(Path::new("/home/dev/.config/flock")),
+        );
+        assert!(unit.contains("ExecStart=\"/usr/local/bin/flock\" daemon"));
+        assert!(unit.contains("Restart=on-failure"));
+        assert!(unit.contains("Environment=\"FLOCK_HOME=/home/dev/.config/flock\""));
+
+        assert_eq!(
+            extract_tag_from_redirect("https://github.com/CC19990113/flock/releases/tag/v0.4.0"),
+            Some("v0.4.0".to_string())
+        );
+        assert_eq!(extract_tag_from_redirect("https://github.com/CC19990113/flock/releases"), None);
+
+        assert_eq!(
+            cli_release_archive_name("v0.4.0", "macos", "aarch64").unwrap(),
+            "flock-v0.4.0-aarch64-apple-darwin.tar.gz"
+        );
+        assert_eq!(
+            cli_release_archive_name("0.4.0", "macos", "x86_64").unwrap(),
+            "flock-v0.4.0-x86_64-apple-darwin.tar.gz"
+        );
+        assert_eq!(
+            cli_release_archive_name("0.4.0", "linux", "x86_64").unwrap(),
+            "flock-v0.4.0-x86_64-unknown-linux-gnu.tar.gz"
+        );
+        assert_eq!(
+            cli_release_archive_name("0.4.0", "linux", "aarch64").unwrap(),
+            "flock-v0.4.0-aarch64-unknown-linux-gnu.tar.gz"
+        );
+        assert_eq!(
+            cli_release_archive_name("0.4.0", "windows", "x86_64").unwrap(),
+            "flock-v0.4.0-x86_64-pc-windows-msvc.zip"
+        );
+        assert!(cli_release_archive_name("0.4.0", "freebsd", "x86_64").is_err());
+
+        let hash = "a".repeat(64);
+        let other = "b".repeat(64);
+        let manifest = format!("{other}  other.tar.gz\n{hash} *flock-v0.4.0-aarch64-apple-darwin.tar.gz\n");
+        assert_eq!(
+            parse_sha256_manifest(&manifest, "flock-v0.4.0-aarch64-apple-darwin.tar.gz").as_deref(),
+            Some(hash.as_str())
+        );
+        assert_eq!(parse_sha256_manifest(&manifest, "missing.tar.gz"), None);
     }
 }
