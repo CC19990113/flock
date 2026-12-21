@@ -789,6 +789,7 @@ export interface Messages {
     inviteCopyCodeBtn: string;
     inviteCreatedTitle: string;
     inviteCreatedHint: string;
+    inviteDefaultLabel: string;
     inviteActiveListTitle: string;
     inviteExpiresAt: string;
     inviteRevokeBtn: string;
@@ -2061,7 +2062,8 @@ const EN_MESSAGES: Messages = {
     inviteGeneratingBtn: "Generating...",
     inviteCopyCodeBtn: "Copy & Send",
     inviteCreatedTitle: "One-Time Connect Code Ready",
-    inviteCreatedHint: "Valid for 10 minutes, single use. Paste it on the other computer to connect both directions automatically.",
+    inviteCreatedHint: "Valid 10 min · single use · auto-connects both sides",
+    inviteDefaultLabel: "One-time Connect",
     inviteActiveListTitle: "Unused Codes ({count})",
     inviteExpiresAt: "Expires {time}",
     inviteRevokeBtn: "Revoke",
@@ -3457,7 +3459,8 @@ const ZH_MESSAGES: Messages = {
     inviteGeneratingBtn: "生成中...",
     inviteCopyCodeBtn: "一键复制发给对方",
     inviteCreatedTitle: "一次性连接码已生成",
-    inviteCreatedHint: "10 分钟内有效，用过即作废。对方粘贴后自动完成双向绑定与节点同步，不用两边来回抄。",
+    inviteCreatedHint: "10 分钟有效 · 仅限一次，对方粘贴即可双向自动打通",
+    inviteDefaultLabel: "一次性连接码",
     inviteActiveListTitle: "待使用的连接码 ({count})",
     inviteExpiresAt: "{time} 过期",
     inviteRevokeBtn: "撤回",
