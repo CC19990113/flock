@@ -1,0 +1,155 @@
+name: Build Standalone Flock CLI
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without leading v (defaults to Cargo.toml version)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-web-ui:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: apps/flock-desktop/pnpm-lock.yaml
+
+      - name: Build embedded Web Console dist
+        working-directory: apps/flock-desktop
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+
+      - name: Upload web-dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: flock-web-dist
+          path: apps/flock-desktop/dist
+          if-no-files-found: error
+
+  build-cli:
+    needs: build-web-ui
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            target: aarch64-apple-darwin
+            ext: tar.gz
+            bin: flock
+          - os: macos-14
+            target: x86_64-apple-darwin
+            ext: tar.gz
+            bin: flock
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            ext: tar.gz
+            bin: flock
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            ext: tar.gz
+            bin: flock
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            ext: zip
+            bin: flock.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download embedded Web Console dist
+        uses: actions/download-artifact@v4
+        with:
+          name: flock-web-dist
+          path: apps/flock-desktop/dist
+
+      - name: Install Rust target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: cli-${{ matrix.target }}
+
+      - name: Resolve version
+        id: ver
+        shell: bash
+        run: |
+          INPUT_VER="${{ inputs.version }}"
+          if [[ -n "$INPUT_VER" ]]; then
+            echo "version=${INPUT_VER#v}" >> "$GITHUB_OUTPUT"
+          else
+            VER=$(python3 -c 'import re,pathlib; t=pathlib.Path("Cargo.toml").read_text(); m=re.search(r"(?m)^version\s*=\s*\"([^\"]+)\"", t); print(m.group(1))')
+            echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build flock-cli release binary
+        shell: bash
+        env:
+          FLOCK_WEB_DIST_DIR: ${{ github.workspace }}/apps/flock-desktop/dist
+        run: cargo build --release --locked -p flock-cli --target ${{ matrix.target }}
+
+      - name: Package archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          VER="${{ steps.ver.outputs.version }}"
+          ARCHIVE="flock-v${VER}-${{ matrix.target }}.tar.gz"
+          mkdir -p dist-cli
+          tar -C "target/${{ matrix.target }}/release" -czf "dist-cli/${ARCHIVE}" "${{ matrix.bin }}"
+          echo "archive=${ARCHIVE}" >> "$GITHUB_OUTPUT"
+
+      - name: Package archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.ver.outputs.version }}"
+          $archive = "flock-v$ver-${{ matrix.target }}.zip"
+          New-Item -ItemType Directory -Force -Path dist-cli | Out-Null
+          Compress-Archive -Path "target/${{ matrix.target }}/release/${{ matrix.bin }}" -DestinationPath "dist-cli/$archive" -Force
+
+      - name: Upload CLI archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.target }}
+          path: dist-cli/*
+          if-no-files-found: error
+
+  checksums:
+    needs: build-cli
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all CLI archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: cli-*
+          merge-multiple: true
+          path: dist-all
+
+      - name: Generate SHA256SUMS-cli.txt
+        working-directory: dist-all
+        run: |
+          ls -lh
+          sha256sum flock-* > SHA256SUMS-cli.txt
+          cat SHA256SUMS-cli.txt
+
+      - name: Upload combined CLI release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: flock-cli-release-assets
+          path: dist-all/*
+          if-no-files-found: error
