@@ -8,6 +8,8 @@ English | [简体中文](./README.zh-CN.md)
 [![Tauri v2](https://img.shields.io/badge/Desktop-Tauri%20v2-24C8DB.svg)](./apps/flock-desktop/src-tauri/tauri.conf.json)
 [![Platforms](https://img.shields.io/badge/Platform-macOS%20arm64%2Fx64%20%7C%20Windows%20x64%20%7C%20Linux%20CLI-lightgrey.svg)](https://github.com/CC19990113/flock/releases/latest)
 
+![Flock — Local-first autonomous collaboration bus for coding agents, featuring luminous blue-and-violet birds flying along a neural network wave](./docs/assets/01-hero-banner.png)
+
 **Flock** is a local-first, zero-interference **autonomous collaboration bus for coding agents**, complete with **cross-machine Remote Federation**, a **cross-harness SessionGraph**, and a **unified MCP & Skills hub**.
 
 Many developers juggle Antigravity, Claude, ChatGPT / Codex, Grok Build, DSH, Qoder, Kimi, and more—often across macOS and Windows machines—yet these tools remain isolated silos: past context doesn't cross over, MCP servers and Skills must be configured over and over, and agents cannot delegate work to each other.
@@ -44,6 +46,8 @@ flowchart LR
 - **Busy Queueing + Idle Debounce**: Messages to busy peers queue automatically and batch-deliver after an idle debounce window (`2000ms` default), guarded by hop limits, anti-echo checks, and a global Kill Switch.
 - **Unified Long-Poll Wakeup**: `flock_wait_inbox` covers `session_id` (Antigravity native `300s` background wakeup), `room_id`, and `goal_id` (up to `1800s`), keeps SSE sessions alive without premature idle disconnects, and returns a `status_snapshot` on timeout for seamless re-arming.
 
+![Autonomous multi-agent collaboration ring showing glowing cybernetic birds exchanging messages across peer harnesses](./docs/assets/02-agents-calling.webp)
+
 ### 2. Deterministic Long-Running Orchestration (Goal DAG)
 - **Zero Extra Planner LLM**: Whichever peer you prompt becomes `origin_peer` and submits a `blocked_by` dependency graph; cross-goal atomic locks (`goal_locks`) serialize same-workspace mutations while running independent branches in parallel.
 - **Resilient Long Runs**: Supports nested parent/child Goals, `needs_input` human answers that resume the exact worker session, `renew_lease` extensions, and task `retry`.
@@ -53,6 +57,8 @@ flowchart LR
 - **One-Click Invite Codes + Built-In Iroh P2P NAT Traversal**: Optional on-demand `flock-iroh-gateway` (zero-TUN QUIC sidecar) and 10-minute single-use `flock-invite://v1/...` codes let two machines bind bidirectionally and sync peers in one paste (`ALPN_PAIRING` and HTTP/HTTPS). Desktop Federation is split into 3 focused tabs (**Computers** / **Cloud AI** / **Advanced**) and exposes `GET /api/v1/federation/skill` for CloudPull onboarding.
 - **LAN & Tunnel Support**: Keeps UDP `:47201` LAN auto-discovery with 6-digit verification code pairing, plus NAT-traversal / Tailscale tunnels (`https://` / `wss://` + `flk_fed_*` tokens + primary/fallback URL failover), automatically filtering Clash / Surge proxy TUN Fake-IPs (`198.18.0.0/15`).
 - **Transparent Remote Peers**: Paired machines mount as `<prefix>:<peer>` (e.g., `win:claude`) in the local roster with cross-machine room mirroring, federated `flock_sessiongraph(node="all")` search, and cross-machine Goal DAGs with per-task `workspace_path`.
+
+![Cross-machine Remote Federation connecting a Windows PC and macOS desktop via a cloud relay with Flock messenger birds](./docs/assets/03-dual-machine-cloud.webp)
 
 ### 4. 10-Source Cross-Harness SessionGraph
 - Pure-Rust read-only incremental indexing across all 9 harnesses plus pointer-only `flock_rooms` (never duplicating message bodies; full room transcripts live in `flock.db` FTS5).
@@ -269,6 +275,8 @@ flowchart LR
 - **Strict Zero-Interference Invariant**: Flock manages only communication routing, read-only session indexing, and opt-in MCP / Skill syncing. It **never reads, writes, or exposes parameters or APIs to alter any harness's model, provider, proxy, API key, or preset**; every config change is protected by byte-for-byte safety guards and atomic rollback via `stash.json` / `assets-stash.json`.
 - **Dual-Token, Process Isolation & Loopback Web Console**: `auth.token` (`0600`) is scoped strictly to AI Peer `/mcp` calls; `admin.token` (`0600`) is held exclusively by Flock Desktop and `flock` CLI, never written into AI configs, and `FLOCK_ADMIN_TOKEN` is stripped before spawning any CLI child process. The embedded Web Console (`/`, `/assets/*`, `/api/v1/ui/exchange`) strictly requires a loopback `Host` (`403` otherwise) and uses 30-second single-use `?code=` session bootstrap scrubbed via `history.replaceState` so `admin.token` never appears in URLs.
 - **Local Hardening & Federation Allowlist**: Binds `127.0.0.1:47200` by default (hot-rebindable to `0.0.0.0:47200` in LAN mode) with strict `Host` / `Origin` checks; non-loopback `Host` requests **allow only `/healthz` and federation protocol routes** (rejecting admin routes, `/mcp`, `/ws/ui`, and `/api/v1/logs/*`); inbound `flk_fed_*` tokens are restricted to federation endpoints with `allow_remote_verify_cmd` disabled by default; `$FLOCK_HOME/logs/` enforces `0700`, `logs.db` and sensitive asset files enforce `0600`, Desktop runs under a strict CSP, and secrets are redacted end-to-end.
+
+![Local-first security and Zero-Interference design: a protective shield dome enclosing local AI agents while keeping cloud dependencies outside](./docs/assets/04-local-first.webp)
 
 <details>
 <summary>Expand Zero-Interference audit redlines (files & directories never touched)</summary>

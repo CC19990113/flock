@@ -8,6 +8,8 @@
 [![Tauri v2](https://img.shields.io/badge/Desktop-Tauri%20v2-24C8DB.svg)](./apps/flock-desktop/src-tauri/tauri.conf.json)
 [![Platforms](https://img.shields.io/badge/Platform-macOS%20arm64%2Fx64%20%7C%20Windows%20x64%20%7C%20Linux%20CLI-lightgrey.svg)](https://github.com/CC19990113/flock/releases/latest)
 
+![Flock — 本地优先的多端编码 Agent 自主协作总线，蓝紫流光鸟群沿神经网络光波协同飞翔](./docs/assets/01-hero-banner.png)
+
 **Flock** 是本地优先、零侵入的 **多端编码 Agent 自主协作总线**，同时提供 **跨机互联（Remote Federation）**、**跨端历史图谱（SessionGraph）** 与 **统一 MCP / Skills 资产中心**。
 
 很多开发者同时使用 Antigravity、Claude、ChatGPT / Codex、Grok Build、DSH、Qoder、Kimi 等多个工具，甚至在 macOS 与 Windows 多台机器间切换——但它们彼此孤立：历史上下文不通、MCP 与 Skills 重复配置、更无法互相分派任务。
@@ -44,6 +46,8 @@ flowchart LR
 - **忙时排队 + 空闲防抖**：目标忙碌时自动入队，空闲后合并防抖（默认 `2000ms`）再投递，并内置跳数护栏、防回声与全局一键熔断。
 - **统一长轮询唤醒**：`flock_wait_inbox` 统一覆盖 `session_id`（Antigravity 原生后台 `300s`）、`room_id` 与 `goal_id`（最高 `1800s`），SSE 会话关闭空闲误杀，超时返回附带 `status_snapshot` 便于续等。
 
+![多端 Agent 自主互调协作环：发光流体鸟在各个编码终端节点之间传递消息与协同工作](./docs/assets/02-agents-calling.webp)
+
 ### 2. 确定性长期目标编排（Goal DAG）
 - **零额外规划模型**：任何一端都能作为 `origin_peer` 提交 `blocked_by` 依赖图；跨目标原子锁（`goal_locks`）确保同工作区串行、异工作区并行。
 - **可控长跑机制**：支持父子嵌套 Goal、`needs_input` 人工答复精准续跑原 Worker 会话、`renew_lease` 续租与失败 `retry`。
@@ -53,6 +57,8 @@ flowchart LR
 - **一键双向邀请码 + 内置 Iroh P2P 穿透**：基于按需下载的 `flock-iroh-gateway` 零 TUN 网关与 10 分钟一次性 `flock-invite://v1/...` 连接码，粘贴一次自动完成双向绑定与节点同步（`ALPN_PAIRING` / HTTP/HTTPS 双支持）；桌面端「跨机互联」已拆分为 **电脑互连 / 云端 AI 接入 / 高级设置** 3 个清晰 Tab，并暴露 `GET /api/v1/federation/skill` 云端接入引导（`CloudPull`）。
 - **局域网与隧道兼容**：同时保留局域网 UDP `:47201` 自动发现与 6 位验证码配对、内网穿透 / Tailscale 隧道（`https://` / `wss://` + `flk_fed_*` 凭证 + 主备 URL 故障转移），并自动过滤 Clash / Surge 等代理 TUN 假 IP（`198.18.0.0/15`）。
 - **透明远端协同**：已配对机器的节点以 `<prefix>:<peer>`（如 `win:claude`）挂载到本地名录，原生支持跨机房间镜像、`flock_sessiongraph(node="all")` 联邦检索以及带任务级 `workspace_path` 的跨机 Goal DAG。
+
+![跨机互联与 Cloud Peer 协同：Windows 与 macOS 双机通过云端通道与 Flock 信使鸟双向同步](./docs/assets/03-dual-machine-cloud.webp)
 
 ### 4. 10 源跨端历史图谱（SessionGraph）
 - 纯 Rust 只读增量索引 9 个接入端的原生会话记录与纯指针 `flock_rooms`（不重复复制消息正文，完整房间消息保存在 `flock.db` FTS5）。
@@ -269,6 +275,8 @@ flowchart LR
 - **严格零侵入（Zero-Interference Invariant）**：Flock 仅管理通信路由、只读历史索引与用户主动启用的 MCP / Skill 同步，**绝不读取、写入或暴露任何修改目标端模型、provider、代理、API Key 或 preset 的参数与接口**；所有配置变更均带逐字节守卫与 `stash.json` / `assets-stash.json` 原子回滚。
 - **双 Token、进程隔离与回环 Web 控制台**：`auth.token`（`0600`）仅用于 AI Peer 调用 `/mcp`；`admin.token`（`0600`）仅由 Desktop 与 `flock` CLI 持有，绝不写入任何 AI 配置文件，且拉起 CLI 子进程时强制剥离 `FLOCK_ADMIN_TOKEN`。内嵌 Web 控制台（`/`、`/assets/*`、`/api/v1/ui/exchange`）严格限制回环 `Host` 访问（非回环一律 `403`），仅接受 30 秒一次性 `?code=` 兑换会话并立即 `replaceState` 抹除 URL 参数，永不在地址栏暴露永久 `admin.token`。
 - **本地硬化与联邦白名单**：默认仅监听 `127.0.0.1:47200`（启用局域网模式可热重绑 `0.0.0.0:47200`）并校验 `Host` / `Origin`；非回环 `Host` **仅放行 `/healthz` 与联邦协议路由**（管理端、`/mcp`、`/ws/ui`、`/api/v1/logs/*` 一律拒绝）；`flk_fed_*` 入站凭证仅限联邦协议且 `allow_remote_verify_cmd` 默认关闭；`$FLOCK_HOME/logs/` 强制 `0700`、`logs.db` 与敏感资产文件强制 `0600`；桌面端启用严格 CSP，日志全链路密钥脱敏。
+
+![本地优先与零侵入安全设计：发光护盾穹顶守护本地工作区与 Agent 隐私，隔绝外部云端侵入](./docs/assets/04-local-first.webp)
 
 <details>
 <summary>展开查看零侵入审计红线清单（绝不触碰的文件与目录）</summary>
