@@ -282,6 +282,6 @@ cd apps/flock-desktop; pnpm install; pnpm tauri build --config src-tauri/tauri.w
 
 ---
 
-## 开源协议
+## 许可协议
 
 [MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE)（`LicenseRef-MITNC-1.0`）
