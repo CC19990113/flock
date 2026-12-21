@@ -162,6 +162,7 @@ pub struct HubState {
     pub daemon_log_path: PathBuf,
     pub command_log_last_seq: Arc<AtomicI64>,
     pub federation: Arc<FederationManager>,
+    pub web_ui_sessions: Arc<crate::web_ui::WebUiSessionStore>,
     agy_reply_rx: std::sync::Mutex<
         Option<tokio::sync::mpsc::UnboundedReceiver<flock_adapter_antigravity::AntigravityTurnReply>>,
     >,
@@ -800,6 +801,7 @@ impl HubState {
             daemon_log_path,
             command_log_last_seq: Arc::new(AtomicI64::new(0)),
             federation,
+            web_ui_sessions: Arc::new(crate::web_ui::WebUiSessionStore::new()),
             agy_reply_rx: std::sync::Mutex::new(Some(agy_reply_rx)),
         })
     }
