@@ -1306,6 +1306,9 @@ pub enum IrohPairEnvelope {
         request_id: String,
         poll_secret: String,
     },
+    RedeemInvite {
+        payload: InviteRedeemWireRequest,
+    },
 }
 
 /// Response envelope returned on `b"flock/pair/1"` Iroh ALPN streams.
@@ -1314,7 +1317,261 @@ pub enum IrohPairEnvelope {
 pub enum IrohPairResponse {
     Ack { ack: PairRequestAck },
     Status { status: PairStatusPollResponse },
+    InviteRedeemed { response: InviteRedeemWireResponse },
     Error { message: String },
+}
+
+/// Prefix for one-time, base64url-encoded Flock cross-machine invite codes.
+pub const FEDERATION_INVITE_PREFIX: &str = "flock-invite://v1/";
+
+const BASE64URL_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+fn base64url_encode(input: &[u8]) -> String {
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i < input.len() {
+        let b0 = input[i] as u32;
+        let b1 = if i + 1 < input.len() {
+            input[i + 1] as u32
+        } else {
+            0
+        };
+        let b2 = if i + 2 < input.len() {
+            input[i + 2] as u32
+        } else {
+            0
+        };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(BASE64URL_ALPHABET[((n >> 18) & 0x3f) as usize] as char);
+        out.push(BASE64URL_ALPHABET[((n >> 12) & 0x3f) as usize] as char);
+        if i + 1 < input.len() {
+            out.push(BASE64URL_ALPHABET[((n >> 6) & 0x3f) as usize] as char);
+        }
+        if i + 2 < input.len() {
+            out.push(BASE64URL_ALPHABET[(n & 0x3f) as usize] as char);
+        }
+        i += 3;
+    }
+    out
+}
+
+fn base64url_val(b: u8) -> Option<u32> {
+    match b {
+        b'A'..=b'Z' => Some((b - b'A') as u32),
+        b'a'..=b'z' => Some((b - b'a' + 26) as u32),
+        b'0'..=b'9' => Some((b - b'0' + 52) as u32),
+        b'-' => Some(62),
+        b'_' => Some(63),
+        _ => None,
+    }
+}
+
+fn base64url_decode(input: &str) -> Result<Vec<u8>> {
+    let trimmed = input.trim_end_matches('=');
+    let bytes = trimmed.as_bytes();
+    if bytes.len() % 4 == 1 {
+        return Err(FlockError::InvalidRequest(
+            "invalid base64url invite code length".to_string(),
+        ));
+    }
+    let mut out = Vec::with_capacity((bytes.len() * 3) / 4);
+    let mut i = 0;
+    while i < bytes.len() {
+        let v0 = base64url_val(bytes[i]).ok_or_else(|| {
+            FlockError::InvalidRequest("invalid character in invite code".to_string())
+        })?;
+        let v1 = base64url_val(bytes[i + 1]).ok_or_else(|| {
+            FlockError::InvalidRequest("invalid character in invite code".to_string())
+        })?;
+        let rem = bytes.len() - i;
+        if rem == 2 {
+            out.push(((v0 << 2) | (v1 >> 4)) as u8);
+            break;
+        }
+        let v2 = base64url_val(bytes[i + 2]).ok_or_else(|| {
+            FlockError::InvalidRequest("invalid character in invite code".to_string())
+        })?;
+        if rem == 3 {
+            let n = (v0 << 18) | (v1 << 12) | (v2 << 6);
+            out.push(((n >> 16) & 0xff) as u8);
+            out.push(((n >> 8) & 0xff) as u8);
+            break;
+        }
+        let v3 = base64url_val(bytes[i + 3]).ok_or_else(|| {
+            FlockError::InvalidRequest("invalid character in invite code".to_string())
+        })?;
+        let n = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+        out.push(((n >> 16) & 0xff) as u8);
+        out.push(((n >> 8) & 0xff) as u8);
+        out.push((n & 0xff) as u8);
+        i += 4;
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FederationInvitePayload {
+    pub v: u8,
+    pub invite_id: String,
+    pub secret: String,
+    pub node_id: String,
+    pub name: String,
+    pub os: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback_urls: Vec<String>,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateFederationInviteRequest {
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub ttl_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FederationInviteSummary {
+    pub invite_id: String,
+    pub label: String,
+    pub url: String,
+    #[serde(default)]
+    pub fallback_urls: Vec<String>,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub consumed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateFederationInviteResponse {
+    pub summary: FederationInviteSummary,
+    pub invite_code: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedeemFederationInviteClientRequest {
+    pub invite_code: String,
+    #[serde(default)]
+    pub peer_prefix: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InviteRedeemWireRequest {
+    pub invite_id: String,
+    pub secret: String,
+    pub from_node_id: String,
+    pub from_name: String,
+    pub from_os: String,
+    pub from_url: String,
+    #[serde(default)]
+    pub from_fallback_urls: Vec<String>,
+    pub callback_token: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InviteRedeemWireResponse {
+    pub target_node_id: String,
+    pub target_name: String,
+    pub target_os: String,
+    pub issued_token: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RedeemFederationInviteResult {
+    pub hub: RemoteHubSummary,
+    pub synced_peers: usize,
+    pub bidirectional: bool,
+}
+
+/// Encodes a [`FederationInvitePayload`] into a shareable `flock-invite://v1/...` string.
+pub fn encode_federation_invite(payload: &FederationInvitePayload) -> Result<String> {
+    if payload.v != 1 {
+        return Err(FlockError::InvalidRequest(format!(
+            "unsupported invite version {}",
+            payload.v
+        )));
+    }
+    if payload.invite_id.trim().is_empty()
+        || payload.secret.trim().is_empty()
+        || payload.node_id.trim().is_empty()
+        || payload.name.trim().is_empty()
+    {
+        return Err(FlockError::InvalidRequest(
+            "invite payload is missing required fields".to_string(),
+        ));
+    }
+    let normalized_url = normalize_federation_url(&payload.url);
+    if !is_valid_federation_url(&normalized_url) {
+        return Err(FlockError::InvalidRequest(format!(
+            "invalid invite url '{}'",
+            payload.url
+        )));
+    }
+    let mut normalized = payload.clone();
+    normalized.url = normalized_url;
+    normalized.fallback_urls = payload
+        .fallback_urls
+        .iter()
+        .map(|u| normalize_federation_url(u))
+        .filter(|u| is_valid_federation_url(u) && u != &normalized.url)
+        .collect();
+    let json_bytes = serde_json::to_vec(&normalized)
+        .map_err(|e| FlockError::Internal(format!("failed to encode invite payload: {e}")))?;
+    Ok(format!(
+        "{FEDERATION_INVITE_PREFIX}{}",
+        base64url_encode(&json_bytes)
+    ))
+}
+
+/// Decodes and validates a `flock-invite://v1/...` invite code.
+pub fn decode_federation_invite(raw: &str) -> Result<FederationInvitePayload> {
+    let cleaned = raw.trim().trim_matches('`').trim();
+    let Some(b64) = cleaned.strip_prefix(FEDERATION_INVITE_PREFIX) else {
+        return Err(FlockError::InvalidRequest(
+            "invite code must start with flock-invite://v1/".to_string(),
+        ));
+    };
+    let bytes = base64url_decode(b64.trim())?;
+    let mut payload: FederationInvitePayload = serde_json::from_slice(&bytes)
+        .map_err(|e| FlockError::InvalidRequest(format!("invalid invite code payload: {e}")))?;
+    if payload.v != 1 {
+        return Err(FlockError::InvalidRequest(format!(
+            "unsupported invite code version {}",
+            payload.v
+        )));
+    }
+    payload.invite_id = payload.invite_id.trim().to_string();
+    payload.secret = payload.secret.trim().to_string();
+    payload.node_id = payload.node_id.trim().to_string();
+    payload.name = payload.name.trim().to_string();
+    payload.os = payload.os.trim().to_string();
+    if payload.invite_id.is_empty()
+        || payload.secret.is_empty()
+        || payload.node_id.is_empty()
+        || payload.name.is_empty()
+    {
+        return Err(FlockError::InvalidRequest(
+            "invite code is missing required fields".to_string(),
+        ));
+    }
+    payload.url = normalize_federation_url(&payload.url);
+    if !is_valid_federation_url(&payload.url) {
+        return Err(FlockError::InvalidRequest(format!(
+            "invalid invite target URL '{}'",
+            payload.url
+        )));
+    }
+    let mut dedup = Vec::new();
+    for u in payload.fallback_urls.drain(..) {
+        let nu = normalize_federation_url(&u);
+        if is_valid_federation_url(&nu) && nu != payload.url && !dedup.contains(&nu) {
+            dedup.push(nu);
+        }
+    }
+    payload.fallback_urls = dedup;
+    Ok(payload)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1831,5 +2088,96 @@ mod tests {
         let decoded: FederationRoomMessagesResponse =
             serde_json::from_str(&serde_json::to_string(&paged).unwrap()).unwrap();
         assert_eq!(decoded, paged);
+    }
+
+    #[test]
+    fn federation_invite_codec_roundtrip_and_validation() {
+        let iroh_url = "iroh://0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let payload = FederationInvitePayload {
+            v: 1,
+            invite_id: "inv-abc123".to_string(),
+            secret: "flk_inv_secret123".to_string(),
+            node_id: "node-mac-1".to_string(),
+            name: "Mac Mini".to_string(),
+            os: "macos".to_string(),
+            url: iroh_url.to_string(),
+            fallback_urls: vec![
+                "https://mac.example.ts.net/".to_string(),
+                iroh_url.to_string(),
+                "not-a-url".to_string(),
+            ],
+            expires_at: 1_900_000_000_000,
+        };
+        let encoded = encode_federation_invite(&payload).unwrap();
+        assert!(encoded.starts_with(FEDERATION_INVITE_PREFIX));
+
+        let decoded = decode_federation_invite(&format!("  `{encoded}`\n")).unwrap();
+        assert_eq!(decoded.v, 1);
+        assert_eq!(decoded.invite_id, "inv-abc123");
+        assert_eq!(decoded.secret, "flk_inv_secret123");
+        assert_eq!(decoded.node_id, "node-mac-1");
+        assert_eq!(decoded.name, "Mac Mini");
+        assert_eq!(decoded.url, iroh_url);
+        assert_eq!(
+            decoded.fallback_urls,
+            vec!["https://mac.example.ts.net".to_string()]
+        );
+
+        assert!(decode_federation_invite("http://example.com").is_err());
+        assert!(decode_federation_invite("flock-invite://v1/!!!").is_err());
+
+        let bad_ver = FederationInvitePayload {
+            v: 2,
+            ..payload.clone()
+        };
+        assert!(encode_federation_invite(&bad_ver).is_err());
+        let bad_ver_raw = format!(
+            "{FEDERATION_INVITE_PREFIX}{}",
+            base64url_encode(&serde_json::to_vec(&bad_ver).unwrap())
+        );
+        assert!(decode_federation_invite(&bad_ver_raw).is_err());
+
+        let missing_secret = FederationInvitePayload {
+            secret: "   ".to_string(),
+            ..payload.clone()
+        };
+        assert!(encode_federation_invite(&missing_secret).is_err());
+
+        let invalid_url = FederationInvitePayload {
+            url: "ftp://bad.example.com".to_string(),
+            ..payload
+        };
+        assert!(encode_federation_invite(&invalid_url).is_err());
+    }
+
+    #[test]
+    fn iroh_pair_envelope_invite_variants_serde_roundtrip() {
+        let req_env = IrohPairEnvelope::RedeemInvite {
+            payload: InviteRedeemWireRequest {
+                invite_id: "inv-1".to_string(),
+                secret: "flk_inv_sec".to_string(),
+                from_node_id: "node-b".to_string(),
+                from_name: "Win PC".to_string(),
+                from_os: "windows".to_string(),
+                from_url: "iroh://abcdef".to_string(),
+                from_fallback_urls: vec!["http://192.168.1.5:47200".to_string()],
+                callback_token: "flk_fed_cb".to_string(),
+            },
+        };
+        let req_decoded: IrohPairEnvelope =
+            serde_json::from_str(&serde_json::to_string(&req_env).unwrap()).unwrap();
+        assert_eq!(req_decoded, req_env);
+
+        let resp_env = IrohPairResponse::InviteRedeemed {
+            response: InviteRedeemWireResponse {
+                target_node_id: "node-a".to_string(),
+                target_name: "Mac Mini".to_string(),
+                target_os: "macos".to_string(),
+                issued_token: "flk_fed_issued".to_string(),
+            },
+        };
+        let resp_decoded: IrohPairResponse =
+            serde_json::from_str(&serde_json::to_string(&resp_env).unwrap()).unwrap();
+        assert_eq!(resp_decoded, resp_env);
     }
 }
