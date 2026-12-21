@@ -883,49 +883,230 @@ fn timeline(connection: &Connection, request: &SessionGraphQuery) -> QResult<Val
     ]))
 }
 
+fn normalize_workspace_key(path: &str) -> String {
+    let t = path.trim().replace('\\', "/");
+    let t = t.trim_end_matches('/');
+    if t.is_empty() {
+        "/".to_owned()
+    } else if cfg!(windows) {
+        t.to_ascii_lowercase()
+    } else {
+        t.to_owned()
+    }
+}
+
+fn is_internal_scratch_workspace(path: &str) -> bool {
+    let norm = path.trim().replace('\\', "/");
+    let trimmed = norm.trim_end_matches('/');
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("antigravity") {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    (lower.contains("/.gemini/antigravity/brain/")
+        || lower.contains("/.gemini/antigravity-cli/brain/")
+        || lower.contains("/.gemini/antigravity-ide/brain/"))
+        && lower.ends_with("/scratch")
+}
+
 fn workspaces(connection: &Connection, request: &SessionGraphQuery) -> QResult<Value> {
-    let total = count(
-        connection,
-        "SELECT count(DISTINCT workspace) FROM session",
-        [],
-    )?;
-    let limit = request.limit.unwrap_or(DEFAULT_PAGE_LIMIT);
-    let offset = request.offset.unwrap_or(0);
-    let mut stats: Vec<Value> = Vec::new();
-    if limit > 0 {
-        let mut statement = connection
-            .prepare(
-                "SELECT workspace, count(*) AS sessions, COALESCE(sum(entries), 0) AS entries,
-                        min(created_at) AS first_at, max(last_at) AS last_at
-                   FROM session
-                  GROUP BY workspace
-                  ORDER BY max(last_at) DESC, workspace ASC
-                  LIMIT ?1 OFFSET ?2",
-            )
-            .map_err(|error| corrupt(format!("workspaces: {error}")))?;
-        let rows = statement
-            .query_map(params![as_sql_int(limit), as_sql_int(offset)], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, i64>(4)?,
-                ))
-            })
-            .map_err(|error| corrupt(format!("workspaces: {error}")))?;
-        for row in rows {
-            let (workspace, sessions, entries, first_at, last_at) =
-                row.map_err(|error| corrupt(format!("workspaces: {error}")))?;
-            stats.push(envelope(vec![
-                ("workspace", json!(workspace)),
-                ("sessions", json!(sessions)),
-                ("entries", json!(entries)),
-                ("firstAt", json!(first_at)),
-                ("lastAt", json!(last_at)),
-            ]));
+    let source_filter = request
+        .source
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let workspace_filter = request
+        .workspace
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+
+    #[derive(Default)]
+    struct WsAgg {
+        workspace: String,
+        name: Option<String>,
+        sources: BTreeSet<String>,
+        sessions: i64,
+        entries: i64,
+        first_at: i64,
+        last_at: i64,
+        registered: bool,
+    }
+
+    let mut merged: HashMap<String, WsAgg> = HashMap::new();
+
+    // 1. Aggregate from `session` table.
+    let session_sql = if source_filter.is_some() {
+        "SELECT workspace, source, count(*) AS sessions, COALESCE(sum(entries), 0) AS entries,
+                min(created_at) AS first_at, max(last_at) AS last_at
+           FROM session
+          WHERE lower(source) = ?1
+          GROUP BY workspace, source"
+    } else {
+        "SELECT workspace, source, count(*) AS sessions, COALESCE(sum(entries), 0) AS entries,
+                min(created_at) AS first_at, max(last_at) AS last_at
+           FROM session
+          GROUP BY workspace, source"
+    };
+    let mut statement = connection
+        .prepare(session_sql)
+        .map_err(|error| corrupt(format!("workspaces(session): {error}")))?;
+    let collect_row = |row: &rusqlite::Row<'_>| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, i64>(4)?,
+            row.get::<_, i64>(5)?,
+        ))
+    };
+    let rows = if let Some(ref src) = source_filter {
+        statement.query_map(params![src], collect_row)
+    } else {
+        statement.query_map([], collect_row)
+    }
+    .map_err(|error| corrupt(format!("workspaces(session): {error}")))?;
+
+    for row in rows {
+        let (workspace, source, sessions, entries, first_at, last_at) =
+            row.map_err(|error| corrupt(format!("workspaces(session): {error}")))?;
+        let trimmed = workspace.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if workspace_filter.is_none() && is_internal_scratch_workspace(trimmed) {
+            continue;
+        }
+        if let Some(ref wf) = workspace_filter
+            && !trimmed.replace('\\', "/").to_ascii_lowercase().contains(wf)
+        {
+            continue;
+        }
+        let key = normalize_workspace_key(trimmed);
+        let entry = merged.entry(key).or_insert_with(|| WsAgg {
+            workspace: trimmed.to_owned(),
+            ..WsAgg::default()
+        });
+        entry.sources.insert(source);
+        entry.sessions += sessions;
+        entry.entries += entries;
+        if first_at > 0 && (entry.first_at == 0 || first_at < entry.first_at) {
+            entry.first_at = first_at;
+        }
+        if last_at > entry.last_at {
+            entry.last_at = last_at;
         }
     }
+
+    // 2. Merge registered IDE/harness workspaces from `workspace_registry` (if present).
+    let has_ws_registry: bool = connection
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'workspace_registry' LIMIT 1",
+            [],
+            |_| Ok(true),
+        )
+        .optional()
+        .unwrap_or(None)
+        .unwrap_or(false);
+
+    if has_ws_registry {
+        let reg_sql = if source_filter.is_some() {
+            "SELECT workspace, source, name, updated_at FROM workspace_registry WHERE lower(source) = ?1"
+        } else {
+            "SELECT workspace, source, name, updated_at FROM workspace_registry"
+        };
+        let mut reg_stmt = connection
+            .prepare(reg_sql)
+            .map_err(|error| corrupt(format!("workspaces(registry): {error}")))?;
+        let collect_reg = |row: &rusqlite::Row<'_>| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        };
+        let reg_rows = if let Some(ref src) = source_filter {
+            reg_stmt.query_map(params![src], collect_reg)
+        } else {
+            reg_stmt.query_map([], collect_reg)
+        }
+        .map_err(|error| corrupt(format!("workspaces(registry): {error}")))?;
+
+        for row in reg_rows {
+            let (workspace, source, name, updated_at) =
+                row.map_err(|error| corrupt(format!("workspaces(registry): {error}")))?;
+            let trimmed = workspace.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if workspace_filter.is_none() && is_internal_scratch_workspace(trimmed) {
+                continue;
+            }
+            if let Some(ref wf) = workspace_filter {
+                let ws_hit = trimmed.replace('\\', "/").to_ascii_lowercase().contains(wf);
+                let name_hit = name
+                    .as_deref()
+                    .is_some_and(|n| n.to_ascii_lowercase().contains(wf));
+                if !ws_hit && !name_hit {
+                    continue;
+                }
+            }
+            let key = normalize_workspace_key(trimmed);
+            let entry = merged.entry(key).or_insert_with(|| WsAgg {
+                workspace: trimmed.to_owned(),
+                ..WsAgg::default()
+            });
+            entry.registered = true;
+            entry.sources.insert(source);
+            if entry.name.is_none()
+                && let Some(n) = name.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+            {
+                entry.name = Some(n);
+            }
+            if updated_at > entry.last_at {
+                entry.last_at = updated_at;
+            }
+        }
+    }
+
+    let mut all: Vec<WsAgg> = merged.into_values().collect();
+    all.sort_by(|a, b| {
+        b.last_at
+            .cmp(&a.last_at)
+            .then_with(|| b.registered.cmp(&a.registered))
+            .then_with(|| a.workspace.cmp(&b.workspace))
+    });
+
+    let total = all.len() as i64;
+    let limit = request.limit.unwrap_or(DEFAULT_PAGE_LIMIT);
+    let offset = request.offset.unwrap_or(0);
+    let stats: Vec<Value> = if limit == 0 {
+        Vec::new()
+    } else {
+        all.into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|agg| {
+                let mut fields = vec![
+                    ("workspace", json!(agg.workspace)),
+                    ("sources", json!(agg.sources.into_iter().collect::<Vec<_>>())),
+                    ("sessions", json!(agg.sessions)),
+                    ("entries", json!(agg.entries)),
+                    ("firstAt", json!(agg.first_at)),
+                    ("lastAt", json!(agg.last_at)),
+                    ("registered", json!(agg.registered)),
+                ];
+                if let Some(name) = agg.name {
+                    fields.push(("name", json!(name)));
+                }
+                envelope(fields)
+            })
+            .collect()
+    };
+
     Ok(envelope(vec![
         ("operation", json!("workspaces")),
         ("workspaces", Value::Array(stats)),

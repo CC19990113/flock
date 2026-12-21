@@ -11,7 +11,9 @@ use crate::parse::{
     argument_text, fallback_title_from_text, number_field, parse_iso_millis, parse_record,
     push_entry, push_title_entry, string_field, strip_tag_blocks, ParseLimits, ParsedSession,
 };
-use crate::scan::{mtime_millis, DiscoveredPayload, DiscoveredSession, SessionSourceScanner};
+use crate::scan::{
+    mtime_millis, DiscoveredPayload, DiscoveredSession, DiscoveredWorkspace, SessionSourceScanner,
+};
 use crate::SessionGraphConfig;
 
 const INJECTED_USER_BLOCKS: [(&str, &str); 3] = [
@@ -44,6 +46,16 @@ impl SessionSourceScanner for AntigravityScanner {
         scan_antigravity_sessions(root)
     }
 
+    fn scan_workspaces(&self, config: &SessionGraphConfig) -> Vec<DiscoveredWorkspace> {
+        let Some(root) = config.antigravity_root.as_deref() else {
+            return Vec::new();
+        };
+        let Some(gemini_home) = root.parent().and_then(Path::parent) else {
+            return Vec::new();
+        };
+        scan_antigravity_registered_workspaces(&gemini_home.join("config").join("projects"))
+    }
+
     fn parse(
         &self,
         discovered: &DiscoveredSession,
@@ -58,6 +70,140 @@ impl SessionSourceScanner for AntigravityScanner {
             Some(brain_dir),
             limits,
         ))
+    }
+}
+
+/// Discover registered workspaces from `<gemini_home>/config/projects/*.json` strictly read-only.
+pub fn scan_antigravity_registered_workspaces(projects_dir: &Path) -> Vec<DiscoveredWorkspace> {
+    let entries = match fs::read_dir(projects_dir) {
+        Ok(entries) => entries,
+        Err(_) => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        let mtime = mtime_millis(&meta);
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let name = val
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let mut paths = Vec::new();
+        if let Some(res) = val.get("projectResources") {
+            collect_uri_paths(res, &mut paths);
+        }
+        for key in ["workspaceUri", "workspacePath", "rootPath", "path", "cwd"] {
+            if let Some(s) = val.get(key).and_then(Value::as_str)
+                && let Some(decoded) = decode_simple_file_uri(s)
+            {
+                paths.push(decoded);
+            }
+        }
+        for p in paths {
+            let trimmed = p.trim();
+            if trimmed.is_empty() || is_scratch_workspace(trimmed) {
+                continue;
+            }
+            let norm = trimmed.replace('\\', "/").trim_end_matches('/').to_owned();
+            if !seen.insert(norm.clone()) {
+                continue;
+            }
+            out.push(DiscoveredWorkspace {
+                source: "antigravity",
+                workspace: trimmed.to_owned(),
+                name: name.clone(),
+                updated_at: mtime,
+            });
+        }
+    }
+    out.sort_by(|a, b| a.workspace.cmp(&b.workspace));
+    out
+}
+
+fn is_scratch_workspace(path: &str) -> bool {
+    let lower = path.trim().replace('\\', "/").trim_end_matches('/').to_ascii_lowercase();
+    (lower.contains("/.gemini/antigravity/brain/")
+        || lower.contains("/.gemini/antigravity-cli/brain/")
+        || lower.contains("/.gemini/antigravity-ide/brain/"))
+        && lower.ends_with("/scratch")
+}
+
+fn collect_uri_paths(val: &Value, out: &mut Vec<String>) {
+    match val {
+        Value::Array(arr) => {
+            for item in arr {
+                collect_uri_paths(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                let lower = k.to_ascii_lowercase();
+                if matches!(
+                    lower.as_str(),
+                    "uri" | "folderuri" | "folder_uri" | "path" | "rootpath" | "workspaceuri" | "cwd"
+                ) && let Some(s) = v.as_str()
+                    && let Some(decoded) = decode_simple_file_uri(s)
+                {
+                    out.push(decoded);
+                } else if v.is_array() || v.is_object() {
+                    collect_uri_paths(v, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn decode_simple_file_uri(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let rest = if let Some(r) = trimmed.strip_prefix("file://") {
+        r
+    } else if trimmed.starts_with('/') || (trimmed.len() >= 3 && trimmed.as_bytes()[1] == b':') {
+        return Some(trimmed.to_owned());
+    } else {
+        return None;
+    };
+    let path_part = rest.strip_prefix("localhost").unwrap_or(rest);
+    let bytes = path_part.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    let decoded = String::from_utf8(out).ok()?;
+    let trimmed = decoded.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
     }
 }
 

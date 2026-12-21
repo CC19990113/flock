@@ -343,6 +343,105 @@ pub fn read_summaries_from_paths<P: AsRef<Path>>(
     merged
 }
 
+/// One registered project workspace read strictly read-only from `$GEMINI_HOME/config/projects/*.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegisteredAntigravityWorkspace {
+    pub project_id: String,
+    pub name: Option<String>,
+    pub workspace_path: String,
+    pub updated_at_ms: i64,
+}
+
+/// Reads `$GEMINI_HOME/config/projects/*.json` strictly read-only to list registered Antigravity
+/// project workspaces (even before any conversation exists).
+pub fn read_registered_workspaces(projects_dir: &Path) -> Vec<RegisteredAntigravityWorkspace> {
+    let Ok(entries) = fs::read_dir(projects_dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let updated_at_ms = fs::metadata(&path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let project_id = val
+            .get("id")
+            .or_else(|| val.get("projectId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                path.file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(str::to_string)
+            });
+        let Some(project_id) = project_id else {
+            continue;
+        };
+        let name = val
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let mut candidate_paths = Vec::new();
+        if let Some(resources) = val.get("projectResources") {
+            collect_project_resource_paths(resources, &mut candidate_paths);
+        }
+        for key in ["workspaceUri", "workspacePath", "rootPath", "path", "cwd"] {
+            if let Some(s) = val.get(key).and_then(Value::as_str) {
+                if let Some(decoded) = decode_file_uri(s) {
+                    candidate_paths.push(decoded);
+                }
+            }
+        }
+
+        for candidate in candidate_paths {
+            let trimmed = candidate.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let norm = normalize_path_for_match(trimmed);
+            if norm.is_empty()
+                || ((norm.contains("/.gemini/antigravity/brain/")
+                    || norm.contains("/.gemini/antigravity-cli/brain/")
+                    || norm.contains("/.gemini/antigravity-ide/brain/"))
+                    && norm.ends_with("/scratch"))
+            {
+                continue;
+            }
+            if !seen.insert(norm) {
+                continue;
+            }
+            out.push(RegisteredAntigravityWorkspace {
+                project_id: project_id.clone(),
+                name: name.clone(),
+                workspace_path: trimmed.to_string(),
+                updated_at_ms,
+            });
+        }
+    }
+
+    out.sort_by(|a, b| a.workspace_path.cmp(&b.workspace_path));
+    out
+}
+
 /// Reads `$GEMINI_HOME/config/projects/*.json` strictly read-only to find the best matching
 /// Antigravity `projectId` for `cwd` (exact match or longest ancestor directory match).
 pub fn resolve_project_id_for_cwd(projects_dir: &Path, cwd: &str) -> Option<String> {
@@ -677,5 +776,41 @@ mod tests {
             detect_session_origin(&layout, "conv-missing"),
             AntigravitySessionOrigin::Unknown
         );
+    }
+
+    #[test]
+    fn read_registered_workspaces_parses_projects_and_skips_scratch() {
+        let dir = TempDir::new().unwrap();
+        let proj_dir = dir.path().join("projects");
+        fs::create_dir_all(&proj_dir).unwrap();
+        fs::write(
+            proj_dir.join("p1.json"),
+            serde_json::json!({
+                "id": "p1",
+                "name": "flock",
+                "projectResources": {
+                    "resources": [{"gitFolder": {"folderUri": "file:///Users/admin/www/flock"}}]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            proj_dir.join("p2.json"),
+            serde_json::json!({
+                "id": "p2",
+                "name": "scratch-only",
+                "projectResources": {
+                    "resources": [{"folderUri": "file:///Users/admin/.gemini/antigravity/brain/abc/scratch"}]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let ws = read_registered_workspaces(&proj_dir);
+        assert_eq!(ws.len(), 1);
+        assert_eq!(ws[0].workspace_path, "/Users/admin/www/flock");
+        assert_eq!(ws[0].name.as_deref(), Some("flock"));
     }
 }

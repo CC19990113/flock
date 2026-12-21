@@ -4042,6 +4042,7 @@ impl FederationManager {
                     let ta = a.get("lastAt").and_then(Value::as_i64).unwrap_or(0);
                     tb.cmp(&ta)
                 });
+                let total_ws = all_ws.len() as i64;
                 let paged_ws: Vec<Value> = if limit == 0 {
                     Vec::new()
                 } else {
@@ -4049,6 +4050,7 @@ impl FederationManager {
                 };
                 if let Some(obj) = base.as_object_mut() {
                     obj.insert("workspaces".to_string(), Value::Array(paged_ws));
+                    obj.insert("total".to_string(), json!(total_ws));
                     if !remote_errors.is_empty() {
                         obj.insert("remoteErrors".to_string(), Value::Array(remote_errors));
                     }

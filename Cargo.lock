@@ -1029,6 +1029,7 @@ dependencies = [
  "flock-installer",
  "flock-sessiongraph",
  "flock-store",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",

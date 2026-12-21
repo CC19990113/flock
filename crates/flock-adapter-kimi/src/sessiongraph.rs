@@ -18,9 +18,10 @@ use crate::session_log::{
     session_dir_from_log_path, to_parsed_session,
 };
 use flock_sessiongraph::{
-    DiscoveredPayload, DiscoveredSession, ParseLimits, ParsedEntry, ParsedSession,
-    SessionGraphConfig, SessionSourceScanner, WorkRecordRequest, WorkRecordResult,
+    DiscoveredPayload, DiscoveredSession, DiscoveredWorkspace, ParseLimits, ParsedEntry,
+    ParsedSession, SessionGraphConfig, SessionSourceScanner, WorkRecordRequest, WorkRecordResult,
 };
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
@@ -78,6 +79,11 @@ impl SessionSourceScanner for KimiSessionScanner {
     fn scan(&self, _config: &SessionGraphConfig) -> Vec<DiscoveredSession> {
         let layout = self.resolve_layout();
         scan_kimi_sessions_with_layout(&layout)
+    }
+
+    fn scan_workspaces(&self, _config: &SessionGraphConfig) -> Vec<DiscoveredWorkspace> {
+        let layout = self.resolve_layout();
+        scan_kimi_registered_workspaces(&layout.kimi_home)
     }
 
     fn parse(
@@ -561,4 +567,106 @@ fn mtime_millis(metadata: &fs::Metadata) -> i64 {
         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|duration| duration.as_millis() as i64)
         .unwrap_or(0)
+}
+
+/// Strictly read-only scan of `<kimi_home>/projects.json` (skipping `deleted_project_ids`).
+/// Never touches `config.toml`, `tui.toml`, `credentials/`, or `server.token`.
+pub fn scan_kimi_registered_workspaces(kimi_home: &Path) -> Vec<DiscoveredWorkspace> {
+    let projects_path = kimi_home.join("projects.json");
+    if !projects_path.is_file() {
+        return Vec::new();
+    }
+    let fallback_mtime = fs::metadata(&projects_path)
+        .map(|m| mtime_millis(&m))
+        .unwrap_or(0);
+    let Ok(raw) = fs::read_to_string(&projects_path) else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return Vec::new();
+    };
+    let deleted: HashSet<String> = val
+        .get("deleted_project_ids")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let Some(projects) = val.get("projects").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for (proj_id, proj) in projects {
+        if deleted.contains(proj_id) {
+            continue;
+        }
+        let Some(root) = proj
+            .get("root")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let norm = root.replace('\\', "/").trim_end_matches('/').to_owned();
+        if !seen.insert(norm) {
+            continue;
+        }
+        let name = proj
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let updated_at = proj
+            .get("last_opened_at")
+            .or_else(|| proj.get("created_at"))
+            .and_then(Value::as_str)
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.timestamp_millis())
+            .unwrap_or(fallback_mtime);
+        out.push(DiscoveredWorkspace {
+            source: KIMI_SESSIONGRAPH_SOURCE_ID,
+            workspace: root.to_owned(),
+            name,
+            updated_at,
+        });
+    }
+    out.sort_by(|a, b| a.workspace.cmp(&b.workspace));
+    out
+}
+
+#[cfg(test)]
+mod workspace_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn scans_kimi_projects_json_skipping_deleted() {
+        let dir = TempDir::new().unwrap();
+        fs::write(
+            dir.path().join("projects.json"),
+            serde_json::json!({
+                "schema_version": 2,
+                "projects": {
+                    "keep": {"root": "/Users/dev/kimi-proj", "name": "kimi-proj", "last_opened_at": "2026-12-18T06:19:23.534Z"},
+                    "drop": {"root": "/Users/dev/deleted", "name": "deleted"}
+                },
+                "deleted_project_ids": ["drop"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let found = scan_kimi_registered_workspaces(dir.path());
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].workspace, "/Users/dev/kimi-proj");
+        assert_eq!(found[0].name.as_deref(), Some("kimi-proj"));
+        assert!(found[0].updated_at > 0);
+    }
 }

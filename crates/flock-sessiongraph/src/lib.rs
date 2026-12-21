@@ -32,7 +32,7 @@ pub use flock_rooms::FlockRoomsScanner;
 pub use parse::{ParseLimits, ParsedEntry, ParsedSession};
 pub use scan::{
     default_scanners, default_scanners_with_override, scan_with_scanners, DiscoveredPayload,
-    DiscoveredSession, DshScanner, SessionSourceScanner,
+    DiscoveredSession, DiscoveredWorkspace, DshScanner, SessionSourceScanner,
 };
 pub use work_record::{
     read_work_record_with_config, read_work_record_with_scanners, WorkRecordRequest,
@@ -429,9 +429,16 @@ impl SessionGraphEngine {
             .map(|(i, s)| (s.source_id(), i))
             .collect();
 
+        let ws_scoped = opts.workspace_filter.is_some() || opts.session_filter.is_some();
         let mut discovered_items: Vec<DiscoveredSession> = Vec::new();
+        let mut discovered_workspaces: Vec<DiscoveredWorkspace> = Vec::new();
+        let mut workspace_sources: Vec<&'static str> = Vec::new();
         for (idx, scanner) in active_list.iter().enumerate() {
             let sid = scanner.source_id();
+            if !ws_scoped {
+                workspace_sources.push(sid);
+                discovered_workspaces.extend(scanner.scan_workspaces(&self.config));
+            }
             per_source_meta[idx].status = "scanning".to_owned();
             on_progress(IndexProgress {
                 phase: "discovering".to_owned(),
@@ -744,6 +751,8 @@ impl SessionGraphEngine {
             preserve_existing,
             sessions: &candidates,
             removed: &removed,
+            workspaces: &discovered_workspaces,
+            workspace_sources: &workspace_sources,
             discovered: discovered_count,
             failed: failed.len(),
             indexed_at,
@@ -1284,6 +1293,8 @@ mod tests {
             preserve_existing: false,
             sessions: &[],
             removed: &[],
+            workspaces: &[],
+            workspace_sources: &[],
             discovered: 0,
             failed: 0,
             indexed_at: 0,
@@ -2010,5 +2021,93 @@ mod tests {
             })
             .unwrap();
         assert_eq!(fb_sess["session"]["workspace"], "flock");
+    }
+
+    #[test]
+    fn indexes_registered_workspaces_and_filters_by_source_and_scratch() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+
+        // Register an Antigravity project with NO sessions yet, plus a real session & scratch session.
+        let gemini = root.join(".gemini");
+        let projects = gemini.join("config").join("projects");
+        fs::create_dir_all(&projects).unwrap();
+        fs::write(
+            projects.join("proj-1.json"),
+            serde_json::json!({
+                "id": "proj-1",
+                "name": "flock-app",
+                "projectResources": {
+                    "resources": [{"folderUri": "file:///Users/dev/flock-app"}]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let brain = gemini.join("antigravity").join("brain");
+        let scratch_log = brain.join("conv-scratch/.system_generated/logs/transcript.jsonl");
+        fs::create_dir_all(scratch_log.parent().unwrap()).unwrap();
+        fs::write(
+            &scratch_log,
+            serde_json::json!({"type":"user","timestamp":"2026-01-01T00:00:00Z","content":"hi"}).to_string(),
+        )
+        .unwrap();
+
+        let dsh_root = root.join("dsh_sessions");
+        write_zstd_jsonl(
+            &dsh_root.join("ws-other/sess-1/session.v4.jsonl.zstd"),
+            &[
+                json!({"type":"session","version":4,"id":"sess-1","createdAt":1000,"cwd":"/Users/dev/other-proj"}),
+                json!({"type":"user","seq":1,"time":1010,"content":"hello"}),
+            ],
+        );
+
+        let index_path = root.join("sessiongraph.db");
+        let mut cfg = SessionGraphConfig::isolated(&index_path);
+        cfg.antigravity_root = Some(brain);
+        cfg.dsh_sessions_root = Some(dsh_root);
+        let engine = SessionGraphEngine::new(cfg);
+        engine.index(IndexRequest { force: true, ..Default::default() }).unwrap();
+
+        // 1. All workspaces exclude Antigravity scratch & sentinel "antigravity".
+        let all = engine
+            .query(SessionGraphQuery {
+                operation: Some("workspaces".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        let ws_list = all["workspaces"].as_array().unwrap();
+        let paths: Vec<&str> = ws_list.iter().filter_map(|w| w["workspace"].as_str()).collect();
+        assert!(paths.contains(&"/Users/dev/flock-app"));
+        assert!(paths.contains(&"/Users/dev/other-proj"));
+        assert!(!paths.iter().any(|p| p.contains("scratch") || *p == "antigravity"));
+
+        // 2. Source filter returns only antigravity registered workspace with metadata.
+        let agy_only = engine
+            .query(SessionGraphQuery {
+                operation: Some("workspaces".to_owned()),
+                source: Some("antigravity".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(agy_only["total"], 1);
+        let first = &agy_only["workspaces"][0];
+        assert_eq!(first["workspace"], "/Users/dev/flock-app");
+        assert_eq!(first["name"], "flock-app");
+        assert_eq!(first["registered"], true);
+        assert_eq!(first["sessions"], 0);
+        assert_eq!(first["sources"], json!(["antigravity"]));
+
+        // 3. Workspace substring filter matches project name or path.
+        let filtered = engine
+            .query(SessionGraphQuery {
+                operation: Some("workspaces".to_owned()),
+                workspace: Some("other-proj".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(filtered["total"], 1);
+        assert_eq!(filtered["workspaces"][0]["workspace"], "/Users/dev/other-proj");
     }
 }

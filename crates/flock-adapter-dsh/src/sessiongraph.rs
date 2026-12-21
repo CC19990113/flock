@@ -13,8 +13,8 @@ use crate::session_log::{
     extract_work_record_from_dsh_log, log_version, parse_dsh_log_file, to_parsed_session,
 };
 use flock_sessiongraph::{
-    DiscoveredPayload, DiscoveredSession, ParseLimits, ParsedSession, SessionGraphConfig,
-    SessionSourceScanner, WorkRecordRequest, WorkRecordResult,
+    DiscoveredPayload, DiscoveredSession, DiscoveredWorkspace, ParseLimits, ParsedSession,
+    SessionGraphConfig, SessionSourceScanner, WorkRecordRequest, WorkRecordResult,
 };
 use std::fs;
 use std::io::ErrorKind;
@@ -66,6 +66,50 @@ impl SessionSourceScanner for DshSessionScanner {
             return Vec::new();
         };
         scan_dsh_sessions(&root)
+    }
+
+    fn scan_workspaces(&self, config: &SessionGraphConfig) -> Vec<DiscoveredWorkspace> {
+        let Some(root) = self.resolve_sessions_root(config) else {
+            return Vec::new();
+        };
+        let Ok(entries) = fs::read_dir(&root) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for entry in entries.flatten() {
+            if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            let dir_name = entry.file_name().to_string_lossy().into_owned();
+            let Some(decoded) = decode_dsh_workspace_dir(&dir_name) else {
+                continue;
+            };
+            let trimmed = decoded.trim();
+            if trimmed.is_empty() || !Path::new(trimmed).is_dir() {
+                continue;
+            }
+            let norm = trimmed.replace('\\', "/").trim_end_matches('/').to_owned();
+            if !seen.insert(norm) {
+                continue;
+            }
+            let updated_at = fs::metadata(entry.path())
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            out.push(DiscoveredWorkspace {
+                source: DSH_PEER_ID,
+                workspace: trimmed.to_owned(),
+                name: Path::new(trimmed)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned()),
+                updated_at,
+            });
+        }
+        out.sort_by(|a, b| a.workspace.cmp(&b.workspace));
+        out
     }
 
     fn parse(

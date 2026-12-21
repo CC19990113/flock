@@ -8,10 +8,11 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde_json::json;
 
 use crate::parse::ParsedSession;
+use crate::scan::DiscoveredWorkspace;
 use crate::tokenize;
 
 /// Current on-disk schema version.
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 /// Prefix of synthetic live session markers (preserved across file scans).
 pub const LIVE_SOURCE_PREFIX: &str = "live://";
@@ -61,6 +62,14 @@ pub const SCHEMA_STATEMENTS: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS idx_entry_session ON entry (session_id, seq)",
     "CREATE INDEX IF NOT EXISTS idx_session_last ON session (last_at DESC)",
     "CREATE INDEX IF NOT EXISTS idx_session_workspace ON session (workspace, last_at DESC)",
+    "CREATE TABLE IF NOT EXISTS workspace_registry (
+     source TEXT NOT NULL,
+     workspace TEXT NOT NULL,
+     name TEXT,
+     updated_at INTEGER NOT NULL DEFAULT 0,
+     PRIMARY KEY (source, workspace)
+   )",
+    "CREATE INDEX IF NOT EXISTS idx_workspace_registry_ws ON workspace_registry (workspace)",
     "CREATE VIRTUAL TABLE IF NOT EXISTS entry_fts USING fts5(
      tokens,
      content = '',
@@ -99,6 +108,8 @@ pub struct WritePlan<'a> {
     pub preserve_existing: bool,
     pub sessions: &'a [IndexedSession],
     pub removed: &'a [String],
+    pub workspaces: &'a [DiscoveredWorkspace],
+    pub workspace_sources: &'a [&'static str],
     pub discovered: usize,
     pub failed: usize,
     pub indexed_at: i64,
@@ -396,6 +407,35 @@ where
         on_progress(idx + 1, total_sessions, entries_written, item);
     }
 
+    if !plan.workspace_sources.is_empty() {
+        let mut del_ws = connection
+            .prepare("DELETE FROM workspace_registry WHERE source = ?1")
+            .map_err(database_error)?;
+        for src in plan.workspace_sources {
+            del_ws.execute(params![src]).map_err(database_error)?;
+        }
+    }
+    if !plan.workspaces.is_empty() {
+        let mut upsert_ws = connection
+            .prepare(
+                "INSERT INTO workspace_registry (source, workspace, name, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(source, workspace) DO UPDATE SET
+                   name = COALESCE(excluded.name, workspace_registry.name),
+                   updated_at = MAX(workspace_registry.updated_at, excluded.updated_at)",
+            )
+            .map_err(database_error)?;
+        for ws in plan.workspaces {
+            let trimmed = ws.workspace.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            upsert_ws
+                .execute(params![ws.source, trimmed, ws.name, ws.updated_at])
+                .map_err(database_error)?;
+        }
+    }
+
     let mut upsert_meta = connection
         .prepare(
             "INSERT INTO meta (key, value) VALUES (?1, ?2)
@@ -425,13 +465,36 @@ fn copy_existing(connection: &Connection) -> Result<(), String> {
              INSERT INTO entry SELECT * FROM existing.entry;
              INSERT INTO entry_fts (rowid, tokens) SELECT rowid, tokens FROM existing.entry_fts;",
         )
-        .map_err(|error| format!("copy previous index: {error}"))
+        .map_err(|error| format!("copy previous index: {error}"))?;
+    let has_ws_table: bool = connection
+        .query_row(
+            "SELECT 1 FROM existing.sqlite_master WHERE type = 'table' AND name = 'workspace_registry' LIMIT 1",
+            [],
+            |_| Ok(true),
+        )
+        .optional()
+        .unwrap_or(None)
+        .unwrap_or(false);
+    if has_ws_table {
+        let _ = connection.execute_batch(
+            "INSERT OR REPLACE INTO workspace_registry (source, workspace, name, updated_at)
+             SELECT source, workspace, name, updated_at FROM existing.workspace_registry;",
+        );
+    }
+    Ok(())
 }
 
 fn summarize(connection: &Connection, path: &Path) -> Result<WriteSummary, String> {
     let sessions = count(connection, "SELECT COUNT(*) FROM session")?;
     let entries = count(connection, "SELECT COUNT(*) FROM entry")?;
-    let workspaces = count(connection, "SELECT COUNT(DISTINCT workspace) FROM session")?;
+    let workspaces = count(
+        connection,
+        "SELECT COUNT(DISTINCT workspace) FROM (
+            SELECT workspace FROM session WHERE trim(workspace) != ''
+            UNION
+            SELECT workspace FROM workspace_registry WHERE trim(workspace) != ''
+        )",
+    )?;
     let bytes = fs::metadata(path)
         .map_err(|error| format!("stat {}: {error}", path.display()))?
         .len() as i64;

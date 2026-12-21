@@ -16,10 +16,12 @@ use crate::session_log::{
     read_codex_titles, to_parsed_session,
 };
 use flock_sessiongraph::{
-    DiscoveredPayload, DiscoveredSession, ParseLimits, ParsedSession, SessionGraphConfig,
-    SessionSourceScanner, WorkRecordRequest, WorkRecordResult,
+    DiscoveredPayload, DiscoveredSession, DiscoveredWorkspace, ParseLimits, ParsedSession,
+    SessionGraphConfig, SessionSourceScanner, WorkRecordRequest, WorkRecordResult,
 };
-use std::collections::HashMap;
+use rusqlite::{Connection, OpenFlags};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
@@ -115,6 +117,21 @@ impl SessionSourceScanner for CodexSessionScanner {
 
         found.sort_by(|a, b| a.file_path.cmp(&b.file_path));
         found
+    }
+
+    fn scan_workspaces(&self, _config: &SessionGraphConfig) -> Vec<DiscoveredWorkspace> {
+        let mut out = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for root in &self.resolve_codex_roots() {
+            for ws in scan_codex_registered_workspaces(root) {
+                let norm = normalize_ws_key(&ws.workspace);
+                if seen.insert(norm) {
+                    out.push(ws);
+                }
+            }
+        }
+        out.sort_by(|a, b| a.workspace.cmp(&b.workspace));
+        out
     }
 
     fn parse(
@@ -271,4 +288,177 @@ fn mtime_millis(metadata: &fs::Metadata) -> i64 {
         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|duration| duration.as_millis() as i64)
         .unwrap_or(0)
+}
+
+fn normalize_ws_key(path: &str) -> String {
+    let t = path.trim().replace('\\', "/");
+    let t = t.trim_end_matches('/');
+    if t.is_empty() {
+        "/".to_owned()
+    } else if cfg!(windows) {
+        t.to_ascii_lowercase()
+    } else {
+        t.to_owned()
+    }
+}
+
+fn is_absolute_workspace(path: &str) -> bool {
+    let t = path.trim();
+    t.starts_with('/')
+        || (t.len() >= 3 && t.as_bytes()[1] == b':' && (t.as_bytes()[2] == b'\\' || t.as_bytes()[2] == b'/'))
+}
+
+fn merge_codex_workspace(
+    by_key: &mut HashMap<String, DiscoveredWorkspace>,
+    workspace: &str,
+    name: Option<String>,
+    updated_at: i64,
+) {
+    let trimmed = workspace.trim();
+    if !is_absolute_workspace(trimmed) {
+        return;
+    }
+    let key = normalize_ws_key(trimmed);
+    let entry = by_key.entry(key).or_insert_with(|| DiscoveredWorkspace {
+        source: CHATGPT_PEER_ID,
+        workspace: trimmed.to_owned(),
+        name: Path::new(trimmed)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned()),
+        updated_at: 0,
+    });
+    if let Some(n) = name.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+        entry.name = Some(n);
+    }
+    if updated_at > entry.updated_at {
+        entry.updated_at = updated_at;
+    }
+}
+
+fn ingest_codex_state_kv(
+    by_key: &mut HashMap<String, DiscoveredWorkspace>,
+    key: &str,
+    val: &Value,
+    fallback_mtime: i64,
+) {
+    if key == "local-projects"
+        && let Some(obj) = val.as_object()
+    {
+        for proj in obj.values() {
+            let name = proj
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let updated_at = proj
+                .get("updatedAt")
+                .and_then(Value::as_i64)
+                .unwrap_or(fallback_mtime);
+            if let Some(roots) = proj.get("rootPaths").and_then(Value::as_array) {
+                for rp in roots.iter().filter_map(Value::as_str) {
+                    merge_codex_workspace(by_key, rp, name.clone(), updated_at);
+                }
+            }
+        }
+    } else if key.starts_with("electron-owner-value:electron-saved-workspace-roots:")
+        || key.starts_with("electron-owner-value:active-workspace-roots:")
+    {
+        if let Some(arr) = val.as_array() {
+            for rp in arr.iter().filter_map(Value::as_str) {
+                merge_codex_workspace(by_key, rp, None, fallback_mtime);
+            }
+        }
+    }
+}
+
+/// Strictly read-only scan of Codex workspace registries in `.codex-global-state.sqlite` and
+/// `.codex-global-state.json`. Never touches `auth.json` or `config.toml`.
+pub fn scan_codex_registered_workspaces(codex_home: &Path) -> Vec<DiscoveredWorkspace> {
+    let mut by_key: HashMap<String, DiscoveredWorkspace> = HashMap::new();
+
+    let db_path = codex_home.join(".codex-global-state.sqlite");
+    if db_path.is_file() {
+        let fallback_mtime = fs::metadata(&db_path).map(|m| mtime_millis(&m)).unwrap_or(0);
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        if let Ok(conn) = Connection::open_with_flags(&db_path, flags) {
+            let _ = conn.busy_timeout(std::time::Duration::from_millis(250));
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT key, value FROM settings
+                  WHERE scope = 'global'
+                    AND (key = 'local-projects'
+                         OR key LIKE 'electron-owner-value:electron-saved-workspace-roots:%'
+                         OR key LIKE 'electron-owner-value:active-workspace-roots:%')",
+            ) && let Ok(rows) = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            }) {
+                for row in rows.flatten() {
+                    if let Ok(val) = serde_json::from_str::<Value>(&row.1) {
+                        ingest_codex_state_kv(&mut by_key, &row.0, &val, fallback_mtime);
+                    }
+                }
+            }
+        }
+    }
+
+    let json_path = codex_home.join(".codex-global-state.json");
+    if json_path.is_file() {
+        let fallback_mtime = fs::metadata(&json_path).map(|m| mtime_millis(&m)).unwrap_or(0);
+        if let Ok(raw) = fs::read_to_string(&json_path)
+            && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw)
+        {
+            for (k, v) in &map {
+                ingest_codex_state_kv(&mut by_key, k, v, fallback_mtime);
+            }
+        }
+    }
+
+    let mut out: Vec<DiscoveredWorkspace> = by_key.into_values().collect();
+    out.sort_by(|a, b| a.workspace.cmp(&b.workspace));
+    out
+}
+
+#[cfg(test)]
+mod workspace_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn scans_codex_workspaces_from_sqlite_and_json_only() {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join(".codex-global-state.sqlite");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute(
+            "CREATE TABLE settings (scope TEXT, key TEXT, value TEXT)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO settings VALUES ('global', 'local-projects', ?1)",
+            [serde_json::json!({
+                "p1": {"name": "alpha", "rootPaths": ["/Users/dev/alpha"], "updatedAt": 12345}
+            })
+            .to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO settings VALUES ('global', 'electron-owner-value:active-workspace-roots:signed-out', ?1)",
+            [serde_json::json!(["/Users/dev/beta"]).to_string()],
+        )
+        .unwrap();
+        drop(conn);
+
+        fs::write(
+            dir.path().join(".codex-global-state.json"),
+            serde_json::json!({
+                "electron-owner-value:electron-saved-workspace-roots:signed-out": ["/Users/dev/gamma", "relative/skip"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let found = scan_codex_registered_workspaces(dir.path());
+        let paths: Vec<&str> = found.iter().map(|w| w.workspace.as_str()).collect();
+        assert_eq!(paths, vec!["/Users/dev/alpha", "/Users/dev/beta", "/Users/dev/gamma"]);
+        assert_eq!(found[0].name.as_deref(), Some("alpha"));
+        assert_eq!(found[0].updated_at, 12345);
+    }
 }

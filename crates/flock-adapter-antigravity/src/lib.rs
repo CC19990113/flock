@@ -46,9 +46,10 @@ pub use runtime::{
 };
 pub use sessiongraph::AntigravitySessionScanner;
 pub use summaries_db::{
-    AntigravitySessionOrigin, ConversationSummary, decode_file_uri, detect_session_origin,
-    map_summary_run_state, parse_workspace_uris, read_all_summaries, read_summaries_from_db,
-    read_summaries_from_paths, resolve_project_id_for_cwd,
+    AntigravitySessionOrigin, ConversationSummary, RegisteredAntigravityWorkspace, decode_file_uri,
+    detect_session_origin, map_summary_run_state, parse_workspace_uris, read_all_summaries,
+    read_registered_workspaces, read_summaries_from_db, read_summaries_from_paths,
+    resolve_project_id_for_cwd,
 };
 pub use transcript::{
     ParsedTranscript, TranscriptEvent, TranscriptEventKind, TranscriptToolCall, TranscriptTurn,
