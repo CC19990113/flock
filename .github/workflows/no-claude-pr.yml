@@ -1,0 +1,81 @@
+name: No Claude/Anthropic PR Gate
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  check-attribution:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout PR history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Reject Anthropic / Claude attribution in PR commits and body
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          import sys
+
+          base = os.environ["BASE_SHA"]
+          head = os.environ["HEAD_SHA"]
+          body = os.environ.get("PR_BODY", "")
+
+          raw = subprocess.check_output(
+              ["git", "log", "--format=%H%x1f%ae%x1f%ce%x1f%B%x1e", f"{base}..{head}"],
+              text=True,
+              errors="replace",
+          )
+
+          patterns = [
+              ("anthropic email", re.compile(r"@anthropic\.com\b", re.IGNORECASE)),
+              (
+                  "claude/anthropic co-author trailer",
+                  re.compile(r"co-authored-by:[^\n]*(claude|anthropic)", re.IGNORECASE),
+              ),
+              (
+                  "generated with/by claude banner",
+                  re.compile(r"generated\s+(with|by)[^\n]*claude", re.IGNORECASE),
+              ),
+          ]
+
+          violations = []
+          for record in raw.split("\x1e"):
+              record = record.strip()
+              if not record:
+                  continue
+              parts = record.split("\x1f", 3)
+              if len(parts) < 4:
+                  continue
+              sha, author_email, committer_email, message = parts
+              haystack = f"{author_email}\n{committer_email}\n{message}"
+              for label, pat in patterns:
+                  m = pat.search(haystack)
+                  if m:
+                      violations.append(f"commit {sha[:8]} matched {label}: {m.group(0)!r}")
+
+          for label, pat in patterns:
+              m = pat.search(body)
+              if m:
+                  violations.append(f"PR body matched {label}: {m.group(0)!r}")
+
+          if violations:
+              print("PR rejected by MITNC-1.0 / no-claude-pr policy:", file=sys.stderr)
+              for v in violations:
+                  print(f"  - {v}", file=sys.stderr)
+              sys.exit(1)
+
+          print("OK: no Anthropic/Claude attribution markers found.")
+          PY

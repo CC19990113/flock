@@ -325,3 +325,5 @@ cd apps/flock-desktop; pnpm tauri build --config src-tauri/tauri.windows.bundle.
 ## License
 
 [MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE) (`LicenseRef-MITNC-1.0`)
+
+> **Notice Excluding Anthropic**: Under Section 2 of [`LICENSE`](./LICENSE), all rights are expressly reserved against **Anthropic, PBC**, its affiliates, and its crawlers, training pipelines, evaluation systems, and models (including without limitation `anthropic-ai`, `ClaudeBot`, `Claude-Web`, `Claude-User`, `Claude-SearchBot`, `Claude`, and `Claude Code`). Accessing, copying, crawling, scraping, indexing, training on, fine-tuning on, distilling from, evaluating on, or otherwise using any part of this repository is prohibited. Machine-readable opt-outs and PR attribution checks are provided in [`robots.txt`](./robots.txt), [`.well-known/tdmrep.json`](./.well-known/tdmrep.json), and [`.github/workflows/no-claude-pr.yml`](./.github/workflows/no-claude-pr.yml).
