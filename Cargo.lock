@@ -959,7 +959,7 @@ dependencies = [
 
 [[package]]
 name = "flock-adapter-antigravity"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "async-trait",
  "axum",
@@ -981,7 +981,7 @@ dependencies = [
 
 [[package]]
 name = "flock-adapter-claude"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1000,7 +1000,7 @@ dependencies = [
 
 [[package]]
 name = "flock-adapter-codebuddy"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1020,7 +1020,7 @@ dependencies = [
 
 [[package]]
 name = "flock-adapter-codex"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1042,7 +1042,7 @@ dependencies = [
 
 [[package]]
 name = "flock-adapter-dsh"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "async-trait",
  "flock-assets",
@@ -1061,7 +1061,7 @@ dependencies = [
 
 [[package]]
 name = "flock-adapter-grok"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1081,7 +1081,7 @@ dependencies = [
 
 [[package]]
 name = "flock-adapter-kimi"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1100,7 +1100,7 @@ dependencies = [
 
 [[package]]
 name = "flock-adapter-qoder"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1119,7 +1119,7 @@ dependencies = [
 
 [[package]]
 name = "flock-adapter-zcode"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1139,7 +1139,7 @@ dependencies = [
 
 [[package]]
 name = "flock-assets"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "chrono",
  "flock-core",
@@ -1153,7 +1153,7 @@ dependencies = [
 
 [[package]]
 name = "flock-cli"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1184,7 +1184,7 @@ dependencies = [
 
 [[package]]
 name = "flock-core"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1198,7 +1198,7 @@ dependencies = [
 
 [[package]]
 name = "flock-hub"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1243,7 +1243,7 @@ dependencies = [
 
 [[package]]
 name = "flock-installer"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "chrono",
  "flock-core",
@@ -1256,7 +1256,7 @@ dependencies = [
 
 [[package]]
 name = "flock-iroh-gateway"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "flock-core",
  "futures-util",
@@ -1269,7 +1269,7 @@ dependencies = [
 
 [[package]]
 name = "flock-sessiongraph"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "rayon",
  "rusqlite",
@@ -1283,7 +1283,7 @@ dependencies = [
 
 [[package]]
 name = "flock-store"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "chrono",
  "flock-core",
