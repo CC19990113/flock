@@ -130,10 +130,10 @@ flowchart LR
 Run Flock headlessly without installing the desktop app — includes all 9 adapters, MCP gateway, SessionGraph, Goal DAG, and an embedded **loopback-only Web Console** (`flock web`):
 
 ```bash
-# Via npm (exposes both `flock` and `agent-flock` commands; Node >= 18)
-npm install -g agent-flock
+# Via npm (exposes both `flock` and `flock-hub` commands; Node >= 18)
+npm install -g flock-hub
 # or try without global install
-npx agent-flock --help
+npx flock-hub --help
 
 # Or via one-line installer (SHA-256 verified)
 curl -fsSL https://raw.githubusercontent.com/CC19990113/flock/master/scripts/install.sh | sh

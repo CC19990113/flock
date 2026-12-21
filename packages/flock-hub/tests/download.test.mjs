@@ -42,7 +42,7 @@ test("parseSha256ForAsset parses standard and binary-mode checksum lines", () =>
 });
 
 test("downloadBinary verifies SHA-256, extracts binary, and rejects tampering", async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-flock-test-"));
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "flock-hub-test-"));
   const fakeScript = path.join(tmpDir, "flock");
   fs.writeFileSync(fakeScript, "#!/bin/sh\necho flock-mock-$1\nexit 0\n");
   fs.chmodSync(fakeScript, 0o755);
