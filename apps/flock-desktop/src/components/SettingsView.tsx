@@ -8,10 +8,12 @@ import {
   Download,
   ExternalLink,
   Globe,
+  Moon,
   Palette,
   RefreshCw,
   RotateCcw,
   ShieldCheck,
+  Sun,
   Type,
 } from "lucide-react";
 import { isTauriEnv } from "../api";
@@ -187,6 +189,12 @@ interface SettingsViewProps {
   onInstallUpdate?: () => void;
   onOpenReleaseUrl?: (url: string) => void;
   onReplayOnboarding?: () => void;
+  sleeping?: boolean;
+  idleSleepMinutes?: number;
+  sleepBusy?: boolean;
+  onChangeIdleSleepMinutes?: (minutes: number) => void;
+  onSleepDaemon?: () => void;
+  onWakeDaemon?: () => void;
 }
 
 function formatUpdateBytes(bytes?: number | null): string {
@@ -205,6 +213,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onInstallUpdate,
   onOpenReleaseUrl,
   onReplayOnboarding,
+  sleeping = false,
+  idleSleepMinutes = 30,
+  sleepBusy = false,
+  onChangeIdleSleepMinutes,
+  onSleepDaemon,
+  onWakeDaemon,
 }) => {
   const {
     preferences,
@@ -658,6 +672,85 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </button>
               );
             })}
+          </div>
+        </section>
+
+        {/* Power & Hibernation */}
+        <section className="card settings-section">
+          <div className="settings-section-head">
+            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+              <div className="settings-icon-pill">
+                <Moon size={16} />
+              </div>
+              <div>
+                <div className="card-title">{t.settings.powerTitle}</div>
+                <div className="card-subtitle">{t.settings.powerDesc}</div>
+              </div>
+            </div>
+            <span className={`badge ${sleeping ? "badge-amber" : "badge-green"}`}>
+              {sleeping ? t.settings.powerStatusSleeping : t.settings.powerStatusAwake}
+            </span>
+          </div>
+
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              flexWrap: "wrap",
+              gap: 12,
+            }}
+          >
+            <div className="segmented" role="group" aria-label={t.settings.powerTitle}>
+              {(
+                [
+                  { minutes: 0, label: t.settings.powerOff },
+                  { minutes: 30, label: t.settings.power30m },
+                  { minutes: 60, label: t.settings.power60m },
+                ] as const
+              ).map((opt) => {
+                const active = idleSleepMinutes === opt.minutes;
+                return (
+                  <button
+                    key={opt.minutes}
+                    type="button"
+                    className={`segmented-btn ${active ? "active" : ""}`}
+                    disabled={sleepBusy || !onChangeIdleSleepMinutes}
+                    onClick={() => onChangeIdleSleepMinutes?.(opt.minutes)}
+                    aria-pressed={active}
+                  >
+                    {active && <Check size={13} />}
+                    <span>{opt.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {sleeping ? (
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                disabled={sleepBusy || !onWakeDaemon}
+                onClick={() => onWakeDaemon?.()}
+              >
+                <Sun size={13} />
+                {t.settings.powerWakeNow}
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={sleepBusy || !onSleepDaemon}
+                onClick={() => onSleepDaemon?.()}
+              >
+                <Moon size={13} />
+                {t.settings.powerSleepNow}
+              </button>
+            )}
+          </div>
+
+          <div style={{ fontSize: "var(--text-sm)", color: "var(--text-muted)", marginTop: 10 }}>
+            {t.settings.powerHint}
           </div>
         </section>
 

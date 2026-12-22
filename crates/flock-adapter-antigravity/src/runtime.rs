@@ -656,6 +656,15 @@ pub struct AntigravityRuntimeAdapter {
     probe_system_agy: bool,
     cli_timeout: Duration,
     last_daemon_probe_ms: AtomicI64,
+    /// Cache for `conversation_summaries.db` keyed on `(db, wal)` `(mtime_ms, size)` stamps.
+    summaries_cache: Arc<
+        std::sync::Mutex<
+            Option<(
+                Vec<(PathBuf, i64, i64)>,
+                HashMap<String, crate::summaries_db::ConversationSummary>,
+            )>,
+        >,
+    >,
 }
 
 impl AntigravityRuntimeAdapter {
@@ -686,6 +695,7 @@ impl AntigravityRuntimeAdapter {
             probe_system_agy: true,
             cli_timeout: flock_core::resolve_cli_idle_timeout(DEFAULT_AGY_CLI_TIMEOUT),
             last_daemon_probe_ms: AtomicI64::new(0),
+            summaries_cache: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -1455,8 +1465,40 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
             }
         }
 
-        // 3. Read-only `conversation_summaries.db` across all 3 `<app_data_dir>` roots
-        let summaries = read_all_summaries(&self.layout);
+        // 3. Read-only `conversation_summaries.db` across all 3 `<app_data_dir>` roots (stamp-cached off-runtime)
+        let layout_clone = self.layout.clone();
+        let summaries_cache = Arc::clone(&self.summaries_cache);
+        let summaries = tokio::task::spawn_blocking(move || {
+            let db_paths = layout_clone.summaries_db_paths();
+            let mut stamps = Vec::with_capacity(db_paths.len() * 2);
+            for p in &db_paths {
+                let wal = PathBuf::from(format!("{}-wal", p.display()));
+                for target in [p, &wal] {
+                    let meta = std::fs::metadata(target).ok();
+                    let mtime = meta
+                        .as_ref()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(-1);
+                    let size = meta.map(|m| m.len() as i64).unwrap_or(-1);
+                    stamps.push((target.clone(), mtime, size));
+                }
+            }
+            if let Ok(guard) = summaries_cache.lock()
+                && let Some((cached_stamps, cached_map)) = guard.as_ref()
+                && *cached_stamps == stamps
+            {
+                return cached_map.clone();
+            }
+            let fresh = read_all_summaries(&layout_clone);
+            if let Ok(mut guard) = summaries_cache.lock() {
+                *guard = Some((stamps, fresh.clone()));
+            }
+            fresh
+        })
+        .await
+        .unwrap_or_default();
         for summary in summaries.values() {
             if summary.killed {
                 continue;

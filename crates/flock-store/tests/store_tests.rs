@@ -985,3 +985,32 @@ fn cloud_pull_opt_in_claim_lease_reclaim_boot_recovery_and_idempotent_ack() {
     assert_eq!(ack2.already_delivered_ids, vec!["del-c1".to_string()]);
     assert_eq!(store.get_delivery("del-c1").unwrap().unwrap().delivered_at, Some(22_000));
 }
+
+#[test]
+fn idle_sleep_config_defaults_and_persists_and_empty_lease_short_circuits() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = FlockStore::open(dir.path()).unwrap();
+
+    // Default is 30 minutes
+    assert_eq!(
+        store.get_idle_sleep_minutes().unwrap(),
+        flock_core::DEFAULT_IDLE_SLEEP_MINUTES
+    );
+    assert_eq!(flock_core::DEFAULT_IDLE_SLEEP_MINUTES, 30);
+
+    // Explicit 0 disables auto-sleep and persists across reads
+    store.set_idle_sleep_minutes(0).unwrap();
+    assert_eq!(store.get_idle_sleep_minutes().unwrap(), 0);
+
+    // Update to 60 minutes
+    store.set_idle_sleep_minutes(60).unwrap();
+    assert_eq!(store.get_idle_sleep_minutes().unwrap(), 60);
+
+    // Empty deliveries table short-circuits lease reclaim cleanly
+    assert!(store.reclaim_expired_cloud_leases(123_456).unwrap().is_empty());
+    assert_eq!(store.earliest_active_cloud_lease_until().unwrap(), None);
+    assert!(!store.has_active_goals_or_tasks().unwrap());
+
+    // WAL truncate checkpoint succeeds
+    store.checkpoint_wal_truncate().unwrap();
+}

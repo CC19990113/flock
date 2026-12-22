@@ -303,17 +303,36 @@ async fn handle_adapter_socket(socket: WebSocket, peer_id: String, state: Arc<Hu
 
     loop {
         let watchdog_deadline = last_inbound + pong_timeout;
+        let ping_select = async {
+            if state.is_sleeping() {
+                state.sleep_wake_notify.notified().await;
+            } else {
+                tokio::time::sleep_until(next_ping).await;
+            }
+        };
+        let watchdog_select = async {
+            if state.is_sleeping() {
+                std::future::pending::<()>().await;
+            } else {
+                tokio::time::sleep_until(watchdog_deadline).await;
+            }
+        };
         tokio::select! {
             _ = close_notify.notified() => {
                 let _ = ws_tx.send(Message::Close(None)).await;
                 break;
             }
-            _ = tokio::time::sleep_until(watchdog_deadline) => {
+            _ = watchdog_select => {
                 tracing::warn!(peer = %peer_id, "adapter WS keepalive timeout; closing dead socket");
                 let _ = ws_tx.send(Message::Close(None)).await;
                 break;
             }
-            _ = tokio::time::sleep_until(next_ping) => {
+            _ = ping_select => {
+                if state.is_sleeping() {
+                    last_inbound = tokio::time::Instant::now();
+                    next_ping = tokio::time::Instant::now() + ping_every;
+                    continue;
+                }
                 next_ping = tokio::time::Instant::now() + ping_every;
                 let ping_msg = WsAdapterMessage::Ping { ts: now_unix_secs() };
                 if let Ok(text) = serde_json::to_string(&ping_msg) {
@@ -409,6 +428,12 @@ async fn process_adapter_message(
         return Ok(());
     }
     let mut msg: WsAdapterMessage = serde_json::from_str(raw)?;
+    if !matches!(
+        msg,
+        WsAdapterMessage::Ping { .. } | WsAdapterMessage::Pong { .. }
+    ) {
+        state.touch_activity().await;
+    }
     let runtime_adapter = state
         .store
         .get_peer(peer_id)
@@ -633,6 +658,7 @@ pub async fn ws_ui_handler(
 
 async fn handle_ui_socket(socket: WebSocket, state: Arc<HubState>) {
     let mut rx = state.ui_tx.subscribe();
+    state.ui_sub_notify.notify_one();
     let (mut ws_tx, mut ws_rx) = socket.split();
 
     // Send initial snapshot
@@ -676,7 +702,13 @@ async fn handle_ui_socket(socket: WebSocket, state: Arc<HubState>) {
 }
 
 async fn build_ui_snapshot(state: &Arc<HubState>) -> Result<UiSnapshotPayload> {
-    let peers = state.build_peer_summaries().await?;
+    let sleeping = state.is_sleeping();
+    let idle_sleep_minutes = state.idle_sleep_minutes();
+    let peers = if sleeping {
+        state.build_peer_summaries_passive()?
+    } else {
+        state.build_peer_summaries().await?
+    };
     let mut sessions = Vec::new();
     for peer in &peers {
         let mut peer_sessions = state.store.list_sessions_filtered(
@@ -696,5 +728,7 @@ async fn build_ui_snapshot(state: &Arc<HubState>) -> Result<UiSnapshotPayload> {
         rooms: state.store.list_rooms()?,
         deliveries: state.store.list_deliveries(None, 200)?,
         goals: state.store.list_goal_details(None)?,
+        sleeping,
+        idle_sleep_minutes,
     })
 }

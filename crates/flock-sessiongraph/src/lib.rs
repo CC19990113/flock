@@ -291,6 +291,11 @@ impl SessionGraphEngine {
         &self.config
     }
 
+    /// Path to the SessionGraph SQLite index database file.
+    pub fn index_path(&self) -> &Path {
+        &self.config.index_path
+    }
+
     /// Read-only access to the registered source scanners.
     pub fn scanners(&self) -> &[Box<dyn SessionSourceScanner>] {
         &self.scanners

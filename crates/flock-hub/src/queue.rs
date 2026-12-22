@@ -1086,6 +1086,10 @@ pub fn spawn_queue_worker(state: Arc<HubState>) {
         }
 
         loop {
+            if state.is_sleeping() {
+                state.sleep_wake_notify.notified().await;
+                continue;
+            }
             let next_deadline = match run_queue_tick(&state).await {
                 Ok(deadline) => deadline,
                 Err(e) => {
@@ -1094,14 +1098,31 @@ pub fn spawn_queue_worker(state: Arc<HubState>) {
                 }
             };
 
-            let poll_interval = Duration::from_millis(500);
-            let sleep_target = match next_deadline {
-                Some(dl) => dl.min(Instant::now() + poll_interval),
-                None => Instant::now() + poll_interval,
+            let lease_deadline = state
+                .store
+                .earliest_active_cloud_lease_until()
+                .ok()
+                .flatten()
+                .map(|lease_ms| {
+                    let wait_ms = lease_ms.saturating_sub(now_unix_ms()).max(50) as u64;
+                    Instant::now() + Duration::from_millis(wait_ms)
+                });
+
+            let combined_deadline = match (next_deadline, lease_deadline) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+
+            let sleep_target = match combined_deadline {
+                Some(dl) => dl.min(Instant::now() + Duration::from_secs(10)),
+                None => Instant::now() + Duration::from_secs(60),
             };
 
             tokio::select! {
                 _ = state.queue_notify.notified() => {}
+                _ = state.sleep_wake_notify.notified() => {}
                 _ = sleep_until(sleep_target) => {}
             }
         }

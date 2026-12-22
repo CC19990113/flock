@@ -415,6 +415,17 @@ export interface Messages {
     languageActiveHint: string;
     languageResolvedZh: string;
     languageResolvedEn: string;
+    powerTitle: string;
+    powerDesc: string;
+    powerOff: string;
+    power30m: string;
+    power60m: string;
+    powerStatusAwake: string;
+    powerStatusSleeping: string;
+    powerSleepNow: string;
+    powerWakeNow: string;
+    powerBannerText: string;
+    powerHint: string;
     zeroInterferenceTitle: string;
     zeroInterferenceDesc: string;
     resetDefaults: string;
@@ -1654,6 +1665,18 @@ const EN_MESSAGES: Messages = {
     languageActiveHint: "Active language:",
     languageResolvedZh: "简体中文 (zh-CN)",
     languageResolvedEn: "English (en)",
+    powerTitle: "Power & Hibernation",
+    powerDesc:
+      "Automatically put flockd into deep sleep after inactivity, stopping the Iroh P2P sidecar and idle downstream MCP servers. Any local MCP, CLI, or UI call wakes it instantly.",
+    powerOff: "Off",
+    power30m: "30 min",
+    power60m: "1 hour",
+    powerStatusAwake: "Active",
+    powerStatusSleeping: "Sleeping (on-demand wake)",
+    powerSleepNow: "Sleep Now",
+    powerWakeNow: "Wake Now",
+    powerBannerText: "Flock is in deep sleep to save battery — any MCP/CLI call or click wakes it instantly.",
+    powerHint: "Recommended: 30m/1h on MacBook batteries; Off on always-on Mac mini / server hosts needing 24/7 inbound P2P.",
     zeroInterferenceTitle: "Local Desktop Preferences Only",
     zeroInterferenceDesc:
       "Stored locally for Flock Desktop UI — never reads or modifies any harness model, provider, or config.",
@@ -3056,6 +3079,18 @@ const ZH_MESSAGES: Messages = {
     languageActiveHint: "当前使用：",
     languageResolvedZh: "简体中文 (zh-CN)",
     languageResolvedEn: "English (en)",
+    powerTitle: "电源与休眠",
+    powerDesc:
+      "长时间无人调用时自动进入深度休眠：关闭 Iroh 穿透侧车与空闲下游 MCP 子进程、挂起全部后台轮询。任意本机 MCP / CLI / UI 调用到来即毫秒级自动唤醒。",
+    powerOff: "关闭",
+    power30m: "30 分钟",
+    power60m: "1 小时",
+    powerStatusAwake: "运行中",
+    powerStatusSleeping: "休眠中（按需唤醒）",
+    powerSleepNow: "立即休眠",
+    powerWakeNow: "立即唤醒",
+    powerBannerText: "Flock 已进入深度休眠以省电 — 任意 MCP/CLI 调用或点击即可秒醒。",
+    powerHint: "建议：MacBook 笔记本选 30 分钟 / 1 小时；需 24 小时被远端 P2P 唤醒的 Mac mini / 常驻主机建议关闭。",
     zeroInterferenceTitle: "仅限本机桌面控制台偏好",
     zeroInterferenceDesc:
       "所有设置仅保存在 Flock Desktop 本地存储，绝不读取或修改任何目标端模型、Provider 或配置。",

@@ -176,6 +176,10 @@ pub struct CodexRuntimeAdapter {
     active_sessions: Arc<StdMutex<HashSet<(String, String)>>>,
     /// `(room_id, peer_id) -> latest outbound message timestamp_ms` recorded via `on_outbound_message`.
     sent_via_flock_send: StdMutex<HashMap<(String, String), i64>>,
+    /// Incremental parse cache keyed by rollout file path: `(mtime_ms, size_bytes, session_ref)`.
+    session_file_cache: Arc<StdMutex<HashMap<PathBuf, (i64, i64, SessionRef)>>>,
+    /// Cached `session_index.jsonl` titles keyed by `(mtime_ms, size_bytes)`.
+    titles_cache: Arc<StdMutex<Option<(i64, i64, HashMap<String, String>)>>>,
 }
 
 impl CodexRuntimeAdapter {
@@ -196,6 +200,8 @@ impl CodexRuntimeAdapter {
             elicitation_factory: None,
             active_sessions: Arc::new(StdMutex::new(HashSet::new())),
             sent_via_flock_send: StdMutex::new(HashMap::new()),
+            session_file_cache: Arc::new(StdMutex::new(HashMap::new())),
+            titles_cache: Arc::new(StdMutex::new(None)),
         }
     }
 
@@ -327,14 +333,69 @@ impl CodexRuntimeAdapter {
         false
     }
 
-    fn scan_local_sessions(&self, peer_id: &str) -> Vec<SessionRef> {
-        let discovered = scan_codex_sessions(&self.layout.codex_home);
+    fn scan_local_sessions_cached(
+        layout: &CodexLayout,
+        peer_id: &str,
+        file_cache: &StdMutex<HashMap<PathBuf, (i64, i64, SessionRef)>>,
+        titles_cache: &StdMutex<Option<(i64, i64, HashMap<String, String>)>>,
+    ) -> Vec<SessionRef> {
+        let discovered = scan_codex_sessions(&layout.codex_home);
         if discovered.is_empty() {
+            if let Ok(mut guard) = file_cache.lock() {
+                guard.clear();
+            }
             return Vec::new();
         }
-        let titles = read_codex_titles(&self.layout.codex_home);
+
+        let index_path = layout.codex_home.join("session_index.jsonl");
+        let index_stamp = std::fs::metadata(&index_path).ok().map(|m| {
+            let mtime = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            (mtime, m.len() as i64)
+        });
+        let titles = {
+            let cached = titles_cache.lock().ok().and_then(|guard| {
+                let (mtime, size, map) = guard.as_ref()?;
+                let (cur_mtime, cur_size) = index_stamp?;
+                (*mtime == cur_mtime && *size == cur_size).then(|| map.clone())
+            });
+            if let Some(map) = cached {
+                map
+            } else {
+                let fresh = read_codex_titles(&layout.codex_home);
+                if let Some((mtime, size)) = index_stamp
+                    && let Ok(mut guard) = titles_cache.lock()
+                {
+                    *guard = Some((mtime, size, fresh.clone()));
+                }
+                fresh
+            }
+        };
+
+        let mut cache_guard = file_cache.lock().ok();
+        let mut live_paths = HashSet::with_capacity(discovered.len());
         let mut out = Vec::with_capacity(discovered.len());
+
         for d in discovered {
+            live_paths.insert(d.file_path.clone());
+            if let Some(guard) = cache_guard.as_ref()
+                && let Some((c_mtime, c_size, c_ref)) = guard.get(&d.file_path)
+                && *c_mtime == d.mtime
+                && *c_size == d.size
+            {
+                let mut cloned = c_ref.clone();
+                cloned.peer_id = peer_id.to_string();
+                if let Some(t) = titles.get(&cloned.session_id) {
+                    cloned.title = Some(t.clone());
+                }
+                out.push(cloned);
+                continue;
+            }
+
             let Ok(parsed) = parse_codex_log_file(&d.file_path) else {
                 continue;
             };
@@ -346,15 +407,10 @@ impl CodexRuntimeAdapter {
                 .map(str::to_owned)
                 .unwrap_or_else(|| codex_fallback_id(&d.file_path));
 
-            let title = titles
-                .get(&sid)
-                .cloned()
-                .or_else(|| {
-                    parsed
-                        .first_user_text
-                        .as_deref()
-                        .and_then(crate::session_log::fallback_title_from_text)
-                });
+            let base_title = parsed
+                .first_user_text
+                .as_deref()
+                .and_then(crate::session_log::fallback_title_from_text);
             let workspace_path = (!parsed.cwd.trim().is_empty()).then_some(parsed.cwd);
             let updated_ms = parsed.last_at.max(d.mtime);
             let updated_at = if updated_ms > 100_000_000_000 {
@@ -367,15 +423,27 @@ impl CodexRuntimeAdapter {
                 .or(parsed.first_user_text)
                 .map(|s| s.chars().take(160).collect());
 
-            out.push(SessionRef {
+            let cached_ref = SessionRef {
                 peer_id: peer_id.to_string(),
-                session_id: sid,
-                title,
+                session_id: sid.clone(),
+                title: base_title,
                 workspace_path,
                 run_state: RunState::Idle,
                 updated_at,
                 summary,
-            });
+            };
+            if let Some(guard) = cache_guard.as_mut() {
+                guard.insert(d.file_path, (d.mtime, d.size, cached_ref.clone()));
+            }
+            let mut emitted = cached_ref;
+            if let Some(t) = titles.get(&sid) {
+                emitted.title = Some(t.clone());
+            }
+            out.push(emitted);
+        }
+
+        if let Some(guard) = cache_guard.as_mut() {
+            guard.retain(|path, _| live_paths.contains(path));
         }
         out
     }
@@ -548,8 +616,17 @@ impl HarnessRuntimeAdapter for CodexRuntimeAdapter {
             }
         }
 
-        // 2. Merge local Codex rollout logs + session_index.jsonl metadata
-        for local in self.scan_local_sessions(&peer.id) {
+        // 2. Merge local Codex rollout logs + session_index.jsonl metadata (incrementally cached off-runtime)
+        let layout = self.layout.clone();
+        let peer_id_owned = peer.id.clone();
+        let file_cache = Arc::clone(&self.session_file_cache);
+        let titles_cache = Arc::clone(&self.titles_cache);
+        let locals = tokio::task::spawn_blocking(move || {
+            Self::scan_local_sessions_cached(&layout, &peer_id_owned, &file_cache, &titles_cache)
+        })
+        .await
+        .unwrap_or_default();
+        for local in locals {
             merge_session_entry(&mut by_id, local);
         }
 

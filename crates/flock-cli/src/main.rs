@@ -267,6 +267,20 @@ enum Commands {
     Pause,
     /// Deactivate global Kill Switch (resumes deliveries)
     Resume,
+    /// Put flockd into deep sleep (stops sidecars and parks workers until any call arrives)
+    Sleep {
+        /// Force sleep even if active goals, deliveries, or wait calls exist
+        #[arg(long)]
+        force: bool,
+    },
+    /// Wake flockd from deep sleep
+    Wake,
+    /// View or update idle auto-sleep timeout in minutes (0 = disabled, default 30)
+    SleepConfig {
+        /// Minutes of inactivity before auto-sleeping (0 disables auto-sleep)
+        #[arg(long)]
+        minutes: Option<u32>,
+    },
     /// Antigravity adapter helpers
     Agy {
         #[command(subcommand)]
@@ -1250,6 +1264,9 @@ fn command_label(cmd: &Commands) -> String {
         Commands::Send(_) => "send".to_string(),
         Commands::Pause => "pause".to_string(),
         Commands::Resume => "resume".to_string(),
+        Commands::Sleep { .. } => "sleep".to_string(),
+        Commands::Wake => "wake".to_string(),
+        Commands::SleepConfig { .. } => "sleep-config".to_string(),
         Commands::Agy { action } => match action {
             AgyAction::RegisterEnv { .. } => "agy register-env".to_string(),
             AgyAction::Hook { event } => format!(
@@ -1512,11 +1529,15 @@ async fn execute_command(
         Commands::Web { no_open, no_start } => run_web(no_open, no_start, client, base_url, json_out).await,
         Commands::SelfUpdate { check } => run_self_update(check, json_out).await,
         Commands::Status => {
-            let v: Value = get_json(client, &format!("{base_url}/api/v1/status")).await?;
+            let v: Value = get_json(client, &format!("{base_url}/api/v1/status?passive=1")).await?;
             print_output(&v, json_out, |val| {
+                let sleeping = val["sleeping"].as_bool().unwrap_or(false);
+                let idle_mins = val["idle_sleep_minutes"].as_u64().unwrap_or(30);
                 println!(
-                    "paused: {} | uptime: {}s | peers_online: {} | queued_deliveries: {}",
+                    "paused: {} | sleeping: {} (auto: {}m) | uptime: {}s | peers_online: {} | queued_deliveries: {}",
                     val["paused"],
+                    sleeping,
+                    idle_mins,
                     val["uptime_secs"],
                     val["peers_online"],
                     val["queued_deliveries"]
@@ -1898,6 +1919,54 @@ async fn execute_command(
                 post_json(client, &format!("{base_url}/api/v1/control/resume"), &json!({}))
                     .await?;
             print_output(&v, json_out, |_| println!("Flock global pause RESUMED"));
+            Ok(())
+        }
+        Commands::Sleep { force } => {
+            let v: Value = post_json(
+                client,
+                &format!("{base_url}/api/v1/control/sleep"),
+                &json!({ "force": force }),
+            )
+            .await?;
+            print_output(&v, json_out, |val| {
+                println!(
+                    "Flock deep sleep ACTIVE (sleeping={}, idle_sleep_minutes={})",
+                    val["sleeping"], val["idle_sleep_minutes"]
+                );
+            });
+            Ok(())
+        }
+        Commands::Wake => {
+            let v: Value =
+                post_json(client, &format!("{base_url}/api/v1/control/wake"), &json!({})).await?;
+            print_output(&v, json_out, |val| {
+                println!(
+                    "Flock AWAKE (sleeping={}, idle_sleep_minutes={})",
+                    val["sleeping"], val["idle_sleep_minutes"]
+                );
+            });
+            Ok(())
+        }
+        Commands::SleepConfig { minutes } => {
+            let v: Value = match minutes {
+                Some(m) => {
+                    put_json(
+                        client,
+                        &format!("{base_url}/api/v1/control/sleep-config"),
+                        &json!({ "idle_sleep_minutes": m }),
+                    )
+                    .await?
+                }
+                None => get_json(client, &format!("{base_url}/api/v1/control/sleep")).await?,
+            };
+            print_output(&v, json_out, |val| {
+                println!(
+                    "sleeping: {} | idle_sleep_minutes: {} | active_blockers: {}",
+                    val["sleeping"],
+                    val["idle_sleep_minutes"],
+                    val["active_blockers"]
+                );
+            });
             Ok(())
         }
         Commands::Agy { action } => match action {
@@ -3254,7 +3323,6 @@ async fn run_daemon(addr_override: Option<String>) -> Result<()> {
     let store = FlockStore::open(&home).context("failed to open flock SQLite store")?;
     let state = flock_hub::HubState::for_daemon(store, Some(token), Some(admin_token));
     state.spawn_background_index();
-    state.mcp_hub.spawn_idle_reaper();
 
     let env_set = std::env::var("FLOCK_ADDR")
         .ok()

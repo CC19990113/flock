@@ -117,6 +117,7 @@ pub struct ZCodeRuntimeAdapter {
     cli_timeout: Duration,
     active_sessions: Arc<StdMutex<HashSet<(String, String)>>>,
     sent_via_flock_send: StdMutex<HashMap<(String, String), i64>>,
+    scan_cache: Arc<StdMutex<Option<(std::time::Instant, Vec<(PathBuf, i64, i64)>, Vec<SessionRef>)>>>,
 }
 
 impl Default for ZCodeRuntimeAdapter {
@@ -140,6 +141,7 @@ impl ZCodeRuntimeAdapter {
             cli_timeout: flock_core::resolve_cli_idle_timeout(DEFAULT_ZCODE_CLI_TIMEOUT),
             active_sessions: Arc::new(StdMutex::new(HashSet::new())),
             sent_via_flock_send: StdMutex::new(HashMap::new()),
+            scan_cache: Arc::new(StdMutex::new(None)),
         }
     }
 
@@ -262,8 +264,49 @@ impl ZCodeRuntimeAdapter {
         false
     }
 
-    fn scan_local_sessions(&self, peer_id: &str) -> Vec<SessionRef> {
-        let db_path = self.layout.cli_db_path();
+    fn stat_stamp(path: &std::path::Path) -> (PathBuf, i64, i64) {
+        let meta = std::fs::metadata(path).ok();
+        let mtime = meta
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(-1);
+        let size = meta.map(|m| m.len() as i64).unwrap_or(-1);
+        (path.to_path_buf(), mtime, size)
+    }
+
+    fn scan_local_sessions_cached(
+        layout: &ZCodeLayout,
+        peer_id: &str,
+        scan_cache: &StdMutex<Option<(std::time::Instant, Vec<(PathBuf, i64, i64)>, Vec<SessionRef>)>>,
+    ) -> Vec<SessionRef> {
+        let db = layout.cli_db_path();
+        let wal = PathBuf::from(format!("{}-wal", db.display()));
+        let fp = vec![Self::stat_stamp(&db), Self::stat_stamp(&wal)];
+        if let Ok(guard) = scan_cache.lock()
+            && let Some((ts, cached_fp, sessions)) = guard.as_ref()
+            && ts.elapsed() < Duration::from_secs(10)
+            && *cached_fp == fp
+        {
+            return sessions
+                .iter()
+                .map(|s| {
+                    let mut c = s.clone();
+                    c.peer_id = peer_id.to_string();
+                    c
+                })
+                .collect();
+        }
+        let fresh = Self::scan_local_sessions_uncached(layout, peer_id);
+        if let Ok(mut guard) = scan_cache.lock() {
+            *guard = Some((std::time::Instant::now(), fp, fresh.clone()));
+        }
+        fresh
+    }
+
+    fn scan_local_sessions_uncached(layout: &ZCodeLayout, peer_id: &str) -> Vec<SessionRef> {
+        let db_path = layout.cli_db_path();
         let snap = read_zcode_db_snapshot(&db_path);
         if snap.sessions.is_empty() {
             return Vec::new();
@@ -346,7 +389,15 @@ impl HarnessRuntimeAdapter for ZCodeRuntimeAdapter {
             }
         }
 
-        for local in self.scan_local_sessions(&peer.id) {
+        let layout = self.layout.clone();
+        let peer_id_owned = peer.id.clone();
+        let scan_cache = Arc::clone(&self.scan_cache);
+        let locals = tokio::task::spawn_blocking(move || {
+            Self::scan_local_sessions_cached(&layout, &peer_id_owned, &scan_cache)
+        })
+        .await
+        .unwrap_or_default();
+        for local in locals {
             merge_session_entry(&mut by_id, local);
         }
 

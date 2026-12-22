@@ -6531,3 +6531,123 @@ async fn command_and_daemon_log_endpoints_require_admin_and_log_mcp_and_tools() 
 
     server.abort();
 }
+
+#[tokio::test]
+async fn deep_sleep_auto_triggers_respects_blockers_ignores_passive_and_wakes_on_active_call() {
+    let store = FlockStore::open_in_memory().unwrap();
+    let state = HubState::with_tokens(
+        store,
+        Some("peer-token-123".to_string()),
+        Some("admin-token-456".to_string()),
+    );
+    *state.idle_sleep_test_override.lock().unwrap() = Some(std::time::Duration::from_millis(80));
+    state
+        .last_activity_ms
+        .store(flock_core::now_unix_ms() - 500, std::sync::atomic::Ordering::Release);
+
+    let app = flock_hub::build_router(Arc::clone(&state));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    flock_hub::spawn_idle_sleep_monitor(Arc::clone(&state));
+
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    // 1. Auto-sleep triggers once idle timeout elapses with no blockers.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !state.is_sleeping() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(state.is_sleeping(), "expected daemon to enter auto-sleep");
+
+    // 2. Passive probes (/healthz, GET /api/v1/control/sleep, GET /api/v1/status?passive=1, unauth 401)
+    //    must NOT wake a sleeping daemon.
+    let hz = client.get(format!("{base}/healthz")).send().await.unwrap();
+    assert_eq!(hz.status(), reqwest::StatusCode::OK);
+    assert!(state.is_sleeping());
+
+    let sleep_st: serde_json::Value = client
+        .get(format!("{base}/api/v1/control/sleep"))
+        .bearer_auth("admin-token-456")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sleep_st["sleeping"], true);
+    assert!(state.is_sleeping());
+
+    let passive_st: serde_json::Value = client
+        .get(format!("{base}/api/v1/status?passive=1"))
+        .bearer_auth("admin-token-456")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(passive_st["sleeping"], true);
+    assert!(state.is_sleeping());
+
+    let unauth_resp = client
+        .get(format!("{base}/api/v1/rooms"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+    assert!(state.is_sleeping(), "unauthenticated request must not wake");
+
+    // 3. Authenticated active request transparently wakes the daemon and succeeds.
+    *state.idle_sleep_test_override.lock().unwrap() = Some(std::time::Duration::from_secs(60));
+    let rooms_resp = client
+        .get(format!("{base}/api/v1/rooms"))
+        .bearer_auth("admin-token-456")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rooms_resp.status(), reqwest::StatusCode::OK);
+    assert!(!state.is_sleeping(), "active request must transparently wake");
+
+    // 4. Active blocker prevents non-forced manual sleep; forced sleep succeeds.
+    state
+        .active_waiters
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    let blocked_resp = client
+        .post(format!("{base}/api/v1/control/sleep"))
+        .bearer_auth("admin-token-456")
+        .json(&serde_json::json!({ "force": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert!(!state.is_sleeping());
+
+    let forced_resp = client
+        .post(format!("{base}/api/v1/control/sleep"))
+        .bearer_auth("admin-token-456")
+        .json(&serde_json::json!({ "force": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forced_resp.status(), reqwest::StatusCode::OK);
+    assert!(state.is_sleeping());
+
+    // 5. Explicit wake endpoint wakes immediately.
+    let wake_resp: serde_json::Value = client
+        .post(format!("{base}/api/v1/control/wake"))
+        .bearer_auth("admin-token-456")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(wake_resp["sleeping"], false);
+    assert!(!state.is_sleeping());
+
+    server.abort();
+}

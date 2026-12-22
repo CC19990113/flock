@@ -1316,3 +1316,54 @@ echo '{{"type":"item.completed","item":{{"id":"m1","type":"agent_message","text"
             .unwrap()
     );
 }
+
+#[tokio::test]
+async fn codex_list_sessions_incremental_cache_refreshes_on_file_change() {
+    let sb = Sandbox::new();
+    let sessions_dir = sb.codex_home.join("sessions").join("2026").join("12").join("22");
+    fs::create_dir_all(&sessions_dir).unwrap();
+    let log_path = sessions_dir.join("rollout-2026-12-22T01-00-00-cache-s1.jsonl");
+    let line1 = r#"{"timestamp":"2026-12-22T01:00:00.000Z","type":"session_meta","payload":{"session_id":"cache-s1","cwd":"/tmp/proj"}}"#;
+    let line2 = r#"{"timestamp":"2026-12-22T01:00:01.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"First prompt"}]}}"#;
+    fs::write(&log_path, format!("{line1}\n{line2}\n")).unwrap();
+
+    let runtime = CodexRuntimeAdapter::new().with_layout(sb.layout.clone());
+    let peer = PeerProfile {
+        id: CHATGPT_PEER_ID.to_string(),
+        display_name: "ChatGPT".to_string(),
+        aliases: vec![],
+        harness_kind: HarnessKind::ChatGpt,
+        capabilities: vec![],
+        description: String::new(),
+        endpoint: PeerEndpoint::Local,
+        permissions: PeerPermissions::default(),
+    };
+
+    let first = runtime
+        .list_sessions(&peer, &SessionFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].session_id, "cache-s1");
+    assert_eq!(first[0].summary.as_deref(), Some("First prompt"));
+
+    // Second call hits incremental cache with identical result
+    let second = runtime
+        .list_sessions(&peer, &SessionFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].summary.as_deref(), Some("First prompt"));
+
+    // Append an assistant message (changes size and mtime) and confirm immediate invalidation
+    let line3 = r#"{"timestamp":"2026-12-22T01:00:05.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Updated answer"}]}}"#;
+    let updated = format!("{line1}\n{line2}\n{line3}\n");
+    fs::write(&log_path, updated).unwrap();
+
+    let third = runtime
+        .list_sessions(&peer, &SessionFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(third.len(), 1);
+    assert_eq!(third[0].summary.as_deref(), Some("Updated answer"));
+}

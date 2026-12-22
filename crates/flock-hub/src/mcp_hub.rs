@@ -589,20 +589,50 @@ impl McpHubRuntime {
         })
     }
 
-    pub fn spawn_idle_reaper(self: &Arc<Self>) {
+    pub fn spawn_idle_reaper_with_sleep(
+        self: &Arc<Self>,
+        sleeping: Arc<std::sync::atomic::AtomicBool>,
+        wake_notify: Arc<tokio::sync::Notify>,
+    ) {
         let hub = Arc::clone(self);
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(60));
             loop {
-                interval.tick().await;
-                hub.reap_idle().await;
+                if sleeping.load(std::sync::atomic::Ordering::Acquire) {
+                    wake_notify.notified().await;
+                    continue;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(60)) => {
+                        if !sleeping.load(std::sync::atomic::Ordering::Acquire) {
+                            hub.reap_idle().await;
+                        }
+                    }
+                    _ = wake_notify.notified() => {}
+                }
             }
         });
+    }
+
+    pub fn spawn_idle_reaper(self: &Arc<Self>) {
+        let sleeping = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let wake_notify = Arc::new(tokio::sync::Notify::new());
+        self.spawn_idle_reaper_with_sleep(sleeping, wake_notify);
+    }
+
+    /// Disconnects and closes all pooled downstream MCP connections (used when entering deep sleep).
+    pub async fn disconnect_all(&self) {
+        let ids: Vec<String> = self.pool.read().await.keys().cloned().collect();
+        for id in ids {
+            let _ = self.disconnect_server(&id).await;
+        }
     }
 
     pub async fn reap_idle(&self) {
         let candidates: Vec<(String, Arc<Mutex<LiveMcpConnection>>)> = {
             let pool = self.pool.read().await;
+            if pool.is_empty() {
+                return;
+            }
             pool.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect()
         };
 

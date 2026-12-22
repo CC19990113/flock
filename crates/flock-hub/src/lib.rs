@@ -293,6 +293,12 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         .route("/api/v1/deliveries/{id}/retry", post(routes::retry_delivery))
         .route("/api/v1/control/pause", post(routes::control_pause))
         .route("/api/v1/control/resume", post(routes::control_resume))
+        .route(
+            "/api/v1/control/sleep",
+            get(routes::get_sleep_status).post(routes::control_sleep),
+        )
+        .route("/api/v1/control/wake", post(routes::control_wake))
+        .route("/api/v1/control/sleep-config", put(routes::set_sleep_config))
         .route("/api/v1/harnesses/apply", post(routes::harnesses_apply))
         .route(
             "/api/v1/harnesses/rollback",
@@ -554,6 +560,10 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         ))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
+            activity_and_wake_middleware,
+        ))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
             auth::bearer_auth_middleware,
         ))
         .layer(cors)
@@ -561,6 +571,58 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             state,
             auth::host_origin_middleware,
         ))
+}
+
+fn is_passive_request(req: &Request) -> bool {
+    let method = req.method();
+    if method == axum::http::Method::OPTIONS {
+        return true;
+    }
+    let path = req.uri().path();
+    if path == "/healthz" {
+        return true;
+    }
+    if method == axum::http::Method::POST && path == "/api/v1/control/sleep" {
+        return true;
+    }
+    if method == axum::http::Method::GET
+        && (path == "/api/v1/control/sleep"
+            || path == "/ws/ui"
+            || path == "/"
+            || path == "/index.html"
+            || path == "/favicon.png"
+            || path.starts_with("/assets/"))
+    {
+        return true;
+    }
+    if method == axum::http::Method::GET {
+        let hdr_passive = req
+            .headers()
+            .get("x-flock-passive")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"));
+        let query_passive = req.uri().query().is_some_and(|q| {
+            q.split('&')
+                .any(|kv| kv == "passive=1" || kv == "passive=true")
+        });
+        if hdr_passive || query_passive {
+            return true;
+        }
+    }
+    false
+}
+
+/// Automatically wakes a deeply sleeping daemon on any active business/MCP/CLI/WS-adapter
+/// request while letting passive health/status probes observe state without waking.
+async fn activity_and_wake_middleware(
+    State(state): State<Arc<HubState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if !is_passive_request(&req) {
+        state.touch_activity().await;
+    }
+    next.run(req).await
 }
 
 /// Logs native harness tool calls (e.g. from `dsh-plugin-flock`) that tag requests with
@@ -692,7 +754,66 @@ async fn init_and_spawn_workers(state: &Arc<HubState>) {
     state.spawn_antigravity_reply_worker();
     goal::spawn_goal_worker(Arc::clone(state));
     spawn_command_log_watcher(Arc::clone(state));
+    state.mcp_hub.spawn_idle_reaper_with_sleep(
+        Arc::clone(&state.sleeping),
+        Arc::clone(&state.sleep_wake_notify),
+    );
     federation::spawn_federation_workers(Arc::clone(state));
+    spawn_idle_sleep_monitor(Arc::clone(state));
+}
+
+pub fn spawn_idle_sleep_monitor(state: Arc<HubState>) {
+    tokio::spawn(async move {
+        loop {
+            if state.is_sleeping() {
+                state.sleep_wake_notify.notified().await;
+                continue;
+            }
+            let override_dur = state
+                .idle_sleep_test_override
+                .lock()
+                .ok()
+                .and_then(|g| *g);
+            let timeout_dur = match override_dur {
+                Some(d) => d,
+                None => {
+                    let mins = state.idle_sleep_minutes();
+                    if mins == 0 {
+                        state.sleep_wake_notify.notified().await;
+                        continue;
+                    }
+                    std::time::Duration::from_secs(u64::from(mins).saturating_mul(60))
+                }
+            };
+            if timeout_dur.is_zero() {
+                state.sleep_wake_notify.notified().await;
+                continue;
+            }
+
+            let last_ms = state.last_activity_ms.load(Ordering::Acquire);
+            let elapsed_ms = now_unix_ms().saturating_sub(last_ms).max(0) as u64;
+            let timeout_ms = timeout_dur.as_millis() as u64;
+            if elapsed_ms < timeout_ms {
+                let remaining = std::time::Duration::from_millis(timeout_ms - elapsed_ms);
+                tokio::select! {
+                    _ = tokio::time::sleep(remaining) => {}
+                    _ = state.sleep_wake_notify.notified() => {}
+                }
+                continue;
+            }
+
+            let blockers = state.collect_sleep_blockers();
+            if blockers.is_empty() {
+                let _ = state.enter_sleep(false).await;
+            } else {
+                tracing::debug!(?blockers, "idle sleep deferred due to active blockers");
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {}
+                    _ = state.sleep_wake_notify.notified() => {}
+                }
+            }
+        }
+    });
 }
 
 pub async fn serve(listener: TcpListener, state: Arc<HubState>) -> std::io::Result<()> {
@@ -897,11 +1018,27 @@ pub fn spawn_command_log_watcher(state: Arc<HubState>) {
 
         let mut last_stamp: Option<LogFileStamp> = Some(read_log_file_stamp(&db_path));
         let mut last_prune = Instant::now();
-        let mut interval = tokio::time::interval(std::time::Duration::from_millis(800));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
-            interval.tick().await;
+            if state.is_sleeping() {
+                state.sleep_wake_notify.notified().await;
+                continue;
+            }
+            if state.ui_tx.receiver_count() == 0 {
+                tokio::select! {
+                    _ = state.ui_sub_notify.notified() => {}
+                    _ = state.sleep_wake_notify.notified() => {}
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => {}
+                }
+            } else {
+                tokio::select! {
+                    _ = state.sleep_wake_notify.notified() => {}
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(1500)) => {}
+                }
+            }
+            if state.is_sleeping() {
+                continue;
+            }
             let should_prune = last_prune.elapsed() >= std::time::Duration::from_secs(600);
             if should_prune {
                 last_prune = Instant::now();

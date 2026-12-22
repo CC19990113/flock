@@ -40,6 +40,7 @@ import type {
   McpToolsSchemaRequest,
   McpToolsSchemaResponse,
   MessageSearchHit,
+  SleepStatusPayload,
   MessageWorkRecordResponse,
   OutboundPairTracker,
   PairRequestsResponse,
@@ -265,7 +266,11 @@ function unwrapList<T>(data: unknown, key: string): T[] {
 
 export const api = {
   healthz: () => request<HealthResponse>("/healthz"),
-  status: () => request<StatusResponse>("/api/v1/status"),
+  status: (opts?: { passive?: boolean }) =>
+    request<StatusResponse>(
+      opts?.passive ? "/api/v1/status?passive=1" : "/api/v1/status",
+      opts?.passive ? { headers: { "x-flock-passive": "1" } } : undefined
+    ),
 
   listPeers: async (): Promise<PeerStatusSummary[]> =>
     unwrapList<PeerStatusSummary>(await request<unknown>("/api/v1/peers"), "peers"),
@@ -401,6 +406,19 @@ export const api = {
     request<{ paused: boolean }>("/api/v1/control/pause", { method: "POST" }),
   resume: () =>
     request<{ paused: boolean }>("/api/v1/control/resume", { method: "POST" }),
+  getSleepStatus: () => request<SleepStatusPayload>("/api/v1/control/sleep"),
+  sleepDaemon: (force = false) =>
+    request<SleepStatusPayload>("/api/v1/control/sleep", {
+      method: "POST",
+      body: JSON.stringify({ force }),
+    }),
+  wakeDaemon: () =>
+    request<SleepStatusPayload>("/api/v1/control/wake", { method: "POST" }),
+  setSleepConfig: (idle_sleep_minutes: number) =>
+    request<SleepStatusPayload>("/api/v1/control/sleep-config", {
+      method: "PUT",
+      body: JSON.stringify({ idle_sleep_minutes }),
+    }),
 
   listHarnesses: async (): Promise<HarnessDetection[]> =>
     unwrapList<HarnessDetection>(

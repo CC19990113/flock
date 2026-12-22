@@ -178,12 +178,22 @@ export interface HealthResponse {
   paused: boolean;
 }
 
+export interface SleepStatusPayload {
+  sleeping: boolean;
+  idle_sleep_minutes: number;
+  last_activity_at: number;
+  sleeping_since?: number | null;
+  active_blockers: string[];
+}
+
 export interface StatusResponse {
   paused: boolean;
   uptime_secs: number;
   peers_online: number;
   queued_deliveries: number;
   peers: PeerStatusSummary[];
+  sleeping?: boolean;
+  idle_sleep_minutes?: number;
 }
 
 export interface SendMessageRequest {
@@ -256,6 +266,8 @@ export interface UiSnapshotPayload {
   rooms: Room[];
   deliveries: DeliveryRecord[];
   goals?: GoalDetail[];
+  sleeping?: boolean;
+  idle_sleep_minutes?: number;
 }
 
 export type StreamDeltaKind =
@@ -557,6 +569,7 @@ export type WsUiEvent =
   | { type: "stream_delta"; payload: StreamDeltaPayload }
   | { type: "approval_blocked"; payload: ApprovalBlockedPayload }
   | { type: "pause_changed"; payload: PauseChangedPayload }
+  | { type: "sleep_changed"; payload: SleepStatusPayload }
   | { type: "session_graph_progress"; payload: SessionGraphProgressPayload }
   | { type: "goal_updated"; payload: GoalDetail }
   | { type: "goal_attention"; payload: GoalAttentionPayload }

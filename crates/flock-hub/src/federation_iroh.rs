@@ -843,6 +843,10 @@ impl IrohGateway {
     /// Reconciles the sidecar process with current federation config, remote hubs, and installation.
     pub async fn reconcile(&self, state: &Arc<HubState>) {
         let _guard = self.reconcile_lock.lock().await;
+        if state.is_sleeping() {
+            self.shutdown_locked(state).await;
+            return;
+        }
         let cfg = state.federation.config_snapshot().await;
         let has_enabled_iroh_hub = state
             .store
@@ -961,6 +965,12 @@ impl IrohGateway {
             .as_ref()
             .map(|rt| (rt.control_port, rt.bridge_token.clone()))
             .ok_or_else(|| FlockError::Internal("iroh sidecar unavailable after start".to_string()))
+    }
+
+    /// Immediately shuts down the `flock-iroh-gateway` sidecar when entering deep sleep.
+    pub async fn shutdown_for_sleep(&self, state: &Arc<HubState>) {
+        let _guard = self.reconcile_lock.lock().await;
+        self.shutdown_locked(state).await;
     }
 
     async fn shutdown_locked(&self, state: &Arc<HubState>) {

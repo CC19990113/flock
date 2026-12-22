@@ -770,6 +770,69 @@ impl FlockStore {
         Ok(())
     }
 
+    pub fn get_idle_sleep_minutes(&self) -> Result<u32> {
+        let conn = self.lock_conn()?;
+        let val: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'idle_sleep_minutes'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        match val {
+            Some(s) => Ok(s.trim().parse::<u32>().unwrap_or(flock_core::DEFAULT_IDLE_SLEEP_MINUTES)),
+            None => Ok(flock_core::DEFAULT_IDLE_SLEEP_MINUTES),
+        }
+    }
+
+    pub fn set_idle_sleep_minutes(&self, minutes: u32) -> Result<()> {
+        let conn = self.lock_conn()?;
+        let v = minutes.to_string();
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('idle_sleep_minutes', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![v],
+        )
+        .map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn checkpoint_wal_truncate(&self) -> Result<()> {
+        let conn = self.lock_conn()?;
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        Ok(())
+    }
+
+    /// Fast read-only check returning `true` if any goal is active or any task is unfinished/awaiting review.
+    pub fn has_active_goals_or_tasks(&self) -> Result<bool> {
+        let conn = self.lock_conn()?;
+        let has_goal: bool = conn
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM goals
+                    WHERE status IN ('\"running\"', '\"pending_approval\"', '\"blocked\"')
+                )",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        if has_goal {
+            return Ok(true);
+        }
+        let has_task: bool = conn
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM goal_tasks
+                    WHERE status IN ('\"pending\"', '\"queued\"', '\"running\"', '\"needs_input\"', '\"needs_review\"')
+                )",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(has_task)
+    }
+
     // --- Peers ---
 
     fn upsert_peer_db_only(&self, peer: &PeerProfile) -> Result<()> {
@@ -1851,16 +1914,45 @@ impl FlockStore {
 
     /// Reclaims `Dispatched` deliveries whose `lease_until` has expired (`<= now_ms`),
     /// rolling them back to `Queued` with `lease_until = NULL`.
+    /// Uses a read-only `EXISTS` check first so idle queue ticks never start a write transaction.
     pub fn reclaim_expired_cloud_leases(&self, now_ms: i64) -> Result<Vec<DeliveryRecord>> {
         let dispatched = serde_json::to_string(&DeliveryStatus::Dispatched)?;
         let queued = serde_json::to_string(&DeliveryStatus::Queued)?;
         let mut conn = self.lock_conn()?;
+        let has_expired: bool = conn
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM deliveries
+                    WHERE status = ?1 AND lease_until IS NOT NULL AND lease_until <= ?2
+                )",
+                params![dispatched, now_ms],
+                |row| row.get(0),
+            )
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        if !has_expired {
+            return Ok(Vec::new());
+        }
         let tx = conn
             .transaction()
             .map_err(|e| FlockError::Storage(e.to_string()))?;
         let reclaimed = reclaim_expired_leases_in_tx(&tx, &dispatched, &queued, None, now_ms)?;
         tx.commit().map_err(|e| FlockError::Storage(e.to_string()))?;
         Ok(reclaimed)
+    }
+
+    /// Returns the earliest `lease_until` timestamp (Unix ms) among `Dispatched` deliveries, if any.
+    pub fn earliest_active_cloud_lease_until(&self) -> Result<Option<i64>> {
+        let dispatched = serde_json::to_string(&DeliveryStatus::Dispatched)?;
+        let conn = self.lock_conn()?;
+        let earliest: Option<i64> = conn
+            .query_row(
+                "SELECT MIN(lease_until) FROM deliveries
+                 WHERE status = ?1 AND lease_until IS NOT NULL",
+                params![dispatched],
+                |row| row.get(0),
+            )
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(earliest)
     }
 
     /// Atomically reclaims expired leases for `peer_id`, then claims up to `limit` `Queued`

@@ -151,6 +151,8 @@ pub struct QoderRuntimeAdapter {
     active_sessions: Arc<StdMutex<HashSet<(String, String)>>>,
     /// `(room_id, peer_id) -> latest outbound message timestamp_ms` recorded via `on_outbound_message`.
     sent_via_flock_send: StdMutex<HashMap<(String, String), i64>>,
+    /// Incremental parse cache keyed by JSONL file path: `(mtime_ms, size_bytes, session_ref)`.
+    session_file_cache: Arc<StdMutex<HashMap<PathBuf, (i64, i64, SessionRef)>>>,
 }
 
 impl QoderRuntimeAdapter {
@@ -168,6 +170,7 @@ impl QoderRuntimeAdapter {
             cli_timeout: flock_core::resolve_cli_idle_timeout(DEFAULT_QODER_CLI_TIMEOUT),
             active_sessions: Arc::new(StdMutex::new(HashSet::new())),
             sent_via_flock_send: StdMutex::new(HashMap::new()),
+            session_file_cache: Arc::new(StdMutex::new(HashMap::new())),
         }
     }
 
@@ -279,13 +282,33 @@ impl QoderRuntimeAdapter {
         false
     }
 
-    fn scan_local_sessions(&self, peer_id: &str) -> Vec<SessionRef> {
-        let discovered = scan_qoder_sessions_with_layout(&self.layout);
+    fn scan_local_sessions_cached(
+        layout: &QoderLayout,
+        peer_id: &str,
+        file_cache: &StdMutex<HashMap<PathBuf, (i64, i64, SessionRef)>>,
+    ) -> Vec<SessionRef> {
+        let discovered = scan_qoder_sessions_with_layout(layout);
         if discovered.is_empty() {
+            if let Ok(mut guard) = file_cache.lock() {
+                guard.clear();
+            }
             return Vec::new();
         }
+        let mut cache_guard = file_cache.lock().ok();
+        let mut live_paths = HashSet::with_capacity(discovered.len());
         let mut out = Vec::with_capacity(discovered.len());
         for d in discovered {
+            live_paths.insert(d.file_path.clone());
+            if let Some(guard) = cache_guard.as_ref()
+                && let Some((c_mtime, c_size, c_ref)) = guard.get(&d.file_path)
+                && *c_mtime == d.mtime
+                && *c_size == d.size
+            {
+                let mut cloned = c_ref.clone();
+                cloned.peer_id = peer_id.to_string();
+                out.push(cloned);
+                continue;
+            }
             let Ok(parsed) = parse_qoder_log_file(&d.file_path) else {
                 continue;
             };
@@ -317,7 +340,7 @@ impl QoderRuntimeAdapter {
                 .or(parsed.first_user_text)
                 .map(|s| s.chars().take(160).collect());
 
-            out.push(SessionRef {
+            let item = SessionRef {
                 peer_id: peer_id.to_string(),
                 session_id: sid,
                 title,
@@ -325,7 +348,14 @@ impl QoderRuntimeAdapter {
                 run_state: RunState::Idle,
                 updated_at,
                 summary,
-            });
+            };
+            if let Some(guard) = cache_guard.as_mut() {
+                guard.insert(d.file_path, (d.mtime, d.size, item.clone()));
+            }
+            out.push(item);
+        }
+        if let Some(guard) = cache_guard.as_mut() {
+            guard.retain(|path, _| live_paths.contains(path));
         }
         out
     }
@@ -399,8 +429,16 @@ impl HarnessRuntimeAdapter for QoderRuntimeAdapter {
             }
         }
 
-        // 2. Merge local `<qoder_home>/projects/*/*.jsonl` metadata
-        for local in self.scan_local_sessions(&peer.id) {
+        // 2. Merge local `<qoder_home>/projects/*/*.jsonl` metadata (incrementally cached off-runtime)
+        let layout = self.layout.clone();
+        let peer_id_owned = peer.id.clone();
+        let file_cache = Arc::clone(&self.session_file_cache);
+        let locals = tokio::task::spawn_blocking(move || {
+            Self::scan_local_sessions_cached(&layout, &peer_id_owned, &file_cache)
+        })
+        .await
+        .unwrap_or_default();
+        for local in locals {
             merge_session_entry(&mut by_id, local);
         }
 

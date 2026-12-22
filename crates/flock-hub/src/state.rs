@@ -37,12 +37,13 @@ use flock_adapter_zcode::{
 };
 use flock_assets::{AssetPaths, HarnessAssetProvider};
 use flock_core::{
-    command_log_db_path, daemon_log_path, now_unix_secs, sessiongraph_config_path,
+    command_log_db_path, daemon_log_path, now_unix_ms, now_unix_secs, sessiongraph_config_path,
     sessiongraph_db_path, ApplyResult, CommandLogEntry, DispatchPreference, DoctorReport,
     FlockError, HarnessDetection, HarnessKind, HarnessRuntimeAdapter, HarnessTarget, InboundMode,
     PeerEndpoint, PeerProfile, PeerStatusSummary, Result, RunState, SessionFilter,
     SessionGraphProgressPayload, SessionGraphSourceProgress, SessionGraphSyncRequest,
-    SessionGraphUserConfig, SessionRef, WsAdapterTransport, WsUiEvent,
+    SessionGraphUserConfig, SessionRef, SleepStatusPayload, WsAdapterTransport, WsUiEvent,
+    DEFAULT_IDLE_SLEEP_MINUTES,
 };
 use flock_installer::{InstallerAdapterRegistry, InstallerPaths};
 use flock_sessiongraph::{
@@ -52,9 +53,9 @@ use flock_store::{CommandLogStore, FlockStore};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::{broadcast, Notify, RwLock};
 use uuid::Uuid;
 
@@ -163,6 +164,26 @@ pub struct HubState {
     pub command_log_last_seq: Arc<AtomicI64>,
     pub federation: Arc<FederationManager>,
     pub web_ui_sessions: Arc<crate::web_ui::WebUiSessionStore>,
+    /// Cached `sessiongraph.db` timeline rows per source keyed by `(db, wal)` stamp.
+    sg_timeline_cache: std::sync::Mutex<
+        HashMap<String, ((Option<(SystemTime, u64)>, Option<(SystemTime, u64)>), Vec<SessionRef>)>,
+    >,
+    /// Short-TTL cache for remote federation `list_sessions` responses keyed by canonical `peer_id`.
+    remote_sessions_cache: RwLock<HashMap<String, (Instant, Vec<SessionRef>)>>,
+    /// Single-flight map coalescing concurrent `list_sessions` calls for the same `peer_id`.
+    sessions_inflight: tokio::sync::Mutex<
+        HashMap<String, tokio::sync::broadcast::Sender<std::result::Result<Vec<SessionRef>, String>>>,
+    >,
+    /// Deep-sleep state flags & coordination.
+    pub sleeping: Arc<AtomicBool>,
+    pub last_activity_ms: AtomicI64,
+    pub sleeping_since_ms: AtomicI64,
+    pub idle_sleep_minutes: AtomicU32,
+    pub idle_sleep_test_override: std::sync::Mutex<Option<Duration>>,
+    pub active_waiters: Arc<AtomicUsize>,
+    pub sleep_wake_notify: Arc<Notify>,
+    pub ui_sub_notify: Arc<Notify>,
+    sleep_transition_lock: tokio::sync::Mutex<()>,
     agy_reply_rx: std::sync::Mutex<
         Option<tokio::sync::mpsc::UnboundedReceiver<flock_adapter_antigravity::AntigravityTurnReply>>,
     >,
@@ -765,6 +786,9 @@ impl HubState {
         let mcp_hub = McpHubRuntime::new(asset_paths.clone(), http_client.clone());
         let federation =
             FederationManager::new(asset_paths.installer.flock_home.join("federation.json"));
+        let initial_idle_sleep_minutes = store
+            .get_idle_sleep_minutes()
+            .unwrap_or(DEFAULT_IDLE_SLEEP_MINUTES);
         Arc::new(Self {
             store,
             started_at: Instant::now(),
@@ -802,6 +826,18 @@ impl HubState {
             command_log_last_seq: Arc::new(AtomicI64::new(0)),
             federation,
             web_ui_sessions: Arc::new(crate::web_ui::WebUiSessionStore::new()),
+            sg_timeline_cache: std::sync::Mutex::new(HashMap::new()),
+            remote_sessions_cache: RwLock::new(HashMap::new()),
+            sessions_inflight: tokio::sync::Mutex::new(HashMap::new()),
+            sleeping: Arc::new(AtomicBool::new(false)),
+            last_activity_ms: AtomicI64::new(now_unix_ms()),
+            sleeping_since_ms: AtomicI64::new(0),
+            idle_sleep_minutes: AtomicU32::new(initial_idle_sleep_minutes),
+            idle_sleep_test_override: std::sync::Mutex::new(None),
+            active_waiters: Arc::new(AtomicUsize::new(0)),
+            sleep_wake_notify: Arc::new(Notify::new()),
+            ui_sub_notify: Arc::new(Notify::new()),
+            sleep_transition_lock: tokio::sync::Mutex::new(()),
             agy_reply_rx: std::sync::Mutex::new(Some(agy_reply_rx)),
         })
     }
@@ -1411,8 +1447,183 @@ impl HubState {
         self.ws_bus.send_rpc(peer_id, method, params, timeout).await
     }
 
+    pub fn is_sleeping(&self) -> bool {
+        self.sleeping.load(Ordering::Acquire)
+    }
+
+    pub fn idle_sleep_minutes(&self) -> u32 {
+        self.idle_sleep_minutes.load(Ordering::Acquire)
+    }
+
+    pub fn set_idle_sleep_minutes(&self, minutes: u32) -> Result<SleepStatusPayload> {
+        self.store.set_idle_sleep_minutes(minutes)?;
+        self.idle_sleep_minutes.store(minutes, Ordering::Release);
+        self.sleep_wake_notify.notify_waiters();
+        let status = self.sleep_status();
+        self.broadcast_ui(WsUiEvent::SleepChanged(status.clone()));
+        Ok(status)
+    }
+
+    pub fn collect_sleep_blockers(&self) -> Vec<String> {
+        let mut blockers = Vec::new();
+        if self.active_waiters.load(Ordering::Acquire) > 0 {
+            blockers.push("active_waiters".to_string());
+        }
+        let has_active_dispatch = self
+            .active_goal_dispatches
+            .lock()
+            .map(|g| !g.is_empty())
+            .unwrap_or(false);
+        if has_active_dispatch || self.store.has_active_goals_or_tasks().unwrap_or(false) {
+            blockers.push("running_goals".to_string());
+        }
+        let has_pending_deliveries = self.store.count_queued_deliveries(None).unwrap_or(0) > 0
+            || self
+                .store
+                .earliest_active_cloud_lease_until()
+                .ok()
+                .flatten()
+                .is_some();
+        if has_pending_deliveries {
+            blockers.push("pending_deliveries".to_string());
+        }
+        let has_busy_session = self
+            .store
+            .list_sessions(None)
+            .map(|list| list.into_iter().any(|s| s.run_state == RunState::Busy))
+            .unwrap_or(false);
+        if has_busy_session {
+            blockers.push("busy_sessions".to_string());
+        }
+        blockers
+    }
+
+    pub fn sleep_status(&self) -> SleepStatusPayload {
+        let sleeping = self.is_sleeping();
+        let since = self.sleeping_since_ms.load(Ordering::Acquire);
+        SleepStatusPayload {
+            sleeping,
+            idle_sleep_minutes: self.idle_sleep_minutes(),
+            last_activity_at: self.last_activity_ms.load(Ordering::Acquire),
+            sleeping_since: (sleeping && since > 0).then_some(since),
+            active_blockers: self.collect_sleep_blockers(),
+        }
+    }
+
+    /// Updates last-activity timestamp and transparently wakes the daemon if sleeping.
+    pub async fn touch_activity(self: &Arc<Self>) {
+        self.last_activity_ms.store(now_unix_ms(), Ordering::Release);
+        if !self.sleeping.load(Ordering::Acquire) {
+            return;
+        }
+        let _ = self.wake_from_sleep().await;
+    }
+
+    /// Enters deep sleep: stops `flock-iroh-gateway`, drops federation links, disconnects all
+    /// managed MCP servers, parks background workers, and truncates SQLite WAL files.
+    pub async fn enter_sleep(self: &Arc<Self>, force: bool) -> Result<SleepStatusPayload> {
+        let _guard = self.sleep_transition_lock.lock().await;
+        if self.is_sleeping() {
+            return Ok(self.sleep_status());
+        }
+        if !force {
+            let blockers = self.collect_sleep_blockers();
+            if !blockers.is_empty() {
+                return Err(FlockError::InvalidRequest(format!(
+                    "cannot sleep while active: {}",
+                    blockers.join(", ")
+                )));
+            }
+        }
+        let now = now_unix_ms();
+        self.sleeping_since_ms.store(now, Ordering::Release);
+        self.sleeping.store(true, Ordering::Release);
+        self.sleep_wake_notify.notify_waiters();
+        let status = self.sleep_status();
+        self.broadcast_ui(WsUiEvent::SleepChanged(status.clone()));
+
+        self.federation.suspend_for_sleep(self).await;
+        self.mcp_hub.disconnect_all().await;
+
+        let store = self.store.clone();
+        let cmd_store = self.command_log_store.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = store.checkpoint_wal_truncate();
+            cmd_store.checkpoint_wal_truncate();
+        })
+        .await;
+
+        tracing::info!(force, "flockd entered deep sleep");
+        Ok(status)
+    }
+
+    /// Wakes the daemon from deep sleep and notifies all suspended workers and sidecars.
+    pub async fn wake_from_sleep(self: &Arc<Self>) -> SleepStatusPayload {
+        let _guard = self.sleep_transition_lock.lock().await;
+        self.last_activity_ms.store(now_unix_ms(), Ordering::Release);
+        if self.sleeping.swap(false, Ordering::AcqRel) {
+            self.sleeping_since_ms.store(0, Ordering::Release);
+            self.sleep_wake_notify.notify_waiters();
+            self.federation.iroh.reconcile_notifier().notify_one();
+            self.federation.notify_supervisor();
+            self.queue_notify.notify_one();
+            self.goal_notify.notify_one();
+            let status = self.sleep_status();
+            self.broadcast_ui(WsUiEvent::SleepChanged(status.clone()));
+            tracing::info!("flockd woke from deep sleep");
+            return status;
+        }
+        self.sleep_status()
+    }
+
+    /// Builds peer summaries purely from SQLite without probing live adapters or sidecars.
+    pub fn build_peer_summaries_passive(&self) -> Result<Vec<PeerStatusSummary>> {
+        let peers = self.store.list_peers()?;
+        let mut out = Vec::with_capacity(peers.len());
+        for profile in peers {
+            let is_cloud = matches!(profile.endpoint, PeerEndpoint::CloudPull { .. });
+            let is_remote = matches!(profile.endpoint, PeerEndpoint::Remote { .. });
+            let (inbound_mode, can_push_inbound, supports_pull_inbox) = if is_cloud {
+                (InboundMode::PullInbox, false, true)
+            } else if is_remote {
+                (InboundMode::PushCli, false, false)
+            } else {
+                (InboundMode::PushCli, false, true)
+            };
+            let (active_sessions, busy, unacked_deliveries) = if is_cloud {
+                let unacked = self.store.count_unacked_deliveries(Some(&profile.id))?;
+                (0, unacked > 0, unacked)
+            } else if is_remote {
+                (0, false, 0)
+            } else {
+                let sessions = self.store.list_sessions(Some(&profile.id))?;
+                let active = sessions
+                    .iter()
+                    .filter(|s| s.run_state != RunState::Offline)
+                    .count();
+                let busy = sessions.iter().any(|s| s.run_state == RunState::Busy);
+                (active, busy, 0)
+            };
+            let queued_deliveries = self.store.count_queued_deliveries(Some(&profile.id))?;
+            out.push(PeerStatusSummary {
+                profile: redact_peer_profile(profile),
+                online: false,
+                active_sessions,
+                queued_deliveries,
+                inbound_mode,
+                can_push_inbound,
+                supports_pull_inbox,
+                busy,
+                unacked_deliveries,
+                last_poll_at: None,
+            });
+        }
+        Ok(out)
+    }
+
     /// Lists sessions for `peer_id` applying `filter`. Delegates to a registered
-    /// [`HarnessRuntimeAdapter`] when present (enriched with SessionGraph history).
+    /// [`HarnessRuntimeAdapter`] when present (enriched with cached SessionGraph history).
+    /// Coalesces concurrent requests per peer via single-flight and caches remote results for 15s.
     pub async fn list_sessions_filtered_for_peer(
         &self,
         peer_id: &str,
@@ -1422,26 +1633,94 @@ impl HubState {
             .store
             .resolve_peer(peer_id)?
             .ok_or_else(|| FlockError::NotFound(format!("unknown peer '{peer_id}'")))?;
-        let canonical_id = peer.id.as_str();
+        let canonical_id = peer.id.clone();
+        let is_remote = matches!(peer.endpoint, PeerEndpoint::Remote { .. });
 
-        if matches!(peer.endpoint, PeerEndpoint::Remote { .. }) {
-            return self
+        if is_remote
+            && let Some(cached) = self.remote_sessions_cache.read().await.get(&canonical_id)
+            && cached.0.elapsed() < Duration::from_secs(15)
+        {
+            return Ok(apply_session_filter(cached.1.clone(), filter));
+        }
+
+        let (tx, rx, is_leader) = {
+            let mut inflight = self.sessions_inflight.lock().await;
+            if let Some(existing_tx) = inflight.get(&canonical_id) {
+                (None, Some(existing_tx.subscribe()), false)
+            } else {
+                let (tx, _rx) = tokio::sync::broadcast::channel(16);
+                inflight.insert(canonical_id.clone(), tx.clone());
+                (Some(tx), None, true)
+            }
+        };
+
+        if !is_leader {
+            let mut rx = rx.expect("follower has rx");
+            match rx.recv().await {
+                Ok(Ok(all)) => return Ok(apply_session_filter(all, filter)),
+                Ok(Err(msg)) => return Err(FlockError::Internal(msg)),
+                Err(_) => return Err(FlockError::Internal("session fetch cancelled".to_string())),
+            }
+        }
+
+        let fetch_res: Result<Vec<SessionRef>> = if is_remote {
+            let res = self
                 .federation
-                .list_remote_sessions(self, &peer, filter)
+                .list_remote_sessions(self, &peer, &SessionFilter::default())
                 .await;
-        }
-
-        if let Some(adapter) = self.runtime_adapter(peer.harness_kind) {
-            let live_sessions = adapter
+            if let Ok(ref rows) = res {
+                self.remote_sessions_cache
+                    .write()
+                    .await
+                    .insert(canonical_id.clone(), (Instant::now(), rows.clone()));
+            }
+            res
+        } else if let Some(adapter) = self.runtime_adapter(peer.harness_kind) {
+            match adapter
                 .list_sessions(&peer, &SessionFilter::default())
-                .await?;
-            let merged = self
-                .enrich_sessions_with_sessiongraph(canonical_id, peer.harness_kind, live_sessions)
-                .await;
-            return Ok(apply_session_filter(merged, filter));
+                .await
+            {
+                Ok(live_sessions) => Ok(self
+                    .enrich_sessions_with_sessiongraph(
+                        &canonical_id,
+                        peer.harness_kind,
+                        live_sessions,
+                    )
+                    .await),
+                Err(e) => Err(e),
+            }
+        } else {
+            self.store
+                .list_sessions_filtered(Some(&canonical_id), &SessionFilter::default())
+        };
+
+        {
+            let mut inflight = self.sessions_inflight.lock().await;
+            inflight.remove(&canonical_id);
+        }
+        if let Some(tx) = tx {
+            match &fetch_res {
+                Ok(rows) => {
+                    let _ = tx.send(Ok(rows.clone()));
+                }
+                Err(err) => {
+                    let _ = tx.send(Err(err.to_string()));
+                }
+            }
         }
 
-        self.store.list_sessions_filtered(Some(canonical_id), filter)
+        fetch_res.map(|rows| apply_session_filter(rows, filter))
+    }
+
+    fn sessiongraph_db_stamp(&self) -> (Option<(SystemTime, u64)>, Option<(SystemTime, u64)>) {
+        let db = self.sessiongraph.index_path();
+        let wal = PathBuf::from(format!("{}-wal", db.display()));
+        let meta = |p: &std::path::Path| {
+            std::fs::metadata(p)
+                .ok()
+                .map(|m| (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len()))
+        };
+        (meta(db), meta(&wal))
     }
 
     async fn enrich_sessions_with_sessiongraph(
@@ -1457,20 +1736,31 @@ impl HubState {
         }
 
         if let Some(sg_source) = sessiongraph_source_for_harness(harness_kind) {
-            let sg = Arc::clone(&self.sessiongraph);
-            let source_owned = sg_source.to_string();
-            let sg_rows = tokio::task::spawn_blocking(move || {
-                sg.query(SessionGraphQuery {
-                    operation: Some("timeline".to_string()),
-                    source: Some(source_owned),
-                    limit: Some(200),
-                    ..Default::default()
-                })
-            })
-            .await;
+            let stamp = self.sessiongraph_db_stamp();
+            let cached_rows = self.sg_timeline_cache.lock().ok().and_then(|guard| {
+                let (c_stamp, rows) = guard.get(sg_source)?;
+                (*c_stamp == stamp).then(|| rows.clone())
+            });
 
-            if let Ok(Ok(val)) = sg_rows {
-                if let Some(arr) = val.get("sessions").and_then(Value::as_array) {
+            let rows = if let Some(hit) = cached_rows {
+                hit
+            } else {
+                let sg = Arc::clone(&self.sessiongraph);
+                let source_owned = sg_source.to_string();
+                let sg_rows = tokio::task::spawn_blocking(move || {
+                    sg.query(SessionGraphQuery {
+                        operation: Some("timeline".to_string()),
+                        source: Some(source_owned),
+                        limit: Some(200),
+                        ..Default::default()
+                    })
+                })
+                .await;
+
+                let mut parsed_rows = Vec::new();
+                if let Ok(Ok(val)) = sg_rows
+                    && let Some(arr) = val.get("sessions").and_then(Value::as_array)
+                {
                     for item in arr {
                         let Some(sid) = item
                             .get("sessionId")
@@ -1495,32 +1785,47 @@ impl HubState {
                         let raw_last_at =
                             item.get("lastAt").and_then(Value::as_i64).unwrap_or(0);
                         let updated_at = normalize_timestamp_secs(raw_last_at);
-
-                        if let Some(existing) = by_id.get_mut(sid) {
-                            if existing.title.is_none() {
-                                existing.title = title;
-                            }
-                            if existing.workspace_path.is_none() {
-                                existing.workspace_path = workspace;
-                            }
-                            if updated_at > existing.updated_at {
-                                existing.updated_at = updated_at;
-                            }
-                        } else {
-                            by_id.insert(
-                                sid.to_string(),
-                                SessionRef {
-                                    peer_id: peer_id.to_string(),
-                                    session_id: sid.to_string(),
-                                    title,
-                                    workspace_path: workspace,
-                                    run_state: RunState::Offline,
-                                    updated_at,
-                                    summary: None,
-                                },
-                            );
-                        }
+                        parsed_rows.push(SessionRef {
+                            peer_id: String::new(),
+                            session_id: sid.to_string(),
+                            title,
+                            workspace_path: workspace,
+                            run_state: RunState::Offline,
+                            updated_at,
+                            summary: None,
+                        });
                     }
+                }
+                if let Ok(mut guard) = self.sg_timeline_cache.lock() {
+                    guard.insert(sg_source.to_string(), (stamp, parsed_rows.clone()));
+                }
+                parsed_rows
+            };
+
+            for item in rows {
+                if let Some(existing) = by_id.get_mut(&item.session_id) {
+                    if existing.title.is_none() {
+                        existing.title = item.title;
+                    }
+                    if existing.workspace_path.is_none() {
+                        existing.workspace_path = item.workspace_path;
+                    }
+                    if item.updated_at > existing.updated_at {
+                        existing.updated_at = item.updated_at;
+                    }
+                } else {
+                    by_id.insert(
+                        item.session_id.clone(),
+                        SessionRef {
+                            peer_id: peer_id.to_string(),
+                            session_id: item.session_id,
+                            title: item.title,
+                            workspace_path: item.workspace_path,
+                            run_state: RunState::Offline,
+                            updated_at: item.updated_at,
+                            summary: None,
+                        },
+                    );
                 }
             }
         }
