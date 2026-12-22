@@ -86,6 +86,7 @@ export interface Messages {
     hopBadge: string;
     streaming: string;
     deliveryTooltipError: string;
+    deliveryTooltipWaitReason: string;
     deliveryTooltipAttempts: string;
     cancelDeliveryTitle: string;
     retryDeliveryTitle: string;
@@ -225,6 +226,8 @@ export interface Messages {
     cloudStatusOnline: string;
     cloudStatusOffline: string;
     cloudBusyBadge: string;
+    stalledBadge: string;
+    remoteWaitingBadge: string;
     cloudUnackedLabel: string;
     cloudLastPollLabel: string;
     cloudNeverPolled: string;
@@ -1158,6 +1161,7 @@ const EN_MESSAGES: Messages = {
     hopBadge: "hop #{count}",
     streaming: "Streaming...",
     deliveryTooltipError: "Error: {error}",
+    deliveryTooltipWaitReason: "Waiting: {reason}",
     deliveryTooltipAttempts: "Attempts: {attempts}",
     cancelDeliveryTitle: "Cancel queued delivery",
     retryDeliveryTitle: "Retry delivery",
@@ -1166,6 +1170,7 @@ const EN_MESSAGES: Messages = {
       waiting_idle: "WaitingIdle",
       debouncing: "Debouncing",
       dispatched: "Dispatched",
+      remote_waiting: "In remote room (waiting)",
       delivered: "Delivered",
       failed: "Failed",
       cancelled: "Cancelled",
@@ -1334,6 +1339,8 @@ const EN_MESSAGES: Messages = {
     cloudStatusOnline: "Online",
     cloudStatusOffline: "Offline",
     cloudBusyBadge: "Busy",
+    stalledBadge: "Stalled ({count})",
+    remoteWaitingBadge: "Remote waiting ({count})",
     cloudUnackedLabel: "{count} unacked",
     cloudLastPollLabel: "Last poll: {time}",
     cloudNeverPolled: "Never polled",
@@ -2579,6 +2586,7 @@ const ZH_MESSAGES: Messages = {
     hopBadge: "第 {count} 跳",
     streaming: "流式输出中...",
     deliveryTooltipError: "错误：{error}",
+    deliveryTooltipWaitReason: "等待原因：{reason}",
     deliveryTooltipAttempts: "尝试次数：{attempts}",
     cancelDeliveryTitle: "取消此投递",
     retryDeliveryTitle: "重新投递",
@@ -2587,6 +2595,7 @@ const ZH_MESSAGES: Messages = {
       waiting_idle: "等待空闲",
       debouncing: "防抖合并中",
       dispatched: "已派发",
+      remote_waiting: "已到对端房间（未进会话）",
       delivered: "已送达",
       failed: "失败",
       cancelled: "已取消",
@@ -2752,6 +2761,8 @@ const ZH_MESSAGES: Messages = {
     cloudStatusOnline: "在线",
     cloudStatusOffline: "离线",
     cloudBusyBadge: "忙碌",
+    stalledBadge: "疑似卡住 ({count})",
+    remoteWaitingBadge: "对端等待 ({count})",
     cloudUnackedLabel: "{count} 条未确认",
     cloudLastPollLabel: "最近轮询：{time}",
     cloudNeverPolled: "尚未轮询",

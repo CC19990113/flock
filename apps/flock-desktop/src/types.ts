@@ -72,6 +72,9 @@ export interface PeerStatusSummary extends PeerProfile {
   busy?: boolean;
   unacked_deliveries?: number;
   last_poll_at?: number;
+  busy_sessions?: number;
+  stalled_sessions?: number;
+  remote_waiting_deliveries?: number;
 }
 
 export type RunState = "idle" | "busy" | "waiting_approval" | "offline";
@@ -84,6 +87,8 @@ export interface SessionRef {
   run_state: RunState;
   updated_at: number;
   summary?: string | null;
+  stalled?: boolean;
+  busy_since?: number | null;
 }
 
 export type SessionStrategy =
@@ -101,6 +106,7 @@ export type DeliveryStatus =
   | "waiting_idle"
   | "debouncing"
   | "dispatched"
+  | "remote_waiting"
   | "delivered"
   | "failed"
   | "cancelled";
@@ -169,6 +175,10 @@ export interface DeliveryRecord {
   created_at: number;
   updated_at: number;
   delivered_at?: number | null;
+  wait_reason?: string | null;
+  remote_delivery_id?: string | null;
+  remote_status?: DeliveryStatus | null;
+  remote_wait_reason?: string | null;
 }
 
 export interface HealthResponse {
@@ -194,6 +204,9 @@ export interface StatusResponse {
   peers: PeerStatusSummary[];
   sleeping?: boolean;
   idle_sleep_minutes?: number;
+  remote_waiting_deliveries?: number;
+  stalled_sessions?: SessionRef[];
+  blocked_deliveries?: DeliveryRecord[];
 }
 
 export interface SendMessageRequest {
@@ -268,6 +281,9 @@ export interface UiSnapshotPayload {
   goals?: GoalDetail[];
   sleeping?: boolean;
   idle_sleep_minutes?: number;
+  remote_waiting_deliveries?: number;
+  stalled_sessions?: SessionRef[];
+  blocked_deliveries?: DeliveryRecord[];
 }
 
 export type StreamDeltaKind =

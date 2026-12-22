@@ -705,6 +705,20 @@ export const RosterView: React.FC<RosterViewProps> = ({
                           : ""}
                       </span>
                     )}
+                    {(peer.stalled_sessions ?? 0) > 0 && (
+                      <span className="pill red" style={{ fontSize: 10, padding: "1px 6px" }}>
+                        {fmt(t.roster.stalledBadge, {
+                          count: peer.stalled_sessions ?? 0,
+                        })}
+                      </span>
+                    )}
+                    {(peer.remote_waiting_deliveries ?? 0) > 0 && (
+                      <span className="pill amber" style={{ fontSize: 10, padding: "1px 6px" }}>
+                        {fmt(t.roster.remoteWaitingBadge, {
+                          count: peer.remote_waiting_deliveries ?? 0,
+                        })}
+                      </span>
+                    )}
                     <span className={`pill ${meta.tone}`}>
                       {getHarnessShortLabel(t, visualKind)}
                     </span>
