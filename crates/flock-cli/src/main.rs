@@ -230,6 +230,8 @@ enum Commands {
     },
     /// Query live flockd daemon status
     Status,
+    /// List deliveries with waiting reasons and remote sync status
+    Deliveries(DeliveriesArgs),
     /// Detect installed harnesses and Flock integration status
     Detect,
     /// Install/apply Flock adapter wiring for harnesses (Zero-Interference guarded)
@@ -587,6 +589,25 @@ enum ServiceAction {
         #[arg(long)]
         launchd: bool,
     },
+}
+
+#[derive(Args)]
+struct DeliveriesArgs {
+    /// Filter by delivery status (queued, waiting_idle, debouncing, dispatched, remote_waiting, delivered, failed, cancelled)
+    #[arg(long)]
+    status: Option<String>,
+    /// Filter by target peer ID
+    #[arg(long)]
+    peer: Option<String>,
+    /// Filter by room ID
+    #[arg(long)]
+    room: Option<String>,
+    /// Show only non-terminal deliveries (queued, waiting_idle, debouncing, dispatched, remote_waiting)
+    #[arg(long)]
+    pending: bool,
+    /// Maximum deliveries to return
+    #[arg(long, default_value_t = 50)]
+    limit: usize,
 }
 
 #[derive(Subcommand)]
@@ -1249,6 +1270,7 @@ fn command_label(cmd: &Commands) -> String {
         Commands::Web { .. } => "web".to_string(),
         Commands::SelfUpdate { .. } => "self-update".to_string(),
         Commands::Status => "status".to_string(),
+        Commands::Deliveries(_) => "deliveries".to_string(),
         Commands::Detect => "detect".to_string(),
         Commands::Apply { .. } => "apply".to_string(),
         Commands::Rollback { .. } => "rollback".to_string(),
@@ -1533,26 +1555,153 @@ async fn execute_command(
             print_output(&v, json_out, |val| {
                 let sleeping = val["sleeping"].as_bool().unwrap_or(false);
                 let idle_mins = val["idle_sleep_minutes"].as_u64().unwrap_or(30);
+                let remote_waiting = val["remote_waiting_deliveries"].as_u64().unwrap_or(0);
+                let stalled_count = val["stalled_sessions"]
+                    .as_array()
+                    .map_or(0, |a| a.len());
                 println!(
-                    "paused: {} | sleeping: {} (auto: {}m) | uptime: {}s | peers_online: {} | queued_deliveries: {}",
+                    "paused: {} | sleeping: {} (auto: {}m) | uptime: {}s | peers_online: {} | queued_deliveries: {} | remote_waiting: {} | stalled_sessions: {}",
                     val["paused"],
                     sleeping,
                     idle_mins,
                     val["uptime_secs"],
                     val["peers_online"],
-                    val["queued_deliveries"]
+                    val["queued_deliveries"],
+                    remote_waiting,
+                    stalled_count
                 );
                 if let Some(peers) = val["peers"].as_array() {
                     for p in peers {
+                        let busy_s = p["busy_sessions"].as_u64().unwrap_or(0);
+                        let stalled_s = p["stalled_sessions"].as_u64().unwrap_or(0);
+                        let rw = p["remote_waiting_deliveries"].as_u64().unwrap_or(0);
+                        let mut extra = String::new();
+                        if busy_s > 0 {
+                            extra.push_str(&format!(" busy={busy_s}"));
+                        }
+                        if stalled_s > 0 {
+                            extra.push_str(&format!(" stalled={stalled_s}"));
+                        }
+                        if rw > 0 {
+                            extra.push_str(&format!(" remote_waiting={rw}"));
+                        }
                         println!(
-                            "  - {} ({}) online={} active_sessions={} queued={}",
+                            "  - {} ({}) online={} active_sessions={} queued={}{}",
                             p["id"].as_str().unwrap_or(""),
                             p["display_name"].as_str().unwrap_or(""),
                             p["online"],
                             p["active_sessions"],
-                            p["queued_deliveries"]
+                            p["queued_deliveries"],
+                            extra
                         );
                     }
+                }
+                if let Some(stalled) = val["stalled_sessions"].as_array()
+                    && !stalled.is_empty()
+                {
+                    let now_secs = flock_core::now_unix_secs();
+                    println!("stalled_sessions:");
+                    for s in stalled {
+                        let busy_since = s["busy_since"].as_i64().unwrap_or(0);
+                        let age = if busy_since > 0 {
+                            format!("{}s", now_secs.saturating_sub(busy_since))
+                        } else {
+                            "?".to_string()
+                        };
+                        println!(
+                            "  ! {} session={} stuck_for={} title={}",
+                            s["peer_id"].as_str().unwrap_or(""),
+                            s["session_id"].as_str().unwrap_or(""),
+                            age,
+                            s["title"].as_str().unwrap_or("-")
+                        );
+                    }
+                }
+                if let Some(blocked) = val["blocked_deliveries"].as_array()
+                    && !blocked.is_empty()
+                {
+                    println!("blocked_deliveries:");
+                    for d in blocked {
+                        let status = d["status"].as_str().unwrap_or("");
+                        let remote_status = d["remote_status"]
+                            .as_str()
+                            .map(|rs| format!(" (remote={rs})"))
+                            .unwrap_or_default();
+                        let reason = d["remote_wait_reason"]
+                            .as_str()
+                            .or_else(|| d["wait_reason"].as_str())
+                            .or_else(|| d["last_error"].as_str())
+                            .unwrap_or("-");
+                        println!(
+                            "  * {} -> {} session={} status={}{} reason={}",
+                            d["id"].as_str().unwrap_or(""),
+                            d["target_peer"].as_str().unwrap_or(""),
+                            d["target_session"].as_str().unwrap_or("-"),
+                            status,
+                            remote_status,
+                            reason
+                        );
+                    }
+                }
+            });
+            Ok(())
+        }
+        Commands::Deliveries(args) => {
+            let mut query_parts = vec![format!("limit={}", args.limit.clamp(1, 1000))];
+            if let Some(ref st) = args.status {
+                query_parts.push(format!("status={}", urlencode_simple(st.trim())));
+            }
+            if let Some(ref peer) = args.peer {
+                query_parts.push(format!("peer={}", urlencode_simple(peer.trim())));
+            }
+            if let Some(ref room) = args.room {
+                query_parts.push(format!("room_id={}", urlencode_simple(room.trim())));
+            }
+            if args.pending {
+                query_parts.push("pending_only=true".to_string());
+            }
+            let url = format!("{base_url}/api/v1/deliveries?{}", query_parts.join("&"));
+            let v: Value = get_json(client, &url).await?;
+            print_output(&v, json_out, |val| {
+                let Some(arr) = val.as_array() else {
+                    println!("(no deliveries)");
+                    return;
+                };
+                if arr.is_empty() {
+                    println!("(no matching deliveries)");
+                    return;
+                }
+                let now_ms = flock_core::now_unix_ms();
+                for d in arr {
+                    let status = d["status"].as_str().unwrap_or("");
+                    let remote_st = d["remote_status"]
+                        .as_str()
+                        .map(|s| format!(" (remote={s})"))
+                        .unwrap_or_default();
+                    let created_ms = d["created_at"].as_i64().unwrap_or(now_ms);
+                    let age_s = now_ms.saturating_sub(created_ms) / 1000;
+                    let reason = d["remote_wait_reason"]
+                        .as_str()
+                        .or_else(|| d["wait_reason"].as_str())
+                        .or_else(|| d["last_error"].as_str())
+                        .unwrap_or("");
+                    let reason_part = if reason.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" | reason={reason}")
+                    };
+                    println!(
+                        "{} status={}{} peer={} session={} attempts={} age={}s room={}{}",
+                        d["id"].as_str().unwrap_or(""),
+                        status,
+                        remote_st,
+                        d["target_peer"].as_str().unwrap_or(""),
+                        d["target_session"].as_str().unwrap_or("-"),
+                        d["attempts"].as_u64().unwrap_or(0),
+                        age_s,
+                        d["room_id"].as_str().unwrap_or(""),
+                        reason_part
+                    );
                 }
             });
             Ok(())
@@ -1868,7 +2017,7 @@ async fn execute_command(
             anyhow::ensure!(!content.is_empty(), "provide --content or message text");
 
             let strategy = if let Some(sid) = args.session {
-                SessionStrategy::Existing { session_id: sid }
+                SessionStrategy::Existing { session_id: sid, fallback_to_new: false }
             } else if args.new_session {
                 SessionStrategy::New {
                     title: args.title,
@@ -3376,13 +3525,49 @@ async fn run_daemon(addr_override: Option<String>) -> Result<()> {
             let _ = std::fs::remove_file(&lock_file);
             res?;
         }
-        _ = tokio::signal::ctrl_c() => {
-            tracing::info!("shutting down flockd");
+        sig = daemon_shutdown_signal() => {
+            tracing::info!(signal = sig, "shutting down flockd");
             let _ = std::fs::remove_file(&pid_file);
             let _ = std::fs::remove_file(&lock_file);
         }
     }
     Ok(())
+}
+
+async fn daemon_shutdown_signal() -> &'static str {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => "SIGINT",
+                    _ = sigterm.recv() => "SIGTERM",
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+                "SIGINT"
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        "SIGINT"
+    }
+}
+
+fn urlencode_simple(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -3500,12 +3685,98 @@ async fn run_service_macos(
                         anyhow::bail!("launchctl kickstart/bootstrap failed: {}", stderr.trim());
                     }
                 } else {
-                    let stderr = String::from_utf8_lossy(&kick.stderr);
-                    anyhow::bail!("launchctl kickstart failed: {}", stderr.trim());
+                    // LaunchAgent not installed (e.g. daemon started by Flock.app directly).
+                    // Gracefully SIGTERM the running daemon and spawn a fresh one.
+                    let health_url = format!("{base_url}/healthz");
+                    let running_pid = match client
+                        .get(&health_url)
+                        .timeout(Duration::from_millis(900))
+                        .send()
+                        .await
+                    {
+                        Ok(resp) if resp.status().is_success() => resp
+                            .json::<Value>()
+                            .await
+                            .ok()
+                            .and_then(|v| v["pid"].as_u64())
+                            .map(|p| p as u32),
+                        _ => std::fs::read_to_string(flock_home().join("flockd.pid"))
+                            .ok()
+                            .and_then(|s| s.trim().parse::<u32>().ok()),
+                    };
+                    if let Some(pid) = running_pid.filter(|&p| p > 0) {
+                        let _ = Command::new("kill")
+                            .args(["-TERM", &pid.to_string()])
+                            .status();
+                        let stop_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+                        while tokio::time::Instant::now() < stop_deadline {
+                            let still_up = client
+                                .get(&health_url)
+                                .timeout(Duration::from_millis(250))
+                                .send()
+                                .await
+                                .is_ok_and(|r| r.status().is_success());
+                            if !still_up {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(120)).await;
+                        }
+                    }
+                    let exe = std::env::current_exe().context("failed to locate flock executable")?;
+                    let log_dir = logs_dir();
+                    std::fs::create_dir_all(&log_dir)?;
+                    let log_path = log_dir.join("flockd.log");
+                    let (stdout_cfg, stderr_cfg) = match std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&log_path)
+                    {
+                        Ok(file) => match file.try_clone() {
+                            Ok(err_f) => (
+                                std::process::Stdio::from(file),
+                                std::process::Stdio::from(err_f),
+                            ),
+                            Err(_) => (
+                                std::process::Stdio::from(file),
+                                std::process::Stdio::null(),
+                            ),
+                        },
+                        Err(_) => (std::process::Stdio::null(), std::process::Stdio::null()),
+                    };
+                    Command::new(&exe)
+                        .arg("daemon")
+                        .stdin(std::process::Stdio::null())
+                        .stdout(stdout_cfg)
+                        .stderr(stderr_cfg)
+                        .spawn()
+                        .context("failed to spawn flockd directly")?;
+                    let up_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                    while tokio::time::Instant::now() < up_deadline {
+                        if client
+                            .get(&health_url)
+                            .timeout(Duration::from_millis(300))
+                            .send()
+                            .await
+                            .is_ok_and(|r| r.status().is_success())
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                    }
+                    let val = json!({
+                        "restarted": true,
+                        "mode": "direct_process",
+                        "label": LAUNCHD_LABEL,
+                    });
+                    print_output(&val, as_json, |_| {
+                        println!("Restarted flockd directly (LaunchAgent {LAUNCHD_LABEL} not installed)");
+                    });
+                    return Ok(());
                 }
             }
             let val = json!({
                 "restarted": true,
+                "mode": "launchd",
                 "label": LAUNCHD_LABEL,
             });
             print_output(&val, as_json, |_| {
@@ -6091,5 +6362,33 @@ mod tests {
             Some(hash.as_str())
         );
         assert_eq!(parse_sha256_manifest(&manifest, "missing.tar.gz"), None);
+    }
+
+    #[test]
+    fn parses_deliveries_subcommand_flags() {
+        let cli = Cli::try_parse_from([
+            "flock",
+            "deliveries",
+            "--pending",
+            "--peer",
+            "antigravity",
+            "--status",
+            "waiting_idle",
+            "--room",
+            "room-123",
+            "--limit",
+            "20",
+        ])
+        .expect("deliveries args should parse");
+        match cli.command {
+            Commands::Deliveries(args) => {
+                assert!(args.pending);
+                assert_eq!(args.peer.as_deref(), Some("antigravity"));
+                assert_eq!(args.status.as_deref(), Some("waiting_idle"));
+                assert_eq!(args.room.as_deref(), Some("room-123"));
+                assert_eq!(args.limit, 20);
+            }
+            _ => panic!("expected Deliveries command"),
+        }
     }
 }

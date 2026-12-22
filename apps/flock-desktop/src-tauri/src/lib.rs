@@ -162,6 +162,24 @@ impl DaemonChild {
     fn kill_if_owned(&self) {
         if let Ok(mut guard) = self.0.lock() {
             if let Some(mut child) = guard.take() {
+                #[cfg(unix)]
+                {
+                    let pid = child.id();
+                    let _ = Command::new("kill")
+                        .args(["-TERM", &pid.to_string()])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                    let deadline = std::time::Instant::now() + Duration::from_millis(1500);
+                    while std::time::Instant::now() < deadline {
+                        match child.try_wait() {
+                            Ok(Some(_)) => return,
+                            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+                            Err(_) => break,
+                        }
+                    }
+                }
                 let _ = child.kill();
                 let _ = child.wait();
             }
