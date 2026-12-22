@@ -39,6 +39,19 @@ pub struct PeerStatusSummary {
     pub last_poll_at: Option<i64>,
 }
 
+pub const DEFAULT_IDLE_SLEEP_MINUTES: u32 = 30;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SleepStatusPayload {
+    pub sleeping: bool,
+    pub idle_sleep_minutes: u32,
+    pub last_activity_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sleeping_since: Option<i64>,
+    #[serde(default)]
+    pub active_blockers: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatusResponse {
     pub paused: bool,
@@ -46,6 +59,10 @@ pub struct StatusResponse {
     pub peers_online: usize,
     pub queued_deliveries: usize,
     pub peers: Vec<PeerStatusSummary>,
+    #[serde(default)]
+    pub sleeping: bool,
+    #[serde(default)]
+    pub idle_sleep_minutes: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -231,6 +248,10 @@ pub struct UiSnapshotPayload {
     pub deliveries: Vec<DeliveryRecord>,
     #[serde(default)]
     pub goals: Vec<GoalDetail>,
+    #[serde(default)]
+    pub sleeping: bool,
+    #[serde(default)]
+    pub idle_sleep_minutes: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -446,6 +467,7 @@ pub enum WsUiEvent {
     StreamDelta(StreamDeltaPayload),
     ApprovalBlocked(ApprovalBlockedPayload),
     PauseChanged(PauseChangedPayload),
+    SleepChanged(SleepStatusPayload),
     SessionGraphProgress(SessionGraphProgressPayload),
     GoalUpdated(GoalDetail),
     GoalAttention(GoalAttentionPayload),

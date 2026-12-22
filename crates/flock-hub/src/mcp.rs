@@ -791,6 +791,17 @@ impl FlockMcpServer {
         ctx: RequestContext<RoleServer>,
         Parameters(params): Parameters<WaitInboxParams>,
     ) -> Result<CallToolResult, ErrorData> {
+        struct ActiveWaiterGuard(Arc<std::sync::atomic::AtomicUsize>);
+        impl Drop for ActiveWaiterGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            }
+        }
+        self.state
+            .active_waiters
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let _waiter_guard = ActiveWaiterGuard(Arc::clone(&self.state.active_waiters));
+
         let caller_peer = params
             .peer_id
             .as_deref()

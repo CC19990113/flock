@@ -12,6 +12,7 @@ import {
   Globe,
   History,
   MessageSquare,
+  Moon,
   PanelLeftClose,
   PanelLeftOpen,
   PauseCircle,
@@ -23,6 +24,7 @@ import {
   Settings,
   ShieldAlert,
   Sparkles,
+  Sun,
   Target,
   Terminal,
   Users,
@@ -327,6 +329,13 @@ export const App: React.FC = () => {
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [uptimeSecs, setUptimeSecs] = useState<number>(0);
   const [paused, setPaused] = useState(false);
+  const [sleeping, setSleeping] = useState(false);
+  const [idleSleepMinutes, setIdleSleepMinutes] = useState(30);
+  const [sleepBusy, setSleepBusy] = useState(false);
+  const sleepingRef = useRef(false);
+  sleepingRef.current = sleeping;
+  const wsConnectedRef = useRef(false);
+  const refreshInFlightRef = useRef(false);
 
   const [peers, setPeers] = useState<PeerStatusSummary[]>([]);
   const [harnesses, setHarnesses] = useState<HarnessDetection[]>([]);
@@ -646,61 +655,102 @@ export const App: React.FC = () => {
     }
   }, []);
 
-  const refreshAll = useCallback(async () => {
-    try {
-      const [h, st, rms, delivs, gls, fed] = await Promise.all([
-        api.healthz(),
-        api.status(),
-        api.listRooms(),
-        api.listDeliveries(),
-        api.listGoals().catch(() => [] as GoalDetail[]),
-        api.getFederationStatus().catch(() => null),
-      ]);
-      setHealth(h);
-      setPaused(st.paused);
-      setUptimeSecs(st.uptime_secs);
-      setPeers(st.peers);
-      setRooms(rms);
-      setDeliveries(delivs);
-      setGoals(gls);
-      if (fed) setFederationStatus(fed);
-      setOnline(true);
-      setReconnecting(false);
-      setAuthSyncing(false);
-
-      const sessionLists = await Promise.all(
-        st.peers.map((p) => api.listPeerSessions(p.id).catch(() => [] as SessionRef[]))
-      );
-      setSessions(sessionLists.flat());
-
-      const activeFallbackRoom = rms.find((r) => !r.archived)?.id ?? "";
-      const targetRoom =
-        rms.length === 0
-          ? ""
-          : rms.some((r) => r.id === selectedRoomRef.current)
-            ? selectedRoomRef.current
-            : activeFallbackRoom;
-
-      if (targetRoom !== selectedRoomRef.current) {
-        setSelectedRoomId(targetRoom);
-      }
-      if (targetRoom) {
-        const msgs = await api.listRoomMessages(targetRoom).catch(() => [] as ChatMessage[]);
-        setMessages((prev) => {
-          const other = prev.filter((m) => m.room_id !== targetRoom);
-          return [...other, ...msgs];
-        });
-      }
-    } catch (err) {
-      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
-        setAuthSyncing(true);
-      } else {
+  const refreshAll = useCallback(
+    async (opts?: { includeSessions?: boolean; passive?: boolean }) => {
+      if (refreshInFlightRef.current) return;
+      refreshInFlightRef.current = true;
+      const includeSessions = opts?.includeSessions ?? true;
+      const passive = opts?.passive ?? false;
+      try {
+        const [h, st, rms, delivs, gls, fed] = await Promise.all([
+          api.healthz(),
+          api.status({ passive }),
+          passive && sleepingRef.current
+            ? Promise.resolve(null)
+            : api.listRooms().catch(() => null),
+          passive && sleepingRef.current
+            ? Promise.resolve(null)
+            : api.listDeliveries().catch(() => null),
+          passive && sleepingRef.current
+            ? Promise.resolve(null)
+            : api.listGoals().catch(() => null),
+          passive && sleepingRef.current
+            ? Promise.resolve(null)
+            : api.getFederationStatus().catch(() => null),
+        ]);
+        setHealth(h);
+        setPaused(st.paused);
+        setUptimeSecs(st.uptime_secs);
+        setPeers(st.peers);
+        if (typeof st.sleeping === "boolean") {
+          setSleeping(st.sleeping);
+        }
+        if (typeof st.idle_sleep_minutes === "number") {
+          setIdleSleepMinutes(st.idle_sleep_minutes);
+        }
+        if (rms) setRooms(rms);
+        if (delivs) setDeliveries(delivs);
+        if (gls) setGoals(gls);
+        if (fed) setFederationStatus(fed);
+        setOnline(true);
+        setReconnecting(false);
         setAuthSyncing(false);
+
+        if (includeSessions && !st.sleeping) {
+          // Only query local online peers here; remote federated peers update on-demand / via WS
+          // so periodic refreshes never fan out cross-machine RPC storms.
+          const localOnlinePeers = st.peers.filter(
+            (p) => p.endpoint.kind === "local" && p.online
+          );
+          if (localOnlinePeers.length > 0) {
+            const sessionLists = await Promise.all(
+              localOnlinePeers.map((p) =>
+                api.listPeerSessions(p.id).catch(() => [] as SessionRef[])
+              )
+            );
+            const fetchedIds = new Set(localOnlinePeers.map((p) => p.id));
+            const flat = sessionLists.flat();
+            setSessions((prev) => [
+              ...prev.filter((s) => !fetchedIds.has(s.peer_id)),
+              ...flat,
+            ]);
+          }
+        }
+
+        if (rms) {
+          const activeFallbackRoom = rms.find((r) => !r.archived)?.id ?? "";
+          const targetRoom =
+            rms.length === 0
+              ? ""
+              : rms.some((r) => r.id === selectedRoomRef.current)
+                ? selectedRoomRef.current
+                : activeFallbackRoom;
+
+          if (targetRoom !== selectedRoomRef.current) {
+            setSelectedRoomId(targetRoom);
+          }
+          if (targetRoom && !st.sleeping) {
+            const msgs = await api.listRoomMessages(targetRoom).catch(() => [] as ChatMessage[]);
+            setMessages((prev) => {
+              const other = prev.filter((m) => m.room_id !== targetRoom);
+              return [...other, ...msgs];
+            });
+          }
+        }
+      } catch (err) {
+        if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+          setAuthSyncing(true);
+        } else {
+          setAuthSyncing(false);
+        }
+        setOnline(false);
+        setReconnecting(true);
+      } finally {
+        refreshInFlightRef.current = false;
       }
-      setOnline(false);
-      setReconnecting(true);
-    }
-  }, []);
+    },
+    []
+  );
 
   // Load messages when user switches rooms
   useEffect(() => {
@@ -743,10 +793,11 @@ export const App: React.FC = () => {
 
       ws.onopen = () => {
         backoffMs = 1000;
+        wsConnectedRef.current = true;
         setOnline(true);
         setReconnecting(false);
         setAuthSyncing(false);
-        void refreshAll();
+        void refreshAll({ includeSessions: false, passive: true });
       };
 
       ws.onmessage = (ev) => {
@@ -762,6 +813,12 @@ export const App: React.FC = () => {
               setDeliveries(snap.deliveries);
               if (snap.goals) {
                 setGoals(snap.goals);
+              }
+              if (typeof snap.sleeping === "boolean") {
+                setSleeping(snap.sleeping);
+              }
+              if (typeof snap.idle_sleep_minutes === "number") {
+                setIdleSleepMinutes(snap.idle_sleep_minutes);
               }
               if (snap.rooms.length === 0) {
                 if (selectedRoomRef.current !== "") {
@@ -953,6 +1010,11 @@ export const App: React.FC = () => {
               setPaused(parsed.payload.paused);
               break;
             }
+            case "sleep_changed": {
+              setSleeping(Boolean(parsed.payload.sleeping));
+              setIdleSleepMinutes(parsed.payload.idle_sleep_minutes);
+              break;
+            }
             case "session_graph_progress": {
               const prog = parsed.payload;
               setSgProgress(prog);
@@ -1111,6 +1173,7 @@ export const App: React.FC = () => {
       };
 
       ws.onclose = () => {
+        wsConnectedRef.current = false;
         if (disposed) return;
         setOnline(false);
         setReconnecting(true);
@@ -1148,13 +1211,20 @@ export const App: React.FC = () => {
       if (!isTauriEnv()) {
         setWebUnlockReady(true);
       }
-      void refreshAll();
+      void refreshAll({ includeSessions: true, passive: true });
       void connectWs();
     });
 
+    // Low-power background sync: pause when hidden/sleeping, avoid full peer-session scans,
+    // and back off to 60s when WebSocket push is healthy.
+    let lastPollAt = Date.now();
     const pollInterval = window.setInterval(() => {
-      void refreshAll();
-    }, 10000);
+      if (document.visibilityState === "hidden" || sleepingRef.current) return;
+      const minGap = wsConnectedRef.current ? 60000 : 15000;
+      if (Date.now() - lastPollAt < minGap) return;
+      lastPollAt = Date.now();
+      void refreshAll({ includeSessions: false, passive: true });
+    }, 15000);
 
     return () => {
       disposed = true;
@@ -1375,10 +1445,11 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (!online) return;
     const triggerWakeScan = () => {
-      if (document.visibilityState === "hidden") return;
+      if (document.visibilityState === "hidden" || sleepingRef.current) return;
       const now = Date.now();
       if (now - lastWakeDetectAtRef.current < 5000) return;
       lastWakeDetectAtRef.current = now;
+      void refreshAll({ includeSessions: false, passive: true });
       void refreshHarnesses(true);
     };
     const onVisibilityChange = () => {
@@ -2308,6 +2379,34 @@ export const App: React.FC = () => {
           </div>
         )}
 
+        {online && sleeping && (
+          <div className="banner paused" role="status">
+            <div className="banner-left">
+              <Moon size={15} />
+              <span>{t.settings.powerBannerText}</span>
+            </div>
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              disabled={sleepBusy}
+              onClick={() => {
+                setSleepBusy(true);
+                void api
+                  .wakeDaemon()
+                  .then((res) => {
+                    setSleeping(res.sleeping);
+                    setIdleSleepMinutes(res.idle_sleep_minutes);
+                    return refreshAll({ includeSessions: true });
+                  })
+                  .finally(() => setSleepBusy(false));
+              }}
+            >
+              <Sun size={12} />
+              {t.settings.powerWakeNow}
+            </button>
+          </div>
+        )}
+
         {online && paused && (
           <div className="banner paused" role="status">
             <div className="banner-left">
@@ -2441,6 +2540,43 @@ export const App: React.FC = () => {
                 onInstallUpdate={() => void handleInstallUpdate()}
                 onOpenReleaseUrl={(url) => void handleOpenExternalUrl(url)}
                 onReplayOnboarding={() => setOnboardingOpen(true)}
+                sleeping={sleeping}
+                idleSleepMinutes={idleSleepMinutes}
+                sleepBusy={sleepBusy}
+                onChangeIdleSleepMinutes={(minutes) => {
+                  setSleepBusy(true);
+                  void api
+                    .setSleepConfig(minutes)
+                    .then((res) => {
+                      setSleeping(res.sleeping);
+                      setIdleSleepMinutes(res.idle_sleep_minutes);
+                    })
+                    .catch((err) => toast.error(String(err)))
+                    .finally(() => setSleepBusy(false));
+                }}
+                onSleepDaemon={() => {
+                  setSleepBusy(true);
+                  void api
+                    .sleepDaemon(false)
+                    .then((res) => {
+                      setSleeping(res.sleeping);
+                      setIdleSleepMinutes(res.idle_sleep_minutes);
+                    })
+                    .catch((err) => toast.error(String(err)))
+                    .finally(() => setSleepBusy(false));
+                }}
+                onWakeDaemon={() => {
+                  setSleepBusy(true);
+                  void api
+                    .wakeDaemon()
+                    .then((res) => {
+                      setSleeping(res.sleeping);
+                      setIdleSleepMinutes(res.idle_sleep_minutes);
+                      return refreshAll({ includeSessions: true });
+                    })
+                    .catch((err) => toast.error(String(err)))
+                    .finally(() => setSleepBusy(false));
+                }}
               />
             )}
           </div>

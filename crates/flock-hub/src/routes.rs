@@ -25,8 +25,8 @@ use flock_core::{
     MessageWorkRecordResponse, PeerEndpoint, PeerProfile, PeerStatusSummary, Room, RoomDeletedPayload,
     RunState,
     SendMessageRequest, SendMessageResponse, SessionFilter, SessionGraphSetupResponse,
-    SessionGraphSourceDiscovery, SessionGraphSyncRequest, StatusResponse, UpdateRoomRequest,
-    WorkRecordStep, WorkStepKind, WsUiEvent,
+    SessionGraphSourceDiscovery, SessionGraphSyncRequest, SleepStatusPayload, StatusResponse,
+    UpdateRoomRequest, WorkRecordStep, WorkStepKind, WsUiEvent,
 };
 use flock_store::CommandLogFilter;
 use flock_sessiongraph::{
@@ -53,7 +53,13 @@ pub async fn healthz(State(state): State<Arc<HubState>>) -> ApiResult<HealthResp
 
 pub async fn status(State(state): State<Arc<HubState>>) -> ApiResult<StatusResponse> {
     let paused = state.store.is_paused()?;
-    let peers = state.build_peer_summaries().await?;
+    let sleeping = state.is_sleeping();
+    let idle_sleep_minutes = state.idle_sleep_minutes();
+    let peers = if sleeping {
+        state.build_peer_summaries_passive()?
+    } else {
+        state.build_peer_summaries().await?
+    };
     let peers_online = peers.iter().filter(|p| p.online).count();
     let queued_deliveries = state.store.count_queued_deliveries(None)?;
     Ok(Json(StatusResponse {
@@ -62,6 +68,8 @@ pub async fn status(State(state): State<Arc<HubState>>) -> ApiResult<StatusRespo
         peers_online,
         queued_deliveries,
         peers,
+        sleeping,
+        idle_sleep_minutes,
     }))
 }
 
@@ -404,6 +412,15 @@ pub async fn wait_goal_events(
     Query(query): Query<GoalWaitQuery>,
     State(state): State<Arc<HubState>>,
 ) -> ApiResult<Value> {
+    struct ActiveWaiterGuard(Arc<std::sync::atomic::AtomicUsize>);
+    impl Drop for ActiveWaiterGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    state.active_waiters.fetch_add(1, Ordering::AcqRel);
+    let _waiter_guard = ActiveWaiterGuard(Arc::clone(&state.active_waiters));
+
     let detail = state
         .store
         .get_goal_detail(&id)?
@@ -903,6 +920,51 @@ pub async fn control_resume(State(state): State<Arc<HubState>>) -> ApiResult<Val
     }));
     state.queue_notify.notify_one();
     Ok(Json(json!({ "paused": false })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct SleepActionRequest {
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SleepConfigRequest {
+    pub idle_sleep_minutes: u32,
+}
+
+pub async fn get_sleep_status(
+    State(state): State<Arc<HubState>>,
+) -> ApiResult<SleepStatusPayload> {
+    Ok(Json(state.sleep_status()))
+}
+
+pub async fn control_sleep(
+    State(state): State<Arc<HubState>>,
+    body: Option<Json<SleepActionRequest>>,
+) -> ApiResult<SleepStatusPayload> {
+    let force = body.map(|Json(b)| b.force).unwrap_or(false);
+    let status = state.enter_sleep(force).await?;
+    Ok(Json(status))
+}
+
+pub async fn control_wake(State(state): State<Arc<HubState>>) -> ApiResult<SleepStatusPayload> {
+    let status = state.wake_from_sleep().await;
+    Ok(Json(status))
+}
+
+pub async fn set_sleep_config(
+    State(state): State<Arc<HubState>>,
+    Json(body): Json<SleepConfigRequest>,
+) -> ApiResult<SleepStatusPayload> {
+    if body.idle_sleep_minutes > 1440 {
+        return Err(FlockError::InvalidRequest(
+            "idle_sleep_minutes must be between 0 and 1440".to_string(),
+        )
+        .into());
+    }
+    let status = state.set_idle_sleep_minutes(body.idle_sleep_minutes)?;
+    Ok(Json(status))
 }
 
 pub async fn harnesses_detect(

@@ -110,6 +110,17 @@ impl CommandLogStore {
         Ok(())
     }
 
+    /// Best-effort WAL truncate checkpoint so sleeping daemons shrink `logs.db-wal` to 0 bytes.
+    pub fn checkpoint_wal_truncate(&self) {
+        if !self.path.exists() {
+            return;
+        }
+        if let Ok(conn) = Connection::open(&self.path) {
+            let _ = conn.busy_timeout(Duration::from_millis(500));
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
+    }
+
     /// Opens a persistent single-connection handle for the Hub background log watcher.
     pub fn open_watcher_conn(&self, busy_timeout_ms: u64) -> Result<CommandLogWatcherConn> {
         let conn = self.open_connection(busy_timeout_ms)?;

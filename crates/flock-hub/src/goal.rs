@@ -699,6 +699,10 @@ pub async fn validate_and_create_goal(
 pub fn spawn_goal_worker(state: Arc<HubState>) {
     tokio::spawn(async move {
         loop {
+            if state.is_sleeping() {
+                state.sleep_wake_notify.notified().await;
+                continue;
+            }
             if let Ok(expired) = state.store.expire_stale_leases(now_unix_ms()) {
                 if !expired.is_empty() {
                     let expired_tasks: Vec<GoalTask> =
@@ -736,9 +740,16 @@ pub fn spawn_goal_worker(state: Arc<HubState>) {
                 }
             }
 
+            let wait_dur = if state.store.has_active_goals_or_tasks().unwrap_or(false) {
+                Duration::from_secs(5)
+            } else {
+                Duration::from_secs(60)
+            };
+
             tokio::select! {
                 _ = state.goal_notify.notified() => {},
-                _ = tokio::time::sleep(Duration::from_secs(5)) => {},
+                _ = state.sleep_wake_notify.notified() => {},
+                _ = tokio::time::sleep(wait_dur) => {},
             }
         }
     });

@@ -6929,14 +6929,48 @@ pub fn spawn_federation_workers(state: Arc<HubState>) {
     spawn_stream_delta_mirror(Arc::clone(&state));
 }
 
+impl FederationManager {
+    /// Suspends all active federation links and shuts down the Iroh sidecar for deep sleep.
+    pub async fn suspend_for_sleep(&self, state: &Arc<HubState>) {
+        let outbound: Vec<Arc<FederationLinkConn>> = self
+            .outbound_conns
+            .write()
+            .await
+            .drain()
+            .map(|(_, c)| c)
+            .collect();
+        for conn in outbound {
+            conn.fail_all_pending();
+            conn.close_notify.notify_one();
+        }
+        let inbound: Vec<Arc<FederationLinkConn>> = self
+            .inbound_conns
+            .write()
+            .await
+            .drain()
+            .map(|(_, c)| c)
+            .collect();
+        for conn in inbound {
+            conn.fail_all_pending();
+            conn.close_notify.notify_one();
+        }
+        self.iroh.shutdown_for_sleep(state).await;
+    }
+}
+
 fn spawn_iroh_gateway_reconciler(state: Arc<HubState>) {
     tokio::spawn(async move {
         let notifier = state.federation.iroh.reconcile_notifier();
         loop {
+            if state.is_sleeping() {
+                state.sleep_wake_notify.notified().await;
+                continue;
+            }
             state.federation.iroh.reconcile(&state).await;
             tokio::select! {
                 _ = notifier.notified() => {}
-                _ = tokio::time::sleep(Duration::from_secs(15)) => {}
+                _ = state.sleep_wake_notify.notified() => {}
+                _ = tokio::time::sleep(Duration::from_secs(60)) => {}
             }
         }
     });
@@ -6981,6 +7015,13 @@ fn spawn_hub_connection_supervisor(state: Arc<HubState>) {
         let mut active: HashMap<String, (HubFingerprint, tokio::task::AbortHandle)> =
             HashMap::new();
         loop {
+            if state.is_sleeping() {
+                for (_, (_, handle)) in active.drain() {
+                    handle.abort();
+                }
+                state.sleep_wake_notify.notified().await;
+                continue;
+            }
             let hubs = state.store.list_remote_hubs().unwrap_or_default();
             let mut desired: HashMap<String, HubFingerprint> = HashMap::new();
             for h in hubs {
@@ -7025,7 +7066,8 @@ fn spawn_hub_connection_supervisor(state: Arc<HubState>) {
 
             tokio::select! {
                 _ = state.federation.supervisor_notify.notified() => {}
-                _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+                _ = state.sleep_wake_notify.notified() => {}
+                _ = tokio::time::sleep(Duration::from_secs(60)) => {}
             }
         }
     });
@@ -7092,12 +7134,28 @@ fn spawn_lan_discovery(state: Arc<HubState>) {
 
         let broadcast_addr = SocketAddr::from(([255, 255, 255, 255], port));
         let mut buf = [0u8; 4096];
-        let mut tick = tokio::time::interval(Duration::from_secs(3));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
+            if state.is_sleeping() {
+                state.sleep_wake_notify.notified().await;
+                continue;
+            }
+            let cfg = state.federation.config_snapshot().await;
+            let live_bind = state.federation.live_bind_addr().await;
+            let bind_is_loopback =
+                live_bind.starts_with("127.0.0.1:") || live_bind.starts_with("[::1]:");
+            let lan_active = cfg.enabled && cfg.discoverable && !bind_is_loopback;
+            if !lan_active {
+                tokio::select! {
+                    _ = state.federation.supervisor_notify.notified() => {}
+                    _ = state.sleep_wake_notify.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+                }
+                continue;
+            }
+            let next_tick = tokio::time::sleep(Duration::from_secs(6));
             tokio::select! {
-                _ = tick.tick() => {
+                _ = next_tick => {
                     let cfg = state.federation.config_snapshot().await;
                     let live_bind = state.federation.live_bind_addr().await;
                     let bind_is_loopback =

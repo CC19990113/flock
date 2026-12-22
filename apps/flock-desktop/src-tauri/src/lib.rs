@@ -140,6 +140,7 @@ fn flock_ws_url_with_token() -> String {
 struct TrayStatusSnapshot {
     online: bool,
     paused: bool,
+    sleeping: bool,
     peers_online: usize,
     queued_deliveries: usize,
 }
@@ -148,6 +149,7 @@ struct TrayHandles {
     tray: TrayIcon<Wry>,
     status_item: MenuItem<Wry>,
     toggle_item: MenuItem<Wry>,
+    sleep_item: MenuItem<Wry>,
     open_item: MenuItem<Wry>,
     quit_item: MenuItem<Wry>,
     snapshot: Mutex<TrayStatusSnapshot>,
@@ -170,6 +172,7 @@ impl DaemonChild {
 #[derive(Debug, Deserialize)]
 struct StatusResponse {
     paused: Option<bool>,
+    sleeping: Option<bool>,
     peers_online: Option<usize>,
     queued_deliveries: Option<usize>,
 }
@@ -2469,9 +2472,11 @@ fn update_tray_ui(app: &AppHandle) {
         .map(|l| l.starts_with("zh"))
         .unwrap_or(false);
 
-    let (status_text, toggle_text, open_text, quit_text, tooltip) = if is_zh {
+    let (status_text, toggle_text, sleep_text, open_text, quit_text, tooltip) = if is_zh {
         let status = if !snap.online {
             "flockd: 离线（重连中...）".to_string()
+        } else if snap.sleeping {
+            "休眠中（按需唤醒）".to_string()
         } else if snap.paused {
             format!(
                 "已暂停 · {} 节点 · {} 排队",
@@ -2488,11 +2493,18 @@ fn update_tray_ui(app: &AppHandle) {
         } else {
             "暂停全部投递（全局熔断）"
         };
+        let sleep = if snap.sleeping {
+            "唤醒 Flock"
+        } else {
+            "立即休眠（省电）"
+        };
         let tip = format!("Flock — {}", status);
-        (status, toggle, "打开控制台", "退出 Flock", tip)
+        (status, toggle, sleep, "打开控制台", "退出 Flock", tip)
     } else {
         let status = if !snap.online {
             "flockd: Offline (reconnecting...)".to_string()
+        } else if snap.sleeping {
+            "Sleeping (on-demand wake)".to_string()
         } else if snap.paused {
             format!(
                 "PAUSED · {} peer{} · {} queued",
@@ -2513,13 +2525,20 @@ fn update_tray_ui(app: &AppHandle) {
         } else {
             "Pause All Deliveries (Kill Switch)"
         };
+        let sleep = if snap.sleeping {
+            "Wake Flock"
+        } else {
+            "Sleep Now (Low Power)"
+        };
         let tip = format!("Flock — {}", status);
-        (status, toggle, "Open Console", "Quit Flock", tip)
+        (status, toggle, sleep, "Open Console", "Quit Flock", tip)
     };
 
     let _ = handles.status_item.set_text(&status_text);
     let _ = handles.toggle_item.set_text(toggle_text);
-    let _ = handles.toggle_item.set_enabled(snap.online);
+    let _ = handles.toggle_item.set_enabled(snap.online && !snap.sleeping);
+    let _ = handles.sleep_item.set_text(sleep_text);
+    let _ = handles.sleep_item.set_enabled(snap.online);
     let _ = handles.open_item.set_text(open_text);
     let _ = handles.quit_item.set_text(quit_text);
     let _ = handles.tray.set_tooltip(Some(&tooltip));
@@ -2701,14 +2720,20 @@ async fn ensure_daemon_running(app: AppHandle) {
 }
 
 async fn refresh_status_from_rest(app: &AppHandle, client: &reqwest::Client) {
-    let url = format!("{}/api/v1/status", flock_http_url());
-    if let Ok(resp) = with_auth(client.get(&url)).send().await {
+    let url = format!("{}/api/v1/status?passive=1", flock_http_url());
+    if let Ok(resp) = with_auth(client.get(&url).header("x-flock-passive", "1"))
+        .send()
+        .await
+    {
         if let Ok(status) = resp.json::<StatusResponse>().await {
             if let Some(handles) = app.try_state::<TrayHandles>() {
                 if let Ok(mut snap) = handles.snapshot.lock() {
                     snap.online = true;
                     if let Some(p) = status.paused {
                         snap.paused = p;
+                    }
+                    if let Some(s) = status.sleeping {
+                        snap.sleeping = s;
                     }
                     if let Some(po) = status.peers_online {
                         snap.peers_online = po;
@@ -2720,6 +2745,34 @@ async fn refresh_status_from_rest(app: &AppHandle, client: &reqwest::Client) {
             }
             update_tray_ui(app);
         }
+    }
+}
+
+async fn toggle_sleep_via_rest(app: AppHandle) {
+    let is_sleeping = app
+        .try_state::<TrayHandles>()
+        .and_then(|h| h.snapshot.lock().ok().map(|s| s.sleeping))
+        .unwrap_or(false);
+
+    let endpoint = if is_sleeping {
+        format!("{}/api/v1/control/wake", flock_http_url())
+    } else {
+        format!("{}/api/v1/control/sleep", flock_http_url())
+    };
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap_or_default();
+
+    let req = if is_sleeping {
+        with_auth(client.post(&endpoint))
+    } else {
+        with_auth(client.post(&endpoint)).json(&serde_json::json!({ "force": false }))
+    };
+
+    if req.send().await.is_ok() {
+        refresh_status_from_rest(&app, &client).await;
     }
 }
 
@@ -2765,6 +2818,9 @@ fn handle_ws_event(app: &AppHandle, raw: &str, client: &reqwest::Client) {
                     if let Some(p) = payload.get("paused").and_then(|v| v.as_bool()) {
                         snap.paused = p;
                     }
+                    if let Some(s) = payload.get("sleeping").and_then(|v| v.as_bool()) {
+                        snap.sleeping = s;
+                    }
                     if let Some(peers) = payload.get("peers").and_then(|v| v.as_array()) {
                         snap.peers_online = peers.len();
                     }
@@ -2797,6 +2853,16 @@ fn handle_ws_event(app: &AppHandle, raw: &str, client: &reqwest::Client) {
                 if let Some(handles) = app.try_state::<TrayHandles>() {
                     if let Ok(mut snap) = handles.snapshot.lock() {
                         snap.paused = p;
+                    }
+                }
+                update_tray_ui(app);
+            }
+        }
+        "sleep_changed" => {
+            if let Some(s) = payload.get("sleeping").and_then(|v| v.as_bool()) {
+                if let Some(handles) = app.try_state::<TrayHandles>() {
+                    if let Ok(mut snap) = handles.snapshot.lock() {
+                        snap.sleeping = s;
                     }
                 }
                 update_tray_ui(app);
@@ -2969,6 +3035,13 @@ pub fn run() {
                 false,
                 None::<&str>,
             )?;
+            let sleep_item = MenuItem::with_id(
+                app,
+                "toggle_sleep",
+                "Sleep Now (Low Power)",
+                false,
+                None::<&str>,
+            )?;
             let open_item = MenuItem::with_id(app, "open_console", "Open Console", true, None::<&str>)?;
             let sep2 = PredefinedMenuItem::separator(app)?;
             let quit_item = MenuItem::with_id(app, "quit", "Quit Flock", true, None::<&str>)?;
@@ -2979,6 +3052,7 @@ pub fn run() {
                     &status_item,
                     &sep1,
                     &toggle_item,
+                    &sleep_item,
                     &open_item,
                     &sep2,
                     &quit_item,
@@ -2997,6 +3071,12 @@ pub fn run() {
                         let app_handle = app.clone();
                         tauri::async_runtime::spawn(async move {
                             toggle_pause_via_rest(app_handle).await;
+                        });
+                    }
+                    "toggle_sleep" => {
+                        let app_handle = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            toggle_sleep_via_rest(app_handle).await;
                         });
                     }
                     "quit" => {
@@ -3026,6 +3106,7 @@ pub fn run() {
                 tray,
                 status_item,
                 toggle_item,
+                sleep_item,
                 open_item,
                 quit_item,
                 snapshot: Mutex::new(TrayStatusSnapshot::default()),
