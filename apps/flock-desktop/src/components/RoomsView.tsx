@@ -116,6 +116,7 @@ const DELIVERY_TONE: Record<DeliveryStatus, string> = {
   waiting_idle: "amber",
   debouncing: "blue",
   dispatched: "accent",
+  remote_waiting: "amber",
   delivered: "green",
   failed: "red",
   cancelled: "slate",
@@ -1261,23 +1262,39 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
                                 Boolean(onRetryDelivery) &&
                                 RETRYABLE_DELIVERY_STATUSES.has(d.status);
                               const busy = busyDeliveryId === d.id;
+                              const waitReason =
+                                d.remote_wait_reason || d.wait_reason || null;
+                              const isWaiting =
+                                d.status === "waiting_idle" ||
+                                d.status === "remote_waiting";
+                              const tooltipText = d.last_error
+                                ? fmt(t.rooms.deliveryTooltipError, {
+                                    error: d.last_error,
+                                  })
+                                : waitReason
+                                  ? fmt(t.rooms.deliveryTooltipWaitReason, {
+                                      reason: waitReason,
+                                    })
+                                  : fmt(t.rooms.deliveryTooltipAttempts, {
+                                      attempts: d.attempts,
+                                    });
+                              const shortReason =
+                                isWaiting && waitReason
+                                  ? ` · ${waitReason.split(":")[0]}`
+                                  : "";
                               return (
                                 <span
                                   key={d.id}
                                   className={`pill ${DELIVERY_TONE[d.status] ?? "slate"} delivery-pill`}
-                                  title={
-                                    d.last_error
-                                      ? fmt(t.rooms.deliveryTooltipError, {
-                                          error: d.last_error,
-                                        })
-                                      : fmt(t.rooms.deliveryTooltipAttempts, {
-                                          attempts: d.attempts,
-                                        })
-                                  }
+                                  title={tooltipText}
                                 >
                                   <span>
                                     → {d.target_peer}:{" "}
                                     {t.rooms.deliveryStatus[d.status] ?? d.status}
+                                    {d.status === "remote_waiting" && d.remote_status
+                                      ? ` (${t.rooms.deliveryStatus[d.remote_status] ?? d.remote_status})`
+                                      : ""}
+                                    {shortReason}
                                   </span>
                                   {canCancel && (
                                     <button
