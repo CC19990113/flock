@@ -345,12 +345,41 @@ pub(crate) async fn restart_daemon_service_and_wait(
     let Some(bin) = crate::resolve_flock_binary() else {
         return false;
     };
+    let log_dir = crate::flock_home_dir().join("logs");
+    let _ = std::fs::create_dir_all(&log_dir);
+    let log_path = log_dir.join("update-sync.log");
     let spawn_res = tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+        {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let _ = writeln!(
+                f,
+                "[unix={ts}] [version-mismatch] invoking flock service restart"
+            );
+        }
+        let (out_cfg, err_cfg) = match std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+        {
+            Ok(f) => match f.try_clone() {
+                Ok(e) => (Stdio::from(f), Stdio::from(e)),
+                Err(_) => (Stdio::from(f), Stdio::null()),
+            },
+            Err(_) => (Stdio::null(), Stdio::null()),
+        };
         Command::new(&bin)
             .args(["service", "restart"])
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(out_cfg)
+            .stderr(err_cfg)
             .status()
     })
     .await;
@@ -1427,8 +1456,10 @@ if [ -x "$TARGET_APP/Contents/MacOS/flock" ]; then
   if [ -n "$FLOCK_LOG_DIR" ]; then
     mkdir -p "$FLOCK_LOG_DIR" 2>/dev/null || true
     LOG_FILE="$FLOCK_LOG_DIR/update-sync.log"
+    echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] [post-update-swap] invoking flock service restart" >>"$LOG_FILE" 2>&1 || true
     "$TARGET_APP/Contents/MacOS/flock" service restart >>"$LOG_FILE" 2>&1 || true
     sleep 1
+    echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] [post-update-swap] invoking flock apply all" >>"$LOG_FILE" 2>&1 || true
     "$TARGET_APP/Contents/MacOS/flock" apply all >>"$LOG_FILE" 2>&1 || true
   else
     "$TARGET_APP/Contents/MacOS/flock" service restart >/dev/null 2>&1 || true
