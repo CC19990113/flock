@@ -1827,3 +1827,78 @@ async fn existing_fallback_to_new_opens_conversation_on_idle_app_only_session() 
     assert_eq!(fallback_out.actual_session_id, "conv-new-fallback");
     assert_eq!(created_count.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn orphaned_stored_busy_session_missing_from_ls_reconciles_to_idle() {
+    use axum::http::StatusCode;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let layout = AntigravityLayout {
+        home_dir: dir.path().to_path_buf(),
+        gemini_home: dir.path().join(".gemini"),
+    };
+
+    let ls_app = axum::Router::new().route(
+        "/product.v1.ConversationService/GetConversation",
+        axum::routing::post(|| async {
+            (
+                StatusCode::NOT_FOUND,
+                axum::Json(serde_json::json!({ "error": "not found" })),
+            )
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ls_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, ls_app).await;
+    });
+
+    let store = FlockStore::open_in_memory().unwrap();
+    let peer = make_peer(DispatchPreference::AppFirst);
+    let original_updated_at = flock_core::now_unix_secs() - 3600;
+    store
+        .upsert_session(&SessionRef {
+            peer_id: peer.id.clone(),
+            session_id: "conv-orphan-busy".to_string(),
+            title: Some("Orphan Busy".to_string()),
+            workspace_path: Some("/tmp/ws".to_string()),
+            run_state: RunState::Busy,
+            updated_at: original_updated_at,
+            summary: Some("stale".to_string()),
+            stalled: false,
+            busy_since: None,
+        })
+        .unwrap();
+
+    let adapter = AntigravityRuntimeAdapter::with_layout(layout)
+        .without_system_agy_probe()
+        .with_store(store.clone());
+    adapter
+        .register_env(RegisterAntigravityEnvRequest {
+            conversation_id: "conv-ls-anchor".to_string(),
+            ls_address: ls_addr.to_string(),
+            csrf_token: "tok".to_string(),
+            project_id: None,
+        })
+        .await
+        .unwrap();
+
+    let changed = adapter.reconcile_busy_sessions(&peer).await;
+    assert_eq!(changed.len(), 1);
+    assert_eq!(changed[0].session_id, "conv-orphan-busy");
+    assert_eq!(changed[0].run_state, RunState::Idle);
+    assert!(!changed[0].stalled);
+    assert!(changed[0].busy_since.is_none());
+    assert_eq!(changed[0].updated_at, original_updated_at);
+    assert_eq!(changed[0].title.as_deref(), Some("Orphan Busy"));
+    assert_eq!(changed[0].workspace_path.as_deref(), Some("/tmp/ws"));
+    assert_eq!(changed[0].summary.as_deref(), Some("stale"));
+
+    let persisted = store
+        .get_session(&peer.id, "conv-orphan-busy")
+        .unwrap()
+        .expect("persisted session");
+    assert_eq!(persisted.run_state, RunState::Idle);
+    assert!(!persisted.stalled);
+    assert!(persisted.busy_since.is_none());
+}

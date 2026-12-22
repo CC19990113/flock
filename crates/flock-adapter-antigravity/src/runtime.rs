@@ -1934,29 +1934,35 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
                 continue;
             }
 
+            let mut ls_not_found = false;
             if let Some(ref entry) = ls_entry {
-                if let Ok(mut conv) =
-                    get_conversation(&self.http_client, entry, sid, &peer.id).await
-                {
-                    let (stalled, busy_since) = self.compute_stalled_flag(
-                        sid,
-                        conv.run_state,
-                        conv.updated_at,
-                        conv.busy_since,
-                        None,
-                    );
-                    conv.stalled = stalled;
-                    conv.busy_since = busy_since;
-                    if let Some(sum) = summaries.get(sid) {
-                        if conv.workspace_path.is_none() {
-                            conv.workspace_path = sum.primary_workspace.clone();
+                match get_conversation(&self.http_client, entry, sid, &peer.id).await {
+                    Ok(mut conv) => {
+                        let (stalled, busy_since) = self.compute_stalled_flag(
+                            sid,
+                            conv.run_state,
+                            conv.updated_at,
+                            conv.busy_since,
+                            None,
+                        );
+                        conv.stalled = stalled;
+                        conv.busy_since = busy_since;
+                        if let Some(sum) = summaries.get(sid) {
+                            if conv.workspace_path.is_none() {
+                                conv.workspace_path = sum.primary_workspace.clone();
+                            }
+                            if conv.title.is_none() {
+                                conv.title = sum.title.clone();
+                            }
                         }
-                        if conv.title.is_none() {
-                            conv.title = sum.title.clone();
+                        refreshed.push(conv);
+                        continue;
+                    }
+                    Err(err) => {
+                        if err.to_string().contains("returned HTTP 404") {
+                            ls_not_found = true;
                         }
                     }
-                    refreshed.push(conv);
-                    continue;
                 }
             }
 
@@ -1979,6 +1985,29 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
                     stalled,
                     busy_since,
                 });
+            } else if ls_not_found {
+                if let Some(stored) = self
+                    .store
+                    .as_ref()
+                    .and_then(|st| st.get_session(&peer.id, sid).ok().flatten())
+                {
+                    if stored.run_state == RunState::Busy
+                        && now_unix_secs().saturating_sub(stored.updated_at)
+                            >= STALE_HOOK_LS_RECONCILE_GRACE_SECS
+                    {
+                        refreshed.push(SessionRef {
+                            peer_id: peer.id.clone(),
+                            session_id: stored.session_id,
+                            title: stored.title,
+                            workspace_path: stored.workspace_path,
+                            run_state: RunState::Idle,
+                            updated_at: stored.updated_at,
+                            summary: stored.summary,
+                            stalled: false,
+                            busy_since: None,
+                        });
+                    }
+                }
             }
         }
 
