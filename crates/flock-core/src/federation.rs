@@ -1,8 +1,8 @@
 use crate::adapter::InboundMode;
 use crate::fs_util::atomic_write_bytes;
 use crate::types::{
-    Attachment, ChatMessage, DeliveryRecord, GoalTaskStatus, HarnessKind, Room, SessionFilter,
-    SessionStrategy,
+    Attachment, ChatMessage, DeliveryRecord, DeliveryStatus, GoalTaskStatus, HarnessKind, Room,
+    SessionFilter, SessionStrategy,
 };
 use crate::wire::StreamDeltaPayload;
 use crate::{FlockError, Result};
@@ -1675,6 +1675,19 @@ pub enum FederationPushEvent {
         #[serde(default)]
         peers: Vec<RemotePeerDescriptor>,
     },
+    DeliveryStatusChanged {
+        origin_room_id: String,
+        origin_delivery_id: String,
+        remote_delivery_id: String,
+        remote_peer_id: String,
+        status: DeliveryStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_session: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wait_reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_error: Option<String>,
+    },
 }
 
 /// RPC payload for `dispatch_message` between two federated hubs.
@@ -1699,6 +1712,8 @@ pub struct FederationDispatchRequest {
     pub content: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_delivery_id: Option<String>,
 }
 
 /// RPC payload for `list_sessions` between two federated hubs.

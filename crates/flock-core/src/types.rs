@@ -580,6 +580,10 @@ pub struct SessionRef {
     pub updated_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stalled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub busy_since: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -609,6 +613,8 @@ pub enum SessionStrategy {
     },
     Existing {
         session_id: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        fallback_to_new: bool,
     },
 }
 
@@ -653,7 +659,14 @@ impl<'de> Deserialize<'de> for SessionStrategy {
                                     serde::de::Error::missing_field("session_id")
                                 })?
                                 .to_string();
-                            return Ok(Self::Existing { session_id });
+                            let fallback_to_new = map
+                                .get("fallback_to_new")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            return Ok(Self::Existing {
+                                session_id,
+                                fallback_to_new,
+                            });
                         }
                         other => {
                             return Err(serde::de::Error::custom(format!(
@@ -682,11 +695,23 @@ impl<'de> Deserialize<'de> for SessionStrategy {
                         .and_then(|v| v.as_str())
                         .ok_or_else(|| serde::de::Error::missing_field("session_id"))?
                         .to_string();
-                    return Ok(Self::Existing { session_id });
+                    let fallback_to_new = inner
+                        .get("fallback_to_new")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    return Ok(Self::Existing {
+                        session_id,
+                        fallback_to_new,
+                    });
                 }
                 if let Some(session_id) = map.get("session_id").and_then(|v| v.as_str()) {
+                    let fallback_to_new = map
+                        .get("fallback_to_new")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
                     return Ok(Self::Existing {
                         session_id: session_id.to_string(),
+                        fallback_to_new,
                     });
                 }
                 Err(serde::de::Error::custom(
@@ -716,6 +741,8 @@ pub enum DeliveryStatus {
     Debouncing,
     #[serde(alias = "Dispatched")]
     Dispatched,
+    #[serde(alias = "RemoteWaiting")]
+    RemoteWaiting,
     #[serde(alias = "Delivered")]
     Delivered,
     #[serde(alias = "Failed")]
@@ -741,6 +768,7 @@ impl fmt::Display for DeliveryStatus {
             Self::WaitingIdle => "waiting_idle",
             Self::Debouncing => "debouncing",
             Self::Dispatched => "dispatched",
+            Self::RemoteWaiting => "remote_waiting",
             Self::Delivered => "delivered",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
@@ -823,6 +851,14 @@ pub struct DeliveryRecord {
     pub delivered_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease_until: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_delivery_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_status: Option<DeliveryStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_wait_reason: Option<String>,
 }
 
 // --- Shared Harness / Installer Types ---
@@ -1774,5 +1810,60 @@ elicitation_policy = "deny_all"
         }"#;
         let parsed: PeerProfile = serde_json::from_str(legacy_json).unwrap();
         assert!(parsed.aliases.is_empty());
+    }
+
+    #[test]
+    fn delivery_status_remote_waiting_and_session_strategy_fallback_compat() {
+        let legacy_existing: SessionStrategy =
+            serde_json::from_str(r#"{"kind":"existing","session_id":"s-1"}"#).unwrap();
+        assert_eq!(
+            legacy_existing,
+            SessionStrategy::Existing {
+                session_id: "s-1".to_string(),
+                fallback_to_new: false,
+            }
+        );
+
+        let fallback_existing: SessionStrategy = serde_json::from_str(
+            r#"{"kind":"existing","session_id":"s-1","fallback_to_new":true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            fallback_existing,
+            SessionStrategy::Existing {
+                session_id: "s-1".to_string(),
+                fallback_to_new: true,
+            }
+        );
+
+        assert!(!DeliveryStatus::RemoteWaiting.is_pending());
+        assert!(!DeliveryStatus::RemoteWaiting.is_terminal());
+        assert_eq!(DeliveryStatus::RemoteWaiting.to_string(), "remote_waiting");
+        assert_eq!(
+            serde_json::from_str::<DeliveryStatus>("\"remote_waiting\"").unwrap(),
+            DeliveryStatus::RemoteWaiting
+        );
+        assert_eq!(
+            serde_json::from_str::<DeliveryStatus>("\"RemoteWaiting\"").unwrap(),
+            DeliveryStatus::RemoteWaiting
+        );
+
+        let legacy_delivery: DeliveryRecord = serde_json::from_str(
+            r#"{
+                "id":"d1","message_id":"m1","room_id":"r1","from_peer":"dsh",
+                "target_peer":"antigravity","status":"waiting_idle",
+                "created_at":1,"updated_at":2
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_delivery.wait_reason, None);
+        assert_eq!(legacy_delivery.remote_delivery_id, None);
+        assert_eq!(legacy_delivery.remote_status, None);
+        assert_eq!(legacy_delivery.remote_wait_reason, None);
+
+        let legacy_session: SessionRef =
+            serde_json::from_str(r#"{"peer_id":"antigravity","session_id":"s1"}"#).unwrap();
+        assert!(!legacy_session.stalled);
+        assert_eq!(legacy_session.busy_since, None);
     }
 }

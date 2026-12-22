@@ -93,6 +93,21 @@ pub fn resolve_cli_idle_timeout(default: std::time::Duration) -> std::time::Dura
     default
 }
 
+/// Default threshold (seconds) after which a `Busy` session with no new hook or transcript
+/// activity is marked `stalled`.
+pub const DEFAULT_STALLED_SESSION_SECS: u64 = 300;
+
+/// Resolves the stalled-session threshold from `FLOCK_STALLED_SESSION_SECS` (clamped `30..=86_400`),
+/// falling back to [`DEFAULT_STALLED_SESSION_SECS`] when unset or invalid.
+pub fn resolve_stalled_session_secs() -> u64 {
+    if let Ok(raw) = std::env::var("FLOCK_STALLED_SESSION_SECS")
+        && let Ok(secs) = raw.trim().parse::<u64>()
+    {
+        return secs.clamp(30, 86_400);
+    }
+    DEFAULT_STALLED_SESSION_SECS
+}
+
 /// Computes the overall safety wall-clock ceiling (`idle_timeout * 6`) for active streaming CLI turns.
 pub fn cli_wall_cap(idle_timeout: std::time::Duration) -> std::time::Duration {
     idle_timeout.saturating_mul(6)
@@ -155,6 +170,11 @@ pub trait HarnessRuntimeAdapter: Send + Sync {
 
     /// Returns `true` when `session_key` is idle and safe to receive a new prompt batch.
     async fn is_session_idle(&self, peer: &PeerProfile, session_key: &str) -> Result<bool>;
+
+    /// Returns a human-readable explanation when `session_key` cannot accept a delivery right now.
+    async fn session_wait_reason(&self, _peer: &PeerProfile, _session_key: &str) -> Option<String> {
+        None
+    }
 
     /// Returns `true` when `session_key` can be woken/resumed directly without waiting for a
     /// manual user turn or active `flock_wait_inbox` listener. Returns `false` for Desktop

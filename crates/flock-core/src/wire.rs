@@ -37,6 +37,12 @@ pub struct PeerStatusSummary {
     pub unacked_deliveries: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_poll_at: Option<i64>,
+    #[serde(default)]
+    pub busy_sessions: usize,
+    #[serde(default)]
+    pub stalled_sessions: usize,
+    #[serde(default)]
+    pub remote_waiting_deliveries: usize,
 }
 
 pub const DEFAULT_IDLE_SLEEP_MINUTES: u32 = 30;
@@ -63,6 +69,12 @@ pub struct StatusResponse {
     pub sleeping: bool,
     #[serde(default)]
     pub idle_sleep_minutes: u32,
+    #[serde(default)]
+    pub remote_waiting_deliveries: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stalled_sessions: Vec<SessionRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_deliveries: Vec<DeliveryRecord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -252,6 +264,12 @@ pub struct UiSnapshotPayload {
     pub sleeping: bool,
     #[serde(default)]
     pub idle_sleep_minutes: u32,
+    #[serde(default)]
+    pub remote_waiting_deliveries: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stalled_sessions: Vec<SessionRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_deliveries: Vec<DeliveryRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

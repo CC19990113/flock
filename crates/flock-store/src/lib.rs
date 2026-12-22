@@ -17,7 +17,8 @@ use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 const ROOM_COLUMNS: &str = "id, title, archived, created_at, updated_at, goal_id, cloud_opt_in_peers_json";
-const DELIVERY_COLUMNS: &str = "id, message_id, room_id, from_peer, target_peer, target_session, session_strategy_json, status, attempts, last_error, debounce_until, created_at, updated_at, delivered_at, next_retry_at, lease_until";
+const SESSION_COLUMNS: &str = "peer_id, session_id, title, workspace_path, run_state, updated_at, summary, stalled, busy_since";
+const DELIVERY_COLUMNS: &str = "id, message_id, room_id, from_peer, target_peer, target_session, session_strategy_json, status, attempts, last_error, debounce_until, created_at, updated_at, delivered_at, next_retry_at, lease_until, wait_reason, remote_delivery_id, remote_status, remote_wait_reason";
 const DEPRECATED_PEER_IDS: [&str; 15] = [
     "workbuddy",
     "workbuddy_ai",
@@ -400,6 +401,15 @@ impl FlockStore {
         )?;
         Self::ensure_column_exists(&conn, "deliveries", "next_retry_at", "INTEGER")?;
         Self::ensure_column_exists(&conn, "deliveries", "lease_until", "INTEGER")?;
+        Self::ensure_column_exists(&conn, "deliveries", "wait_reason", "TEXT")?;
+        Self::ensure_column_exists(&conn, "deliveries", "remote_delivery_id", "TEXT")?;
+        Self::ensure_column_exists(&conn, "deliveries", "remote_status", "TEXT")?;
+        Self::ensure_column_exists(&conn, "deliveries", "remote_wait_reason", "TEXT")?;
+        Self::ensure_column_exists(&conn, "deliveries", "origin_hub_id", "TEXT")?;
+        Self::ensure_column_exists(&conn, "deliveries", "origin_delivery_id", "TEXT")?;
+        Self::ensure_column_exists(&conn, "deliveries", "origin_room_id", "TEXT")?;
+        Self::ensure_column_exists(&conn, "sessions", "stalled", "INTEGER NOT NULL DEFAULT 0")?;
+        Self::ensure_column_exists(&conn, "sessions", "busy_since", "INTEGER")?;
         Self::ensure_column_exists(&conn, "goals", "parent_goal_id", "TEXT")?;
         Self::ensure_column_exists(&conn, "goals", "parent_task_id", "TEXT")?;
         Self::ensure_column_exists(&conn, "goals", "root_goal_id", "TEXT")?;
@@ -951,15 +961,18 @@ impl FlockStore {
     pub fn upsert_session(&self, session: &SessionRef) -> Result<()> {
         let conn = self.lock_conn()?;
         let state_json = serde_json::to_string(&session.run_state)?;
+        let stalled_int: i64 = if session.stalled { 1 } else { 0 };
         conn.execute(
-            "INSERT INTO sessions (peer_id, session_id, title, workspace_path, run_state, updated_at, summary)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO sessions (peer_id, session_id, title, workspace_path, run_state, updated_at, summary, stalled, busy_since)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(peer_id, session_id) DO UPDATE SET
                 title = COALESCE(excluded.title, sessions.title),
                 workspace_path = COALESCE(excluded.workspace_path, sessions.workspace_path),
                 run_state = excluded.run_state,
                 updated_at = excluded.updated_at,
-                summary = COALESCE(excluded.summary, sessions.summary)",
+                summary = COALESCE(excluded.summary, sessions.summary),
+                stalled = excluded.stalled,
+                busy_since = excluded.busy_since",
             params![
                 session.peer_id,
                 session.session_id,
@@ -967,7 +980,9 @@ impl FlockStore {
                 session.workspace_path,
                 state_json,
                 session.updated_at,
-                session.summary
+                session.summary,
+                stalled_int,
+                session.busy_since
             ],
         )
         .map_err(|e| FlockError::Storage(e.to_string()))?;
@@ -983,9 +998,10 @@ impl FlockStore {
             .map_err(|e| FlockError::Storage(e.to_string()))?;
         for s in sessions {
             let state_json = serde_json::to_string(&s.run_state)?;
+            let stalled_int: i64 = if s.stalled { 1 } else { 0 };
             tx.execute(
-                "INSERT INTO sessions (peer_id, session_id, title, workspace_path, run_state, updated_at, summary)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO sessions (peer_id, session_id, title, workspace_path, run_state, updated_at, summary, stalled, busy_since)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     peer_id,
                     s.session_id,
@@ -993,7 +1009,9 @@ impl FlockStore {
                     s.workspace_path,
                     state_json,
                     s.updated_at,
-                    s.summary
+                    s.summary,
+                    stalled_int,
+                    s.busy_since
                 ],
             )
             .map_err(|e| FlockError::Storage(e.to_string()))?;
@@ -1007,7 +1025,7 @@ impl FlockStore {
         let offline_json = serde_json::to_string(&RunState::Offline)?;
         let now = now_unix_secs();
         conn.execute(
-            "UPDATE sessions SET run_state = ?1, updated_at = ?2 WHERE peer_id = ?3",
+            "UPDATE sessions SET run_state = ?1, updated_at = ?2, stalled = 0, busy_since = NULL WHERE peer_id = ?3",
             params![offline_json, now, peer_id],
         )
         .map_err(|e| FlockError::Storage(e.to_string()))?;
@@ -1016,9 +1034,9 @@ impl FlockStore {
 
     pub fn get_session(&self, peer_id: &str, session_id: &str) -> Result<Option<SessionRef>> {
         let conn = self.lock_conn()?;
+        let sql = format!("SELECT {SESSION_COLUMNS} FROM sessions WHERE peer_id = ?1 AND session_id = ?2");
         conn.query_row(
-            "SELECT peer_id, session_id, title, workspace_path, run_state, updated_at, summary
-             FROM sessions WHERE peer_id = ?1 AND session_id = ?2",
+            &sql,
             params![peer_id, session_id],
             row_to_session,
         )
@@ -1030,11 +1048,9 @@ impl FlockStore {
         let conn = self.lock_conn()?;
         let mut out = Vec::new();
         if let Some(pid) = peer_id {
+            let sql = format!("SELECT {SESSION_COLUMNS} FROM sessions WHERE peer_id = ?1 ORDER BY updated_at DESC");
             let mut stmt = conn
-                .prepare(
-                    "SELECT peer_id, session_id, title, workspace_path, run_state, updated_at, summary
-                     FROM sessions WHERE peer_id = ?1 ORDER BY updated_at DESC",
-                )
+                .prepare(&sql)
                 .map_err(|e| FlockError::Storage(e.to_string()))?;
             let rows = stmt
                 .query_map(params![pid], row_to_session)
@@ -1043,11 +1059,9 @@ impl FlockStore {
                 out.push(r.map_err(|e| FlockError::Storage(e.to_string()))?);
             }
         } else {
+            let sql = format!("SELECT {SESSION_COLUMNS} FROM sessions ORDER BY updated_at DESC");
             let mut stmt = conn
-                .prepare(
-                    "SELECT peer_id, session_id, title, workspace_path, run_state, updated_at, summary
-                     FROM sessions ORDER BY updated_at DESC",
-                )
+                .prepare(&sql)
                 .map_err(|e| FlockError::Storage(e.to_string()))?;
             let rows = stmt
                 .query_map([], row_to_session)
@@ -1112,9 +1126,7 @@ impl FlockStore {
             params_vec.push(SqlValue::Text(state_json));
         }
 
-        let mut sql = String::from(
-            "SELECT peer_id, session_id, title, workspace_path, run_state, updated_at, summary FROM sessions",
-        );
+        let mut sql = format!("SELECT {SESSION_COLUMNS} FROM sessions");
         if !conditions.is_empty() {
             sql.push_str(" WHERE ");
             sql.push_str(&conditions.join(" AND "));
@@ -1554,9 +1566,13 @@ impl FlockStore {
         let conn = self.lock_conn()?;
         let strategy_json = serde_json::to_string(&delivery.session_strategy)?;
         let status_json = serde_json::to_string(&delivery.status)?;
+        let remote_status_json = delivery
+            .remote_status
+            .map(|rs| serde_json::to_string(&rs))
+            .transpose()?;
         let sql = format!(
             "INSERT INTO deliveries ({DELIVERY_COLUMNS})
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)"
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)"
         );
         conn.execute(
             &sql,
@@ -1576,7 +1592,11 @@ impl FlockStore {
                 delivery.updated_at,
                 delivery.delivered_at,
                 delivery.next_retry_at,
-                delivery.lease_until
+                delivery.lease_until,
+                delivery.wait_reason,
+                delivery.remote_delivery_id,
+                remote_status_json,
+                delivery.remote_wait_reason
             ],
         )
         .map_err(|e| FlockError::Storage(e.to_string()))?;
@@ -1596,37 +1616,351 @@ impl FlockStore {
         status_filter: Option<DeliveryStatus>,
         limit: usize,
     ) -> Result<Vec<DeliveryRecord>> {
+        self.list_deliveries_filtered(status_filter, None, None, false, limit)
+    }
+
+    pub fn list_deliveries_filtered(
+        &self,
+        status_filter: Option<DeliveryStatus>,
+        peer_filter: Option<&str>,
+        room_filter: Option<&str>,
+        pending_only: bool,
+        limit: usize,
+    ) -> Result<Vec<DeliveryRecord>> {
         let conn = self.lock_conn()?;
-        let mut out = Vec::new();
+        let mut conditions: Vec<String> = Vec::new();
+        let mut params_vec: Vec<SqlValue> = Vec::new();
+
         if let Some(status) = status_filter {
-            let status_json = serde_json::to_string(&status)?;
-            let sql = format!(
-                "SELECT {DELIVERY_COLUMNS} FROM deliveries WHERE status = ?1 ORDER BY created_at DESC, rowid DESC LIMIT ?2"
-            );
-            let mut stmt = conn
-                .prepare(&sql)
-                .map_err(|e| FlockError::Storage(e.to_string()))?;
-            let rows = stmt
-                .query_map(params![status_json, limit as i64], row_to_delivery)
-                .map_err(|e| FlockError::Storage(e.to_string()))?;
-            for r in rows {
-                out.push(r.map_err(|e| FlockError::Storage(e.to_string()))?);
+            conditions.push("status = ?".to_string());
+            params_vec.push(SqlValue::Text(serde_json::to_string(&status)?));
+        } else if pending_only {
+            let active = [
+                DeliveryStatus::Queued,
+                DeliveryStatus::WaitingIdle,
+                DeliveryStatus::Debouncing,
+                DeliveryStatus::Dispatched,
+                DeliveryStatus::RemoteWaiting,
+            ];
+            let mut placeholders = Vec::with_capacity(active.len());
+            for st in active {
+                placeholders.push("?");
+                params_vec.push(SqlValue::Text(serde_json::to_string(&st)?));
             }
-        } else {
-            let sql = format!(
-                "SELECT {DELIVERY_COLUMNS} FROM deliveries ORDER BY created_at DESC, rowid DESC LIMIT ?1"
-            );
-            let mut stmt = conn
-                .prepare(&sql)
-                .map_err(|e| FlockError::Storage(e.to_string()))?;
-            let rows = stmt
-                .query_map(params![limit as i64], row_to_delivery)
-                .map_err(|e| FlockError::Storage(e.to_string()))?;
-            for r in rows {
-                out.push(r.map_err(|e| FlockError::Storage(e.to_string()))?);
-            }
+            conditions.push(format!("status IN ({})", placeholders.join(", ")));
+        }
+
+        if let Some(peer) = peer_filter.map(str::trim).filter(|s| !s.is_empty()) {
+            conditions.push("target_peer = ?".to_string());
+            params_vec.push(SqlValue::Text(peer.to_string()));
+        }
+
+        if let Some(room) = room_filter.map(str::trim).filter(|s| !s.is_empty()) {
+            conditions.push("room_id = ?".to_string());
+            params_vec.push(SqlValue::Text(room.to_string()));
+        }
+
+        let mut sql = format!("SELECT {DELIVERY_COLUMNS} FROM deliveries");
+        if !conditions.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&conditions.join(" AND "));
+        }
+        sql.push_str(" ORDER BY created_at DESC, rowid DESC LIMIT ?");
+        params_vec.push(SqlValue::Integer(limit.max(1) as i64));
+
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(params_vec.iter()), row_to_delivery)
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| FlockError::Storage(e.to_string()))?);
         }
         Ok(out)
+    }
+
+    pub fn list_blocked_deliveries(&self, limit: usize) -> Result<Vec<DeliveryRecord>> {
+        let conn = self.lock_conn()?;
+        let waiting = serde_json::to_string(&DeliveryStatus::WaitingIdle)?;
+        let remote_waiting = serde_json::to_string(&DeliveryStatus::RemoteWaiting)?;
+        let sql = format!(
+            "SELECT {DELIVERY_COLUMNS}
+             FROM deliveries
+             WHERE status IN (?1, ?2)
+             ORDER BY created_at ASC, rowid ASC
+             LIMIT ?3"
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![waiting, remote_waiting, limit.max(1) as i64], row_to_delivery)
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| FlockError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn set_delivery_wait_reason(
+        &self,
+        delivery_id: &str,
+        wait_reason: Option<&str>,
+    ) -> Result<Option<DeliveryRecord>> {
+        let now = now_unix_ms();
+        let conn = self.lock_conn()?;
+        let affected = conn
+            .execute(
+                "UPDATE deliveries SET wait_reason = ?2, updated_at = ?3 WHERE id = ?1",
+                params![delivery_id, wait_reason, now],
+            )
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        if affected == 0 {
+            return Ok(None);
+        }
+        let sql = format!("SELECT {DELIVERY_COLUMNS} FROM deliveries WHERE id = ?1");
+        conn.query_row(&sql, params![delivery_id], row_to_delivery)
+            .optional()
+            .map_err(|e| FlockError::Storage(e.to_string()))
+    }
+
+    pub fn set_delivery_origin_meta(
+        &self,
+        delivery_id: &str,
+        origin_hub_id: &str,
+        origin_delivery_id: &str,
+        origin_room_id: &str,
+    ) -> Result<()> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "UPDATE deliveries
+             SET origin_hub_id = ?2, origin_delivery_id = ?3, origin_room_id = ?4
+             WHERE id = ?1",
+            params![delivery_id, origin_hub_id, origin_delivery_id, origin_room_id],
+        )
+        .map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn get_delivery_origin_meta(
+        &self,
+        delivery_id: &str,
+    ) -> Result<Option<(String, String, String)>> {
+        let conn = self.lock_conn()?;
+        let row: Option<(Option<String>, Option<String>, Option<String>)> = conn
+            .query_row(
+                "SELECT origin_hub_id, origin_delivery_id, origin_room_id FROM deliveries WHERE id = ?1",
+                params![delivery_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(row.and_then(|(h, d, r)| Some((h?, d?, r?))))
+    }
+
+    pub fn set_delivery_remote_waiting(
+        &self,
+        delivery_id: &str,
+        target_session: Option<&str>,
+        remote_delivery_id: &str,
+        remote_status: DeliveryStatus,
+        remote_wait_reason: Option<&str>,
+    ) -> Result<Option<DeliveryRecord>> {
+        let now = now_unix_ms();
+        let local_status_json = serde_json::to_string(&DeliveryStatus::RemoteWaiting)?;
+        let remote_status_json = serde_json::to_string(&remote_status)?;
+        let conn = self.lock_conn()?;
+        let select_sql = format!("SELECT {DELIVERY_COLUMNS} FROM deliveries WHERE id = ?1");
+        let Some(mut cur) = conn
+            .query_row(&select_sql, params![delivery_id], row_to_delivery)
+            .optional()
+            .map_err(|e| FlockError::Storage(e.to_string()))?
+        else {
+            return Ok(None);
+        };
+        if let Some(ts) = target_session {
+            cur.target_session = Some(ts.to_string());
+        }
+        cur.status = DeliveryStatus::RemoteWaiting;
+        cur.last_error = None;
+        cur.debounce_until = None;
+        cur.delivered_at = None;
+        cur.remote_delivery_id = Some(remote_delivery_id.to_string());
+        cur.remote_status = Some(remote_status);
+        cur.remote_wait_reason = remote_wait_reason.map(str::to_string);
+        cur.wait_reason = remote_wait_reason.map(str::to_string);
+        cur.updated_at = now;
+        conn.execute(
+            "UPDATE deliveries
+             SET target_session = ?2, status = ?3, last_error = NULL, debounce_until = NULL,
+                 delivered_at = NULL, remote_delivery_id = ?4, remote_status = ?5,
+                 remote_wait_reason = ?6, wait_reason = ?6, updated_at = ?7
+             WHERE id = ?1",
+            params![
+                delivery_id,
+                cur.target_session,
+                local_status_json,
+                cur.remote_delivery_id,
+                remote_status_json,
+                cur.remote_wait_reason,
+                cur.updated_at
+            ],
+        )
+        .map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(Some(cur))
+    }
+
+    pub fn apply_remote_delivery_status(
+        &self,
+        origin_delivery_id: &str,
+        remote_delivery_id: &str,
+        remote_status: DeliveryStatus,
+        target_session: Option<&str>,
+        remote_wait_reason: Option<&str>,
+        last_error: Option<&str>,
+    ) -> Result<Option<DeliveryRecord>> {
+        let now = now_unix_ms();
+        let conn = self.lock_conn()?;
+        let select_sql = format!("SELECT {DELIVERY_COLUMNS} FROM deliveries WHERE id = ?1");
+        let Some(mut cur) = conn
+            .query_row(&select_sql, params![origin_delivery_id], row_to_delivery)
+            .optional()
+            .map_err(|e| FlockError::Storage(e.to_string()))?
+        else {
+            return Ok(None);
+        };
+        if cur.status.is_terminal() {
+            return Ok(None);
+        }
+        if let Some(ts) = target_session.filter(|s| !s.trim().is_empty()) {
+            cur.target_session = Some(ts.to_string());
+        }
+        cur.remote_delivery_id = Some(remote_delivery_id.to_string());
+        cur.remote_status = Some(remote_status);
+        match remote_status {
+            DeliveryStatus::Delivered => {
+                cur.status = DeliveryStatus::Delivered;
+                cur.delivered_at = Some(now);
+                cur.wait_reason = None;
+                cur.remote_wait_reason = None;
+                cur.last_error = None;
+            }
+            DeliveryStatus::Failed => {
+                cur.status = DeliveryStatus::Failed;
+                let err = last_error.or(remote_wait_reason).map(str::to_string);
+                cur.last_error = err.clone();
+                cur.remote_wait_reason = remote_wait_reason.map(str::to_string);
+                cur.wait_reason = err;
+            }
+            DeliveryStatus::Cancelled => {
+                cur.status = DeliveryStatus::Cancelled;
+                cur.remote_wait_reason = remote_wait_reason.map(str::to_string);
+                cur.wait_reason = remote_wait_reason.map(str::to_string);
+            }
+            _ => {
+                cur.status = DeliveryStatus::RemoteWaiting;
+                cur.remote_wait_reason = remote_wait_reason.map(str::to_string);
+                cur.wait_reason = remote_wait_reason.map(str::to_string);
+                if let Some(err) = last_error {
+                    cur.last_error = Some(err.to_string());
+                }
+            }
+        }
+        cur.updated_at = now;
+        let local_status_json = serde_json::to_string(&cur.status)?;
+        let remote_status_json = serde_json::to_string(&remote_status)?;
+        conn.execute(
+            "UPDATE deliveries
+             SET target_session = ?2, status = ?3, last_error = ?4, delivered_at = ?5,
+                 remote_delivery_id = ?6, remote_status = ?7, remote_wait_reason = ?8,
+                 wait_reason = ?9, updated_at = ?10
+             WHERE id = ?1",
+            params![
+                origin_delivery_id,
+                cur.target_session,
+                local_status_json,
+                cur.last_error,
+                cur.delivered_at,
+                cur.remote_delivery_id,
+                remote_status_json,
+                cur.remote_wait_reason,
+                cur.wait_reason,
+                cur.updated_at
+            ],
+        )
+        .map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(Some(cur))
+    }
+
+    pub fn count_remote_waiting_deliveries(&self, peer_id: Option<&str>) -> Result<usize> {
+        let conn = self.lock_conn()?;
+        let rw = serde_json::to_string(&DeliveryStatus::RemoteWaiting)?;
+        let count: i64 = if let Some(pid) = peer_id {
+            conn.query_row(
+                "SELECT COUNT(*) FROM deliveries WHERE target_peer = ?1 AND status = ?2",
+                params![pid, rw],
+                |row| row.get(0),
+            )
+            .map_err(|e| FlockError::Storage(e.to_string()))?
+        } else {
+            conn.query_row(
+                "SELECT COUNT(*) FROM deliveries WHERE status = ?1",
+                params![rw],
+                |row| row.get(0),
+            )
+            .map_err(|e| FlockError::Storage(e.to_string()))?
+        };
+        Ok(count.max(0) as usize)
+    }
+
+    pub fn resolve_remote_waiting_for_room_peer(
+        &self,
+        room_id: &str,
+        target_peer: &str,
+    ) -> Result<Vec<DeliveryRecord>> {
+        let now = now_unix_ms();
+        let rw = serde_json::to_string(&DeliveryStatus::RemoteWaiting)?;
+        let delivered = serde_json::to_string(&DeliveryStatus::Delivered)?;
+        let conn = self.lock_conn()?;
+        let sql = format!(
+            "SELECT {DELIVERY_COLUMNS}
+             FROM deliveries
+             WHERE room_id = ?1 AND target_peer = ?2 AND status = ?3
+             ORDER BY created_at ASC, rowid ASC"
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let mut rows: Vec<DeliveryRecord> = stmt
+            .query_map(params![room_id, target_peer, rw], row_to_delivery)
+            .map_err(|e| FlockError::Storage(e.to_string()))?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        if rows.is_empty() {
+            return Ok(rows);
+        }
+        for d in &mut rows {
+            d.status = DeliveryStatus::Delivered;
+            d.remote_status = Some(DeliveryStatus::Delivered);
+            d.wait_reason = None;
+            d.remote_wait_reason = None;
+            d.last_error = None;
+            d.delivered_at = Some(now);
+            d.updated_at = now;
+            conn.execute(
+                "UPDATE deliveries
+                 SET status = ?2, remote_status = ?2, wait_reason = NULL,
+                     remote_wait_reason = NULL, last_error = NULL,
+                     delivered_at = ?3, updated_at = ?3
+                 WHERE id = ?1",
+                params![d.id, delivered, now],
+            )
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        }
+        Ok(rows)
     }
 
     pub fn list_pending_deliveries(&self) -> Result<Vec<DeliveryRecord>> {
@@ -2304,6 +2638,8 @@ fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRef> {
     let state_raw: String = row.get(4)?;
     let updated_at: i64 = row.get(5)?;
     let summary: Option<String> = row.get(6)?;
+    let stalled_int: i64 = row.get::<_, Option<i64>>(7)?.unwrap_or(0);
+    let busy_since: Option<i64> = row.get(8)?;
     let run_state: RunState = serde_json::from_str(&state_raw).unwrap_or(RunState::Offline);
 
     Ok(SessionRef {
@@ -2314,6 +2650,8 @@ fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRef> {
         run_state,
         updated_at,
         summary,
+        stalled: stalled_int != 0,
+        busy_since,
     })
 }
 
@@ -2355,6 +2693,9 @@ fn row_to_delivery(row: &rusqlite::Row<'_>) -> rusqlite::Result<DeliveryRecord> 
         serde_json::from_str(&strategy_raw).unwrap_or(SessionStrategy::Auto);
     let status: DeliveryStatus =
         serde_json::from_str(&status_raw).unwrap_or(DeliveryStatus::Queued);
+    let remote_status_raw: Option<String> = row.get(18)?;
+    let remote_status: Option<DeliveryStatus> =
+        remote_status_raw.and_then(|s| serde_json::from_str(&s).ok());
     Ok(DeliveryRecord {
         id: row.get(0)?,
         message_id: row.get(1)?,
@@ -2372,6 +2713,10 @@ fn row_to_delivery(row: &rusqlite::Row<'_>) -> rusqlite::Result<DeliveryRecord> 
         delivered_at: row.get(13)?,
         next_retry_at: row.get(14)?,
         lease_until: row.get(15)?,
+        wait_reason: row.get(16)?,
+        remote_delivery_id: row.get(17)?,
+        remote_status,
+        remote_wait_reason: row.get(19)?,
     })
 }
 
