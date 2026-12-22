@@ -108,6 +108,9 @@ async fn test_busy_aware_3_msgs_debounce_reset_and_single_batch() {
                 run_state: RunState::Busy,
                 updated_at: now_unix_secs(),
                 summary: None,
+            
+                stalled: false,
+                busy_since: None,
             }],
         })
         .await
@@ -128,6 +131,8 @@ async fn test_busy_aware_3_msgs_debounce_reset_and_single_batch() {
                     peer_id: "dsh".to_string(),
                     session_strategy: SessionStrategy::Existing {
                         session_id: "sess-1".to_string(),
+                    
+                        fallback_to_new: false,
                     },
                 }],
                 content: format!("batch-part-{i}"),
@@ -258,6 +263,9 @@ async fn test_kill_switch_pause_and_resume() {
                 run_state: RunState::Idle,
                 updated_at: now_unix_secs(),
                 summary: None,
+            
+                stalled: false,
+                busy_since: None,
             }],
         })
         .await
@@ -282,6 +290,8 @@ async fn test_kill_switch_pause_and_resume() {
                 peer_id: "dsh".to_string(),
                 session_strategy: SessionStrategy::Existing {
                     session_id: "sess-ks".to_string(),
+                
+                    fallback_to_new: false,
                 },
             }],
             content: "hold while paused".to_string(),
@@ -846,6 +856,8 @@ async fn test_antigravity_register_env_wait_inbox_and_zero_interference_ls() {
                 peer_id: "antigravity".to_string(),
                 session_strategy: SessionStrategy::Existing {
                     session_id: "conv-agy-1".to_string(),
+                
+                    fallback_to_new: false,
                 },
             }],
             content: "reply from dsh".to_string(),
@@ -913,6 +925,9 @@ async fn test_room_affinity_routes_reply_to_origin_waiter() {
             run_state: RunState::Idle,
             updated_at: now + 100,
             summary: None,
+        
+            stalled: false,
+            busy_since: None,
         })
         .unwrap();
     state
@@ -925,6 +940,9 @@ async fn test_room_affinity_routes_reply_to_origin_waiter() {
             run_state: RunState::Idle,
             updated_at: now,
             summary: None,
+        
+            stalled: false,
+            busy_since: None,
         })
         .unwrap();
 
@@ -1168,6 +1186,9 @@ async fn test_ws_sessions_batch_snapshot_cap_and_filtered_sessions_api() {
                 },
                 updated_at: 1_000 + i,
                 summary: None,
+            
+                stalled: false,
+                busy_since: None,
             })
             .unwrap();
     }
@@ -1202,6 +1223,9 @@ async fn test_ws_sessions_batch_snapshot_cap_and_filtered_sessions_api() {
             run_state: RunState::Idle,
             updated_at: 2_000 + i,
             summary: None,
+        
+            stalled: false,
+            busy_since: None,
         })
         .collect();
     ws_tx
@@ -1329,6 +1353,9 @@ async fn test_delivery_retry_backoff_and_manual_retry() {
                 run_state: RunState::Idle,
                 updated_at: now_unix_secs(),
                 summary: None,
+            
+                stalled: false,
+                busy_since: None,
             }],
         })
         .await
@@ -1346,6 +1373,8 @@ async fn test_delivery_retry_backoff_and_manual_retry() {
                 peer_id: "dsh".to_string(),
                 session_strategy: SessionStrategy::Existing {
                     session_id: "sess-retry".to_string(),
+                
+                    fallback_to_new: false,
                 },
             }],
             content: "retry test".to_string(),
@@ -3076,6 +3105,8 @@ async fn test_antigravity_hook_lifecycle_session_list_and_stop_continue() {
                 peer_id: "antigravity".to_string(),
                 session_strategy: SessionStrategy::Existing {
                     session_id: "conv-hook-e2e".to_string(),
+                
+                    fallback_to_new: false,
                 },
             }],
             content: "Please review PR #42".to_string(),
@@ -3312,6 +3343,8 @@ async fn test_mcp_flock_wait_inbox_wakes_and_returns_formatted_payload() {
                 peer_id: "antigravity".to_string(),
                 session_strategy: SessionStrategy::Existing {
                     session_id: "conv-mcp-wait-1".to_string(),
+                
+                    fallback_to_new: false,
                 },
             }],
             content: "Wake up via MCP flock_wait_inbox!".to_string(),
@@ -3378,6 +3411,8 @@ async fn test_antigravity_existing_unlistened_does_not_falsely_mark_delivered() 
                 peer_id: "antigravity".to_string(),
                 session_strategy: SessionStrategy::Existing {
                     session_id: "conv-unlistened-1".to_string(),
+                
+                    fallback_to_new: false,
                 },
             }],
             content: "Are you listening?".to_string(),
@@ -3474,6 +3509,11 @@ async fn test_stop_hook_bridge_skips_when_waiter_active_and_respects_permissions
                 updated_at: now,
                 delivered_at: None,
                 lease_until: None,
+            
+                wait_reason: None,
+                remote_delivery_id: None,
+                remote_status: None,
+                remote_wait_reason: None,
             })
             .unwrap();
     };
@@ -3487,6 +3527,8 @@ async fn test_stop_hook_bridge_skips_when_waiter_active_and_respects_permissions
         Some("conv-wait-race"),
         SessionStrategy::Existing {
             session_id: "conv-wait-race".to_string(),
+        
+            fallback_to_new: false,
         },
     );
 
@@ -3557,6 +3599,8 @@ async fn test_stop_hook_bridge_skips_when_waiter_active_and_respects_permissions
         Some("conv-cli-only"),
         SessionStrategy::Existing {
             session_id: "conv-cli-only".to_string(),
+        
+            fallback_to_new: false,
         },
     );
     let stop_cli_only: Value = http
@@ -3644,6 +3688,9 @@ async fn test_dsh_ws_snapshot_normalizes_ms_timestamps_and_records_hello_metadat
                 run_state: RunState::Idle,
                 updated_at: ts_ms,
                 summary: None,
+            
+                stalled: false,
+                busy_since: None,
             }],
         })
         .await
@@ -3788,6 +3835,9 @@ async fn test_dsh_auto_workspace_routing_reuses_same_workspace_or_creates_with_c
                     run_state: RunState::Idle,
                     updated_at: now - 100,
                     summary: None,
+                
+                    stalled: false,
+                    busy_since: None,
                 },
                 SessionRef {
                     peer_id: "dsh".to_string(),
@@ -3797,6 +3847,9 @@ async fn test_dsh_auto_workspace_routing_reuses_same_workspace_or_creates_with_c
                     run_state: RunState::Idle,
                     updated_at: now,
                     summary: None,
+                
+                    stalled: false,
+                    busy_since: None,
                 },
             ],
         })
@@ -3815,6 +3868,9 @@ async fn test_dsh_auto_workspace_routing_reuses_same_workspace_or_creates_with_c
             run_state: RunState::Idle,
             updated_at: now,
             summary: None,
+        
+            stalled: false,
+            busy_since: None,
         })
         .unwrap();
     state
@@ -3827,6 +3883,9 @@ async fn test_dsh_auto_workspace_routing_reuses_same_workspace_or_creates_with_c
             run_state: RunState::Idle,
             updated_at: now,
             summary: None,
+        
+            stalled: false,
+            busy_since: None,
         })
         .unwrap();
 
@@ -4043,6 +4102,9 @@ async fn test_dsh_turn_completed_fallback_reply_persists_once_and_skips_when_alr
                 run_state: RunState::Idle,
                 updated_at: now_unix_secs(),
                 summary: None,
+            
+                stalled: false,
+                busy_since: None,
             }],
         })
         .await
@@ -4060,6 +4122,8 @@ async fn test_dsh_turn_completed_fallback_reply_persists_once_and_skips_when_alr
                 peer_id: "dsh".to_string(),
                 session_strategy: SessionStrategy::Existing {
                     session_id: "dsh-turn-1".to_string(),
+                
+                    fallback_to_new: false,
                 },
             }],
             content: "summarize status".to_string(),
@@ -4143,6 +4207,8 @@ async fn test_dsh_turn_completed_fallback_reply_persists_once_and_skips_when_alr
                 peer_id: "dsh".to_string(),
                 session_strategy: SessionStrategy::Existing {
                     session_id: "dsh-turn-1".to_string(),
+                
+                    fallback_to_new: false,
                 },
             }],
             content: "reply via flock_send".to_string(),
@@ -4408,6 +4474,9 @@ async fn test_ws_send_rpc_cancel_cleans_pending_rpcs_and_stale_socket_frames_are
             run_state: RunState::Idle,
             updated_at: now_unix_secs(),
             summary: None,
+        
+            stalled: false,
+            busy_since: None,
         }],
     };
     ws2_write
@@ -4434,6 +4503,9 @@ async fn test_ws_send_rpc_cancel_cleans_pending_rpcs_and_stale_socket_frames_are
             run_state: RunState::Idle,
             updated_at: now_unix_secs(),
             summary: None,
+        
+            stalled: false,
+            busy_since: None,
         }],
     };
     let _ = ws1_write
@@ -5988,6 +6060,8 @@ async fn test_mcp_wait_inbox_room_acks_delivery_and_prevents_stop_hook_replay() 
                 peer_id: "antigravity".to_string(),
                 session_strategy: SessionStrategy::Existing {
                     session_id: conv_id.to_string(),
+                
+                    fallback_to_new: false,
                 },
             }],
             content: "Reply already read via room wait".to_string(),
@@ -6119,6 +6193,9 @@ async fn test_mcp_wait_inbox_timeout_includes_status_snapshot() {
         run_state: RunState::Busy,
         updated_at: now_unix_secs(),
         summary: None,
+    
+        stalled: false,
+        busy_since: None,
     };
     state.store.upsert_session(&dsh_sess).unwrap();
     let room_id = "room-snap-1";
@@ -6132,6 +6209,8 @@ async fn test_mcp_wait_inbox_timeout_includes_status_snapshot() {
                 peer_id: "dsh".to_string(),
                 session_strategy: SessionStrategy::Existing {
                     session_id: "dsh-busy-snap".to_string(),
+                
+                    fallback_to_new: false,
                 },
             }],
             content: "Please work on this".to_string(),
@@ -6648,6 +6727,120 @@ async fn deep_sleep_auto_triggers_respects_blockers_ignores_passive_and_wakes_on
         .unwrap();
     assert_eq!(wake_resp["sleeping"], false);
     assert!(!state.is_sleeping());
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn status_and_deliveries_routes_expose_wait_reason_remote_waiting_and_stalled() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = FlockStore::open(dir.path()).unwrap();
+    let state = HubState::with_tokens(
+        store,
+        Some("peer-obs".to_string()),
+        Some("admin-obs".to_string()),
+    );
+
+    state
+        .store
+        .upsert_session(&SessionRef {
+            peer_id: "antigravity".to_string(),
+            session_id: "stuck-1".to_string(),
+            title: Some("Stuck session".to_string()),
+            workspace_path: Some("/tmp/ws".to_string()),
+            run_state: RunState::Busy,
+            updated_at: 100,
+            summary: None,
+            stalled: true,
+            busy_since: Some(50),
+        })
+        .unwrap();
+
+    let room = state
+        .store
+        .ensure_room(Some("room-obs"), Some("Obs"))
+        .unwrap();
+    state
+        .store
+        .insert_message(&flock_core::ChatMessage {
+            id: "msg-obs-1".to_string(),
+            room_id: room.id.clone(),
+            from_peer: "dsh".to_string(),
+            from_session: None,
+            content: "hello".to_string(),
+            reply_to: None,
+            hop_count: 1,
+            attachments: Vec::new(),
+            created_at: 1000,
+        })
+        .unwrap();
+    state
+        .store
+        .insert_delivery(&flock_core::DeliveryRecord {
+            id: "del-obs-1".to_string(),
+            message_id: "msg-obs-1".to_string(),
+            room_id: room.id.clone(),
+            from_peer: "dsh".to_string(),
+            target_peer: "win:antigravity".to_string(),
+            target_session: Some("f52e1d5e".to_string()),
+            session_strategy: SessionStrategy::Existing {
+                session_id: "f52e1d5e".to_string(),
+                fallback_to_new: false,
+            },
+            status: DeliveryStatus::RemoteWaiting,
+            attempts: 1,
+            last_error: None,
+            debounce_until: None,
+            created_at: 1000,
+            updated_at: 1000,
+            delivered_at: None,
+            next_retry_at: None,
+            lease_until: None,
+            wait_reason: Some("app_only_no_waiter: idle".to_string()),
+            remote_delivery_id: Some("rem-1".to_string()),
+            remote_status: Some(DeliveryStatus::WaitingIdle),
+            remote_wait_reason: Some("app_only_no_waiter: idle".to_string()),
+        })
+        .unwrap();
+
+    let app = flock_hub::build_router(Arc::clone(&state));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = reqwest::Client::new();
+    let status: serde_json::Value = client
+        .get(format!("{base}/api/v1/status?passive=1"))
+        .bearer_auth("admin-obs")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["remote_waiting_deliveries"], 1);
+    assert_eq!(status["stalled_sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(status["blocked_deliveries"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        status["blocked_deliveries"][0]["remote_wait_reason"],
+        "app_only_no_waiter: idle"
+    );
+
+    let filtered: serde_json::Value = client
+        .get(format!(
+            "{base}/api/v1/deliveries?pending_only=true&peer=win:antigravity&room_id=room-obs"
+        ))
+        .bearer_auth("admin-obs")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(filtered.as_array().unwrap().len(), 1);
+    assert_eq!(filtered[0]["status"], "remote_waiting");
 
     server.abort();
 }

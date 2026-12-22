@@ -522,6 +522,14 @@ impl Drop for ActiveInboundGoalGuard {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct RemoteDispatchOutcome {
+    pub delivered_session: Option<String>,
+    pub remote_delivery_id: Option<String>,
+    pub remote_status: Option<DeliveryStatus>,
+    pub remote_wait_reason: Option<String>,
+}
+
 pub struct FederationManager {
     config_path: PathBuf,
     config: RwLock<FederationConfig>,
@@ -545,6 +553,8 @@ pub struct FederationManager {
     inbound_prev_turn_grace_ms: AtomicU64,
     recent_mirrored_msgs: StdMutex<VecDeque<String>>,
     supervisor_notify: Arc<Notify>,
+    outbound_worker_notify: Arc<Notify>,
+    lan_notify: Arc<Notify>,
     peers_push_notify: Arc<Notify>,
     bind_error: RwLock<Option<String>>,
     rebind_tx: StdMutex<Option<mpsc::UnboundedSender<oneshot::Sender<()>>>>,
@@ -577,6 +587,8 @@ impl FederationManager {
             inbound_prev_turn_grace_ms: AtomicU64::new(INBOUND_PREV_TURN_DEFAULT_GRACE_MS),
             recent_mirrored_msgs: StdMutex::new(VecDeque::with_capacity(256)),
             supervisor_notify: Arc::new(Notify::new()),
+            outbound_worker_notify: Arc::new(Notify::new()),
+            lan_notify: Arc::new(Notify::new()),
             peers_push_notify: Arc::new(Notify::new()),
             bind_error: RwLock::new(None),
             rebind_tx: StdMutex::new(None),
@@ -802,6 +814,8 @@ impl FederationManager {
 
     pub fn notify_supervisor(&self) {
         self.supervisor_notify.notify_one();
+        self.outbound_worker_notify.notify_waiters();
+        self.lan_notify.notify_one();
         self.iroh.notify_reconcile();
     }
 
@@ -3227,6 +3241,46 @@ impl FederationManager {
         Ok(parsed)
     }
 
+    pub async fn push_delivery_status_update(
+        &self,
+        state: &HubState,
+        origin_hub_id: &str,
+        origin_room_id: &str,
+        origin_delivery_id: &str,
+        delivery: &DeliveryRecord,
+    ) {
+        let ev = FederationPushEvent::DeliveryStatusChanged {
+            origin_room_id: origin_room_id.to_string(),
+            origin_delivery_id: origin_delivery_id.to_string(),
+            remote_delivery_id: delivery.id.clone(),
+            remote_peer_id: delivery.target_peer.clone(),
+            status: delivery.status,
+            target_session: delivery.target_session.clone(),
+            wait_reason: delivery.wait_reason.clone(),
+            last_error: delivery.last_error.clone(),
+        };
+        let target_node_or_hub = state
+            .store
+            .get_remote_hub(origin_hub_id)
+            .ok()
+            .flatten()
+            .and_then(|h| h.remote_node_id)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| origin_hub_id.to_string());
+        if let Err(err) = self
+            .push_event_to_node(state, &target_node_or_hub, None, None, ev)
+            .await
+        {
+            tracing::debug!(
+                origin_hub_id = %origin_hub_id,
+                target_node_or_hub = %target_node_or_hub,
+                origin_delivery_id = %origin_delivery_id,
+                error = %err,
+                "failed to push DeliveryStatusChanged to origin hub"
+            );
+        }
+    }
+
     pub async fn dispatch_message_to_remote(
         &self,
         state: &HubState,
@@ -3234,7 +3288,7 @@ impl FederationManager {
         first_msg: &ChatMessage,
         first_delivery: &DeliveryRecord,
         prompt_text: &str,
-    ) -> Result<Option<String>> {
+    ) -> Result<RemoteDispatchOutcome> {
         let PeerEndpoint::Remote {
             ref url,
             ref auth_ref,
@@ -3284,6 +3338,7 @@ impl FederationManager {
                 session_strategy: first_delivery.session_strategy.clone(),
                 content: prompt_text.to_string(),
                 reply_to: first_msg.reply_to.clone(),
+                origin_delivery_id: Some(first_delivery.id.clone()),
             };
             let val = self
                 .rpc_to_hub(
@@ -3314,12 +3369,29 @@ impl FederationManager {
                     updated_at: now_unix_ms(),
                 });
             }
-            let delivered_sid = val
+            let delivered_session = val
                 .get("target_session")
                 .and_then(Value::as_str)
                 .map(str::to_string)
                 .or_else(|| first_delivery.target_session.clone());
-            return Ok(delivered_sid);
+            let remote_delivery_id = val
+                .get("remote_delivery_id")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let remote_status = val
+                .get("remote_status")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<DeliveryStatus>(v).ok());
+            let remote_wait_reason = val
+                .get("remote_wait_reason")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            return Ok(RemoteDispatchOutcome {
+                delivered_session,
+                remote_delivery_id,
+                remote_status,
+                remote_wait_reason,
+            });
         }
 
         // Legacy standalone PeerEndpoint::Remote fallback
@@ -3337,6 +3409,7 @@ impl FederationManager {
             session_strategy: first_delivery.session_strategy.clone(),
             content: prompt_text.to_string(),
             reply_to: first_msg.reply_to.clone(),
+            origin_delivery_id: Some(first_delivery.id.clone()),
         };
         let mut builder = state
             .http_client
@@ -3359,7 +3432,30 @@ impl FederationManager {
             if self.set_standalone_online(&peer.id, true).await {
                 state.broadcast_peer_update(&peer.id).await;
             }
-            Ok(first_delivery.target_session.clone())
+            let val: Value = resp.json().await.unwrap_or_default();
+            let delivered_session = val
+                .get("target_session")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or_else(|| first_delivery.target_session.clone());
+            let remote_delivery_id = val
+                .get("remote_delivery_id")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let remote_status = val
+                .get("remote_status")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<DeliveryStatus>(v).ok());
+            let remote_wait_reason = val
+                .get("remote_wait_reason")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            Ok(RemoteDispatchOutcome {
+                delivered_session,
+                remote_delivery_id,
+                remote_status,
+                remote_wait_reason,
+            })
         } else {
             if self.set_standalone_online(&peer.id, false).await {
                 state.broadcast_peer_update(&peer.id).await;
@@ -4944,14 +5040,80 @@ async fn handle_inbound_dispatch(
     )
     .await?;
 
-    let target_session = resp
-        .deliveries
-        .first()
-        .and_then(|d| d.target_session.clone());
+    if let Some(first) = resp.deliveries.first_mut() {
+        if let Some(origin_did) = req
+            .origin_delivery_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let _ = state.store.set_delivery_origin_meta(
+                &first.id,
+                &hub_key,
+                origin_did,
+                &req.origin_room_id,
+            );
+        }
+        if !first.status.is_terminal() {
+            let sk = first
+                .target_session
+                .clone()
+                .unwrap_or_else(|| format!("__new__:{}", first.room_id));
+            let mut can_dispatch_now =
+                crate::queue::is_target_idle(state, &target_peer, &sk).await.unwrap_or(false);
+            if !can_dispatch_now
+                && !sk.starts_with("__new__:")
+                && target_peer.permissions.allow_new_session
+                && matches!(
+                    first.session_strategy,
+                    SessionStrategy::Auto
+                        | SessionStrategy::Existing {
+                            fallback_to_new: true,
+                            ..
+                        }
+                )
+                && let Some(adapter) = state.runtime_adapter(target_peer.harness_kind)
+                && adapter.is_online(&target_peer).await
+                && !adapter.can_resume_session(&target_peer, &sk).await
+            {
+                can_dispatch_now = true;
+            }
+            if !can_dispatch_now {
+                let reason = crate::queue::describe_wait_reason(state, &target_peer, &sk).await;
+                if let Ok(Some(updated)) = state.store.update_delivery(
+                    &first.id,
+                    DeliveryStatus::WaitingIdle,
+                    None,
+                    None,
+                    None,
+                    Some(None),
+                    None,
+                ) {
+                    let updated = state
+                        .store
+                        .set_delivery_wait_reason(&updated.id, Some(&reason))
+                        .ok()
+                        .flatten()
+                        .unwrap_or(updated);
+                    *first = updated.clone();
+                    state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated));
+                }
+            }
+        }
+    }
+
+    let first_delivery = resp.deliveries.first();
+    let target_session = first_delivery.and_then(|d| d.target_session.clone());
+    let remote_delivery_id = first_delivery.map(|d| d.id.clone());
+    let remote_status = first_delivery.map(|d| d.status);
+    let remote_wait_reason = first_delivery.and_then(|d| d.wait_reason.clone());
     Ok(json!({
         "remote_room_id": room.id,
         "message_id": resp.message_id,
         "target_session": target_session,
+        "remote_delivery_id": remote_delivery_id,
+        "remote_status": remote_status,
+        "remote_wait_reason": remote_wait_reason,
         "deliveries": resp.deliveries.drain(..).collect::<Vec<_>>(),
     }))
 }
@@ -5458,6 +5620,7 @@ fn spawn_inbound_goal_worker(
                     (
                         SessionStrategy::Existing {
                             session_id: sid.clone(),
+                            fallback_to_new: false,
                         },
                         sid,
                     )
@@ -5542,7 +5705,7 @@ fn spawn_inbound_goal_worker(
             from_peer: goal::GOAL_SYSTEM_PEER.to_string(),
             target_peer: peer.id.clone(),
             target_session: match &strategy {
-                SessionStrategy::Existing { session_id } => Some(session_id.clone()),
+                SessionStrategy::Existing { session_id, .. } => Some(session_id.clone()),
                 _ => None,
             },
             session_strategy: strategy,
@@ -5555,6 +5718,10 @@ fn spawn_inbound_goal_worker(
             delivered_at: None,
             next_retry_at: None,
             lease_until: None,
+            wait_reason: None,
+            remote_delivery_id: None,
+            remote_status: None,
+            remote_wait_reason: None,
         };
 
         let dispatch_res: Result<(Option<String>, String)> =
@@ -6207,6 +6374,14 @@ pub async fn handle_federation_push_event(
                 }
             }
 
+            if let Ok(resolved) = state
+                .store
+                .resolve_remote_waiting_for_room_peer(&origin_room_id, &mapped_from_peer)
+            {
+                for d in resolved {
+                    state.broadcast_ui(WsUiEvent::DeliveryUpdated(d));
+                }
+            }
             if source_owns_room && let Some(hub) = hub_opt {
                 let _ = state.store.upsert_federation_room_link(&FederationRoomLink {
                     local_room_id: origin_room_id,
@@ -6220,6 +6395,87 @@ pub async fn handle_federation_push_event(
                 });
             }
             state.schedule_background_index();
+        }
+        FederationPushEvent::DeliveryStatusChanged {
+            origin_room_id,
+            origin_delivery_id,
+            remote_delivery_id,
+            remote_peer_id: _,
+            status,
+            target_session,
+            wait_reason,
+            last_error,
+        } => {
+            let Ok(Some(room)) = state.store.get_room(&origin_room_id) else {
+                return Ok(());
+            };
+            if room.archived {
+                return Ok(());
+            }
+            let existing_links = state
+                .store
+                .find_room_links_by_local(&origin_room_id)
+                .unwrap_or_default();
+            let source_hub_rec = source_hub_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|sid| state.store.get_remote_hub(sid).ok().flatten());
+            let source_owns_room = existing_links.iter().any(|link| {
+                let node_ok = source_node_id
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_some_and(|nid| {
+                        link_matches_caller(
+                            &state.store,
+                            link,
+                            FederationCallerContext {
+                                token_id: None,
+                                verified_node_id: Some(nid),
+                                scopes: None,
+                            },
+                        )
+                    });
+                let hub_ok = source_hub_id
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_some_and(|sid| link.remote_hub_id == sid)
+                    || source_hub_rec.as_ref().is_some_and(|h| {
+                        h.remote_node_id.is_some()
+                            && link.verified_node_id == h.remote_node_id
+                    });
+                let legacy_ok = source_node_id.map(str::trim).is_none_or(str::is_empty)
+                    && source_hub_id.map(str::trim).is_none_or(str::is_empty)
+                    && link.origin_token_id.is_none()
+                    && state
+                        .store
+                        .get_remote_hub(&link.remote_hub_id)
+                        .ok()
+                        .flatten()
+                        .is_some();
+                node_ok || hub_ok || legacy_ok
+            });
+            if !source_owns_room {
+                tracing::warn!(
+                    room_id = %origin_room_id,
+                    origin_delivery_id = %origin_delivery_id,
+                    source_hub_id = ?source_hub_id,
+                    source_node_id = ?source_node_id,
+                    "dropping federation DeliveryStatusChanged for unlinked room"
+                );
+                return Ok(());
+            }
+            if let Ok(Some(updated)) = state.store.apply_remote_delivery_status(
+                &origin_delivery_id,
+                &remote_delivery_id,
+                status,
+                target_session.as_deref(),
+                wait_reason.as_deref(),
+                last_error.as_deref(),
+            ) {
+                let target_peer = updated.target_peer.clone();
+                state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated));
+                state.broadcast_peer_update(&target_peer).await;
+            }
         }
         FederationPushEvent::StreamDelta {
             origin_room_id,
@@ -6911,7 +7167,7 @@ async fn run_outbound_hub_worker(state: Arc<HubState>, hub_id: String) {
         let sleep_dur = Duration::from_secs(backoff_secs);
         backoff_secs = (backoff_secs * 2).min(30);
         tokio::select! {
-            _ = state.federation.supervisor_notify.notified() => {}
+            _ = state.federation.outbound_worker_notify.notified() => {}
             _ = tokio::time::sleep(sleep_dur) => {}
         }
     }
@@ -7147,7 +7403,7 @@ fn spawn_lan_discovery(state: Arc<HubState>) {
             let lan_active = cfg.enabled && cfg.discoverable && !bind_is_loopback;
             if !lan_active {
                 tokio::select! {
-                    _ = state.federation.supervisor_notify.notified() => {}
+                    _ = state.federation.lan_notify.notified() => {}
                     _ = state.sleep_wake_notify.notified() => {}
                     _ = tokio::time::sleep(Duration::from_secs(60)) => {}
                 }
@@ -8075,7 +8331,10 @@ pub async fn federation_cloud_reply_route(
         &resolved_target,
         reply_to.as_deref(),
     )? {
-        SessionStrategy::Existing { session_id: sid }
+        SessionStrategy::Existing {
+            session_id: sid,
+            fallback_to_new: false,
+        }
     } else if state
         .hub_inbox
         .has_room_peer_waiter(&room.id, &resolved_target, None)

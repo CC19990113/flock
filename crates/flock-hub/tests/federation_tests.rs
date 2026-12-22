@@ -653,6 +653,9 @@ async fn manual_hub_ws_messaging_streaming_sessions_and_sessiongraph() {
                 run_state: RunState::Idle,
                 updated_at: now_s,
                 summary: None,
+            
+                stalled: false,
+                busy_since: None,
             },
             SessionRef {
                 peer_id: "dsh".into(),
@@ -662,6 +665,9 @@ async fn manual_hub_ws_messaging_streaming_sessions_and_sessiongraph() {
                 run_state: RunState::Busy,
                 updated_at: now_s - 60,
                 summary: None,
+            
+                stalled: false,
+                busy_since: None,
             },
         ],
     )
@@ -754,6 +760,8 @@ async fn manual_hub_ws_messaging_streaming_sessions_and_sessiongraph() {
                 peer_id: "win:dsh".into(),
                 session_strategy: SessionStrategy::Existing {
                     session_id: "win-sess-1".into(),
+                
+                    fallback_to_new: false,
                 },
             }],
             content: "Check Vulkan pipeline on Windows".into(),
@@ -1348,6 +1356,9 @@ async fn nat_inbound_ws_reverse_rpc_http_push_fallback_and_token_revocation() {
             run_state: RunState::Idle,
             summary: None,
             updated_at: now_unix_secs(),
+        
+            stalled: false,
+            busy_since: None,
         }],
     )
     .await;
@@ -1647,6 +1658,9 @@ async fn remote_cli_turn_finished_executes_verify_cmd_on_worker_not_origin() {
             run_state: RunState::Idle,
             summary: None,
             updated_at: now_unix_secs(),
+        
+            stalled: false,
+            busy_since: None,
         }],
     )
     .await;
@@ -2317,6 +2331,9 @@ async fn standalone_remote_peer_auth_ref_redacted_and_preserved_on_update() {
             run_state: RunState::Idle,
             updated_at: now_unix_secs(),
             summary: None,
+        
+            stalled: false,
+            busy_since: None,
         }],
     )
     .await;
@@ -3151,6 +3168,9 @@ async fn federated_reply_infers_missing_from_session_for_peer_reply_and_local_st
             run_state: RunState::Idle,
             updated_at: now_unix_secs(),
             summary: None,
+        
+            stalled: false,
+            busy_since: None,
         }],
     )
     .await;
@@ -3196,6 +3216,8 @@ async fn federated_reply_infers_missing_from_session_for_peer_reply_and_local_st
                 peer_id: "win:dsh".into(),
                 session_strategy: SessionStrategy::Existing {
                     session_id: "win-reply-sess-77".into(),
+                
+                    fallback_to_new: false,
                 },
             }],
             content: "Please reply without from_session".into(),
@@ -4393,6 +4415,9 @@ async fn federated_dispatch_no_double_wrap_and_origin_room_id_flock_send_mirrors
             run_state: RunState::Idle,
             summary: None,
             updated_at: now_unix_secs(),
+        
+            stalled: false,
+            busy_since: None,
         }],
     )
     .await;
@@ -4473,6 +4498,8 @@ async fn federated_dispatch_no_double_wrap_and_origin_room_id_flock_send_mirrors
                 peer_id: "win:dsh".into(),
                 session_strategy: SessionStrategy::Existing {
                     session_id: "win-dsh-sess-1".into(),
+                
+                    fallback_to_new: false,
                 },
             }],
             content: "hello windows peer".into(),
@@ -5064,7 +5091,8 @@ async fn federated_goal_answer_rapid_reply_waits_for_inflight_cli_turn_and_resum
     assert_eq!(
         recorded[1].strategy,
         SessionStrategy::Existing {
-            session_id: "claude-real-sess-1".to_string()
+            session_id: "claude-real-sess-1".to_string(),
+                    fallback_to_new: false,
         },
         "Turn 2 must resume discovered real session"
     );
@@ -5478,14 +5506,16 @@ async fn federated_goal_answer_survives_turn1_post_report_exit_error_and_grace_t
             assert_eq!(
                 dispatches.lock().unwrap()[1].strategy,
                 SessionStrategy::Existing {
-                    session_id: "claude-sess-hang-1".to_string()
+                    session_id: "claude-sess-hang-1".to_string(),
+                                    fallback_to_new: false,
                 }
             );
         } else {
             assert_eq!(
                 dispatches.lock().unwrap()[1].strategy,
                 SessionStrategy::Existing {
-                    session_id: "claude-sess-err-1".to_string()
+                    session_id: "claude-sess-err-1".to_string(),
+                                    fallback_to_new: false,
                 }
             );
         }
@@ -6552,7 +6582,8 @@ async fn federated_goal_dsh_rapid_answer_waits_for_session_idle() {
     assert_eq!(
         recorded[1].strategy,
         SessionStrategy::Existing {
-            session_id: "dsh-sess-1".to_string()
+            session_id: "dsh-sess-1".to_string(),
+                    fallback_to_new: false,
         }
     );
     win_srv.abort();
@@ -7658,6 +7689,9 @@ async fn federated_list_sessions_forwards_filter_without_double_offset() {
                 run_state: RunState::Idle,
                 summary: None,
                 updated_at: base_ts + 40,
+            
+                stalled: false,
+                busy_since: None,
             },
             SessionRef {
                 peer_id: "dsh".into(),
@@ -7667,6 +7701,9 @@ async fn federated_list_sessions_forwards_filter_without_double_offset() {
                 run_state: RunState::Idle,
                 summary: None,
                 updated_at: base_ts + 30,
+            
+                stalled: false,
+                busy_since: None,
             },
             SessionRef {
                 peer_id: "dsh".into(),
@@ -7676,6 +7713,9 @@ async fn federated_list_sessions_forwards_filter_without_double_offset() {
                 run_state: RunState::Idle,
                 summary: None,
                 updated_at: base_ts + 20,
+            
+                stalled: false,
+                busy_since: None,
             },
             SessionRef {
                 peer_id: "dsh".into(),
@@ -7685,6 +7725,9 @@ async fn federated_list_sessions_forwards_filter_without_double_offset() {
                 run_state: RunState::Idle,
                 summary: None,
                 updated_at: base_ts + 10,
+            
+                stalled: false,
+                busy_since: None,
             },
         ],
     )
@@ -7868,6 +7911,9 @@ async fn iroh_federation_rpc_list_sessions_probe_and_dispatch_e2e() {
                 run_state: RunState::Idle,
                 summary: None,
                 updated_at: base_ts + 40,
+            
+                stalled: false,
+                busy_since: None,
             },
             SessionRef {
                 peer_id: "dsh".into(),
@@ -7877,6 +7923,9 @@ async fn iroh_federation_rpc_list_sessions_probe_and_dispatch_e2e() {
                 run_state: RunState::Idle,
                 summary: None,
                 updated_at: base_ts + 30,
+            
+                stalled: false,
+                busy_since: None,
             },
             SessionRef {
                 peer_id: "dsh".into(),
@@ -7886,6 +7935,9 @@ async fn iroh_federation_rpc_list_sessions_probe_and_dispatch_e2e() {
                 run_state: RunState::Idle,
                 summary: None,
                 updated_at: base_ts + 20,
+            
+                stalled: false,
+                busy_since: None,
             },
             SessionRef {
                 peer_id: "dsh".into(),
@@ -7895,6 +7947,9 @@ async fn iroh_federation_rpc_list_sessions_probe_and_dispatch_e2e() {
                 run_state: RunState::Idle,
                 summary: None,
                 updated_at: base_ts + 10,
+            
+                stalled: false,
+                busy_since: None,
             },
         ],
     )
@@ -8082,6 +8137,9 @@ async fn iroh_federation_goal_needs_input_answer_e2e() {
             run_state: RunState::Idle,
             summary: None,
             updated_at: now_unix_secs(),
+        
+            stalled: false,
+            busy_since: None,
         }],
     )
     .await;
@@ -8660,4 +8718,263 @@ async fn one_time_invite_connects_two_hubs_bidirectionally_and_blocks_replay() {
         .await
         .unwrap();
     assert!(listed_final.is_empty());
+}
+
+#[tokio::test]
+async fn cross_machine_existing_waiting_idle_syncs_and_legacy_hub_stays_delivered() {
+    let http = reqwest::Client::new();
+    let origin = start_federated_node("rw-origin", None).await;
+    let worker = start_federated_node("rw-worker", None).await;
+
+    // Enable federation on both nodes and pair origin -> worker via invite.
+    http.put(format!("{}/api/v1/federation/config", origin.base_url))
+        .bearer_auth(&origin.admin_token)
+        .json(&json!({ "enabled": true, "listen_mode": "loopback_only" }))
+        .send()
+        .await
+        .unwrap();
+    http.put(format!("{}/api/v1/federation/config", worker.base_url))
+        .bearer_auth(&worker.admin_token)
+        .json(&json!({ "enabled": true, "listen_mode": "loopback_only" }))
+        .send()
+        .await
+        .unwrap();
+    let invite: flock_core::CreateFederationInviteResponse = http
+        .post(format!("{}/api/v1/federation/invites", worker.base_url))
+        .bearer_auth(&worker.admin_token)
+        .json(&json!({ "callback_url": worker.base_url }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mut inv_payload = flock_core::decode_federation_invite(&invite.invite_code).unwrap();
+    inv_payload.url = worker.base_url.clone();
+    inv_payload.fallback_urls.clear();
+    let patched_code = flock_core::encode_federation_invite(&inv_payload).unwrap();
+    let connect_resp = http
+        .post(format!("{}/api/v1/federation/invites/connect", origin.base_url))
+        .bearer_auth(&origin.admin_token)
+        .json(&json!({ "invite_code": patched_code, "peer_prefix": "worker" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(connect_resp.status().is_success(), "pair connect failed");
+
+    // Connect a mock adapter on worker for `dsh` with a Busy session so worker:dsh is push-capable & online.
+    let (_worker_ws_tx, _worker_injected) = connect_mock_adapter_with_sessions(
+        &format!("ws://127.0.0.1:{}", worker.addr.port()),
+        &worker.peer_token,
+        "dsh",
+        vec![SessionRef {
+            peer_id: "dsh".to_string(),
+            session_id: "sess-busy-target".to_string(),
+            title: Some("Busy Target".to_string()),
+            workspace_path: Some("/tmp/ws".to_string()),
+            run_state: RunState::Busy,
+            updated_at: now_unix_secs(),
+            summary: None,
+            stalled: false,
+            busy_since: Some(now_unix_secs()),
+        }],
+    )
+    .await;
+
+    let target_peer = "worker:dsh";
+    let synced = wait_until(Duration::from_secs(5), || async {
+        origin
+            .state
+            .store
+            .get_peer(target_peer)
+            .ok()
+            .flatten()
+            .is_some()
+    })
+    .await;
+    assert!(synced, "worker:dsh should sync to origin");
+
+    // Wait for origin to see worker:dsh as online with active WS link.
+    let ws_up = wait_until(Duration::from_secs(5), || async {
+        let p = origin.state.store.get_peer(target_peer).ok().flatten();
+        p.is_some()
+            && origin
+                .state
+                .federation
+                .is_remote_peer_online(p.as_ref().unwrap())
+                .await
+    })
+    .await;
+    assert!(ws_up, "worker:dsh should become online on origin");
+
+    // Send Existing message from origin -> worker:dsh targeting the Busy session.
+    let send_resp: SendMessageResponse = http
+        .post(format!("{}/api/v1/messages", origin.base_url))
+        .bearer_auth(&origin.admin_token)
+        .json(&SendMessageRequest {
+            from_peer: Some("human".to_string()),
+            from_session: None,
+            room_id: None,
+            room_title: Some("Remote waiting test".to_string()),
+            targets: vec![TargetRoute {
+                peer_id: target_peer.to_string(),
+                session_strategy: SessionStrategy::Existing {
+                    session_id: "sess-busy-target".to_string(),
+                    fallback_to_new: false,
+                },
+            }],
+            content: "Check waiting sync".to_string(),
+            reply_to: None,
+            attachments: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let orig_del_id = send_resp.deliveries[0].id.clone();
+
+    // Origin delivery MUST become RemoteWaiting (NOT falsely Delivered!) with remote_status=WaitingIdle.
+    let became_rw = wait_until(Duration::from_secs(5), || async {
+        origin
+            .state
+            .store
+            .get_delivery(&orig_del_id)
+            .ok()
+            .flatten()
+            .is_some_and(|d| {
+                d.status == flock_core::DeliveryStatus::RemoteWaiting
+                    && d.remote_status == Some(flock_core::DeliveryStatus::WaitingIdle)
+                    && d.remote_wait_reason.is_some()
+            })
+    })
+    .await;
+    assert!(
+        became_rw,
+        "origin delivery should enter remote_waiting with waiting_idle reason, got: {:?}",
+        origin.state.store.get_delivery(&orig_del_id).unwrap()
+    );
+    let rw_rec = origin
+        .state
+        .store
+        .get_delivery(&orig_del_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(rw_rec.delivered_at, None);
+
+    // Find the matching delivery on worker and mark it Delivered, then push update to origin.
+    let worker_dels = worker.state.store.list_deliveries(None, 20).unwrap();
+    let worker_del = worker_dels
+        .iter()
+        .find(|d| d.target_session.as_deref() == Some("sess-busy-target"))
+        .expect("worker delivery should exist")
+        .clone();
+    assert_eq!(worker_del.status, flock_core::DeliveryStatus::WaitingIdle);
+    assert!(worker_del.wait_reason.is_some());
+
+    let updated_worker = worker
+        .state
+        .store
+        .update_delivery(
+            &worker_del.id,
+            flock_core::DeliveryStatus::Delivered,
+            None,
+            Some(1),
+            Some(None),
+            Some(None),
+            Some(Some(flock_core::now_unix_ms())),
+        )
+        .unwrap()
+        .unwrap();
+    flock_hub::queue::notify_origin_delivery_status(&worker.state, &updated_worker);
+
+    // Origin must transition from RemoteWaiting -> Delivered automatically.
+    let became_delivered = wait_until(Duration::from_secs(5), || async {
+        origin
+            .state
+            .store
+            .get_delivery(&orig_del_id)
+            .ok()
+            .flatten()
+            .is_some_and(|d| {
+                d.status == flock_core::DeliveryStatus::Delivered && d.delivered_at.is_some()
+            })
+    })
+    .await;
+    assert!(
+        became_delivered,
+        "origin delivery should transition to delivered after callback, got: {:?}",
+        origin.state.store.get_delivery(&orig_del_id).unwrap()
+    );
+
+    // Legacy remote hub returning only remote_room_id (no remote_delivery_id) stays Delivered.
+    let legacy_app = axum::Router::new().route(
+        "/api/v1/federation/dispatch",
+        axum::routing::post(|| async {
+            axum::Json(json!({ "remote_room_id": "legacy-room-1" }))
+        }),
+    );
+    let legacy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let legacy_url = format!("http://{}", legacy_listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(legacy_listener, legacy_app).await;
+    });
+    origin
+        .state
+        .store
+        .upsert_peer(&flock_core::PeerProfile {
+            id: "legacy-bot".to_string(),
+            display_name: "Legacy Bot".to_string(),
+            aliases: Vec::new(),
+            harness_kind: flock_core::HarnessKind::Remote,
+            capabilities: Vec::new(),
+            description: "legacy".to_string(),
+            endpoint: flock_core::PeerEndpoint::Remote {
+                url: legacy_url,
+                auth_ref: None,
+                remote_hub_id: None,
+                remote_peer_id: Some("bot".to_string()),
+                remote_harness_kind: None,
+            },
+            permissions: flock_core::PeerPermissions {
+                debounce_ms: 0,
+                ..Default::default()
+            },
+        })
+        .unwrap();
+    let legacy_send: SendMessageResponse = http
+        .post(format!("{}/api/v1/messages", origin.base_url))
+        .bearer_auth(&origin.admin_token)
+        .json(&SendMessageRequest {
+            from_peer: Some("human".to_string()),
+            from_session: None,
+            room_id: None,
+            room_title: Some("Legacy hub test".to_string()),
+            targets: vec![TargetRoute {
+                peer_id: "legacy-bot".to_string(),
+                session_strategy: SessionStrategy::Auto,
+            }],
+            content: "Hello legacy".to_string(),
+            reply_to: None,
+            attachments: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let legacy_del_id = legacy_send.deliveries[0].id.clone();
+    let legacy_ok = wait_until(Duration::from_secs(5), || async {
+        origin
+            .state
+            .store
+            .get_delivery(&legacy_del_id)
+            .ok()
+            .flatten()
+            .is_some_and(|d| d.status == flock_core::DeliveryStatus::Delivered)
+    })
+    .await;
+    assert!(legacy_ok, "legacy remote without remote_delivery_id must mark delivered");
 }

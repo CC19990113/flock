@@ -938,7 +938,7 @@ async fn dispatch_claimed_task(
     };
 
     let strategy = match answer_sid {
-        Some(sid) => SessionStrategy::Existing { session_id: sid },
+        Some(sid) => SessionStrategy::Existing { session_id: sid, fallback_to_new: false },
         None => {
             let short_gid: String = goal
                 .id
@@ -961,7 +961,7 @@ async fn dispatch_claimed_task(
     };
 
     let session_key = match &strategy {
-        SessionStrategy::Existing { session_id } => session_id.clone(),
+        SessionStrategy::Existing { session_id, .. } => session_id.clone(),
         _ => format!("__new__:{}:{}:a{}", goal.room_id, task.id, task.attempt),
     };
 
@@ -973,7 +973,7 @@ async fn dispatch_claimed_task(
         from_peer: GOAL_SYSTEM_PEER.to_string(),
         target_peer: peer.id.clone(),
         target_session: match &strategy {
-            SessionStrategy::Existing { session_id } => Some(session_id.clone()),
+            SessionStrategy::Existing { session_id, .. } => Some(session_id.clone()),
             _ => None,
         },
         session_strategy: strategy,
@@ -986,6 +986,10 @@ async fn dispatch_claimed_task(
         delivered_at: None,
         next_retry_at: None,
         lease_until: None,
+        wait_reason: None,
+        remote_delivery_id: None,
+        remote_status: None,
+        remote_wait_reason: None,
     };
 
     let _ = state.store.record_task_dispatch_binding(
@@ -2691,6 +2695,8 @@ pub async fn emit_goal_attention(
                     peer_id: origin_profile.id,
                     session_strategy: SessionStrategy::Existing {
                         session_id: origin_sid.clone(),
+                    
+                        fallback_to_new: false,
                     },
                 }],
                 content: format!(

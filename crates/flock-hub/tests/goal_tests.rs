@@ -1089,6 +1089,9 @@ async fn push_gui_settle_window_cancel_aborts_worker_and_verify_renews_lease() {
             run_state: flock_core::RunState::Idle,
             updated_at: flock_core::now_unix_secs(),
             summary: None,
+        
+            stalled: false,
+            busy_since: None,
         })
         .unwrap();
 
@@ -1110,6 +1113,9 @@ async fn push_gui_settle_window_cancel_aborts_worker_and_verify_renews_lease() {
             run_state: flock_core::RunState::Busy,
             updated_at: flock_core::now_unix_secs(),
             summary: None,
+        
+            stalled: false,
+            busy_since: None,
         })
         .unwrap();
     turn_fut.await.unwrap();
@@ -2273,7 +2279,8 @@ async fn local_goal_answer_slow_turn1_exit_does_not_fail_or_clobber_turn2() {
         assert_eq!(
             recorded[1].strategy,
             SessionStrategy::Existing {
-                session_id: "local-real-sess-1".to_string()
+                session_id: "local-real-sess-1".to_string(),
+                            fallback_to_new: false,
             }
         );
     }

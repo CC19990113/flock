@@ -244,7 +244,8 @@ async fn antigravity_adapter_hook_bridge(
                 Some(None),
                 Some(Some(now)),
             ) {
-                state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated));
+                state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated.clone()));
+                crate::queue::notify_origin_delivery_status(&state, &updated);
             }
         }
     } else {
@@ -258,7 +259,18 @@ async fn antigravity_adapter_hook_bridge(
                 Some(None),
                 None,
             ) {
-                state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated));
+                let _ = state.store.set_delivery_wait_reason(
+                    &updated.id,
+                    Some("app_hook_rejected: Stop hook did not continue turn"),
+                );
+                let refreshed = state
+                    .store
+                    .get_delivery(&updated.id)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(updated);
+                state.broadcast_ui(WsUiEvent::DeliveryUpdated(refreshed.clone()));
+                crate::queue::notify_origin_delivery_status(&state, &refreshed);
             }
         }
     }

@@ -1385,23 +1385,31 @@ impl HubState {
         let online = self.is_peer_online(&profile).await;
         let (inbound_mode, can_push_inbound, supports_pull_inbox) =
             self.peer_inbound_capabilities(&profile).await;
-        let (active_sessions, busy, unacked_deliveries, last_poll_at) = if is_remote {
-            let active = self.federation.remote_peer_capabilities(&profile).await.3;
-            (active, false, 0, None)
-        } else if is_cloud {
-            let unacked = self.store.count_unacked_deliveries(Some(&profile.id))?;
-            let last_poll = self.federation.cloud_peer_last_poll_at(&profile.id).await;
-            (0, unacked > 0, unacked, last_poll)
-        } else {
-            let sessions = self.store.list_sessions(Some(&profile.id))?;
-            let active = sessions
-                .iter()
-                .filter(|s| s.run_state != RunState::Offline)
-                .count();
-            let busy = sessions.iter().any(|s| s.run_state == RunState::Busy);
-            (active, busy, 0, None)
-        };
+        let (active_sessions, busy, busy_sessions, stalled_sessions, unacked_deliveries, last_poll_at) =
+            if is_remote {
+                let active = self.federation.remote_peer_capabilities(&profile).await.3;
+                (active, false, 0, 0, 0, None)
+            } else if is_cloud {
+                let unacked = self.store.count_unacked_deliveries(Some(&profile.id))?;
+                let last_poll = self.federation.cloud_peer_last_poll_at(&profile.id).await;
+                (0, unacked > 0, 0, 0, unacked, last_poll)
+            } else {
+                let sessions = self.store.list_sessions(Some(&profile.id))?;
+                let active = sessions
+                    .iter()
+                    .filter(|s| s.run_state != RunState::Offline)
+                    .count();
+                let busy_count = sessions
+                    .iter()
+                    .filter(|s| s.run_state == RunState::Busy)
+                    .count();
+                let stalled_count = sessions.iter().filter(|s| s.stalled).count();
+                (active, busy_count > 0, busy_count, stalled_count, 0, None)
+            };
         let queued_deliveries = self.store.count_queued_deliveries(Some(&profile.id))?;
+        let remote_waiting_deliveries = self
+            .store
+            .count_remote_waiting_deliveries(Some(&profile.id))?;
         Ok(PeerStatusSummary {
             profile: redact_peer_profile(profile),
             online,
@@ -1413,6 +1421,9 @@ impl HubState {
             busy,
             unacked_deliveries,
             last_poll_at,
+            busy_sessions,
+            stalled_sessions,
+            remote_waiting_deliveries,
         })
     }
 
@@ -1590,21 +1601,29 @@ impl HubState {
             } else {
                 (InboundMode::PushCli, false, true)
             };
-            let (active_sessions, busy, unacked_deliveries) = if is_cloud {
-                let unacked = self.store.count_unacked_deliveries(Some(&profile.id))?;
-                (0, unacked > 0, unacked)
-            } else if is_remote {
-                (0, false, 0)
-            } else {
-                let sessions = self.store.list_sessions(Some(&profile.id))?;
-                let active = sessions
-                    .iter()
-                    .filter(|s| s.run_state != RunState::Offline)
-                    .count();
-                let busy = sessions.iter().any(|s| s.run_state == RunState::Busy);
-                (active, busy, 0)
-            };
+            let (active_sessions, busy, busy_sessions, stalled_sessions, unacked_deliveries) =
+                if is_cloud {
+                    let unacked = self.store.count_unacked_deliveries(Some(&profile.id))?;
+                    (0, unacked > 0, 0, 0, unacked)
+                } else if is_remote {
+                    (0, false, 0, 0, 0)
+                } else {
+                    let sessions = self.store.list_sessions(Some(&profile.id))?;
+                    let active = sessions
+                        .iter()
+                        .filter(|s| s.run_state != RunState::Offline)
+                        .count();
+                    let busy_count = sessions
+                        .iter()
+                        .filter(|s| s.run_state == RunState::Busy)
+                        .count();
+                    let stalled_count = sessions.iter().filter(|s| s.stalled).count();
+                    (active, busy_count > 0, busy_count, stalled_count, 0)
+                };
             let queued_deliveries = self.store.count_queued_deliveries(Some(&profile.id))?;
+            let remote_waiting_deliveries = self
+                .store
+                .count_remote_waiting_deliveries(Some(&profile.id))?;
             out.push(PeerStatusSummary {
                 profile: redact_peer_profile(profile),
                 online: false,
@@ -1616,6 +1635,9 @@ impl HubState {
                 busy,
                 unacked_deliveries,
                 last_poll_at: None,
+                busy_sessions,
+                stalled_sessions,
+                remote_waiting_deliveries,
             });
         }
         Ok(out)
@@ -1793,6 +1815,9 @@ impl HubState {
                             run_state: RunState::Offline,
                             updated_at,
                             summary: None,
+                        
+                            stalled: false,
+                            busy_since: None,
                         });
                     }
                 }
@@ -1824,6 +1849,9 @@ impl HubState {
                             run_state: RunState::Offline,
                             updated_at: item.updated_at,
                             summary: None,
+                        
+                            stalled: false,
+                            busy_since: None,
                         },
                     );
                 }
