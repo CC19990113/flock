@@ -47,6 +47,9 @@ fn test_peers_sessions_rooms_fts_and_recovery() {
             run_state: RunState::Busy,
             updated_at: 100,
             summary: None,
+        
+            stalled: false,
+            busy_since: None,
         })
         .unwrap();
     assert_eq!(
@@ -83,6 +86,8 @@ fn test_peers_sessions_rooms_fts_and_recovery() {
         target_session: Some("sess-1".to_string()),
         session_strategy: SessionStrategy::Existing {
             session_id: "sess-1".to_string(),
+        
+            fallback_to_new: false,
         },
         status: DeliveryStatus::Debouncing,
         attempts: 0,
@@ -93,6 +98,11 @@ fn test_peers_sessions_rooms_fts_and_recovery() {
         updated_at: now_unix_ms(),
         delivered_at: None,
         lease_until: None,
+    
+        wait_reason: None,
+        remote_delivery_id: None,
+        remote_status: None,
+        remote_wait_reason: None,
     };
     store.insert_delivery(&delivery).unwrap();
     let recovered = store.recover_deliveries_on_boot().unwrap();
@@ -194,6 +204,9 @@ fn test_list_sessions_filtered_and_limits() {
                 } else {
                     "Regular work".to_string()
                 }),
+            
+                stalled: false,
+                busy_since: None,
             })
             .unwrap();
     }
@@ -359,6 +372,11 @@ fn test_delivery_retry_scheduling_and_manual_retry() {
             updated_at: 100,
             delivered_at: None,
             lease_until: None,
+        
+            wait_reason: None,
+            remote_delivery_id: None,
+            remote_status: None,
+            remote_wait_reason: None,
         })
         .unwrap();
 
@@ -902,6 +920,11 @@ fn cloud_pull_opt_in_claim_lease_reclaim_boot_recovery_and_idempotent_ack() {
             updated_at: 1_000,
             delivered_at: None,
             lease_until: None,
+        
+            wait_reason: None,
+            remote_delivery_id: None,
+            remote_status: None,
+            remote_wait_reason: None,
         })
         .unwrap();
 
@@ -1013,4 +1036,152 @@ fn idle_sleep_config_defaults_and_persists_and_empty_lease_short_circuits() {
 
     // WAL truncate checkpoint succeeds
     store.checkpoint_wal_truncate().unwrap();
+}
+
+#[test]
+fn delivery_wait_reason_remote_waiting_and_session_stalled_roundtrip() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = FlockStore::open(dir.path()).unwrap();
+    let room = store.ensure_room(Some("room-rw"), Some("Remote wait")).unwrap();
+    let msg = ChatMessage {
+        id: "msg-rw-1".to_string(),
+        room_id: room.id.clone(),
+        from_peer: "dsh".to_string(),
+        from_session: Some("s-dsh".to_string()),
+        content: "ping".to_string(),
+        reply_to: None,
+        hop_count: 1,
+        attachments: Vec::new(),
+        created_at: 1000,
+    };
+    store.insert_message(&msg).unwrap();
+
+    // Session stalled + busy_since persist
+    let sess = SessionRef {
+        peer_id: "antigravity".to_string(),
+        session_id: "c31cfe61".to_string(),
+        title: Some("Test".to_string()),
+        workspace_path: Some("/tmp/ws".to_string()),
+        run_state: RunState::Busy,
+        updated_at: 100,
+        summary: None,
+        stalled: true,
+        busy_since: Some(50),
+    };
+    store.upsert_session(&sess).unwrap();
+    let loaded_sess = store.get_session("antigravity", "c31cfe61").unwrap().unwrap();
+    assert!(loaded_sess.stalled);
+    assert_eq!(loaded_sess.busy_since, Some(50));
+
+    // Insert local delivery and mark origin meta + wait_reason
+    let del = DeliveryRecord {
+        id: "del-rw-1".to_string(),
+        message_id: msg.id.clone(),
+        room_id: room.id.clone(),
+        from_peer: "dsh".to_string(),
+        target_peer: "win:antigravity".to_string(),
+        target_session: Some("f52e1d5e".to_string()),
+        session_strategy: SessionStrategy::Existing {
+            session_id: "f52e1d5e".to_string(),
+            fallback_to_new: false,
+        },
+        status: DeliveryStatus::Dispatched,
+        attempts: 1,
+        last_error: None,
+        debounce_until: None,
+        created_at: 1000,
+        updated_at: 1000,
+        delivered_at: None,
+        next_retry_at: None,
+        lease_until: None,
+        wait_reason: None,
+        remote_delivery_id: None,
+        remote_status: None,
+        remote_wait_reason: None,
+    };
+    store.insert_delivery(&del).unwrap();
+    store
+        .set_delivery_origin_meta(&del.id, "hub-1", "orig-del-1", "orig-room-1")
+        .unwrap();
+    assert_eq!(
+        store.get_delivery_origin_meta(&del.id).unwrap(),
+        Some((
+            "hub-1".to_string(),
+            "orig-del-1".to_string(),
+            "orig-room-1".to_string()
+        ))
+    );
+
+    let rw = store
+        .set_delivery_remote_waiting(
+            &del.id,
+            Some("f52e1d5e"),
+            "remote-del-9",
+            DeliveryStatus::WaitingIdle,
+            Some("app_only_no_waiter: idle without listener"),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(rw.status, DeliveryStatus::RemoteWaiting);
+    assert_eq!(rw.remote_delivery_id.as_deref(), Some("remote-del-9"));
+    assert_eq!(rw.remote_status, Some(DeliveryStatus::WaitingIdle));
+    assert_eq!(
+        rw.wait_reason.as_deref(),
+        Some("app_only_no_waiter: idle without listener")
+    );
+    assert_eq!(store.count_remote_waiting_deliveries(None).unwrap(), 1);
+    assert_eq!(
+        store
+            .count_remote_waiting_deliveries(Some("win:antigravity"))
+            .unwrap(),
+        1
+    );
+
+    // RemoteWaiting must NEVER enter list_pending_deliveries or be reset by recover_deliveries_on_boot
+    assert!(store.list_pending_deliveries().unwrap().is_empty());
+    assert!(store.recover_deliveries_on_boot().unwrap().is_empty());
+    assert_eq!(
+        store.get_delivery(&del.id).unwrap().unwrap().status,
+        DeliveryStatus::RemoteWaiting
+    );
+
+    // Filtered & blocked queries DO include RemoteWaiting
+    assert_eq!(store.list_blocked_deliveries(10).unwrap().len(), 1);
+    assert_eq!(
+        store
+            .list_deliveries_filtered(None, Some("win:antigravity"), Some(&room.id), true, 10)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Remote callback transitions RemoteWaiting -> Delivered; subsequent stale update is ignored
+    let done = store
+        .apply_remote_delivery_status(
+            &del.id,
+            "remote-del-9",
+            DeliveryStatus::Delivered,
+            Some("new-sess-1"),
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(done.status, DeliveryStatus::Delivered);
+    assert_eq!(done.target_session.as_deref(), Some("new-sess-1"));
+    assert!(done.delivered_at.is_some());
+    assert_eq!(done.wait_reason, None);
+    assert!(
+        store
+            .apply_remote_delivery_status(
+                &del.id,
+                "remote-del-9",
+                DeliveryStatus::Failed,
+                None,
+                Some("late fail"),
+                Some("late fail"),
+            )
+            .unwrap()
+            .is_none()
+    );
 }
