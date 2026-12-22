@@ -1313,6 +1313,8 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"Hello from
             session_key: "s-app".to_string(),
             strategy: SessionStrategy::Existing {
                 session_id: "s-app".to_string(),
+            
+                fallback_to_new: false,
             },
             messages: vec![ChatMessage {
                 id: "m1".to_string(),
@@ -1433,6 +1435,8 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"Stdout ech
                 session_key: "grok-live-777".to_string(),
                 strategy: SessionStrategy::Existing {
                     session_id: "grok-live-777".to_string(),
+                
+                    fallback_to_new: false,
                 },
                 messages: vec![ChatMessage {
                     id: "m3".to_string(),

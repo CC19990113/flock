@@ -295,6 +295,8 @@ async fn hook_lifecycle_tracks_state_and_stop_hook_drains_queued_messages() {
             session_key: "conv-hook-1".to_string(),
             strategy: SessionStrategy::Existing {
                 session_id: "conv-hook-1".to_string(),
+            
+                fallback_to_new: false,
             },
             messages: vec![make_msg("m1", "room-42", "dsh", "Please check clippy")],
             caller_workspace: Some("/Users/dev/flock".to_string()),
@@ -430,6 +432,9 @@ async fn list_sessions_merges_all_sources_and_create_conversation_resolves_proje
             run_state: RunState::Offline,
             updated_at: 1_700_000_000,
             summary: None,
+        
+            stalled: false,
+            busy_since: None,
         })
         .unwrap();
 
@@ -480,6 +485,8 @@ async fn list_sessions_merges_all_sources_and_create_conversation_resolves_proje
             session_key: "conv-idle-unlistened".to_string(),
             strategy: SessionStrategy::Existing {
                 session_id: "conv-idle-unlistened".to_string(),
+            
+                fallback_to_new: false,
             },
             messages: vec![make_msg("m2", "room-1", "human", "Hello?")],
             caller_workspace: Some("/Users/dev/flock".to_string()),
@@ -562,6 +569,8 @@ echo '{"type":"result","conversation_id":"conv-cli-77","status":"success","respo
             session_key: "conv-existing-cli".to_string(),
             strategy: SessionStrategy::Existing {
                 session_id: "conv-existing-cli".to_string(),
+            
+                fallback_to_new: false,
             },
             messages: vec![make_msg("m-cli", "room-cli", "human", "Ping CLI")],
             caller_workspace: Some(tmp.path().display().to_string()),
@@ -772,6 +781,8 @@ async fn http_routes_serve_register_env_wait_inbox_and_hook() {
             session_key: "conv-http-1".to_string(),
             strategy: SessionStrategy::Existing {
                 session_id: "conv-http-1".to_string(),
+            
+                fallback_to_new: false,
             },
             messages: vec![make_msg("m-http", "room-http", "dsh", "Wake up!")],
             caller_workspace: Some("/Users/dev/flock".to_string()),
@@ -1059,6 +1070,8 @@ async fn app_only_session_parks_waiting_idle_and_never_falls_back_to_agy_resume(
             session_key: "conv-desktop-only".to_string(),
             strategy: SessionStrategy::Existing {
                 session_id: "conv-desktop-only".to_string(),
+            
+                fallback_to_new: false,
             },
             messages: vec![make_msg("m-d1", "room-desktop", "chatgpt", "Check this")],
             caller_workspace: None,
@@ -1087,6 +1100,8 @@ async fn app_only_session_parks_waiting_idle_and_never_falls_back_to_agy_resume(
             session_key: "conv-desktop-only".to_string(),
             strategy: SessionStrategy::Existing {
                 session_id: "conv-desktop-only".to_string(),
+            
+                fallback_to_new: false,
             },
             messages: vec![make_msg("m-d2", "room-desktop", "chatgpt", "Delivered on wake")],
             caller_workspace: None,
@@ -1110,6 +1125,8 @@ async fn app_only_session_parks_waiting_idle_and_never_falls_back_to_agy_resume(
             session_key: "conv-cli-mirrored".to_string(),
             strategy: SessionStrategy::Existing {
                 session_id: "conv-cli-mirrored".to_string(),
+            
+                fallback_to_new: false,
             },
             messages: vec![make_msg("m-c1", "room-cli", "human", "Resume CLI")],
             caller_workspace: None,
@@ -1591,4 +1608,222 @@ async fn stop_hook_flushes_final_assistant_reply_only_for_flock_tracked_turns() 
     assert_eq!(reply.dispatch_started_at, 123456);
     assert_eq!(reply.content, "Mac GUI fallback OK");
     assert!(!adapter.tailer().is_tailing("conv-flock-gui").await);
+}
+
+#[tokio::test]
+async fn stale_hook_busy_reconciles_to_idle_and_stalled_detects_stuck_running() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let layout = AntigravityLayout {
+        home_dir: dir.path().to_path_buf(),
+        gemini_home: dir.path().join(".gemini"),
+    };
+    let old_ts = "2026-01-01T00:00:00Z";
+    let fresh_ts = chrono::Utc::now().to_rfc3339();
+    let fresh_clone = fresh_ts.clone();
+
+    let ls_app = axum::Router::new()
+        .route(
+            "/product.v1.ConversationService/ListConversations",
+            axum::routing::post({
+                let ft = fresh_clone.clone();
+                move || {
+                    let ft = ft.clone();
+                    async move {
+                        axum::Json(serde_json::json!({
+                            "conversations": [
+                                {
+                                    "id": "conv-reconcile",
+                                    "annotations": { "title": "Reconcile" },
+                                    "state": { "runState": "RUN_STATE_IDLE", "updateTime": ft }
+                                },
+                                {
+                                    "id": "conv-stuck",
+                                    "annotations": { "title": "Stuck" },
+                                    "state": { "runState": "RUN_STATE_RUNNING", "updateTime": old_ts }
+                                }
+                            ]
+                        }))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/product.v1.ConversationService/GetConversation",
+            axum::routing::post({
+                let ft = fresh_clone.clone();
+                move |axum::Json(body): axum::Json<serde_json::Value>| {
+                    let ft = ft.clone();
+                    async move {
+                        let cid = body["conversationId"].as_str().unwrap_or("");
+                        let (rs, ut) = if cid == "conv-stuck" {
+                            ("RUN_STATE_RUNNING", old_ts.to_string())
+                        } else {
+                            ("RUN_STATE_IDLE", ft)
+                        };
+                        axum::Json(serde_json::json!({
+                            "conversation": {
+                                "id": cid,
+                                "annotations": { "title": cid },
+                                "state": { "runState": rs, "updateTime": ut }
+                            }
+                        }))
+                    }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ls_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, ls_app).await;
+    });
+
+    let adapter = AntigravityRuntimeAdapter::with_layout(layout);
+    adapter
+        .register_env(RegisterAntigravityEnvRequest {
+            conversation_id: "conv-reconcile".to_string(),
+            ls_address: ls_addr.to_string(),
+            csrf_token: "tok".to_string(),
+            project_id: None,
+        })
+        .await
+        .unwrap();
+
+    // 1. Hook sets Busy; LS says RUN_STATE_IDLE with newer timestamp -> reconciles back to Idle.
+    let _ = adapter
+        .handle_hook(
+            "PreInvocation",
+            &AntigravityHookPayload {
+                conversation_id: Some("conv-reconcile".to_string()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(adapter.registry().is_active_hook_turn("conv-reconcile").await);
+
+    let peer = make_peer(DispatchPreference::AppFirst);
+    let refreshed = adapter
+        .refresh_session_states(&peer, &["conv-reconcile".to_string()])
+        .await
+        .unwrap();
+    assert_eq!(refreshed[0].run_state, RunState::Idle);
+    assert!(!refreshed[0].stalled);
+    assert!(!adapter.registry().is_active_hook_turn("conv-reconcile").await);
+
+    // 2. When LS reports RUN_STATE_RUNNING with a very old updateTime -> stalled=true.
+    let listed = adapter
+        .list_sessions(&peer, &SessionFilter::default())
+        .await
+        .unwrap();
+    let stuck = listed
+        .iter()
+        .find(|s| s.session_id == "conv-stuck")
+        .expect("conv-stuck present");
+    assert_eq!(stuck.run_state, RunState::Busy);
+    assert!(stuck.stalled);
+    assert!(stuck.busy_since.is_some());
+}
+
+#[tokio::test]
+async fn existing_fallback_to_new_opens_conversation_on_idle_app_only_session() {
+    use rusqlite::Connection;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let gemini = dir.path().join(".gemini");
+    let layout = AntigravityLayout {
+        home_dir: dir.path().to_path_buf(),
+        gemini_home: gemini.clone(),
+    };
+    let db_path = gemini.join("antigravity").join("conversation_summaries.db");
+    fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id TEXT PRIMARY KEY)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO conversation_summaries (conversation_id) VALUES (?1)",
+        ["conv-app-only"],
+    )
+    .unwrap();
+    drop(conn);
+
+    let created_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let cc = Arc::clone(&created_count);
+    let ls_app = axum::Router::new().route(
+        "/product.v1.ConversationService/CreateConversation",
+        axum::routing::post(move || {
+            let cc = Arc::clone(&cc);
+            async move {
+                cc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                axum::Json(serde_json::json!({
+                    "conversation": { "id": "conv-new-fallback" }
+                }))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ls_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, ls_app).await;
+    });
+
+    let adapter = AntigravityRuntimeAdapter::with_layout(layout);
+    adapter
+        .register_env(RegisterAntigravityEnvRequest {
+            conversation_id: "conv-app-only".to_string(),
+            ls_address: ls_addr.to_string(),
+            csrf_token: "tok".to_string(),
+            project_id: None,
+        })
+        .await
+        .unwrap();
+
+    let peer = make_peer(DispatchPreference::AppOnly);
+    let reason = adapter
+        .session_wait_reason(&peer, "conv-app-only")
+        .await
+        .expect("must explain app_only_no_waiter");
+    assert!(reason.contains("app_only_no_waiter"), "got: {reason}");
+
+    let strict_out = adapter
+        .dispatch(AdapterDispatchRequest {
+            peer: peer.clone(),
+            room_id: "r1".to_string(),
+            session_key: "conv-app-only".to_string(),
+            strategy: SessionStrategy::Existing {
+                session_id: "conv-app-only".to_string(),
+                fallback_to_new: false,
+            },
+            messages: vec![make_msg("m1", "r1", "dsh", "strict")],
+            caller_workspace: None,
+            is_new_session: false,
+            timeout_secs: None,
+        })
+        .await
+        .unwrap();
+    assert!(!strict_out.delivered);
+    assert_eq!(created_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    let fallback_out = adapter
+        .dispatch(AdapterDispatchRequest {
+            peer,
+            room_id: "r1".to_string(),
+            session_key: "conv-app-only".to_string(),
+            strategy: SessionStrategy::Existing {
+                session_id: "conv-app-only".to_string(),
+                fallback_to_new: true,
+            },
+            messages: vec![make_msg("m2", "r1", "dsh", "fallback")],
+            caller_workspace: None,
+            is_new_session: false,
+            timeout_secs: None,
+        })
+        .await
+        .unwrap();
+    assert!(fallback_out.delivered);
+    assert_eq!(fallback_out.actual_session_id, "conv-new-fallback");
+    assert_eq!(created_count.load(std::sync::atomic::Ordering::SeqCst), 1);
 }

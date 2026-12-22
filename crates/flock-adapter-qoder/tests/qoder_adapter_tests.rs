@@ -971,6 +971,8 @@ async fn runtime_dispatch_streaming_busy_guard_and_dual_echo_suppression() {
             is_new_session: false,
             strategy: SessionStrategy::Existing {
                 session_id: "q-live-1".to_string(),
+            
+                fallback_to_new: false,
             },
             messages: vec![make_chat_msg("m3", "room-echo", "human", "reply via mcp", now_unix_ms())],
             caller_workspace: Some(work_dir.to_string_lossy().into_owned()),
@@ -1008,6 +1010,8 @@ async fn runtime_dispatch_streaming_busy_guard_and_dual_echo_suppression() {
         is_new_session: false,
         strategy: SessionStrategy::Existing {
             session_id: "q-live-2".to_string(),
+        
+            fallback_to_new: false,
         },
         messages: vec![make_chat_msg(msg_id, "room-busy", "human", "go", now_unix_ms())],
         caller_workspace: Some(ws_str.clone()),

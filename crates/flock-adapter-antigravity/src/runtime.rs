@@ -50,6 +50,7 @@ use tokio::task::JoinSet;
 const AGY_TAIL_POLL_INTERVAL: Duration = Duration::from_millis(350);
 const AGY_TAIL_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const AGY_TAIL_MAX_DURATION: Duration = Duration::from_secs(600);
+const STALE_HOOK_LS_RECONCILE_GRACE_SECS: i64 = 15;
 const DAEMON_DISCOVERY_COOLDOWN_MS: i64 = 15_000;
 const DAEMON_DISCOVERY_MAX_CANDIDATES: usize = 8;
 const DAEMON_PROBE_DISPATCH_TIMEOUT: Duration = Duration::from_millis(800);
@@ -87,6 +88,7 @@ pub struct HookSessionState {
     pub run_state: RunState,
     pub title: Option<String>,
     pub updated_at: i64,
+    pub busy_since: Option<i64>,
     pub last_event: String,
 }
 
@@ -165,6 +167,13 @@ impl AntigravityRegistry {
                     existing.title = title.clone();
                 }
                 existing.run_state = run_state;
+                if run_state == RunState::Busy {
+                    if existing.busy_since.is_none() {
+                        existing.busy_since = Some(now);
+                    }
+                } else {
+                    existing.busy_since = None;
+                }
                 existing.updated_at = now;
                 existing.last_event = event.to_string();
             })
@@ -175,10 +184,51 @@ impl AntigravityRegistry {
                 run_state,
                 title,
                 updated_at: now,
+                busy_since: (run_state == RunState::Busy).then_some(now),
                 last_event: event.to_string(),
             })
             .clone();
         state
+    }
+
+    /// Reconciles a hook-reported `Busy` session against live Language Server state.
+    /// Returns `Some(updated_state)` when a stale `Busy` entry (e.g. missed `Stop` hook)
+    /// is corrected back to the LS-reported state (`Idle` / `WaitingApproval`).
+    pub async fn reconcile_with_ls(
+        &self,
+        session_id: &str,
+        ls_state: RunState,
+        ls_updated_at: i64,
+    ) -> Option<HookSessionState> {
+        if ls_state == RunState::Busy || ls_state == RunState::Offline {
+            return None;
+        }
+        let now = now_unix_secs();
+        let mut map = self.live_sessions.write().await;
+        let existing = map.get_mut(session_id)?;
+        if existing.run_state != RunState::Busy {
+            return None;
+        }
+        let stale_enough = ls_updated_at >= existing.updated_at
+            || now.saturating_sub(existing.updated_at) >= STALE_HOOK_LS_RECONCILE_GRACE_SECS;
+        if !stale_enough {
+            return None;
+        }
+        existing.run_state = ls_state;
+        existing.busy_since = None;
+        existing.updated_at = ls_updated_at.max(existing.updated_at);
+        existing.last_event = "ls_reconciled".to_string();
+        Some(existing.clone())
+    }
+
+    pub async fn busy_live_session_ids(&self) -> Vec<String> {
+        self.live_sessions
+            .read()
+            .await
+            .values()
+            .filter(|s| s.run_state == RunState::Busy)
+            .map(|s| s.session_id.clone())
+            .collect()
     }
 
     pub async fn get_live_session(&self, session_id: &str) -> Option<HookSessionState> {
@@ -799,6 +849,8 @@ impl AntigravityRuntimeAdapter {
             run_state: RunState::Idle,
             updated_at: now_unix_secs(),
             summary: None,
+            stalled: false,
+            busy_since: None,
         };
         self.persist_and_broadcast_session(&session);
         self.notify_queue();
@@ -857,6 +909,8 @@ impl AntigravityRuntimeAdapter {
                 run_state: RunState::Idle,
                 updated_at: now_unix_secs(),
                 summary: existing_store.and_then(|s| s.summary),
+                stalled: false,
+                busy_since: None,
             };
             self.persist_and_broadcast_session(&sess);
         }
@@ -869,6 +923,89 @@ impl AntigravityRuntimeAdapter {
                 self.notify_queue();
             })
             .await)
+    }
+
+    fn compute_stalled_flag(
+        &self,
+        session_id: &str,
+        run_state: RunState,
+        updated_at: i64,
+        busy_since: Option<i64>,
+        transcript_override: Option<&Path>,
+    ) -> (bool, Option<i64>) {
+        if run_state != RunState::Busy {
+            return (false, None);
+        }
+        let transcript_mtime = transcript_override
+            .map(PathBuf::from)
+            .or_else(|| self.layout.default_transcript_path(session_id))
+            .and_then(|p| std::fs::metadata(p).ok())
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64);
+        let last_activity = updated_at.max(transcript_mtime.unwrap_or(0));
+        let threshold = flock_core::resolve_stalled_session_secs() as i64;
+        let stalled = now_unix_secs().saturating_sub(last_activity) >= threshold;
+        let since = busy_since.or(Some(updated_at));
+        (stalled, since)
+    }
+
+    /// Reconciles all currently `Busy` Antigravity sessions against the live Language Server
+    /// and updates `stalled` flags. Returns sessions whose `run_state`, `stalled`, or
+    /// `busy_since` changed so the Hub can broadcast UI updates.
+    pub async fn reconcile_busy_sessions(&self, peer: &PeerProfile) -> Vec<SessionRef> {
+        let mut sids: std::collections::HashSet<String> = self
+            .registry
+            .busy_live_session_ids()
+            .await
+            .into_iter()
+            .collect();
+        if let Some(ref store) = self.store {
+            if let Ok(stored) = store.list_sessions(Some(&peer.id)) {
+                for s in stored {
+                    if s.run_state == RunState::Busy {
+                        sids.insert(s.session_id);
+                    }
+                }
+            }
+        }
+        if sids.is_empty() {
+            return Vec::new();
+        }
+        let id_list: Vec<String> = sids.into_iter().collect();
+        let Ok(refreshed) = self.refresh_session_states(peer, &id_list).await else {
+            return Vec::new();
+        };
+        let mut changed = Vec::new();
+        for sess in refreshed {
+            let prev = self
+                .store
+                .as_ref()
+                .and_then(|st| st.get_session(&peer.id, &sess.session_id).ok().flatten());
+            let did_change = prev.as_ref().map_or(true, |p| {
+                p.run_state != sess.run_state
+                    || p.stalled != sess.stalled
+                    || p.busy_since != sess.busy_since
+            });
+            if did_change {
+                if let Some(ref store) = self.store {
+                    let _ = store.upsert_session(&sess);
+                }
+                changed.push(sess);
+            }
+        }
+        changed
+    }
+
+    /// Quick non-RPC check for whether any Antigravity session is currently recorded as `Busy`.
+    pub async fn has_busy_sessions(&self, peer_id: &str) -> bool {
+        if !self.registry.busy_live_session_ids().await.is_empty() {
+            return true;
+        }
+        self.store
+            .as_ref()
+            .and_then(|st| st.list_sessions(Some(peer_id)).ok())
+            .is_some_and(|list| list.iter().any(|s| s.run_state == RunState::Busy))
     }
 
     /// Processes Antigravity lifecycle hooks (`SessionStart`, `PreInvocation`, `Stop`) per
@@ -1511,16 +1648,19 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
                 run_state: summary.run_state,
                 updated_at: summary.last_modified_secs(),
                 summary: summary.preview.clone(),
+                stalled: false,
+                busy_since: None,
             };
             merge_session_entry(&mut by_id, summary_ref, false);
         }
 
         // 2. Live Connect-JSON `ListConversations` when LS is registered or auto-discovered
-        if let Some(entry) = self
+        let mut ls_seen_ids = std::collections::HashSet::new();
+        let active_ls_entry = self
             .resolve_or_discover_ls_entry(false, DAEMON_PROBE_STATUS_TIMEOUT)
-            .await
-        {
-            let ls_result = match list_conversations(&self.http_client, &entry, &peer.id).await {
+            .await;
+        if let Some(ref entry) = active_ls_entry {
+            let ls_result = match list_conversations(&self.http_client, entry, &peer.id).await {
                 Ok(sessions) => Ok(sessions),
                 Err(err) => {
                     self.registry.remove_ls(&entry.conversation_id).await;
@@ -1542,6 +1682,18 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
             };
             if let Ok(ls_sessions) = ls_result {
                 for mut s in ls_sessions {
+                    ls_seen_ids.insert(s.session_id.clone());
+                    if let Some(reconciled) = self
+                        .registry
+                        .reconcile_with_ls(&s.session_id, s.run_state, s.updated_at)
+                        .await
+                    {
+                        self.tailer.stop_tail(&s.session_id).await;
+                        let rec_ref = hook_state_to_session_ref(&peer.id, &reconciled);
+                        if let Some(ref store) = self.store {
+                            let _ = store.upsert_session(&rec_ref);
+                        }
+                    }
                     // Enrich LS response with workspace_path / title from summaries_db if missing.
                     if let Some(sum) = summaries.get(&s.session_id) {
                         if s.workspace_path.is_none() {
@@ -1556,9 +1708,43 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
             }
         }
 
+        // Also reconcile any live `Busy` sessions that weren't in the first LS page.
+        if let Some(ref entry) = active_ls_entry {
+            for live_id in self.registry.busy_live_session_ids().await {
+                if ls_seen_ids.contains(&live_id) {
+                    continue;
+                }
+                if let Ok(conv) =
+                    get_conversation(&self.http_client, entry, &live_id, &peer.id).await
+                {
+                    if let Some(reconciled) = self
+                        .registry
+                        .reconcile_with_ls(&conv.session_id, conv.run_state, conv.updated_at)
+                        .await
+                    {
+                        self.tailer.stop_tail(&conv.session_id).await;
+                        let rec_ref = hook_state_to_session_ref(&peer.id, &reconciled);
+                        if let Some(ref store) = self.store {
+                            let _ = store.upsert_session(&rec_ref);
+                        }
+                    }
+                    merge_session_entry(&mut by_id, conv, true);
+                }
+            }
+        }
+
         // 1. Highest priority: live hook sessions and active wait-inbox waiters
         for live in self.registry.all_live_sessions().await {
             let mut s = hook_state_to_session_ref(&peer.id, &live);
+            let (stalled, busy_since) = self.compute_stalled_flag(
+                &live.session_id,
+                live.run_state,
+                live.updated_at,
+                live.busy_since,
+                live.transcript_path.as_deref(),
+            );
+            s.stalled = stalled;
+            s.busy_since = busy_since;
             if let Some(sum) = summaries.get(&s.session_id) {
                 if s.title.is_none() {
                     s.title = sum.title.clone();
@@ -1584,11 +1770,33 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
                 run_state: RunState::Idle,
                 updated_at: now,
                 summary: sum.and_then(|s| s.preview.clone()),
+                stalled: false,
+                busy_since: None,
             };
             merge_session_entry(&mut by_id, waiter_ref, true);
         }
 
-        let mut sessions: Vec<SessionRef> = by_id.into_values().collect();
+        // Compute stalled flag for any remaining `Busy` sessions from LS / store.
+        let mut sessions: Vec<SessionRef> = by_id
+            .into_values()
+            .map(|mut s| {
+                if s.run_state == RunState::Busy {
+                    let (stalled, busy_since) = self.compute_stalled_flag(
+                        &s.session_id,
+                        s.run_state,
+                        s.updated_at,
+                        s.busy_since,
+                        None,
+                    );
+                    s.stalled = stalled;
+                    s.busy_since = busy_since;
+                } else {
+                    s.stalled = false;
+                    s.busy_since = None;
+                }
+                s
+            })
+            .collect();
         apply_session_filter(&mut sessions, filter);
         Ok(sessions)
     }
@@ -1668,12 +1876,52 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
         session_ids: &[String],
     ) -> Result<Vec<SessionRef>> {
         let summaries = read_all_summaries(&self.layout);
-        let ls_entry = self.registry.any_ls_entry().await;
+        let ls_entry = self
+            .resolve_or_discover_ls_entry(false, DAEMON_PROBE_STATUS_TIMEOUT)
+            .await;
         let mut refreshed = Vec::new();
 
         for sid in session_ids {
             if let Some(live) = self.registry.get_live_session(sid).await {
+                if live.run_state == RunState::Busy {
+                    if let Some(ref entry) = ls_entry {
+                        if let Ok(mut conv) =
+                            get_conversation(&self.http_client, entry, sid, &peer.id).await
+                        {
+                            if let Some(reconciled) = self
+                                .registry
+                                .reconcile_with_ls(sid, conv.run_state, conv.updated_at)
+                                .await
+                            {
+                                self.tailer.stop_tail(sid).await;
+                                conv.run_state = reconciled.run_state;
+                                conv.stalled = false;
+                                conv.busy_since = None;
+                                conv.updated_at = reconciled.updated_at;
+                                if let Some(sum) = summaries.get(sid) {
+                                    if conv.workspace_path.is_none() {
+                                        conv.workspace_path = sum.primary_workspace.clone();
+                                    }
+                                    if conv.title.is_none() {
+                                        conv.title = sum.title.clone();
+                                    }
+                                }
+                                refreshed.push(conv);
+                                continue;
+                            }
+                        }
+                    }
+                }
                 let mut s = hook_state_to_session_ref(&peer.id, &live);
+                let (stalled, busy_since) = self.compute_stalled_flag(
+                    sid,
+                    live.run_state,
+                    live.updated_at,
+                    live.busy_since,
+                    live.transcript_path.as_deref(),
+                );
+                s.stalled = stalled;
+                s.busy_since = busy_since;
                 if let Some(sum) = summaries.get(sid) {
                     if s.title.is_none() {
                         s.title = sum.title.clone();
@@ -1690,6 +1938,15 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
                 if let Ok(mut conv) =
                     get_conversation(&self.http_client, entry, sid, &peer.id).await
                 {
+                    let (stalled, busy_since) = self.compute_stalled_flag(
+                        sid,
+                        conv.run_state,
+                        conv.updated_at,
+                        conv.busy_since,
+                        None,
+                    );
+                    conv.stalled = stalled;
+                    conv.busy_since = busy_since;
                     if let Some(sum) = summaries.get(sid) {
                         if conv.workspace_path.is_none() {
                             conv.workspace_path = sum.primary_workspace.clone();
@@ -1704,6 +1961,13 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
             }
 
             if let Some(sum) = summaries.get(sid) {
+                let (stalled, busy_since) = self.compute_stalled_flag(
+                    sid,
+                    sum.run_state,
+                    sum.last_modified_secs(),
+                    None,
+                    None,
+                );
                 refreshed.push(SessionRef {
                     peer_id: peer.id.clone(),
                     session_id: sum.conversation_id.clone(),
@@ -1712,6 +1976,8 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
                     run_state: sum.run_state,
                     updated_at: sum.last_modified_secs(),
                     summary: sum.preview.clone(),
+                    stalled,
+                    busy_since,
                 });
             }
         }
@@ -1743,6 +2009,54 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
             return Ok(sum.run_state == RunState::Idle);
         }
         Ok(true)
+    }
+
+    async fn session_wait_reason(&self, peer: &PeerProfile, session_key: &str) -> Option<String> {
+        if !self.is_online(peer).await {
+            return Some("peer_offline: Antigravity LS/CLI is offline".to_string());
+        }
+        if peer.permissions.dispatch_preference != DispatchPreference::CliOnly
+            && self.is_app_only_session(session_key).await
+            && !self.inbox.has_waiter(session_key).await
+        {
+            if self.registry.is_active_hook_turn(session_key).await {
+                return Some(
+                    "session_busy: Antigravity Desktop session is currently running a turn"
+                        .to_string(),
+                );
+            }
+            return Some(
+                "app_only_no_waiter: Antigravity Desktop session is idle without flock_wait_inbox (use auto/new or existing.fallback_to_new=true)"
+                    .to_string(),
+            );
+        }
+        if let Some(live) = self.registry.get_live_session(session_key).await {
+            return match live.run_state {
+                RunState::Busy => {
+                    Some("session_busy: target Antigravity session is currently busy".to_string())
+                }
+                RunState::WaitingApproval => Some(
+                    "waiting_approval: target Antigravity session is awaiting user approval"
+                        .to_string(),
+                ),
+                _ => None,
+            };
+        }
+        if let Some(ref store) = self.store {
+            if let Ok(Some(stored)) = store.get_session(&peer.id, session_key) {
+                return match stored.run_state {
+                    RunState::Busy => Some(
+                        "session_busy: target Antigravity session is currently busy".to_string(),
+                    ),
+                    RunState::WaitingApproval => Some(
+                        "waiting_approval: target Antigravity session is awaiting user approval"
+                            .to_string(),
+                    ),
+                    _ => None,
+                };
+            }
+        }
+        None
     }
 
     async fn can_resume_session(&self, peer: &PeerProfile, session_key: &str) -> bool {
@@ -1827,10 +2141,15 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
                 });
             }
 
-            // 2c. For `Auto` or `New` strategies, open a visible App conversation via LS RPC.
+            // 2c. For `Auto`, `New`, or `Existing { fallback_to_new: true }`, open a visible App conversation via LS RPC.
             if matches!(
                 req.strategy,
-                SessionStrategy::Auto | SessionStrategy::New { .. }
+                SessionStrategy::Auto
+                    | SessionStrategy::New { .. }
+                    | SessionStrategy::Existing {
+                        fallback_to_new: true,
+                        ..
+                    }
             ) && req.peer.permissions.allow_new_session
             {
                 if let Some(outcome) = self.try_dispatch_app_new_conversation(&req, &prompt).await? {
@@ -1980,6 +2299,8 @@ fn parse_ls_conversation_to_session(conv: &Value, peer_id: &str) -> Option<Sessi
         run_state,
         updated_at,
         summary,
+        stalled: false,
+        busy_since: (run_state == RunState::Busy).then_some(updated_at),
     })
 }
 
@@ -2139,6 +2460,8 @@ fn hook_state_to_session_ref(peer_id: &str, state: &HookSessionState) -> Session
         run_state: state.run_state,
         updated_at: state.updated_at,
         summary: None,
+        stalled: false,
+        busy_since: state.busy_since,
     }
 }
 
@@ -2162,6 +2485,8 @@ fn merge_session_entry(
             }
             if override_state || incoming.updated_at >= existing.updated_at {
                 existing.run_state = incoming.run_state;
+                existing.stalled = incoming.stalled;
+                existing.busy_since = incoming.busy_since;
             }
             if incoming.updated_at > existing.updated_at {
                 existing.updated_at = incoming.updated_at;

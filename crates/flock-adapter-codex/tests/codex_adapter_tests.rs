@@ -910,6 +910,9 @@ async fn runtime_resolves_workspace_aligned_sessions_streams_and_enforces_anti_e
             run_state: RunState::Idle,
             updated_at: 100,
             summary: None,
+        
+            stalled: false,
+            busy_since: None,
         })
         .unwrap();
     store
@@ -921,6 +924,9 @@ async fn runtime_resolves_workspace_aligned_sessions_streams_and_enforces_anti_e
             run_state: RunState::Idle,
             updated_at: 200,
             summary: None,
+        
+            stalled: false,
+            busy_since: None,
         })
         .unwrap();
 
@@ -1094,6 +1100,8 @@ echo '{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"
             session_key: "sess-repo-a".to_string(),
             strategy: SessionStrategy::Existing {
                 session_id: "sess-repo-a".to_string(),
+            
+                fallback_to_new: false,
             },
             messages: vec![msg.clone()],
             caller_workspace: Some(sb.home.display().to_string()),
@@ -1113,6 +1121,8 @@ echo '{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"
             session_key: "sess-locked".to_string(),
             strategy: SessionStrategy::Existing {
                 session_id: "sess-locked".to_string(),
+            
+                fallback_to_new: false,
             },
             messages: vec![msg],
             caller_workspace: Some(sb.home.display().to_string()),
@@ -1237,6 +1247,8 @@ echo '{{"type":"item.completed","item":{{"id":"m1","type":"agent_message","text"
             session_key: "thr-midflight".to_string(),
             strategy: SessionStrategy::Existing {
                 session_id: "thr-midflight".to_string(),
+            
+                fallback_to_new: false,
             },
             messages: vec![msg.clone()],
             caller_workspace: None,

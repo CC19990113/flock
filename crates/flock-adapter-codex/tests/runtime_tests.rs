@@ -75,6 +75,8 @@ fn existing_req(room: &str, sid: &str, ws: &Path) -> AdapterDispatchRequest {
         session_key: sid.to_string(),
         strategy: SessionStrategy::Existing {
             session_id: sid.to_string(),
+        
+            fallback_to_new: false,
         },
         messages: vec![msg(room)],
         caller_workspace: Some(ws.display().to_string()),
