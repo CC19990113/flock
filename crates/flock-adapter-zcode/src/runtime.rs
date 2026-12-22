@@ -326,6 +326,9 @@ impl ZCodeRuntimeAdapter {
                     run_state: RunState::Idle,
                     updated_at,
                     summary,
+                
+                    stalled: false,
+                    busy_since: None,
                 }
             })
             .collect()
@@ -489,6 +492,9 @@ impl HarnessRuntimeAdapter for ZCodeRuntimeAdapter {
                     run_state: if busy { RunState::Busy } else { RunState::Idle },
                     updated_at,
                     summary: parsed.summary_text,
+                
+                    stalled: false,
+                    busy_since: None,
                 });
             }
         }
@@ -685,6 +691,9 @@ fn emit_session_state_with(
         run_state,
         updated_at: now_unix_secs(),
         summary: None,
+    
+        stalled: false,
+        busy_since: None,
     };
     if let Some(store) = store {
         if let Ok(Some(mut stored)) = store.get_session(peer_id, session_id) {

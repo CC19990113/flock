@@ -599,6 +599,9 @@ impl HarnessRuntimeAdapter for DshRuntimeAdapter {
             run_state: RunState::Busy,
             updated_at: now_unix_secs(),
             summary: existing.and_then(|s| s.summary),
+        
+            stalled: false,
+            busy_since: None,
         };
         if let Some(ref store) = self.store {
             let _ = store.upsert_session(&busy_session);
@@ -704,6 +707,9 @@ impl HarnessRuntimeAdapter for DshRuntimeAdapter {
                     run_state: RunState::Idle,
                     updated_at: now_unix_secs(),
                     summary: existing.and_then(|s| s.summary),
+                
+                    stalled: false,
+                    busy_since: None,
                 };
                 if let Some(ref store) = self.store {
                     let _ = store.upsert_session(&idle_session);

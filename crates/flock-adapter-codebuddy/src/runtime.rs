@@ -379,6 +379,9 @@ impl CodeBuddyRuntimeAdapter {
                         run_state: RunState::Idle,
                         updated_at,
                         summary,
+                    
+                        stalled: false,
+                        busy_since: None,
                     });
                 }
                 DiscoveredPayload::File(path) => {
@@ -438,6 +441,9 @@ impl CodeBuddyRuntimeAdapter {
                         run_state: RunState::Idle,
                         updated_at,
                         summary,
+                    
+                        stalled: false,
+                        busy_since: None,
                     });
                 }
                 _ => {}
@@ -627,6 +633,9 @@ impl HarnessRuntimeAdapter for CodeBuddyRuntimeAdapter {
                     run_state: if busy { RunState::Busy } else { RunState::Idle },
                     updated_at,
                     summary: parsed.last_assistant_text,
+                
+                    stalled: false,
+                    busy_since: None,
                 });
                 continue;
             }
@@ -639,6 +648,9 @@ impl HarnessRuntimeAdapter for CodeBuddyRuntimeAdapter {
                     run_state: if busy { RunState::Busy } else { RunState::Idle },
                     updated_at: normalize_epoch_secs(conv.last_message_at.max(conv.created_at)),
                     summary: None,
+                
+                    stalled: false,
+                    busy_since: None,
                 });
             }
         }
@@ -858,6 +870,9 @@ fn emit_session_state_with(
         run_state,
         updated_at: now_unix_secs(),
         summary: None,
+    
+        stalled: false,
+        busy_since: None,
     };
     if let Some(store) = store {
         if let Ok(Some(mut stored)) = store.get_session(peer_id, session_id) {

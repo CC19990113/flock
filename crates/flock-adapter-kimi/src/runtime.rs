@@ -301,6 +301,9 @@ impl KimiRuntimeAdapter {
                 run_state: RunState::Idle,
                 updated_at: normalize_epoch_secs(s.updated_at_ms),
                 summary: s.summary,
+            
+                stalled: false,
+                busy_since: None,
             })
             .collect();
         if let Ok(mut guard) = scan_cache.lock() {
@@ -497,6 +500,9 @@ impl HarnessRuntimeAdapter for KimiRuntimeAdapter {
                     run_state: if busy { RunState::Busy } else { RunState::Idle },
                     updated_at: normalize_epoch_secs(ts_ms),
                     summary,
+                
+                    stalled: false,
+                    busy_since: None,
                 });
             }
         }
@@ -734,6 +740,9 @@ fn emit_session_state_with(
         run_state,
         updated_at: now_unix_secs(),
         summary: None,
+    
+        stalled: false,
+        busy_since: None,
     };
     if let Some(store) = store {
         if let Ok(Some(mut stored)) = store.get_session(peer_id, session_id) {

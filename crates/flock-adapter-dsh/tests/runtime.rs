@@ -310,6 +310,9 @@ async fn runtime_inflight_guard_blocks_double_dispatch_and_releases_on_cancel() 
             run_state: RunState::Idle,
             updated_at: 100,
             summary: None,
+        
+            stalled: false,
+            busy_since: None,
         })
         .unwrap();
 
@@ -327,6 +330,8 @@ async fn runtime_inflight_guard_blocks_double_dispatch_and_releases_on_cancel() 
         session_key: "s-1".to_string(),
         strategy: SessionStrategy::Existing {
             session_id: "s-1".to_string(),
+        
+            fallback_to_new: false,
         },
         messages: vec![sample_msg("m1", "room-1", "human", "first")],
         caller_workspace: Some("/repo/alpha".to_string()),
@@ -471,6 +476,8 @@ async fn runtime_create_session_inject_prompt_and_echo_safe_turn_completed() {
             session_key: "dsh-created-1".to_string(),
             strategy: SessionStrategy::Existing {
                 session_id: "dsh-created-1".to_string(),
+            
+                fallback_to_new: false,
             },
             messages: vec![sample_msg("m-in-2", &room.id, "human", "Second turn")],
             caller_workspace: Some("/repo/alpha".to_string()),
@@ -610,6 +617,8 @@ async fn runtime_turn_completed_ignores_human_initiated_turns_and_clears_stale_d
             session_key: "dsh-sess-stale".to_string(),
             strategy: SessionStrategy::Existing {
                 session_id: "dsh-sess-stale".to_string(),
+            
+                fallback_to_new: false,
             },
             messages: vec![sample_msg("m-a1", &room_a.id, "human", "Room A prompt")],
             caller_workspace: None,
@@ -661,6 +670,8 @@ async fn runtime_turn_completed_ignores_human_initiated_turns_and_clears_stale_d
             session_key: "dsh-sess-cross".to_string(),
             strategy: SessionStrategy::Existing {
                 session_id: "dsh-sess-cross".to_string(),
+            
+                fallback_to_new: false,
             },
             messages: vec![sample_msg("m-a2", &room_a.id, "human", "Room A prompt 2")],
             caller_workspace: None,
@@ -698,6 +709,8 @@ async fn runtime_turn_completed_ignores_human_initiated_turns_and_clears_stale_d
             session_key: "dsh-sess-cancel".to_string(),
             strategy: SessionStrategy::Existing {
                 session_id: "dsh-sess-cancel".to_string(),
+            
+                fallback_to_new: false,
             },
             messages: vec![sample_msg("m-cancel", "room-a", "human", "Cancel me")],
             caller_workspace: None,

@@ -1161,6 +1161,8 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
                 session_key: "cb-live-99".to_string(),
                 strategy: SessionStrategy::Existing {
                     session_id: "cb-live-99".to_string(),
+                
+                    fallback_to_new: false,
                 },
                 messages: vec![],
                 caller_workspace: None,
@@ -1227,6 +1229,8 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
                 session_key: "cb-live-99".to_string(),
                 strategy: SessionStrategy::Existing {
                     session_id: "cb-live-99".to_string(),
+                
+                    fallback_to_new: false,
                 },
                 messages: vec![],
                 caller_workspace: None,
@@ -1248,6 +1252,9 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
                 run_state: RunState::Idle,
                 updated_at: 100,
                 summary: None,
+            
+                stalled: false,
+                busy_since: None,
             })
             .unwrap();
         assert_eq!(

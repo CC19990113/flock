@@ -1113,6 +1113,9 @@ async fn runtime_resolves_workspace_sessions_handles_app_only_and_enforces_anti_
             run_state: RunState::Idle,
             updated_at: 100,
             summary: None,
+        
+            stalled: false,
+            busy_since: None,
         })
         .unwrap();
     store
@@ -1124,6 +1127,9 @@ async fn runtime_resolves_workspace_sessions_handles_app_only_and_enforces_anti_
             run_state: RunState::Idle,
             updated_at: 200,
             summary: None,
+        
+            stalled: false,
+            busy_since: None,
         })
         .unwrap();
 
@@ -1177,6 +1183,8 @@ echo '{"type":"result","is_error":false,"result":"Reply from claude CLI","sessio
             session_key: "sess-repo-a".to_string(),
             strategy: SessionStrategy::Existing {
                 session_id: "sess-repo-a".to_string(),
+            
+                fallback_to_new: false,
             },
             messages: vec![msg.clone()],
             caller_workspace: Some("/work/repo-a".to_string()),
@@ -1319,6 +1327,8 @@ echo '{"type":"result","is_error":false,"result":"Reply from claude CLI","sessio
             session_key: "sess-repo-a".to_string(),
             strategy: SessionStrategy::Existing {
                 session_id: "sess-repo-a".to_string(),
+            
+                fallback_to_new: false,
             },
             messages: vec![msg],
             caller_workspace: Some(sb.home.display().to_string()),
@@ -1439,6 +1449,8 @@ echo '{{"type":"result","is_error":false,"result":"Finished","session_id":"claud
             session_key: "claude-midflight".to_string(),
             strategy: SessionStrategy::Existing {
                 session_id: "claude-midflight".to_string(),
+            
+                fallback_to_new: false,
             },
             messages: vec![msg.clone()],
             caller_workspace: None,
