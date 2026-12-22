@@ -1357,6 +1357,8 @@ async fn active_room_waiter_absorbs_auto_and_matching_existing_on_cli_only_peer(
             "tui-peer",
             SessionStrategy::Existing {
                 session_id: "sess-1".into(),
+            
+                fallback_to_new: false,
             },
         ),
     )
@@ -1386,6 +1388,8 @@ async fn non_matching_existing_and_new_still_enqueue_for_waiting_peer() {
             "tui-peer",
             SessionStrategy::Existing {
                 session_id: "sess-other".into(),
+            
+                fallback_to_new: false,
             },
         ),
     )
@@ -1421,6 +1425,9 @@ async fn step5_fallback_does_not_hijack_unrelated_idle_session() {
         run_state: RunState::Idle,
         updated_at: now_unix_ms(),
         summary: None,
+    
+        stalled: false,
+        busy_since: None,
     };
     state
         .store
@@ -2429,6 +2436,11 @@ fn insert_cloud_delivery(
         updated_at: now,
         delivered_at: None,
         lease_until: None,
+    
+        wait_reason: None,
+        remote_delivery_id: None,
+        remote_status: None,
+        remote_wait_reason: None,
     };
     store.insert_delivery(&delivery).unwrap();
     (msg, delivery)
@@ -2860,6 +2872,11 @@ async fn cloud_reply_succeeds_to_original_participant_existing_session() {
             updated_at: origin_msg.created_at,
             delivered_at: Some(origin_msg.created_at),
             lease_until: None,
+        
+            wait_reason: None,
+            remote_delivery_id: None,
+            remote_status: None,
+            remote_wait_reason: None,
         })
         .unwrap();
 
@@ -3106,6 +3123,11 @@ async fn cloud_reply_rejects_non_participant_peer_and_other_cloud_peers_with_403
             updated_at: msg.created_at,
             delivered_at: Some(msg.created_at),
             lease_until: None,
+        
+            wait_reason: None,
+            remote_delivery_id: None,
+            remote_status: None,
+            remote_wait_reason: None,
         })
         .unwrap();
     node.state
@@ -3127,6 +3149,11 @@ async fn cloud_reply_rejects_non_participant_peer_and_other_cloud_peers_with_403
             updated_at: msg.created_at,
             delivered_at: Some(msg.created_at),
             lease_until: None,
+        
+            wait_reason: None,
+            remote_delivery_id: None,
+            remote_status: None,
+            remote_wait_reason: None,
         })
         .unwrap();
 
@@ -3212,6 +3239,11 @@ async fn cloud_reply_rejects_new_session_and_missing_session_without_waiter_then
             updated_at: msg.created_at,
             delivered_at: Some(msg.created_at),
             lease_until: None,
+        
+            wait_reason: None,
+            remote_delivery_id: None,
+            remote_status: None,
+            remote_wait_reason: None,
         })
         .unwrap();
 
@@ -3329,6 +3361,11 @@ async fn cloud_reply_rejects_spoofed_from_peer_and_non_federation_auth_with_403(
             updated_at: msg.created_at,
             delivered_at: Some(msg.created_at),
             lease_until: None,
+        
+            wait_reason: None,
+            remote_delivery_id: None,
+            remote_status: None,
+            remote_wait_reason: None,
         })
         .unwrap();
 
@@ -3462,6 +3499,11 @@ async fn cloud_peer_ttl_is_5m_and_other_federation_endpoints_mark_online() {
             created_at: now_unix_ms() - 10,
             updated_at: now_unix_ms() - 10,
             delivered_at: None,
+        
+            wait_reason: None,
+            remote_delivery_id: None,
+            remote_status: None,
+            remote_wait_reason: None,
         })
         .unwrap();
     assert!(!node2.state.is_peer_online(&peer2).await);

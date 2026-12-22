@@ -494,6 +494,9 @@ async fn process_adapter_message(
                 run_state: *run_state,
                 updated_at: normalize_ws_timestamp_secs(now_unix_secs()),
                 summary: summary.clone(),
+            
+                stalled: false,
+                busy_since: None,
             };
             state.store.upsert_session(&session)?;
             if let Ok(Some(stored)) = state.store.get_session(peer_id, &session.session_id) {
@@ -588,6 +591,9 @@ async fn process_adapter_message(
                 run_state: RunState::WaitingApproval,
                 updated_at: normalize_ws_timestamp_secs(now_unix_secs()),
                 summary: existing.and_then(|s| s.summary),
+            
+                stalled: false,
+                busy_since: None,
             };
             state.store.upsert_session(&updated)?;
             state.broadcast_ui(WsUiEvent::SessionUpdated(updated));
@@ -721,6 +727,9 @@ async fn build_ui_snapshot(state: &Arc<HubState>) -> Result<UiSnapshotPayload> {
         sessions.append(&mut peer_sessions);
     }
     sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    let remote_waiting_deliveries = state.store.count_remote_waiting_deliveries(None)?;
+    let stalled_sessions = sessions.iter().filter(|s| s.stalled).cloned().collect();
+    let blocked_deliveries = state.store.list_blocked_deliveries(50)?;
     Ok(UiSnapshotPayload {
         paused: state.store.is_paused()?,
         peers,
@@ -730,5 +739,8 @@ async fn build_ui_snapshot(state: &Arc<HubState>) -> Result<UiSnapshotPayload> {
         goals: state.store.list_goal_details(None)?,
         sleeping,
         idle_sleep_minutes,
+        remote_waiting_deliveries,
+        stalled_sessions,
+        blocked_deliveries,
     })
 }

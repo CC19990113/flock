@@ -62,6 +62,14 @@ pub async fn status(State(state): State<Arc<HubState>>) -> ApiResult<StatusRespo
     };
     let peers_online = peers.iter().filter(|p| p.online).count();
     let queued_deliveries = state.store.count_queued_deliveries(None)?;
+    let remote_waiting_deliveries = state.store.count_remote_waiting_deliveries(None)?;
+    let stalled_sessions = state
+        .store
+        .list_sessions(None)?
+        .into_iter()
+        .filter(|s| s.stalled)
+        .collect();
+    let blocked_deliveries = state.store.list_blocked_deliveries(50)?;
     Ok(Json(StatusResponse {
         paused,
         uptime_secs: state.started_at.elapsed().as_secs(),
@@ -70,6 +78,9 @@ pub async fn status(State(state): State<Arc<HubState>>) -> ApiResult<StatusRespo
         peers,
         sleeping,
         idle_sleep_minutes,
+        remote_waiting_deliveries,
+        stalled_sessions,
+        blocked_deliveries,
     }))
 }
 
@@ -717,6 +728,12 @@ pub struct DeliveriesQuery {
     #[serde(default)]
     pub status: Option<DeliveryStatus>,
     #[serde(default)]
+    pub peer: Option<String>,
+    #[serde(default)]
+    pub room_id: Option<String>,
+    #[serde(default)]
+    pub pending_only: Option<bool>,
+    #[serde(default)]
     pub limit: Option<usize>,
 }
 
@@ -725,7 +742,13 @@ pub async fn list_deliveries(
     State(state): State<Arc<HubState>>,
 ) -> ApiResult<Vec<DeliveryRecord>> {
     let limit = query.limit.unwrap_or(200).clamp(1, 1000);
-    let deliveries = state.store.list_deliveries(query.status, limit)?;
+    let deliveries = state.store.list_deliveries_filtered(
+        query.status,
+        query.peer.as_deref(),
+        query.room_id.as_deref(),
+        query.pending_only.unwrap_or(false),
+        limit,
+    )?;
     Ok(Json(deliveries))
 }
 
@@ -738,6 +761,7 @@ pub async fn cancel_delivery(
         .cancel_delivery(&id)?
         .ok_or_else(|| FlockError::NotFound(format!("unknown delivery '{id}'")))?;
     state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated.clone()));
+    crate::queue::notify_origin_delivery_status(&state, &updated);
     state.queue_notify.notify_one();
     Ok(Json(updated))
 }

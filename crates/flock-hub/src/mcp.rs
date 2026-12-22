@@ -623,7 +623,7 @@ impl FlockMcpServer {
         }))
     }
 
-    #[tool(description = "Send a non-blocking message to one or more Flock peer targets (by peer ID or alias, or \"human\"). IMPORTANT for coding/repo tasks: call `flock_list_sessions` or `flock_sessiongraph(operation=\"workspaces\", source=...)` first and pass explicit `session_strategy: {\"kind\":\"new\",\"cwd\":\"/abs/path\"}` or `{\"kind\":\"existing\",\"session_id\":\"...\"}` instead of bare \"auto\", otherwise the target may open in a temporary/scratch directory. Responses include `hints` when workspace info is missing.")]
+    #[tool(description = "Send a non-blocking message to one or more Flock peer targets (by peer ID or alias, or \"human\"). IMPORTANT for coding/repo tasks: call `flock_list_sessions` or `flock_sessiongraph(operation=\"workspaces\", source=...)` first and pass explicit `session_strategy: {\"kind\":\"new\",\"cwd\":\"/abs/path\"}` or `{\"kind\":\"existing\",\"session_id\":\"...\"}` (add `\"fallback_to_new\": true` on `existing` to auto-open a new session if an App-only target is idle without a listener) instead of bare \"auto\", otherwise the target may open in a temporary/scratch directory. Responses include `hints` when workspace info is missing.")]
     pub async fn flock_send(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -729,6 +729,9 @@ impl FlockMcpServer {
             run_state,
             updated_at: now_unix_secs(),
             summary: params.summary,
+        
+            stalled: false,
+            busy_since: None,
         };
         self.state
             .store
