@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-flock",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "description": "Flock multi-agent communication bridge for DeepSeek Harness (DSH Desktop)",
   "type": "module",
   "license": "LicenseRef-MITNC-1.0",
