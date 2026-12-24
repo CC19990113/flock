@@ -92,6 +92,7 @@ pub fn scan_workspace(
     walker
         .hidden(false)
         .follow_links(false)
+        .require_git(false)
         .git_ignore(true)
         .git_exclude(true)
         .git_global(false)
@@ -454,7 +455,23 @@ pub fn set_executable(_path: &Path, _executable: bool) -> Result<()> {
     Ok(())
 }
 
-/// Validates a manifest received over the network before trusting its paths/hashes/totals.
+/// Validates that a revision ID strictly matches `rev-<16 lowercase hex chars>`.
+pub fn validate_revision_id(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    let Some(hex) = trimmed.strip_prefix("rev-") else {
+        return Err(FlockError::InvalidRequest(format!(
+            "invalid revision id '{raw}': must match rev-<16 hex>"
+        )));
+    };
+    if hex.len() != 16 || !hex.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
+        return Err(FlockError::InvalidRequest(format!(
+            "invalid revision id '{raw}': must match rev-<16 lowercase hex>"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validates a manifest received over the network before trusting its paths/hashes/totals/revision.
 pub fn validate_manifest(
     manifest: &WorkspaceManifest,
     max_file_bytes: u64,
@@ -466,6 +483,11 @@ pub fn validate_manifest(
             "unsupported manifest schema_version {}",
             manifest.schema_version
         )));
+    }
+    crate::filter::validate_safe_id(&manifest.projection_id, "projection_id")?;
+    validate_revision_id(&manifest.revision)?;
+    if let Some(ref parent_rev) = manifest.parent_revision {
+        validate_revision_id(parent_rev)?;
     }
     if manifest.entries.len() as u64 > max_file_count.saturating_mul(2).max(max_file_count) {
         return Err(FlockError::InvalidRequest(
@@ -523,11 +545,30 @@ pub fn validate_manifest(
         }
     }
     check_path_collisions(&paths)?;
+    if manifest.total_files != regular_count {
+        return Err(FlockError::InvalidRequest(format!(
+            "manifest total_files mismatch (claimed {}, actual {regular_count})",
+            manifest.total_files
+        )));
+    }
+    if manifest.total_bytes != total_bytes {
+        return Err(FlockError::InvalidRequest(format!(
+            "manifest total_bytes mismatch (claimed {}, actual {total_bytes})",
+            manifest.total_bytes
+        )));
+    }
     let expected_tree = compute_tree_hash(&manifest.entries);
     if manifest.tree_hash != expected_tree {
         return Err(FlockError::InvalidRequest(format!(
             "manifest tree_hash mismatch (expected {expected_tree}, got {})",
             manifest.tree_hash
+        )));
+    }
+    let expected_rev = compute_revision_id(manifest.parent_revision.as_deref(), &expected_tree);
+    if manifest.revision != expected_rev {
+        return Err(FlockError::InvalidRequest(format!(
+            "manifest revision mismatch (expected {expected_rev}, got {})",
+            manifest.revision
         )));
     }
     Ok(())

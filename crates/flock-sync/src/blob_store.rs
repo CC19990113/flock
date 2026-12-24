@@ -43,6 +43,14 @@ impl BlobStore {
         self.blob_path(digest).is_ok_and(|p| p.is_file())
     }
 
+    pub fn blob_size(&self, digest: &str) -> Result<u64> {
+        let p = self.blob_path(digest)?;
+        let meta = fs::metadata(&p).map_err(|e| {
+            FlockError::NotFound(format!("blob '{digest}' not found: {e}"))
+        })?;
+        Ok(meta.len())
+    }
+
     /// Lists all valid blob hex digests currently stored on disk.
     pub fn list_blobs(&self) -> BTreeSet<String> {
         let mut out = BTreeSet::new();
@@ -81,7 +89,11 @@ impl BlobStore {
         }
         let target = self.blob_path(&actual)?;
         if target.is_file() {
-            return Ok(actual);
+            if let Ok(existing) = fs::read(&target) {
+                if blake3::hash(&existing).to_hex().to_string() == actual {
+                    return Ok(actual);
+                }
+            }
         }
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).map_err(|e| {
@@ -143,7 +155,7 @@ impl BlobStore {
                     "decompressed blob exceeds max_file_bytes ({max_raw_bytes})"
                 )));
             }
-            if raw.len() as u64 + n as u64 > ratio_cap && compressed.len() > 4096 {
+            if raw.len() as u64 + n as u64 > ratio_cap {
                 return Err(FlockError::InvalidRequest(
                     "zstd blob decompression ratio exceeded safety limit".into(),
                 ));
@@ -167,6 +179,18 @@ impl BlobStore {
         fs::read(&p).map_err(|e| {
             FlockError::NotFound(format!("blob '{digest}' not found: {e}"))
         })
+    }
+
+    pub fn get_raw_bytes_verified(&self, digest: &str) -> Result<Vec<u8>> {
+        let expected = validate_blake3_hex(digest)?;
+        let bytes = self.get_raw_bytes(&expected)?;
+        let actual = blake3::hash(&bytes).to_hex().to_string();
+        if actual != expected {
+            return Err(FlockError::Internal(format!(
+                "blob integrity check failed for '{expected}': got '{actual}'"
+            )));
+        }
+        Ok(bytes)
     }
 
     pub fn get_zstd_bytes(&self, digest: &str) -> Result<Vec<u8>> {
@@ -305,8 +329,15 @@ pub fn unpack_tar_zst_verified(
     let entries = archive
         .entries()
         .map_err(|e| FlockError::InvalidRequest(format!("invalid tar archive entries: {e}")))?;
+    let mut seen_paths = BTreeSet::new();
+    let max_entries = expected.len();
 
     for item in entries {
+        if seen_paths.len() >= max_entries {
+            return Err(FlockError::InvalidRequest(
+                "tar archive contains more entries than declared in manifest".into(),
+            ));
+        }
         let mut entry = item
             .map_err(|e| FlockError::InvalidRequest(format!("corrupt tar entry: {e}")))?;
         let etype = entry.header().entry_type();
@@ -321,6 +352,11 @@ pub fn unpack_tar_zst_verified(
             .to_string_lossy()
             .to_string();
         let clean = is_safe_apply_target(&raw_path)?;
+        if !seen_paths.insert(clean.clone()) {
+            return Err(FlockError::InvalidRequest(format!(
+                "duplicate tar entry rejected: '{clean}'"
+            )));
+        }
         let Some(&(exp_hash, exp_size)) = expected.get(clean.as_str()) else {
             return Err(FlockError::InvalidRequest(format!(
                 "unexpected tar entry not in manifest: '{clean}'"
@@ -330,6 +366,13 @@ pub fn unpack_tar_zst_verified(
             return Err(FlockError::InvalidRequest(format!(
                 "tar entry '{clean}' exceeds max_file_bytes ({max_file_bytes})"
             )));
+        }
+        // Account for 512-byte tar header overhead against zip-bomb caps.
+        total_unpacked = total_unpacked.saturating_add(512);
+        if total_unpacked > max_total_bytes.saturating_add((max_entries as u64).saturating_mul(1024)) {
+            return Err(FlockError::InvalidRequest(
+                "tar.zst total unpacked size exceeded safety/quota limit".into(),
+            ));
         }
 
         let mut raw = Vec::with_capacity(exp_size.min(64 * 1024) as usize);
@@ -347,7 +390,9 @@ pub fn unpack_tar_zst_verified(
                 )));
             }
             total_unpacked = total_unpacked.saturating_add(n as u64);
-            if total_unpacked > max_total_bytes || (archive_bytes.len() > 16 * 1024 && total_unpacked > ratio_cap) {
+            if total_unpacked > max_total_bytes.saturating_add((max_entries as u64).saturating_mul(1024))
+                || total_unpacked > ratio_cap
+            {
                 return Err(FlockError::InvalidRequest(
                     "tar.zst total unpacked size exceeded safety/quota limit".into(),
                 ));
@@ -392,12 +437,13 @@ pub fn materialize_manifest_to_dir(
         let hash = entry.blake3.as_deref().ok_or_else(|| {
             FlockError::InvalidRequest(format!("missing blake3 for '{clean}'"))
         })?;
-        let bytes = blob_store.get_raw_bytes(hash)?;
-        let actual = blake3::hash(&bytes).to_hex().to_string();
-        if actual != hash {
+        let bytes = blob_store.get_raw_bytes_verified(hash)?;
+        if bytes.len() as u64 != entry.size {
             let _ = fs::remove_dir_all(staging_dir);
-            return Err(FlockError::Internal(format!(
-                "stored blob corrupted for '{clean}': expected {hash}, got {actual}"
+            return Err(FlockError::InvalidRequest(format!(
+                "stored blob size mismatch for '{clean}': declared {}, actual {}",
+                entry.size,
+                bytes.len()
             )));
         }
         let dest = staging_dir.join(&clean);

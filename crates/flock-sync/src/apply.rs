@@ -1,6 +1,9 @@
 use crate::blob_store::BlobStore;
-use crate::filter::{ensure_no_symlink_ancestors, is_safe_apply_target};
-use crate::manifest::{hash_file_stable, is_eol_only_diff, is_executable, regular_entries_map, set_executable};
+use crate::filter::{ensure_no_symlink_ancestors, is_safe_apply_target, scan_bytes_for_secrets, validate_safe_id};
+use crate::manifest::{
+    hash_file_stable, is_eol_only_diff, is_executable, regular_entries_map, set_executable,
+    validate_revision_id,
+};
 use flock_core::{
     FlockError, ManifestEntry, ManifestEntryKind, ProjectionApplyConflict, ProjectionApplyResult,
     ProjectionFileDiff, Result, WorkspaceManifest,
@@ -17,6 +20,7 @@ pub enum PlannedOp {
         path: String,
         blake3: String,
         executable: bool,
+        base_hash: Option<String>,
         change: &'static str,
     },
     Delete {
@@ -45,7 +49,18 @@ struct BackupRecord {
 struct BackupManifest {
     pub projection_id: String,
     pub revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_apply_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_apply_manifest_json: Option<String>,
     pub entries: Vec<BackupRecord>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RollbackOutcome {
+    pub restored_files: usize,
+    pub pre_apply_revision: Option<String>,
+    pub pre_apply_manifest_json: Option<String>,
 }
 
 /// Computes a strict 3-way apply plan between `base`, `candidate`, and current files in `local_root`.
@@ -168,6 +183,7 @@ pub fn plan_apply(
             path: clean,
             blake3: remote_hash.to_string(),
             executable: cand_entry.executable,
+            base_hash: base_hash.map(str::to_string),
             change,
         });
     }
@@ -245,7 +261,8 @@ pub fn plan_apply(
     })
 }
 
-/// Applies `plan` atomically with pre-image backups.
+/// Applies `plan` atomically with pre-image backups, TOCTOU re-verification, and
+/// automatic rollback if any write/delete fails mid-batch.
 /// By default (per user decision), ANY conflict stops the ENTIRE batch before touching disk
 /// so the workspace is never left half-updated.
 pub fn apply_plan(
@@ -256,10 +273,32 @@ pub fn apply_plan(
     blob_store: &BlobStore,
     backups_root: &Path,
 ) -> Result<ProjectionApplyResult> {
+    apply_plan_with_base(
+        projection_id,
+        revision,
+        None,
+        plan,
+        local_root,
+        blob_store,
+        backups_root,
+    )
+}
+
+pub fn apply_plan_with_base(
+    projection_id: &str,
+    revision: &str,
+    base_manifest: Option<&WorkspaceManifest>,
+    plan: ApplyPlan,
+    local_root: &Path,
+    blob_store: &BlobStore,
+    backups_root: &Path,
+) -> Result<ProjectionApplyResult> {
+    let safe_proj_id = validate_safe_id(projection_id, "projection_id")?;
+    let safe_rev = validate_revision_id(revision)?;
     if !plan.conflicts.is_empty() {
         return Ok(ProjectionApplyResult {
-            projection_id: projection_id.to_string(),
-            revision: revision.to_string(),
+            projection_id: safe_proj_id,
+            revision: safe_rev,
             applied: false,
             written_files: 0,
             deleted_files: 0,
@@ -270,8 +309,8 @@ pub fn apply_plan(
     }
     if plan.ops.is_empty() {
         return Ok(ProjectionApplyResult {
-            projection_id: projection_id.to_string(),
-            revision: revision.to_string(),
+            projection_id: safe_proj_id,
+            revision: safe_rev,
             applied: true,
             written_files: 0,
             deleted_files: 0,
@@ -281,15 +320,32 @@ pub fn apply_plan(
         });
     }
 
-    let backup_dir: PathBuf = backups_root
-        .join(projection_id)
-        .join(format!("{revision}-{}", &Uuid::new_v4().simple().to_string()[..8]));
+    fs::create_dir_all(backups_root).map_err(|e| {
+        FlockError::Internal(format!(
+            "failed to create backups root '{}': {e}",
+            backups_root.display()
+        ))
+    })?;
+    let canon_backups_root = fs::canonicalize(backups_root).map_err(|e| {
+        FlockError::Internal(format!("failed to canonicalize backups root: {e}"))
+    })?;
+    let backup_dir: PathBuf = canon_backups_root
+        .join(&safe_proj_id)
+        .join(format!("{safe_rev}-{}", &Uuid::new_v4().simple().to_string()[..8]));
     fs::create_dir_all(&backup_dir).map_err(|e| {
         FlockError::Internal(format!(
             "failed to create backup dir '{}': {e}",
             backup_dir.display()
         ))
     })?;
+    let canon_backup_dir = fs::canonicalize(&backup_dir).map_err(|e| {
+        FlockError::Internal(format!("failed to canonicalize backup dir: {e}"))
+    })?;
+    if !canon_backup_dir.starts_with(&canon_backups_root) || canon_backup_dir == canon_backups_root {
+        return Err(FlockError::PermissionDenied(
+            "backup directory escaped projection backups root".into(),
+        ));
+    }
 
     // Phase 1: Backup all pre-images before modifying any file.
     let mut backup_entries = Vec::with_capacity(plan.ops.len());
@@ -334,74 +390,104 @@ pub fn apply_plan(
         }
     }
     let bmanifest = BackupManifest {
-        projection_id: projection_id.to_string(),
-        revision: revision.to_string(),
+        projection_id: safe_proj_id.clone(),
+        revision: safe_rev.clone(),
+        pre_apply_revision: base_manifest.map(|m| m.revision.clone()),
+        pre_apply_manifest_json: base_manifest.and_then(|m| serde_json::to_string(m).ok()),
         entries: backup_entries,
     };
     fs::write(
-        backup_dir.join("manifest.json"),
+        canon_backup_dir.join("manifest.json"),
         serde_json::to_vec_pretty(&bmanifest).unwrap_or_default(),
     )
     .map_err(|e| FlockError::Internal(format!("failed to write backup manifest: {e}")))?;
 
-    // Phase 2: Atomic writes & verified deletes.
+    // Phase 2: Atomic writes & verified deletes with TOCTOU preimage checks + auto-rollback on error.
     let mut written = 0usize;
     let mut deleted = 0usize;
-    for op in &plan.ops {
-        match op {
-            PlannedOp::Write {
-                path,
-                blake3,
-                executable,
-                ..
-            } => {
-                let target = local_root.join(path);
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent).map_err(|e| {
-                        FlockError::Internal(format!(
-                            "failed to create target parent '{}': {e}",
-                            parent.display()
-                        ))
-                    })?;
-                }
-                let bytes = blob_store.get_raw_bytes(blake3)?;
-                let tmp = target.with_extension(format!("flock-tmp-{}", Uuid::new_v4().simple()));
-                fs::write(&tmp, &bytes).map_err(|e| {
-                    FlockError::Internal(format!("failed to write temp '{}': {e}", tmp.display()))
-                })?;
-                set_executable(&tmp, *executable)?;
-                fs::rename(&tmp, &target).map_err(|e| {
-                    let _ = fs::remove_file(&tmp);
-                    FlockError::Internal(format!("failed to rename into '{}': {e}", target.display()))
-                })?;
-                written += 1;
-            }
-            PlannedOp::Delete { path, base_hash } => {
-                let target = local_root.join(path);
-                if target.is_file() {
-                    let (cur_hash, _, _) = hash_file_stable(&target, path, false)?;
-                    if cur_hash != *base_hash {
+    let phase2: Result<()> = (|| {
+        for op in &plan.ops {
+            match op {
+                PlannedOp::Write {
+                    path,
+                    blake3,
+                    executable,
+                    base_hash,
+                    ..
+                } => {
+                    let target = local_root.join(path);
+                    let cur_hash = if target.is_file() {
+                        Some(hash_file_stable(&target, path, false)?.0)
+                    } else {
+                        None
+                    };
+                    if cur_hash.as_deref() != base_hash.as_deref() {
                         return Err(FlockError::InvalidRequest(format!(
-                            "file '{path}' changed right before delete; backup retained at {}",
-                            backup_dir.display()
+                            "TOCTOU conflict: '{path}' changed before apply"
                         )));
                     }
-                    fs::remove_file(&target).map_err(|e| {
-                        FlockError::Internal(format!("failed to delete '{}': {e}", target.display()))
+                    if let Some(parent) = target.parent() {
+                        fs::create_dir_all(parent).map_err(|e| {
+                            FlockError::Internal(format!(
+                                "failed to create target parent '{}': {e}",
+                                parent.display()
+                            ))
+                        })?;
+                    }
+                    let bytes = blob_store.get_raw_bytes_verified(blake3)?;
+                    let tmp =
+                        target.with_extension(format!("flock-tmp-{}", Uuid::new_v4().simple()));
+                    fs::write(&tmp, &bytes).map_err(|e| {
+                        FlockError::Internal(format!(
+                            "failed to write temp '{}': {e}",
+                            tmp.display()
+                        ))
                     })?;
-                    deleted += 1;
+                    set_executable(&tmp, *executable)?;
+                    fs::rename(&tmp, &target).map_err(|e| {
+                        let _ = fs::remove_file(&tmp);
+                        FlockError::Internal(format!(
+                            "failed to rename into '{}': {e}",
+                            target.display()
+                        ))
+                    })?;
+                    written += 1;
+                }
+                PlannedOp::Delete { path, base_hash } => {
+                    let target = local_root.join(path);
+                    if target.is_file() {
+                        let (cur_hash, _, _) = hash_file_stable(&target, path, false)?;
+                        if cur_hash != *base_hash {
+                            return Err(FlockError::InvalidRequest(format!(
+                                "TOCTOU conflict: '{path}' changed before delete"
+                            )));
+                        }
+                        fs::remove_file(&target).map_err(|e| {
+                            FlockError::Internal(format!(
+                                "failed to delete '{}': {e}",
+                                target.display()
+                            ))
+                        })?;
+                        deleted += 1;
+                    }
                 }
             }
         }
+        Ok(())
+    })();
+
+    if let Err(err) = phase2 {
+        let _ = rollback_backup(&canon_backup_dir, local_root);
+        return Err(err);
     }
 
     Ok(ProjectionApplyResult {
-        projection_id: projection_id.to_string(),
-        revision: revision.to_string(),
+        projection_id: safe_proj_id,
+        revision: safe_rev,
         applied: true,
         written_files: written,
         deleted_files: deleted,
-        backup_dir: Some(backup_dir.to_string_lossy().to_string()),
+        backup_dir: Some(canon_backup_dir.to_string_lossy().to_string()),
         conflicts: Vec::new(),
         diffs: plan.diffs,
     })
@@ -409,15 +495,44 @@ pub fn apply_plan(
 
 /// Restores a previously written backup snapshot produced by [`apply_plan`].
 pub fn rollback_backup(backup_dir: &Path, local_root: &Path) -> Result<usize> {
-    let manifest_bytes = fs::read(backup_dir.join("manifest.json")).map_err(|e| {
+    Ok(rollback_backup_with_meta(backup_dir, local_root, None)?.restored_files)
+}
+
+/// Restores a backup snapshot while optionally enforcing containment under `backups_root`,
+/// returning both restored file count and pre-apply revision metadata for DB state rollback.
+pub fn rollback_backup_with_meta(
+    backup_dir: &Path,
+    local_root: &Path,
+    backups_root: Option<&Path>,
+) -> Result<RollbackOutcome> {
+    let canon_backup = fs::canonicalize(backup_dir).map_err(|e| {
         FlockError::NotFound(format!(
-            "backup manifest missing in '{}': {e}",
+            "backup directory missing '{}': {e}",
             backup_dir.display()
         ))
     })?;
-    let manifest: BackupManifest = serde_json::from_slice(&manifest_bytes).map_err(|e| {
-        FlockError::Internal(format!("corrupt backup manifest: {e}"))
+    if let Some(root) = backups_root {
+        let canon_root = fs::canonicalize(root).map_err(|e| {
+            FlockError::NotFound(format!(
+                "backups root missing '{}': {e}",
+                root.display()
+            ))
+        })?;
+        if !canon_backup.starts_with(&canon_root) || canon_backup == canon_root {
+            return Err(FlockError::PermissionDenied(format!(
+                "refusing rollback outside backups root: '{}'",
+                canon_backup.display()
+            )));
+        }
+    }
+    let manifest_bytes = fs::read(canon_backup.join("manifest.json")).map_err(|e| {
+        FlockError::NotFound(format!(
+            "backup manifest missing in '{}': {e}",
+            canon_backup.display()
+        ))
     })?;
+    let manifest: BackupManifest = serde_json::from_slice(&manifest_bytes)
+        .map_err(|e| FlockError::Internal(format!("corrupt backup manifest: {e}")))?;
     let mut restored = 0usize;
     for entry in manifest.entries {
         let clean = is_safe_apply_target(&entry.path)?;
@@ -425,7 +540,8 @@ pub fn rollback_backup(backup_dir: &Path, local_root: &Path) -> Result<usize> {
         let target = local_root.join(&clean);
         if entry.existed {
             if let Some(backup_rel) = entry.backup_rel {
-                let src = backup_dir.join(backup_rel);
+                let safe_b = crate::filter::validate_rel_path(&backup_rel)?;
+                let src = canon_backup.join(safe_b);
                 if let Some(parent) = target.parent() {
                     fs::create_dir_all(parent).map_err(|e| {
                         FlockError::Internal(format!(
@@ -454,7 +570,11 @@ pub fn rollback_backup(backup_dir: &Path, local_root: &Path) -> Result<usize> {
             restored += 1;
         }
     }
-    Ok(restored)
+    Ok(RollbackOutcome {
+        restored_files: restored,
+        pre_apply_revision: manifest.pre_apply_revision,
+        pre_apply_manifest_json: manifest.pre_apply_manifest_json,
+    })
 }
 
 fn build_compact_diff(
@@ -492,18 +612,22 @@ fn build_compact_diff(
                 j += 1;
             }
             (Some(a), Some(b)) => {
-                out.push_str(&format!("-{a}\n+{b}\n"));
+                let ra = mask_secret_line(rel_path, a);
+                let rb = mask_secret_line(rel_path, b);
+                out.push_str(&format!("-{ra}\n+{rb}\n"));
                 i += 1;
                 j += 1;
                 emitted += 2;
             }
             (Some(a), None) => {
-                out.push_str(&format!("-{a}\n"));
+                let ra = mask_secret_line(rel_path, a);
+                out.push_str(&format!("-{ra}\n"));
                 i += 1;
                 emitted += 1;
             }
             (None, Some(b)) => {
-                out.push_str(&format!("+{b}\n"));
+                let rb = mask_secret_line(rel_path, b);
+                out.push_str(&format!("+{rb}\n"));
                 j += 1;
                 emitted += 1;
             }
@@ -511,4 +635,12 @@ fn build_compact_diff(
         }
     }
     Some(out)
+}
+
+fn mask_secret_line(rel_path: &str, line: &str) -> String {
+    if !scan_bytes_for_secrets(rel_path, line.as_bytes()).is_empty() {
+        "[REDACTED SECRET LINE]".to_string()
+    } else {
+        line.to_string()
+    }
 }

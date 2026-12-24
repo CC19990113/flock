@@ -226,3 +226,39 @@ fn apply_plan_stops_whole_batch_on_mixed_conflict_and_rolls_back_clean_apply() {
     assert_eq!(fs::read_to_string(local.path().join("a.txt")).unwrap(), "base a\n");
     assert!(!local.path().join("c.txt").exists());
 }
+
+#[test]
+fn validate_manifest_rejects_forged_revision_and_forged_size_totals() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("ok.txt"), "hello world").unwrap();
+    let base = scan_workspace(dir.path(), "proj-sec", None, &ScanLimits::default())
+        .unwrap()
+        .manifest;
+    assert!(flock_sync::validate_manifest(&base, 1024, 4096, 100).is_ok());
+
+    let mut bad_rev = base.clone();
+    bad_rev.revision = "/tmp/evil".into();
+    assert!(flock_sync::validate_manifest(&bad_rev, 1024, 4096, 100).is_err());
+
+    let mut bad_bytes = base.clone();
+    bad_bytes.total_bytes = 0;
+    assert!(flock_sync::validate_manifest(&bad_bytes, 1024, 4096, 100).is_err());
+
+    let mut bad_files = base;
+    bad_files.total_files = 999;
+    assert!(flock_sync::validate_manifest(&bad_files, 1024, 4096, 100).is_err());
+}
+
+#[test]
+fn non_git_workspace_still_honors_gitignore() {
+    let dir = tempfile::tempdir().unwrap();
+    // Intentionally NO `.git` directory!
+    fs::write(dir.path().join(".gitignore"), "ignored.log\n").unwrap();
+    fs::write(dir.path().join("ignored.log"), "must skip").unwrap();
+    fs::write(dir.path().join("keep.txt"), "keep me").unwrap();
+
+    let scan = scan_workspace(dir.path(), "proj-nogit", None, &ScanLimits::default()).unwrap();
+    let paths: Vec<&str> = scan.manifest.entries.iter().map(|e| e.path.as_str()).collect();
+    assert!(paths.contains(&"keep.txt"));
+    assert!(!paths.contains(&"ignored.log"));
+}

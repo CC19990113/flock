@@ -67,6 +67,8 @@ pub fn init_sandbox_git_baseline(sandbox_dir: &Path, revision: &str) -> Result<(
         let mut cmd = Command::new("git");
         cmd.current_dir(sandbox_dir)
             .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_NOGLOBAL", "1")
+            .env("GIT_CONFIG_GLOBAL", null_hooks)
             .env("GIT_TERMINAL_PROMPT", "0")
             .args(args);
         let output = cmd.output().map_err(|e| {
