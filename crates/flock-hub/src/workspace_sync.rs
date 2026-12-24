@@ -44,9 +44,13 @@ const MAX_IROH_UPLOAD_CHUNKS: usize = 64;
 const MAX_IROH_CHUNK_BYTES: usize = IROH_SYNC_CHUNK_BYTES + 64 * 1024;
 const MAX_IROH_GLOBAL_BUFFER_BYTES: usize = 32 * 1024 * 1024;
 const IROH_BUFFER_TTL_MS: i64 = 300_000;
+const MAX_CANDIDATE_ZSTD_CACHE_BYTES: usize = 32 * 1024 * 1024;
+const CANDIDATE_CACHE_TTL_MS: i64 = 120_000;
 
 /// In-flight seed chunk accumulator for pure-Iroh chunked uploads (bounded, expiring, owner-keyed).
 struct ChunkUploadEntry {
+    owner_node_id: String,
+    owner_token_id: Option<String>,
     total: usize,
     bytes: usize,
     updated_at: i64,
@@ -78,11 +82,133 @@ impl ChunkUploadRegistry {
             self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
         }
     }
+
+    fn purge_owner(&mut self, token_id: Option<&str>, remote_node_id: Option<&str>) {
+        let mut freed = 0usize;
+        self.entries.retain(|_, entry| {
+            let token_hit = token_id.is_some_and(|tid| entry.owner_token_id.as_deref() == Some(tid));
+            let node_hit = remote_node_id.is_some_and(|nid| entry.owner_node_id == nid);
+            if token_hit || node_hit {
+                freed = freed.saturating_add(entry.bytes);
+                false
+            } else {
+                true
+            }
+        });
+        self.total_bytes = self.total_bytes.saturating_sub(freed);
+    }
+}
+
+struct CandidateZstdCacheEntry {
+    owner_node_id: String,
+    owner_token_id: Option<String>,
+    data: Arc<Vec<u8>>,
+    bytes: usize,
+    updated_at: i64,
+}
+
+#[derive(Default)]
+struct CandidateZstdCache {
+    total_bytes: usize,
+    entries: HashMap<String, CandidateZstdCacheEntry>,
+}
+
+impl CandidateZstdCache {
+    fn prune_expired(&mut self, now_ms: i64) {
+        let mut freed = 0usize;
+        self.entries.retain(|_, entry| {
+            if now_ms.saturating_sub(entry.updated_at) > CANDIDATE_CACHE_TTL_MS {
+                freed = freed.saturating_add(entry.bytes);
+                false
+            } else {
+                true
+            }
+        });
+        self.total_bytes = self.total_bytes.saturating_sub(freed);
+    }
+
+    fn insert(&mut self, key: String, entry: CandidateZstdCacheEntry, now_ms: i64) {
+        self.prune_expired(now_ms);
+        if entry.bytes > MAX_CANDIDATE_ZSTD_CACHE_BYTES {
+            return;
+        }
+        if let Some(old) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+        }
+        while self.total_bytes.saturating_add(entry.bytes) > MAX_CANDIDATE_ZSTD_CACHE_BYTES {
+            let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.updated_at)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(entry.bytes);
+        self.entries.insert(key, entry);
+    }
+
+    fn remove(&mut self, key: &str) {
+        if let Some(removed) = self.entries.remove(key) {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+        }
+    }
+
+    fn purge_owner(&mut self, token_id: Option<&str>, remote_node_id: Option<&str>) {
+        let mut freed = 0usize;
+        self.entries.retain(|_, entry| {
+            let token_hit = token_id.is_some_and(|tid| entry.owner_token_id.as_deref() == Some(tid));
+            let node_hit = remote_node_id.is_some_and(|nid| entry.owner_node_id == nid);
+            if token_hit || node_hit {
+                freed = freed.saturating_add(entry.bytes);
+                false
+            } else {
+                true
+            }
+        });
+        self.total_bytes = self.total_bytes.saturating_sub(freed);
+    }
 }
 
 fn chunk_buffers() -> &'static Mutex<ChunkUploadRegistry> {
     static BUFFERS: OnceLock<Mutex<ChunkUploadRegistry>> = OnceLock::new();
     BUFFERS.get_or_init(|| Mutex::new(ChunkUploadRegistry::default()))
+}
+
+fn candidate_zstd_cache() -> &'static Mutex<CandidateZstdCache> {
+    static CACHE: OnceLock<Mutex<CandidateZstdCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(CandidateZstdCache::default()))
+}
+
+/// Immediately drops buffered chunk uploads and cached candidate blobs for a revoked caller.
+pub fn purge_buffers_for_revoked_caller(token_id: Option<&str>, remote_node_id: Option<&str>) {
+    if token_id.is_none() && remote_node_id.is_none() {
+        return;
+    }
+    if let Ok(mut guard) = chunk_buffers().lock() {
+        guard.purge_owner(token_id, remote_node_id);
+    }
+    if let Ok(mut guard) = candidate_zstd_cache().lock() {
+        guard.purge_owner(token_id, remote_node_id);
+    }
+}
+
+fn ensure_caller_token_still_active(
+    cfg: &flock_core::FederationConfig,
+    caller: FederationCallerContext<'_>,
+) -> Result<()> {
+    if let Some(tid) = caller.token_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if !cfg.inbound_tokens.iter().any(|t| t.id == tid) {
+            return Err(FlockError::PermissionDenied(
+                "federation token has been revoked".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn blob_store() -> Result<BlobStore> {
@@ -234,6 +360,7 @@ pub async fn handle_worker_seed_manifest(
 ) -> Result<SeedManifestResponse> {
     let cfg = state.federation.config_snapshot().await;
     ensure_projection_enabled(&cfg)?;
+    ensure_caller_token_still_active(&cfg, caller)?;
     let origin_node_id = resolve_inbound_origin_node_id(
         caller,
         "",
@@ -335,6 +462,7 @@ pub async fn handle_worker_seed_blob(
 ) -> Result<Value> {
     let cfg = state.federation.config_snapshot().await;
     ensure_projection_enabled(&cfg)?;
+    ensure_caller_token_still_active(&cfg, caller)?;
     let origin_node_id = resolve_inbound_origin_node_id(
         caller,
         "",
@@ -374,6 +502,9 @@ pub async fn handle_worker_seed_blob(
             decl_entry.size
         )));
     }
+    let cfg_post = state.federation.config_snapshot().await;
+    ensure_projection_enabled(&cfg_post)?;
+    ensure_caller_token_still_active(&cfg_post, caller)?;
     Ok(json!({ "ok": true, "blake3": hex, "bytes": raw_len }))
 }
 
@@ -385,6 +516,7 @@ pub async fn handle_worker_seed_archive(
 ) -> Result<Value> {
     let cfg = state.federation.config_snapshot().await;
     ensure_projection_enabled(&cfg)?;
+    ensure_caller_token_still_active(&cfg, caller)?;
     let origin_node_id = resolve_inbound_origin_node_id(
         caller,
         "",
@@ -423,6 +555,7 @@ pub async fn handle_worker_seed_commit(
 ) -> Result<SeedCommitResponse> {
     let cfg = state.federation.config_snapshot().await;
     ensure_projection_enabled(&cfg)?;
+    ensure_caller_token_still_active(&cfg, caller)?;
     let origin_node_id = resolve_inbound_origin_node_id(
         caller,
         "",
@@ -523,6 +656,15 @@ pub async fn handle_worker_seed_commit(
         rec.last_error = None;
         rec.updated_at = now;
         rec.expires_at = Some(now.saturating_add(ttl_ms));
+        // Check revocation before committing materialized sandbox to DB (sync check via try_read avoids blocking runtime).
+        if let Some(tid) = caller.token_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let still_valid = state.federation.is_inbound_token_active_sync(tid);
+            if still_valid == Some(false) {
+                return Err(FlockError::PermissionDenied(
+                    "federation token has been revoked".into(),
+                ));
+            }
+        }
         // Atomic SQLite CAS commit prevents two concurrent commits from clobbering each other.
         state
             .store
@@ -547,6 +689,7 @@ pub async fn handle_worker_candidate_manifest(
 ) -> Result<CandidateManifestResponse> {
     let cfg = state.federation.config_snapshot().await;
     ensure_projection_enabled(&cfg)?;
+    ensure_caller_token_still_active(&cfg, caller)?;
     let origin_node_id = resolve_inbound_origin_node_id(
         caller,
         "",
@@ -620,14 +763,15 @@ pub async fn handle_worker_candidate_manifest(
     })
 }
 
-pub async fn handle_worker_candidate_blob(
+async fn authorize_worker_candidate_blob(
     state: &Arc<HubState>,
     caller: FederationCallerContext<'_>,
     projection_id: &str,
     digest: &str,
-) -> Result<Vec<u8>> {
+) -> Result<(String, String, String)> {
     let cfg = state.federation.config_snapshot().await;
     ensure_projection_enabled(&cfg)?;
+    ensure_caller_token_still_active(&cfg, caller)?;
     let origin_node_id = resolve_inbound_origin_node_id(
         caller,
         "",
@@ -656,6 +800,16 @@ pub async fn handle_worker_candidate_blob(
             "blob '{hex}' does not belong to candidate manifest for '{proj_id}'"
         )));
     }
+    Ok((origin_node_id, proj_id, hex))
+}
+
+pub async fn handle_worker_candidate_blob(
+    state: &Arc<HubState>,
+    caller: FederationCallerContext<'_>,
+    projection_id: &str,
+    digest: &str,
+) -> Result<Vec<u8>> {
+    let (_, _, hex) = authorize_worker_candidate_blob(state, caller, projection_id, digest).await?;
     blob_store()?.get_zstd_bytes(&hex)
 }
 
@@ -667,6 +821,7 @@ pub async fn handle_worker_ack(
 ) -> Result<Value> {
     let cfg = state.federation.config_snapshot().await;
     ensure_projection_enabled(&cfg)?;
+    ensure_caller_token_still_active(&cfg, caller)?;
     let origin_node_id = resolve_inbound_origin_node_id(
         caller,
         "",
@@ -724,6 +879,7 @@ pub async fn handle_worker_seed_blob_chunk_rpc(
 ) -> Result<Value> {
     let cfg = state.federation.config_snapshot().await;
     ensure_projection_enabled(&cfg)?;
+    ensure_caller_token_still_active(&cfg, caller)?;
     let origin_node_id = resolve_inbound_origin_node_id(
         caller,
         "",
@@ -804,6 +960,8 @@ pub async fn handle_worker_seed_blob_chunk_rpc(
         let added_bytes = chunk.len();
         let (prev_chunk_len, entry_bytes, is_complete) = {
             let entry = guard.entries.entry(key.clone()).or_insert_with(|| ChunkUploadEntry {
+                owner_node_id: origin_node_id.clone(),
+                owner_token_id: caller.token_id.map(str::to_string),
                 total,
                 bytes: 0,
                 updated_at: now,
@@ -847,7 +1005,7 @@ pub async fn handle_worker_seed_blob_chunk_rpc(
     }
 }
 
-/// RPC chunk handler for pure `iroh://` fallback candidate downloads.
+/// RPC chunk handler for pure `iroh://` fallback candidate downloads (caches compressed blob across slices).
 pub async fn handle_worker_candidate_blob_chunk_rpc(
     state: &Arc<HubState>,
     caller: FederationCallerContext<'_>,
@@ -862,17 +1020,64 @@ pub async fn handle_worker_candidate_blob_chunk_rpc(
         .and_then(Value::as_str)
         .ok_or_else(|| FlockError::InvalidRequest("missing blake3".into()))?;
     let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
-    let zstd_bytes = handle_worker_candidate_blob(state, caller, projection_id, digest).await?;
-    let total_len = zstd_bytes.len();
+    let (origin_node_id, proj_id, hex) =
+        authorize_worker_candidate_blob(state, caller, projection_id, digest).await?;
+
+    let now = now_unix_ms();
+    let cache_key = format!("{origin_node_id}:{proj_id}:{hex}");
+    let cached = {
+        let mut guard = candidate_zstd_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.prune_expired(now);
+        if let Some(entry) = guard.entries.get_mut(&cache_key) {
+            entry.updated_at = now;
+            Some(Arc::clone(&entry.data))
+        } else {
+            None
+        }
+    };
+    let zstd_arc = match cached {
+        Some(arc) => arc,
+        None => {
+            let encoded = blob_store()?.get_zstd_bytes(&hex)?;
+            let size = encoded.len();
+            let arc = Arc::new(encoded);
+            let mut guard = candidate_zstd_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.insert(
+                cache_key.clone(),
+                CandidateZstdCacheEntry {
+                    owner_node_id: origin_node_id,
+                    owner_token_id: caller.token_id.map(str::to_string),
+                    data: Arc::clone(&arc),
+                    bytes: size,
+                    updated_at: now,
+                },
+                now,
+            );
+            arc
+        }
+    };
+
+    let total_len = zstd_arc.len();
     let start = offset.min(total_len);
     let end = start.saturating_add(IROH_SYNC_CHUNK_BYTES).min(total_len);
-    let slice = &zstd_bytes[start..end];
+    let slice = &zstd_arc[start..end];
+    let done = end >= total_len;
+    if done {
+        let mut guard = candidate_zstd_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.remove(&cache_key);
+    }
     Ok(json!({
-        "blake3": digest,
+        "blake3": hex,
         "offset": start,
         "next_offset": end,
         "total_len": total_len,
-        "done": end >= total_len,
+        "done": done,
         "data_b64": b64_encode(slice),
     }))
 }
