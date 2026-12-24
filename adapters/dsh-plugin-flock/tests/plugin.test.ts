@@ -1036,6 +1036,7 @@ test('connects with exponential backoff when flockd starts later, handles RPCs, 
       'flock_send',
       'flock_sessiongraph',
       'flock_wait_inbox',
+      'flock_workspace',
     ])
 
     const rosterTool = host.registeredTools.get('flock_roster')!.def
@@ -2859,4 +2860,100 @@ test('flock_sessiongraph forwards node filter and flock_goal forwards task works
     ((captured[1].body.tasks as Array<Record<string, unknown>>)[0] ?? {}).workspace_path,
     'C:\\repo',
   )
+})
+
+test('flock_workspace forwards preview, seed, status, diff, storage, and cleanup with DSH headers', async () => {
+  const calls: Array<{
+    method: string
+    url: string
+    body: unknown
+    tool: string | null
+    peer: string | null
+  }> = []
+  const fakeFetch: typeof fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input.toString()
+    const method = init?.method ?? 'GET'
+    const headers = new Headers(init?.headers)
+    const body = typeof init?.body === 'string' && init.body ? JSON.parse(init.body) : null
+    calls.push({
+      method,
+      url,
+      body,
+      tool: headers.get('x-flock-tool'),
+      peer: headers.get('x-flock-peer'),
+    })
+    if (method === 'GET' && url.endsWith('/api/v1/workspaces/projections')) {
+      return new Response(
+        JSON.stringify([{ id: 'proj-1', status: 'ready' }]),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )
+    }
+    return new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    })
+  }
+  const defs = createFlockToolDefinitions({
+    httpUrl: 'http://127.0.0.1:47200',
+    peerId: 'dsh',
+    authToken: 'test-token',
+    fetchImpl: fakeFetch,
+  })
+  const ws = defs.find((d) => d.name === 'flock_workspace')!
+  assert.ok(ws, 'flock_workspace must be registered on DSH tools')
+
+  await ws.execute(
+    { operation: 'preview', workspace_path: '/tmp/repo', projection_id: 'proj-1' },
+    { agent: {} } as never,
+  )
+  await ws.execute(
+    {
+      operation: 'seed',
+      workspace_path: '/tmp/repo',
+      peer_hub_id: 'hub-worker',
+      projection_id: 'proj-1',
+      confirmed: true,
+      init_git_baseline: false,
+    },
+    { agent: {} } as never,
+  )
+  const listRes = (await ws.execute({ operation: 'status' }, { agent: {} } as never)) as {
+    projections: Array<{ id: string }>
+  }
+  assert.equal(listRes.projections[0].id, 'proj-1')
+  const singleRes = (await ws.execute(
+    { operation: 'status', projection_id: 'proj-1' },
+    { agent: {} } as never,
+  )) as { id: string }
+  assert.equal(singleRes.id, 'proj-1')
+  await assert.rejects(
+    ws.execute({ operation: 'status', projection_id: 'proj-missing' }, { agent: {} } as never),
+    /unknown workspace projection 'proj-missing'/,
+  )
+  await ws.execute(
+    { operation: 'diff', projection_id: 'proj-1', refresh: true },
+    { agent: {} } as never,
+  )
+  await ws.execute({ operation: 'storage' }, { agent: {} } as never)
+  await ws.execute({ operation: 'cleanup', projection_id: 'proj-1' }, { agent: {} } as never)
+  await ws.execute({ operation: 'cleanup', gc_only: true }, { agent: {} } as never)
+  await ws.execute({ operation: 'cleanup' }, { agent: {} } as never)
+
+  assert.equal(calls[0].method, 'POST')
+  assert.equal(calls[0].url, 'http://127.0.0.1:47200/api/v1/workspaces/projections/preview')
+  assert.equal(calls[1].method, 'POST')
+  assert.equal(calls[1].url, 'http://127.0.0.1:47200/api/v1/workspaces/projections/seed')
+  assert.equal((calls[1].body as Record<string, unknown>).confirmed, true)
+  assert.equal((calls[1].body as Record<string, unknown>).init_git_baseline, false)
+  assert.equal(calls[5].url, 'http://127.0.0.1:47200/api/v1/workspaces/projections/proj-1/diff?refresh=true')
+  assert.equal(calls[6].url, 'http://127.0.0.1:47200/api/v1/workspaces/storage')
+  assert.equal(calls[7].method, 'DELETE')
+  assert.equal(calls[7].url, 'http://127.0.0.1:47200/api/v1/workspaces/projections/proj-1')
+  assert.equal(calls[8].method, 'POST')
+  assert.equal(calls[8].url, 'http://127.0.0.1:47200/api/v1/workspaces/storage/gc')
+  assert.equal(calls[9].url, 'http://127.0.0.1:47200/api/v1/workspaces/storage/gc')
+  for (const call of calls) {
+    assert.equal(call.tool, 'flock_workspace')
+    assert.equal(call.peer, 'dsh')
+  }
 })

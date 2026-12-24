@@ -10,7 +10,8 @@
  *   events (unconditionally delegating via `next()`).
  * - Registers native DSH tools (`flock_roster`, `flock_list_sessions`,
  *   `flock_send`, `flock_wait_inbox`, `flock_room_history`, `flock_sessiongraph`,
- *   `flock_mcp_list`, `flock_mcp_schema`, `flock_mcp_call`, `flock_goal`) that
+ *   `flock_mcp_list`, `flock_mcp_schema`, `flock_mcp_call`, `flock_goal`,
+ *   `flock_workspace`) that
  *   extract `exec.agent` session IDs.
  *
  * HARD RULE — Zero-Interference Invariant:

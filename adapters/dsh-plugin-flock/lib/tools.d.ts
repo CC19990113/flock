@@ -12,6 +12,7 @@
  * - `flock_mcp_schema`
  * - `flock_mcp_call`
  * - `flock_goal`
+ * - `flock_workspace`
  *
  * @module dsh-plugin-flock/tools
  */
