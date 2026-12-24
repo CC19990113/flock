@@ -5054,12 +5054,12 @@ pub async fn handle_federation_rpc(
         "goal_answer" => {
             let req: FederationGoalAnswerRequest = serde_json::from_value(params)
                 .map_err(|e| FlockError::InvalidRequest(format!("invalid goal_answer params: {e}")))?;
-            handle_inbound_goal_answer(state, req).await
+            handle_inbound_goal_answer(state, caller, req).await
         }
         "goal_cancel" => {
             let req: FederationGoalCancelRequest = serde_json::from_value(params)
                 .map_err(|e| FlockError::InvalidRequest(format!("invalid goal_cancel params: {e}")))?;
-            handle_inbound_goal_cancel(state, req).await
+            handle_inbound_goal_cancel(state, caller, req).await
         }
         "workspace_seed_manifest" => {
             let proj_id = params
@@ -5521,6 +5521,16 @@ async fn handle_inbound_goal_dispatch(
         updated_at: now_unix_ms(),
     });
 
+    // Verify existing inbound task ownership BEFORE aborting turns or overwriting the row.
+    if let Ok(Some(existing_inbound)) = state.store.get_federation_inbound_task(&req.task_id) {
+        if existing_inbound.origin_node_id != origin_node_id {
+            return Err(FlockError::PermissionDenied(format!(
+                "caller '{origin_node_id}' does not own inbound task '{}'",
+                req.task_id
+            )));
+        }
+    }
+
     // Abort and await any existing worker turns for this task_id BEFORE upserting the
     // new inbound task row so an exiting prior attempt cannot finalize/delete the new row.
     state
@@ -5596,6 +5606,7 @@ async fn handle_inbound_goal_dispatch(
 
 async fn handle_inbound_goal_answer(
     state: &Arc<HubState>,
+    caller: FederationCallerContext<'_>,
     req: FederationGoalAnswerRequest,
 ) -> Result<Value> {
     struct ClaimedAnswerGuard<'a> {
@@ -5617,6 +5628,14 @@ async fn handle_inbound_goal_answer(
             req.task_id
         )));
     };
+    if let Some(verified) = caller.verified_node_id {
+        if inbound_task.origin_node_id != verified {
+            return Err(FlockError::PermissionDenied(format!(
+                "caller '{verified}' does not own inbound task '{}'",
+                req.task_id
+            )));
+        }
+    }
     if !inbound_task.awaiting_input || !state.federation.try_claim_inbound_answer(&req.task_id) {
         return Err(FlockError::InvalidRequest(
             "task is not awaiting input".to_string(),
@@ -5672,8 +5691,19 @@ async fn handle_inbound_goal_answer(
 
 async fn handle_inbound_goal_cancel(
     state: &Arc<HubState>,
+    caller: FederationCallerContext<'_>,
     req: FederationGoalCancelRequest,
 ) -> Result<Value> {
+    if let Ok(Some(inbound)) = state.store.get_federation_inbound_task(&req.task_id) {
+        if let Some(verified) = caller.verified_node_id {
+            if inbound.origin_node_id != verified {
+                return Err(FlockError::PermissionDenied(format!(
+                    "caller '{verified}' does not own inbound task '{}'",
+                    req.task_id
+                )));
+            }
+        }
+    }
     state
         .federation
         .abort_and_await_inbound_turns(&req.task_id)
@@ -6780,6 +6810,19 @@ pub async fn handle_federation_push_event(
             session_id,
             from_peer: _,
         } => {
+            if let Some(vnode) = source_node_id {
+                if let Ok(Some(link)) = state.store.get_federation_goal_link(&task_id) {
+                    if let Ok(Some(hub)) = state.store.get_remote_hub(&link.remote_hub_id) {
+                        if let Some(expected_node) = hub.remote_node_id.as_deref() {
+                            if expected_node != vnode {
+                                return Err(FlockError::PermissionDenied(format!(
+                                    "GoalTaskReport for '{task_id}' rejected: sender '{vnode}' != expected '{expected_node}'"
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
             goal::handle_remote_task_report(
                 state,
                 &task_id,

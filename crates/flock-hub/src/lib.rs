@@ -601,7 +601,11 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         )
         .route(
             "/api/v1/federation/workspaces/{id}/seed/manifest",
-            post(workspace_sync::fed_seed_manifest_route),
+            post(workspace_sync::fed_seed_manifest_route).layer(
+                axum::extract::DefaultBodyLimit::max(
+                    workspace_sync::MAX_WORKSPACE_MANIFEST_HTTP_BYTES,
+                ),
+            ),
         )
         .route(
             "/api/v1/federation/workspaces/{id}/seed/blobs/{hash}",
@@ -619,7 +623,11 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         )
         .route(
             "/api/v1/federation/workspaces/{id}/seed/commit",
-            post(workspace_sync::fed_seed_commit_route),
+            post(workspace_sync::fed_seed_commit_route).layer(
+                axum::extract::DefaultBodyLimit::max(
+                    workspace_sync::MAX_WORKSPACE_MANIFEST_HTTP_BYTES,
+                ),
+            ),
         )
         .route(
             "/api/v1/federation/workspaces/{id}/candidate/manifest",

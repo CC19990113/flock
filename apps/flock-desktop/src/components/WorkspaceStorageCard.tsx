@@ -38,6 +38,8 @@ export const WorkspaceStorageCard: React.FC<WorkspaceStorageCardProps> = ({
   const [loading, setLoading] = useState(false);
   const [gcBusy, setGcBusy] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState<ProjectionStorageItem | null>(null);
+  const [confirmGcOpen, setConfirmGcOpen] = useState(false);
+  const [confirmRollbackId, setConfirmRollbackId] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [diffModal, setDiffModal] = useState<{
     item: ProjectionStorageItem;
@@ -213,7 +215,7 @@ export const WorkspaceStorageCard: React.FC<WorkspaceStorageCardProps> = ({
             type="button"
             className="btn btn-sm"
             disabled={!online || gcBusy}
-            onClick={() => void handleGc()}
+            onClick={() => setConfirmGcOpen(true)}
           >
             <Trash2 size={12} />
             {t.federation.workspaceGcBtn}
@@ -344,7 +346,7 @@ export const WorkspaceStorageCard: React.FC<WorkspaceStorageCardProps> = ({
                     {item.status}
                   </span>
                   <span className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                    {formatBytes(item.size_bytes)} · {item.file_count} files
+                    {formatBytes(item.size_bytes)} · {item.file_count} {t.federation.workspaceFilesUnit}
                   </span>
                 </div>
                 <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
@@ -364,7 +366,7 @@ export const WorkspaceStorageCard: React.FC<WorkspaceStorageCardProps> = ({
                       type="button"
                       className="btn btn-xs"
                       disabled={actionBusyId === item.projection_id}
-                      onClick={() => void handleRollback(item.projection_id)}
+                      onClick={() => setConfirmRollbackId(item.projection_id)}
                     >
                       <RotateCcw size={11} />
                       {t.federation.workspaceRollbackBtn}
@@ -515,15 +517,57 @@ export const WorkspaceStorageCard: React.FC<WorkspaceStorageCardProps> = ({
           if (!open) setConfirmDelete(null);
         }}
         title={t.federation.workspaceDeleteConfirmTitle}
-        description={fmt(t.federation.workspaceDeleteConfirmDesc, {
-          path: confirmDelete?.local_path || confirmDelete?.projection_id || "",
-          size: formatBytes(confirmDelete?.size_bytes ?? 0),
-        })}
+        description={
+          confirmDelete?.role === "origin"
+            ? fmt(t.federation.workspaceDeleteOriginConfirmDesc, {
+                id: confirmDelete.projection_id,
+                path: confirmDelete.local_path || "",
+              })
+            : fmt(t.federation.workspaceDeleteConfirmDesc, {
+                path: confirmDelete?.local_path || confirmDelete?.projection_id || "",
+                size: formatBytes(confirmDelete?.size_bytes ?? 0),
+              })
+        }
         confirmLabel={t.federation.workspaceDeleteBtn}
         cancelLabel={t.federation.cancelBtn}
         destructive
         busy={deleting}
         onConfirm={() => void handleDeleteConfirm()}
+      />
+
+      <ConfirmDialog
+        open={confirmGcOpen}
+        onOpenChange={setConfirmGcOpen}
+        title={t.federation.workspaceGcConfirmTitle}
+        description={t.federation.workspaceGcConfirmDesc}
+        confirmLabel={t.federation.workspaceGcBtn}
+        cancelLabel={t.federation.cancelBtn}
+        destructive
+        busy={gcBusy}
+        onConfirm={async () => {
+          setConfirmGcOpen(false);
+          await handleGc();
+        }}
+      />
+
+      <ConfirmDialog
+        open={confirmRollbackId !== null}
+        onOpenChange={(open) => {
+          if (!open) setConfirmRollbackId(null);
+        }}
+        title={t.federation.workspaceRollbackConfirmTitle}
+        description={fmt(t.federation.workspaceRollbackConfirmDesc, {
+          id: confirmRollbackId || "",
+        })}
+        confirmLabel={t.federation.workspaceRollbackBtn}
+        cancelLabel={t.federation.cancelBtn}
+        destructive
+        busy={confirmRollbackId !== null && actionBusyId === confirmRollbackId}
+        onConfirm={async () => {
+          const pid = confirmRollbackId;
+          setConfirmRollbackId(null);
+          if (pid) await handleRollback(pid);
+        }}
       />
     </div>
   );

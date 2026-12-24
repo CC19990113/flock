@@ -10,17 +10,18 @@ use axum::{
 };
 use flock_core::{
     is_http_federation_url, now_unix_ms, projection_backups_dir, projection_blobs_dir,
-    projection_sandboxes_root, CandidateManifestResponse, FlockError, ManifestEntryKind, ProjectionAckRequest,
-    ProjectionApplyResult, ProjectionGcResult, ProjectionPreviewResult, ProjectionRole,
-    ProjectionStatus, ProjectionStorageItem, ProjectionStorageSummary, RemoteHubRecord, Result,
-    SeedCommitRequest, SeedCommitResponse, SeedManifestResponse, WorkspaceManifest,
-    WorkspaceProjectionRecord,
+    projection_sandboxes_root, CandidateManifestResponse, FlockError, ManifestEntryKind,
+    ProjectionAckRequest, ProjectionApplyResult, ProjectionGcResult, ProjectionPreviewResult,
+    ProjectionRole, ProjectionStatus, ProjectionStorageItem, ProjectionStorageSummary,
+    RemoteHubRecord, Result, SeedCommitRequest, SeedCommitResponse, SeedManifestResponse,
+    WorkspaceManifest, WorkspaceProjectionRecord, WorkspaceProjectionSummary,
 };
 use flock_sync::{
-    apply_plan, attach_tombstones, compute_dir_size, diff_manifests, init_sandbox_git_baseline,
-    materialize_manifest_to_dir, pack_tar_zst, plan_apply, remove_sandbox_dir,
-    resolve_sandbox_path, rollback_backup, scan_workspace, unpack_tar_zst_verified,
-    validate_blake3_hex, validate_manifest, validate_safe_id, BlobStore, ScanLimits,
+    apply_plan_with_base, attach_tombstones, compute_dir_size, diff_manifests,
+    init_sandbox_git_baseline, materialize_manifest_to_dir, pack_tar_zst, plan_apply,
+    remove_sandbox_dir, resolve_sandbox_path, rollback_backup_with_meta, scan_workspace,
+    unpack_tar_zst_verified, validate_blake3_hex, validate_manifest, validate_revision_id,
+    validate_safe_id, BlobStore, ScanLimits,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -36,15 +37,52 @@ pub const IROH_SYNC_CHUNK_BYTES: usize = 512 * 1024;
 /// Max allowed compressed HTTP body for a single workspace blob or seed archive.
 pub const MAX_WORKSPACE_ARCHIVE_HTTP_BYTES: usize = 256 * 1024 * 1024;
 
-/// In-flight seed chunk accumulator for pure-Iroh chunked uploads.
-#[derive(Default)]
-struct ChunkUploadBuffer {
-    chunks: HashMap<String, Vec<u8>>,
+/// Max allowed JSON body for `seed/manifest` and `seed/commit` (supports 20k-entry manifests).
+pub const MAX_WORKSPACE_MANIFEST_HTTP_BYTES: usize = 32 * 1024 * 1024;
+
+const MAX_IROH_UPLOAD_CHUNKS: usize = 64;
+const MAX_IROH_CHUNK_BYTES: usize = IROH_SYNC_CHUNK_BYTES + 64 * 1024;
+const MAX_IROH_GLOBAL_BUFFER_BYTES: usize = 32 * 1024 * 1024;
+const IROH_BUFFER_TTL_MS: i64 = 300_000;
+
+/// In-flight seed chunk accumulator for pure-Iroh chunked uploads (bounded, expiring, owner-keyed).
+struct ChunkUploadEntry {
+    total: usize,
+    bytes: usize,
+    updated_at: i64,
+    chunks: HashMap<usize, Vec<u8>>,
 }
 
-fn chunk_buffers() -> &'static Mutex<HashMap<String, ChunkUploadBuffer>> {
-    static BUFFERS: OnceLock<Mutex<HashMap<String, ChunkUploadBuffer>>> = OnceLock::new();
-    BUFFERS.get_or_init(|| Mutex::new(HashMap::new()))
+#[derive(Default)]
+struct ChunkUploadRegistry {
+    total_bytes: usize,
+    entries: HashMap<String, ChunkUploadEntry>,
+}
+
+impl ChunkUploadRegistry {
+    fn prune_expired(&mut self, now_ms: i64) {
+        let mut expired_bytes = 0usize;
+        self.entries.retain(|_, entry| {
+            if now_ms.saturating_sub(entry.updated_at) > IROH_BUFFER_TTL_MS {
+                expired_bytes = expired_bytes.saturating_add(entry.bytes);
+                false
+            } else {
+                true
+            }
+        });
+        self.total_bytes = self.total_bytes.saturating_sub(expired_bytes);
+    }
+
+    fn remove(&mut self, key: &str) {
+        if let Some(removed) = self.entries.remove(key) {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+        }
+    }
+}
+
+fn chunk_buffers() -> &'static Mutex<ChunkUploadRegistry> {
+    static BUFFERS: OnceLock<Mutex<ChunkUploadRegistry>> = OnceLock::new();
+    BUFFERS.get_or_init(|| Mutex::new(ChunkUploadRegistry::default()))
 }
 
 fn blob_store() -> Result<BlobStore> {
@@ -218,11 +256,12 @@ pub async fn handle_worker_seed_manifest(
     let existing = state.store.get_workspace_projection(&proj_id)?;
     if let Some(ref rec) = existing {
         verify_worker_projection_owner(rec, &origin_node_id)?;
-        if let Some(exp_head) = expected_head_revision {
-            if rec.head_revision.as_deref() != Some(exp_head) {
+        // Strict CAS: once a worker projection has a committed head_revision, callers MUST supply matching expected_head_revision.
+        if let Some(ref actual_head) = rec.head_revision {
+            if expected_head_revision != Some(actual_head.as_str()) {
                 return Err(FlockError::InvalidRequest(format!(
-                    "CAS conflict on projection '{proj_id}': expected head '{exp_head}', current head is {:?}",
-                    rec.head_revision
+                    "CAS conflict on projection '{proj_id}': expected head {:?}, current head is '{actual_head}'",
+                    expected_head_revision
                 )));
             }
         }
@@ -251,7 +290,8 @@ pub async fn handle_worker_seed_manifest(
 
     let now = now_unix_ms();
     let ttl_ms = (cfg.projection_sandbox_ttl_secs as i64).saturating_mul(1000);
-    let sandbox_path = resolve_sandbox_path(&projection_sandboxes_root(), &origin_node_id, &proj_id)?;
+    let sandbox_path =
+        resolve_sandbox_path(&projection_sandboxes_root(), &origin_node_id, &proj_id)?;
     let rec = WorkspaceProjectionRecord {
         id: proj_id.clone(),
         role: ProjectionRole::Worker,
@@ -315,18 +355,25 @@ pub async fn handle_worker_seed_blob(
         .as_deref()
         .ok_or_else(|| FlockError::InvalidRequest("no staged manifest for projection".into()))
         .and_then(|s| serde_json::from_str(s).map_err(Into::into))?;
-    let allowed = cand_manifest
+    let decl_entry = cand_manifest
         .entries
         .iter()
-        .any(|e| e.kind == ManifestEntryKind::Regular && e.blake3.as_deref() == Some(hex.as_str()));
-    if !allowed {
-        return Err(FlockError::PermissionDenied(format!(
-            "blob '{hex}' is not referenced by staged manifest for '{proj_id}'"
-        )));
-    }
+        .find(|e| e.kind == ManifestEntryKind::Regular && e.blake3.as_deref() == Some(hex.as_str()))
+        .ok_or_else(|| {
+            FlockError::PermissionDenied(format!(
+                "blob '{hex}' is not referenced by staged manifest for '{proj_id}'"
+            ))
+        })?;
 
     let bs = blob_store()?;
-    let raw_len = bs.put_zstd_bytes(&hex, zstd_body, cfg.projection_max_file_bytes)?;
+    let max_blob = decl_entry.size.min(cfg.projection_max_file_bytes);
+    let raw_len = bs.put_zstd_bytes(&hex, zstd_body, max_blob)?;
+    if raw_len != decl_entry.size {
+        return Err(FlockError::InvalidRequest(format!(
+            "blob '{hex}' size mismatch against manifest: declared {}, actual {raw_len}",
+            decl_entry.size
+        )));
+    }
     Ok(json!({ "ok": true, "blake3": hex, "bytes": raw_len }))
 }
 
@@ -395,11 +442,23 @@ pub async fn handle_worker_seed_commit(
         cfg.projection_max_bytes,
         cfg.projection_max_file_count,
     )?;
-    if let Some(exp_head) = req.expected_head_revision.as_deref() {
-        if rec.head_revision.as_deref() != Some(exp_head) {
+    if req.manifest.projection_id != proj_id {
+        return Err(FlockError::InvalidRequest(
+            "manifest.projection_id mismatch".into(),
+        ));
+    }
+    if rec.candidate_revision.as_deref() != Some(req.manifest.revision.as_str()) {
+        return Err(FlockError::InvalidRequest(format!(
+            "commit manifest revision '{}' does not match staged candidate {:?}",
+            req.manifest.revision, rec.candidate_revision
+        )));
+    }
+    // Strict CAS check (rejects omitted expected_head_revision when head already committed).
+    if let Some(ref actual_head) = rec.head_revision {
+        if req.expected_head_revision.as_deref() != Some(actual_head.as_str()) {
             return Err(FlockError::InvalidRequest(format!(
-                "CAS conflict committing projection '{proj_id}': expected '{exp_head}', got {:?}",
-                rec.head_revision
+                "CAS conflict committing projection '{proj_id}': expected {:?}, got '{actual_head}'",
+                req.expected_head_revision
             )));
         }
     }
@@ -417,21 +476,31 @@ pub async fn handle_worker_seed_commit(
     }
     let bs = blob_store()?;
     let result = (|| -> Result<SeedCommitResponse> {
-        // Verify all required blobs exist before swapping sandbox.
+        // Verify all required blobs exist, match declared sizes, and stay within quota.
+        let mut materialized_total = 0u64;
         for entry in &req.manifest.entries {
             if entry.kind == ManifestEntryKind::Regular {
                 let h = entry.blake3.as_deref().unwrap_or("");
-                if !bs.has_blob(h) {
+                let actual_sz = bs.blob_size(h)?;
+                if actual_sz != entry.size {
                     return Err(FlockError::InvalidRequest(format!(
-                        "missing blob '{h}' for '{}'; upload missing blobs before commit",
-                        entry.path
+                        "blob '{h}' actual size {actual_sz} != declared {} for '{}'",
+                        entry.size, entry.path
+                    )));
+                }
+                materialized_total = materialized_total.saturating_add(actual_sz);
+                if materialized_total > cfg.projection_max_bytes {
+                    return Err(FlockError::InvalidRequest(format!(
+                        "materialized size ({materialized_total}) exceeds projection_max_bytes ({})",
+                        cfg.projection_max_bytes
                     )));
                 }
             }
         }
         let sandbox_root = projection_sandboxes_root();
         let target_dir = resolve_sandbox_path(&sandbox_root, &origin_node_id, &proj_id)?;
-        let staging_dir = sandbox_root.join(format!(".staging-{proj_id}-{}", Uuid::new_v4().simple()));
+        let staging_dir =
+            sandbox_root.join(format!(".staging-{proj_id}-{}", Uuid::new_v4().simple()));
         materialize_manifest_to_dir(&req.manifest, &bs, &target_dir, &staging_dir)?;
         if req.init_git_baseline {
             if let Err(err) = init_sandbox_git_baseline(&target_dir, &req.manifest.revision) {
@@ -454,7 +523,10 @@ pub async fn handle_worker_seed_commit(
         rec.last_error = None;
         rec.updated_at = now;
         rec.expires_at = Some(now.saturating_add(ttl_ms));
-        state.store.upsert_workspace_projection(&rec)?;
+        // Atomic SQLite CAS commit prevents two concurrent commits from clobbering each other.
+        state
+            .store
+            .commit_worker_projection_cas(&rec, req.expected_head_revision.as_deref())?;
         Ok(SeedCommitResponse {
             projection_id: proj_id.clone(),
             revision: req.manifest.revision.clone(),
@@ -610,65 +682,166 @@ pub async fn handle_worker_ack(
 
     let now = now_unix_ms();
     let ttl_ms = (cfg.projection_sandbox_ttl_secs as i64).saturating_mul(1000);
-    rec.origin_acked_at = Some(now);
-    rec.expires_at = Some(now.saturating_add(ttl_ms));
-    rec.updated_at = now;
-    if req.release_lock {
-        let _ = state.store.release_projection_lock(&proj_id, None);
-        rec.status = ProjectionStatus::Ready;
+    let expires_at = now.saturating_add(ttl_ms);
+
+    // Promote candidate revision to base/head when origin finished applying so round-2 seeds/tasks match CAS.
+    let mut promoted = false;
+    if let Some(ref promote_rev) = req.promote_revision {
+        let safe_rev = validate_revision_id(promote_rev)?;
+        promoted = state
+            .store
+            .promote_worker_projection_candidate_cas(&proj_id, &safe_rev, now, expires_at)?;
     }
-    state.store.upsert_workspace_projection(&rec)?;
-    Ok(json!({ "ok": true, "projection_id": proj_id, "expires_at": rec.expires_at }))
+    if !promoted {
+        rec.origin_acked_at = Some(now);
+        rec.expires_at = Some(expires_at);
+        rec.updated_at = now;
+        state.store.upsert_workspace_projection(&rec)?;
+    }
+
+    // NEVER drop an unrelated task's lock — only release when explicit holder_task_id matches.
+    if req.release_lock {
+        if let Some(ref holder) = req.holder_task_id {
+            let _ = state
+                .store
+                .release_projection_lock(&proj_id, Some(holder.as_str()));
+        }
+    }
+
+    Ok(json!({
+        "ok": true,
+        "projection_id": proj_id,
+        "promoted": promoted,
+        "expires_at": expires_at,
+    }))
 }
 
-/// RPC chunk handler for pure `iroh://` fallback uploads.
+/// RPC chunk handler for pure `iroh://` fallback uploads (authenticates & checks quotas BEFORE buffering).
 pub async fn handle_worker_seed_blob_chunk_rpc(
     state: &Arc<HubState>,
     caller: FederationCallerContext<'_>,
     params: Value,
 ) -> Result<Value> {
-    let projection_id = params
+    let cfg = state.federation.config_snapshot().await;
+    ensure_projection_enabled(&cfg)?;
+    let origin_node_id = resolve_inbound_origin_node_id(
+        caller,
+        "",
+        cfg.allow_unbound_node_identity,
+        "workspace_seed_blob_chunk",
+    )?;
+    let raw_proj_id = params
         .get("projection_id")
         .and_then(Value::as_str)
         .ok_or_else(|| FlockError::InvalidRequest("missing projection_id".into()))?;
-    let digest = params
+    let proj_id = validate_safe_id(raw_proj_id, "projection_id")?;
+    let raw_digest = params
         .get("blake3")
         .and_then(Value::as_str)
         .ok_or_else(|| FlockError::InvalidRequest("missing blake3".into()))?;
+    let digest = validate_blake3_hex(raw_digest)?;
+    let rec = state
+        .store
+        .get_workspace_projection(&proj_id)?
+        .ok_or_else(|| FlockError::NotFound(format!("unknown projection '{proj_id}'")))?;
+    verify_worker_projection_owner(&rec, &origin_node_id)?;
+
+    // Ensure digest belongs to staged candidate manifest before allocating any memory.
+    let cand_manifest: WorkspaceManifest = rec
+        .candidate_manifest_json
+        .as_deref()
+        .ok_or_else(|| FlockError::InvalidRequest("no staged manifest for projection".into()))
+        .and_then(|s| serde_json::from_str(s).map_err(Into::into))?;
+    if !cand_manifest
+        .entries
+        .iter()
+        .any(|e| e.kind == ManifestEntryKind::Regular && e.blake3.as_deref() == Some(digest.as_str()))
+    {
+        return Err(FlockError::PermissionDenied(format!(
+            "blob '{digest}' is not referenced by staged manifest for '{proj_id}'"
+        )));
+    }
+
     let data_b64 = params
         .get("data_b64")
         .and_then(Value::as_str)
         .ok_or_else(|| FlockError::InvalidRequest("missing data_b64".into()))?;
     let index = params.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
     let total = params.get("total").and_then(Value::as_u64).unwrap_or(1) as usize;
-    if total == 0 || index >= total {
-        return Err(FlockError::InvalidRequest("invalid chunk index/total".into()));
+    if total == 0 || total > MAX_IROH_UPLOAD_CHUNKS || index >= total {
+        return Err(FlockError::InvalidRequest(
+            "invalid chunk index or total exceeds limit".into(),
+        ));
     }
     let chunk = b64_decode(data_b64)?;
-    let key = format!("{projection_id}:{digest}");
+    if chunk.len() > MAX_IROH_CHUNK_BYTES {
+        return Err(FlockError::InvalidRequest(
+            "chunk payload exceeds max allowed chunk size".into(),
+        ));
+    }
+
+    let now = now_unix_ms();
+    let key = format!("{origin_node_id}:{proj_id}:{digest}");
     let assembled = {
         let mut guard = chunk_buffers()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let buf = guard.entry(key.clone()).or_default();
-        buf.chunks.insert(index.to_string(), chunk);
-        if buf.chunks.len() < total {
+        guard.prune_expired(now);
+        if guard.total_bytes.saturating_add(chunk.len()) > MAX_IROH_GLOBAL_BUFFER_BYTES {
+            return Err(FlockError::InvalidRequest(
+                "global Iroh chunk buffer quota exceeded; retry later".into(),
+            ));
+        }
+        let existing_total = guard.entries.get(&key).map(|e| e.total);
+        if let Some(et) = existing_total {
+            if et != total {
+                guard.remove(&key);
+                return Err(FlockError::InvalidRequest(
+                    "chunk total changed mid-upload; upload reset".into(),
+                ));
+            }
+        }
+        let added_bytes = chunk.len();
+        let (prev_chunk_len, entry_bytes, is_complete) = {
+            let entry = guard.entries.entry(key.clone()).or_insert_with(|| ChunkUploadEntry {
+                total,
+                bytes: 0,
+                updated_at: now,
+                chunks: HashMap::new(),
+            });
+            let prev = entry
+                .chunks
+                .insert(index, chunk)
+                .map(|old| old.len())
+                .unwrap_or(0);
+            entry.bytes = entry.bytes.saturating_sub(prev).saturating_add(added_bytes);
+            entry.updated_at = now;
+            (prev, entry.bytes, entry.chunks.len() >= entry.total)
+        };
+        guard.total_bytes = guard
+            .total_bytes
+            .saturating_sub(prev_chunk_len)
+            .saturating_add(added_bytes);
+
+        if !is_complete {
             None
         } else {
-            let mut full = Vec::new();
-            for i in 0..total {
-                let part = buf
-                    .chunks
-                    .remove(&i.to_string())
-                    .ok_or_else(|| FlockError::InvalidRequest("missing chunk part".into()))?;
+            let Some(mut completed) = guard.entries.remove(&key) else {
+                return Err(FlockError::Internal("chunk upload entry vanished".into()));
+            };
+            guard.total_bytes = guard.total_bytes.saturating_sub(completed.bytes);
+            let mut full = Vec::with_capacity(entry_bytes);
+            for i in 0..completed.total {
+                let Some(part) = completed.chunks.remove(&i) else {
+                    return Err(FlockError::InvalidRequest("missing chunk part".into()));
+                };
                 full.extend_from_slice(&part);
             }
-            guard.remove(&key);
             Some(full)
         }
     };
     if let Some(zstd_bytes) = assembled {
-        handle_worker_seed_blob(state, caller, projection_id, digest, &zstd_bytes).await
+        handle_worker_seed_blob(state, caller, &proj_id, &digest, &zstd_bytes).await
     } else {
         Ok(json!({ "ok": true, "pending": true, "index": index, "total": total }))
     }
@@ -778,7 +951,7 @@ pub async fn seed_projection_to_remote(
     req: SeedProjectionRequest,
 ) -> Result<Value> {
     let cfg = state.federation.config_snapshot().await;
-    let hub = resolve_hub(&state, &req.peer_hub_id)?;
+    let hub = resolve_hub(state, &req.peer_hub_id)?;
     let ws = PathBuf::from(req.workspace_path.trim());
     let proj_id = req
         .projection_id
@@ -806,8 +979,8 @@ pub async fn seed_projection_to_remote(
         attach_tombstones(bm, &mut scan.manifest);
     }
 
-    let needs_confirm = existing.as_ref().is_none_or(|r| !r.confirmed)
-        || !scan.secret_findings.is_empty();
+    let needs_confirm =
+        existing.as_ref().is_none_or(|r| !r.confirmed) || !scan.secret_findings.is_empty();
     if needs_confirm && !req.confirmed {
         let preview = ProjectionPreviewResult {
             projection_id: proj_id,
@@ -874,7 +1047,6 @@ pub async fn seed_projection_to_remote(
     };
     let seed_resp: SeedManifestResponse = serde_json::from_value(seed_resp_val)?;
 
-    // Upload missing content either via initial tar.zst archive (HTTP) or per-blob zstd stream / chunks.
     if use_http && seed_resp.needs_full_archive && scan.manifest.total_files > 0 {
         let archive = pack_tar_zst(&ws, &scan.manifest)?;
         state
@@ -1037,7 +1209,7 @@ pub async fn pull_candidate_for_projection(
         .peer_hub_id
         .as_deref()
         .ok_or_else(|| FlockError::InvalidRequest("projection missing peer_hub_id".into()))?;
-    let hub = resolve_hub(&state, hub_id)?;
+    let hub = resolve_hub(state, hub_id)?;
     let use_http = has_http_url(&hub);
 
     let cand_val = if use_http {
@@ -1066,6 +1238,17 @@ pub async fn pull_candidate_for_projection(
     };
     let cand: CandidateManifestResponse = serde_json::from_value(cand_val)?;
     let cfg = state.federation.config_snapshot().await;
+    if cand.manifest.projection_id != projection_id {
+        return Err(FlockError::InvalidRequest(
+            "remote candidate manifest projection_id mismatch".into(),
+        ));
+    }
+    if cand.base_revision != rec.base_revision {
+        return Err(FlockError::InvalidRequest(format!(
+            "remote candidate base_revision {:?} does not match origin base_revision {:?}",
+            cand.base_revision, rec.base_revision
+        )));
+    }
     validate_manifest(
         &cand.manifest,
         cfg.projection_max_file_bytes,
@@ -1111,15 +1294,39 @@ pub async fn pull_candidate_for_projection(
                                 .get("data_b64")
                                 .and_then(Value::as_str)
                                 .unwrap_or("");
-                            full.extend_from_slice(&b64_decode(chunk_b64)?);
+                            let chunk = b64_decode(chunk_b64)?;
+                            if full.len().saturating_add(chunk.len())
+                                > cfg.projection_max_file_bytes as usize
+                            {
+                                return Err(FlockError::InvalidRequest(
+                                    "remote candidate chunk stream exceeded max_file_bytes".into(),
+                                ));
+                            }
+                            full.extend_from_slice(&chunk);
                             if res.get("done").and_then(Value::as_bool).unwrap_or(true) {
                                 break;
                             }
-                            offset = res.get("next_offset").and_then(Value::as_u64).unwrap_or(full.len() as u64) as usize;
+                            let next = res
+                                .get("next_offset")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0) as usize;
+                            if next <= offset {
+                                return Err(FlockError::InvalidRequest(
+                                    "remote candidate chunk stream returned non-increasing offset"
+                                        .into(),
+                                ));
+                            }
+                            offset = next;
                         }
                         full
                     };
-                    bs.put_zstd_bytes(h, &zbytes, cfg.projection_max_file_bytes)?;
+                    let raw_len = bs.put_zstd_bytes(h, &zbytes, cfg.projection_max_file_bytes)?;
+                    if raw_len != entry.size {
+                        return Err(FlockError::InvalidRequest(format!(
+                            "candidate blob '{h}' size mismatch: declared {}, actual {raw_len}",
+                            entry.size
+                        )));
+                    }
                 }
             }
         }
@@ -1137,20 +1344,36 @@ pub async fn pull_candidate_for_projection(
     };
     rec.updated_at = now_unix_ms();
     state.store.upsert_workspace_projection(&rec)?;
+    // NOTE: Read-only pull/diff NEVER releases worker single-writer lock.
+    Ok((rec, cand))
+}
 
-    // Acknowledge pull so worker starts TTL timer cleanly (does NOT delete sandbox immediately).
-    let ack_req = ProjectionAckRequest {
-        revision: Some(cand.manifest.revision.clone()),
-        release_lock: true,
+async fn notify_worker_promote_revision(
+    state: &Arc<HubState>,
+    rec: &WorkspaceProjectionRecord,
+    promoted_rev: &str,
+) {
+    let Some(hub_id) = rec.peer_hub_id.as_deref() else {
+        return;
     };
+    let Ok(hub) = resolve_hub(state, hub_id) else {
+        return;
+    };
+    let ack_req = ProjectionAckRequest {
+        revision: Some(promoted_rev.to_string()),
+        promote_revision: Some(promoted_rev.to_string()),
+        holder_task_id: None,
+        release_lock: false,
+    };
+    let use_http = has_http_url(&hub);
     let _ = if use_http {
         state
             .federation
             .http_post_hub(
                 &state.http_client,
                 &hub,
-                &format!("/api/v1/federation/workspaces/{projection_id}/ack"),
-                &serde_json::to_value(&ack_req)?,
+                &format!("/api/v1/federation/workspaces/{}/ack", rec.id),
+                &serde_json::to_value(&ack_req).unwrap_or_default(),
                 Duration::from_secs(15),
             )
             .await
@@ -1161,14 +1384,12 @@ pub async fn pull_candidate_for_projection(
                 state,
                 &hub,
                 "workspace_ack",
-                &format!("/api/v1/federation/workspaces/{projection_id}/ack"),
-                &json!({ "projection_id": projection_id, "ack": ack_req }),
+                &format!("/api/v1/federation/workspaces/{}/ack", rec.id),
+                &json!({ "projection_id": rec.id, "ack": ack_req }),
                 Duration::from_secs(15),
             )
             .await
     };
-
-    Ok((rec, cand))
 }
 
 pub fn compute_origin_apply_preview(
@@ -1233,9 +1454,10 @@ pub fn apply_origin_candidate(
         .and_then(|s| serde_json::from_str(s).map_err(Into::into))?;
     let bs = blob_store()?;
     let plan = plan_apply(&base, &cand, &local_root, &bs)?;
-    let result = apply_plan(
+    let result = apply_plan_with_base(
         &rec.id,
         &cand.revision,
+        Some(&base),
         plan,
         &local_root,
         &bs,
@@ -1259,6 +1481,57 @@ pub fn apply_origin_candidate(
     rec.updated_at = now;
     state.store.upsert_workspace_projection(&rec)?;
     Ok(result)
+}
+
+/// Applies the candidate on origin and notifies the remote worker to promote its revision so
+/// round-2 seeds and Goal tasks stay CAS-aligned.
+pub async fn apply_origin_candidate_and_promote(
+    state: &Arc<HubState>,
+    projection_id: &str,
+) -> Result<ProjectionApplyResult> {
+    let result = apply_origin_candidate(state, projection_id)?;
+    if result.applied {
+        if let Ok(Some(rec)) = state.store.get_workspace_projection(projection_id) {
+            notify_worker_promote_revision(state, &rec, &result.revision).await;
+        }
+    }
+    Ok(result)
+}
+
+pub fn rollback_origin_projection(state: &HubState, projection_id: &str) -> Result<Value> {
+    let mut rec = state
+        .store
+        .get_workspace_projection(projection_id)?
+        .ok_or_else(|| FlockError::NotFound(format!("unknown projection '{projection_id}'")))?;
+    let local_root = PathBuf::from(
+        rec.origin_workspace
+            .as_deref()
+            .ok_or_else(|| FlockError::InvalidRequest("missing origin_workspace".into()))?,
+    );
+    let bdir = PathBuf::from(
+        rec.last_backup_dir
+            .as_deref()
+            .ok_or_else(|| FlockError::NotFound("no backup available for rollback".into()))?,
+    );
+    let outcome = rollback_backup_with_meta(&bdir, &local_root, Some(&projection_backups_dir()))?;
+    if let Some(prev_rev) = outcome.pre_apply_revision {
+        rec.base_revision = Some(prev_rev.clone());
+        rec.head_revision = Some(prev_rev);
+    }
+    if let Some(prev_manifest) = outcome.pre_apply_manifest_json {
+        rec.base_manifest_json = Some(prev_manifest);
+    }
+    rec.status = ProjectionStatus::Ready;
+    rec.conflict_summary_json = None;
+    rec.last_backup_dir = None;
+    rec.updated_at = now_unix_ms();
+    state.store.upsert_workspace_projection(&rec)?;
+    Ok(json!({
+        "ok": true,
+        "projection_id": projection_id,
+        "restored_files": outcome.restored_files,
+        "restored_revision": rec.head_revision,
+    }))
 }
 
 pub fn build_storage_summary(state: &HubState) -> Result<ProjectionStorageSummary> {
@@ -1330,13 +1603,15 @@ fn futures_util_fallback_cfg(state: &HubState) -> flock_core::FederationConfig {
     state.federation.config_snapshot_blocking()
 }
 
+/// Removes the sandbox directory FIRST (for worker rows) so failures never leave untracked orphans,
+/// then deletes the DB row and GCs unreferenced blobs.
 pub fn delete_projection_and_gc(
     state: &HubState,
     projection_id: &str,
 ) -> Result<ProjectionGcResult> {
     let mut deleted_sandboxes = Vec::new();
     let mut reclaimed = 0u64;
-    if let Some(rec) = state.store.delete_workspace_projection(projection_id)? {
+    if let Some(rec) = state.store.get_workspace_projection(projection_id)? {
         if rec.role == ProjectionRole::Worker {
             if let Some(sp) = rec.sandbox_path {
                 let p = PathBuf::from(&sp);
@@ -1347,6 +1622,7 @@ pub fn delete_projection_and_gc(
                 }
             }
         }
+        let _ = state.store.delete_workspace_projection(projection_id)?;
     }
     let keep = state.store.list_active_projection_blob_hashes()?;
     let (removed_blobs, blob_bytes) = blob_store()?.gc_unreferenced(&keep);
@@ -1364,15 +1640,25 @@ pub fn run_projection_gc(state: &HubState) -> Result<ProjectionGcResult> {
     let mut deleted_sandboxes = Vec::new();
     let mut reclaimed = 0u64;
     for rec in expired {
+        let mut dir_removed_ok = true;
         if let Some(sp) = rec.sandbox_path {
             let p = PathBuf::from(&sp);
             let sz = compute_dir_size(&p);
-            if remove_sandbox_dir(&projection_sandboxes_root(), &p).unwrap_or(false) {
-                deleted_sandboxes.push(sp);
-                reclaimed = reclaimed.saturating_add(sz);
+            match remove_sandbox_dir(&projection_sandboxes_root(), &p) {
+                Ok(true) => {
+                    deleted_sandboxes.push(sp);
+                    reclaimed = reclaimed.saturating_add(sz);
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    tracing::warn!(projection_id = %rec.id, error = %err, "failed removing expired sandbox; keeping DB row for retry");
+                    dir_removed_ok = false;
+                }
             }
         }
-        let _ = state.store.delete_workspace_projection(&rec.id);
+        if dir_removed_ok {
+            let _ = state.store.delete_workspace_projection(&rec.id);
+        }
     }
     let keep = state.store.list_active_projection_blob_hashes()?;
     let (removed_blobs, blob_bytes) = blob_store()?.gc_unreferenced(&keep);
@@ -1493,11 +1779,7 @@ pub async fn fed_candidate_blob_route(
 ) -> std::result::Result<Response, HubHttpError> {
     let caller = fed_caller_from_ext(&identity);
     let bytes = handle_worker_candidate_blob(&state, caller, &id, &hash).await?;
-    Ok((
-        [(header::CONTENT_TYPE, "application/zstd")],
-        bytes,
-    )
-        .into_response())
+    Ok(([(header::CONTENT_TYPE, "application/zstd")], bytes).into_response())
 }
 
 pub async fn fed_ack_route(
@@ -1515,8 +1797,14 @@ pub async fn fed_ack_route(
 
 pub async fn admin_list_projections_route(
     State(state): State<Arc<HubState>>,
-) -> std::result::Result<Json<Vec<WorkspaceProjectionRecord>>, HubHttpError> {
-    Ok(Json(state.store.list_workspace_projections()?))
+) -> std::result::Result<Json<Vec<WorkspaceProjectionSummary>>, HubHttpError> {
+    let list = state
+        .store
+        .list_workspace_projections()?
+        .iter()
+        .map(WorkspaceProjectionSummary::from)
+        .collect();
+    Ok(Json(list))
 }
 
 pub async fn admin_storage_summary_route(
@@ -1570,29 +1858,14 @@ pub async fn admin_apply_route(
     State(state): State<Arc<HubState>>,
     Path(id): Path<String>,
 ) -> std::result::Result<Json<ProjectionApplyResult>, HubHttpError> {
-    Ok(Json(apply_origin_candidate(&state, &id)?))
+    Ok(Json(apply_origin_candidate_and_promote(&state, &id).await?))
 }
 
 pub async fn admin_rollback_route(
     State(state): State<Arc<HubState>>,
     Path(id): Path<String>,
 ) -> std::result::Result<Json<Value>, HubHttpError> {
-    let rec = state
-        .store
-        .get_workspace_projection(&id)?
-        .ok_or_else(|| FlockError::NotFound(format!("unknown projection '{id}'")))?;
-    let local_root = PathBuf::from(
-        rec.origin_workspace
-            .as_deref()
-            .ok_or_else(|| FlockError::InvalidRequest("missing origin_workspace".into()))?,
-    );
-    let bdir = PathBuf::from(
-        rec.last_backup_dir
-            .as_deref()
-            .ok_or_else(|| FlockError::NotFound("no backup available for rollback".into()))?,
-    );
-    let restored = rollback_backup(&bdir, &local_root)?;
-    Ok(Json(json!({ "ok": true, "projection_id": id, "restored_files": restored })))
+    Ok(Json(rollback_origin_projection(&state, &id)?))
 }
 
 pub async fn admin_delete_projection_route(
