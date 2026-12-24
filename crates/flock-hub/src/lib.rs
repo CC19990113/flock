@@ -435,26 +435,6 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             post(federation::reject_pair_request_route),
         )
         .route(
-            "/api/v1/workspaces/projections",
-            get(workspace_sync::admin_list_projections_route),
-        )
-        .route(
-            "/api/v1/workspaces/storage",
-            get(workspace_sync::admin_storage_summary_route),
-        )
-        .route(
-            "/api/v1/workspaces/projections/preview",
-            post(workspace_sync::admin_preview_route),
-        )
-        .route(
-            "/api/v1/workspaces/projections/seed",
-            post(workspace_sync::admin_seed_route),
-        )
-        .route(
-            "/api/v1/workspaces/projections/{id}/diff",
-            get(workspace_sync::admin_diff_route),
-        )
-        .route(
             "/api/v1/workspaces/projections/{id}/apply",
             post(workspace_sync::admin_apply_route),
         )
@@ -533,6 +513,26 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         .route(
             "/api/v1/goals/tasks/{task_id}/report",
             post(routes::report_goal_task),
+        )
+        .route(
+            "/api/v1/workspaces/projections",
+            get(workspace_sync::admin_list_projections_route),
+        )
+        .route(
+            "/api/v1/workspaces/storage",
+            get(workspace_sync::admin_storage_summary_route),
+        )
+        .route(
+            "/api/v1/workspaces/projections/preview",
+            post(workspace_sync::admin_preview_route),
+        )
+        .route(
+            "/api/v1/workspaces/projections/seed",
+            post(workspace_sync::admin_seed_route),
+        )
+        .route(
+            "/api/v1/workspaces/projections/{id}/diff",
+            get(workspace_sync::admin_diff_route),
         )
         .route("/ws/adapter/{peer_id}", get(ws::ws_adapter_handler))
         .route("/ws/federation", get(federation::ws_federation_handler))

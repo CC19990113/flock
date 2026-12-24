@@ -297,6 +297,24 @@ impl FlockStore {
         Ok(())
     }
 
+    /// Extends `lease_until` for all projection locks currently held by `holder_task_id`.
+    /// Returns the number of lock rows renewed.
+    pub fn renew_projection_locks_by_holder(
+        &self,
+        holder_task_id: &str,
+        lease_ms: i64,
+    ) -> Result<usize> {
+        let lease_until = now_unix_ms().saturating_add(lease_ms.max(1_000));
+        let conn = self.lock_conn()?;
+        let updated = conn
+            .execute(
+                "UPDATE workspace_projection_locks SET lease_until = ?2 WHERE holder_task_id = ?1",
+                params![holder_task_id, lease_until],
+            )
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(updated)
+    }
+
     /// Atomically verifies `expected_head` against the current stored `head_revision` and writes `rec`.
     /// Rejects omitted `expected_head` when an existing row already has a committed `head_revision`.
     pub fn commit_worker_projection_cas(

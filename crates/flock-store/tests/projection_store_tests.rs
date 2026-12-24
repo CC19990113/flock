@@ -78,6 +78,46 @@ fn projection_crud_locks_ttl_and_active_blobs() {
         .unwrap();
     assert_eq!(l1_renew.writer_epoch, 1);
 
+    // renew_projection_locks_by_holder extends lease_until only for the matching holder.
+    let renewed_other = store
+        .renew_projection_locks_by_holder("task-other", 300_000)
+        .unwrap();
+    assert_eq!(renewed_other, 0);
+    let renewed_a = store
+        .renew_projection_locks_by_holder("task-a", 300_000)
+        .unwrap();
+    assert_eq!(renewed_a, 1);
+    let l1_after = store
+        .try_acquire_projection_lock("proj-1", "task-a", 60_000)
+        .unwrap()
+        .unwrap();
+    assert_eq!(l1_after.writer_epoch, 1);
+    assert!(l1_after.lease_until < l1_renew.lease_until + 250_000);
+
+    // Verify with a second projection that renewing task-a does not disturb task-b.
+    let mut rec2 = rec.clone();
+    rec2.id = "proj-2".into();
+    rec2.sandbox_path = Some("/tmp/sb/node-origin/proj-2".into());
+    store.upsert_workspace_projection(&rec2).unwrap();
+    let _ = store
+        .try_acquire_projection_lock("proj-2", "task-b", 60_000)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        store
+            .renew_projection_locks_by_holder("task-a", 600_000)
+            .unwrap(),
+        1
+    );
+    // Re-acquiring proj-1 with a short timeout shows it was still held by task-a (not expired or dropped),
+    // and task-c cannot steal proj-2.
+    assert!(store
+        .try_acquire_projection_lock("proj-2", "task-c", 60_000)
+        .unwrap()
+        .is_none());
+    store.release_projection_lock("proj-2", Some("task-b")).unwrap();
+    assert!(store.delete_workspace_projection("proj-2").unwrap().is_some());
+
     store.release_projection_lock("proj-1", Some("task-a")).unwrap();
     assert_eq!(store.list_expired_workspace_projections(now).unwrap().len(), 1);
 

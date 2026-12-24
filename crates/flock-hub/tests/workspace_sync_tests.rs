@@ -530,3 +530,422 @@ async fn workspace_projection_mixed_conflict_halts_batch_and_goal_verify_runs_on
         "remote-alpha\n"
     );
 }
+
+#[tokio::test]
+async fn needs_review_approve_applies_verifies_and_remote_verify_fail_pulls_diff() {
+    let tmp = TempDir::new().unwrap();
+    unsafe {
+        std::env::set_var("FLOCK_HOME", tmp.path().join("flock-home"));
+    }
+
+    let mut w_cfg = FederationConfig::default();
+    w_cfg.enabled = true;
+    w_cfg.listen_mode = FederationListenMode::LoopbackOnly;
+    w_cfg.workspace_projection_enabled = true;
+    let (worker, worker_url) = spawn_test_hub(&tmp, "worker-nr", w_cfg, Some("wadm".into())).await;
+    let w_node_id = worker.federation.config_snapshot().await.node_id;
+
+    let mut o_cfg = FederationConfig::default();
+    o_cfg.enabled = true;
+    o_cfg.listen_mode = FederationListenMode::LoopbackOnly;
+    o_cfg.projection_auto_apply = false;
+    let (origin, _origin_url) = spawn_test_hub(&tmp, "origin-nr", o_cfg, Some("oadm".into())).await;
+    let o_node_id = origin.federation.config_snapshot().await.node_id;
+
+    let ws_tok = worker
+        .federation
+        .create_inbound_token(CreateFederationTokenRequest {
+            label: "origin-ws-nr".into(),
+            remote_node_id: Some(o_node_id.clone()),
+            scopes: Some(vec![
+                flock_core::INFO.into(),
+                flock_core::WORKSPACE_SEED.into(),
+                flock_core::WORKSPACE_FETCH.into(),
+            ]),
+            preset: None,
+        })
+        .await
+        .unwrap();
+
+    origin
+        .store
+        .upsert_remote_hub(&RemoteHubRecord {
+            id: "hub-worker-nr".into(),
+            remote_node_id: Some(w_node_id),
+            display_name: "Worker NR".into(),
+            os: Some("macos".into()),
+            url: worker_url,
+            fallback_urls: Vec::new(),
+            auth_token: ws_tok.token,
+            peer_prefix: "wnr".into(),
+            mode: RemoteHubMode::Paired,
+            enabled: true,
+            auto_sync_peers: false,
+            exposed_remote_peers: None,
+            last_seen_at: None,
+            last_error: None,
+            created_at: 0,
+            updated_at: 0,
+        })
+        .unwrap();
+
+    let local_ws = tmp.path().join("nr-proj");
+    fs::create_dir_all(&local_ws).unwrap();
+    fs::write(local_ws.join("out.txt"), "base\n").unwrap();
+
+    let seed = seed_projection_to_remote(
+        &origin,
+        SeedProjectionRequest {
+            workspace_path: local_ws.to_str().unwrap().into(),
+            peer_hub_id: "hub-worker-nr".into(),
+            projection_id: Some("proj-nr".into()),
+            confirmed: true,
+            init_git_baseline: false,
+        },
+    )
+    .await
+    .unwrap();
+    let base_rev = seed["revision"].as_str().unwrap().to_string();
+
+    let sb = std::path::PathBuf::from(
+        worker
+            .store
+            .get_workspace_projection("proj-nr")
+            .unwrap()
+            .unwrap()
+            .sandbox_path
+            .unwrap(),
+    );
+    fs::write(sb.join("out.txt"), "updated-by-worker\n").unwrap();
+
+    let now = flock_core::now_unix_ms();
+    let room = flock_core::Room {
+        id: "room-nr-1".into(),
+        title: "NR Test".into(),
+        archived: false,
+        goal_id: Some("goal-nr-1".into()),
+        cloud_opt_in_peers: Vec::new(),
+        created_at: now,
+        updated_at: now,
+    };
+    let goal = flock_core::Goal {
+        id: "goal-nr-1".into(),
+        title: "NR Goal".into(),
+        description: "Verify remote fail pull & manual approve".into(),
+        acceptance: None,
+        workspace_path: local_ws.to_str().unwrap().into(),
+        canonical_workspace: local_ws.to_str().unwrap().into(),
+        origin_peer: "human".into(),
+        origin_session: None,
+        room_id: room.id.clone(),
+        status: flock_core::GoalStatus::Active,
+        callback_mode: flock_core::GoalCallbackMode::Notify,
+        lease_timeout_secs: 120,
+        parent_goal_id: None,
+        parent_task_id: None,
+        root_goal_id: None,
+        depth: 0,
+        created_at: now,
+        updated_at: now,
+    };
+    let task = flock_core::GoalTask {
+        id: "gtask-nr-1".into(),
+        goal_id: goal.id.clone(),
+        key: "impl".into(),
+        title: "Impl".into(),
+        instruction: "edit".into(),
+        assignee_peer: "wnr:codex".into(),
+        blocked_by: Vec::new(),
+        workspace_path: Some(local_ws.to_str().unwrap().into()),
+        projection: Some(flock_core::ProjectionRef {
+            projection_id: "proj-nr".into(),
+            base_revision: base_rev,
+        }),
+        lock_key: None,
+        blocked_by_lock_holder: None,
+        verify_cmd: Some("grep -q 'updated-by-worker' out.txt".into()),
+        status: flock_core::GoalTaskStatus::Running,
+        completion_source: None,
+        approved_by: Some("human".into()),
+        summary: None,
+        question: None,
+        pending_answer: None,
+        verify_output: None,
+        worker_session_id: None,
+        dispatch_message_id: None,
+        delivery_id: None,
+        attempt: 1,
+        retry_count: 0,
+        started_at: Some(now),
+        lease_expires_at: Some(now + 120_000),
+        created_at: now,
+        updated_at: now,
+    };
+    origin
+        .store
+        .create_goal_with_tasks(
+            &room,
+            &goal,
+            &[task],
+            &flock_core::GoalEvent {
+                id: "gevt-nr-init".into(),
+                goal_id: goal.id.clone(),
+                task_id: None,
+                kind: "created".into(),
+                detail: "init".into(),
+                created_at: now,
+            },
+        )
+        .unwrap();
+
+    // 1. Remote verify failure (NeedsReview) MUST pull candidate diff WITHOUT auto-applying.
+    flock_hub::goal::handle_remote_task_report(
+        &origin,
+        "gtask-nr-1",
+        flock_core::GoalTaskStatus::NeedsReview,
+        Some("remote verify failed".into()),
+        None,
+        Some("exit=1".into()),
+        None,
+    )
+    .await
+    .unwrap();
+    let t_after_fail = origin.store.get_goal_task("gtask-nr-1").unwrap().unwrap();
+    assert_eq!(t_after_fail.status, flock_core::GoalTaskStatus::NeedsReview);
+    let proj_after_fail = origin.store.get_workspace_projection("proj-nr").unwrap().unwrap();
+    assert!(proj_after_fail.candidate_manifest_json.is_some());
+    assert_eq!(fs::read_to_string(local_ws.join("out.txt")).unwrap(), "base\n");
+
+    // 2. While local file conflicts, manual approve MUST reject without overwriting.
+    fs::write(local_ws.join("out.txt"), "local-conflict\n").unwrap();
+    let err_conflict = flock_hub::goal::handle_goal_control(
+        &origin,
+        &flock_hub::goal::CallerIdentity::Human,
+        "goal-nr-1",
+        flock_core::GoalControlRequest {
+            action: "approve".into(),
+            task_id: Some("gtask-nr-1".into()),
+            text: None,
+            from_peer: None,
+        },
+    )
+    .await;
+    assert!(err_conflict.is_err());
+    assert_eq!(
+        fs::read_to_string(local_ws.join("out.txt")).unwrap(),
+        "local-conflict\n"
+    );
+
+    // 3. Resolve conflict -> manual approve auto-applies AND executes local verify_cmd on updated code!
+    fs::write(local_ws.join("out.txt"), "base\n").unwrap();
+    let approved = flock_hub::goal::handle_goal_control(
+        &origin,
+        &flock_hub::goal::CallerIdentity::Human,
+        "goal-nr-1",
+        flock_core::GoalControlRequest {
+            action: "approve".into(),
+            task_id: Some("gtask-nr-1".into()),
+            text: None,
+            from_peer: None,
+        },
+    )
+    .await
+    .unwrap();
+    let done_task = approved.tasks.iter().find(|t| t.id == "gtask-nr-1").unwrap();
+    assert_eq!(done_task.status, flock_core::GoalTaskStatus::Done);
+    assert_eq!(
+        done_task.completion_source.as_deref(),
+        Some("verified_local_projection")
+    );
+    assert_eq!(
+        fs::read_to_string(local_ws.join("out.txt")).unwrap(),
+        "updated-by-worker\n"
+    );
+}
+
+#[tokio::test]
+async fn token_revocation_purges_chunks_candidate_cache_works_and_http_peer_routes_split() {
+    let tmp = TempDir::new().unwrap();
+    unsafe {
+        std::env::set_var("FLOCK_HOME", tmp.path().join("flock-home"));
+    }
+
+    let mut cfg = FederationConfig::default();
+    cfg.enabled = true;
+    cfg.listen_mode = FederationListenMode::LoopbackOnly;
+    cfg.workspace_projection_enabled = true;
+    let (worker, worker_url) = spawn_test_hub(&tmp, "worker-rev", cfg, Some("wadm".into())).await;
+
+    // 1. Verify peer token vs admin token route split on /api/v1/workspaces/*.
+    let client = reqwest::Client::new();
+    let peer_list = client
+        .get(format!("{worker_url}/api/v1/workspaces/projections"))
+        .bearer_auth("peer-worker-rev")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(peer_list.status(), reqwest::StatusCode::OK);
+
+    let ws_dir = tmp.path().join("preview-src");
+    fs::create_dir_all(&ws_dir).unwrap();
+    let big_content = vec![b'x'; 2 * 1024 * 1024]; // compressible -> still exercises chunk RPC path
+    let mut pseudo_random = vec![0u8; 700 * 1024];
+    let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+    for b in &mut pseudo_random {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *b = (seed >> 33) as u8;
+    }
+    fs::write(ws_dir.join("bin.dat"), &pseudo_random).unwrap();
+    fs::write(ws_dir.join("pad.txt"), &big_content).unwrap();
+
+    let peer_preview = client
+        .post(format!("{worker_url}/api/v1/workspaces/projections/preview"))
+        .bearer_auth("peer-worker-rev")
+        .json(&json!({ "workspace_path": ws_dir.to_str().unwrap() }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(peer_preview.status(), reqwest::StatusCode::OK);
+
+    let peer_apply = client
+        .post(format!("{worker_url}/api/v1/workspaces/projections/proj-missing/apply"))
+        .bearer_auth("peer-worker-rev")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(peer_apply.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let peer_del = client
+        .delete(format!("{worker_url}/api/v1/workspaces/projections/proj-missing"))
+        .bearer_auth("peer-worker-rev")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(peer_del.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let admin_del = client
+        .delete(format!("{worker_url}/api/v1/workspaces/projections/proj-missing"))
+        .bearer_auth("wadm")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin_del.status(), reqwest::StatusCode::OK);
+    let del_body: Value = admin_del.json().await.unwrap();
+    assert_eq!(
+        del_body["deleted_sandboxes"].as_array().map(|a| a.len()),
+        Some(0)
+    );
+
+    // 2. Multi-chunk candidate download works via CandidateZstdCache.
+    let tok = worker
+        .federation
+        .create_inbound_token(CreateFederationTokenRequest {
+            label: "chunk-tok".into(),
+            remote_node_id: Some("origin-rev".into()),
+            scopes: Some(vec![
+                flock_core::WORKSPACE_SEED.into(),
+                flock_core::WORKSPACE_FETCH.into(),
+            ]),
+            preset: None,
+        })
+        .await
+        .unwrap();
+    let scopes = vec![
+        flock_core::WORKSPACE_SEED.into(),
+        flock_core::WORKSPACE_FETCH.into(),
+    ];
+    let caller = FederationCallerContext {
+        token_id: Some(&tok.summary.id),
+        verified_node_id: Some("origin-rev"),
+        scopes: Some(&scopes),
+    };
+    let scan = flock_sync::scan_workspace(&ws_dir, "proj-chunk", None, &flock_sync::ScanLimits::default())
+        .unwrap();
+    let bs = flock_sync::BlobStore::new(flock_core::projection_blobs_dir());
+    bs.ensure_root().unwrap();
+    let (bin_hash, _) = bs.ingest_file(&ws_dir.join("bin.dat")).unwrap();
+
+    // Stage manifest and serve multi-chunk candidate download via RPC.
+    let _ = handle_federation_rpc(
+        &worker,
+        true,
+        caller,
+        "workspace_seed_manifest",
+        json!({
+            "projection_id": "proj-chunk",
+            "manifest": scan.manifest,
+        }),
+    )
+    .await
+    .unwrap();
+
+    let c1 = handle_federation_rpc(
+        &worker,
+        true,
+        caller,
+        "workspace_candidate_blob_chunk",
+        json!({
+            "projection_id": "proj-chunk",
+            "blake3": bin_hash,
+            "offset": 0,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(c1["done"], Value::Bool(false));
+    let next = c1["next_offset"].as_u64().unwrap();
+    assert!(next > 0);
+
+    let c2 = handle_federation_rpc(
+        &worker,
+        true,
+        caller,
+        "workspace_candidate_blob_chunk",
+        json!({
+            "projection_id": "proj-chunk",
+            "blake3": bin_hash,
+            "offset": next,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(c2["done"], Value::Bool(true));
+
+    // 3. Stage partial upload chunk, revoke token -> subsequent chunk MUST be rejected as revoked!
+    let _ = handle_federation_rpc(
+        &worker,
+        true,
+        caller,
+        "workspace_seed_blob_chunk",
+        json!({
+            "projection_id": "proj-chunk",
+            "blake3": bin_hash,
+            "index": 0,
+            "total": 2,
+            "data_b64": "AAAA",
+        }),
+    )
+    .await
+    .unwrap();
+
+    assert!(worker.federation.revoke_inbound_token(&tok.summary.id).await.unwrap());
+    let after_revoke = handle_federation_rpc(
+        &worker,
+        true,
+        caller,
+        "workspace_seed_blob_chunk",
+        json!({
+            "projection_id": "proj-chunk",
+            "blake3": bin_hash,
+            "index": 1,
+            "total": 2,
+            "data_b64": "BBBB",
+        }),
+    )
+    .await;
+    assert!(after_revoke.is_err());
+
+    let err_unknown = flock_hub::federation::rpc_method_required_scope("no_such_rpc");
+    assert_eq!(err_unknown, flock_hub::federation::RpcMethodScope::Unknown);
+}

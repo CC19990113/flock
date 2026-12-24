@@ -1163,18 +1163,34 @@ impl FederationManager {
         }
     }
 
+    pub fn is_inbound_token_active_sync(&self, token_id: &str) -> Option<bool> {
+        self.config
+            .try_read()
+            .ok()
+            .map(|cfg| cfg.inbound_tokens.iter().any(|t| t.id == token_id))
+    }
+
     pub async fn revoke_inbound_token(&self, token_id: &str) -> Result<bool> {
-        let removed = {
+        let (removed, removed_node_id) = {
             let mut cfg = self.config.write().await;
+            let node_id = cfg
+                .inbound_tokens
+                .iter()
+                .find(|t| t.id == token_id)
+                .and_then(|t| t.remote_node_id.clone());
             let before = cfg.inbound_tokens.len();
             cfg.inbound_tokens.retain(|t| t.id != token_id);
             let removed = cfg.inbound_tokens.len() < before;
             if removed {
                 save_federation_config(&self.config_path, &cfg)?;
             }
-            removed
+            (removed, node_id)
         };
         if removed {
+            crate::workspace_sync::purge_buffers_for_revoked_caller(
+                Some(token_id),
+                removed_node_id.as_deref(),
+            );
             let mut dropped_nodes = Vec::new();
             {
                 let mut inbound = self.inbound_conns.write().await;
@@ -4831,25 +4847,33 @@ pub struct FederationCallerContext<'a> {
     pub scopes: Option<&'a [String]>,
 }
 
-/// Scope required for a federation JSON-RPC method (`None` only for scope-free `ping`).
-pub fn rpc_method_required_scope(method: &str) -> Option<&'static str> {
+/// Explicit scope classification for a federation JSON-RPC method.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RpcMethodScope {
+    Public,
+    Required(&'static str),
+    Unknown,
+}
+
+/// Scope required for a federation JSON-RPC method (`Public` only for scope-free `ping`).
+pub fn rpc_method_required_scope(method: &str) -> RpcMethodScope {
     match method {
-        "ping" => None,
-        "info" => Some(INFO),
-        "get_peers" => Some(PEERS),
-        "list_sessions" => Some(SESSIONS),
-        "sessiongraph_query" => Some(SESSIONGRAPH),
-        "get_work_record" => Some(WORK_RECORD),
-        "dispatch_message" => Some(DISPATCH),
-        "push_event" => Some(PUSH),
-        "goal_dispatch" | "goal_answer" | "goal_cancel" => Some(GOALS),
+        "ping" => RpcMethodScope::Public,
+        "info" => RpcMethodScope::Required(INFO),
+        "get_peers" => RpcMethodScope::Required(PEERS),
+        "list_sessions" => RpcMethodScope::Required(SESSIONS),
+        "sessiongraph_query" => RpcMethodScope::Required(SESSIONGRAPH),
+        "get_work_record" => RpcMethodScope::Required(WORK_RECORD),
+        "dispatch_message" => RpcMethodScope::Required(DISPATCH),
+        "push_event" => RpcMethodScope::Required(PUSH),
+        "goal_dispatch" | "goal_answer" | "goal_cancel" => RpcMethodScope::Required(GOALS),
         "workspace_seed_manifest" | "workspace_seed_blob_chunk" | "workspace_seed_commit" => {
-            Some(flock_core::WORKSPACE_SEED)
+            RpcMethodScope::Required(flock_core::WORKSPACE_SEED)
         }
         "workspace_candidate_manifest" | "workspace_candidate_blob_chunk" | "workspace_ack" => {
-            Some(flock_core::WORKSPACE_FETCH)
+            RpcMethodScope::Required(flock_core::WORKSPACE_FETCH)
         }
-        _ => None,
+        _ => RpcMethodScope::Unknown,
     }
 }
 
@@ -4958,13 +4982,14 @@ pub async fn handle_federation_rpc(
             "federation inbound execution is disabled on this node".to_string(),
         ));
     }
-    if method != "ping" {
-        let Some(required) = rpc_method_required_scope(method) else {
+    match rpc_method_required_scope(method) {
+        RpcMethodScope::Public => {}
+        RpcMethodScope::Required(required) => check_caller_scope(caller.scopes, required)?,
+        RpcMethodScope::Unknown => {
             return Err(FlockError::InvalidRequest(format!(
                 "unknown or unauthorized federation RPC method '{method}'"
             )));
-        };
-        check_caller_scope(caller.scopes, required)?;
+        }
     }
     match method {
         "ping" => {
@@ -5636,6 +5661,13 @@ async fn handle_inbound_goal_answer(
             )));
         }
     }
+    let answer_lease_secs = state
+        .federation
+        .get_inbound_lease_timeout(&req.task_id)
+        .unwrap_or(flock_core::DEFAULT_GOAL_LEASE_SECS);
+    let _ = state
+        .store
+        .renew_projection_locks_by_holder(&req.task_id, (answer_lease_secs as i64) * 1000);
     if !inbound_task.awaiting_input || !state.federation.try_claim_inbound_answer(&req.task_id) {
         return Err(FlockError::InvalidRequest(
             "task is not awaiting input".to_string(),
@@ -6274,6 +6306,10 @@ pub async fn forward_inbound_goal_report(
                     "missing workspace_path for remote verify_cmd".to_string(),
                 )
             })?;
+        let _ = state.store.renew_projection_locks_by_holder(
+            &inbound.task_id,
+            ((goal::DEFAULT_VERIFY_TIMEOUT_SECS + 60) as i64) * 1000,
+        );
         let _ = state
             .federation
             .push_event_to_node(
@@ -6385,6 +6421,10 @@ async fn finalize_inbound_goal_turn(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
+            let _ = state.store.renew_projection_locks_by_holder(
+                &inbound.task_id,
+                ((goal::DEFAULT_VERIFY_TIMEOUT_SECS + 60) as i64) * 1000,
+            );
             let _ = state
                 .federation
                 .push_event_to_node(

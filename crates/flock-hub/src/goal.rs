@@ -1873,6 +1873,10 @@ pub async fn handle_goal_control(
                     },
                 )
                 .await?;
+            let secs = extend_secs.unwrap_or(DEFAULT_GOAL_LEASE_SECS).clamp(60, 7200);
+            let _ = state
+                .store
+                .renew_projection_locks_by_holder(tid, (secs as i64) * 1000);
             let now = now_unix_ms();
             return Ok(GoalDetail {
                 goal: Goal {
@@ -1988,6 +1992,107 @@ pub async fn handle_goal_control(
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
+            if let Some(tid) = task_id_opt
+                && let Some(task) = existing.tasks.iter().find(|t| t.id == tid)
+                && task.status == GoalTaskStatus::NeedsReview
+                && let Some(ref proj_ref) = task.projection
+            {
+                let force_override = req
+                    .text
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| {
+                        s.eq_ignore_ascii_case("force")
+                            || s.to_ascii_lowercase().starts_with("force ")
+                    });
+                if !force_override {
+                    if let Some(proj) = state
+                        .store
+                        .get_workspace_projection(&proj_ref.projection_id)?
+                        && proj.role == flock_core::ProjectionRole::Origin
+                        && proj.candidate_manifest_json.is_some()
+                        && proj.status != flock_core::ProjectionStatus::Applied
+                        && proj.head_revision != proj.candidate_revision
+                    {
+                        let apply_out =
+                            crate::workspace_sync::apply_origin_candidate_and_promote(
+                                state,
+                                &proj_ref.projection_id,
+                            )
+                            .await?;
+                        if !apply_out.applied || !apply_out.conflicts.is_empty() {
+                            return Err(FlockError::InvalidRequest(format!(
+                                "projection '{}' still has {} unresolved conflict(s); resolve conflicts locally or pass 'force' note to override",
+                                proj_ref.projection_id,
+                                apply_out.conflicts.len()
+                            )));
+                        }
+                    }
+                    if let Some(ref cmd) = task.verify_cmd
+                        && !cmd.trim().is_empty()
+                    {
+                        let ws_for_verify = state
+                            .store
+                            .get_workspace_projection(&proj_ref.projection_id)?
+                            .and_then(|r| r.origin_workspace)
+                            .or_else(|| task.workspace_path.clone())
+                            .unwrap_or_else(|| existing.goal.workspace_path.clone());
+                        let outcome = run_verify_cmd_with_lease_renewal(
+                            state,
+                            &task.id,
+                            &ws_for_verify,
+                            cmd,
+                            existing.goal.lease_timeout_secs,
+                        )
+                        .await;
+                        let truncated =
+                            Some(truncate_utf8_tail(&outcome.output_tail, MAX_VERIFY_OUTPUT_BYTES));
+                        if outcome.passed {
+                            if let Some((detail, updated_task, _)) =
+                                state.store.transition_task_and_release_lock(
+                                    &task.id,
+                                    &[GoalTaskStatus::NeedsReview],
+                                    GoalTaskStatus::Done,
+                                    task.summary.clone(),
+                                    None,
+                                    truncated,
+                                    true,
+                                    "verified_local_projection",
+                                    "Projection applied and local verify_cmd passed on manual approve",
+                                    now,
+                                )?
+                            {
+                                after_task_done(state, &detail, &updated_task).await;
+                                return Ok(detail);
+                            }
+                        } else {
+                            if let Some((detail, _, _)) =
+                                state.store.transition_task_and_release_lock(
+                                    &task.id,
+                                    &[GoalTaskStatus::NeedsReview],
+                                    GoalTaskStatus::NeedsReview,
+                                    task.summary.clone(),
+                                    Some(format!(
+                                        "Local verify_cmd failed during approve for projection '{}'.",
+                                        proj_ref.projection_id
+                                    )),
+                                    truncated,
+                                    false,
+                                    "verify_failed_on_approve",
+                                    "Projection approve re-verify failed",
+                                    now,
+                                )?
+                            {
+                                state.broadcast_ui(WsUiEvent::GoalUpdated(detail));
+                            }
+                            return Err(FlockError::InvalidRequest(format!(
+                                "local verify_cmd failed during approve for projection '{}' (pass 'force' note to override)",
+                                proj_ref.projection_id
+                            )));
+                        }
+                    }
+                }
+            }
             let detail = state.store.approve_goal_or_task_with_note(
                 goal_id,
                 task_id_opt,
@@ -2977,6 +3082,28 @@ pub async fn handle_remote_task_report(
             }
         }
         GoalTaskStatus::NeedsReview => {
+            let mut pulled_note = "";
+            if let Some(ref proj_ref) = task.projection {
+                match crate::workspace_sync::pull_candidate_for_projection(
+                    state,
+                    &proj_ref.projection_id,
+                )
+                .await
+                {
+                    Ok(_) => {
+                        pulled_note =
+                            "\n(Candidate diff pulled for preview via flock workspace diff.)";
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            projection_id = %proj_ref.projection_id,
+                            task_id = %task.id,
+                            error = %err,
+                            "best-effort candidate pull failed on remote needs_review report"
+                        );
+                    }
+                }
+            }
             if let Some((detail, updated_task, _)) = state.store.transition_task_and_release_lock(
                 &task.id,
                 allowed_from,
@@ -2995,7 +3122,7 @@ pub async fn handle_remote_task_report(
                     Some(&updated_task),
                     "needs_review",
                     &format!(
-                        "Task [{}] \"{}\" awaiting review{}",
+                        "Task [{}] \"{}\" awaiting review{}{pulled_note}",
                         updated_task.key,
                         updated_task.title,
                         verify_opt
@@ -3008,6 +3135,30 @@ pub async fn handle_remote_task_report(
             }
         }
         GoalTaskStatus::Failed => {
+            let mut pulled_note = "";
+            if verify_opt.is_some()
+                && let Some(ref proj_ref) = task.projection
+            {
+                match crate::workspace_sync::pull_candidate_for_projection(
+                    state,
+                    &proj_ref.projection_id,
+                )
+                .await
+                {
+                    Ok(_) => {
+                        pulled_note =
+                            "\n(Candidate diff pulled for preview via flock workspace diff.)";
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            projection_id = %proj_ref.projection_id,
+                            task_id = %task.id,
+                            error = %err,
+                            "best-effort candidate pull failed on remote failed verify report"
+                        );
+                    }
+                }
+            }
             let err_summary = summary_opt.unwrap_or_else(|| "Remote worker reported failed".to_string());
             if let Some((detail, updated_task, _)) = state.store.transition_task_and_release_lock(
                 &task.id,
@@ -3026,7 +3177,10 @@ pub async fn handle_remote_task_report(
                     &detail,
                     Some(&updated_task),
                     "failed",
-                    &format!("Task [{}] \"{}\" failed: {err_summary}", updated_task.key, updated_task.title),
+                    &format!(
+                        "Task [{}] \"{}\" failed: {err_summary}{pulled_note}",
+                        updated_task.key, updated_task.title
+                    ),
                 )
                 .await;
             }
