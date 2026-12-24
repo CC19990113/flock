@@ -297,6 +297,150 @@ impl FlockStore {
         Ok(())
     }
 
+    /// Atomically verifies `expected_head` against the current stored `head_revision` and writes `rec`.
+    /// Rejects omitted `expected_head` when an existing row already has a committed `head_revision`.
+    pub fn commit_worker_projection_cas(
+        &self,
+        rec: &WorkspaceProjectionRecord,
+        expected_head: Option<&str>,
+    ) -> Result<()> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let current_head: Option<Option<String>> = tx
+            .query_row(
+                "SELECT head_revision FROM workspace_projections WHERE id = ?1",
+                params![rec.id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        match current_head {
+            Some(existing) => {
+                if existing.as_deref() != expected_head {
+                    return Err(FlockError::InvalidRequest(format!(
+                        "atomic CAS conflict on projection '{}': expected head {:?}, actual {:?}",
+                        rec.id, expected_head, existing
+                    )));
+                }
+            }
+            None => {
+                if expected_head.is_some() {
+                    return Err(FlockError::InvalidRequest(format!(
+                        "atomic CAS conflict on projection '{}': projection does not exist for expected head {:?}",
+                        rec.id, expected_head
+                    )));
+                }
+            }
+        }
+        tx.execute(
+            "INSERT INTO workspace_projections (
+                id, role, peer_hub_id, origin_node_id, origin_workspace, sandbox_path,
+                status, base_revision, head_revision, candidate_revision,
+                base_manifest_json, candidate_manifest_json, file_count, size_bytes,
+                conflict_summary_json, last_backup_dir, last_error, confirmed,
+                created_at, updated_at, expires_at, origin_acked_at
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6,
+                ?7, ?8, ?9, ?10,
+                ?11, ?12, ?13, ?14,
+                ?15, ?16, ?17, ?18,
+                ?19, ?20, ?21, ?22
+             )
+             ON CONFLICT(id) DO UPDATE SET
+                role = excluded.role,
+                origin_node_id = excluded.origin_node_id,
+                sandbox_path = excluded.sandbox_path,
+                status = excluded.status,
+                base_revision = excluded.base_revision,
+                head_revision = excluded.head_revision,
+                candidate_revision = excluded.candidate_revision,
+                base_manifest_json = excluded.base_manifest_json,
+                candidate_manifest_json = excluded.candidate_manifest_json,
+                file_count = excluded.file_count,
+                size_bytes = excluded.size_bytes,
+                last_error = excluded.last_error,
+                confirmed = excluded.confirmed,
+                updated_at = excluded.updated_at,
+                expires_at = excluded.expires_at",
+            params![
+                rec.id,
+                rec.role.as_str(),
+                rec.peer_hub_id,
+                rec.origin_node_id,
+                rec.origin_workspace,
+                rec.sandbox_path,
+                rec.status.as_str(),
+                rec.base_revision,
+                rec.head_revision,
+                rec.candidate_revision,
+                rec.base_manifest_json,
+                rec.candidate_manifest_json,
+                rec.file_count as i64,
+                rec.size_bytes as i64,
+                rec.conflict_summary_json,
+                rec.last_backup_dir,
+                rec.last_error,
+                if rec.confirmed { 1i64 } else { 0i64 },
+                rec.created_at,
+                rec.updated_at,
+                rec.expires_at,
+                rec.origin_acked_at,
+            ],
+        )
+        .map_err(|e| FlockError::Storage(e.to_string()))?;
+        tx.commit().map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Atomically promotes a worker projection's staged candidate revision to `base`/`head`
+    /// once origin has applied it, preventing round-2 CAS divergence.
+    pub fn promote_worker_projection_candidate_cas(
+        &self,
+        projection_id: &str,
+        promote_revision: &str,
+        now_ms: i64,
+        expires_at: i64,
+    ) -> Result<bool> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let row: Option<(Option<String>, Option<String>)> = tx
+            .query_row(
+                "SELECT candidate_revision, candidate_manifest_json
+                 FROM workspace_projections WHERE id = ?1 AND role = 'worker'",
+                params![projection_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let Some((Some(cand_rev), Some(cand_json))) = row else {
+            return Ok(false);
+        };
+        if cand_rev != promote_revision {
+            return Ok(false);
+        }
+        tx.execute(
+            "UPDATE workspace_projections
+             SET base_revision = ?2,
+                 head_revision = ?2,
+                 base_manifest_json = ?3,
+                 candidate_revision = NULL,
+                 candidate_manifest_json = NULL,
+                 status = 'ready',
+                 origin_acked_at = ?4,
+                 expires_at = ?5,
+                 updated_at = ?4
+             WHERE id = ?1 AND role = 'worker'",
+            params![projection_id, cand_rev, cand_json, now_ms, expires_at],
+        )
+        .map_err(|e| FlockError::Storage(e.to_string()))?;
+        tx.commit().map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(true)
+    }
+
     /// Collects every BLAKE3 blob hash referenced by active `base_manifest_json` or
     /// `candidate_manifest_json` across all stored projections.
     pub fn list_active_projection_blob_hashes(&self) -> Result<BTreeSet<String>> {

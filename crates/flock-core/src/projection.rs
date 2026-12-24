@@ -253,6 +253,80 @@ pub struct WorkspaceProjectionRecord {
     pub origin_acked_at: Option<i64>,
 }
 
+/// Lightweight summary view of [`WorkspaceProjectionRecord`] omitting raw manifest JSON blobs
+/// (safe for MCP `status` and list APIs without blowing up LLM context).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceProjectionSummary {
+    pub id: String,
+    pub role: ProjectionRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_hub_id: Option<String>,
+    pub origin_node_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_workspace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_path: Option<String>,
+    pub status: ProjectionStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_revision: Option<String>,
+    pub has_base_manifest: bool,
+    pub has_candidate_manifest: bool,
+    #[serde(default)]
+    pub file_count: u64,
+    #[serde(default)]
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub has_conflicts: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_backup_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub confirmed: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_acked_at: Option<i64>,
+}
+
+impl From<&WorkspaceProjectionRecord> for WorkspaceProjectionSummary {
+    fn from(r: &WorkspaceProjectionRecord) -> Self {
+        Self {
+            id: r.id.clone(),
+            role: r.role,
+            peer_hub_id: r.peer_hub_id.clone(),
+            origin_node_id: r.origin_node_id.clone(),
+            origin_workspace: r.origin_workspace.clone(),
+            sandbox_path: r.sandbox_path.clone(),
+            status: r.status,
+            base_revision: r.base_revision.clone(),
+            head_revision: r.head_revision.clone(),
+            candidate_revision: r.candidate_revision.clone(),
+            has_base_manifest: r.base_manifest_json.is_some(),
+            has_candidate_manifest: r.candidate_manifest_json.is_some(),
+            file_count: r.file_count,
+            size_bytes: r.size_bytes,
+            has_conflicts: r
+                .conflict_summary_json
+                .as_deref()
+                .is_some_and(|s| s != "[]" && !s.trim().is_empty()),
+            last_backup_dir: r.last_backup_dir.clone(),
+            last_error: r.last_error.clone(),
+            confirmed: r.confirmed,
+            created_at: r.created_at,
+            updated_at: r.updated_at,
+            expires_at: r.expires_at,
+            origin_acked_at: r.origin_acked_at,
+        }
+    }
+}
+
 /// Summary view of a single projection's on-disk location and usage for Desktop UI / CLI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectionStorageItem {
@@ -337,6 +411,13 @@ pub struct CandidateManifestResponse {
 pub struct ProjectionAckRequest {
     #[serde(default)]
     pub revision: Option<String>,
+    /// When set, worker atomically promotes its matching candidate manifest to base/head
+    /// so subsequent incremental seeds & Goal tasks share the same revision chain.
+    #[serde(default)]
+    pub promote_revision: Option<String>,
+    /// Only releases the single-writer lock when `holder_task_id` matches the active holder.
+    #[serde(default)]
+    pub holder_task_id: Option<String>,
     #[serde(default)]
     pub release_lock: bool,
 }
