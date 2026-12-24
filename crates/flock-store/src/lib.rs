@@ -1,8 +1,10 @@
 pub mod command_log;
 mod federation;
 mod goals;
+mod projection;
 
 pub use command_log::*;
+pub use projection::ProjectionLockLease;
 
 use flock_core::{
     default_peers, normalize_peer_alias, now_unix_ms, now_unix_secs, validate_peer_aliases,
@@ -386,6 +388,42 @@ impl FlockStore {
 
             CREATE INDEX IF NOT EXISTS idx_fed_inbound_room
                 ON federation_inbound_tasks (local_room_id);
+
+            CREATE TABLE IF NOT EXISTS workspace_projections (
+                id TEXT PRIMARY KEY,
+                role TEXT NOT NULL,
+                peer_hub_id TEXT,
+                origin_node_id TEXT NOT NULL,
+                origin_workspace TEXT,
+                sandbox_path TEXT,
+                status TEXT NOT NULL,
+                base_revision TEXT,
+                head_revision TEXT,
+                candidate_revision TEXT,
+                base_manifest_json TEXT,
+                candidate_manifest_json TEXT,
+                file_count INTEGER NOT NULL DEFAULT 0,
+                size_bytes INTEGER NOT NULL DEFAULT 0,
+                conflict_summary_json TEXT,
+                last_backup_dir TEXT,
+                last_error TEXT,
+                confirmed INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                expires_at INTEGER,
+                origin_acked_at INTEGER
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_workspace_projections_role_expires
+                ON workspace_projections (role, expires_at);
+
+            CREATE TABLE IF NOT EXISTS workspace_projection_locks (
+                projection_id TEXT PRIMARY KEY,
+                holder_task_id TEXT NOT NULL,
+                writer_epoch INTEGER NOT NULL DEFAULT 1,
+                locked_at INTEGER NOT NULL,
+                lease_until INTEGER NOT NULL
+            );
             "#,
         )
         .map_err(|e| FlockError::Storage(e.to_string()))?;
@@ -417,6 +455,7 @@ impl FlockStore {
         Self::ensure_column_exists(&conn, "goal_tasks", "completion_source", "TEXT")?;
         Self::ensure_column_exists(&conn, "goal_tasks", "approved_by", "TEXT")?;
         Self::ensure_column_exists(&conn, "goal_tasks", "workspace_path", "TEXT")?;
+        Self::ensure_column_exists(&conn, "goal_tasks", "projection_json", "TEXT")?;
         Self::ensure_column_exists(&conn, "federation_inbound_tasks", "workspace_path", "TEXT")?;
         Self::ensure_column_exists(&conn, "federation_inbound_tasks", "verify_cmd", "TEXT")?;
         Self::ensure_column_exists(&conn, "federation_room_links", "origin_token_id", "TEXT")?;

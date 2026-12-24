@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 const GOAL_COLUMNS: &str = "id, title, description, acceptance, workspace_path, canonical_workspace, origin_peer, origin_session, room_id, status, callback_mode, lease_timeout_secs, created_at, updated_at, parent_goal_id, parent_task_id, root_goal_id, depth";
-const GOAL_TASK_COLUMNS: &str = "id, goal_id, key, title, instruction, assignee_peer, blocked_by_json, lock_key, verify_cmd, status, summary, question, pending_answer, verify_output, worker_session_id, dispatch_message_id, delivery_id, attempt, retry_count, started_at, lease_expires_at, created_at, updated_at, completion_source, approved_by, workspace_path";
+const GOAL_TASK_COLUMNS: &str = "id, goal_id, key, title, instruction, assignee_peer, blocked_by_json, lock_key, verify_cmd, status, summary, question, pending_answer, verify_output, worker_session_id, dispatch_message_id, delivery_id, attempt, retry_count, started_at, lease_expires_at, created_at, updated_at, completion_source, approved_by, workspace_path, projection_json";
 const GOAL_EVENT_COLUMNS: &str = "id, goal_id, task_id, kind, detail, created_at";
 
 fn row_to_goal(row: &rusqlite::Row<'_>) -> rusqlite::Result<Goal> {
@@ -44,6 +44,10 @@ fn row_to_goal_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<GoalTask> {
     let blocked_by: Vec<String> = serde_json::from_str(&blocked_raw).unwrap_or_default();
     let attempt_i64: i64 = row.get(17)?;
     let retry_i64: i64 = row.get(18)?;
+    let projection_raw: Option<String> = row.get(26)?;
+    let projection = projection_raw
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<flock_core::ProjectionRef>(s).ok());
     Ok(GoalTask {
         id: row.get(0)?,
         goal_id: row.get(1)?,
@@ -53,6 +57,7 @@ fn row_to_goal_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<GoalTask> {
         assignee_peer: row.get(5)?,
         blocked_by,
         workspace_path: row.get(25)?,
+        projection,
         lock_key: row.get(7)?,
         blocked_by_lock_holder: None,
         verify_cmd: row.get(8)?,
@@ -370,6 +375,11 @@ impl FlockStore {
 
         for t in tasks {
             let blocked_json = serde_json::to_string(&t.blocked_by)?;
+            let projection_json = t
+                .projection
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?;
             tx.execute(
                 "INSERT INTO goal_tasks (
                     id, goal_id, key, title, instruction, assignee_peer,
@@ -377,11 +387,11 @@ impl FlockStore {
                     summary, question, pending_answer, verify_output,
                     worker_session_id, dispatch_message_id, delivery_id,
                     attempt, retry_count, started_at, lease_expires_at,
-                    created_at, updated_at, completion_source, approved_by, workspace_path
+                    created_at, updated_at, completion_source, approved_by, workspace_path, projection_json
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
                     ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20,
-                    ?21, ?22, ?23, ?24, ?25, ?26
+                    ?21, ?22, ?23, ?24, ?25, ?26, ?27
                  )",
                 params![
                     t.id,
@@ -410,6 +420,7 @@ impl FlockStore {
                     t.completion_source,
                     t.approved_by,
                     t.workspace_path,
+                    projection_json,
                 ],
             )
             .map_err(|e| FlockError::Storage(e.to_string()))?;
@@ -929,8 +940,8 @@ impl FlockStore {
         if new_status == GoalTaskStatus::Done {
             task.completion_source = Some(if event_detail.contains("turn end fallback") {
                 "auto_fallback".to_string()
-            } else if event_kind == "verified" {
-                "verified".to_string()
+            } else if event_kind == "verified" || event_kind == "verified_local_projection" {
+                event_kind.to_string()
             } else {
                 "reported".to_string()
             });
@@ -1697,6 +1708,7 @@ mod tests {
                 assignee_peer: peer.to_string(),
                 blocked_by: deps.into_iter().map(str::to_string).collect(),
                 workspace_path: None,
+                projection: None,
                 lock_key: lock_key.map(str::to_string),
                 blocked_by_lock_holder: None,
                 verify_cmd: None,
