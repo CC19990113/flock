@@ -12,6 +12,7 @@
  * - `flock_mcp_schema`
  * - `flock_mcp_call`
  * - `flock_goal`
+ * - `flock_workspace`
  *
  * @module dsh-plugin-flock/tools
  */
@@ -775,7 +776,7 @@ export function createFlockToolDefinitions(options = {}) {
                 parent_task_id: { type: 'string', description: 'Optional parent task ID when creating a nested child goal (auto-resolves parent_goal_id and guards against lock deadlocks).' },
                 tasks: {
                     type: 'array',
-                    description: 'Inline DAG tasks array (for create). Each item accepts key, title, instruction, assignee_peer, and optional blocked_by, lock_key, verify_cmd, and per-task workspace_path (recommended for cross-machine remote peers).',
+                    description: 'Inline DAG tasks array (for create). Each item accepts key, title, instruction, assignee_peer, and optional blocked_by, lock_key, verify_cmd, per-task workspace_path, and projection ({ projection_id, base_revision }).',
                     items: { type: 'object', additionalProperties: true },
                 },
                 goal_id: { type: 'string', description: 'Goal ID (for get or control).' },
@@ -925,6 +926,165 @@ export function createFlockToolDefinitions(options = {}) {
             throw new Error(`unsupported flock_goal operation '${op}'`);
         },
     };
+    const workspaceTool = {
+        name: 'flock_workspace',
+        description: 'Manage cross-machine workspace projections (isolated remote sandboxes with BLAKE3 content-addressed manifests, hard secret deny-list, backup-before-auto-apply, and storage GC): operation="preview" | "seed" | "status" | "diff" | "apply" | "rollback" | "storage" | "cleanup". Note: apply/rollback/cleanup require human/admin authorization.',
+        parameters: {
+            type: 'object',
+            properties: {
+                operation: {
+                    type: 'string',
+                    enum: ['preview', 'seed', 'status', 'diff', 'apply', 'rollback', 'storage', 'cleanup'],
+                    description: 'Workspace projection operation.',
+                },
+                workspace_path: {
+                    type: 'string',
+                    description: 'Local workspace directory path (for preview or seed).',
+                },
+                peer_hub_id: {
+                    type: 'string',
+                    description: 'Remote worker hub ID, peer_prefix, or node_id (for seed).',
+                },
+                projection_id: {
+                    type: 'string',
+                    description: 'Projection ID (optional for preview/seed/status/cleanup; required for diff/apply/rollback).',
+                },
+                confirmed: {
+                    type: 'boolean',
+                    description: 'Explicit first-seed confirmation flag (for seed; defaults to false).',
+                },
+                init_git_baseline: {
+                    type: 'boolean',
+                    description: 'Initialize synthetic git baseline inside remote sandbox with empty hooksPath (for seed; defaults to true).',
+                },
+                refresh: {
+                    type: 'boolean',
+                    description: 'Pull latest candidate manifest/diff from remote worker before computing diff (for diff).',
+                },
+                gc_only: {
+                    type: 'boolean',
+                    description: 'When true (or when projection_id is omitted), run storage GC instead of deleting a specific projection (for cleanup).',
+                },
+            },
+            required: ['operation'],
+            additionalProperties: false,
+        },
+        output: {
+            schema: {
+                type: 'object',
+                additionalProperties: true,
+            },
+            render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+        },
+        execute: async (args, exec) => {
+            const op = readRequiredString(args.operation, 'operation').toLowerCase();
+            const peerHeaders = {
+                'content-type': 'application/json',
+                'x-flock-peer': peerId,
+            };
+            if (op === 'preview') {
+                const workspacePath = readRequiredString(args.workspace_path, 'workspace_path');
+                const projectionId = readOptionalTrimmedString(args.projection_id);
+                return await fetchJson(`${httpUrl}/api/v1/workspaces/projections/preview`, {
+                    method: 'POST',
+                    headers: peerHeaders,
+                    body: JSON.stringify({
+                        workspace_path: workspacePath,
+                        ...(projectionId !== undefined ? { projection_id: projectionId } : {}),
+                    }),
+                    signal: exec.signal,
+                }, 'flock_workspace');
+            }
+            if (op === 'seed') {
+                const workspacePath = readRequiredString(args.workspace_path, 'workspace_path');
+                const peerHubId = readRequiredString(args.peer_hub_id, 'peer_hub_id');
+                const projectionId = readOptionalTrimmedString(args.projection_id);
+                return await fetchJson(`${httpUrl}/api/v1/workspaces/projections/seed`, {
+                    method: 'POST',
+                    headers: peerHeaders,
+                    body: JSON.stringify({
+                        workspace_path: workspacePath,
+                        peer_hub_id: peerHubId,
+                        ...(projectionId !== undefined ? { projection_id: projectionId } : {}),
+                        ...(typeof args.confirmed === 'boolean' ? { confirmed: args.confirmed } : {}),
+                        ...(typeof args.init_git_baseline === 'boolean'
+                            ? { init_git_baseline: args.init_git_baseline }
+                            : {}),
+                    }),
+                    signal: exec.signal,
+                }, 'flock_workspace');
+            }
+            if (op === 'status') {
+                const projectionId = readOptionalTrimmedString(args.projection_id);
+                const list = (await fetchJson(`${httpUrl}/api/v1/workspaces/projections`, {
+                    method: 'GET',
+                    headers: { 'x-flock-peer': peerId },
+                    signal: exec.signal,
+                }, 'flock_workspace'));
+                const items = Array.isArray(list) ? list : [];
+                if (projectionId !== undefined) {
+                    const matched = items.find((item) => item.id === projectionId);
+                    if (!matched) {
+                        throw new Error(`unknown workspace projection '${projectionId}'`);
+                    }
+                    return matched;
+                }
+                return { projections: items };
+            }
+            if (op === 'diff') {
+                const projectionId = readRequiredString(args.projection_id, 'projection_id');
+                const qs = args.refresh === true ? '?refresh=true' : '';
+                return await fetchJson(`${httpUrl}/api/v1/workspaces/projections/${encodeURIComponent(projectionId)}/diff${qs}`, {
+                    method: 'GET',
+                    headers: { 'x-flock-peer': peerId },
+                    signal: exec.signal,
+                }, 'flock_workspace');
+            }
+            if (op === 'apply') {
+                const projectionId = readRequiredString(args.projection_id, 'projection_id');
+                return await fetchJson(`${httpUrl}/api/v1/workspaces/projections/${encodeURIComponent(projectionId)}/apply`, {
+                    method: 'POST',
+                    headers: peerHeaders,
+                    body: '{}',
+                    signal: exec.signal,
+                }, 'flock_workspace');
+            }
+            if (op === 'rollback') {
+                const projectionId = readRequiredString(args.projection_id, 'projection_id');
+                return await fetchJson(`${httpUrl}/api/v1/workspaces/projections/${encodeURIComponent(projectionId)}/rollback`, {
+                    method: 'POST',
+                    headers: peerHeaders,
+                    body: '{}',
+                    signal: exec.signal,
+                }, 'flock_workspace');
+            }
+            if (op === 'storage') {
+                return await fetchJson(`${httpUrl}/api/v1/workspaces/storage`, {
+                    method: 'GET',
+                    headers: { 'x-flock-peer': peerId },
+                    signal: exec.signal,
+                }, 'flock_workspace');
+            }
+            if (op === 'cleanup') {
+                const projectionId = readOptionalTrimmedString(args.projection_id);
+                const gcOnly = args.gc_only === true;
+                if (!gcOnly && projectionId !== undefined) {
+                    return await fetchJson(`${httpUrl}/api/v1/workspaces/projections/${encodeURIComponent(projectionId)}`, {
+                        method: 'DELETE',
+                        headers: { 'x-flock-peer': peerId },
+                        signal: exec.signal,
+                    }, 'flock_workspace');
+                }
+                return await fetchJson(`${httpUrl}/api/v1/workspaces/storage/gc`, {
+                    method: 'POST',
+                    headers: peerHeaders,
+                    body: '{}',
+                    signal: exec.signal,
+                }, 'flock_workspace');
+            }
+            throw new Error(`unsupported flock_workspace operation '${op}'`);
+        },
+    };
     return [
         rosterTool,
         listSessionsTool,
@@ -936,6 +1096,7 @@ export function createFlockToolDefinitions(options = {}) {
         mcpSchemaTool,
         mcpCallTool,
         goalTool,
+        workspaceTool,
     ];
 }
 export function registerFlockTools(tools, options = {}) {
