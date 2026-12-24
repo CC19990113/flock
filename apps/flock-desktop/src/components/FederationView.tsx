@@ -520,10 +520,12 @@ export const FederationView: React.FC<FederationViewProps> = ({
     const remoteNodeId = newTokenRemoteNodeId.trim();
     setCreatingToken(true);
     try {
+      const useExplicitWorkspaceScopes =
+        newTokenGrantWorkspaceSync && newTokenScopePreset === "cloud_peer";
       const res = await api.createFederationToken({
         label,
         ...(remoteNodeId ? { remote_node_id: remoteNodeId } : {}),
-        preset: newTokenScopePreset,
+        ...(useExplicitWorkspaceScopes ? {} : { preset: newTokenScopePreset }),
         scopes: [
           ...(newTokenScopePreset === "cloud_peer"
             ? CLOUD_PEER_MINIMAL_SCOPES

@@ -886,6 +886,12 @@ export interface Messages {
     workspaceDeleteBtn: string;
     workspaceDeleteConfirmTitle: string;
     workspaceDeleteConfirmDesc: string;
+    workspaceDeleteOriginConfirmDesc: string;
+    workspaceGcConfirmTitle: string;
+    workspaceGcConfirmDesc: string;
+    workspaceRollbackConfirmTitle: string;
+    workspaceRollbackConfirmDesc: string;
+    workspaceFilesUnit: string;
     workspaceDeletedToast: string;
     workspaceAppliedToast: string;
     workspaceRollbackToast: string;
@@ -2211,6 +2217,12 @@ const EN_MESSAGES: Messages = {
     workspaceDeleteBtn: "Delete",
     workspaceDeleteConfirmTitle: "Delete Workspace Projection?",
     workspaceDeleteConfirmDesc: "Physically delete sandbox directory '{path}' ({size}) and remove unreferenced blob cache entries? This cannot be undone.",
+    workspaceDeleteOriginConfirmDesc: "Remove origin tracking record for '{id}' and GC unreferenced blobs? Your local source directory '{path}' will NOT be deleted.",
+    workspaceGcConfirmTitle: "Clean Expired Sandboxes & Orphan Blobs?",
+    workspaceGcConfirmDesc: "Remove all unlocked expired worker sandboxes and unreferenced BLAKE3 cache entries?",
+    workspaceRollbackConfirmTitle: "Rollback Last Applied Projection?",
+    workspaceRollbackConfirmDesc: "Restore files for '{id}' from the last backup and reset its revision state?",
+    workspaceFilesUnit: "files",
     workspaceDeletedToast: "Deleted projection '{id}', reclaimed {size}.",
     workspaceAppliedToast: "Applied {written} written, {deleted} deleted file(s).",
     workspaceRollbackToast: "Rolled back {count} file(s) from backup.",
@@ -3657,7 +3669,13 @@ const ZH_MESSAGES: Messages = {
     workspaceRollbackBtn: "回滚备份",
     workspaceDeleteBtn: "删除",
     workspaceDeleteConfirmTitle: "删除工作区投影？",
-    workspaceDeleteConfirmDesc: "将物理删除目录「{path}」（{size}）并回收未引用的缓存块，此操作不可撤销。",
+    workspaceDeleteConfirmDesc: "将物理删除沙箱目录「{path}」（{size}）并回收未引用的缓存块，此操作不可撤销。",
+    workspaceDeleteOriginConfirmDesc: "将删除投影「{id}」的跟踪记录并回收未引用缓存块，**不会**删除你的本机源码目录「{path}」。",
+    workspaceGcConfirmTitle: "清理过期沙箱与孤儿缓存？",
+    workspaceGcConfirmDesc: "将物理删除所有已过期且未加锁的远端沙箱目录及未引用的 BLAKE3 缓存块。",
+    workspaceRollbackConfirmTitle: "回滚上次应用的投影？",
+    workspaceRollbackConfirmDesc: "将从备份恢复「{id}」的文件，并把投影版本状态回退到回写前。",
+    workspaceFilesUnit: "个文件",
     workspaceDeletedToast: "已删除投影「{id}」，释放 {size}。",
     workspaceAppliedToast: "已回写 {written} 个文件、删除 {deleted} 个文件。",
     workspaceRollbackToast: "已从备份回滚 {count} 个文件。",

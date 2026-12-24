@@ -2808,7 +2808,11 @@ pub async fn handle_remote_task_report(
                 }
 
                 let apply_res =
-                    crate::workspace_sync::apply_origin_candidate(state, &proj_ref.projection_id);
+                    crate::workspace_sync::apply_origin_candidate_and_promote(
+                        state,
+                        &proj_ref.projection_id,
+                    )
+                    .await;
                 let apply_out = match apply_res {
                     Ok(out) => out,
                     Err(err) => {

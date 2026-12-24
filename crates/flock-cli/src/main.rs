@@ -2826,6 +2826,14 @@ async fn run_workspace(
         WorkspaceAction::Status { id } => {
             let v: Value =
                 get_json(client, &format!("{base_url}/api/v1/workspaces/projections")).await?;
+            if let Some(target_id) = id.as_deref() {
+                let found = v
+                    .as_array()
+                    .and_then(|arr| arr.iter().find(|i| i["id"].as_str() == Some(target_id)));
+                if found.is_none() {
+                    anyhow::bail!("unknown workspace projection '{target_id}'");
+                }
+            }
             print_output(&v, json_out, |val| {
                 if let Some(items) = val.as_array() {
                     let filtered: Vec<&Value> = items

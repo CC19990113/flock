@@ -1379,11 +1379,25 @@ impl FlockMcpServer {
         }
     }
 
-    #[tool(description = "Manage cross-machine workspace projections (isolated remote sandboxes with BLAKE3 content-addressed manifests, hard secret deny-list, backup-before-auto-apply, and storage GC): operation='preview' | 'seed' | 'status' | 'diff' | 'apply' | 'rollback' | 'storage' | 'cleanup'.")]
+    #[tool(description = "Manage cross-machine workspace projections (isolated remote sandboxes with BLAKE3 content-addressed manifests, hard secret deny-list, backup-before-auto-apply, and storage GC): operation='preview' | 'seed' | 'status' | 'diff' | 'apply' | 'rollback' | 'storage' | 'cleanup'. Note: apply/rollback/cleanup require human/admin caller.")]
     async fn flock_workspace(
         &self,
         Parameters(params): Parameters<WorkspaceParams>,
+        ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
+        let is_admin_or_human = caller_peer_from_ctx(&self.state, &ctx)
+            .as_deref()
+            .is_none_or(|p| p.eq_ignore_ascii_case("human") || p.eq_ignore_ascii_case("admin"));
+        let require_admin = || -> Result<(), ErrorData> {
+            if is_admin_or_human {
+                Ok(())
+            } else {
+                Err(ErrorData::invalid_params(
+                    "this flock_workspace operation requires human/admin authorization",
+                    Some(json!({ "code": "permission_denied" })),
+                ))
+            }
+        };
         match params.operation {
             WorkspaceOperationParam::Preview => {
                 let ws = params
@@ -1447,13 +1461,17 @@ impl FlockMcpServer {
                         .ok_or_else(|| {
                             ErrorData::invalid_params(format!("unknown projection '{pid}'"), None)
                         })?;
-                    json_result(serde_json::to_value(rec).unwrap_or(Value::Null))
+                    let summary = flock_core::WorkspaceProjectionSummary::from(&rec);
+                    json_result(serde_json::to_value(summary).unwrap_or(Value::Null))
                 } else {
-                    let list = self
+                    let list: Vec<flock_core::WorkspaceProjectionSummary> = self
                         .state
                         .store
                         .list_workspace_projections()
-                        .map_err(map_flock_err)?;
+                        .map_err(map_flock_err)?
+                        .iter()
+                        .map(flock_core::WorkspaceProjectionSummary::from)
+                        .collect();
                     json_result(serde_json::to_value(list).unwrap_or(Value::Null))
                 }
             }
@@ -1476,6 +1494,7 @@ impl FlockMcpServer {
                 json_result(serde_json::to_value(res).unwrap_or(Value::Null))
             }
             WorkspaceOperationParam::Apply => {
+                require_admin()?;
                 let pid = params
                     .projection_id
                     .as_deref()
@@ -1484,11 +1503,16 @@ impl FlockMcpServer {
                     .ok_or_else(|| {
                         ErrorData::invalid_params("apply requires projection_id", None)
                     })?;
-                let res = crate::workspace_sync::apply_origin_candidate(&self.state, pid)
-                    .map_err(map_flock_err)?;
+                let res = crate::workspace_sync::apply_origin_candidate_and_promote(
+                    &self.state,
+                    pid,
+                )
+                .await
+                .map_err(map_flock_err)?;
                 json_result(serde_json::to_value(res).unwrap_or(Value::Null))
             }
             WorkspaceOperationParam::Rollback => {
+                require_admin()?;
                 let pid = params
                     .projection_id
                     .as_deref()
@@ -1497,27 +1521,9 @@ impl FlockMcpServer {
                     .ok_or_else(|| {
                         ErrorData::invalid_params("rollback requires projection_id", None)
                     })?;
-                let rec = self
-                    .state
-                    .store
-                    .get_workspace_projection(pid)
-                    .map_err(map_flock_err)?
-                    .ok_or_else(|| {
-                        ErrorData::invalid_params(format!("unknown projection '{pid}'"), None)
-                    })?;
-                let local_root = std::path::PathBuf::from(
-                    rec.origin_workspace.as_deref().ok_or_else(|| {
-                        ErrorData::invalid_params("projection has no origin_workspace", None)
-                    })?,
-                );
-                let backup_dir = std::path::PathBuf::from(
-                    rec.last_backup_dir.as_deref().ok_or_else(|| {
-                        ErrorData::invalid_params("no backup available for rollback", None)
-                    })?,
-                );
-                let restored = flock_sync::rollback_backup(&backup_dir, &local_root)
+                let res = crate::workspace_sync::rollback_origin_projection(&self.state, pid)
                     .map_err(map_flock_err)?;
-                json_result(json!({ "ok": true, "projection_id": pid, "restored_files": restored }))
+                json_result(res)
             }
             WorkspaceOperationParam::Storage => {
                 let summary = crate::workspace_sync::build_storage_summary(&self.state)
@@ -1525,6 +1531,7 @@ impl FlockMcpServer {
                 json_result(serde_json::to_value(summary).unwrap_or(Value::Null))
             }
             WorkspaceOperationParam::Cleanup => {
+                require_admin()?;
                 let res = if let Some(pid) = params
                     .projection_id
                     .as_deref()
@@ -1595,6 +1602,7 @@ fn compact_goal_detail_json(detail: &flock_core::GoalDetail) -> Value {
                 "completion_source": t.completion_source,
                 "approved_by": t.approved_by,
                 "blocked_by": t.blocked_by,
+                "projection": t.projection,
                 "lock_key": t.lock_key,
                 "blocked_by_lock_holder": t.blocked_by_lock_holder,
                 "summary": t.summary,
@@ -1614,7 +1622,7 @@ fn compact_goal_detail_json(detail: &flock_core::GoalDetail) -> Value {
 
 #[tool_handler(
     name = "flock",
-    instructions = "Flock multi-harness communication hub & unified MCP gateway. Use flock_roster (check inbound_mode: push_gui | push_cli | pull_inbox), flock_list_sessions, flock_send, flock_wait_inbox (supports goal_id, room_id + after_message_id, or Antigravity session_id; includes status_snapshot on timeout), flock_room_history, flock_report_status, flock_sessiongraph, and flock_goal (create/get/report/control Goal DAGs) for multi-agent collaboration, and flock_mcp_list / flock_mcp_schema / flock_mcp_call to discover and call managed MCP tools."
+    instructions = "Flock multi-harness communication hub & unified MCP gateway. Use flock_roster (check inbound_mode: push_gui | push_cli | pull_inbox), flock_list_sessions, flock_send, flock_wait_inbox (supports goal_id, room_id + after_message_id, or Antigravity session_id; includes status_snapshot on timeout), flock_room_history, flock_report_status, flock_sessiongraph, flock_goal (create/get/report/control Goal DAGs), and flock_workspace (cross-machine workspace projection preview/seed/status/diff/apply/rollback/storage/cleanup) for multi-agent collaboration, and flock_mcp_list / flock_mcp_schema / flock_mcp_call to discover and call managed MCP tools."
 )]
 impl rmcp::ServerHandler for FlockMcpServer {
     async fn call_tool(
