@@ -19,9 +19,11 @@ flock-assets = { path = "../flock-assets" }
 flock-installer = { path = "../flock-installer" }
 flock-sessiongraph = { path = "../flock-sessiongraph" }
 flock-store = { path = "../flock-store" }
+flock-sync = { path = "../flock-sync" }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true }
+blake3 = { workspace = true }
 chrono = { workspace = true }
 futures-util = { workspace = true }
 reqwest = { workspace = true }
@@ -41,8 +43,8 @@ tracing = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
 webpki-roots = "1"
+zstd = { workspace = true }
 
 [dev-dependencies]
 rusqlite = { workspace = true }
 tempfile = { workspace = true }
-zstd = { workspace = true }

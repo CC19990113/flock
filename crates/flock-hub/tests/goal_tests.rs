@@ -37,6 +37,7 @@ fn task_in(
         workspace_path: None,
         lock_key: lock_key.map(str::to_string),
         verify_cmd: verify_cmd.map(str::to_string),
+        projection: None,
     }
 }
 
@@ -570,10 +571,14 @@ async fn mcp_tools_list_exposes_flock_goal() {
         .unwrap();
     let list_resp = parse_mcp_json_or_sse(list_http_resp).await;
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 11);
+    assert_eq!(tools.len(), 12);
     assert!(
         tools.iter().any(|t| t["name"] == "flock_goal"),
         "flock_goal must be exposed in MCP tools/list"
+    );
+    assert!(
+        tools.iter().any(|t| t["name"] == "flock_workspace"),
+        "flock_workspace must be exposed in MCP tools/list"
     );
 }
 
@@ -1202,6 +1207,7 @@ async fn test_late_worker_report_recovers_premature_turn_end_needs_review() {
                 workspace_path: None,
                 lock_key: None,
                 verify_cmd: None,
+                projection: None,
             }],
         },
     )
