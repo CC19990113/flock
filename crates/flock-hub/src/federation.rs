@@ -704,6 +704,13 @@ impl FederationManager {
         self.config.read().await.clone()
     }
 
+    pub fn config_snapshot_blocking(&self) -> FederationConfig {
+        self.config
+            .try_read()
+            .map(|c| c.clone())
+            .unwrap_or_default()
+    }
+
     pub async fn is_enabled(&self) -> bool {
         self.config.read().await.enabled
     }
@@ -945,6 +952,27 @@ impl FederationManager {
             }
             if let Some(allow_unbound) = patch.allow_unbound_node_identity {
                 cfg.allow_unbound_node_identity = allow_unbound;
+            }
+            if let Some(v) = patch.workspace_projection_enabled {
+                cfg.workspace_projection_enabled = v;
+            }
+            if let Some(v) = patch.projection_max_file_bytes {
+                cfg.projection_max_file_bytes = v.max(1024);
+            }
+            if let Some(v) = patch.projection_max_bytes {
+                cfg.projection_max_bytes = v.max(1024);
+            }
+            if let Some(v) = patch.projection_max_total_bytes {
+                cfg.projection_max_total_bytes = v.max(1024);
+            }
+            if let Some(v) = patch.projection_max_file_count {
+                cfg.projection_max_file_count = v.max(1);
+            }
+            if let Some(v) = patch.projection_sandbox_ttl_secs {
+                cfg.projection_sandbox_ttl_secs = v.max(60);
+            }
+            if let Some(v) = patch.projection_auto_apply {
+                cfg.projection_auto_apply = v;
             }
             if let Some(custom_relay_opt) = patch.iroh_custom_relay_url {
                 match custom_relay_opt {
@@ -1693,6 +1721,109 @@ impl FederationManager {
                     }
                     if st == StatusCode::BAD_REQUEST {
                         return Err(FlockError::InvalidRequest(last_err));
+                    }
+                    if st == StatusCode::UNAUTHORIZED || st == StatusCode::FORBIDDEN {
+                        return Err(FlockError::PermissionDenied(last_err));
+                    }
+                }
+                Err(e) => {
+                    last_err = format!("request to {url} failed: {e}");
+                }
+            }
+        }
+        Err(FlockError::Internal(last_err))
+    }
+
+    pub async fn http_post_bytes_hub(
+        &self,
+        client: &reqwest::Client,
+        hub: &RemoteHubRecord,
+        path: &str,
+        body: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<Value> {
+        let candidates: Vec<String> = self
+            .ordered_candidate_urls(hub)
+            .await
+            .into_iter()
+            .filter(|u| is_http_federation_url(u))
+            .collect();
+        let mut last_err = String::from("no HTTP candidate URL");
+        for base in candidates {
+            let url = format!("{}{path}", base.trim_end_matches('/'));
+            let mut req = client
+                .post(&url)
+                .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+                .body(body.clone())
+                .timeout(timeout);
+            if !hub.auth_token.trim().is_empty() {
+                req = req.bearer_auth(hub.auth_token.trim());
+            }
+            match req.send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    return resp.json::<Value>().await.map_err(|e| {
+                        FlockError::Internal(format!("invalid JSON from remote hub {url}: {e}"))
+                    });
+                }
+                Ok(resp) => {
+                    let st = resp.status();
+                    let text = resp.text().await.unwrap_or_default();
+                    last_err = format!("HTTP {st} from {url}: {text}");
+                    if st == StatusCode::NOT_FOUND || st == StatusCode::METHOD_NOT_ALLOWED {
+                        return Err(FlockError::NotFound(format!(
+                            "remote hub does not support workspace projection endpoint {url}: {last_err}"
+                        )));
+                    }
+                    if st == StatusCode::UNAUTHORIZED || st == StatusCode::FORBIDDEN {
+                        return Err(FlockError::PermissionDenied(last_err));
+                    }
+                    if st == StatusCode::BAD_REQUEST {
+                        return Err(FlockError::InvalidRequest(last_err));
+                    }
+                }
+                Err(e) => {
+                    last_err = format!("request to {url} failed: {e}");
+                }
+            }
+        }
+        Err(FlockError::Internal(last_err))
+    }
+
+    pub async fn http_get_bytes_hub(
+        &self,
+        client: &reqwest::Client,
+        hub: &RemoteHubRecord,
+        path: &str,
+        timeout: Duration,
+    ) -> Result<Vec<u8>> {
+        let candidates: Vec<String> = self
+            .ordered_candidate_urls(hub)
+            .await
+            .into_iter()
+            .filter(|u| is_http_federation_url(u))
+            .collect();
+        let mut last_err = String::from("no HTTP candidate URL");
+        for base in candidates {
+            let url = format!("{}{path}", base.trim_end_matches('/'));
+            let mut req = client.get(&url).timeout(timeout);
+            if !hub.auth_token.trim().is_empty() {
+                req = req.bearer_auth(hub.auth_token.trim());
+            }
+            match req.send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    let bytes = resp.bytes().await.map_err(|e| {
+                        FlockError::Internal(format!("failed reading bytes from {url}: {e}"))
+                    })?;
+                    return Ok(bytes.to_vec());
+                }
+                Ok(resp) => {
+                    let st = resp.status();
+                    let text = resp.text().await.unwrap_or_default();
+                    last_err = format!("HTTP {st} from {url}: {text}");
+                    if st == StatusCode::NOT_FOUND || st == StatusCode::METHOD_NOT_ALLOWED {
+                        return Err(FlockError::NotFound(format!(
+                            "remote hub does not support workspace projection endpoint {url}: {last_err}"
+                        )));
                     }
                     if st == StatusCode::UNAUTHORIZED || st == StatusCode::FORBIDDEN {
                         return Err(FlockError::PermissionDenied(last_err));
@@ -3482,6 +3613,7 @@ impl FederationManager {
         prompt_text: &str,
         lease_timeout_secs: u64,
         verify_cmd: Option<String>,
+        projection: Option<flock_core::ProjectionRef>,
     ) -> Result<()> {
         let PeerEndpoint::Remote {
             remote_hub_id: Some(ref hid),
@@ -3523,6 +3655,7 @@ impl FederationManager {
             prompt_text: prompt_text.to_string(),
             lease_timeout_secs,
             verify_cmd,
+            projection,
         };
 
         let res = self
@@ -4698,7 +4831,7 @@ pub struct FederationCallerContext<'a> {
     pub scopes: Option<&'a [String]>,
 }
 
-/// Scope required for a federation JSON-RPC method (`None` for scope-free heartbeats).
+/// Scope required for a federation JSON-RPC method (`None` only for scope-free `ping`).
 pub fn rpc_method_required_scope(method: &str) -> Option<&'static str> {
     match method {
         "ping" => None,
@@ -4710,17 +4843,28 @@ pub fn rpc_method_required_scope(method: &str) -> Option<&'static str> {
         "dispatch_message" => Some(DISPATCH),
         "push_event" => Some(PUSH),
         "goal_dispatch" | "goal_answer" | "goal_cancel" => Some(GOALS),
+        "workspace_seed_manifest" | "workspace_seed_blob_chunk" | "workspace_seed_commit" => {
+            Some(flock_core::WORKSPACE_SEED)
+        }
+        "workspace_candidate_manifest" | "workspace_candidate_blob_chunk" | "workspace_ack" => {
+            Some(flock_core::WORKSPACE_FETCH)
+        }
         _ => None,
     }
 }
 
 fn check_caller_scope(scopes: Option<&[String]>, required: &str) -> Result<()> {
-    if let Some(granted) = scopes
-        && !flock_core::federation_scopes_allow(granted, required)
-    {
-        return Err(FlockError::PermissionDenied(format!(
-            "federation token lacks required scope '{required}'"
-        )));
+    if let Some(granted) = scopes {
+        let allowed = if crate::auth::is_workspace_explicit_scope(required) {
+            flock_core::federation_workspace_scopes_allow(granted, required)
+        } else {
+            flock_core::federation_scopes_allow(granted, required)
+        };
+        if !allowed {
+            return Err(FlockError::PermissionDenied(format!(
+                "federation token lacks required scope '{required}'"
+            )));
+        }
     }
     Ok(())
 }
@@ -4814,7 +4958,12 @@ pub async fn handle_federation_rpc(
             "federation inbound execution is disabled on this node".to_string(),
         ));
     }
-    if let Some(required) = rpc_method_required_scope(method) {
+    if method != "ping" {
+        let Some(required) = rpc_method_required_scope(method) else {
+            return Err(FlockError::InvalidRequest(format!(
+                "unknown or unauthorized federation RPC method '{method}'"
+            )));
+        };
         check_caller_scope(caller.scopes, required)?;
     }
     match method {
@@ -4911,6 +5060,72 @@ pub async fn handle_federation_rpc(
             let req: FederationGoalCancelRequest = serde_json::from_value(params)
                 .map_err(|e| FlockError::InvalidRequest(format!("invalid goal_cancel params: {e}")))?;
             handle_inbound_goal_cancel(state, req).await
+        }
+        "workspace_seed_manifest" => {
+            let proj_id = params
+                .get("projection_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| FlockError::InvalidRequest("missing projection_id".into()))?;
+            let manifest: flock_core::WorkspaceManifest = serde_json::from_value(
+                params
+                    .get("manifest")
+                    .cloned()
+                    .ok_or_else(|| FlockError::InvalidRequest("missing manifest".into()))?,
+            )
+            .map_err(|e| FlockError::InvalidRequest(format!("invalid manifest: {e}")))?;
+            let exp_head = params
+                .get("expected_head_revision")
+                .and_then(Value::as_str);
+            let resp = crate::workspace_sync::handle_worker_seed_manifest(
+                state, caller, proj_id, manifest, exp_head,
+            )
+            .await?;
+            Ok(serde_json::to_value(resp)?)
+        }
+        "workspace_seed_blob_chunk" => {
+            crate::workspace_sync::handle_worker_seed_blob_chunk_rpc(state, caller, params).await
+        }
+        "workspace_seed_commit" => {
+            let proj_id = params
+                .get("projection_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| FlockError::InvalidRequest("missing projection_id".into()))?;
+            let req: flock_core::SeedCommitRequest = serde_json::from_value(
+                params
+                    .get("commit")
+                    .cloned()
+                    .ok_or_else(|| FlockError::InvalidRequest("missing commit".into()))?,
+            )
+            .map_err(|e| FlockError::InvalidRequest(format!("invalid commit: {e}")))?;
+            let resp =
+                crate::workspace_sync::handle_worker_seed_commit(state, caller, proj_id, req)
+                    .await?;
+            Ok(serde_json::to_value(resp)?)
+        }
+        "workspace_candidate_manifest" => {
+            let proj_id = params
+                .get("projection_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| FlockError::InvalidRequest("missing projection_id".into()))?;
+            let resp =
+                crate::workspace_sync::handle_worker_candidate_manifest(state, caller, proj_id)
+                    .await?;
+            Ok(serde_json::to_value(resp)?)
+        }
+        "workspace_candidate_blob_chunk" => {
+            crate::workspace_sync::handle_worker_candidate_blob_chunk_rpc(state, caller, params)
+                .await
+        }
+        "workspace_ack" => {
+            let proj_id = params
+                .get("projection_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| FlockError::InvalidRequest("missing projection_id".into()))?;
+            let req: flock_core::ProjectionAckRequest = serde_json::from_value(
+                params.get("ack").cloned().unwrap_or_else(|| json!({})),
+            )
+            .map_err(|e| FlockError::InvalidRequest(format!("invalid ack: {e}")))?;
+            crate::workspace_sync::handle_worker_ack(state, caller, proj_id, req).await
         }
         other => Err(FlockError::InvalidRequest(format!(
             "unsupported federation RPC method '{other}'"
@@ -5118,7 +5333,7 @@ async fn handle_inbound_dispatch(
     }))
 }
 
-fn resolve_inbound_origin_node_id(
+pub(crate) fn resolve_inbound_origin_node_id(
     caller: FederationCallerContext<'_>,
     claimed_origin: &str,
     allow_unbound_node_identity: bool,
@@ -5203,21 +5418,78 @@ async fn handle_inbound_goal_dispatch(
         )));
     }
 
-    let raw_ws = strip_windows_verbatim_prefix(req.workspace_path.trim());
-    if raw_ws.is_empty() {
-        return Err(FlockError::InvalidRequest(
-            "workspace_path cannot be empty".to_string(),
-        ));
-    }
-    let canonical_ws = std::fs::canonicalize(&raw_ws).map_err(|e| {
-        FlockError::InvalidRequest(format!("invalid workspace_path '{raw_ws}' on remote node: {e}"))
-    })?;
-    if !canonical_ws.is_dir() {
-        return Err(FlockError::InvalidRequest(format!(
-            "workspace_path '{raw_ws}' is not a directory on remote node"
-        )));
-    }
-    let canonical_ws_str = strip_windows_verbatim_prefix(&canonical_ws.to_string_lossy());
+    let canonical_ws_str = if let Some(ref proj_ref) = req.projection {
+        if !cfg.workspace_projection_enabled {
+            return Err(FlockError::PermissionDenied(
+                "workspace projection is disabled on this node (enable workspace_projection_enabled in Federation settings)".to_string(),
+            ));
+        }
+        let proj_id = flock_sync::validate_safe_id(&proj_ref.projection_id, "projection_id")?;
+        let mut proj = state
+            .store
+            .get_workspace_projection(&proj_id)?
+            .ok_or_else(|| {
+                FlockError::NotFound(format!("unknown workspace projection '{proj_id}'"))
+            })?;
+        if proj.role != flock_core::ProjectionRole::Worker
+            || proj.origin_node_id != origin_node_id
+        {
+            return Err(FlockError::PermissionDenied(format!(
+                "caller '{origin_node_id}' does not own projection '{proj_id}'"
+            )));
+        }
+        if proj.head_revision.as_deref() != Some(proj_ref.base_revision.as_str()) {
+            return Err(FlockError::InvalidRequest(format!(
+                "projection '{proj_id}' base_revision mismatch (expected '{}', worker has {:?})",
+                proj_ref.base_revision, proj.head_revision
+            )));
+        }
+        let lease_ms = (req.lease_timeout_secs.max(60) as i64).saturating_mul(1000);
+        if state
+            .store
+            .try_acquire_projection_lock(&proj_id, &req.task_id, lease_ms)?
+            .is_none()
+        {
+            return Err(FlockError::InvalidRequest(format!(
+                "projection '{proj_id}' is currently locked by another task"
+            )));
+        }
+        let sb_path = flock_sync::resolve_sandbox_path(
+            &flock_core::projection_sandboxes_root(),
+            &origin_node_id,
+            &proj_id,
+        )?;
+        if !sb_path.is_dir() {
+            let _ = state
+                .store
+                .release_projection_lock(&proj_id, Some(&req.task_id));
+            return Err(FlockError::NotFound(format!(
+                "sandbox directory for projection '{proj_id}' is missing"
+            )));
+        }
+        proj.status = flock_core::ProjectionStatus::Running;
+        proj.updated_at = now_unix_ms();
+        let _ = state.store.upsert_workspace_projection(&proj);
+        strip_windows_verbatim_prefix(&sb_path.to_string_lossy())
+    } else {
+        let raw_ws = strip_windows_verbatim_prefix(req.workspace_path.trim());
+        if raw_ws.is_empty() {
+            return Err(FlockError::InvalidRequest(
+                "workspace_path cannot be empty".to_string(),
+            ));
+        }
+        let canonical_ws = std::fs::canonicalize(&raw_ws).map_err(|e| {
+            FlockError::InvalidRequest(format!(
+                "invalid workspace_path '{raw_ws}' on remote node: {e}"
+            ))
+        })?;
+        if !canonical_ws.is_dir() {
+            return Err(FlockError::InvalidRequest(format!(
+                "workspace_path '{raw_ws}' is not a directory on remote node"
+            )));
+        }
+        strip_windows_verbatim_prefix(&canonical_ws.to_string_lossy())
+    };
 
     let hub_key = state
         .store
@@ -5457,6 +5729,7 @@ async fn handle_inbound_goal_cancel(
             }
         }
         let _ = state.store.delete_federation_inbound_task(&req.task_id);
+        let _ = state.store.release_projection_locks_by_holder(&req.task_id);
     }
     Ok(json!({ "cancelled": true, "task_id": req.task_id }))
 }
@@ -5864,6 +6137,7 @@ fn spawn_inbound_goal_worker(
                     let _ = state
                         .store
                         .delete_federation_inbound_task(&still_active.task_id);
+                    let _ = state.store.release_projection_locks_by_holder(&still_active.task_id);
                     state
                         .federation
                         .clear_inbound_lease_timeout(&still_active.task_id);
@@ -6042,6 +6316,7 @@ pub async fn forward_inbound_goal_report(
         let _ = state
             .store
             .delete_federation_inbound_task(&inbound.task_id);
+        let _ = state.store.release_projection_locks_by_holder(&inbound.task_id);
         state
             .federation
             .clear_inbound_lease_timeout(&inbound.task_id);
@@ -6133,6 +6408,7 @@ async fn finalize_inbound_goal_turn(
             let _ = state
                 .store
                 .delete_federation_inbound_task(&inbound.task_id);
+        let _ = state.store.release_projection_locks_by_holder(&inbound.task_id);
             state
                 .federation
                 .clear_inbound_lease_timeout(&inbound.task_id);
@@ -6162,6 +6438,7 @@ async fn finalize_inbound_goal_turn(
         let _ = state
             .store
             .delete_federation_inbound_task(&inbound.task_id);
+        let _ = state.store.release_projection_locks_by_holder(&inbound.task_id);
         state
             .federation
             .clear_inbound_lease_timeout(&inbound.task_id);

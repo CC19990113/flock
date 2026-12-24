@@ -1,0 +1,532 @@
+use flock_core::{
+    CreateFederationTokenRequest, FederationConfig, FederationListenMode, ProjectionRole,
+    RemoteHubMode, RemoteHubRecord, UpdateFederationConfigRequest,
+};
+use flock_hub::build_router;
+use flock_hub::federation::{handle_federation_rpc, FederationCallerContext};
+use flock_hub::state::HubState;
+use flock_hub::workspace_sync::{
+    apply_origin_candidate, build_storage_summary, delete_projection_and_gc,
+    preview_local_workspace, pull_candidate_for_projection, seed_projection_to_remote,
+    SeedProjectionRequest,
+};
+use flock_store::FlockStore;
+use serde_json::{json, Value};
+use std::fs;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+
+async fn spawn_test_hub(
+    tmp: &TempDir,
+    node_id: &str,
+    fed_cfg: FederationConfig,
+    admin_token: Option<String>,
+) -> (Arc<HubState>, String) {
+    let db = tmp.path().join(format!("{node_id}.db"));
+    let store = FlockStore::open(&db).unwrap();
+    let cfg_path = tmp.path().join(format!("{node_id}-fed.json"));
+    let _ = fs::write(&cfg_path, serde_json::to_vec_pretty(&fed_cfg).unwrap());
+    let state = HubState::with_tokens(store, Some(format!("peer-{node_id}")), admin_token);
+    // Push desired federation config via update_config / direct config helper.
+    let _ = state
+        .federation
+        .update_config(UpdateFederationConfigRequest {
+            enabled: Some(fed_cfg.enabled),
+            listen_mode: Some(fed_cfg.listen_mode),
+            workspace_projection_enabled: Some(fed_cfg.workspace_projection_enabled),
+            projection_auto_apply: Some(fed_cfg.projection_auto_apply),
+            projection_max_file_bytes: Some(fed_cfg.projection_max_file_bytes),
+            projection_max_bytes: Some(fed_cfg.projection_max_bytes),
+            projection_max_total_bytes: Some(fed_cfg.projection_max_total_bytes),
+            projection_sandbox_ttl_secs: Some(fed_cfg.projection_sandbox_ttl_secs),
+            ..Default::default()
+        })
+        .await;
+    for tok in fed_cfg.inbound_tokens {
+        let _ = state
+            .federation
+            .create_inbound_token(CreateFederationTokenRequest {
+                label: tok.label,
+                remote_node_id: tok.remote_node_id,
+                scopes: Some(tok.scopes),
+                preset: None,
+            })
+            .await;
+    }
+
+    let router = build_router(Arc::clone(&state));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    state.federation.set_live_bind_addr(addr).await;
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    (state, format!("http://127.0.0.1:{}", addr.port()))
+}
+
+#[tokio::test]
+async fn workspace_projection_scopes_default_off_and_unknown_rpc_fail_closed() {
+    let tmp = TempDir::new().unwrap();
+    // Override FLOCK_HOME so sandboxes stay inside tempdir.
+    unsafe {
+        std::env::set_var("FLOCK_HOME", tmp.path().join("flock-home"));
+    }
+
+    let mut cfg = FederationConfig::default();
+    cfg.enabled = true;
+    cfg.listen_mode = FederationListenMode::LoopbackOnly;
+    cfg.workspace_projection_enabled = false;
+    let (worker, worker_url) = spawn_test_hub(&tmp, "worker-auth", cfg, Some("adm".into())).await;
+
+    // Mint a legacy wildcard token ("federation") and an explicit workspace token.
+    let wildcard_tok = worker
+        .federation
+        .create_inbound_token(CreateFederationTokenRequest {
+            label: "legacy-full".into(),
+            remote_node_id: Some("origin-1".into()),
+            scopes: Some(vec!["federation".into()]),
+            preset: None,
+        })
+        .await
+        .unwrap();
+    let ws_tok = worker
+        .federation
+        .create_inbound_token(CreateFederationTokenRequest {
+            label: "ws-sync".into(),
+            remote_node_id: Some("origin-1".into()),
+            scopes: Some(vec![
+                flock_core::WORKSPACE_SEED.into(),
+                flock_core::WORKSPACE_FETCH.into(),
+            ]),
+            preset: None,
+        })
+        .await
+        .unwrap();
+
+    let client = reqwest::Client::new();
+    // 1. Legacy wildcard token MUST get 403 on workspace routes!
+    let r_wild = client
+        .post(format!(
+            "{worker_url}/api/v1/federation/workspaces/proj-x/seed/manifest"
+        ))
+        .bearer_auth(&wildcard_tok.token)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_wild.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // 2. Explicit scope token gets past auth, but default-off switch MUST deny (403)!
+    let r_off = client
+        .post(format!(
+            "{worker_url}/api/v1/federation/workspaces/proj-x/seed/manifest"
+        ))
+        .bearer_auth(&ws_tok.token)
+        .json(&json!({
+            "manifest": {
+                "schema_version": 1,
+                "projection_id": "proj-x",
+                "revision": "rev-1",
+                "tree_hash": "0".repeat(64),
+                "total_files": 0,
+                "total_bytes": 0,
+                "entries": [],
+                "created_at": 0
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_off.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // 3. Unknown RPC method MUST fail closed.
+    let err = handle_federation_rpc(
+        &worker,
+        true,
+        FederationCallerContext {
+            token_id: Some("tok"),
+            verified_node_id: Some("origin-1"),
+            scopes: Some(&vec!["federation".into()]),
+        },
+        "totally_unknown_method",
+        json!({}),
+    )
+    .await;
+    assert!(err.is_err());
+
+    // 4. Enable projection -> wildcard still blocked by auth middleware!
+    worker
+        .federation
+        .update_config(UpdateFederationConfigRequest {
+            workspace_projection_enabled: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let r_wild2 = client
+        .post(format!(
+            "{worker_url}/api/v1/federation/workspaces/proj-x/seed/manifest"
+        ))
+        .bearer_auth(&wildcard_tok.token)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_wild2.status(), reqwest::StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn workspace_projection_two_hub_e2e_apply_conflict_and_gc() {
+    let tmp = TempDir::new().unwrap();
+    unsafe {
+        std::env::set_var("FLOCK_HOME", tmp.path().join("flock-home"));
+    }
+
+    let mut w_cfg = FederationConfig::default();
+    w_cfg.enabled = true;
+    w_cfg.listen_mode = FederationListenMode::LoopbackOnly;
+    w_cfg.workspace_projection_enabled = true;
+    let (worker, worker_url) = spawn_test_hub(&tmp, "worker-e2e", w_cfg, Some("wadm".into())).await;
+    let w_node_id = worker.federation.config_snapshot().await.node_id;
+
+    let mut o_cfg = FederationConfig::default();
+    o_cfg.enabled = true;
+    o_cfg.listen_mode = FederationListenMode::LoopbackOnly;
+    let (origin, _origin_url) = spawn_test_hub(&tmp, "origin-e2e", o_cfg, Some("oadm".into())).await;
+    let o_node_id = origin.federation.config_snapshot().await.node_id;
+
+    // Mint explicit workspace token on worker bound to origin's node_id.
+    let ws_tok = worker
+        .federation
+        .create_inbound_token(CreateFederationTokenRequest {
+            label: "origin-ws".into(),
+            remote_node_id: Some(o_node_id.clone()),
+            scopes: Some(vec![
+                flock_core::INFO.into(),
+                flock_core::GOALS.into(),
+                flock_core::WORKSPACE_SEED.into(),
+                flock_core::WORKSPACE_FETCH.into(),
+            ]),
+            preset: None,
+        })
+        .await
+        .unwrap();
+
+    // Register worker as remote hub on origin.
+    origin
+        .store
+        .upsert_remote_hub(&RemoteHubRecord {
+            id: "hub-worker".into(),
+            remote_node_id: Some(w_node_id),
+            display_name: "Worker".into(),
+            os: Some("macos".into()),
+            url: worker_url,
+            fallback_urls: Vec::new(),
+            auth_token: ws_tok.token.clone(),
+            peer_prefix: "worker".into(),
+            mode: RemoteHubMode::Paired,
+            enabled: true,
+            auto_sync_peers: false,
+            exposed_remote_peers: None,
+            last_seen_at: None,
+            last_error: None,
+            created_at: 0,
+            updated_at: 0,
+        })
+        .unwrap();
+
+    // Create sample local workspace with .env (must be filtered out!).
+    let local_ws = tmp.path().join("project");
+    fs::create_dir_all(local_ws.join("src")).unwrap();
+    fs::write(local_ws.join("src/a.txt"), "v1 a\n").unwrap();
+    fs::write(local_ws.join("src/b.txt"), "v1 b\n").unwrap();
+    fs::write(local_ws.join(".env"), "TOP_SECRET=nope").unwrap();
+
+    let preview = preview_local_workspace(&origin, local_ws.to_str().unwrap(), Some("proj-e2e"))
+        .await
+        .unwrap();
+    assert_eq!(preview.total_files, 2);
+    assert!(preview.denied_count >= 1);
+    assert!(preview.requires_confirmation);
+
+    // Unconfirmed initial seed returns confirmation prompt without transferring.
+    let unconfirmed = seed_projection_to_remote(
+        &origin,
+        SeedProjectionRequest {
+            workspace_path: local_ws.to_str().unwrap().into(),
+            peer_hub_id: "hub-worker".into(),
+            projection_id: Some("proj-e2e".into()),
+            confirmed: false,
+            init_git_baseline: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        unconfirmed.get("requires_confirmation").and_then(Value::as_bool),
+        Some(true)
+    );
+
+    // Confirmed seed pushes full archive & materializes sandbox on worker.
+    let seeded = seed_projection_to_remote(
+        &origin,
+        SeedProjectionRequest {
+            workspace_path: local_ws.to_str().unwrap().into(),
+            peer_hub_id: "hub-worker".into(),
+            projection_id: Some("proj-e2e".into()),
+            confirmed: true,
+            init_git_baseline: true,
+        },
+    )
+    .await
+    .unwrap();
+    // Note: in this single-process test both hubs share FLOCK_HOME so the worker already sees
+    // the local content-addressed blobs (proving zero-byte dedup!).
+    assert_eq!(seeded.get("ok").and_then(Value::as_bool), Some(true));
+
+    let worker_rec = worker.store.get_workspace_projection("proj-e2e").unwrap().unwrap();
+    assert_eq!(worker_rec.role, ProjectionRole::Worker);
+    let sb = std::path::PathBuf::from(worker_rec.sandbox_path.unwrap());
+    assert!(sb.join("src/a.txt").is_file());
+    assert!(!sb.join(".env").exists());
+
+    // Simulate remote agent editing a.txt, deleting b.txt, adding c.txt.
+    fs::write(sb.join("src/a.txt"), "v2 from worker\n").unwrap();
+    fs::remove_file(sb.join("src/b.txt")).unwrap();
+    fs::write(sb.join("src/c.txt"), "new from worker\n").unwrap();
+
+    // Pull candidate diff back to origin & auto-apply (conflict-free -> succeeds with backup).
+    let (_, cand) = pull_candidate_for_projection(&origin, "proj-e2e")
+        .await
+        .unwrap();
+    assert!(cand.diff.added.contains(&"src/c.txt".to_string()));
+    assert!(cand.diff.modified.contains(&"src/a.txt".to_string()));
+    assert!(cand.diff.deleted.contains(&"src/b.txt".to_string()));
+
+    let applied = apply_origin_candidate(&origin, "proj-e2e").unwrap();
+    assert!(applied.applied);
+    assert!(applied.backup_dir.is_some());
+    assert_eq!(fs::read_to_string(local_ws.join("src/a.txt")).unwrap(), "v2 from worker\n");
+    assert!(!local_ws.join("src/b.txt").exists());
+    assert_eq!(fs::read_to_string(local_ws.join("src/c.txt")).unwrap(), "new from worker\n");
+
+    // Verify storage summary exposes real path and byte size, and DELETE removes sandbox cleanly.
+    let storage = build_storage_summary(&worker).unwrap();
+    assert!(storage.total_bytes > 0);
+    let item = storage
+        .items
+        .iter()
+        .find(|i| i.projection_id == "proj-e2e")
+        .unwrap();
+    assert!(item.path_exists);
+    assert!(item.size_bytes > 0);
+
+    let gc = delete_projection_and_gc(&worker, "proj-e2e").unwrap();
+    assert_eq!(gc.deleted_sandboxes.len(), 1);
+    assert!(!sb.exists());
+}
+
+#[tokio::test]
+async fn workspace_projection_mixed_conflict_halts_batch_and_goal_verify_runs_on_new_code() {
+    let tmp = TempDir::new().unwrap();
+    unsafe {
+        std::env::set_var("FLOCK_HOME", tmp.path().join("flock-home"));
+    }
+
+    let mut w_cfg = FederationConfig::default();
+    w_cfg.enabled = true;
+    w_cfg.listen_mode = FederationListenMode::LoopbackOnly;
+    w_cfg.workspace_projection_enabled = true;
+    let (worker, worker_url) = spawn_test_hub(&tmp, "worker-goal", w_cfg, Some("wadm".into())).await;
+    let w_node_id = worker.federation.config_snapshot().await.node_id;
+
+    let mut o_cfg = FederationConfig::default();
+    o_cfg.enabled = true;
+    o_cfg.listen_mode = FederationListenMode::LoopbackOnly;
+    o_cfg.projection_auto_apply = true;
+    let (origin, _origin_url) =
+        spawn_test_hub(&tmp, "origin-goal", o_cfg, Some("oadm".into())).await;
+    let o_node_id = origin.federation.config_snapshot().await.node_id;
+
+    let ws_tok = worker
+        .federation
+        .create_inbound_token(CreateFederationTokenRequest {
+            label: "origin-ws-goal".into(),
+            remote_node_id: Some(o_node_id.clone()),
+            scopes: Some(vec![
+                flock_core::INFO.into(),
+                flock_core::WORKSPACE_SEED.into(),
+                flock_core::WORKSPACE_FETCH.into(),
+            ]),
+            preset: None,
+        })
+        .await
+        .unwrap();
+
+    origin
+        .store
+        .upsert_remote_hub(&RemoteHubRecord {
+            id: "hub-worker-goal".into(),
+            remote_node_id: Some(w_node_id),
+            display_name: "Worker Goal".into(),
+            os: Some("macos".into()),
+            url: worker_url,
+            fallback_urls: Vec::new(),
+            auth_token: ws_tok.token,
+            peer_prefix: "wg".into(),
+            mode: RemoteHubMode::Paired,
+            enabled: true,
+            auto_sync_peers: false,
+            exposed_remote_peers: None,
+            last_seen_at: None,
+            last_error: None,
+            created_at: 0,
+            updated_at: 0,
+        })
+        .unwrap();
+
+    let local_ws = tmp.path().join("goal-proj");
+    fs::create_dir_all(&local_ws).unwrap();
+    fs::write(local_ws.join("alpha.txt"), "base-alpha\n").unwrap();
+    fs::write(local_ws.join("beta.txt"), "base-beta\n").unwrap();
+
+    let seed = seed_projection_to_remote(
+        &origin,
+        SeedProjectionRequest {
+            workspace_path: local_ws.to_str().unwrap().into(),
+            peer_hub_id: "hub-worker-goal".into(),
+            projection_id: Some("proj-goal".into()),
+            confirmed: true,
+            init_git_baseline: false,
+        },
+    )
+    .await
+    .unwrap();
+    let base_rev = seed["revision"].as_str().unwrap().to_string();
+
+    let worker_rec = worker
+        .store
+        .get_workspace_projection("proj-goal")
+        .unwrap()
+        .unwrap();
+    let sb = std::path::PathBuf::from(worker_rec.sandbox_path.unwrap());
+    // Remote edits BOTH alpha and beta.
+    fs::write(sb.join("alpha.txt"), "remote-alpha\n").unwrap();
+    fs::write(sb.join("beta.txt"), "remote-beta\n").unwrap();
+
+    // Local conflicts on beta -> whole batch MUST halt without touching alpha!
+    fs::write(local_ws.join("beta.txt"), "local-conflict-beta\n").unwrap();
+    let _ = pull_candidate_for_projection(&origin, "proj-goal")
+        .await
+        .unwrap();
+    let res = apply_origin_candidate(&origin, "proj-goal").unwrap();
+    assert!(!res.applied);
+    assert_eq!(res.conflicts.len(), 1);
+    assert_eq!(res.conflicts[0].path, "beta.txt");
+    assert_eq!(
+        fs::read_to_string(local_ws.join("alpha.txt")).unwrap(),
+        "base-alpha\n"
+    );
+
+    // Resolve beta back to base, then simulate remote Goal task reporting Done.
+    fs::write(local_ws.join("beta.txt"), "base-beta\n").unwrap();
+    let now = flock_core::now_unix_ms();
+    let room = flock_core::Room {
+        id: "room-goal-proj-1".into(),
+        title: "Goal Proj Test".into(),
+        archived: false,
+        goal_id: Some("goal-proj-1".into()),
+        cloud_opt_in_peers: Vec::new(),
+        created_at: now,
+        updated_at: now,
+    };
+    let goal = flock_core::Goal {
+        id: "goal-proj-1".into(),
+        title: "Projection Goal".into(),
+        description: "Verify remote write + local verify".into(),
+        acceptance: None,
+        workspace_path: local_ws.to_str().unwrap().into(),
+        canonical_workspace: local_ws.to_str().unwrap().into(),
+        origin_peer: "human".into(),
+        origin_session: None,
+        room_id: room.id.clone(),
+        status: flock_core::GoalStatus::Active,
+        callback_mode: flock_core::GoalCallbackMode::Notify,
+        lease_timeout_secs: 120,
+        parent_goal_id: None,
+        parent_task_id: None,
+        root_goal_id: None,
+        depth: 0,
+        created_at: now,
+        updated_at: now,
+    };
+    let task = flock_core::GoalTask {
+        id: "gtask-proj-1".into(),
+        goal_id: goal.id.clone(),
+        key: "code".into(),
+        title: "Edit files remotely".into(),
+        instruction: "edit".into(),
+        assignee_peer: "wg:codex".into(),
+        blocked_by: Vec::new(),
+        workspace_path: Some(local_ws.to_str().unwrap().into()),
+        projection: Some(flock_core::ProjectionRef {
+            projection_id: "proj-goal".into(),
+            base_revision: base_rev,
+        }),
+        lock_key: None,
+        blocked_by_lock_holder: None,
+        verify_cmd: Some("grep -q 'remote-alpha' alpha.txt && grep -q 'remote-beta' beta.txt".into()),
+        status: flock_core::GoalTaskStatus::Running,
+        completion_source: None,
+        approved_by: Some("human".into()),
+        summary: None,
+        question: None,
+        pending_answer: None,
+        verify_output: None,
+        worker_session_id: None,
+        dispatch_message_id: None,
+        delivery_id: None,
+        attempt: 1,
+        retry_count: 0,
+        started_at: Some(now),
+        lease_expires_at: Some(now + 120_000),
+        created_at: now,
+        updated_at: now,
+    };
+    origin
+        .store
+        .create_goal_with_tasks(&room, &goal, &[task], &flock_core::GoalEvent {
+            id: "gevt-init".into(),
+            goal_id: goal.id.clone(),
+            task_id: None,
+            kind: "created".into(),
+            detail: "init".into(),
+            created_at: now,
+        })
+        .unwrap();
+
+    flock_hub::goal::handle_remote_task_report(
+        &origin,
+        "gtask-proj-1",
+        flock_core::GoalTaskStatus::Done,
+        Some("done remotely".into()),
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let updated = origin.store.get_goal_task("gtask-proj-1").unwrap().unwrap();
+    assert_eq!(updated.status, flock_core::GoalTaskStatus::Done);
+    assert_eq!(
+        updated.completion_source.as_deref(),
+        Some("verified_local_projection")
+    );
+    assert_eq!(
+        fs::read_to_string(local_ws.join("alpha.txt")).unwrap(),
+        "remote-alpha\n"
+    );
+}

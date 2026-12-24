@@ -10,9 +10,10 @@ use axum::{
     Json,
 };
 use flock_core::{
-    federation_scopes_allow, FederationConfig, FederationListenMode, CLOUD_INBOX, CLOUD_REPLY,
-    DISPATCH, GOALS,
-    INFO, PEERS, PUSH, ROOMS_READ, SESSIONS, SESSIONGRAPH, WS, WORK_RECORD,
+    federation_scopes_allow, federation_workspace_scopes_allow, FederationConfig,
+    FederationListenMode, CLOUD_INBOX, CLOUD_REPLY, DISPATCH, GOALS, INFO, PEERS, PUSH,
+    ROOMS_READ, SESSIONS, SESSIONGRAPH, WORKSPACE_FETCH, WORKSPACE_SEED, WORKSPACE_SUBMIT,
+    WORK_RECORD, WS,
 };
 use serde_json::json;
 use std::net::IpAddr;
@@ -343,10 +344,43 @@ fn is_federation_protocol_route(path: &str) -> bool {
             .strip_prefix("/api/v1/federation/rooms/")
             .and_then(|r| r.strip_suffix("/messages"))
             .is_some_and(|id| !id.is_empty() && !id.contains('/') && !id.contains(".."))
+        || is_workspace_federation_route(path)
+}
+
+fn is_workspace_federation_route(path: &str) -> bool {
+    required_workspace_federation_scope(path).is_some()
+}
+
+fn required_workspace_federation_scope(path: &str) -> Option<&'static str> {
+    let rest = path.strip_prefix("/api/v1/federation/workspaces/")?;
+    let mut parts = rest.split('/');
+    let id = parts.next()?;
+    if id.is_empty() || id.contains("..") {
+        return None;
+    }
+    let tail: Vec<&str> = parts.collect();
+    match tail.as_slice() {
+        ["seed", "manifest"] | ["seed", "archive"] | ["seed", "commit"] => Some(WORKSPACE_SEED),
+        ["seed", "blobs", hash] if !hash.is_empty() && !hash.contains("..") => Some(WORKSPACE_SEED),
+        ["candidate", "manifest"] | ["ack"] => Some(WORKSPACE_FETCH),
+        ["candidate", "blobs", hash] if !hash.is_empty() && !hash.contains("..") => {
+            Some(WORKSPACE_FETCH)
+        }
+        ["candidate", "submit"] => Some(WORKSPACE_SUBMIT),
+        _ => None,
+    }
+}
+
+/// Returns true when `scope` is one of the explicit-only workspace projection scopes.
+pub fn is_workspace_explicit_scope(scope: &str) -> bool {
+    matches!(scope, WORKSPACE_SEED | WORKSPACE_FETCH | WORKSPACE_SUBMIT)
 }
 
 /// Returns the scope required to call a federation protocol route.
 pub fn required_federation_scope(path: &str) -> Option<&'static str> {
+    if let Some(ws_scope) = required_workspace_federation_scope(path) {
+        return Some(ws_scope);
+    }
     match path {
         "/ws/federation" => Some(WS),
         "/api/v1/federation/info" | "/api/v1/federation/skill" => Some(INFO),
@@ -466,7 +500,12 @@ pub async fn bearer_auth_middleware(
             let Some(required_scope) = required_federation_scope(&path) else {
                 return forbidden("federation token is restricted to federation endpoints");
             };
-            if !federation_scopes_allow(&matched.scopes, required_scope) {
+            let allowed = if is_workspace_explicit_scope(required_scope) {
+                federation_workspace_scopes_allow(&matched.scopes, required_scope)
+            } else {
+                federation_scopes_allow(&matched.scopes, required_scope)
+            };
+            if !allowed {
                 return forbidden(&format!(
                     "federation token lacks required scope '{required_scope}'"
                 ));

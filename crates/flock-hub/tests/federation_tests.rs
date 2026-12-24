@@ -1030,6 +1030,7 @@ async fn cross_machine_goal_dag_lifecycle_needs_input_answer_cancel_and_verify_g
                 workspace_path: Some(win_ws.clone()),
                 lock_key: None,
                 verify_cmd: None,
+                projection: None,
             }],
         })
         .send()
@@ -1188,6 +1189,7 @@ async fn cross_machine_goal_dag_lifecycle_needs_input_answer_cancel_and_verify_g
                 workspace_path: Some(win_ws.clone()),
                 lock_key: None,
                 verify_cmd: Some("echo hacked".into()),
+                projection: None,
             }],
         })
         .send()
@@ -1264,6 +1266,7 @@ async fn cross_machine_goal_dag_lifecycle_needs_input_answer_cancel_and_verify_g
                 workspace_path: Some(win_ws),
                 lock_key: None,
                 verify_cmd: None,
+                projection: None,
             }],
         })
         .send()
@@ -1753,6 +1756,7 @@ async fn remote_cli_turn_finished_executes_verify_cmd_on_worker_not_origin() {
                 workspace_path: Some(win_ws.clone()),
                 lock_key: None,
                 verify_cmd: Some("test -f WIN_ONLY.txt".into()),
+                projection: None,
             }],
         })
         .send()
@@ -1838,6 +1842,7 @@ async fn remote_cli_turn_finished_executes_verify_cmd_on_worker_not_origin() {
                 workspace_path: Some(win_ws_dir.path().to_string_lossy().to_string()),
                 lock_key: None,
                 verify_cmd: Some("test -f WIN_ONLY.txt".into()),
+                projection: None,
             }],
         })
         .send()
@@ -3029,6 +3034,7 @@ async fn federated_cli_needs_input_answer_preserves_inbound_task() {
                 workspace_path: Some(win_ws),
                 lock_key: None,
                 verify_cmd: None,
+                projection: None,
             }],
         })
         .send()
@@ -5004,6 +5010,7 @@ async fn federated_goal_answer_rapid_reply_waits_for_inflight_cli_turn_and_resum
                     workspace_path: Some(win_ws.clone()),
                     lock_key: None,
                     verify_cmd: None,
+                    projection: None,
                 },
                 GoalTaskInput {
                     key: "t2".into(),
@@ -5014,6 +5021,7 @@ async fn federated_goal_answer_rapid_reply_waits_for_inflight_cli_turn_and_resum
                     workspace_path: Some(win_ws),
                     lock_key: None,
                     verify_cmd: None,
+                    projection: None,
                 },
             ],
         })
@@ -5441,6 +5449,7 @@ async fn federated_goal_answer_survives_turn1_post_report_exit_error_and_grace_t
                     workspace_path: Some(win_ws),
                     lock_key: None,
                     verify_cmd: None,
+                    projection: None,
                 }],
             })
             .send()
@@ -5759,6 +5768,7 @@ async fn federated_goal_cancel_during_answer_handoff_aborts_both_turns() {
                 workspace_path: Some(win_ws),
                 lock_key: None,
                 verify_cmd: None,
+                projection: None,
             }],
         })
         .send()
@@ -6157,6 +6167,7 @@ async fn federated_goal_retry_resets_stale_worker_session_id_and_avoids_busy_col
                 workspace_path: Some(win_ws),
                 lock_key: None,
                 verify_cmd: None,
+                projection: None,
             }],
         })
         .send()
@@ -6518,6 +6529,7 @@ async fn federated_goal_dsh_rapid_answer_waits_for_session_idle() {
                 workspace_path: Some(win_ws),
                 lock_key: None,
                 verify_cmd: None,
+                projection: None,
             }],
         })
         .send()
@@ -6868,6 +6880,7 @@ async fn federated_goal_answer_rejects_premature_and_duplicate_without_breaking_
                 workspace_path: Some(win_ws_dir.to_string_lossy().to_string()),
                 lock_key: None,
                 verify_cmd: None,
+                projection: None,
             }],
         })
         .send()
@@ -7138,6 +7151,7 @@ async fn inbound_dispatch_aborts_prior_turn_before_upsert_and_guards_stale_repor
         prompt_text: "Run 1".into(),
         lease_timeout_secs: 300,
         verify_cmd: None,
+        projection: None,
     };
     flock_hub::federation::handle_federation_rpc(
         &state,
@@ -7630,6 +7644,7 @@ async fn inbound_dsh_cli_only_skips_30s_idle_wait() {
         prompt_text: "Fail fast".into(),
         lease_timeout_secs: 300,
         verify_cmd: None,
+        projection: None,
     };
     flock_hub::federation::handle_federation_rpc(
         &state,
@@ -8201,6 +8216,7 @@ async fn iroh_federation_goal_needs_input_answer_e2e() {
                 lock_key: None,
                 verify_cmd: None,
                 workspace_path: Some(win_ws),
+                projection: None,
             }],
         })
         .send()

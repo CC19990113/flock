@@ -473,6 +473,13 @@ impl GoalStatusFilterParam {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct ProjectionRefParam {
+    pub projection_id: String,
+    pub base_revision: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct GoalTaskInputParam {
     /// Short unique key within the goal (e.g. "db", "api", "ui"), used in blocked_by.
     pub key: String,
@@ -489,6 +496,9 @@ pub struct GoalTaskInputParam {
     /// Optional workspace path override for this task (essential when assigning tasks to remote machines with different OS paths).
     #[serde(default)]
     pub workspace_path: Option<String>,
+    /// Optional workspace projection handle `{ projection_id, base_revision }` so remote workers execute inside an isolated synced sandbox.
+    #[serde(default)]
+    pub projection: Option<ProjectionRefParam>,
     /// Optional resource lock key (defaults to workspace-wide exclusive lock; use distinct keys for parallel tasks, or "global:<name>" for cross-workspace locks).
     #[serde(default)]
     pub lock_key: Option<String>,
@@ -1134,6 +1144,10 @@ impl FlockMcpServer {
                             assignee_peer: t.assignee_peer,
                             blocked_by: t.blocked_by,
                             workspace_path: t.workspace_path,
+                            projection: t.projection.map(|p| flock_core::ProjectionRef {
+                                projection_id: p.projection_id,
+                                base_revision: p.base_revision,
+                            }),
                             lock_key: t.lock_key,
                             verify_cmd: t.verify_cmd,
                         }
@@ -1364,6 +1378,207 @@ impl FlockMcpServer {
             }
         }
     }
+
+    #[tool(description = "Manage cross-machine workspace projections (isolated remote sandboxes with BLAKE3 content-addressed manifests, hard secret deny-list, backup-before-auto-apply, and storage GC): operation='preview' | 'seed' | 'status' | 'diff' | 'apply' | 'rollback' | 'storage' | 'cleanup'.")]
+    async fn flock_workspace(
+        &self,
+        Parameters(params): Parameters<WorkspaceParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        match params.operation {
+            WorkspaceOperationParam::Preview => {
+                let ws = params
+                    .workspace_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ErrorData::invalid_params("preview requires workspace_path", None)
+                    })?;
+                let res = crate::workspace_sync::preview_local_workspace(
+                    &self.state,
+                    ws,
+                    params.projection_id.as_deref(),
+                )
+                .await
+                .map_err(map_flock_err)?;
+                json_result(serde_json::to_value(res).unwrap_or(Value::Null))
+            }
+            WorkspaceOperationParam::Seed => {
+                let ws = params
+                    .workspace_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ErrorData::invalid_params("seed requires workspace_path", None)
+                    })?;
+                let hub_id = params
+                    .peer_hub_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ErrorData::invalid_params("seed requires peer_hub_id", None)
+                    })?;
+                let req = crate::workspace_sync::SeedProjectionRequest {
+                    workspace_path: ws.to_string(),
+                    peer_hub_id: hub_id.to_string(),
+                    projection_id: params.projection_id,
+                    confirmed: params.confirmed.unwrap_or(false),
+                    init_git_baseline: params.init_git_baseline.unwrap_or(true),
+                };
+                let res = crate::workspace_sync::seed_projection_to_remote(&self.state, req)
+                    .await
+                    .map_err(map_flock_err)?;
+                json_result(res)
+            }
+            WorkspaceOperationParam::Status => {
+                if let Some(pid) = params
+                    .projection_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let rec = self
+                        .state
+                        .store
+                        .get_workspace_projection(pid)
+                        .map_err(map_flock_err)?
+                        .ok_or_else(|| {
+                            ErrorData::invalid_params(format!("unknown projection '{pid}'"), None)
+                        })?;
+                    json_result(serde_json::to_value(rec).unwrap_or(Value::Null))
+                } else {
+                    let list = self
+                        .state
+                        .store
+                        .list_workspace_projections()
+                        .map_err(map_flock_err)?;
+                    json_result(serde_json::to_value(list).unwrap_or(Value::Null))
+                }
+            }
+            WorkspaceOperationParam::Diff => {
+                let pid = params
+                    .projection_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ErrorData::invalid_params("diff requires projection_id", None)
+                    })?;
+                if params.refresh.unwrap_or(true) {
+                    let _ = crate::workspace_sync::pull_candidate_for_projection(&self.state, pid)
+                        .await
+                        .map_err(map_flock_err)?;
+                }
+                let res = crate::workspace_sync::compute_origin_apply_preview(&self.state, pid)
+                    .map_err(map_flock_err)?;
+                json_result(serde_json::to_value(res).unwrap_or(Value::Null))
+            }
+            WorkspaceOperationParam::Apply => {
+                let pid = params
+                    .projection_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ErrorData::invalid_params("apply requires projection_id", None)
+                    })?;
+                let res = crate::workspace_sync::apply_origin_candidate(&self.state, pid)
+                    .map_err(map_flock_err)?;
+                json_result(serde_json::to_value(res).unwrap_or(Value::Null))
+            }
+            WorkspaceOperationParam::Rollback => {
+                let pid = params
+                    .projection_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ErrorData::invalid_params("rollback requires projection_id", None)
+                    })?;
+                let rec = self
+                    .state
+                    .store
+                    .get_workspace_projection(pid)
+                    .map_err(map_flock_err)?
+                    .ok_or_else(|| {
+                        ErrorData::invalid_params(format!("unknown projection '{pid}'"), None)
+                    })?;
+                let local_root = std::path::PathBuf::from(
+                    rec.origin_workspace.as_deref().ok_or_else(|| {
+                        ErrorData::invalid_params("projection has no origin_workspace", None)
+                    })?,
+                );
+                let backup_dir = std::path::PathBuf::from(
+                    rec.last_backup_dir.as_deref().ok_or_else(|| {
+                        ErrorData::invalid_params("no backup available for rollback", None)
+                    })?,
+                );
+                let restored = flock_sync::rollback_backup(&backup_dir, &local_root)
+                    .map_err(map_flock_err)?;
+                json_result(json!({ "ok": true, "projection_id": pid, "restored_files": restored }))
+            }
+            WorkspaceOperationParam::Storage => {
+                let summary = crate::workspace_sync::build_storage_summary(&self.state)
+                    .map_err(map_flock_err)?;
+                json_result(serde_json::to_value(summary).unwrap_or(Value::Null))
+            }
+            WorkspaceOperationParam::Cleanup => {
+                let res = if let Some(pid) = params
+                    .projection_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    crate::workspace_sync::delete_projection_and_gc(&self.state, pid)
+                        .map_err(map_flock_err)?
+                } else {
+                    crate::workspace_sync::run_projection_gc(&self.state)
+                        .map_err(map_flock_err)?
+                };
+                json_result(serde_json::to_value(res).unwrap_or(Value::Null))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceOperationParam {
+    Preview,
+    Seed,
+    Status,
+    Diff,
+    Apply,
+    Rollback,
+    Storage,
+    Cleanup,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceParams {
+    /// Operation: "preview", "seed", "status", "diff", "apply", "rollback", "storage", or "cleanup".
+    pub operation: WorkspaceOperationParam,
+    /// Local workspace path (required for "preview" and "seed").
+    #[serde(default)]
+    pub workspace_path: Option<String>,
+    /// Remote hub ID, peer prefix, or remote_node_id (required for "seed").
+    #[serde(default)]
+    pub peer_hub_id: Option<String>,
+    /// Projection ID (optional for "preview"/"seed"/"status"/"cleanup"; required for "diff"/"apply"/"rollback").
+    #[serde(default)]
+    pub projection_id: Option<String>,
+    /// Explicit confirmation for initial seed or when secret-scan warnings exist.
+    #[serde(default)]
+    pub confirmed: Option<bool>,
+    /// Initialize synthetic `.git` baseline inside the remote sandbox (default true).
+    #[serde(default)]
+    pub init_git_baseline: Option<bool>,
+    /// Pull latest candidate from remote worker before computing diff (default true).
+    #[serde(default)]
+    pub refresh: Option<bool>,
 }
 
 fn compact_goal_detail_json(detail: &flock_core::GoalDetail) -> Value {

@@ -599,6 +599,7 @@ pub async fn validate_and_create_goal(
             assignee_peer: resolved_assignees[idx].clone(),
             blocked_by: normalized_deps[idx].clone(),
             workspace_path: task_workspace_path,
+            projection: t.projection.clone(),
             lock_key: Some(normalized_lock),
             blocked_by_lock_holder: None,
             verify_cmd,
@@ -1042,6 +1043,7 @@ async fn dispatch_claimed_task(
                         &prompt_text,
                         goal.lease_timeout_secs,
                         task.verify_cmd.clone(),
+                        task.projection.clone(),
                     )
                     .await
                     .map(|()| (ephemeral_delivery.target_session.clone(), "remote".to_string()))
@@ -1286,6 +1288,7 @@ pub async fn handle_task_report(
                     assignee_peer: inbound.remote_peer_id,
                     blocked_by: Vec::new(),
                     workspace_path: inbound.workspace_path,
+                    projection: None,
                     lock_key: None,
                     blocked_by_lock_holder: None,
                     verify_cmd: inbound.verify_cmd,
@@ -2753,6 +2756,177 @@ pub async fn handle_remote_task_report(
     let allowed_from = &[GoalTaskStatus::Running, GoalTaskStatus::NeedsReview];
     match status {
         GoalTaskStatus::Done => {
+            if let Some(ref proj_ref) = task.projection {
+                // Pull remote candidate diff, run 3-way conflict check, auto-apply (with backup) if clean,
+                // and run verify_cmd locally against the UPDATED workspace (never against stale local code).
+                let pull_res =
+                    crate::workspace_sync::pull_candidate_for_projection(state, &proj_ref.projection_id)
+                        .await;
+                if let Err(err) = pull_res {
+                    let msg = format!(
+                        "Remote worker '{}' finished, but pulling projection '{}' failed: {err}",
+                        task.assignee_peer, proj_ref.projection_id
+                    );
+                    if let Some((detail, _, _)) = state.store.transition_task_and_release_lock(
+                        &task.id,
+                        allowed_from,
+                        GoalTaskStatus::NeedsReview,
+                        summary_opt,
+                        Some(msg.clone()),
+                        verify_opt,
+                        false,
+                        "projection_pull_failed",
+                        &msg,
+                        now_unix_ms(),
+                    )? {
+                        state.broadcast_ui(WsUiEvent::GoalUpdated(detail.clone()));
+                    }
+                    return Ok(());
+                }
+
+                let cfg = state.federation.config_snapshot().await;
+                if !cfg.projection_auto_apply {
+                    let msg = format!(
+                        "Remote worker '{}' finished; candidate pulled for projection '{}'. Manual apply required (projection_auto_apply=false).",
+                        task.assignee_peer, proj_ref.projection_id
+                    );
+                    if let Some((detail, _, _)) = state.store.transition_task_and_release_lock(
+                        &task.id,
+                        allowed_from,
+                        GoalTaskStatus::NeedsReview,
+                        summary_opt,
+                        Some(msg.clone()),
+                        verify_opt,
+                        false,
+                        "projection_review_required",
+                        &msg,
+                        now_unix_ms(),
+                    )? {
+                        state.broadcast_ui(WsUiEvent::GoalUpdated(detail.clone()));
+                    }
+                    return Ok(());
+                }
+
+                let apply_res =
+                    crate::workspace_sync::apply_origin_candidate(state, &proj_ref.projection_id);
+                let apply_out = match apply_res {
+                    Ok(out) => out,
+                    Err(err) => {
+                        let msg = format!(
+                            "Auto-apply failed for projection '{}': {err}",
+                            proj_ref.projection_id
+                        );
+                        if let Some((detail, _, _)) = state.store.transition_task_and_release_lock(
+                            &task.id,
+                            allowed_from,
+                            GoalTaskStatus::NeedsReview,
+                            summary_opt,
+                            Some(msg.clone()),
+                            verify_opt,
+                            false,
+                            "projection_apply_failed",
+                            &msg,
+                            now_unix_ms(),
+                        )? {
+                            state.broadcast_ui(WsUiEvent::GoalUpdated(detail.clone()));
+                        }
+                        return Ok(());
+                    }
+                };
+                if !apply_out.applied || !apply_out.conflicts.is_empty() {
+                    let msg = format!(
+                        "Projection '{}' has {} conflict(s); auto-apply halted whole batch for preview.",
+                        proj_ref.projection_id,
+                        apply_out.conflicts.len()
+                    );
+                    if let Some((detail, _, _)) = state.store.transition_task_and_release_lock(
+                        &task.id,
+                        allowed_from,
+                        GoalTaskStatus::NeedsReview,
+                        summary_opt,
+                        Some(msg.clone()),
+                        verify_opt,
+                        false,
+                        "projection_conflict",
+                        &msg,
+                        now_unix_ms(),
+                    )? {
+                        state.broadcast_ui(WsUiEvent::GoalUpdated(detail.clone()));
+                    }
+                    return Ok(());
+                }
+
+                // If task carries a verify_cmd, execute it locally on the newly applied origin workspace!
+                if let Some(ref cmd) = task.verify_cmd {
+                    let ws_for_verify = state
+                        .store
+                        .get_workspace_projection(&proj_ref.projection_id)?
+                        .and_then(|r| r.origin_workspace)
+                        .or_else(|| task.workspace_path.clone())
+                        .unwrap_or_default();
+                    if !ws_for_verify.trim().is_empty() {
+                        let timeout_secs = state
+                            .store
+                            .get_goal_detail(&task.goal_id)?
+                            .map(|d| d.goal.lease_timeout_secs)
+                            .unwrap_or(900);
+                        let outcome = run_verify_cmd_with_lease_renewal(
+                            state,
+                            &task.id,
+                            &ws_for_verify,
+                            cmd,
+                            timeout_secs,
+                        )
+                        .await;
+                        let truncated = Some(truncate_utf8_tail(&outcome.output_tail, MAX_VERIFY_OUTPUT_BYTES));
+                        if outcome.passed {
+                            if let Some((detail, updated_task, _)) =
+                                state.store.transition_task_and_release_lock(
+                                    &task.id,
+                                    allowed_from,
+                                    GoalTaskStatus::Done,
+                                    summary_opt,
+                                    None,
+                                    truncated,
+                                    true,
+                                    "verified_local_projection",
+                                    &format!(
+                                        "Projection '{}' applied ({} written, {} deleted) and local verify_cmd passed",
+                                        proj_ref.projection_id,
+                                        apply_out.written_files,
+                                        apply_out.deleted_files
+                                    ),
+                                    now_unix_ms(),
+                                )?
+                            {
+                                after_task_done(state, &detail, &updated_task).await;
+                            }
+                        } else if let Some((detail, _, _)) =
+                            state.store.transition_task_and_release_lock(
+                                &task.id,
+                                allowed_from,
+                                GoalTaskStatus::NeedsReview,
+                                summary_opt,
+                                Some(format!(
+                                    "Local verify_cmd failed after applying projection '{}'.",
+                                    proj_ref.projection_id
+                                )),
+                                truncated,
+                                false,
+                                "verify_failed_local_projection",
+                                &format!(
+                                    "Projection '{}' applied but local verify_cmd failed",
+                                    proj_ref.projection_id
+                                ),
+                                now_unix_ms(),
+                            )?
+                        {
+                            state.broadcast_ui(WsUiEvent::GoalUpdated(detail.clone()));
+                        }
+                        return Ok(());
+                    }
+                }
+            }
             if let Some((detail, updated_task, _)) = state.store.transition_task_and_release_lock(
                 &task.id,
                 allowed_from,

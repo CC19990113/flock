@@ -12,6 +12,7 @@ pub mod routes;
 pub mod state;
 pub mod stdio_cmd;
 pub mod web_ui;
+pub mod workspace_sync;
 pub mod ws;
 
 use axum::{
@@ -433,6 +434,42 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             "/api/v1/federation/pair/requests/{id}/reject",
             post(federation::reject_pair_request_route),
         )
+        .route(
+            "/api/v1/workspaces/projections",
+            get(workspace_sync::admin_list_projections_route),
+        )
+        .route(
+            "/api/v1/workspaces/storage",
+            get(workspace_sync::admin_storage_summary_route),
+        )
+        .route(
+            "/api/v1/workspaces/projections/preview",
+            post(workspace_sync::admin_preview_route),
+        )
+        .route(
+            "/api/v1/workspaces/projections/seed",
+            post(workspace_sync::admin_seed_route),
+        )
+        .route(
+            "/api/v1/workspaces/projections/{id}/diff",
+            get(workspace_sync::admin_diff_route),
+        )
+        .route(
+            "/api/v1/workspaces/projections/{id}/apply",
+            post(workspace_sync::admin_apply_route),
+        )
+        .route(
+            "/api/v1/workspaces/projections/{id}/rollback",
+            post(workspace_sync::admin_rollback_route),
+        )
+        .route(
+            "/api/v1/workspaces/projections/{id}",
+            axum::routing::delete(workspace_sync::admin_delete_projection_route),
+        )
+        .route(
+            "/api/v1/workspaces/storage/gc",
+            post(workspace_sync::admin_gc_route),
+        )
         .route("/ws/ui", get(ws::ws_ui_handler))
         .route_layer(middleware::from_fn(auth::require_admin_middleware))
         .with_state(Arc::clone(&state));
@@ -561,6 +598,40 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         .route(
             "/api/v1/federation/pair/status/{id}",
             get(federation::poll_pair_status_route),
+        )
+        .route(
+            "/api/v1/federation/workspaces/{id}/seed/manifest",
+            post(workspace_sync::fed_seed_manifest_route),
+        )
+        .route(
+            "/api/v1/federation/workspaces/{id}/seed/blobs/{hash}",
+            post(workspace_sync::fed_seed_blob_route).layer(axum::extract::DefaultBodyLimit::max(
+                workspace_sync::MAX_WORKSPACE_ARCHIVE_HTTP_BYTES,
+            )),
+        )
+        .route(
+            "/api/v1/federation/workspaces/{id}/seed/archive",
+            post(workspace_sync::fed_seed_archive_route).layer(
+                axum::extract::DefaultBodyLimit::max(
+                    workspace_sync::MAX_WORKSPACE_ARCHIVE_HTTP_BYTES,
+                ),
+            ),
+        )
+        .route(
+            "/api/v1/federation/workspaces/{id}/seed/commit",
+            post(workspace_sync::fed_seed_commit_route),
+        )
+        .route(
+            "/api/v1/federation/workspaces/{id}/candidate/manifest",
+            get(workspace_sync::fed_candidate_manifest_route),
+        )
+        .route(
+            "/api/v1/federation/workspaces/{id}/candidate/blobs/{hash}",
+            get(workspace_sync::fed_candidate_blob_route),
+        )
+        .route(
+            "/api/v1/federation/workspaces/{id}/ack",
+            post(workspace_sync::fed_ack_route),
         )
         .with_state(Arc::clone(&state))
         .merge(admin_router)
@@ -763,6 +834,7 @@ async fn init_and_spawn_workers(state: &Arc<HubState>) {
         }
     }
     spawn_queue_worker(Arc::clone(state));
+    workspace_sync::spawn_projection_ttl_sweeper(Arc::clone(state));
     state.spawn_antigravity_reply_worker();
     goal::spawn_goal_worker(Arc::clone(state));
     spawn_command_log_watcher(Arc::clone(state));
