@@ -1482,6 +1482,26 @@ pub fn backups_dir() -> PathBuf {
     flock_home().join("backups")
 }
 
+/// Root directory under `$FLOCK_HOME` holding cross-machine workspace projection data.
+pub fn sandboxes_dir() -> PathBuf {
+    flock_home().join("sandboxes")
+}
+
+/// Content-addressed BLAKE3 blob cache for workspace projections.
+pub fn projection_blobs_dir() -> PathBuf {
+    sandboxes_dir().join("blobs")
+}
+
+/// Root directory containing isolated remote workspace projection directories.
+pub fn projection_sandboxes_root() -> PathBuf {
+    sandboxes_dir().join("workspaces")
+}
+
+/// Origin-side pre-apply backup snapshots for workspace projections.
+pub fn projection_backups_dir() -> PathBuf {
+    backups_dir().join("projections")
+}
+
 pub fn pid_path() -> PathBuf {
     flock_home().join("flockd.pid")
 }

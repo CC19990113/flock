@@ -128,6 +128,9 @@ pub const ROOMS_READ: &str = "federation:rooms:read";
 pub const WS: &str = "federation:ws";
 pub const CLOUD_INBOX: &str = "cloud:inbox";
 pub const CLOUD_REPLY: &str = "cloud:reply";
+pub const WORKSPACE_SEED: &str = "federation:workspace:seed";
+pub const WORKSPACE_FETCH: &str = "federation:workspace:fetch";
+pub const WORKSPACE_SUBMIT: &str = "federation:workspace:submit";
 
 /// Minimal scope set granted to a CloudPull peer (Muse) federated with a hub.
 pub const CLOUD_PEER_MINIMAL_SCOPES: &[&str] = &[
@@ -154,6 +157,9 @@ pub const KNOWN_FEDERATION_SCOPES: &[&str] = &[
     WS,
     CLOUD_INBOX,
     CLOUD_REPLY,
+    WORKSPACE_SEED,
+    WORKSPACE_FETCH,
+    WORKSPACE_SUBMIT,
     "*",
 ];
 
@@ -166,13 +172,20 @@ pub fn default_federation_scopes() -> Vec<String> {
 }
 
 /// Returns true when `scopes` grants access to the endpoint/method requiring `required`.
-/// `"federation"` and `"*"` grant every scope; an empty list grants nothing.
+/// `"federation"` and `"*"` grant every standard scope; an empty list grants nothing.
 pub fn federation_scopes_allow(scopes: &[String], required: &str) -> bool {
     let required = required.trim();
     scopes.iter().any(|raw| {
         let scope = raw.trim();
         scope == FEDERATION_FULL || scope == "*" || scope == required
     })
+}
+
+/// Returns true only when `scopes` **explicitly** grants the requested workspace projection scope.
+/// Legacy wildcard scopes (`"federation"`, `"*"`) do NOT grant workspace projection permissions.
+pub fn federation_workspace_scopes_allow(scopes: &[String], required: &str) -> bool {
+    let required = required.trim();
+    scopes.iter().any(|raw| raw.trim() == required)
 }
 
 /// Validates and normalizes requested token scopes.
@@ -322,12 +335,49 @@ pub struct FederationConfig {
     /// Set true only for legacy compatibility with unbound hub-to-hub tokens.
     #[serde(default)]
     pub allow_unbound_node_identity: bool,
+    /// When false (default), inbound workspace projection sync requests are rejected.
+    #[serde(default)]
+    pub workspace_projection_enabled: bool,
+    #[serde(default = "default_projection_max_file_bytes")]
+    pub projection_max_file_bytes: u64,
+    #[serde(default = "default_projection_max_bytes")]
+    pub projection_max_bytes: u64,
+    #[serde(default = "default_projection_max_total_bytes")]
+    pub projection_max_total_bytes: u64,
+    #[serde(default = "default_projection_max_file_count")]
+    pub projection_max_file_count: u64,
+    #[serde(default = "default_projection_sandbox_ttl_secs")]
+    pub projection_sandbox_ttl_secs: u64,
+    /// When true (default), origin automatically backs up and applies conflict-free candidate diffs.
+    /// Remote callers NEVER receive apply authority regardless of this setting.
+    #[serde(default = "default_true_bool")]
+    pub projection_auto_apply: bool,
     #[serde(default)]
     pub inbound_tokens: Vec<FederationInboundToken>,
 }
 
 fn default_true_bool() -> bool {
     true
+}
+
+fn default_projection_max_file_bytes() -> u64 {
+    crate::projection::DEFAULT_PROJECTION_MAX_FILE_BYTES
+}
+
+fn default_projection_max_bytes() -> u64 {
+    crate::projection::DEFAULT_PROJECTION_MAX_BYTES
+}
+
+fn default_projection_max_total_bytes() -> u64 {
+    crate::projection::DEFAULT_PROJECTION_MAX_TOTAL_BYTES
+}
+
+fn default_projection_max_file_count() -> u64 {
+    crate::projection::DEFAULT_PROJECTION_MAX_FILE_COUNT
+}
+
+fn default_projection_sandbox_ttl_secs() -> u64 {
+    crate::projection::DEFAULT_PROJECTION_SANDBOX_TTL_SECS
 }
 
 impl Default for FederationConfig {
@@ -348,6 +398,13 @@ impl Default for FederationConfig {
             iroh_custom_relay_url: None,
             allow_query_token_grace: true,
             allow_unbound_node_identity: false,
+            workspace_projection_enabled: false,
+            projection_max_file_bytes: default_projection_max_file_bytes(),
+            projection_max_bytes: default_projection_max_bytes(),
+            projection_max_total_bytes: default_projection_max_total_bytes(),
+            projection_max_file_count: default_projection_max_file_count(),
+            projection_sandbox_ttl_secs: default_projection_sandbox_ttl_secs(),
+            projection_auto_apply: true,
             inbound_tokens: Vec::new(),
         }
     }
@@ -378,6 +435,20 @@ pub struct FederationConfigView {
     pub allow_query_token_grace: bool,
     #[serde(default)]
     pub allow_unbound_node_identity: bool,
+    #[serde(default)]
+    pub workspace_projection_enabled: bool,
+    #[serde(default = "default_projection_max_file_bytes")]
+    pub projection_max_file_bytes: u64,
+    #[serde(default = "default_projection_max_bytes")]
+    pub projection_max_bytes: u64,
+    #[serde(default = "default_projection_max_total_bytes")]
+    pub projection_max_total_bytes: u64,
+    #[serde(default = "default_projection_max_file_count")]
+    pub projection_max_file_count: u64,
+    #[serde(default = "default_projection_sandbox_ttl_secs")]
+    pub projection_sandbox_ttl_secs: u64,
+    #[serde(default = "default_true_bool")]
+    pub projection_auto_apply: bool,
     pub inbound_tokens: Vec<FederationInboundTokenSummary>,
 }
 
@@ -399,6 +470,13 @@ impl From<&FederationConfig> for FederationConfigView {
             iroh_custom_relay_url: cfg.iroh_custom_relay_url.clone(),
             allow_query_token_grace: cfg.allow_query_token_grace,
             allow_unbound_node_identity: cfg.allow_unbound_node_identity,
+            workspace_projection_enabled: cfg.workspace_projection_enabled,
+            projection_max_file_bytes: cfg.projection_max_file_bytes,
+            projection_max_bytes: cfg.projection_max_bytes,
+            projection_max_total_bytes: cfg.projection_max_total_bytes,
+            projection_max_file_count: cfg.projection_max_file_count,
+            projection_sandbox_ttl_secs: cfg.projection_sandbox_ttl_secs,
+            projection_auto_apply: cfg.projection_auto_apply,
             inbound_tokens: cfg.inbound_tokens.iter().map(|t| t.to_summary()).collect(),
         }
     }
@@ -1105,6 +1183,20 @@ pub struct UpdateFederationConfigRequest {
     pub allow_query_token_grace: Option<bool>,
     #[serde(default)]
     pub allow_unbound_node_identity: Option<bool>,
+    #[serde(default)]
+    pub workspace_projection_enabled: Option<bool>,
+    #[serde(default)]
+    pub projection_max_file_bytes: Option<u64>,
+    #[serde(default)]
+    pub projection_max_bytes: Option<u64>,
+    #[serde(default)]
+    pub projection_max_total_bytes: Option<u64>,
+    #[serde(default)]
+    pub projection_max_file_count: Option<u64>,
+    #[serde(default)]
+    pub projection_sandbox_ttl_secs: Option<u64>,
+    #[serde(default)]
+    pub projection_auto_apply: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1743,6 +1835,8 @@ pub struct FederationGoalDispatchRequest {
     pub lease_timeout_secs: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verify_cmd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projection: Option<crate::projection::ProjectionRef>,
 }
 
 /// RPC payload for `goal_answer` between two federated hubs.

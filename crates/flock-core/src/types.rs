@@ -1230,6 +1230,8 @@ pub struct GoalTask {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projection: Option<crate::projection::ProjectionRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lock_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked_by_lock_holder: Option<String>,
@@ -1306,6 +1308,8 @@ pub struct GoalTaskInput {
     pub blocked_by: Vec<String>,
     #[serde(default)]
     pub workspace_path: Option<String>,
+    #[serde(default)]
+    pub projection: Option<crate::projection::ProjectionRef>,
     #[serde(default)]
     pub lock_key: Option<String>,
     #[serde(default)]
