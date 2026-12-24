@@ -146,6 +146,13 @@ export interface Messages {
   };
   roster: {
     peersHeading: string;
+    tabLocal: string;
+    tabRemote: string;
+    tabCloud: string;
+    tabsAria: string;
+    emptyTabLocal: string;
+    emptyTabRemote: string;
+    emptyTabCloud: string;
     addBtn: string;
     peerSubStats: string;
     emptyTitle: string;
@@ -1267,6 +1274,13 @@ const EN_MESSAGES: Messages = {
   },
   roster: {
     peersHeading: "Peers ({count})",
+    tabLocal: "Local",
+    tabRemote: "Remote",
+    tabCloud: "Cloud",
+    tabsAria: "Node categories",
+    emptyTabLocal: "No local nodes configured.",
+    emptyTabRemote: "No remote nodes paired yet. Connect another computer in Federation.",
+    emptyTabCloud: "No cloud nodes yet. Click + Add or register one in Federation.",
     addBtn: "Add",
     peerSubStats: "{sessions} sess · {queued} q",
     emptyTitle: "Select a peer to configure routing",
@@ -2726,6 +2740,13 @@ const ZH_MESSAGES: Messages = {
   },
   roster: {
     peersHeading: "节点 ({count})",
+    tabLocal: "本机节点",
+    tabRemote: "远程节点",
+    tabCloud: "云端节点",
+    tabsAria: "节点分类",
+    emptyTabLocal: "暂无本机节点",
+    emptyTabRemote: "暂无远程节点，可在「跨机互联」中配对其他电脑",
+    emptyTabCloud: "暂无云端节点，可点击「新增」或在「跨机互联」中创建",
     addBtn: "新增",
     peerSubStats: "{sessions} 会话 · {queued} 队列",
     emptyTitle: "选择一个节点以配置路由",
