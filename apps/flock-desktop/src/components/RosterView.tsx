@@ -75,11 +75,24 @@ function toPeerProfile(found: PeerStatusSummary): PeerProfile {
   };
 }
 
+type RosterTab = "local" | "remote" | "cloud";
+
 function isCloudPullEndpoint(peer: {
   harness_kind: HarnessKind;
   endpoint: PeerEndpoint;
 }): boolean {
   return peer.endpoint.kind === "cloud_pull" || peer.harness_kind === "cloud";
+}
+
+function classifyPeerTab(peer: {
+  harness_kind: HarnessKind;
+  endpoint: PeerEndpoint;
+}): RosterTab {
+  if (isCloudPullEndpoint(peer)) return "cloud";
+  if (peer.endpoint.kind === "remote" || peer.harness_kind === "remote") {
+    return "remote";
+  }
+  return "local";
 }
 
 export const RosterView: React.FC<RosterViewProps> = ({
@@ -90,6 +103,7 @@ export const RosterView: React.FC<RosterViewProps> = ({
   peerAvatars,
 }) => {
   const { t, resolvedLocale } = usePreferences();
+  const [activeTab, setActiveTab] = useState<RosterTab>("local");
   const [selectedId, setSelectedId] = useState<string>("");
   const [draft, setDraft] = useState<PeerProfile | null>(null);
   const [isNew, setIsNew] = useState(false);
@@ -185,16 +199,29 @@ export const RosterView: React.FC<RosterViewProps> = ({
     return found && isCloudPullEndpoint(found) ? found : undefined;
   }, [peers, draft, isNew]);
 
+  const tabCounts = useMemo(() => {
+    const counts = { local: 0, remote: 0, cloud: 0 };
+    for (const p of peers) {
+      counts[classifyPeerTab(p)] += 1;
+    }
+    return counts;
+  }, [peers]);
+
+  const filteredPeers = useMemo(
+    () => peers.filter((p) => classifyPeerTab(p) === activeTab),
+    [peers, activeTab]
+  );
+
   useEffect(() => {
     if (isNew) return;
-    if (peers.length === 0) {
+    if (filteredPeers.length === 0) {
       if (selectedId) setSelectedId("");
       return;
     }
-    if (!selectedId || !peers.some((p) => p.id === selectedId)) {
-      setSelectedId(peers[0].id);
+    if (!selectedId || !filteredPeers.some((p) => p.id === selectedId)) {
+      setSelectedId(filteredPeers[0].id);
     }
-  }, [peers, selectedId, isNew]);
+  }, [filteredPeers, selectedId, isNew]);
 
   useEffect(() => {
     if (isNew) {
@@ -339,7 +366,13 @@ export const RosterView: React.FC<RosterViewProps> = ({
   const startNewPeer = () => {
     setIsNew(true);
     setSelectedId("");
-    setDraft(structuredClone(DEFAULT_NEW_PEER));
+    const base = structuredClone(DEFAULT_NEW_PEER);
+    if (activeTab === "cloud") {
+      base.harness_kind = "cloud";
+      base.endpoint = { kind: "cloud_pull" };
+      base.permissions.can_be_called = false;
+    }
+    setDraft(base);
     setNewAlias("");
     setNewCap("");
     setAllowedCallers([]);
@@ -487,6 +520,7 @@ export const RosterView: React.FC<RosterViewProps> = ({
       loadedServerProfileRef.current = payload;
       loadedServerKeyRef.current = JSON.stringify(payload);
       setIsNew(false);
+      setActiveTab(classifyPeerTab(payload));
       setSelectedId(payload.id);
       toast.success(fmt(t.roster.savedFeedback, { id: payload.id }));
     } catch (err) {
@@ -620,8 +654,15 @@ export const RosterView: React.FC<RosterViewProps> = ({
     [t, peerAvatars]
   );
 
+  const emptyTabText =
+    activeTab === "local"
+      ? t.roster.emptyTabLocal
+      : activeTab === "remote"
+        ? t.roster.emptyTabRemote
+        : t.roster.emptyTabCloud;
+
   return (
-    <div className="split-view">
+    <div className="split-view roster-split-view">
       {/* Peer Roster List */}
       <aside className="list-pane">
         <div className="pane-header">
@@ -631,8 +672,38 @@ export const RosterView: React.FC<RosterViewProps> = ({
             {t.roster.addBtn}
           </button>
         </div>
+        <div className="roster-tabs" role="tablist" aria-label={t.roster.tabsAria}>
+          {(
+            [
+              { id: "local" as const, label: t.roster.tabLocal, count: tabCounts.local },
+              { id: "remote" as const, label: t.roster.tabRemote, count: tabCounts.remote },
+              { id: "cloud" as const, label: t.roster.tabCloud, count: tabCounts.cloud },
+            ]
+          ).map((tab) => {
+            const active = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                className={`roster-tab-btn ${active ? "active" : ""}`}
+                onClick={() => {
+                  setIsNew(false);
+                  setActiveTab(tab.id);
+                }}
+              >
+                <span>{tab.label}</span>
+                <span className="roster-tab-count">{tab.count}</span>
+              </button>
+            );
+          })}
+        </div>
         <div className="scroll-list">
-          {peers.map((peer) => {
+          {filteredPeers.length === 0 ? (
+            <div className="roster-tab-empty">{emptyTabText}</div>
+          ) : (
+            filteredPeers.map((peer) => {
             const visualKind = resolvePeerHarnessKind(peer.id, peers);
             const meta = getHarnessMeta(visualKind);
             const isCloudPeer = isCloudPullEndpoint(peer);
@@ -744,7 +815,8 @@ export const RosterView: React.FC<RosterViewProps> = ({
                 </div>
               </button>
             );
-          })}
+          })
+          )}
         </div>
       </aside>
 
