@@ -632,6 +632,32 @@ export const api = {
       `/api/v1/federation/tokens/${encodeURIComponent(id)}`,
       { method: "DELETE" }
     ),
+  getWorkspaceStorage: () =>
+    request<import("./types").ProjectionStorageSummary>("/api/v1/workspaces/storage"),
+  getWorkspaceProjectionDiff: (id: string, refresh = false) =>
+    request<import("./types").ProjectionApplyResult>(
+      `/api/v1/workspaces/projections/${encodeURIComponent(id)}/diff?refresh=${refresh ? "true" : "false"}`
+    ),
+  applyWorkspaceProjection: (id: string) =>
+    request<import("./types").ProjectionApplyResult>(
+      `/api/v1/workspaces/projections/${encodeURIComponent(id)}/apply`,
+      { method: "POST", body: JSON.stringify({}) }
+    ),
+  rollbackWorkspaceProjection: (id: string) =>
+    request<{ ok: boolean; projection_id: string; restored_files: number }>(
+      `/api/v1/workspaces/projections/${encodeURIComponent(id)}/rollback`,
+      { method: "POST", body: JSON.stringify({}) }
+    ),
+  deleteWorkspaceProjection: (id: string) =>
+    request<import("./types").ProjectionGcResult>(
+      `/api/v1/workspaces/projections/${encodeURIComponent(id)}`,
+      { method: "DELETE" }
+    ),
+  gcWorkspaceStorage: () =>
+    request<import("./types").ProjectionGcResult>("/api/v1/workspaces/storage/gc", {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
   listRemoteHubs: () =>
     request<RemoteHubSummary[]>("/api/v1/federation/hubs"),
   createRemoteHub: (body: CreateRemoteHubRequest) =>

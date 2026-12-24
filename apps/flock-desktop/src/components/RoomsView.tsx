@@ -1042,6 +1042,16 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
                   total: goalDetail.tasks.length,
                 })}
               </span>
+              {goalDetail.tasks.some((tk) => tk.projection) && (
+                <span className="pill amber mono">
+                  {goalDetail.tasks
+                    .filter((tk) => tk.projection)
+                    .map((tk) => tk.projection?.projection_id)
+                    .filter(Boolean)
+                    .slice(0, 2)
+                    .join(", ")}
+                </span>
+              )}
             </div>
             {onOpenGoal && (
               <button
