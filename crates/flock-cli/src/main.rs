@@ -324,6 +324,56 @@ enum Commands {
         #[command(subcommand)]
         action: FederationAction,
     },
+    /// Manage cross-machine workspace projections and isolated sandboxes
+    Workspace {
+        #[command(subcommand)]
+        action: WorkspaceAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum WorkspaceAction {
+    /// Preview files, denied entries, and redacted secret-scan findings without transferring
+    Preview {
+        #[arg(long)]
+        workspace: String,
+        #[arg(long)]
+        id: Option<String>,
+    },
+    /// Seed or incrementally sync a local workspace to a paired remote hub
+    Seed {
+        #[arg(long)]
+        workspace: String,
+        #[arg(long)]
+        hub: String,
+        #[arg(long)]
+        id: Option<String>,
+        /// Confirm initial seed or secret-scan warnings
+        #[arg(long)]
+        confirm: bool,
+        /// Skip synthetic git init baseline in remote sandbox
+        #[arg(long)]
+        no_git_init: bool,
+    },
+    /// List projections or inspect a specific projection
+    Status { id: Option<String> },
+    /// Show diff and conflict preview for a pulled projection candidate
+    Diff {
+        id: String,
+        /// Do not pull latest candidate from remote worker before computing diff
+        #[arg(long)]
+        cached: bool,
+    },
+    /// Apply conflict-free candidate diff (backs up pre-images; halts whole batch on any conflict)
+    Apply { id: String },
+    /// Roll back the most recent applied projection backup
+    Rollback { id: String },
+    /// Show sandbox root path, blob cache path, and per-projection disk usage
+    Storage,
+    /// Clean expired sandboxes and unreferenced blob cache entries
+    Gc,
+    /// Physically delete a projection sandbox directory, record, and unreferenced blobs
+    Delete { id: String },
 }
 
 #[derive(Subcommand)]
@@ -371,6 +421,21 @@ enum FederationAction {
         /// Clear custom iroh-relay URL
         #[arg(long)]
         clear_iroh_relay_url: bool,
+        /// Enable or disable inbound cross-machine workspace projection (default: false)
+        #[arg(long)]
+        workspace_projection: Option<bool>,
+        /// Max single projection size in MiB
+        #[arg(long)]
+        projection_max_mb: Option<u64>,
+        /// Max total sandbox + blob cache disk usage in MiB
+        #[arg(long)]
+        projection_total_max_mb: Option<u64>,
+        /// Idle sandbox TTL in hours
+        #[arg(long)]
+        projection_ttl_hours: Option<u64>,
+        /// Auto-apply conflict-free projection diffs on origin (with pre-apply backups)
+        #[arg(long)]
+        projection_auto_apply: Option<bool>,
     },
     /// Manage inbound federation bearer tokens
     Token {
@@ -1362,6 +1427,17 @@ fn command_label(cmd: &Commands) -> String {
                 FederationIrohAction::Uninstall => "federation iroh uninstall".to_string(),
             },
         },
+        Commands::Workspace { action } => match action {
+            WorkspaceAction::Preview { .. } => "workspace preview".to_string(),
+            WorkspaceAction::Seed { .. } => "workspace seed".to_string(),
+            WorkspaceAction::Status { .. } => "workspace status".to_string(),
+            WorkspaceAction::Diff { .. } => "workspace diff".to_string(),
+            WorkspaceAction::Apply { .. } => "workspace apply".to_string(),
+            WorkspaceAction::Rollback { .. } => "workspace rollback".to_string(),
+            WorkspaceAction::Storage => "workspace storage".to_string(),
+            WorkspaceAction::Gc => "workspace gc".to_string(),
+            WorkspaceAction::Delete { .. } => "workspace delete".to_string(),
+        },
     }
 }
 
@@ -2280,6 +2356,7 @@ async fn execute_command(
         Commands::Skill { action } => run_skill(action, client, base_url, json_out).await,
         Commands::Goal { action } => run_goal(action, client, base_url, json_out).await,
         Commands::Federation { action } => run_federation(action, client, base_url, json_out).await,
+        Commands::Workspace { action } => run_workspace(action, client, base_url, json_out).await,
     }
 }
 
@@ -2654,6 +2731,285 @@ async fn run_goal(
     }
 }
 
+async fn run_workspace(
+    action: WorkspaceAction,
+    client: &reqwest::Client,
+    base_url: &str,
+    json_out: bool,
+) -> anyhow::Result<()> {
+    let fmt_bytes = |b: u64| -> String {
+        if b < 1024 {
+            format!("{b} B")
+        } else if b < 1024 * 1024 {
+            format!("{:.1} KB", b as f64 / 1024.0)
+        } else if b < 1024 * 1024 * 1024 {
+            format!("{:.1} MB", b as f64 / (1024.0 * 1024.0))
+        } else {
+            format!("{:.2} GB", b as f64 / (1024.0 * 1024.0 * 1024.0))
+        }
+    };
+    match action {
+        WorkspaceAction::Preview { workspace, id } => {
+            let v: Value = post_json(
+                client,
+                &format!("{base_url}/api/v1/workspaces/projections/preview"),
+                &json!({ "workspace_path": workspace, "projection_id": id }),
+            )
+            .await?;
+            print_output(&v, json_out, |val| {
+                println!(
+                    "projection={} files={} size={} denied={} skipped={} secrets={} confirm={}",
+                    val["projection_id"].as_str().unwrap_or(""),
+                    val["total_files"],
+                    fmt_bytes(val["total_bytes"].as_u64().unwrap_or(0)),
+                    val["denied_count"],
+                    val["skipped_count"],
+                    val["secret_findings"].as_array().map(|a| a.len()).unwrap_or(0),
+                    val["requires_confirmation"],
+                );
+                if let Some(findings) = val["secret_findings"].as_array() {
+                    for f in findings {
+                        println!(
+                            "  [SECRET] {}:{} ({})",
+                            f["path"].as_str().unwrap_or(""),
+                            f["line"],
+                            f["rule"].as_str().unwrap_or(""),
+                        );
+                    }
+                }
+            });
+            Ok(())
+        }
+        WorkspaceAction::Seed {
+            workspace,
+            hub,
+            id,
+            confirm,
+            no_git_init,
+        } => {
+            let v: Value = post_json(
+                client,
+                &format!("{base_url}/api/v1/workspaces/projections/seed"),
+                &json!({
+                    "workspace_path": workspace,
+                    "peer_hub_id": hub,
+                    "projection_id": id,
+                    "confirmed": confirm,
+                    "init_git_baseline": !no_git_init,
+                }),
+            )
+            .await?;
+            print_output(&v, json_out, |val| {
+                if val["requires_confirmation"].as_bool() == Some(true) {
+                    let p = &val["preview"];
+                    println!(
+                        "Confirmation required before seeding projection '{}' ({} files, {}, {} secret warning(s)). Re-run with --confirm.",
+                        p["projection_id"].as_str().unwrap_or(""),
+                        p["total_files"],
+                        fmt_bytes(p["total_bytes"].as_u64().unwrap_or(0)),
+                        p["secret_findings"].as_array().map(|a| a.len()).unwrap_or(0),
+                    );
+                } else {
+                    println!(
+                        "Seeded projection '{}' rev={} files={} size={} blobs={} archive={}",
+                        val["projection_id"].as_str().unwrap_or(""),
+                        val["revision"].as_str().unwrap_or(""),
+                        val["file_count"],
+                        fmt_bytes(val["size_bytes"].as_u64().unwrap_or(0)),
+                        val["transferred_blobs"],
+                        val["used_full_archive"],
+                    );
+                }
+            });
+            Ok(())
+        }
+        WorkspaceAction::Status { id } => {
+            let v: Value =
+                get_json(client, &format!("{base_url}/api/v1/workspaces/projections")).await?;
+            print_output(&v, json_out, |val| {
+                if let Some(items) = val.as_array() {
+                    let filtered: Vec<&Value> = items
+                        .iter()
+                        .filter(|i| id.as_deref().is_none_or(|t| i["id"].as_str() == Some(t)))
+                        .collect();
+                    if filtered.is_empty() {
+                        println!("No workspace projections.");
+                    } else {
+                        for item in filtered {
+                            println!(
+                                "{} role={} status={} files={} size={} rev={} path={}",
+                                item["id"].as_str().unwrap_or(""),
+                                item["role"].as_str().unwrap_or(""),
+                                item["status"].as_str().unwrap_or(""),
+                                item["file_count"],
+                                fmt_bytes(item["size_bytes"].as_u64().unwrap_or(0)),
+                                item["head_revision"].as_str().unwrap_or("-"),
+                                item["sandbox_path"]
+                                    .as_str()
+                                    .or_else(|| item["origin_workspace"].as_str())
+                                    .unwrap_or("-"),
+                            );
+                        }
+                    }
+                }
+            });
+            Ok(())
+        }
+        WorkspaceAction::Diff { id, cached } => {
+            let refresh = if cached { "false" } else { "true" };
+            let v: Value = get_json(
+                client,
+                &format!(
+                    "{base_url}/api/v1/workspaces/projections/{}/diff?refresh={refresh}",
+                    urlencoding_simple(&id)
+                ),
+            )
+            .await?;
+            print_output(&v, json_out, |val| {
+                let diffs = val["diffs"].as_array().cloned().unwrap_or_default();
+                let conflicts = val["conflicts"].as_array().cloned().unwrap_or_default();
+                println!(
+                    "projection={} rev={} changes={} conflicts={}",
+                    val["projection_id"].as_str().unwrap_or(""),
+                    val["revision"].as_str().unwrap_or(""),
+                    diffs.len(),
+                    conflicts.len(),
+                );
+                for c in &conflicts {
+                    println!(
+                        "  [CONFLICT] {} ({})",
+                        c["path"].as_str().unwrap_or(""),
+                        c["reason"].as_str().unwrap_or("")
+                    );
+                }
+                for d in &diffs {
+                    println!(
+                        "  [{}] {}",
+                        d["change"].as_str().unwrap_or(""),
+                        d["path"].as_str().unwrap_or("")
+                    );
+                }
+            });
+            Ok(())
+        }
+        WorkspaceAction::Apply { id } => {
+            let v: Value = post_json(
+                client,
+                &format!(
+                    "{base_url}/api/v1/workspaces/projections/{}/apply",
+                    urlencoding_simple(&id)
+                ),
+                &json!({}),
+            )
+            .await?;
+            print_output(&v, json_out, |val| {
+                if val["applied"].as_bool() == Some(true) {
+                    println!(
+                        "Applied projection '{}' (written={} deleted={} backup={})",
+                        id,
+                        val["written_files"],
+                        val["deleted_files"],
+                        val["backup_dir"].as_str().unwrap_or("-")
+                    );
+                } else {
+                    println!(
+                        "Apply halted for projection '{}' due to {} conflict(s).",
+                        id,
+                        val["conflicts"].as_array().map(|a| a.len()).unwrap_or(0)
+                    );
+                }
+            });
+            Ok(())
+        }
+        WorkspaceAction::Rollback { id } => {
+            let v: Value = post_json(
+                client,
+                &format!(
+                    "{base_url}/api/v1/workspaces/projections/{}/rollback",
+                    urlencoding_simple(&id)
+                ),
+                &json!({}),
+            )
+            .await?;
+            print_output(&v, json_out, |val| {
+                println!(
+                    "Rolled back projection '{}' ({} files restored).",
+                    id, val["restored_files"]
+                );
+            });
+            Ok(())
+        }
+        WorkspaceAction::Storage => {
+            let v: Value =
+                get_json(client, &format!("{base_url}/api/v1/workspaces/storage")).await?;
+            print_output(&v, json_out, |val| {
+                println!("sandboxes_root: {}", val["root_path"].as_str().unwrap_or(""));
+                println!(
+                    "blob_cache:     {} ({})",
+                    val["blob_cache_path"].as_str().unwrap_or(""),
+                    fmt_bytes(val["blob_cache_bytes"].as_u64().unwrap_or(0))
+                );
+                println!(
+                    "total_usage:    {} / {}",
+                    fmt_bytes(val["total_bytes"].as_u64().unwrap_or(0)),
+                    fmt_bytes(val["quota_total_bytes"].as_u64().unwrap_or(0))
+                );
+                if let Some(items) = val["items"].as_array() {
+                    for it in items {
+                        println!(
+                            "  - {} [{} | {}] {} ({} files) path={}",
+                            it["projection_id"].as_str().unwrap_or(""),
+                            it["role"].as_str().unwrap_or(""),
+                            it["status"].as_str().unwrap_or(""),
+                            fmt_bytes(it["size_bytes"].as_u64().unwrap_or(0)),
+                            it["file_count"],
+                            it["local_path"].as_str().unwrap_or("-"),
+                        );
+                    }
+                }
+            });
+            Ok(())
+        }
+        WorkspaceAction::Gc => {
+            let v: Value = post_json(
+                client,
+                &format!("{base_url}/api/v1/workspaces/storage/gc"),
+                &json!({}),
+            )
+            .await?;
+            print_output(&v, json_out, |val| {
+                println!(
+                    "GC complete: deleted_sandboxes={} removed_blobs={} reclaimed={}",
+                    val["deleted_sandboxes"].as_array().map(|a| a.len()).unwrap_or(0),
+                    val["removed_blobs"],
+                    fmt_bytes(val["reclaimed_bytes"].as_u64().unwrap_or(0))
+                );
+            });
+            Ok(())
+        }
+        WorkspaceAction::Delete { id } => {
+            let v: Value = delete_json(
+                client,
+                &format!(
+                    "{base_url}/api/v1/workspaces/projections/{}",
+                    urlencoding_simple(&id)
+                ),
+            )
+            .await?;
+            print_output(&v, json_out, |val| {
+                println!(
+                    "Deleted projection '{}': removed_sandboxes={} removed_blobs={} reclaimed={}",
+                    id,
+                    val["deleted_sandboxes"].as_array().map(|a| a.len()).unwrap_or(0),
+                    val["removed_blobs"],
+                    fmt_bytes(val["reclaimed_bytes"].as_u64().unwrap_or(0))
+                );
+            });
+            Ok(())
+        }
+    }
+}
+
 async fn run_federation(
     action: FederationAction,
     client: &reqwest::Client,
@@ -2798,6 +3154,11 @@ async fn run_federation(
             iroh_relay_mode,
             iroh_relay_url,
             clear_iroh_relay_url,
+            workspace_projection,
+            projection_max_mb,
+            projection_total_max_mb,
+            projection_ttl_hours,
+            projection_auto_apply,
         } => {
             let listen_mode = match listen.as_deref().map(str::trim) {
                 None => None,
@@ -2851,6 +3212,14 @@ async fn run_federation(
                 iroh_custom_relay_url: iroh_relay_url_patch,
                 allow_query_token_grace: None,
                 allow_unbound_node_identity,
+                workspace_projection_enabled: workspace_projection,
+                projection_max_file_bytes: None,
+                projection_max_bytes: projection_max_mb.map(|mb| mb.saturating_mul(1024 * 1024)),
+                projection_max_total_bytes: projection_total_max_mb
+                    .map(|mb| mb.saturating_mul(1024 * 1024)),
+                projection_max_file_count: None,
+                projection_sandbox_ttl_secs: projection_ttl_hours.map(|h| h.saturating_mul(3600)),
+                projection_auto_apply,
             };
             let v: Value =
                 put_json(client, &format!("{base_url}/api/v1/federation/config"), &req).await?;
@@ -6389,6 +6758,86 @@ mod tests {
                 assert_eq!(args.limit, 20);
             }
             _ => panic!("expected Deliveries command"),
+        }
+    }
+
+    #[test]
+    fn parses_workspace_and_projection_config_flags() {
+        let cfg_cli = Cli::try_parse_from([
+            "flock",
+            "federation",
+            "config",
+            "--workspace-projection",
+            "true",
+            "--projection-max-mb",
+            "300",
+            "--projection-ttl-hours",
+            "48",
+            "--projection-auto-apply",
+            "false",
+        ])
+        .expect("federation projection config should parse");
+        match cfg_cli.command {
+            Commands::Federation {
+                action:
+                    FederationAction::Config {
+                        workspace_projection,
+                        projection_max_mb,
+                        projection_ttl_hours,
+                        projection_auto_apply,
+                        ..
+                    },
+            } => {
+                assert_eq!(workspace_projection, Some(true));
+                assert_eq!(projection_max_mb, Some(300));
+                assert_eq!(projection_ttl_hours, Some(48));
+                assert_eq!(projection_auto_apply, Some(false));
+            }
+            _ => panic!("expected Federation Config"),
+        }
+
+        let storage_cli = Cli::try_parse_from(["flock", "workspace", "storage"]).unwrap();
+        assert!(matches!(
+            storage_cli.command,
+            Commands::Workspace {
+                action: WorkspaceAction::Storage
+            }
+        ));
+
+        let seed_cli = Cli::try_parse_from([
+            "flock",
+            "workspace",
+            "seed",
+            "--workspace",
+            "/tmp/p",
+            "--hub",
+            "win",
+            "--confirm",
+        ])
+        .unwrap();
+        match seed_cli.command {
+            Commands::Workspace {
+                action:
+                    WorkspaceAction::Seed {
+                        workspace,
+                        hub,
+                        confirm,
+                        ..
+                    },
+            } => {
+                assert_eq!(workspace, "/tmp/p");
+                assert_eq!(hub, "win");
+                assert!(confirm);
+            }
+            _ => panic!("expected Workspace Seed"),
+        }
+
+        let del_cli = Cli::try_parse_from(["flock", "workspace", "delete", "proj-1"]).unwrap();
+        match del_cli.command {
+            Commands::Workspace {
+                action: WorkspaceAction::Delete { id },
+            } => assert_eq!(id, "proj-1"),
+            _ => panic!("expected Workspace Delete"),
         }
     }
 }

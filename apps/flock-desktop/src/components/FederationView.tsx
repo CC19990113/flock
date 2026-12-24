@@ -42,6 +42,7 @@ import type {
 import { SelectDropdown } from "./Dropdown";
 import { ConfirmDialog } from "./ui/AlertDialog";
 import { UiSwitch } from "./ui/Switch";
+import { WorkspaceStorageCard } from "./WorkspaceStorageCard";
 
 interface FederationViewProps {
   online: boolean;
@@ -123,6 +124,11 @@ export const FederationView: React.FC<FederationViewProps> = ({
   const [allowedHosts, setAllowedHosts] = useState("");
   const [allowAnyTunnelHost, setAllowAnyTunnelHost] = useState(false);
   const [allowRemoteVerifyCmd, setAllowRemoteVerifyCmd] = useState(false);
+  const [workspaceProjectionEnabled, setWorkspaceProjectionEnabled] = useState(false);
+  const [projectionAutoApply, setProjectionAutoApply] = useState(true);
+  const [projectionMaxMb, setProjectionMaxMb] = useState(200);
+  const [projectionTotalMaxMb, setProjectionTotalMaxMb] = useState(2048);
+  const [projectionTtlHours, setProjectionTtlHours] = useState(24);
   const [irohEnabled, setIrohEnabled] = useState(true);
   const [irohRelayMode, setIrohRelayMode] = useState<IrohRelayMode>("default");
   const [irohCustomRelayUrl, setIrohCustomRelayUrl] = useState("");
@@ -152,6 +158,7 @@ export const FederationView: React.FC<FederationViewProps> = ({
   const [newTokenRemoteNodeId, setNewTokenRemoteNodeId] = useState("");
   const [newTokenScopePreset, setNewTokenScopePreset] =
     useState<TokenScopePreset>("cloud_peer");
+  const [newTokenGrantWorkspaceSync, setNewTokenGrantWorkspaceSync] = useState(false);
   const [creatingToken, setCreatingToken] = useState(false);
   const [createdToken, setCreatedToken] = useState<CreateFederationTokenResponse | null>(null);
   const [revokingTokenId, setRevokingTokenId] = useState<string | null>(null);
@@ -226,6 +233,20 @@ export const FederationView: React.FC<FederationViewProps> = ({
     setAllowedHosts(cfg.allowed_hosts.join(", "));
     setAllowAnyTunnelHost(cfg.allow_any_tunnel_host);
     setAllowRemoteVerifyCmd(cfg.allow_remote_verify_cmd);
+    setWorkspaceProjectionEnabled(cfg.workspace_projection_enabled ?? false);
+    setProjectionAutoApply(cfg.projection_auto_apply ?? true);
+    setProjectionMaxMb(
+      Math.max(1, Math.round((cfg.projection_max_bytes ?? 200 * 1024 * 1024) / (1024 * 1024)))
+    );
+    setProjectionTotalMaxMb(
+      Math.max(
+        1,
+        Math.round((cfg.projection_max_total_bytes ?? 2048 * 1024 * 1024) / (1024 * 1024))
+      )
+    );
+    setProjectionTtlHours(
+      Math.max(1, Math.round((cfg.projection_sandbox_ttl_secs ?? 86400) / 3600))
+    );
     setIrohEnabled(cfg.iroh_enabled ?? true);
     setIrohRelayMode(cfg.iroh_relay_mode ?? "default");
     setIrohCustomRelayUrl(cfg.iroh_custom_relay_url ?? "");
@@ -291,6 +312,11 @@ export const FederationView: React.FC<FederationViewProps> = ({
         allowed_hosts: parsedHosts,
         allow_any_tunnel_host: allowAnyTunnelHost,
         allow_remote_verify_cmd: allowRemoteVerifyCmd,
+        workspace_projection_enabled: workspaceProjectionEnabled,
+        projection_auto_apply: projectionAutoApply,
+        projection_max_bytes: Math.max(1, projectionMaxMb) * 1024 * 1024,
+        projection_max_total_bytes: Math.max(1, projectionTotalMaxMb) * 1024 * 1024,
+        projection_sandbox_ttl_secs: Math.max(1, projectionTtlHours) * 3600,
         iroh_enabled: irohEnabled,
         iroh_relay_mode: irohRelayMode,
         iroh_custom_relay_url: trimmedIrohRelay.length > 0 ? trimmedIrohRelay : null,
@@ -498,14 +524,23 @@ export const FederationView: React.FC<FederationViewProps> = ({
         label,
         ...(remoteNodeId ? { remote_node_id: remoteNodeId } : {}),
         preset: newTokenScopePreset,
-        scopes:
-          newTokenScopePreset === "cloud_peer"
-            ? [...CLOUD_PEER_MINIMAL_SCOPES]
-            : [...FULL_FEDERATION_SCOPES],
+        scopes: [
+          ...(newTokenScopePreset === "cloud_peer"
+            ? CLOUD_PEER_MINIMAL_SCOPES
+            : FULL_FEDERATION_SCOPES),
+          ...(newTokenGrantWorkspaceSync
+            ? [
+                "federation:workspace:seed",
+                "federation:workspace:fetch",
+                "federation:workspace:submit",
+              ]
+            : []),
+        ],
       });
       setCreatedToken(res);
       setNewTokenLabel("");
       setNewTokenRemoteNodeId("");
+      setNewTokenGrantWorkspaceSync(false);
       await onRefresh();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
@@ -1962,6 +1997,80 @@ export const FederationView: React.FC<FederationViewProps> = ({
               </div>
 
               <div className="toggle-row">
+                <label htmlFor="fed-workspace-proj" style={{ flex: 1, cursor: "pointer" }}>
+                  <div style={{ fontWeight: 600 }}>{t.federation.workspaceProjectionLabel}</div>
+                  <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                    {t.federation.workspaceProjectionDesc}
+                  </div>
+                </label>
+                <UiSwitch
+                  id="fed-workspace-proj"
+                  checked={workspaceProjectionEnabled}
+                  onCheckedChange={setWorkspaceProjectionEnabled}
+                />
+              </div>
+
+              <div
+                style={{
+                  padding: "8px 10px",
+                  borderRadius: 6,
+                  border: "1px solid var(--amber)",
+                  background: "var(--amber-soft)",
+                  fontSize: "var(--text-xs)",
+                  color: "var(--text-primary)",
+                }}
+              >
+                {t.federation.workspaceProjectionWarning}
+              </div>
+
+              <div className="toggle-row">
+                <label htmlFor="fed-workspace-auto-apply" style={{ flex: 1, cursor: "pointer" }}>
+                  <div style={{ fontWeight: 600 }}>{t.federation.workspaceAutoApplyLabel}</div>
+                  <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                    {t.federation.workspaceAutoApplyDesc}
+                  </div>
+                </label>
+                <UiSwitch
+                  id="fed-workspace-auto-apply"
+                  checked={projectionAutoApply}
+                  onCheckedChange={setProjectionAutoApply}
+                />
+              </div>
+
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: 8 }}>
+                <label className="field">
+                  <span className="field-label">{t.federation.workspaceMaxMbLabel}</span>
+                  <input
+                    type="number"
+                    min={1}
+                    className="input mono"
+                    value={projectionMaxMb}
+                    onChange={(e) => setProjectionMaxMb(Number(e.target.value) || 200)}
+                  />
+                </label>
+                <label className="field">
+                  <span className="field-label">{t.federation.workspaceTotalMaxMbLabel}</span>
+                  <input
+                    type="number"
+                    min={1}
+                    className="input mono"
+                    value={projectionTotalMaxMb}
+                    onChange={(e) => setProjectionTotalMaxMb(Number(e.target.value) || 2048)}
+                  />
+                </label>
+                <label className="field">
+                  <span className="field-label">{t.federation.workspaceTtlHoursLabel}</span>
+                  <input
+                    type="number"
+                    min={1}
+                    className="input mono"
+                    value={projectionTtlHours}
+                    onChange={(e) => setProjectionTtlHours(Number(e.target.value) || 24)}
+                  />
+                </label>
+              </div>
+
+              <div className="toggle-row">
                 <label htmlFor="fed-iroh-enabled" style={{ flex: 1, cursor: "pointer" }}>
                   <div style={{ fontWeight: 600 }}>{t.federation.irohEnabledLabel}</div>
                   <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
@@ -2102,6 +2211,21 @@ export const FederationView: React.FC<FederationViewProps> = ({
                     {t.federation.createTokenBtn}
                   </button>
                 </div>
+                <div className="toggle-row" style={{ marginTop: 4 }}>
+                  <label htmlFor="fed-token-ws-scope" style={{ flex: 1, cursor: "pointer" }}>
+                    <div style={{ fontWeight: 600, fontSize: "var(--text-xs)" }}>
+                      {t.federation.workspaceTokenGrantScopesLabel}
+                    </div>
+                    <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                      {t.federation.workspaceTokenGrantScopesDesc}
+                    </div>
+                  </label>
+                  <UiSwitch
+                    id="fed-token-ws-scope"
+                    checked={newTokenGrantWorkspaceSync}
+                    onCheckedChange={setNewTokenGrantWorkspaceSync}
+                  />
+                </div>
               </div>
 
               {createdToken && (
@@ -2181,6 +2305,8 @@ export const FederationView: React.FC<FederationViewProps> = ({
               )}
             </div>
           </form>
+
+          <WorkspaceStorageCard online={online} />
         </>
       )}
 

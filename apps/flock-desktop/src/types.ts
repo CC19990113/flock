@@ -84,6 +84,7 @@ export interface SessionRef {
   session_id: string;
   title?: string | null;
   workspace_path?: string | null;
+  projection?: { projection_id: string; base_revision: string } | null;
   run_state: RunState;
   updated_at: number;
   summary?: string | null;
@@ -411,6 +412,7 @@ export interface GoalTask {
   instruction: string;
   assignee_peer: string;
   workspace_path?: string | null;
+  projection?: { projection_id: string; base_revision: string } | null;
   blocked_by: string[];
   lock_key?: string | null;
   blocked_by_lock_holder?: string | null;
@@ -473,6 +475,7 @@ export interface GoalTaskInput {
   instruction: string;
   assignee_peer: string;
   workspace_path?: string | null;
+  projection?: { projection_id: string; base_revision: string } | null;
   blocked_by?: string[];
   lock_key?: string | null;
   verify_cmd?: string | null;
@@ -1052,6 +1055,13 @@ export interface FederationConfigView {
   iroh_custom_relay_url?: string | null;
   allow_query_token_grace?: boolean;
   allow_unbound_node_identity?: boolean;
+  workspace_projection_enabled?: boolean;
+  projection_max_file_bytes?: number;
+  projection_max_bytes?: number;
+  projection_max_total_bytes?: number;
+  projection_max_file_count?: number;
+  projection_sandbox_ttl_secs?: number;
+  projection_auto_apply?: boolean;
   inbound_tokens: FederationInboundTokenSummary[];
 }
 
@@ -1070,6 +1080,13 @@ export interface UpdateFederationConfigRequest {
   iroh_custom_relay_url?: string | null;
   allow_query_token_grace?: boolean;
   allow_unbound_node_identity?: boolean;
+  workspace_projection_enabled?: boolean;
+  projection_max_file_bytes?: number;
+  projection_max_bytes?: number;
+  projection_max_total_bytes?: number;
+  projection_max_file_count?: number;
+  projection_sandbox_ttl_secs?: number;
+  projection_auto_apply?: boolean;
 }
 
 export interface CreateFederationTokenRequest {
@@ -1269,4 +1286,81 @@ export interface FederationTestResult {
   node_info?: FederationNodeInfo | null;
   remote_peers: RemotePeerDescriptor[];
   error?: string | null;
+}
+
+export type ProjectionRole = "origin" | "worker";
+export type ProjectionStatus =
+  | "preparing"
+  | "syncing"
+  | "ready"
+  | "running"
+  | "diff_pending"
+  | "applied"
+  | "conflict"
+  | "expired"
+  | "cancelled"
+  | "failed";
+
+export interface ProjectionStorageItem {
+  projection_id: string;
+  role: ProjectionRole;
+  peer_hub_id?: string | null;
+  origin_node_id: string;
+  origin_workspace?: string | null;
+  local_path?: string | null;
+  path_exists: boolean;
+  file_count: number;
+  size_bytes: number;
+  status: ProjectionStatus;
+  base_revision?: string | null;
+  head_revision?: string | null;
+  candidate_revision?: string | null;
+  has_conflicts: boolean;
+  last_backup_dir?: string | null;
+  last_error?: string | null;
+  updated_at: number;
+  expires_at?: number | null;
+  origin_acked_at?: number | null;
+}
+
+export interface ProjectionStorageSummary {
+  root_path: string;
+  blob_cache_path: string;
+  blob_cache_bytes: number;
+  total_sandbox_bytes: number;
+  total_bytes: number;
+  quota_total_bytes: number;
+  items: ProjectionStorageItem[];
+}
+
+export interface ProjectionFileDiff {
+  path: string;
+  change: "added" | "modified" | "deleted" | string;
+  unified_diff?: string | null;
+  eol_only: boolean;
+}
+
+export interface ProjectionApplyConflict {
+  path: string;
+  reason: string;
+  base_hash?: string | null;
+  local_hash?: string | null;
+  remote_hash?: string | null;
+}
+
+export interface ProjectionApplyResult {
+  projection_id: string;
+  revision: string;
+  applied: boolean;
+  written_files: number;
+  deleted_files: number;
+  backup_dir?: string | null;
+  conflicts: ProjectionApplyConflict[];
+  diffs: ProjectionFileDiff[];
+}
+
+export interface ProjectionGcResult {
+  deleted_sandboxes: string[];
+  removed_blobs: number;
+  reclaimed_bytes: number;
 }

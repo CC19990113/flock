@@ -862,6 +862,35 @@ export interface Messages {
     allowAnyTunnelHostDesc: string;
     allowRemoteVerifyLabel: string;
     allowRemoteVerifyDesc: string;
+    workspaceProjectionLabel: string;
+    workspaceProjectionDesc: string;
+    workspaceProjectionWarning: string;
+    workspaceAutoApplyLabel: string;
+    workspaceAutoApplyDesc: string;
+    workspaceMaxMbLabel: string;
+    workspaceTotalMaxMbLabel: string;
+    workspaceTtlHoursLabel: string;
+    workspaceTokenGrantScopesLabel: string;
+    workspaceTokenGrantScopesDesc: string;
+    workspaceStorageTitle: string;
+    workspaceStorageDesc: string;
+    workspaceSandboxRootLabel: string;
+    workspaceBlobCacheLabel: string;
+    workspaceTotalUsageLabel: string;
+    workspaceGcBtn: string;
+    workspaceGcDoneToast: string;
+    workspaceNoProjectionsHint: string;
+    workspaceDiffBtn: string;
+    workspaceApplyBtn: string;
+    workspaceRollbackBtn: string;
+    workspaceDeleteBtn: string;
+    workspaceDeleteConfirmTitle: string;
+    workspaceDeleteConfirmDesc: string;
+    workspaceDeletedToast: string;
+    workspaceAppliedToast: string;
+    workspaceRollbackToast: string;
+    workspaceDiffTitle: string;
+    workspaceConflictsBanner: string;
     irohEnabledLabel: string;
     irohEnabledDesc: string;
     irohRelayModeLabel: string;
@@ -2158,6 +2187,35 @@ const EN_MESSAGES: Messages = {
     allowAnyTunnelHostDesc: "Permit any Host header for Bearer-authenticated requests (useful behind dynamic tunnels; browser Origin remains strictly blocked).",
     allowRemoteVerifyLabel: "Allow Remote Goal verify_cmd",
     allowRemoteVerifyDesc: "Security gate: disabled by default so remote Goals cannot execute shell verify commands on this machine.",
+    workspaceProjectionLabel: "Allow Cross-Machine Workspace Projection",
+    workspaceProjectionDesc: "Accept incremental BLAKE3 manifests and isolated workspace sandboxes from explicitly authorized peers.",
+    workspaceProjectionWarning: "Security notice: directory isolation is NOT an OS sandbox. Remote agents still execute with your local user permissions (e.g. if skip_permissions is enabled, scripts may read local files or credentials). Only enable for trusted peers.",
+    workspaceAutoApplyLabel: "Auto-Apply Conflict-Free Diffs (with Backup)",
+    workspaceAutoApplyDesc: "Automatically back up pre-images and apply returned diffs on origin when every target file still matches base_manifest. Any single conflict halts the entire batch for preview.",
+    workspaceMaxMbLabel: "Max Single Projection (MB)",
+    workspaceTotalMaxMbLabel: "Max Total Storage Quota (MB)",
+    workspaceTtlHoursLabel: "Sandbox Idle TTL (hours)",
+    workspaceTokenGrantScopesLabel: "Also grant explicit Workspace Projection scopes",
+    workspaceTokenGrantScopesDesc: "Grants federation:workspace:seed & :fetch & :submit. Legacy Full (*) tokens never inherit projection permissions automatically.",
+    workspaceStorageTitle: "Workspace Sandboxes & Storage",
+    workspaceStorageDesc: "Inspect exact disk locations and sizes of remote sandboxes and the shared BLAKE3 blob cache. Delete any sandbox immediately to reclaim disk space.",
+    workspaceSandboxRootLabel: "Sandboxes Root",
+    workspaceBlobCacheLabel: "Blob Cache",
+    workspaceTotalUsageLabel: "Total Disk Usage",
+    workspaceGcBtn: "Clean Expired & Orphan Blobs",
+    workspaceGcDoneToast: "GC done: removed {sandboxes} sandbox(es), {blobs} blob(s), reclaimed {size}.",
+    workspaceNoProjectionsHint: "No workspace projections stored on this machine yet.",
+    workspaceDiffBtn: "Diff / Conflicts",
+    workspaceApplyBtn: "Apply Clean Diff",
+    workspaceRollbackBtn: "Rollback Backup",
+    workspaceDeleteBtn: "Delete",
+    workspaceDeleteConfirmTitle: "Delete Workspace Projection?",
+    workspaceDeleteConfirmDesc: "Physically delete sandbox directory '{path}' ({size}) and remove unreferenced blob cache entries? This cannot be undone.",
+    workspaceDeletedToast: "Deleted projection '{id}', reclaimed {size}.",
+    workspaceAppliedToast: "Applied {written} written, {deleted} deleted file(s).",
+    workspaceRollbackToast: "Rolled back {count} file(s) from backup.",
+    workspaceDiffTitle: "Projection Diff & Conflicts",
+    workspaceConflictsBanner: "{count} conflict(s) detected — entire batch halted without modifying local files.",
     irohEnabledLabel: "Built-in P2P NAT Traversal (Iroh QUIC)",
     irohEnabledDesc: "Zero-TUN, zero-admin encrypted QUIC hole punching with public/custom relay fallback. Inactive with zero outbound network traffic when Federation is disabled.",
     irohRelayModeLabel: "Iroh Relay Mode",
@@ -3576,6 +3634,35 @@ const ZH_MESSAGES: Messages = {
     allowAnyTunnelHostDesc: "放行所有携带有效 Bearer Token 的隧道 Host（浏览器 Origin 依然严格拦截防 CSRF）。",
     allowRemoteVerifyLabel: "允许远端 Goal 执行 verify_cmd",
     allowRemoteVerifyDesc: "安全门禁：默认关闭，防止远端下发的 Goal 在本机执行任意 shell 校验命令。",
+    workspaceProjectionLabel: "允许跨机工作区投影",
+    workspaceProjectionDesc: "接收显式授权对端推送的 BLAKE3 增量 manifest，并落地到本机独立沙箱目录。",
+    workspaceProjectionWarning: "安全警示：目录隔离 ≠ OS 级沙箱！远端 Agent 仍以当前登录用户权限运行（若开启 skip_permissions，恶意构建脚本可能读取本机文件或凭证）。仅对完全可信的对端开启。",
+    workspaceAutoApplyLabel: "无冲突自动回写主工作区（先备份）",
+    workspaceAutoApplyDesc: "仅当所有改动文件仍等于 base_manifest 时才自动备份并回写本机；只要出现任一冲突，整批暂停转入预览，绝不静默覆盖。",
+    workspaceMaxMbLabel: "单投影容量上限 (MB)",
+    workspaceTotalMaxMbLabel: "总缓存+沙箱配额 (MB)",
+    workspaceTtlHoursLabel: "沙箱闲置 TTL (小时)",
+    workspaceTokenGrantScopesLabel: "同时显式授予工作区投影权限",
+    workspaceTokenGrantScopesDesc: "授予 federation:workspace:seed / :fetch / :submit。存量全通配 (*) token 不会自动继承工作区投影权限。",
+    workspaceStorageTitle: "工作区沙箱与磁盘存储",
+    workspaceStorageDesc: "查看所有投影沙箱与 BLAKE3 共享缓存的真实存放路径与占用大小，支持一键清理孤儿缓存或物理删除指定沙箱。",
+    workspaceSandboxRootLabel: "沙箱根目录",
+    workspaceBlobCacheLabel: "Blob 缓存路径",
+    workspaceTotalUsageLabel: "当前总占用",
+    workspaceGcBtn: "清理过期沙箱与孤儿缓存",
+    workspaceGcDoneToast: "清理完成：删除 {sandboxes} 个沙箱、{blobs} 个缓存块，释放 {size}。",
+    workspaceNoProjectionsHint: "本机暂无任何工作区投影或沙箱文件。",
+    workspaceDiffBtn: "Diff / 冲突",
+    workspaceApplyBtn: "应用无冲突改动",
+    workspaceRollbackBtn: "回滚备份",
+    workspaceDeleteBtn: "删除",
+    workspaceDeleteConfirmTitle: "删除工作区投影？",
+    workspaceDeleteConfirmDesc: "将物理删除目录「{path}」（{size}）并回收未引用的缓存块，此操作不可撤销。",
+    workspaceDeletedToast: "已删除投影「{id}」，释放 {size}。",
+    workspaceAppliedToast: "已回写 {written} 个文件、删除 {deleted} 个文件。",
+    workspaceRollbackToast: "已从备份回滚 {count} 个文件。",
+    workspaceDiffTitle: "投影差异与冲突预览",
+    workspaceConflictsBanner: "检测到 {count} 处冲突——已整批暂停，本机文件未被修改。",
     irohEnabledLabel: "内置 P2P 内网穿透网关（Iroh QUIC）",
     irohEnabledDesc: "零 TUN 虚拟网卡、零管理员权限，自动 UDP/QUIC 打洞直连并支持公共/自建中继兜底；关闭跨机互联时零后台外联。",
     irohRelayModeLabel: "Iroh 中继模式",
