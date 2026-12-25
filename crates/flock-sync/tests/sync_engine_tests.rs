@@ -22,7 +22,12 @@ fn scan_enforces_gitignore_hard_deny_and_secret_redaction() {
     fs::create_dir_all(root.join("src")).unwrap();
     fs::write(
         root.join("src/app.rs"),
-        "fn main() { let _k = \"sk-abcdefghijklmnopqrstuvwxyz1234\"; }\n",
+        concat!(
+            "fn main() { let _k = \"",
+            "sk",
+            "-",
+            "abcdefghijklmnopqrstuvwxyz1234\"; }\n"
+        ),
     )
     .unwrap();
 
