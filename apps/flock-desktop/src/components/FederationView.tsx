@@ -450,14 +450,12 @@ export const FederationView: React.FC<FederationViewProps> = ({
   const bridgeHints: Partial<Record<CloudKit, string>> = {
     "gptbots-bridge": t.federation.gptBotsHint,
     "grok-bridge": t.federation.grokHint,
-    "orca-bridge": t.federation.orcaHint,
   };
   const cloudKitOptions = [
     { value: "generic", label: t.federation.genericCloudKit },
     { value: "gptbots-tool", label: t.federation.gptBotsTool },
     { value: "gptbots-bridge", label: t.federation.gptBotsBridge },
     { value: "grok-bridge", label: t.federation.grokBridge },
-    { value: "orca-bridge", label: t.federation.orcaBridge },
   ];
   const toolSchema = isTool ? gptBotsSchema(status?.config.external_url || "", cloudNodeId) : null;
 

@@ -358,14 +358,10 @@ async fn grok_uses_only_final_text_and_resumes_only_with_opt_in() {
 async fn permanent_input_errors_are_skipped_and_acked_without_calling_the_agent() {
     let dir = tempfile::tempdir().unwrap();
     let (state, mut bridge) = fixture(dir.path()).await;
-    let program = dir.path().join("must-not-run");
-    bridge.agent =
-        Agent::Orca(orca::Chat::new("A".into(), "session".into(), Some(program)).unwrap());
-    send(&state, "B", "wrong room").await;
-    let wrong = bridge.receive(true).await.unwrap().unwrap();
-    let wrong_id = wrong.delivery_id.clone();
-    bridge.deliver(wrong).await.unwrap();
-    assert_eq!(state.store.list_room_messages("B", 10).unwrap().len(), 1);
+    bridge.agent = Agent::GptBots(Api {
+        endpoint: "http://127.0.0.1:1".into(),
+        key: "unused".into(),
+    });
     state.store.ensure_room(Some("A"), None).unwrap();
     state
         .store
@@ -385,47 +381,12 @@ async fn permanent_input_errors_are_skipped_and_acked_without_calling_the_agent(
     let image = bridge.receive(true).await.unwrap().unwrap();
     let image_id = image.delivery_id.clone();
     bridge.deliver(image).await.unwrap();
-    for id in [wrong_id, image_id] {
-        let delivery = state.store.get_delivery(&id).unwrap().unwrap();
-        assert_eq!(delivery.status, DeliveryStatus::Delivered);
-        assert!(delivery.lease_until.is_none());
-    }
+    let delivery = state.store.get_delivery(&image_id).unwrap().unwrap();
+    assert_eq!(delivery.status, DeliveryStatus::Delivered);
+    assert!(delivery.lease_until.is_none());
     assert_eq!(state.store.list_room_messages("A", 10).unwrap().len(), 1);
     assert!(bridge.receive(true).await.unwrap().is_none());
-    assert!(bridge.state.pending_ack.is_none() && bridge.state.orca_requests.is_empty());
-}
-
-#[test]
-fn orca_only_accepts_a_complete_final_reply_to_the_latest_prompt() {
-    let chat = orca::Chat::new("A".into(), "session".into(), None).unwrap();
-    let read = json!({"source":"chat","kind":"chat","state":"done","orcaSessionId":"session","entries":[
-        {"kind":"message","role":"user","text":"prompt"},
-        {"kind":"message","role":"assistant","text":"progress"},
-        {"kind":"tool","name":"check"},
-        {"kind":"message","role":"assistant","text":"answer"}
-    ]});
-    assert_eq!(chat.extract_reply(&read, "prompt").unwrap(), "answer");
-    assert!(chat.extract_reply(&read, "other").is_err());
-    for (field, value) in [
-        ("state", json!("working")),
-        ("state", Value::Null),
-        ("source", json!("transcript")),
-        ("kind", json!("terminal")),
-        ("orcaSessionId", json!("other")),
-    ] {
-        let mut changed = read.clone();
-        changed[field] = value;
-        assert!(chat.extract_reply(&changed, "prompt").is_err(), "{field}");
-    }
-    for index in [0, 3] {
-        let mut changed = read.clone();
-        changed["entries"][index]["shortened"] = json!(true);
-        assert!(chat.extract_reply(&changed, "prompt").is_err());
-    }
-    // Orca represents an oversized final entry with a system marker. Never fall back to progress.
-    let mut changed = read;
-    changed["entries"][3] = json!({"kind":"message","role":"system","shortened":true});
-    assert!(chat.extract_reply(&changed, "prompt").is_err());
+    assert!(bridge.state.pending_ack.is_none());
 }
 
 #[test]

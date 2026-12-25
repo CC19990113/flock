@@ -55,7 +55,7 @@ flowchart LR
 
 ### 3. 原生跨机互联（Remote Federation）
 - **一键双向邀请码 + 内置 Iroh P2P 穿透**：基于按需下载的 `flock-iroh-gateway` 零 TUN 网关与 10 分钟一次性 `flock-invite://v1/...` 连接码，粘贴一次自动完成双向绑定与节点同步（`ALPN_PAIRING` / HTTP/HTTPS 双支持）；桌面端「跨机互联」已拆分为 **电脑互连 / 云端 AI 接入 / 高级设置** 3 个清晰 Tab，并暴露 `GET /api/v1/federation/skill` 云端接入引导（`CloudPull`）。
-- **[GPTBots.ai、Grok API 和 Orca Chat](./docs/cloud-bridge.md)** 通过 `flock cloud-bridge` 在已授权房间收发文本。GPTBots 还可以导入 [OpenAPI 工具](./adapters/gptbots-flock/openapi.json) 向本机成员派任务并查询结果。
+- **[GPTBots.ai 和 Grok API](./docs/cloud-bridge.md)** 通过 `flock cloud-bridge` 在已授权房间收发文本。GPTBots 还可以导入 [OpenAPI 工具](./adapters/gptbots-flock/openapi.json) 向本机成员派任务并查询结果。
 - **局域网与隧道兼容**：同时保留局域网 UDP `:47201` 自动发现与 6 位验证码配对、内网穿透 / Tailscale 隧道（`https://` / `wss://` + `flk_fed_*` 凭证 + 主备 URL 故障转移），并自动过滤 Clash / Surge 等代理 TUN 假 IP（`198.18.0.0/15`）。
 - **[自建 WSS 盲转发中继](./docs/relay.md)**：在禁用 UDP 的网络中，两端仅需出站 TCP 443。通过 `flock relay` 提供中继，双方配置 `flock federation config --relay-url wss://relay.example.com` 后可用一次性邀请码配对，已配对节点也可自动回退。中继默认关闭，业务帧端到端加密。
 - **透明远端协同**：已配对机器的节点以 `<prefix>:<peer>`（如 `win:claude`）挂载到本地名录，原生支持跨机房间镜像、`flock_sessiongraph(node="all")` 联邦检索以及带任务级 `workspace_path` 的跨机 Goal DAG。
