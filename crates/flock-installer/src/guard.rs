@@ -196,47 +196,10 @@ pub fn build_unpatched_cordis_bytes(
     Ok(restored)
 }
 
-/// Renders a readable unified-style line diff preview between `before` and `after`.
-pub fn format_diff_preview(label: &str, before: &[u8], after: &[u8]) -> String {
-    if before == after {
-        return String::new();
-    }
-    let before_str = String::from_utf8_lossy(before);
-    let after_str = String::from_utf8_lossy(after);
-    let mut out = format!("--- a/{label}\n+++ b/{label}\n");
-    let before_lines: Vec<&str> = before_str.lines().collect();
-    let after_lines: Vec<&str> = after_str.lines().collect();
-
-    let prefix_len = before_lines
-        .iter()
-        .zip(after_lines.iter())
-        .take_while(|(a, b)| a == b)
-        .count();
-
-    let suffix_len = before_lines[prefix_len..]
-        .iter()
-        .rev()
-        .zip(after_lines[prefix_len..].iter().rev())
-        .take_while(|(a, b)| a == b)
-        .count();
-
-    let context_start = prefix_len.saturating_sub(2);
-    for line in &before_lines[context_start..prefix_len] {
-        out.push_str(&format!(" {line}\n"));
-    }
-    for line in &before_lines[prefix_len..before_lines.len() - suffix_len] {
-        out.push_str(&format!("-{line}\n"));
-    }
-    for line in &after_lines[prefix_len..after_lines.len() - suffix_len] {
-        out.push_str(&format!("+{line}\n"));
-    }
-    let after_suffix_start = after_lines.len() - suffix_len;
-    let context_end = (after_suffix_start + 2).min(after_lines.len());
-    for line in &after_lines[after_suffix_start..context_end] {
-        out.push_str(&format!(" {line}\n"));
-    }
-    out
-}
+pub use crate::preview::{
+    format_allowlist_preview, format_diff_preview, format_dir_preview_lines,
+    format_json_mcp_preview, format_json_path_preview,
+};
 
 fn split_lines_preserve(bytes: &[u8]) -> Vec<&[u8]> {
     if bytes.is_empty() {

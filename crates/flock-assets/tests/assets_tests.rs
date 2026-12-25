@@ -39,6 +39,154 @@ impl Sandbox {
     }
 }
 
+fn seed_mcp_config(sb: &Sandbox, config: serde_json::Value) -> PathBuf {
+    let file = sb
+        .paths
+        .installer
+        .gemini_home
+        .join("antigravity/mcp_config.json");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, serde_json::to_vec(&config).unwrap()).unwrap();
+    file
+}
+
+fn adopt_request(id: &str, dry_run: bool) -> AdoptMcpRequest {
+    AdoptMcpRequest {
+        server_id: id.into(),
+        source_harness: "antigravity".into(),
+        source_config_path: None,
+        enabled_peers: BTreeSet::new(),
+        take_over_harnesses: vec!["antigravity".into()],
+        dry_run,
+    }
+}
+
+#[test]
+fn mcp_adoption_results_hide_transport_values_in_every_action() {
+    let sb = Sandbox::new();
+    let secret = format!("SYNTHETIC_MARKER{}", "x".repeat(100_000));
+    let config = serde_json::json!({"mcpServers": {
+        "stdio": {"command":"SYNTHETIC_COMMAND","args":["--key",secret],"env":{"TOKEN":"SYNTHETIC_ENV"}},
+        "http": {"url":format!("https://example.invalid/{}?other=SYNTHETIC_QUERY", secret),
+                 "headers":{"Authorization":"SYNTHETIC_HEADER"}},
+        "sse": {"type":"sse","url":"https://example.invalid/SYNTHETIC_PATH?token=SYNTHETIC_TOKEN"}
+    }});
+    let file = seed_mcp_config(&sb, config.clone());
+    for id in ["stdio", "http", "sse"] {
+        let before = fs::read(&file).unwrap();
+        for dry_run in [true, false] {
+            let result = adopt_mcp(&sb.paths, adopt_request(id, dry_run)).unwrap();
+            let output = serde_json::to_string(&result).unwrap();
+            assert!(!output.contains("SYNTHETIC"), "leaked {id} configuration");
+            assert!(!output.contains("example.invalid"));
+            assert!(output.len() < 2048);
+            assert!(result.actions[0].summary.contains(&format!("[{id}]")));
+            assert!(
+                result.actions[1]
+                    .diff_preview
+                    .contains(&format!("-MCP {id}"))
+            );
+            if dry_run {
+                assert_eq!(fs::read(&file).unwrap(), before);
+            }
+        }
+    }
+    for id in ["stdio", "http", "sse"] {
+        let restored = rollback_mcp(
+            &sb.paths,
+            RollbackMcpRequest {
+                server_id: Some(id.to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            !serde_json::to_string(&restored)
+                .unwrap()
+                .contains("SYNTHETIC")
+        );
+    }
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&fs::read(file).unwrap()).unwrap(),
+        config
+    );
+}
+
+#[test]
+fn mcp_rollback_preview_distinguishes_add_overwrite_and_unchanged() {
+    let sb = Sandbox::new();
+    let original = serde_json::json!({"mcpServers": {
+        "sample": {"command": "SYNTHETIC_ORIG", "args": ["orig-arg"]}
+    }});
+    let file = seed_mcp_config(&sb, original.clone());
+    adopt_mcp(&sb.paths, adopt_request("sample", false)).unwrap();
+
+    // Case 1: Entry absent -> +MCP add preview.
+    let dry_add = rollback_mcp(
+        &sb.paths,
+        RollbackMcpRequest {
+            dry_run: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(dry_add.actions[0].diff_preview.contains("+MCP sample"));
+    assert!(!dry_add.actions[0].summary.contains("overwrites existing"));
+
+    // Case 2: User recreated same-named MCP with different config -> ~MCP overwrite preview.
+    let user_edit = serde_json::json!({"mcpServers": {
+        "sample": {"command": "SYNTHETIC_USER_NEW", "args": ["user-arg"]}
+    }});
+    fs::write(&file, serde_json::to_vec(&user_edit).unwrap()).unwrap();
+    let dry_overwrite = rollback_mcp(
+        &sb.paths,
+        RollbackMcpRequest {
+            dry_run: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        dry_overwrite.actions[0]
+            .diff_preview
+            .contains("~MCP sample (overwrite existing")
+    );
+    assert!(
+        dry_overwrite.actions[0]
+            .summary
+            .contains("overwrites existing")
+    );
+    assert!(!dry_overwrite.actions[0].diff_preview.contains("SYNTHETIC"));
+
+    // Case 3: User recreated same-named MCP with identical config -> unchanged preview.
+    let mut with_nl = serde_json::to_vec_pretty(&original).unwrap();
+    with_nl.push(b'\n');
+    fs::write(&file, &with_nl).unwrap();
+    let dry_same_exact = rollback_mcp(
+        &sb.paths,
+        RollbackMcpRequest {
+            dry_run: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(dry_same_exact.actions[0].diff_preview.is_empty());
+    assert!(dry_same_exact.actions[0].summary.contains("already matches"));
+
+    // Real rollback on overwrite restores original entry and reports overwrite.
+    fs::write(&file, serde_json::to_vec(&user_edit).unwrap()).unwrap();
+    let applied = rollback_mcp(&sb.paths, RollbackMcpRequest::default()).unwrap();
+    assert!(
+        applied.actions[0]
+            .diff_preview
+            .contains("~MCP sample (overwrite existing")
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&fs::read(&file).unwrap()).unwrap(),
+        original
+    );
+}
+
 #[test]
 fn mcp_scan_conflict_adopt_zero_interference_and_exact_rollback() {
     let sb = Sandbox::new();
@@ -182,6 +330,12 @@ API_TOKEN = "tok-toml-999"
     .unwrap();
     assert!(dry.dry_run);
     assert_eq!(dry.actions.len(), 4); // 1 import + 3 takeover removals
+    for action in &dry.actions[1..] {
+        assert!(action.diff_preview.contains("-MCP chrome-devtools"));
+        assert!(!action.diff_preview.contains("tok-"));
+        assert!(!action.diff_preview.contains("secret-flock-tok"));
+        assert!(!action.diff_preview.contains("API_TOKEN"));
+    }
     assert!(fs::read_to_string(&agy_cfg).unwrap().contains("chrome-devtools"));
 
     // 4. Real adopt removes direct entries and preserves unrelated keys & comments
@@ -238,6 +392,8 @@ API_TOKEN = "tok-toml-999"
     )
     .unwrap();
     assert_eq!(rb_toml.actions.len(), 1);
+    assert!(rb_toml.actions[0].diff_preview.contains("+MCP chrome-devtools"));
+    assert!(!rb_toml.actions[0].diff_preview.contains("tok-toml-999"));
     let toml_restored = fs::read_to_string(&toml_cfg).unwrap();
     assert!(toml_restored.contains("chrome-devtools-mcp@0.9.0"));
     assert!(toml_restored.contains("tok-toml-999"));

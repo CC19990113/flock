@@ -4,6 +4,7 @@ pub mod detect;
 pub mod doctor;
 pub mod guard;
 pub mod paths;
+mod preview;
 pub mod registry;
 pub mod stash;
 

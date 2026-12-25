@@ -12,7 +12,7 @@ use chrono::Utc;
 use flock_core::{FlockError, Result};
 use flock_installer::guard::{
     build_patched_json_bytes, build_unpatched_json_bytes, build_unpatched_toml_bytes,
-    format_diff_preview, verify_toml_zero_interference,
+    has_flock_block, json_has_key_path, toml_has_table_path, verify_toml_zero_interference,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -797,6 +797,65 @@ fn restore_json_array_item_bytes(
     Ok(out)
 }
 
+// The action already identifies the exact MCP and file. Config lines could
+// include credentials, unrelated siblings or even a whole minified document.
+fn mcp_entry_preview(server_id: &str, sign: char, before: &[u8], after: &[u8]) -> String {
+    if before == after {
+        return String::new();
+    }
+    let server_id = validate_asset_id(server_id).unwrap_or_else(|_| "(unlisted)".to_string());
+    if sign == '~' {
+        format!(
+            "~MCP {server_id} (overwrite existing, {} -> {} bytes, values hidden)\n",
+            before.len(),
+            after.len()
+        )
+    } else {
+        format!(
+            "{sign}MCP {server_id} ({} -> {} bytes, values hidden)\n",
+            before.len(),
+            after.len()
+        )
+    }
+}
+
+fn stashed_entry_exists_in_bytes(current_bytes: &[u8], payload: &StashedMcpPayload) -> bool {
+    if current_bytes.is_empty() {
+        return false;
+    }
+    match payload {
+        StashedMcpPayload::Json { key_path, .. } => {
+            let key_refs: Vec<&str> = key_path.iter().map(String::as_str).collect();
+            json_has_key_path(current_bytes, &key_refs)
+        }
+        StashedMcpPayload::JsonArrayItem {
+            array_key,
+            match_field,
+            match_value,
+            ..
+        } => serde_json::from_slice::<JsonValue>(current_bytes)
+            .ok()
+            .and_then(|v| v.get(array_key).and_then(JsonValue::as_array).cloned())
+            .is_some_and(|arr| {
+                arr.iter().any(|item| {
+                    item.get(match_field)
+                        .and_then(JsonValue::as_str)
+                        .is_some_and(|s| s == match_value)
+                })
+            }),
+        StashedMcpPayload::Toml { table_path, .. } => {
+            let table_refs: Vec<&str> = table_path.iter().map(String::as_str).collect();
+            toml_has_table_path(current_bytes, &table_refs)
+        }
+        StashedMcpPayload::YamlBlock { raw_block } => {
+            let trimmed = raw_block.trim();
+            has_flock_block(current_bytes)
+                || (!trimmed.is_empty()
+                    && String::from_utf8_lossy(current_bytes).contains(trimmed))
+        }
+    }
+}
+
 fn read_raw_mcp_from_bytes(
     target: &McpScanTarget,
     orig_bytes: &[u8],
@@ -1059,19 +1118,18 @@ pub fn adopt_mcp(paths: &AssetPaths, req: AdoptMcpRequest) -> Result<AssetMutati
         normalize_peer_set(&req.enabled_peers)?
     };
 
+    let peers_label = enabled_peers
+        .iter()
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
     let mut actions = vec![AssetActionPreview {
         action: "import_mcp".to_string(),
         harness: req.source_harness.clone(),
         path: paths.mcp_library_path().display().to_string(),
         summary: format!(
-            "Import `{server_id}` ([{}] {}) into Flock MCP library (enabled: {})",
+            "Import [{server_id}] ({}) into Flock MCP library (enabled: {peers_label})",
             canonical_transport.kind_label(),
-            canonical_transport.masked().summary(),
-            enabled_peers
-                .iter()
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(", ")
         ),
         diff_preview: String::new(),
     }];
@@ -1090,7 +1148,7 @@ pub fn adopt_mcp(paths: &AssetPaths, req: AdoptMcpRequest) -> Result<AssetMutati
             continue;
         }
         let label = target.config_path.display().to_string();
-        let diff = format_diff_preview(&label, orig_bytes, unpatched_bytes);
+        let diff = mcp_entry_preview(&server_id, '-', orig_bytes, unpatched_bytes);
         actions.push(AssetActionPreview {
             action: "takeover_remove_direct".to_string(),
             harness: target.harness.clone(),
@@ -1151,7 +1209,7 @@ pub fn adopt_mcp(paths: &AssetPaths, req: AdoptMcpRequest) -> Result<AssetMutati
                 if already_stashed && pending_writes.iter().any(|p| p.server_id == stub_id && p.target.config_path == target.config_path) {
                     continue;
                 }
-                let diff = format_diff_preview(&cfg_str, &cur_bytes, &next_bytes);
+                let diff = mcp_entry_preview(&stub_id, '-', &cur_bytes, &next_bytes);
                 actions.push(AssetActionPreview {
                     action: "takeover_remove_direct".to_string(),
                     harness: target.harness.clone(),
@@ -1315,15 +1373,38 @@ pub fn rollback_mcp(paths: &AssetPaths, req: RollbackMcpRequest) -> Result<Asset
             }
         };
 
-        let diff = format_diff_preview(&entry.config_path, &current_bytes, &restored_bytes);
+        let existed_before = stashed_entry_exists_in_bytes(&current_bytes, &entry.payload);
+        let unchanged = current_bytes == restored_bytes;
+        let (diff, summary) = if unchanged {
+            (
+                String::new(),
+                format!(
+                    "Original `{}` entry already matches {} config",
+                    entry.server_id, entry.harness
+                ),
+            )
+        } else if existed_before {
+            (
+                mcp_entry_preview(&entry.server_id, '~', &current_bytes, &restored_bytes),
+                format!(
+                    "Restore original `{}` entry back into {} config (overwrites existing)",
+                    entry.server_id, entry.harness
+                ),
+            )
+        } else {
+            (
+                mcp_entry_preview(&entry.server_id, '+', &current_bytes, &restored_bytes),
+                format!(
+                    "Restore original `{}` entry back into {} config",
+                    entry.server_id, entry.harness
+                ),
+            )
+        };
         actions.push(AssetActionPreview {
             action: "rollback_restore_direct".to_string(),
             harness: entry.harness.clone(),
             path: entry.config_path.clone(),
-            summary: format!(
-                "Restore original `{}` entry back into {} config",
-                entry.server_id, entry.harness
-            ),
+            summary,
             diff_preview: diff,
         });
         planned_writes.push((idx, cfg_path, restored_bytes));

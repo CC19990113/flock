@@ -26,8 +26,9 @@ use flock_core::{
     ApplyResult, DoctorCheck, FlockError, HarnessDetection, HarnessTarget, Result, now_unix_secs,
 };
 use flock_installer::guard::{
-    build_patched_json_bytes, build_unpatched_json_bytes, format_diff_preview, json_get_key_path,
-    json_has_key_path, json_strict_eq_preserving_order, verify_json_zero_interference,
+    build_patched_json_bytes, build_unpatched_json_bytes, format_allowlist_preview,
+    format_json_path_preview, json_get_key_path, json_has_key_path, json_strict_eq_preserving_order,
+    verify_json_zero_interference,
 };
 use flock_installer::stash::{allocate_backup_dir, load_stash, save_stash};
 use flock_installer::{
@@ -1093,7 +1094,7 @@ fn prepare_json_object_patch(
     let proposed_bytes = build_patched_json_bytes(&original_bytes, key_path, entry)?;
     let changed = !(existed_before && proposed_bytes == original_bytes);
     let diff_preview = if changed {
-        format_diff_preview(label, &original_bytes, &proposed_bytes)
+        format_json_path_preview(label, &original_bytes, &proposed_bytes, key_path)
     } else {
         String::new()
     };
@@ -1133,7 +1134,7 @@ fn prepare_json_allowlist_patch(
         build_patched_json_allowlist_bytes(&original_bytes, array_path, managed_entries)?;
     let changed = !(existed_before && proposed_bytes == original_bytes);
     let diff_preview = if changed {
-        format_diff_preview(label, &original_bytes, &proposed_bytes)
+        format_allowlist_preview(label, &original_bytes, &proposed_bytes, managed_entries)
     } else {
         String::new()
     };
@@ -1269,7 +1270,7 @@ fn prepare_json_object_rollback(
 
     let changed = remove_created_file || restored_bytes != current_bytes;
     let diff_preview = if changed {
-        format_diff_preview(label, &current_bytes, &restored_bytes)
+        format_json_path_preview(label, &current_bytes, &restored_bytes, key_path)
     } else {
         String::new()
     };
@@ -1352,7 +1353,7 @@ fn prepare_json_allowlist_rollback(
 
     let changed = remove_created_file || restored_bytes != current_bytes;
     let diff_preview = if changed {
-        format_diff_preview(label, &current_bytes, &restored_bytes)
+        format_allowlist_preview(label, &current_bytes, &restored_bytes, managed_entries)
     } else {
         String::new()
     };

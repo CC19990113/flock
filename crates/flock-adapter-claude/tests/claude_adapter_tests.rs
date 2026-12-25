@@ -359,6 +359,47 @@ HKEY_CURRENT_USER\Software\Classes\Local Settings\Software\Microsoft\Windows\Cur
 // ============================================================================
 
 #[test]
+fn large_minified_json_previews_keep_managed_changes_and_round_trip_the_entire_file() {
+    let sb = Sandbox::new();
+    let adapter = ClaudeInstallerAdapter::new();
+    let path = sb.layout.claude_json_path();
+    let original = serde_json::to_vec(&serde_json::json!({
+        "history": vec!["private-history-数据"; 50_000],
+        "mcpServers": {"other": {"command": "private-command"}}
+    }))
+    .unwrap();
+    assert!(original.len() > 1_000_000);
+    fs::write(path, &original).unwrap();
+    let check = |preview: &str, sign: char| {
+        assert!(preview.contains("--- a/.claude.json"));
+        assert!(preview.contains(&format!("{sign}mcpServers.flock")));
+        assert!(preview.contains(&format!("{sign}permissions.allow: mcp__flock__flock_send")));
+        assert!(preview.contains("preview truncated"));
+        assert!(preview.len() < 8192);
+        assert!(!preview.contains("private-"));
+        assert!(!preview.contains("token="));
+    };
+
+    let dry = adapter.apply(&sb.installer_paths, true, None).unwrap();
+    check(&dry.diff_preview, '+');
+    assert_eq!(fs::read(path).unwrap(), original);
+    assert!(!sb.flock_home.join("auth.token").exists());
+
+    let applied = adapter.apply(&sb.installer_paths, false, None).unwrap();
+    check(&applied.diff_preview, '+');
+    let installed = fs::read(path).unwrap();
+    let config: serde_json::Value = serde_json::from_slice(&installed).unwrap();
+    assert_eq!(config["history"].as_array().unwrap().len(), 50_000);
+    assert_eq!(config["mcpServers"]["other"]["command"], "private-command");
+
+    let dry = adapter.rollback(&sb.installer_paths, true, None).unwrap();
+    check(&dry.diff_preview, '-');
+    assert_eq!(fs::read(path).unwrap(), installed);
+    adapter.rollback(&sb.installer_paths, false, None).unwrap();
+    assert_eq!(fs::read(path).unwrap(), original);
+}
+
+#[test]
 fn installer_preserves_env_theme_model_plugins_detects_drift_and_rolls_back_all_three_files() {
     let sb = Sandbox::new();
     let adapter = ClaudeInstallerAdapter::new();
