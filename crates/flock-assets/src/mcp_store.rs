@@ -1330,15 +1330,24 @@ pub fn rollback_mcp(paths: &AssetPaths, req: RollbackMcpRequest) -> Result<Asset
     }
 
     let mut actions = Vec::new();
-    let mut planned_writes: Vec<(usize, PathBuf, Vec<u8>)> = Vec::new();
+    let mut working_bytes: HashMap<PathBuf, Vec<u8>> = HashMap::new();
+    let mut file_order: Vec<PathBuf> = Vec::new();
+    let mut indices_by_file: HashMap<PathBuf, Vec<usize>> = HashMap::new();
 
     for &idx in &matching_indices {
         let entry = &stash.mcp[idx];
         let cfg_path = PathBuf::from(&entry.config_path);
-        let current_bytes = if cfg_path.is_file() {
-            fs::read(&cfg_path)?
+        let current_bytes = if let Some(prev) = working_bytes.get(&cfg_path) {
+            prev.clone()
         } else {
-            Vec::new()
+            let initial = if cfg_path.is_file() {
+                fs::read(&cfg_path)?
+            } else {
+                Vec::new()
+            };
+            file_order.push(cfg_path.clone());
+            working_bytes.insert(cfg_path.clone(), initial.clone());
+            initial
         };
 
         let restored_bytes = match &entry.payload {
@@ -1407,7 +1416,8 @@ pub fn rollback_mcp(paths: &AssetPaths, req: RollbackMcpRequest) -> Result<Asset
             summary,
             diff_preview: diff,
         });
-        planned_writes.push((idx, cfg_path, restored_bytes));
+        working_bytes.insert(cfg_path.clone(), restored_bytes);
+        indices_by_file.entry(cfg_path).or_default().push(idx);
     }
 
     if req.dry_run {
@@ -1419,37 +1429,55 @@ pub fn rollback_mcp(paths: &AssetPaths, req: RollbackMcpRequest) -> Result<Asset
         });
     }
 
-    // Apply file restorations and track rolled-back pairs
+    // Apply each target file once using the merged bytes; on partial failure,
+    // persist only entries whose file writes actually succeeded so failed ones stay retryable.
+    let mut succeeded_indices: BTreeSet<usize> = BTreeSet::new();
     let mut rolled_back_pairs: Vec<(String, String)> = Vec::new();
-    for (idx, cfg_path, restored_bytes) in planned_writes {
-        write_atomic_bytes(&cfg_path, &restored_bytes, false)?;
-        let entry = &stash.mcp[idx];
-        rolled_back_pairs.push((entry.server_id.clone(), entry.harness.clone()));
-    }
-
-    // Remove rolled back entries from stash
-    let match_set: BTreeSet<usize> = matching_indices.into_iter().collect();
-    let mut idx = 0usize;
-    stash.mcp.retain(|_| {
-        let keep = !match_set.contains(&idx);
-        idx += 1;
-        keep
-    });
-    save_assets_stash(paths, &stash)?;
-
-    // Disable rolled-back harnesses in mcp-library.json so Flock doesn't double-expose them
-    let mut lib = load_mcp_library(paths)?;
-    let mut lib_changed = false;
-    for (server_id, harness) in rolled_back_pairs {
-        if let Some(srv) = lib.servers.get_mut(&server_id) {
-            if srv.enabled_peers.remove(&harness) {
-                srv.updated_at = Utc::now().timestamp();
-                lib_changed = true;
+    let mut write_err: Option<FlockError> = None;
+    for cfg_path in file_order {
+        let Some(final_bytes) = working_bytes.remove(&cfg_path) else {
+            continue;
+        };
+        if let Err(err) = write_atomic_bytes(&cfg_path, &final_bytes, false) {
+            write_err = Some(err);
+            break;
+        }
+        if let Some(indices) = indices_by_file.remove(&cfg_path) {
+            for idx in indices {
+                let entry = &stash.mcp[idx];
+                rolled_back_pairs.push((entry.server_id.clone(), entry.harness.clone()));
+                succeeded_indices.insert(idx);
             }
         }
     }
-    if lib_changed {
-        save_mcp_library(paths, &lib)?;
+
+    if !succeeded_indices.is_empty() {
+        let mut idx = 0usize;
+        stash.mcp.retain(|_| {
+            let keep = !succeeded_indices.contains(&idx);
+            idx += 1;
+            keep
+        });
+        save_assets_stash(paths, &stash)?;
+
+        // Disable rolled-back harnesses in mcp-library.json so Flock doesn't double-expose them
+        let mut lib = load_mcp_library(paths)?;
+        let mut lib_changed = false;
+        for (server_id, harness) in rolled_back_pairs {
+            if let Some(srv) = lib.servers.get_mut(&server_id) {
+                if srv.enabled_peers.remove(&harness) {
+                    srv.updated_at = Utc::now().timestamp();
+                    lib_changed = true;
+                }
+            }
+        }
+        if lib_changed {
+            save_mcp_library(paths, &lib)?;
+        }
+    }
+
+    if let Some(err) = write_err {
+        return Err(err);
     }
 
     Ok(AssetMutationResult {
