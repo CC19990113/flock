@@ -3591,3 +3591,684 @@ async fn federation_skill_endpoint_self_discovers_and_enforces_info_scope() {
         .unwrap();
     assert_eq!(denied.status().as_u16(), 403);
 }
+
+#[tokio::test]
+async fn cloud_pull_dispatch_canonical_sender_auto_opt_in_and_preexisting_room_guard() {
+    let node = start_node("cloud-dispatch-canonical").await;
+    let mut muse = cloud_pull_peer("muse", Some("muse"), None);
+    muse.permissions.can_be_called = true;
+    node.state.store.upsert_peer(&muse).unwrap();
+
+    let (_muse_tok_id, muse_tok) = mint_token(&node, "muse", Some("muse")).await;
+    let (_unreg_tok_id, unreg_tok) = mint_token(&node, "unreg", Some("node-unreg")).await;
+
+    let mut ui_rx = node.state.ui_tx.subscribe();
+
+    // 1. Registered CloudPull peer `muse` dispatches creating a brand-new room:
+    //    - `from_peer` resolves to canonical "muse" (not "remote:muse:muse")
+    //    - newly created room auto-opts-in "muse" and broadcasts RoomUpdated with opt-in
+    let d_resp = node
+        .http
+        .post(format!("{}/api/v1/federation/dispatch", node.base_url))
+        .bearer_auth(&muse_tok)
+        .json(&json!({
+            "origin_node_id": "muse",
+            "origin_room_id": "muse-origin-room-1",
+            "origin_peer_id": "muse",
+            "target_peer_id": "fed-target",
+            "session_strategy": "auto",
+            "content": "hello local peer from muse"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(d_resp.status().as_u16(), 200);
+    let d_json: Value = d_resp.json().await.unwrap();
+    let new_room_id = d_json["remote_room_id"].as_str().unwrap().to_string();
+
+    let msgs = node.state.store.list_room_messages(&new_room_id, 10).unwrap();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0].from_peer, "muse");
+
+    let created_room = node.state.store.get_room(&new_room_id).unwrap().unwrap();
+    assert_eq!(created_room.cloud_opt_in_peers, vec!["muse".to_string()]);
+
+    let mut saw_opted_in_room_event = false;
+    while let Ok(evt) = ui_rx.try_recv() {
+        if let flock_core::WsUiEvent::RoomUpdated(r) = evt
+            && r.id == new_room_id
+            && r.cloud_opt_in_peers == vec!["muse".to_string()]
+        {
+            saw_opted_in_room_event = true;
+            break;
+        }
+    }
+    assert!(
+        saw_opted_in_room_event,
+        "expected RoomUpdated broadcast containing auto-opted-in cloud peer 'muse'"
+    );
+
+    // 2. Local peer can reply directly to targets: ["muse"] and it lands in muse's cloud:inbox.
+    let reply_to_muse = node
+        .http
+        .post(format!("{}/api/v1/messages", node.base_url))
+        .bearer_auth(&node.peer_token)
+        .json(&json!({
+            "from_peer": "fed-target",
+            "from_session": "sess-fed-1",
+            "room_id": new_room_id,
+            "targets": [{ "peer_id": "muse", "session_strategy": "auto" }],
+            "content": "direct reply back to muse"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply_to_muse.status().as_u16(), 200);
+
+    let inbox_resp = node
+        .http
+        .get(format!(
+            "{}/api/v1/federation/inbox?target_peer=muse",
+            node.base_url
+        ))
+        .bearer_auth(&muse_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(inbox_resp.status().as_u16(), 200);
+    let inbox_json: Value = inbox_resp.json().await.unwrap();
+    let items = inbox_json["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["room_id"], new_room_id);
+    assert_eq!(items[0]["from_peer"], "fed-target");
+    assert_eq!(items[0]["content"], "direct reply back to muse");
+
+    // 3. `muse` can follow up via /api/v1/federation/reply without explicit target_peer:
+    //    canonical `from_peer == "muse"` is excluded from `original_participants`, so it targets "fed-target".
+    let cloud_followup = node
+        .http
+        .post(format!("{}/api/v1/federation/reply", node.base_url))
+        .bearer_auth(&muse_tok)
+        .json(&json!({
+            "room_id": new_room_id,
+            "content": "followup from muse"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cloud_followup.status().as_u16(), 200);
+    let followup_json: Value = cloud_followup.json().await.unwrap();
+    assert_eq!(followup_json["from_peer"], "muse");
+    assert_eq!(followup_json["target_peer"], "fed-target");
+
+    // 4. Pre-existing local non-opted-in room still returns 403 when sending to `muse`.
+    let local_room = node
+        .state
+        .store
+        .ensure_room(Some("room-preexisting-local"), Some("Local Private"))
+        .unwrap();
+    let denied_local = node
+        .http
+        .post(format!("{}/api/v1/messages", node.base_url))
+        .bearer_auth(&node.peer_token)
+        .json(&json!({
+            "from_peer": "fed-target",
+            "room_id": local_room.id,
+            "targets": [{ "peer_id": "muse", "session_strategy": "auto" }],
+            "content": "should be rejected"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied_local.status().as_u16(), 403);
+
+    // 5. Security invariant: pre-existing linked room (existing_room_id.is_some()) is NEVER auto-opted-in.
+    let preexisting_linked = node
+        .state
+        .store
+        .ensure_room(Some("room-preexisting-linked"), Some("Preexisting Linked"))
+        .unwrap();
+    node.state
+        .store
+        .upsert_federation_room_link(&FederationRoomLink {
+            local_room_id: preexisting_linked.id.clone(),
+            remote_hub_id: "muse".to_string(),
+            remote_room_id: "muse-preexisting-remote".to_string(),
+            remote_peer_id: "muse".to_string(),
+            local_peer_id: "fed-target".to_string(),
+            origin_token_id: None,
+            verified_node_id: Some("muse".to_string()),
+            updated_at: now_unix_ms(),
+        })
+        .unwrap();
+    let d_pre = node
+        .http
+        .post(format!("{}/api/v1/federation/dispatch", node.base_url))
+        .bearer_auth(&muse_tok)
+        .json(&json!({
+            "origin_node_id": "muse",
+            "origin_room_id": "muse-preexisting-remote",
+            "target_room_id": preexisting_linked.id,
+            "origin_peer_id": "muse",
+            "target_peer_id": "fed-target",
+            "session_strategy": "auto",
+            "content": "dispatch to preexisting linked room"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(d_pre.status().as_u16(), 200);
+    let pre_after = node
+        .state
+        .store
+        .get_room(&preexisting_linked.id)
+        .unwrap()
+        .unwrap();
+    assert!(
+        pre_after.cloud_opt_in_peers.is_empty(),
+        "pre-existing room must NEVER be auto-opted-in on inbound dispatch"
+    );
+    let denied_pre = node
+        .http
+        .post(format!("{}/api/v1/messages", node.base_url))
+        .bearer_auth(&node.peer_token)
+        .json(&json!({
+            "from_peer": "fed-target",
+            "room_id": preexisting_linked.id,
+            "targets": [{ "peer_id": "muse", "session_strategy": "auto" }],
+            "content": "still rejected without explicit opt-in"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied_pre.status().as_u16(), 403);
+
+    // 6. Unregistered remote origin still formats as "remote:{short_node}:{origin_peer_id}" and does not opt-in.
+    let d_unreg = node
+        .http
+        .post(format!("{}/api/v1/federation/dispatch", node.base_url))
+        .bearer_auth(&unreg_tok)
+        .json(&json!({
+            "origin_node_id": "node-unreg",
+            "origin_room_id": "unreg-room-1",
+            "origin_peer_id": "bot",
+            "target_peer_id": "fed-target",
+            "session_strategy": "auto",
+            "content": "hello from unregistered remote"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(d_unreg.status().as_u16(), 200);
+    let unreg_room_id = d_unreg.json::<Value>().await.unwrap()["remote_room_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let unreg_msgs = node
+        .state
+        .store
+        .list_room_messages(&unreg_room_id, 10)
+        .unwrap();
+    assert_eq!(unreg_msgs[0].from_peer, "remote:unreg:bot");
+    let unreg_room = node.state.store.get_room(&unreg_room_id).unwrap().unwrap();
+    assert!(unreg_room.cloud_opt_in_peers.is_empty());
+
+    // 7. When multiple CloudPull peers share one node_id, exact `p.id == origin_peer_id` wins,
+    //    while an unmatched `origin_peer_id` stays `remote:...` instead of guessing.
+    let (_shared_id, shared_tok) = mint_token(&node, "shared-cloud", Some("shared-cloud")).await;
+    node.state
+        .store
+        .upsert_peer(&cloud_pull_peer("muse-alpha", Some("shared-cloud"), None))
+        .unwrap();
+    node.state
+        .store
+        .upsert_peer(&cloud_pull_peer("muse-beta", Some("shared-cloud"), None))
+        .unwrap();
+    let d_exact = node
+        .http
+        .post(format!("{}/api/v1/federation/dispatch", node.base_url))
+        .bearer_auth(&shared_tok)
+        .json(&json!({
+            "origin_node_id": "shared-cloud",
+            "origin_room_id": "shared-room-exact",
+            "origin_peer_id": "muse-beta",
+            "target_peer_id": "fed-target",
+            "session_strategy": "auto",
+            "content": "from muse-beta"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(d_exact.status().as_u16(), 200);
+    let exact_room_id = d_exact.json::<Value>().await.unwrap()["remote_room_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        node.state.store.list_room_messages(&exact_room_id, 10).unwrap()[0].from_peer,
+        "muse-beta"
+    );
+    assert_eq!(
+        node.state.store.get_room(&exact_room_id).unwrap().unwrap().cloud_opt_in_peers,
+        vec!["muse-beta".to_string()]
+    );
+
+    let d_ambig = node
+        .http
+        .post(format!("{}/api/v1/federation/dispatch", node.base_url))
+        .bearer_auth(&shared_tok)
+        .json(&json!({
+            "origin_node_id": "shared-cloud",
+            "origin_room_id": "shared-room-ambig",
+            "origin_peer_id": "other-agent",
+            "target_peer_id": "fed-target",
+            "session_strategy": "auto",
+            "content": "from ambiguous origin"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(d_ambig.status().as_u16(), 200);
+    let ambig_room_id = d_ambig.json::<Value>().await.unwrap()["remote_room_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        node.state.store.list_room_messages(&ambig_room_id, 10).unwrap()[0].from_peer,
+        "remote:shared-c:other-agent"
+    );
+    assert!(
+        node.state
+            .store
+            .get_room(&ambig_room_id)
+            .unwrap()
+            .unwrap()
+            .cloud_opt_in_peers
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn cloud_reply_sets_fallback_to_new_for_unresumable_app_only_and_dispatches_cleanly() {
+    struct MockAppOnlyAdapter {
+        dispatches: Arc<tokio::sync::Mutex<Vec<(String, SessionStrategy)>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl flock_core::HarnessRuntimeAdapter for MockAppOnlyAdapter {
+        fn kind(&self) -> HarnessKind {
+            HarnessKind::Antigravity
+        }
+        fn capabilities(&self) -> flock_core::AdapterCapabilities {
+            flock_core::AdapterCapabilities::default()
+        }
+        async fn is_online(&self, _peer: &PeerProfile) -> bool {
+            true
+        }
+        async fn list_sessions(
+            &self,
+            _peer: &PeerProfile,
+            _filter: &flock_core::SessionFilter,
+        ) -> flock_core::Result<Vec<SessionRef>> {
+            Ok(Vec::new())
+        }
+        async fn resolve_auto_session(
+            &self,
+            _peer: &PeerProfile,
+            _ctx: &flock_core::AdapterRoutingContext,
+        ) -> flock_core::Result<Option<String>> {
+            Ok(None)
+        }
+        async fn refresh_session_states(
+            &self,
+            _peer: &PeerProfile,
+            _session_ids: &[String],
+        ) -> flock_core::Result<Vec<SessionRef>> {
+            Ok(Vec::new())
+        }
+        async fn is_session_idle(
+            &self,
+            _peer: &PeerProfile,
+            session_key: &str,
+        ) -> flock_core::Result<bool> {
+            // Unresumable idle AppOnly session has no waiter so `is_session_idle` is false.
+            Ok(session_key == "resumable-sess")
+        }
+        async fn can_resume_session(&self, _peer: &PeerProfile, session_key: &str) -> bool {
+            session_key != "app-only-idle"
+        }
+        async fn dispatch(
+            &self,
+            req: flock_core::AdapterDispatchRequest,
+        ) -> flock_core::Result<flock_core::AdapterDispatchOutcome> {
+            self.dispatches
+                .lock()
+                .await
+                .push((req.session_key.clone(), req.strategy.clone()));
+            let actual_session_id = match req.strategy {
+                SessionStrategy::Existing {
+                    fallback_to_new: true,
+                    ..
+                } => "fresh-visible-sess".to_string(),
+                _ => req.session_key,
+            };
+            Ok(flock_core::AdapterDispatchOutcome {
+                actual_session_id,
+                channel: "app_ls".to_string(),
+                delivered: true,
+                defer_reason: None,
+                direct_reply: None,
+            })
+        }
+    }
+
+    let dispatches = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let dir = tempfile::tempdir().unwrap();
+    let store = FlockStore::open(dir.path()).unwrap();
+    let peer_token = "peer-token-app-only-cloud".to_string();
+    let admin_token = "admin-token-app-only-cloud".to_string();
+    let mut state = HubState::with_tokens(
+        store,
+        Some(peer_token.clone()),
+        Some(admin_token.clone()),
+    );
+    Arc::get_mut(&mut state)
+        .expect("exclusive Arc before serve")
+        .runtime_adapters
+        .insert(
+            HarnessKind::Antigravity,
+            Arc::new(MockAppOnlyAdapter {
+                dispatches: Arc::clone(&dispatches),
+            }),
+        );
+
+    let agy_peer = PeerProfile {
+        id: "antigravity".to_string(),
+        display_name: "Antigravity".to_string(),
+        aliases: Vec::new(),
+        harness_kind: HarnessKind::Antigravity,
+        capabilities: vec!["coding".to_string()],
+        description: String::new(),
+        endpoint: PeerEndpoint::Local,
+        permissions: PeerPermissions {
+            dispatch_preference: DispatchPreference::AppOnly,
+            allow_new_session: true,
+            debounce_ms: 10,
+            ..PeerPermissions::default()
+        },
+    };
+    state.store.upsert_peer(&agy_peer).unwrap();
+    state
+        .store
+        .upsert_peer(&cloud_pull_peer("muse", Some("muse-node"), None))
+        .unwrap();
+    state
+        .store
+        .upsert_peer(&custom_peer("bystander", DispatchPreference::AppFirst, true))
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let st = Arc::clone(&state);
+    tokio::spawn(async move {
+        let _ = serve(listener, st).await;
+    });
+    let node = Node {
+        addr,
+        base_url: format!("http://127.0.0.1:{}", addr.port()),
+        state,
+        peer_token,
+        admin_token,
+        http: reqwest::Client::new(),
+        _dir: dir,
+    };
+    let cfg_resp = node
+        .http
+        .put(format!("{}/api/v1/federation/config", node.base_url))
+        .bearer_auth(&node.admin_token)
+        .json(&json!({
+            "display_name": "AppOnlyCloudReply",
+            "enabled": true,
+            "listen_mode": FederationListenMode::LoopbackOnly,
+            "discoverable": false,
+            "allow_lan_pairing": false,
+            "external_url": null,
+            "allowed_hosts": [],
+            "allow_any_tunnel_host": false,
+            "allow_remote_verify_cmd": false,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cfg_resp.status().as_u16(), 200);
+
+    let (_tok_id, muse_tok) =
+        mint_bound_token_with_scopes(&node, "muse", Some("muse-node"), CLOUD_PEER_MINIMAL_SCOPES)
+            .await;
+
+    // 1. Room where `antigravity` spoke from an unresumable idle AppOnly session ("app-only-idle").
+    let room_unresumable = node
+        .state
+        .store
+        .ensure_room(Some("room-app-only-followup"), Some("AppOnly Followup"))
+        .unwrap();
+    node.state
+        .store
+        .set_room_cloud_opt_in_peers(&room_unresumable.id, &["muse".to_string()])
+        .unwrap();
+    let agy_msg = ChatMessage {
+        id: "msg-agy-unresumable".to_string(),
+        room_id: room_unresumable.id.clone(),
+        from_peer: "antigravity".to_string(),
+        from_session: Some("app-only-idle".to_string()),
+        content: "hello muse from antigravity".to_string(),
+        reply_to: None,
+        hop_count: 1,
+        attachments: Vec::new(),
+        created_at: now_unix_ms() - 5_000,
+    };
+    node.state.store.insert_message(&agy_msg).unwrap();
+    node.state
+        .store
+        .insert_delivery(&DeliveryRecord {
+            id: "del-agy-to-muse".to_string(),
+            message_id: agy_msg.id.clone(),
+            room_id: room_unresumable.id.clone(),
+            from_peer: "antigravity".to_string(),
+            target_peer: "muse".to_string(),
+            target_session: None,
+            session_strategy: SessionStrategy::Auto,
+            status: DeliveryStatus::Delivered,
+            attempts: 1,
+            last_error: None,
+            debounce_until: None,
+            next_retry_at: None,
+            created_at: agy_msg.created_at,
+            updated_at: agy_msg.created_at,
+            delivered_at: Some(agy_msg.created_at),
+            lease_until: None,
+            wait_reason: None,
+            remote_delivery_id: None,
+            remote_status: None,
+            remote_wait_reason: None,
+        })
+        .unwrap();
+
+    // Follow-up from `muse` via /api/v1/federation/reply sets fallback_to_new: true and dispatches cleanly.
+    let resp = node
+        .http
+        .post(format!("{}/api/v1/federation/reply", node.base_url))
+        .bearer_auth(&muse_tok)
+        .json(&json!({
+            "room_id": room_unresumable.id,
+            "target_peer": "antigravity",
+            "reply_to": agy_msg.id,
+            "content": "cloud follow-up to idle app-only antigravity"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(
+        body["deliveries"][0]["session_strategy"],
+        json!({
+            "kind": "existing",
+            "session_id": "app-only-idle",
+            "fallback_to_new": true
+        })
+    );
+    let delivery_id = body["deliveries"][0]["id"].as_str().unwrap().to_string();
+
+    // Wait for queue worker to dispatch the delivery cleanly (must NOT stall in waiting_idle).
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let final_del = loop {
+        let cur = node
+            .state
+            .store
+            .get_delivery(&delivery_id)
+            .unwrap()
+            .unwrap();
+        if cur.status == DeliveryStatus::Delivered {
+            break cur;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "delivery stalled instead of dispatching cleanly: status={:?} wait_reason={:?}",
+                cur.status, cur.wait_reason
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert_eq!(final_del.target_session.as_deref(), Some("fresh-visible-sess"));
+    assert_eq!(final_del.wait_reason, None);
+    {
+        let calls = dispatches.lock().await;
+        assert!(
+            calls.iter().any(|(sk, strat)| {
+                sk == "app-only-idle"
+                    && matches!(
+                        strat,
+                        SessionStrategy::Existing {
+                            session_id,
+                            fallback_to_new: true
+                        } if session_id == "app-only-idle"
+                    )
+            }),
+            "expected adapter dispatch with fallback_to_new=true, got: {calls:?}"
+        );
+    }
+
+    // 2. When the target session IS resumable (`can_resume_session == true`), keep `fallback_to_new: false`.
+    let room_resumable = node
+        .state
+        .store
+        .ensure_room(Some("room-app-resumable"), Some("Resumable"))
+        .unwrap();
+    node.state
+        .store
+        .set_room_cloud_opt_in_peers(&room_resumable.id, &["muse".to_string()])
+        .unwrap();
+    let res_msg = ChatMessage {
+        id: "msg-agy-resumable".to_string(),
+        room_id: room_resumable.id.clone(),
+        from_peer: "antigravity".to_string(),
+        from_session: Some("resumable-sess".to_string()),
+        content: "hello from resumable session".to_string(),
+        reply_to: None,
+        hop_count: 1,
+        attachments: Vec::new(),
+        created_at: now_unix_ms() - 5_000,
+    };
+    node.state.store.insert_message(&res_msg).unwrap();
+    node.state
+        .store
+        .insert_delivery(&DeliveryRecord {
+            id: "del-res-to-muse".to_string(),
+            message_id: res_msg.id.clone(),
+            room_id: room_resumable.id.clone(),
+            from_peer: "antigravity".to_string(),
+            target_peer: "muse".to_string(),
+            target_session: None,
+            session_strategy: SessionStrategy::Auto,
+            status: DeliveryStatus::Delivered,
+            attempts: 1,
+            last_error: None,
+            debounce_until: None,
+            next_retry_at: None,
+            created_at: res_msg.created_at,
+            updated_at: res_msg.created_at,
+            delivered_at: Some(res_msg.created_at),
+            lease_until: None,
+            wait_reason: None,
+            remote_delivery_id: None,
+            remote_status: None,
+            remote_wait_reason: None,
+        })
+        .unwrap();
+
+    let res_resp = node
+        .http
+        .post(format!("{}/api/v1/federation/reply", node.base_url))
+        .bearer_auth(&muse_tok)
+        .json(&json!({
+            "room_id": room_resumable.id,
+            "target_peer": "antigravity",
+            "reply_to": res_msg.id,
+            "content": "reply to resumable session"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res_resp.status().as_u16(), 200);
+    let res_body: Value = res_resp.json().await.unwrap();
+    assert_eq!(
+        res_body["deliveries"][0]["session_strategy"],
+        json!({
+            "kind": "existing",
+            "session_id": "resumable-sess"
+        })
+    );
+
+    // 3. When target_peer.permissions.allow_new_session == false, keep `fallback_to_new: false`.
+    let mut agy_no_new = agy_peer.clone();
+    agy_no_new.permissions.allow_new_session = false;
+    node.state.store.upsert_peer(&agy_no_new).unwrap();
+    let no_new_resp = node
+        .http
+        .post(format!("{}/api/v1/federation/reply", node.base_url))
+        .bearer_auth(&muse_tok)
+        .json(&json!({
+            "room_id": room_unresumable.id,
+            "target_peer": "antigravity",
+            "reply_to": agy_msg.id,
+            "content": "should not set fallback_to_new when disallowed"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_new_resp.status().as_u16(), 200);
+    let no_new_body: Value = no_new_resp.json().await.unwrap();
+    assert_eq!(
+        no_new_body["deliveries"][0]["session_strategy"],
+        json!({
+            "kind": "existing",
+            "session_id": "app-only-idle"
+        })
+    );
+
+    // 4. Security guard preserved: non-participant peer is still rejected with 403.
+    let non_part = node
+        .http
+        .post(format!("{}/api/v1/federation/reply", node.base_url))
+        .bearer_auth(&muse_tok)
+        .json(&json!({
+            "room_id": room_unresumable.id,
+            "target_peer": "bystander",
+            "content": "not a participant"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(non_part.status().as_u16(), 403);
+}

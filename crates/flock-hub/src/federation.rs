@@ -3885,9 +3885,12 @@ impl FederationManager {
         msg: &ChatMessage,
         directly_dispatched_hubs: &HashSet<String>,
     ) {
-        // Don't re-mirror messages that originated from a remote peer via federation
+        // Don't re-mirror messages that originated from a remote/cloud peer via federation
         if let Ok(Some(sender)) = state.store.get_peer(&msg.from_peer)
-            && matches!(sender.endpoint, PeerEndpoint::Remote { .. })
+            && matches!(
+                sender.endpoint,
+                PeerEndpoint::Remote { .. } | PeerEndpoint::CloudPull { .. }
+            )
         {
             return;
         }
@@ -3967,9 +3970,12 @@ impl FederationManager {
         let Some(ref room_id) = delta.room_id else {
             return;
         };
-        // Avoid re-broadcasting deltas that came from remote peers
+        // Avoid re-broadcasting deltas that came from remote/cloud peers
         if let Ok(Some(sender)) = state.store.get_peer(&delta.peer_id)
-            && matches!(sender.endpoint, PeerEndpoint::Remote { .. })
+            && matches!(
+                sender.endpoint,
+                PeerEndpoint::Remote { .. } | PeerEndpoint::CloudPull { .. }
+            )
         {
             return;
         }
@@ -5227,13 +5233,65 @@ pub async fn handle_federation_rpc(
     }
 }
 
+fn resolve_registered_cloud_pull_peer(
+    state: &HubState,
+    origin_node_id: &str,
+    origin_peer_id: &str,
+    caller_token_id: Option<&str>,
+) -> Option<PeerProfile> {
+    let origin_nid = origin_node_id.trim();
+    if origin_nid.is_empty() {
+        return None;
+    }
+    let origin_pid = origin_peer_id.trim();
+    let caller_tid = caller_token_id.map(str::trim).filter(|s| !s.is_empty());
+    let matches: Vec<PeerProfile> = state
+        .store
+        .list_peers()
+        .ok()?
+        .into_iter()
+        .filter(|peer| match &peer.endpoint {
+            PeerEndpoint::CloudPull { node_id, token_id } => {
+                let peer_nid = node_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let peer_tid = token_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                peer_nid == Some(origin_nid)
+                    && peer_tid.is_none_or(|tid| caller_tid == Some(tid))
+            }
+            _ => false,
+        })
+        .collect();
+    if !origin_pid.is_empty()
+        && let Some(exact) = matches.iter().find(|p| p.id == origin_pid)
+    {
+        return Some(exact.clone());
+    }
+    if matches.len() == 1 {
+        return matches.into_iter().next();
+    }
+    None
+}
+
 async fn resolve_sender_display_for_remote_origin(
     state: &HubState,
     origin_node_id: &str,
     origin_peer_id: &str,
+    verified_node_id: Option<&str>,
+    caller_token_id: Option<&str>,
 ) -> String {
     if let Ok(Some(hub)) = state.store.get_remote_hub_by_node_id(origin_node_id) {
         return format!("{}:{}", hub.peer_prefix, origin_peer_id);
+    }
+    if let Some(verified_nid) = verified_node_id.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(cloud_peer) =
+            resolve_registered_cloud_pull_peer(state, verified_nid, origin_peer_id, caller_token_id)
+    {
+        return cloud_peer.id;
     }
     let short_node: String = origin_node_id
         .strip_prefix("node-")
@@ -5276,12 +5334,14 @@ async fn handle_inbound_dispatch(
         )));
     }
 
-    let hub_key = state
+    let remote_hub = state
         .store
         .get_remote_hub_by_node_id(&origin_node_id)
         .ok()
-        .flatten()
-        .map(|h| h.id)
+        .flatten();
+    let hub_key = remote_hub
+        .as_ref()
+        .map(|h| h.id.clone())
         .unwrap_or_else(|| origin_node_id.clone());
 
     // Reuse an existing mapped room only when this caller owns it. An explicit
@@ -5309,10 +5369,29 @@ async fn handle_inbound_dispatch(
         .map(|t| format!("[Remote] {t}"))
         .unwrap_or_else(|| format!("[Remote] {}", req.origin_room_id));
 
-    let room = state
+    let mut room = state
         .store
         .ensure_room(existing_room_id.as_deref(), Some(&title_hint))?;
     if existing_room_id.is_none() {
+        // Security invariant: only auto-opt-in a registered CloudPull peer on a brand-new room
+        // created by its own authenticated inbound dispatch — never on pre-existing rooms.
+        if remote_hub.is_none()
+            && let Some(verified_nid) = caller
+                .verified_node_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            && let Some(cloud_peer) = resolve_registered_cloud_pull_peer(
+                state,
+                verified_nid,
+                &req.origin_peer_id,
+                caller.token_id,
+            )
+            && let Some(updated_room) = state
+                .store
+                .set_room_cloud_opt_in_peers(&room.id, &[cloud_peer.id])?
+        {
+            room = updated_room;
+        }
         state.broadcast_ui(WsUiEvent::RoomUpdated(room.clone()));
     }
 
@@ -5327,8 +5406,14 @@ async fn handle_inbound_dispatch(
         updated_at: now_unix_ms(),
     });
 
-    let from_peer_label =
-        resolve_sender_display_for_remote_origin(state, &origin_node_id, &req.origin_peer_id).await;
+    let from_peer_label = resolve_sender_display_for_remote_origin(
+        state,
+        &origin_node_id,
+        &req.origin_peer_id,
+        caller.verified_node_id,
+        caller.token_id,
+    )
+    .await;
 
     let mut resp = crate::queue::validate_and_enqueue_federated(
         state,
@@ -8768,9 +8853,17 @@ pub async fn federation_cloud_reply_route(
         &resolved_target,
         reply_to.as_deref(),
     )? {
+        let fallback_to_new = if let Some(target_peer) = state.store.get_peer(&resolved_target)?
+            && target_peer.permissions.allow_new_session
+            && let Some(adapter) = state.runtime_adapter(target_peer.harness_kind)
+        {
+            !adapter.can_resume_session(&target_peer, &sid).await
+        } else {
+            false
+        };
         SessionStrategy::Existing {
             session_id: sid,
-            fallback_to_new: false,
+            fallback_to_new,
         }
     } else if state
         .hub_inbox
