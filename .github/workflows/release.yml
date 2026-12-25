@@ -94,6 +94,19 @@ jobs:
           print(f"Resolved version={cargo_ver} tag={tag} is_prerelease={is_pre}")
           PY
 
+      - name: Build DSH Flock adapter
+        working-directory: adapters/dsh-plugin-flock
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+
+      - name: Upload DSH adapter artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: flock-dsh-adapter
+          path: adapters/dsh-plugin-flock/lib
+          if-no-files-found: error
+
       - name: Build embedded Web Console dist
         working-directory: apps/flock-desktop
         run: |
@@ -115,6 +128,18 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Download prebuilt Web Console dist
+        uses: actions/download-artifact@v4
+        with:
+          name: flock-web-dist
+          path: apps/flock-desktop/dist
+
+      - name: Download prebuilt DSH adapter lib
+        uses: actions/download-artifact@v4
+        with:
+          name: flock-dsh-adapter
+          path: adapters/dsh-plugin-flock/lib
+
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
         with:
@@ -124,6 +149,10 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "22"
+          cache: pnpm
+          cache-dependency-path: |
+            apps/flock-desktop/pnpm-lock.yaml
+            adapters/dsh-plugin-flock/pnpm-lock.yaml
 
       - name: Install Rust stable toolchain (arm64 + x86_64)
         uses: dtolnay/rust-toolchain@stable
@@ -133,23 +162,24 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: macos-release
+          cache-on-failure: true
           workspaces: |
             .
             apps/flock-desktop/src-tauri
 
       - name: Install JS dependencies
         run: |
-          (cd adapters/dsh-plugin-flock && pnpm install)
-          (cd apps/flock-desktop && pnpm install)
+          (cd adapters/dsh-plugin-flock && pnpm install --frozen-lockfile)
+          (cd apps/flock-desktop && pnpm install --frozen-lockfile)
 
-      - name: Build split-arch macOS DMGs and standalone CLIs
+      - name: Build split-arch macOS DMGs, CLIs, and iroh sidecars
+        env:
+          FLOCK_SKIP_WEB_BUILD: "1"
+          FLOCK_BUILD_IROH: "1"
         run: |
           chmod +x scripts/package-macos-app.sh scripts/build-iroh-gateway.sh
           ./scripts/package-macos-app.sh --target arm64
           ./scripts/package-macos-app.sh --target x86_64
-
-      - name: Build optional flock-iroh-gateway sidecars (macOS arm64 + x86_64)
-        run: ./scripts/build-iroh-gateway.sh all
 
       - name: Stage macOS release assets
         env:
@@ -178,6 +208,18 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Download prebuilt Web Console dist
+        uses: actions/download-artifact@v4
+        with:
+          name: flock-web-dist
+          path: apps/flock-desktop/dist
+
+      - name: Download prebuilt DSH adapter lib
+        uses: actions/download-artifact@v4
+        with:
+          name: flock-dsh-adapter
+          path: adapters/dsh-plugin-flock/lib
+
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
         with:
@@ -187,6 +229,10 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "22"
+          cache: pnpm
+          cache-dependency-path: |
+            apps/flock-desktop/pnpm-lock.yaml
+            adapters/dsh-plugin-flock/pnpm-lock.yaml
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -194,33 +240,25 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: windows-release
+          cache-on-failure: true
           workspaces: |
             .
             apps/flock-desktop/src-tauri
 
-      - name: Build DSH Flock adapter
+      - name: Install JS dependencies (DSH adapter + desktop)
         shell: pwsh
         run: |
           Push-Location adapters/dsh-plugin-flock
-          pnpm install
-          pnpm build
+          pnpm install --frozen-lockfile
           Pop-Location
-
-      - name: Build embedded Web Console dist
-        shell: pwsh
-        run: |
           Push-Location apps/flock-desktop
-          pnpm install
-          pnpm build
+          pnpm install --frozen-lockfile
           Pop-Location
 
-      - name: Build flock-cli (Windows release)
+      - name: Build flock-cli and flock-iroh-gateway (Windows release, single Cargo pass)
         env:
           FLOCK_WEB_DIST_DIR: ${{ github.workspace }}/apps/flock-desktop/dist
-        run: cargo build --release --locked -p flock-cli
-
-      - name: Build optional flock-iroh-gateway sidecar (Windows release)
-        run: cargo build --release --locked -p flock-iroh-gateway
+        run: cargo build --release --locked -p flock-cli -p flock-iroh-gateway
 
       - name: Stage Windows bundled resources
         shell: pwsh
@@ -253,9 +291,11 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           $bundles = if ($env:VERSION -match '-') { "nsis" } else { "nsis,msi" }
+          $noBuildCfg = Join-Path $env:TEMP "tauri-ci-nobuild.json"
+          '{"build":{"beforeBuildCommand":""}}' | Set-Content -Path $noBuildCfg -Encoding utf8
           Write-Host "Building Windows bundles=$bundles for version=$env:VERSION"
           Push-Location apps/flock-desktop
-          pnpm tauri build --config src-tauri/tauri.windows.bundle.conf.json --bundles $bundles
+          pnpm tauri build --config src-tauri/tauri.windows.bundle.conf.json --config $noBuildCfg --bundles $bundles
           Pop-Location
 
       - name: Stage Windows release assets
