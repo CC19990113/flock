@@ -1,7 +1,7 @@
 {
   "name": "flock-desktop",
   "private": true,
-  "version": "0.3.6-beta.4",
+  "version": "0.3.6",
   "type": "module",
   "scripts": {
     "dev": "vite",
