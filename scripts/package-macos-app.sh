@@ -39,35 +39,66 @@ case "${TARGET_ARCH}" in
     ;;
 esac
 
-echo "[package-macos-app] Step 1/6: Building adapters/dsh-plugin-flock and Web Console dist..."
-(cd "${REPO_ROOT}/adapters/dsh-plugin-flock" && pnpm build)
-(cd "${REPO_ROOT}/apps/flock-desktop" && pnpm build)
+SKIP_WEB_BUILD="${FLOCK_SKIP_WEB_BUILD:-0}"
+BUILD_IROH="${FLOCK_BUILD_IROH:-0}"
 
-echo "[package-macos-app] Step 2/6: Building flock-cli (release, target=${TARGET_ARCH})..."
+if [[ "${SKIP_WEB_BUILD}" == "1" ]]; then
+  echo "[package-macos-app] Step 1/6: Skipping JS/Web builds (FLOCK_SKIP_WEB_BUILD=1)..."
+  if [[ ! -f "${REPO_ROOT}/apps/flock-desktop/dist/index.html" ]]; then
+    echo "error: expected prebuilt Web Console dist at apps/flock-desktop/dist/index.html" >&2
+    exit 1
+  fi
+else
+  echo "[package-macos-app] Step 1/6: Building adapters/dsh-plugin-flock and Web Console dist..."
+  (cd "${REPO_ROOT}/adapters/dsh-plugin-flock" && pnpm build)
+  (cd "${REPO_ROOT}/apps/flock-desktop" && pnpm build)
+fi
+
+CARGO_PKGS=(-p flock-cli)
+if [[ "${BUILD_IROH}" == "1" ]]; then
+  CARGO_PKGS+=(-p flock-iroh-gateway)
+fi
+
+echo "[package-macos-app] Step 2/6: Building ${CARGO_PKGS[*]} (release, target=${TARGET_ARCH})..."
 export FLOCK_WEB_DIST_DIR="${REPO_ROOT}/apps/flock-desktop/dist"
 case "${TARGET_ARCH}" in
   universal)
-    (cd "${REPO_ROOT}" && cargo build --release --target aarch64-apple-darwin -p flock-cli)
-    (cd "${REPO_ROOT}" && cargo build --release --target x86_64-apple-darwin -p flock-cli)
+    (cd "${REPO_ROOT}" && cargo build --release --target aarch64-apple-darwin "${CARGO_PKGS[@]}")
+    (cd "${REPO_ROOT}" && cargo build --release --target x86_64-apple-darwin "${CARGO_PKGS[@]}")
     mkdir -p "${REPO_ROOT}/target/universal"
     CLI_BIN="${REPO_ROOT}/target/universal/flock"
     lipo -create \
       "${REPO_ROOT}/target/aarch64-apple-darwin/release/flock" \
       "${REPO_ROOT}/target/x86_64-apple-darwin/release/flock" \
       -output "${CLI_BIN}"
+    IROH_TARGETS=(aarch64-apple-darwin x86_64-apple-darwin)
     TAURI_TARGET="universal-apple-darwin"
     ;;
   arm64)
-    (cd "${REPO_ROOT}" && cargo build --release --target aarch64-apple-darwin -p flock-cli)
+    (cd "${REPO_ROOT}" && cargo build --release --target aarch64-apple-darwin "${CARGO_PKGS[@]}")
     CLI_BIN="${REPO_ROOT}/target/aarch64-apple-darwin/release/flock"
+    IROH_TARGETS=(aarch64-apple-darwin)
     TAURI_TARGET="aarch64-apple-darwin"
     ;;
   x86_64)
-    (cd "${REPO_ROOT}" && cargo build --release --target x86_64-apple-darwin -p flock-cli)
+    (cd "${REPO_ROOT}" && cargo build --release --target x86_64-apple-darwin "${CARGO_PKGS[@]}")
     CLI_BIN="${REPO_ROOT}/target/x86_64-apple-darwin/release/flock"
+    IROH_TARGETS=(x86_64-apple-darwin)
     TAURI_TARGET="x86_64-apple-darwin"
     ;;
 esac
+
+if [[ "${BUILD_IROH}" == "1" ]]; then
+  mkdir -p "${REPO_ROOT}/dist"
+  for rust_target in "${IROH_TARGETS[@]}"; do
+    src="${REPO_ROOT}/target/${rust_target}/release/flock-iroh-gateway"
+    dst="${REPO_ROOT}/dist/flock-iroh-gateway-${rust_target}"
+    cp "${src}" "${dst}"
+    chmod +x "${dst}"
+    codesign --force --sign - "${dst}" 2>/dev/null || true
+    echo "[package-macos-app] Staged signed iroh gateway: ${dst}"
+  done
+fi
 
 if [[ ! -f "${CLI_BIN}" ]]; then
   echo "error: expected release binary not found at ${CLI_BIN}" >&2
@@ -75,7 +106,11 @@ if [[ ! -f "${CLI_BIN}" ]]; then
 fi
 
 echo "[package-macos-app] Step 3/6: Building apps/flock-desktop (.app bundle, target=${TAURI_TARGET})..."
-(cd "${REPO_ROOT}/apps/flock-desktop" && pnpm tauri build --target "${TAURI_TARGET}" --bundles app)
+TAURI_ARGS=(--target "${TAURI_TARGET}" --bundles app)
+if [[ "${SKIP_WEB_BUILD}" == "1" ]]; then
+  TAURI_ARGS+=(--config '{"build":{"beforeBuildCommand":""}}')
+fi
+(cd "${REPO_ROOT}/apps/flock-desktop" && pnpm tauri build "${TAURI_ARGS[@]}")
 
 APP_BUNDLE="${REPO_ROOT}/apps/flock-desktop/src-tauri/target/${TAURI_TARGET}/release/bundle/macos/Flock.app"
 if [[ ! -d "${APP_BUNDLE}" ]]; then
