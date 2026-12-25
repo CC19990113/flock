@@ -38,6 +38,8 @@ use tokio::net::TcpListener;
 use tracing_subscriber::fmt::writer::MakeWriterExt;
 use uuid::Uuid;
 
+mod cloud_bridge;
+
 static CLI_OUT_CAPTURE: OnceLock<Mutex<String>> = OnceLock::new();
 
 fn record_cli_stdout(line: &str) {
@@ -189,6 +191,8 @@ impl From<CliTarget> for HarnessTarget {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Connect a CloudPull peer to a cloud AI using FLOCK_CLOUD_TOKEN.
+    CloudBridge(cloud_bridge::BridgeArgs),
     /// Run a standalone, authenticated blind WSS relay (no local daemon or database)
     Relay {
         /// TLS listen address
@@ -1344,6 +1348,7 @@ fn infer_hook_event_label(event_flag: Option<&str>, raw_stdin: &str) -> String {
 
 fn command_label(cmd: &Commands) -> String {
     match cmd {
+        Commands::CloudBridge(_) => "cloud-bridge".to_string(),
         Commands::Relay { .. } => "relay".to_string(),
         Commands::Daemon { .. } => "daemon".to_string(),
         Commands::Service { action } => match action {
@@ -1519,6 +1524,11 @@ async fn main() -> Result<()> {
         .map(|u| u.trim_end_matches('/').to_string())
         .unwrap_or_else(flock_base_url);
 
+    // The bridge uses two dedicated credentials. Never load the CLI admin client.
+    if let Commands::CloudBridge(args) = cli.command {
+        return cloud_bridge::run(args, &base_url).await;
+    }
+
     // Strictly fail-open fast path for Antigravity lifecycle hooks: never pollute stdout or exit non-zero.
     if let Commands::Agy {
         action: AgyAction::Hook { ref event },
@@ -1644,7 +1654,7 @@ async fn execute_command(
     base_url: &str,
 ) -> Result<()> {
     match command {
-        Commands::Relay { .. } | Commands::Daemon { .. } => unreachable!("handled in main"),
+        Commands::CloudBridge(_) | Commands::Relay { .. } | Commands::Daemon { .. } => unreachable!("handled in main"),
         Commands::Service { action } => run_service(action, client, base_url, json_out).await,
         Commands::Init {
             yes,

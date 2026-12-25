@@ -26,6 +26,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { api, formatDateTime } from "../api";
+import { bridgeCommand, bridgeScopes, cloudDefaults, gptBotsSchema, toolScopes, type CloudKit } from "../cloudKits";
 import { fmt } from "../i18n";
 import { usePreferences } from "../PreferencesContext";
 import type {
@@ -78,14 +79,7 @@ async function copyText(text: string): Promise<boolean> {
 const FEDERATION_GUIDE_PREF_KEY = "flock.desktop.federationGuideOpen.v1";
 
 const FULL_FEDERATION_SCOPES = ["federation"];
-const CLOUD_PEER_MINIMAL_SCOPES = [
-  "federation:info",
-  "federation:peers",
-  "federation:dispatch",
-  "federation:rooms:read",
-  "cloud:inbox",
-  "cloud:reply",
-];
+const CLOUD_PEER_MINIMAL_SCOPES = [...toolScopes, ...bridgeScopes];
 
 type FederationTab = "computers" | "cloud" | "advanced";
 type TokenScopePreset = "full" | "cloud_peer";
@@ -148,6 +142,7 @@ export const FederationView: React.FC<FederationViewProps> = ({
 
   // Cloud AI tab state
   const [savingCloudUrl, setSavingCloudUrl] = useState(false);
+  const [cloudKit, setCloudKit] = useState<CloudKit>("generic");
   const [cloudAgentName, setCloudAgentName] = useState("");
   const [creatingCloudKit, setCreatingCloudKit] = useState(false);
   const [createdCloudKit, setCreatedCloudKit] =
@@ -447,20 +442,38 @@ export const FederationView: React.FC<FederationViewProps> = ({
     }
   };
 
+  const cloudDefaultName = cloudDefaults[cloudKit];
+  const cloudNodeId = normalizeAgentSlug(cloudAgentName.trim() || cloudDefaultName) || "cloud-agent";
+  const isTool = cloudKit === "gptbots-tool";
+  const command = bridgeCommand(cloudKit, cloudNodeId);
+  const isBridge = command !== null;
+  const bridgeHints: Partial<Record<CloudKit, string>> = {
+    "gptbots-bridge": t.federation.gptBotsHint,
+    "grok-bridge": t.federation.grokHint,
+    "orca-bridge": t.federation.orcaHint,
+  };
+  const cloudKitOptions = [
+    { value: "generic", label: t.federation.genericCloudKit },
+    { value: "gptbots-tool", label: t.federation.gptBotsTool },
+    { value: "gptbots-bridge", label: t.federation.gptBotsBridge },
+    { value: "grok-bridge", label: t.federation.grokBridge },
+    { value: "orca-bridge", label: t.federation.orcaBridge },
+  ];
+  const toolSchema = isTool ? gptBotsSchema(status?.config.external_url || "", cloudNodeId) : null;
+
   const handleCreateCloudKit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const rawName = cloudAgentName.trim() || "muse";
-    const slug = normalizeAgentSlug(rawName) || "cloud-agent";
+    const rawName = cloudAgentName.trim() || cloudDefaultName;
     setCreatingCloudKit(true);
     try {
       const res = await api.createFederationToken({
-        label: rawName,
-        remote_node_id: slug,
+        label: cloudKit === "generic" ? rawName : `${rawName} (${cloudKit})`,
+        remote_node_id: cloudNodeId,
         preset: "cloud_peer",
-        scopes: [...CLOUD_PEER_MINIMAL_SCOPES],
+        scopes: isTool ? toolScopes : isBridge ? bridgeScopes : [...CLOUD_PEER_MINIMAL_SCOPES],
       });
       setCreatedCloudKit(res);
-      setCloudAgentName("");
+      if (cloudKit === "generic") setCloudAgentName("");
       await onRefresh();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
@@ -1603,10 +1616,22 @@ export const FederationView: React.FC<FederationViewProps> = ({
         <>
           <div className="fed-cloud-intro">
             <Cloud size={15} style={{ color: "var(--blue)", flexShrink: 0, marginTop: 1 }} />
-            <span>{t.federation.cloudIntroText}</span>
+            <span>{isBridge ? t.federation.bridgeIntro : t.federation.cloudIntroText}</span>
           </div>
 
-          <form
+          <SelectDropdown
+            value={cloudKit}
+            ariaLabel={t.federation.cloudKitCardTitle}
+            disabled={creatingCloudKit}
+            options={cloudKitOptions}
+            onChange={(value) => {
+              setCloudKit(value as CloudKit);
+              setCreatedCloudKit(null);
+              setCloudAgentName("");
+            }}
+          />
+
+          {!isBridge && <form
             className="card"
             onSubmit={handleSaveCloudUrl}
             style={{ display: "flex", flexDirection: "column", gap: 10 }}
@@ -1636,7 +1661,7 @@ export const FederationView: React.FC<FederationViewProps> = ({
                 {savingCloudUrl ? t.federation.savingConfigBtn : t.federation.cloudUrlSaveBtn}
               </button>
             </div>
-          </form>
+          </form>}
 
           <form
             className="card"
@@ -1645,10 +1670,12 @@ export const FederationView: React.FC<FederationViewProps> = ({
           >
             <div>
               <div style={{ fontWeight: 650, fontSize: "var(--text-md)" }}>
-                {t.federation.cloudKitCardTitle}
+                {isBridge ? cloudKitOptions.find((opt) => opt.value === cloudKit)?.label : t.federation.cloudKitCardTitle}
               </div>
               <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)", marginTop: 3 }}>
-                {t.federation.cloudKitCardDesc}
+                {isTool ? t.federation.gptBotsToolDesc : isBridge
+                  ? fmt(t.federation.bridgeDesc, { id: cloudNodeId })
+                  : t.federation.cloudKitCardDesc}
               </div>
             </div>
 
@@ -1656,14 +1683,18 @@ export const FederationView: React.FC<FederationViewProps> = ({
               <input
                 className="input"
                 style={{ flex: "1 1 220px", maxWidth: 320 }}
-                placeholder={t.federation.cloudAgentNamePlaceholder}
+                placeholder={cloudKit === "generic" ? t.federation.cloudAgentNamePlaceholder : cloudDefaultName}
                 value={cloudAgentName}
-                onChange={(e) => setCloudAgentName(e.target.value)}
+                disabled={creatingCloudKit}
+                onChange={(e) => {
+                  setCloudAgentName(e.target.value);
+                  if (cloudKit !== "generic") setCreatedCloudKit(null);
+                }}
               />
               <button
                 type="submit"
                 className="btn btn-primary btn-sm"
-                disabled={!online || creatingCloudKit}
+                disabled={!online || creatingCloudKit || (isTool && !toolSchema)}
               >
                 <Plus size={13} />
                 {creatingCloudKit ? t.federation.cloudGeneratingKitBtn : t.federation.cloudGenerateKitBtn}
@@ -1671,17 +1702,29 @@ export const FederationView: React.FC<FederationViewProps> = ({
               <button
                 type="button"
                 className="btn btn-sm"
+                disabled={isTool && !toolSchema}
                 onClick={async () => {
-                  const guide = fmt(t.federation.cloudGuidePromptTemplate, {
-                    url: cloudBaseUrl,
-                  });
+                  const guide = isTool ? toolSchema : isBridge
+                    ? command
+                    : fmt(t.federation.cloudGuidePromptTemplate, { url: cloudBaseUrl });
+                  if (!guide) return;
                   if (await copyText(guide)) toast.success(t.federation.copiedToast);
                 }}
               >
                 <Copy size={12} />
-                {t.federation.copyCloudGuideBtn}
+                {isTool ? t.federation.copyOpenApi : isBridge ? t.federation.copyBridge : t.federation.copyCloudGuideBtn}
               </button>
             </div>
+
+            {isTool && !toolSchema && <span className="pill amber">{t.federation.gptBotsHttps}</span>}
+            {isBridge && (
+              <>
+                <span style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                  {bridgeHints[cloudKit]}
+                </span>
+                <code className="mono" style={{ overflowWrap: "anywhere" }}>{command}</code>
+              </>
+            )}
 
             {createdCloudKit && (
               <div className="fed-invite-result">
@@ -1689,7 +1732,7 @@ export const FederationView: React.FC<FederationViewProps> = ({
                   {t.federation.cloudKitCreatedTitle} — {createdCloudKit.summary.label}
                 </div>
                 <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                  {t.federation.cloudKitCreatedHint}
+                  {isBridge ? t.federation.bridgeTokenHint : t.federation.cloudKitCreatedHint}
                 </div>
                 <div
                   className="mono"
@@ -1703,13 +1746,13 @@ export const FederationView: React.FC<FederationViewProps> = ({
                     border: "1px solid var(--border-subtle)",
                   }}
                 >
-                  <div>Base URL: {cloudBaseUrl}</div>
+                  {!isBridge && <div>Base URL: {cloudBaseUrl}</div>}
                   <div>Node ID: {createdCloudKit.summary.remote_node_id || createdCloudKit.summary.label}</div>
                   <div>Token: {createdCloudKit.token}</div>
-                  <div>Skill: {cloudBaseUrl}/api/v1/federation/skill</div>
+                  {cloudKit === "generic" && <div>Skill: {cloudBaseUrl}/api/v1/federation/skill</div>}
                 </div>
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                  <button
+                  {cloudKit === "generic" && <button
                     type="button"
                     className="btn btn-primary btn-sm"
                     onClick={async () => {
@@ -1724,7 +1767,7 @@ export const FederationView: React.FC<FederationViewProps> = ({
                   >
                     <Copy size={12} />
                     {t.federation.cloudCopyFullKitBtn}
-                  </button>
+                  </button>}
                   <button
                     type="button"
                     className="btn btn-sm"
