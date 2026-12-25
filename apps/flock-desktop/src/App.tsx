@@ -2493,6 +2493,8 @@ export const App: React.FC = () => {
               <FederationView
                 online={online}
                 status={federationStatus}
+                peers={peers}
+                onSavePeer={handleSavePeer}
                 onRefresh={refreshFederation}
               />
             )}

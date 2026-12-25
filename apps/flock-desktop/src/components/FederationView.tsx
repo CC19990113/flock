@@ -38,6 +38,8 @@ import type {
   FederationStatusResponse,
   IrohRelayMode,
   PairRequestsResponse,
+  PeerProfile,
+  PeerStatusSummary,
   RemoteHubSummary,
 } from "../types";
 import { SelectDropdown } from "./Dropdown";
@@ -48,6 +50,8 @@ import { WorkspaceStorageCard } from "./WorkspaceStorageCard";
 interface FederationViewProps {
   online: boolean;
   status: FederationStatusResponse | null;
+  peers?: PeerStatusSummary[];
+  onSavePeer?: (profile: PeerProfile) => Promise<void>;
   onRefresh: (opts?: { checkUpdate?: boolean }) => Promise<void>;
 }
 
@@ -101,9 +105,18 @@ function normalizeAgentSlug(raw: string): string {
 export const FederationView: React.FC<FederationViewProps> = ({
   online,
   status,
+  peers,
+  onSavePeer,
   onRefresh,
 }) => {
   const { t, resolvedLocale } = usePreferences();
+  const cloudPeers = (peers ?? []).filter(
+    (p) => p.endpoint.kind === "cloud_pull" || p.harness_kind === "cloud"
+  );
+  const getCloudPeerNodeId = (peer: PeerStatusSummary): string =>
+    peer.endpoint.kind === "cloud_pull"
+      ? peer.endpoint.node_id?.trim() || peer.id
+      : peer.id;
 
   const [activeTab, setActiveTab] = useState<FederationTab>("computers");
   const [moreComputersOpen, setMoreComputersOpen] = useState(false);
@@ -472,6 +485,58 @@ export const FederationView: React.FC<FederationViewProps> = ({
         scopes: isTool ? toolScopes : isBridge ? bridgeScopes : [...CLOUD_PEER_MINIMAL_SCOPES],
       });
       setCreatedCloudKit(res);
+      if (onSavePeer) {
+        try {
+          const existing = (peers ?? []).find((p) => p.id === cloudNodeId);
+          if (!existing) {
+            await onSavePeer({
+              id: cloudNodeId,
+              display_name: rawName,
+              aliases: [],
+              harness_kind: "cloud",
+              capabilities: ["chat"],
+              description: `Cloud AI (${cloudKit})`,
+              endpoint: { kind: "cloud_pull", node_id: cloudNodeId },
+              permissions: {
+                can_be_called: !isTool,
+                can_initiate: true,
+                allow_new_session: true,
+                allow_reuse_session: true,
+                allowed_callers: null,
+                max_autonomous_hops: 8,
+                debounce_ms: 0,
+              },
+            });
+            toast.success(
+              fmt(t.federation.cloudPeerAutoRegisteredToast, { id: cloudNodeId })
+            );
+          } else if (
+            existing.endpoint.kind === "cloud_pull" ||
+            existing.harness_kind === "cloud"
+          ) {
+            const needsNormalize =
+              existing.endpoint.kind !== "cloud_pull" ||
+              existing.endpoint.node_id?.trim() !== cloudNodeId ||
+              Boolean(existing.endpoint.token_id);
+            if (needsNormalize) {
+              await onSavePeer({
+                id: existing.id,
+                display_name: existing.display_name,
+                aliases: existing.aliases,
+                harness_kind: existing.harness_kind,
+                capabilities: existing.capabilities,
+                description: existing.description,
+                endpoint: { kind: "cloud_pull", node_id: cloudNodeId },
+                permissions: existing.permissions,
+              });
+            }
+          }
+        } catch (peerErr) {
+          toast.warning(
+            peerErr instanceof Error ? peerErr.message : String(peerErr)
+          );
+        }
+      }
       if (cloudKit === "generic") setCloudAgentName("");
       await onRefresh();
     } catch (err) {
@@ -1729,6 +1794,37 @@ export const FederationView: React.FC<FederationViewProps> = ({
               </button>
             </div>
 
+            {cloudPeers.length > 0 && (
+              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginTop: -2 }}>
+                <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                  {t.federation.cloudQuickFillPeerHint}
+                </span>
+                {cloudPeers.map((peer) => {
+                  const peerNodeId = getCloudPeerNodeId(peer);
+                  return (
+                    <button
+                      key={peer.id}
+                      type="button"
+                      className="btn btn-sm"
+                      style={{
+                        fontSize: "var(--text-xs)",
+                        padding: "2px 8px",
+                        borderRadius: 999,
+                        height: "auto",
+                      }}
+                      disabled={creatingCloudKit}
+                      onClick={() => {
+                        setCloudAgentName(peerNodeId);
+                        if (cloudKit !== "generic") setCreatedCloudKit(null);
+                      }}
+                    >
+                      {peer.display_name || peer.id}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
             {isTool && !toolSchema && <span className="pill amber">{t.federation.gptBotsHttps}</span>}
             {isBridge && (
               <>
@@ -2357,7 +2453,7 @@ export const FederationView: React.FC<FederationViewProps> = ({
                     onChange={(e) => setNewTokenRemoteNodeId(e.target.value)}
                   />
                 </label>
-                {hubs.some((h) => h.remote_node_id) && (
+                {(hubs.some((h) => h.remote_node_id) || cloudPeers.length > 0) && (
                   <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginTop: -4 }}>
                     <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
                       {t.federation.tokenQuickFillNodeHint}
@@ -2387,6 +2483,30 @@ export const FederationView: React.FC<FederationViewProps> = ({
                           {hub.display_name}
                         </button>
                       ))}
+                    {cloudPeers.map((peer) => {
+                      const peerNodeId = getCloudPeerNodeId(peer);
+                      return (
+                        <button
+                          key={`cloud-${peer.id}`}
+                          type="button"
+                          className="btn btn-sm"
+                          style={{
+                            fontSize: "var(--text-xs)",
+                            padding: "2px 8px",
+                            borderRadius: 999,
+                            height: "auto",
+                          }}
+                          onClick={() => {
+                            setNewTokenRemoteNodeId(peerNodeId);
+                            if (!newTokenLabel.trim()) {
+                              setNewTokenLabel(peer.display_name || peer.id);
+                            }
+                          }}
+                        >
+                          {peer.display_name || peer.id}
+                        </button>
+                      );
+                    })}
                   </div>
                 )}
                 <div className="field">

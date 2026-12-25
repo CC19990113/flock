@@ -859,6 +859,8 @@ export interface Messages {
     cloudKitCreatedTitle: string;
     cloudKitCreatedHint: string;
     cloudCopyFullKitBtn: string;
+    cloudPeerAutoRegisteredToast: string;
+    cloudQuickFillPeerHint: string;
     cloudTokensTitle: string;
     cloudNoTokensHint: string;
     refreshBtn: string;
@@ -2213,6 +2215,8 @@ const EN_MESSAGES: Messages = {
     cloudKitCreatedTitle: "Cloud Connect Kit Ready (token shown once)",
     cloudKitCreatedHint: "Save the token into your cloud agent's vault or env — never paste it into public chats or rooms.",
     cloudCopyFullKitBtn: "Copy Full Connect Info",
+    cloudPeerAutoRegisteredToast: "Registered cloud peer '@{id}' in Roster",
+    cloudQuickFillPeerHint: "Existing cloud peers:",
     cloudTokensTitle: "Issued Cloud Credentials",
     cloudNoTokensHint: "No cloud AI credentials yet.",
     refreshBtn: "Refresh",
@@ -3690,6 +3694,8 @@ const ZH_MESSAGES: Messages = {
     cloudKitCreatedTitle: "云端接入包已生成（凭证仅完整展示一次）",
     cloudKitCreatedHint: "请把凭证存入云端连接器的保险箱或环境变量，切勿粘贴进群聊或房间。",
     cloudCopyFullKitBtn: "一键复制完整接入信息",
+    cloudPeerAutoRegisteredToast: "已自动在节点名录注册云端节点 @{id}",
+    cloudQuickFillPeerHint: "已有云端节点：",
     cloudTokensTitle: "已签发的云端凭证",
     cloudNoTokensHint: "暂未签发云端 AI 凭证。",
     refreshBtn: "刷新状态",
