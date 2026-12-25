@@ -748,6 +748,7 @@ async fn goal_dispatch_checks_room_ownership() {
         prompt_text: "do it".into(),
         lease_timeout_secs: 300,
         verify_cmd: None,
+        projection: None,
     };
     let ctx_a = FederationCallerContext {
         token_id: Some("tok-a"),

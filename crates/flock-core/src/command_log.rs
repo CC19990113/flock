@@ -145,6 +145,8 @@ pub fn redact_secrets(input: &str) -> String {
     out = redact_key_assignments(&out);
     out = redact_json_secret_fields(&out);
     out = redact_prefixed_token(&out, "flk_fed_");
+    out = redact_prefixed_token(&out, "flk_inv_");
+    out = redact_prefixed_token(&out, "flock-invite://v1/");
 
     let home = flock_home();
     for tok in cached_live_file_tokens(&home) {
@@ -605,6 +607,14 @@ mod tests {
         let with_suffix = truncate_utf8_bytes(&larger, 40);
         assert!(with_suffix.len() <= 40);
         assert!(with_suffix.ends_with("\n...[truncated]"));
+    }
+
+    #[test]
+    fn federation_invite_psks_are_redacted_in_output_and_argv() {
+        let code = "flock-invite://v1/SYNTHETIC_ABC-xyz";
+        let output = redact_secrets(&format!("{code} flk_inv_SYNTHETIC_SECRET"));
+        assert!(!output.contains("SYNTHETIC"));
+        assert_eq!(sanitize_argv(&[code.into()]), vec!["***REDACTED***"]);
     }
 
     #[test]

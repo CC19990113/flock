@@ -1,3 +1,4 @@
+use crate::federation_relay;
 use crate::goal::{self, CallerIdentity};
 use crate::queue::{dispatch_runtime_adapter_with_timeout_or_busy, RuntimeDispatchResult};
 use crate::state::HubState;
@@ -14,7 +15,7 @@ use flock_core::{
     decode_federation_invite, encode_federation_invite, flock_discovery_port,
     generate_federation_token, is_http_federation_url, is_iroh_url,
     is_valid_federation_url, load_federation_config, resolve_requested_federation_scopes,
-    normalize_federation_url,
+    normalize_federation_url, relay_origin,
     normalize_peer_prefix, now_unix_ms, redact_token_preview, save_federation_config,
     strip_windows_verbatim_prefix, ChatMessage, CloudInboxAckRequest, CloudInboxAckResponse,
     CloudInboxItem, CloudInboxResponse, CloudReplyRequest, CloudReplyResponse,
@@ -81,7 +82,7 @@ const UNKNOWN_LATENCY: u64 = u64::MAX;
 
 static TLS_CLIENT_CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
 
-fn shared_tls_config() -> Arc<rustls::ClientConfig> {
+pub(crate) fn shared_tls_config() -> Arc<rustls::ClientConfig> {
     Arc::clone(TLS_CLIENT_CONFIG.get_or_init(|| {
         let root_store = rustls::RootCertStore {
             roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
@@ -531,7 +532,7 @@ pub struct RemoteDispatchOutcome {
 }
 
 pub struct FederationManager {
-    config_path: PathBuf,
+    pub(crate) config_path: PathBuf,
     config: RwLock<FederationConfig>,
     bind_addr: RwLock<String>,
     local_port: AtomicU16,
@@ -881,8 +882,18 @@ impl FederationManager {
         &self,
         patch: UpdateFederationConfigRequest,
     ) -> Result<FederationConfigView> {
-        let (view, was_enabled, prev_mode, now_enabled, now_mode, iroh_changed) = {
-            let mut cfg = self.config.write().await;
+        let relay_patch = match patch.relay_url {
+            Some(s) if s.trim().is_empty() => Some(None),
+            Some(s) => Some(Some(federation_relay::validate_config(&self.config_path, &s)?)),
+            None => None,
+        };
+        let (view, was_enabled, prev_mode, now_enabled, now_mode, transport_changed) = {
+            let mut current = self.config.write().await;
+            // Validate the entire patch before activating a new relay destination.
+            let mut cfg = current.clone();
+            if let Some(url) = relay_patch {
+                cfg.relay_url = url;
+            }
             let was_enabled = cfg.enabled;
             let prev_mode = cfg.listen_mode;
             let prev_iroh = (
@@ -1009,13 +1020,15 @@ impl FederationManager {
                     cfg.iroh_custom_relay_url.clone(),
                 );
             save_federation_config(&self.config_path, &cfg)?;
+            let changed = iroh_changed || cfg.relay_url != current.relay_url;
+            *current = cfg;
             (
-                FederationConfigView::from(&*cfg),
+                FederationConfigView::from(&*current),
                 was_enabled,
                 prev_mode,
-                cfg.enabled,
-                cfg.listen_mode,
-                iroh_changed,
+                current.enabled,
+                current.listen_mode,
+                changed,
             )
         };
 
@@ -1046,7 +1059,7 @@ impl FederationManager {
                 entry.online = false;
             }
             self.notify_supervisor();
-        } else if (!was_enabled && now_enabled) || iroh_changed {
+        } else if (!was_enabled && now_enabled) || transport_changed {
             self.notify_supervisor();
         }
 
@@ -1099,6 +1112,7 @@ impl FederationManager {
         let mut cfg = self.config.write().await;
         cfg.inbound_tokens.push(entry);
         save_federation_config(&self.config_path, &cfg)?;
+        self.supervisor_notify.notify_one();
         Ok(CreateFederationTokenResponse { summary, token })
     }
 
@@ -1123,15 +1137,21 @@ impl FederationManager {
             remote_node_id,
             scopes: vec![FEDERATION_FULL.to_string()],
         });
-        save_federation_config(&self.config_path, &cfg)
+        save_federation_config(&self.config_path, &cfg)?;
+        self.supervisor_notify.notify_one();
+        Ok(())
     }
 
     pub async fn remove_pending_pair_token(&self, token: &str) {
+        self.remove_unconfirmed_token(token, "Pending Pair:").await;
+    }
+
+    async fn remove_unconfirmed_token(&self, token: &str, label_prefix: &str) {
         let removed_ids: Vec<String> = {
             let mut cfg = self.config.write().await;
             let mut ids = Vec::new();
             cfg.inbound_tokens.retain(|t| {
-                if t.token == token && t.label.starts_with("Pending Pair:") {
+                if t.token == token && t.label.starts_with(label_prefix) {
                     ids.push(t.id.clone());
                     false
                 } else {
@@ -1144,6 +1164,7 @@ impl FederationManager {
             ids
         };
         if !removed_ids.is_empty() {
+            self.supervisor_notify.notify_one();
             let mut inbound = self.inbound_conns.write().await;
             let keys: Vec<String> = inbound
                 .iter()
@@ -1187,6 +1208,7 @@ impl FederationManager {
             (removed, node_id)
         };
         if removed {
+            self.supervisor_notify.notify_one();
             crate::workspace_sync::purge_buffers_for_revoked_caller(
                 Some(token_id),
                 removed_node_id.as_deref(),
@@ -1497,7 +1519,7 @@ impl FederationManager {
         None
     }
 
-    /// Returns an active link for `hub`, or—when the hub relies on `iroh://` and the persistent
+    /// Returns an active link for `hub`, or—when the hub relies on Iroh or a relay and the persistent
     /// outbound worker is still connecting/reconnecting—nudges the supervisor and briefly awaits
     /// link establishment before falling back.
     async fn acquire_active_conn_for_hub(
@@ -1510,7 +1532,7 @@ impl FederationManager {
         }
         let has_iroh =
             is_iroh_url(&hub.url) || hub.fallback_urls.iter().any(|u| is_iroh_url(u));
-        if !hub.enabled || !has_iroh {
+        if !hub.enabled || (!has_iroh && self.config.read().await.relay_url.is_none()) {
             return None;
         }
         self.notify_supervisor();
@@ -1861,6 +1883,18 @@ impl FederationManager {
                 configured.push(norm);
             }
         }
+        // A locally configured relay also covers already paired hubs. Keep
+        // direct candidates first and never expose the relay to HTTP fallback.
+        let cfg = self.config.read().await;
+        if cfg.enabled
+            && let Some(origin) = &cfg.relay_url
+            && relay_origin(origin).is_some()
+            && !configured.contains(origin)
+            && federation_relay::valid_secret(&hub.auth_token, false)
+        {
+            configured.push(origin.clone());
+        }
+        drop(cfg);
         let mut urls = Vec::with_capacity(configured.len());
         if let Some(rt) = self.hub_runtime.read().await.get(&hub.id)
             && let Some(ref conn_url) = rt.connected_url
@@ -1889,7 +1923,12 @@ impl FederationManager {
         };
         let started = Instant::now();
         let mut ws_pair: Option<(String, Option<String>, Value, Value)> = None;
-        if let Some(conn) = self.get_active_conn_for_hub(&hub).await
+        let active = if self.config.read().await.relay_url.is_some() {
+            self.acquire_active_conn_for_hub(&hub, Duration::from_secs(5)).await
+        } else {
+            self.get_active_conn_for_hub(&hub).await
+        };
+        if let Some(conn) = active
             && let Ok(info_val) = conn.send_rpc("info", json!({}), Duration::from_secs(6)).await
             && let Ok(peers_val) = conn
                 .send_rpc("get_peers", json!({}), Duration::from_secs(6))
@@ -1908,7 +1947,8 @@ impl FederationManager {
             None => {
                 let candidates = self.ordered_candidate_urls(&hub).await;
                 let mut iroh_probe_ok: Option<(String, Option<String>, Value, Value)> = None;
-                let mut iroh_last_err: Option<String> = None;
+                let mut iroh_last_err = candidates.iter().any(|u| relay_origin(u).is_some())
+                    .then(|| "no active WSS relay link; check both relay configurations".to_string());
                 for cand in candidates.iter().filter(|u| is_iroh_url(u)) {
                     match self
                         .iroh
@@ -2396,6 +2436,9 @@ impl FederationManager {
             }
         }
 
+        if let Some(origin) = &cfg.relay_url {
+            push_unique(origin);
+        }
         if candidates.is_empty() {
             (None, Vec::new())
         } else {
@@ -2410,7 +2453,7 @@ impl FederationManager {
         req: CreateFederationInviteRequest,
     ) -> Result<CreateFederationInviteResponse> {
         let initial_cfg = self.config_snapshot().await;
-        let iroh_installed = self.iroh.resolve_binary_path().is_some();
+        let iroh_installed = initial_cfg.relay_url.is_none() && self.iroh.resolve_binary_path().is_some();
         if !initial_cfg.enabled || (iroh_installed && !initial_cfg.iroh_enabled) {
             let _ = self
                 .update_config(UpdateFederationConfigRequest {
@@ -2426,7 +2469,7 @@ impl FederationManager {
             self.collect_local_reachable_urls(state, &cfg, true).await;
         let Some(url) = primary_opt else {
             return Err(FlockError::InvalidRequest(
-                "No reachable address available: install the Iroh P2P module or configure an external/LAN URL first".to_string(),
+                "No reachable address available: configure a WSS relay, install Iroh or configure an external/LAN URL first".to_string(),
             ));
         };
 
@@ -2495,11 +2538,20 @@ impl FederationManager {
             );
         }
 
+        self.supervisor_notify.notify_one();
         state.broadcast_ui(WsUiEvent::FederationUpdated);
         Ok(CreateFederationInviteResponse {
             summary,
             invite_code,
         })
+    }
+
+    pub(crate) async fn relay_invites(&self) -> Vec<(String, String, i64)> {
+        let now = now_unix_ms();
+        self.pending_invites.read().await.iter()
+            .filter(|(_, rec)| !rec.summary.consumed && rec.summary.expires_at > now)
+            .map(|(id, rec)| (id.clone(), rec.secret.clone(), rec.summary.expires_at))
+            .collect()
     }
 
     pub async fn list_active_invites(&self) -> Vec<FederationInviteSummary> {
@@ -2520,6 +2572,7 @@ impl FederationManager {
             .remove(invite_id.trim())
             .is_some();
         if removed {
+            self.supervisor_notify.notify_one();
             state.broadcast_ui(WsUiEvent::FederationUpdated);
         }
         removed
@@ -2652,13 +2705,20 @@ impl FederationManager {
         }
 
         let initial_cfg = self.config_snapshot().await;
+        if std::iter::once(&payload.url).chain(&payload.fallback_urls).all(|url| {
+            relay_origin(url).is_some() && initial_cfg.relay_url.as_ref() != Some(url)
+        }) {
+            return Err(FlockError::InvalidRequest(
+                "configure the same trusted WSS relay on both hubs before redeeming this invite".into(),
+            ));
+        }
         if payload.node_id == initial_cfg.node_id {
             return Err(FlockError::InvalidRequest(
                 "cannot connect a node to itself".to_string(),
             ));
         }
 
-        let iroh_installed = self.iroh.resolve_binary_path().is_some();
+        let iroh_installed = initial_cfg.relay_url.is_none() && self.iroh.resolve_binary_path().is_some();
         if !initial_cfg.enabled || (iroh_installed && !initial_cfg.iroh_enabled) {
             let _ = self
                 .update_config(UpdateFederationConfigRequest {
@@ -2703,7 +2763,9 @@ impl FederationManager {
         let mut connected: Option<(String, InviteRedeemWireResponse)> = None;
         let mut last_err: Option<FlockError> = None;
         for candidate in &candidates {
-            let attempt = if is_iroh_url(candidate) {
+            let attempt = if relay_origin(candidate).is_some() {
+                federation_relay::redeem(self, candidate, &wire_req).await
+            } else if is_iroh_url(candidate) {
                 self.iroh
                     .redeem_invite_over_iroh(state, candidate, wire_req.clone())
                     .await
@@ -2737,6 +2799,9 @@ impl FederationManager {
                 }
             };
             match attempt {
+                Ok(resp) if relay_origin(candidate).is_some() && resp.target_node_id != payload.node_id => {
+                    last_err = Some(FlockError::PermissionDenied("relay invite node ID mismatch".into()));
+                }
                 Ok(resp) => {
                     connected = Some((candidate.clone(), resp));
                     break;
@@ -2748,7 +2813,7 @@ impl FederationManager {
         }
 
         let Some((winning_url, wire_resp)) = connected else {
-            self.remove_pending_pair_token(&callback_token).await;
+            self.remove_unconfirmed_token(&callback_token, "Connected:").await;
             return Err(last_err.unwrap_or_else(|| {
                 FlockError::Internal("failed to reach remote computer using invite code".to_string())
             }));
@@ -2798,6 +2863,7 @@ impl FederationManager {
             updated_at: now,
         };
         state.store.upsert_remote_hub(&hub)?;
+        self.notify_supervisor();
         let synced_peers = self
             .probe_and_sync_hub(state, &hub_id)
             .await
@@ -2826,6 +2892,9 @@ impl FederationManager {
         req: PairInitiateRequest,
     ) -> Result<OutboundPairTracker> {
         let target_url = normalize_federation_url(&req.target_url);
+        if relay_origin(&target_url).is_some() {
+            return Err(FlockError::InvalidRequest("use a one-time invite to pair via WSS relay".into()));
+        }
         if !is_valid_federation_url(&target_url) {
             return Err(FlockError::InvalidRequest(format!(
                 "invalid target_url '{target_url}'"
@@ -3984,7 +4053,7 @@ impl FederationManager {
                 return Ok(());
             }
         }
-        if let Some(cb) = callback_url.map(str::trim).filter(|s| is_valid_federation_url(s)) {
+        if let Some(cb) = callback_url.map(str::trim).filter(|s| is_http_federation_url(s)) {
             let endpoint = format!("{}/api/v1/federation/push", cb.trim_end_matches('/'));
             let mut req = state
                 .http_client
@@ -7314,9 +7383,10 @@ async fn connect_federation_ws(
 ) -> Result<(String, WebSocketStream<MaybeTlsStream>)> {
     let parsed = url::Url::parse(base_http_url.trim())
         .map_err(|e| FlockError::InvalidRequest(format!("invalid hub URL '{base_http_url}': {e}")))?;
+    // Relay origins must never enter the direct federation bearer handshake.
     let is_tls = match parsed.scheme() {
-        "https" | "wss" => true,
-        "http" | "ws" => false,
+        "https" => true,
+        "http" => false,
         other => {
             return Err(FlockError::InvalidRequest(format!(
                 "unsupported URL scheme '{other}'"
@@ -7409,7 +7479,9 @@ async fn run_outbound_hub_worker(state: Arc<HubState>, hub_id: String) {
         let mut last_err = None;
 
         for url in candidates {
-            let dial_res = if is_iroh_url(&url) {
+            let dial_res = if relay_origin(&url).is_some() {
+                federation_relay::dial(&state.federation, &url, &hub.auth_token).await
+            } else if is_iroh_url(&url) {
                 state
                     .federation
                     .iroh
@@ -7618,9 +7690,10 @@ fn spawn_stream_delta_mirror(state: Arc<HubState>) {
     });
 }
 
-fn spawn_hub_connection_supervisor(state: Arc<HubState>) {
+pub(crate) fn spawn_hub_connection_supervisor(state: Arc<HubState>) {
     #[derive(Clone, PartialEq, Eq)]
     struct HubFingerprint {
+        relay_origin: Option<String>,
         url: String,
         fallback_urls: Vec<String>,
         auth_token: String,
@@ -7628,16 +7701,19 @@ fn spawn_hub_connection_supervisor(state: Arc<HubState>) {
     }
 
     tokio::spawn(async move {
+        let mut listeners = federation_relay::Listeners::default();
         let mut active: HashMap<String, (HubFingerprint, tokio::task::AbortHandle)> =
             HashMap::new();
         loop {
             if state.is_sleeping() {
+                listeners = federation_relay::Listeners::default();
                 for (_, (_, handle)) in active.drain() {
                     handle.abort();
                 }
                 state.sleep_wake_notify.notified().await;
                 continue;
             }
+            let relay = listeners.reconcile(&state).await;
             let hubs = state.store.list_remote_hubs().unwrap_or_default();
             let mut desired: HashMap<String, HubFingerprint> = HashMap::new();
             for h in hubs {
@@ -7645,6 +7721,7 @@ fn spawn_hub_connection_supervisor(state: Arc<HubState>) {
                     desired.insert(
                         h.id.clone(),
                         HubFingerprint {
+                            relay_origin: relay.clone(),
                             url: h.url,
                             fallback_urls: h.fallback_urls,
                             auth_token: h.auth_token,

@@ -324,6 +324,9 @@ pub struct FederationConfig {
     pub iroh_relay_mode: IrohRelayMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub iroh_custom_relay_url: Option<String>,
+    /// Local opt-in WSS relay origin. The separate access token is never in the URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
     /// When true (default), federation HTTP still accepts `?token=` with a deprecation
     /// warning during the short transition. Set false (or env
     /// `FLOCK_FEDERATION_REJECT_QUERY_TOKEN=1`) to hard-reject query-token auth on
@@ -396,6 +399,7 @@ impl Default for FederationConfig {
             iroh_enabled: true,
             iroh_relay_mode: IrohRelayMode::Default,
             iroh_custom_relay_url: None,
+            relay_url: None,
             allow_query_token_grace: true,
             allow_unbound_node_identity: false,
             workspace_projection_enabled: false,
@@ -431,6 +435,9 @@ pub struct FederationConfigView {
     pub iroh_relay_mode: IrohRelayMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub iroh_custom_relay_url: Option<String>,
+    /// Local opt-in WSS relay origin. The separate access token is never in the URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
     #[serde(default = "default_true_bool")]
     pub allow_query_token_grace: bool,
     #[serde(default)]
@@ -468,6 +475,7 @@ impl From<&FederationConfig> for FederationConfigView {
             iroh_enabled: cfg.iroh_enabled,
             iroh_relay_mode: cfg.iroh_relay_mode,
             iroh_custom_relay_url: cfg.iroh_custom_relay_url.clone(),
+            relay_url: cfg.relay_url.clone(),
             allow_query_token_grace: cfg.allow_query_token_grace,
             allow_unbound_node_identity: cfg.allow_unbound_node_identity,
             workspace_projection_enabled: cfg.workspace_projection_enabled,
@@ -945,14 +953,34 @@ pub fn is_http_federation_url(raw: &str) -> bool {
     !host_part.is_empty() && !host_part.starts_with(':')
 }
 
-/// Validates that a remote hub URL uses `http://`, `https://`, or `iroh://`.
+/// A relay endpoint is a bare WSS origin. Never accept URL credentials or
+/// arbitrary paths, including paths which a URL parser would normalize away.
+pub fn relay_origin(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    let authority = raw.strip_prefix("wss://")?.trim_end_matches('/');
+    if authority.is_empty()
+        || authority.contains(['/', '\\', '@', '?', '#', '%'])
+        || authority.chars().any(|c| c.is_whitespace() || c.is_control())
+        || authority.ends_with(':')
+    {
+        return None;
+    }
+    let url = url::Url::parse(raw).ok()?;
+    (url.host().is_some() && url.port() != Some(0))
+        .then(|| url.as_str().trim_end_matches('/').to_string())
+}
+
+/// WSS is reserved for the encrypted relay protocol, never a direct bearer WS.
 pub fn is_valid_federation_url(raw: &str) -> bool {
-    is_http_federation_url(raw) || parse_iroh_url(raw).is_ok()
+    is_http_federation_url(raw) || parse_iroh_url(raw).is_ok() || relay_origin(raw).is_some()
 }
 
 /// Normalizes a federation base URL (trim trailing `/`, canonicalize `iroh://` endpoint ID).
 pub fn normalize_federation_url(raw: &str) -> String {
     let trimmed = raw.trim();
+    if let Some(origin) = relay_origin(trimmed) {
+        return origin;
+    }
     if let Ok(parsed) = parse_iroh_url(trimmed) {
         let mut params = Vec::new();
         for relay in &parsed.relay_urls {
@@ -1179,6 +1207,9 @@ pub struct UpdateFederationConfigRequest {
     pub iroh_relay_mode: Option<IrohRelayMode>,
     #[serde(default)]
     pub iroh_custom_relay_url: Option<Option<String>>,
+    /// Empty string disables the relay. Omission leaves the current setting unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
     #[serde(default)]
     pub allow_query_token_grace: Option<bool>,
     #[serde(default)]
@@ -1904,6 +1935,22 @@ mod tests {
                 assert_eq!(content, "hello from windows");
             }
             other => panic!("unexpected frame: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn relay_origins_are_wss_only_and_never_http_candidates() {
+        assert_eq!(relay_origin("wss://Relay.Example:443/").as_deref(), Some("wss://relay.example"));
+        assert_eq!(relay_origin("wss://[::1]:8443").as_deref(), Some("wss://[::1]:8443"));
+        assert!(is_valid_federation_url("wss://relay.example"));
+        assert!(!is_http_federation_url("wss://relay.example"));
+        assert!(FederationConfig::default().relay_url.is_none());
+        for invalid in [
+            "ws://host", "https://host", "wss://:443", "wss://user:pw@host",
+            "wss://host?token=bad", "wss://host#bad", "wss://host/path/..",
+            "wss://host:0", "wss://host:65536", "wss://bad host", "wss://host\\path",
+        ] {
+            assert!(relay_origin(invalid).is_none(), "{invalid}");
         }
     }
 

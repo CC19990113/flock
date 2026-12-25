@@ -189,6 +189,21 @@ impl From<CliTarget> for HarnessTarget {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Run a standalone, authenticated blind WSS relay (no local daemon or database)
+    Relay {
+        /// TLS listen address
+        #[arg(long, default_value = "0.0.0.0:443")]
+        bind: std::net::SocketAddr,
+        /// PEM certificate chain, leaf first
+        #[arg(long)]
+        cert: PathBuf,
+        /// PEM private key for the relay TLS certificate
+        #[arg(long)]
+        key: PathBuf,
+        /// Dedicated relay access token file (64 hex digits)
+        #[arg(long)]
+        token_file: PathBuf,
+    },
     /// Run the flockd HTTP/WebSocket/MCP daemon
     Daemon {
         /// Bind address (defaults to $FLOCK_ADDR or 127.0.0.1:47200)
@@ -421,6 +436,12 @@ enum FederationAction {
         /// Clear custom iroh-relay URL
         #[arg(long)]
         clear_iroh_relay_url: bool,
+        /// Enable the blind WSS relay (requires $FLOCK_HOME/relay.token)
+        #[arg(long, conflicts_with = "clear_relay_url")]
+        relay_url: Option<String>,
+        /// Disable the blind WSS relay
+        #[arg(long)]
+        clear_relay_url: bool,
         /// Enable or disable inbound cross-machine workspace projection (default: false)
         #[arg(long)]
         workspace_projection: Option<bool>,
@@ -444,7 +465,7 @@ enum FederationAction {
     },
     /// List configured remote hubs
     Hubs,
-    /// Manually add a remote hub (http/https or iroh://<EndpointId> + bearer token)
+    /// Manually add a remote hub (http/https, iroh:// or the configured WSS relay + federation token)
     Add {
         #[arg(long)]
         name: String,
@@ -1323,6 +1344,7 @@ fn infer_hook_event_label(event_flag: Option<&str>, raw_stdin: &str) -> String {
 
 fn command_label(cmd: &Commands) -> String {
     match cmd {
+        Commands::Relay { .. } => "relay".to_string(),
         Commands::Daemon { .. } => "daemon".to_string(),
         Commands::Service { action } => match action {
             ServiceAction::Install => "service install".to_string(),
@@ -1486,6 +1508,11 @@ async fn main() -> Result<()> {
     let pid = std::process::id();
 
     let cli = Cli::parse();
+    // Keep the relay isolated from daemon credentials and command logs.
+    if let Commands::Relay { bind, cert, key, token_file } = cli.command {
+        let listener = TcpListener::bind(bind).await.context("bind WSS relay")?;
+        return flock_hub::relay::serve(listener, &cert, &key, &token_file).await;
+    }
     let base_url = cli
         .url
         .as_deref()
@@ -1617,7 +1644,7 @@ async fn execute_command(
     base_url: &str,
 ) -> Result<()> {
     match command {
-        Commands::Daemon { .. } => unreachable!("handled in main"),
+        Commands::Relay { .. } | Commands::Daemon { .. } => unreachable!("handled in main"),
         Commands::Service { action } => run_service(action, client, base_url, json_out).await,
         Commands::Init {
             yes,
@@ -3045,6 +3072,9 @@ async fn run_federation(
                 if let Some(ext) = cfg["external_url"].as_str() {
                     println!("external_url: {ext}");
                 }
+                if let Some(origin) = cfg["relay_url"].as_str() {
+                    println!("relay_url={origin}");
+                }
                 let iroh_enabled = cfg["iroh_enabled"].as_bool().unwrap_or(true);
                 let iroh_mode = cfg["iroh_relay_mode"].as_str().unwrap_or("default");
                 let iroh_installed = val["iroh_module_installed"].as_bool().unwrap_or(false);
@@ -3162,6 +3192,8 @@ async fn run_federation(
             iroh_relay_mode,
             iroh_relay_url,
             clear_iroh_relay_url,
+            relay_url,
+            clear_relay_url,
             workspace_projection,
             projection_max_mb,
             projection_total_max_mb,
@@ -3218,6 +3250,7 @@ async fn run_federation(
                 iroh_enabled: iroh,
                 iroh_relay_mode: relay_mode_patch,
                 iroh_custom_relay_url: iroh_relay_url_patch,
+                relay_url: if clear_relay_url { Some(String::new()) } else { relay_url },
                 allow_query_token_grace: None,
                 allow_unbound_node_identity,
                 workspace_projection_enabled: workspace_projection,
@@ -5740,6 +5773,18 @@ fn urlencoding_simple(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relay_requires_tls_and_separate_access_token_and_defaults_to_443() {
+        let args = ["flock", "relay", "--cert", "chain.pem", "--key", "key.pem"];
+        assert!(Cli::try_parse_from(args).is_err());
+        let cli = Cli::try_parse_from(args.into_iter().chain(["--token-file", "relay.token"])).unwrap();
+        let Commands::Relay { bind, .. } = cli.command else { panic!() };
+        assert_eq!(bind.port(), 443);
+        let config = ["flock", "federation", "config", "--relay-url", "wss://relay.example"];
+        assert!(Cli::try_parse_from(config).is_ok());
+        assert!(Cli::try_parse_from(config.into_iter().chain(["--clear-relay-url"])).is_err());
+    }
 
     #[test]
     fn launchd_plist_contains_required_keys() {
