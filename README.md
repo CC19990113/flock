@@ -320,10 +320,10 @@ pnpm --dir apps/flock-desktop install && pnpm --dir apps/flock-desktop build
 ```
 
 ### Package 5-Platform Standalone CLI
-Built via [`.github/workflows/build-cli.yml`](./.github/workflows/build-cli.yml) across macOS (`arm64` / `x86_64`), Linux (`x86_64` / `arm64`), and Windows (`x86_64`) with `SHA256SUMS-cli.txt` (builds `apps/flock-desktop/dist` first and embeds it via `FLOCK_WEB_DIST_DIR`).
+Built via the unified [`.github/workflows/release.yml`](./.github/workflows/release.yml) workflow across macOS (`arm64` / `x86_64`), Linux (`x86_64` / `arm64`), and Windows (`x86_64`) with `SHA256SUMS-cli.txt` and `SHA256SUMS.txt` (builds `apps/flock-desktop/dist` first and embeds it via `FLOCK_WEB_DIST_DIR`, and uploads all assets directly to a GitHub Release draft).
 
 ### Package Windows `.exe` / `.msi`
-Built natively on `windows-latest` via [`.github/workflows/build-windows.yml`](./.github/workflows/build-windows.yml) (builds the Web Console `dist` before compiling `flock.exe`), or locally on Windows after staging `flock.exe` and `adapters/` (including `dsh-plugin-flock/node_modules/ws`) into `apps/flock-desktop/src-tauri/win-resources/`:
+Built natively on `windows-latest` via the unified [`.github/workflows/release.yml`](./.github/workflows/release.yml) workflow (single runner producing the installer, `flock.exe`, `flock-iroh-gateway.exe`, and CLI zip), or locally on Windows after staging `flock.exe` and `adapters/` (including `dsh-plugin-flock/node_modules/ws`) into `apps/flock-desktop/src-tauri/win-resources/`:
 ```powershell
 cd adapters/dsh-plugin-flock; pnpm install; pnpm build; cd ../..
 cd apps/flock-desktop; pnpm install; pnpm build; cd ../..
