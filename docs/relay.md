@@ -18,7 +18,7 @@ flock relay --cert fullchain.pem --key privkey.pem --token-file relay.token
 
 ## 在两台电脑上配置
 
-1. 将同一份 `relay.token` 通过安全渠道分别放入两台电脑运行 flockd 的 `$FLOCK_HOME`，默认是 `~/.config/flock`。限制文件仅属主可读写。私钥只保留在中继服务器。若使用私有 CA，将其 PEM 根证书放到两端的 `$FLOCK_HOME/relay-ca.pem`，它只替换该中继的默认信任根，证书的主机名和有效期仍需匹配。
+1. 将同一份 `relay.token` 通过安全渠道分别放入两台电脑运行 flockd 的 `$FLOCK_HOME`，默认是 `~/.config/flock`。限制文件仅属主可读写。私钥只保留在中继服务器。若使用私有 CA，将其 PEM 根证书放到两端的 `$FLOCK_HOME/relay-ca.pem`，它只替换该中继的默认信任根，证书的主机名和有效期仍需匹配（注意：服务端证书需由该 CA 签发为带匹配域名/IP SAN 与 `serverAuth` 的叶子证书，勿将 `CA:TRUE` 单张自签证书直接复用为服务端证书）。
 2. 在两端以本机管理员身份执行以下命令。只填 WSS 源地址，客户端会添加 `/v1/relay`。已有配对且两端使用相同中继时，重连会自动尝试此兜底路径。
 
 ```sh
@@ -46,7 +46,7 @@ openssl rand -hex 32 > relay.token
 flock relay --cert fullchain.pem --key privkey.pem --token-file relay.token
 ```
 
-The server listens on TCP 443 by default. Use `--bind 0.0.0.0:8443` with TCP passthrough if low ports are restricted. Restart after rotating credentials. Keep the private key on the server. Securely copy only the relay access token to `$FLOCK_HOME/relay.token` on both hubs (default `~/.config/flock/relay.token`, owner only). For a private CA, install its root certificate as `relay-ca.pem` alongside the token. This replaces public roots for the relay only. TLS hostname verification stays enabled.
+The server listens on TCP 443 by default. Use `--bind 0.0.0.0:8443` with TCP passthrough if low ports are restricted. Restart after rotating credentials. Keep the private key on the server. Securely copy only the relay access token to `$FLOCK_HOME/relay.token` on both hubs (default `~/.config/flock/relay.token`, owner only). For a private CA, install its root certificate as `relay-ca.pem` alongside the token. This replaces public roots for the relay only. TLS hostname verification stays enabled (issue a separate leaf cert with matching hostname/IP SAN and `serverAuth` EKU rather than reusing a `CA:TRUE` self-signed cert as the server leaf).
 
 On both hubs run `flock federation config --relay-url wss://relay.example.com` and `flock federation enable`. Specify only the WSS origin. Both hubs dial out to `/v1/relay` and need WebSocket Upgrade support. No inbound hub port, UDP or Iroh is required. Explicit HTTP CONNECT proxies are unsupported. Existing pairs can fall back automatically. To pair new hubs use `flock federation invite create` on A and `flock federation connect '<invite-code>'` on B. Share the code privately. For a relay-only setup use loopback mode with Iroh disabled and no external URL. Check `flock federation status` for `online=true transport=wss-relay` and run `flock federation test <hub-id>`. Disable with `flock federation config --clear-relay-url`.
 

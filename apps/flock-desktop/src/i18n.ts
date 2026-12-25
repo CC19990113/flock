@@ -949,6 +949,7 @@ export interface Messages {
     copyIrohUrlBtn: string;
     transportIrohDirect: string;
     transportIrohRelay: string;
+    transportWssRelay: string;
     transportWs: string;
     saveConfigBtn: string;
     savingConfigBtn: string;
@@ -2304,6 +2305,7 @@ const EN_MESSAGES: Messages = {
     copyIrohUrlBtn: "Copy iroh:// Address",
     transportIrohDirect: "Iroh Direct",
     transportIrohRelay: "Iroh Relay",
+    transportWssRelay: "WSS Relay",
     transportWs: "WS",
     saveConfigBtn: "Save Node Settings",
     savingConfigBtn: "Saving...",
@@ -3778,6 +3780,7 @@ const ZH_MESSAGES: Messages = {
     copyIrohUrlBtn: "复制 iroh:// 地址",
     transportIrohDirect: "Iroh 直连",
     transportIrohRelay: "Iroh 中继",
+    transportWssRelay: "WSS 中继",
     transportWs: "WS",
     saveConfigBtn: "保存本机配置",
     savingConfigBtn: "保存中...",
