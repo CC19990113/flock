@@ -1464,11 +1464,11 @@ pub fn rollback_mcp(paths: &AssetPaths, req: RollbackMcpRequest) -> Result<Asset
         let mut lib = load_mcp_library(paths)?;
         let mut lib_changed = false;
         for (server_id, harness) in rolled_back_pairs {
-            if let Some(srv) = lib.servers.get_mut(&server_id) {
-                if srv.enabled_peers.remove(&harness) {
-                    srv.updated_at = Utc::now().timestamp();
-                    lib_changed = true;
-                }
+            if let Some(srv) = lib.servers.get_mut(&server_id)
+                && srv.enabled_peers.remove(&harness)
+            {
+                srv.updated_at = Utc::now().timestamp();
+                lib_changed = true;
             }
         }
         if lib_changed {
