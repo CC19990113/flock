@@ -316,11 +316,10 @@ pub fn format_dir_preview_lines(
         lines_used += 1;
     }
     let total = prioritized.len() + others.len();
-    let mut emitted = 0usize;
     // Reserve space for the final truncation notice line.
     const RESERVE_BYTES: usize = 96;
     const RESERVE_LINES: usize = 1;
-    for raw_line in prioritized.into_iter().chain(others) {
+    for (emitted, raw_line) in prioritized.into_iter().chain(others).enumerate() {
         let clean = raw_line.replace(char::is_control, " ");
         let need_bytes = clean.len() + 1;
         if lines_used + RESERVE_LINES >= MAX_PREVIEW_LINES
@@ -335,7 +334,6 @@ pub fn format_dir_preview_lines(
         out.push_str(&clean);
         out.push('\n');
         lines_used += 1;
-        emitted += 1;
     }
     if out.ends_with('\n') {
         out.pop();
