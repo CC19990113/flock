@@ -831,6 +831,21 @@ export interface Messages {
     inviteConnectedOneWayToast: string;
     moreComputersToggle: string;
     moreComputersDesc: string;
+    genericCloudKit: string;
+    gptBotsTool: string;
+    gptBotsBridge: string;
+    gptBotsToolDesc: string;
+    gptBotsHttps: string;
+    copyOpenApi: string;
+    copyBridge: string;
+    grokBridge: string;
+    orcaBridge: string;
+    gptBotsHint: string;
+    grokHint: string;
+    orcaHint: string;
+    bridgeTokenHint: string;
+    bridgeIntro: string;
+    bridgeDesc: string;
     cloudIntroText: string;
     cloudUrlCardTitle: string;
     cloudUrlCardDesc: string;
@@ -2168,6 +2183,21 @@ const EN_MESSAGES: Messages = {
     inviteConnectedOneWayToast: "Connected to {name} ({count} peers synced). Enable P2P or an external URL here for reverse access.",
     moreComputersToggle: "More: Same Wi-Fi Nearby Computers & P2P Module",
     moreComputersDesc: "LAN discovery, manual 6-digit pairing, and built-in Iroh P2P module updates.",
+    genericCloudKit: "General cloud peer (Muse)",
+    gptBotsTool: "GPTBots.ai → Flock · Custom tool",
+    gptBotsBridge: "Flock → GPTBots.ai · Local bridge",
+    gptBotsToolDesc: "Import the OpenAPI schema into a private GPTBots tool. Set its Bearer authentication to the generated token. The tool can discover agents, dispatch tasks and read its own task rooms.",
+    gptBotsHttps: "Save a public HTTPS address without credentials, query or fragment first.",
+    copyOpenApi: "Copy OpenAPI schema",
+    copyBridge: "Copy bridge command",
+    grokBridge: "Flock → Grok API · Local bridge",
+    orcaBridge: "Flock → Orca Chat · Local bridge",
+    gptBotsHint: "Set GPTBOTS_API_KEY for this agent and choose its data center (sg, jp or th).",
+    grokHint: "Set XAI_API_KEY and replace MODEL_ID with an available model. Add --remember to store responses with xAI for multi-turn chats.",
+    orcaHint: "Replace ROOM_ID and SESSION_ID with one authorized room and a dedicated chat from orca agent list --json (Linux uses orca-ide).",
+    bridgeTokenHint: "Use this token locally as FLOCK_CLOUD_TOKEN. Keep it out of prompts and cloud agent settings.",
+    bridgeIntro: "Run the bridge beside Flock. Enable federation in Advanced. No public URL is needed. Only text sent to this peer in opted-in rooms is forwarded to the chosen agent.",
+    bridgeDesc: "Add a cloud peer with peer ID and node ID {id}. Allow calls in both directions and opt in the room. Supply FLOCK_CLOUD_TOKEN to the bridge process.",
     cloudIntroText: "Cloud AI agents (like Muse) cannot speak direct P2P — they connect via a standard HTTPS address (such as Tailscale Serve or Cloudflare Tunnel). For Mac ↔ Windows computers, just use the Computers tab.",
     cloudUrlCardTitle: "1. HTTPS Tunnel Address",
     cloudUrlCardDesc: "Enter your public HTTPS address once. Saving automatically adds its hostname to the allowlist — no manual Host header config needed.",
@@ -3628,6 +3658,21 @@ const ZH_MESSAGES: Messages = {
     inviteConnectedOneWayToast: "已连上 {name}（同步 {count} 个节点）；若需对方主动反连，请在本机开启 P2P 或填写外网地址。",
     moreComputersToggle: "更多：同 Wi-Fi 附近电脑与 P2P 直连模块",
     moreComputersDesc: "查看同局域网自动发现的电脑、6 位码配对，或升级/卸载内置 Iroh 模块。",
+    genericCloudKit: "通用云端节点（Muse）",
+    gptBotsTool: "GPTBots.ai → Flock · 自定义工具",
+    gptBotsBridge: "Flock → GPTBots.ai · 本地桥接",
+    gptBotsToolDesc: "将 OpenAPI 导入 GPTBots 私有工具，用生成的凭证设置 Bearer 认证。工具可查询节点和成员、派发任务、读取自己的任务房间。",
+    gptBotsHttps: "请先保存公网 HTTPS 地址，不能含凭证、查询参数或片段。",
+    copyOpenApi: "复制 OpenAPI 定义",
+    copyBridge: "复制桥接命令",
+    grokBridge: "Flock → Grok API · 本地桥接",
+    orcaBridge: "Flock → Orca Chat · 本地桥接",
+    gptBotsHint: "设置智能体的 GPTBOTS_API_KEY，将命令里的 sg 换成组织所在的数据中心（sg、jp 或 th）。",
+    grokHint: "设置 XAI_API_KEY，把 MODEL_ID 换成可用的模型 ID。默认单轮，添加 --remember 将在 xAI 保存回复以支持多轮。",
+    orcaHint: "将 ROOM_ID 和 SESSION_ID 替换为一个已授权的房间和专用聊天的 ID。运行 orca agent list --json 查看聊天，Linux 使用 orca-ide。",
+    bridgeTokenHint: "仅在本地用此凭证设置 FLOCK_CLOUD_TOKEN，请勿写入提示词或云端智能体配置。",
+    bridgeIntro: "桥接程序在 Flock 本机运行。请在高级设置启用联邦，无需公网地址。只转发已授权房间中发给该成员的文本。",
+    bridgeDesc: "新增云端成员，成员 ID 和节点 ID 都填 {id}，允许被调用和主动调用，并在房间中单独授权。为桥接进程设置 FLOCK_CLOUD_TOKEN。",
     cloudIntroText: "只有接云端 AI（如 Muse）时才需要 HTTPS 地址（例如 Tailscale Serve / Cloudflare Tunnel），因为云端没有 P2P 直连协议。两台电脑互连直接用「电脑互连」页即可。",
     cloudUrlCardTitle: "1. 公网 / 隧道 HTTPS 地址",
     cloudUrlCardDesc: "填一次 HTTPS 域名并保存，系统会自动把域名加入允许列表，不用再手敲 Host 白名单。",

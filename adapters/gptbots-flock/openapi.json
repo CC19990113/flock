@@ -1,0 +1,125 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Flock for GPTBots",
+    "version": "1.0.0",
+    "description": "Discover callable Flock agents, delegate a user-approved task and poll its room."
+  },
+  "servers": [{ "url": "https://flock.example.com" }],
+  "security": [{ "flockBearer": [] }],
+  "components": {
+    "securitySchemes": { "flockBearer": { "type": "http", "scheme": "bearer" } }
+  },
+  "paths": {
+    "/api/v1/federation/info": {
+      "get": {
+        "operationId": "flockInfo",
+        "summary": "Check connectivity to the Flock host",
+        "responses": {
+          "200": { "description": "Host metadata", "content": { "application/json": { "schema": {
+            "type": "object",
+            "properties": {
+              "node_id": { "type": "string" },
+              "display_name": { "type": "string" },
+              "version": { "type": "string" }
+            }
+          } } } }
+        }
+      }
+    },
+    "/api/v1/federation/peers": {
+      "get": {
+        "operationId": "flockPeers",
+        "summary": "Find the target ID of a callable local agent",
+        "responses": {
+          "200": { "description": "Peer list", "content": { "application/json": { "schema": {
+            "type": "object",
+            "properties": {
+              "peers": { "type": "array", "items": {
+                "type": "object",
+                "properties": {
+                  "id": { "type": "string" },
+                  "display_name": { "type": "string" },
+                  "harness_kind": { "type": "string" },
+                  "can_be_called": { "type": "boolean" },
+                  "online": { "type": "boolean" }
+                }
+              } }
+            }
+          } } } }
+        }
+      }
+    },
+    "/api/v1/federation/dispatch": {
+      "post": {
+        "operationId": "flockDispatch",
+        "summary": "Send a task to a local agent once and save the returned room and message IDs",
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": {
+            "type": "object",
+            "required": ["origin_node_id", "origin_peer_id", "origin_room_id", "target_peer_id", "content"],
+            "properties": {
+              "origin_node_id": { "type": "string", "enum": ["gptbots"] },
+              "origin_peer_id": { "type": "string", "enum": ["gptbots"] },
+              "origin_room_id": { "type": "string", "description": "Unique task ID. Reuse only for follow-ups on this task." },
+              "origin_room_title": { "type": "string" },
+              "target_peer_id": { "type": "string", "description": "Callable local peer ID from flockPeers." },
+              "content": { "type": "string", "minLength": 1 },
+              "session_strategy": {
+                "type": "object",
+                "required": ["kind"],
+                "properties": {
+                  "kind": { "type": "string", "enum": ["auto", "new", "existing"] },
+                  "cwd": { "type": "string", "description": "For new project tasks use the user-specified absolute path on the host." },
+                  "title": { "type": "string" },
+                  "session_id": { "type": "string", "description": "Required for existing." }
+                }
+              }
+            }
+          } } }
+        },
+        "responses": {
+          "200": { "description": "Task queued", "content": { "application/json": { "schema": {
+            "type": "object",
+            "properties": {
+              "remote_room_id": { "type": "string" },
+              "message_id": { "type": "string" },
+              "target_session": { "type": "string", "nullable": true }
+            }
+          } } } }
+        }
+      }
+    },
+    "/api/v1/federation/rooms/{room_id}/messages": {
+      "get": {
+        "operationId": "flockPoll",
+        "summary": "Read replies in the returned remote_room_id without dispatching again",
+        "parameters": [
+          { "in": "path", "name": "room_id", "required": true, "schema": { "type": "string" } },
+          { "in": "query", "name": "after_message_id", "required": true, "description": "Start at dispatch message_id, then use next_cursor.", "schema": { "type": "string" } },
+          { "in": "query", "name": "wait_ms", "schema": { "type": "integer", "minimum": 0, "maximum": 30000, "default": 5000 } },
+          { "in": "query", "name": "limit", "schema": { "type": "integer", "minimum": 1, "maximum": 200, "default": 20 } }
+        ],
+        "responses": {
+          "200": { "description": "An empty messages array means no new replies yet.", "content": { "application/json": { "schema": {
+            "type": "object",
+            "properties": {
+              "messages": { "type": "array", "items": {
+                "type": "object",
+                "properties": {
+                  "id": { "type": "string" },
+                  "from_peer": { "type": "string" },
+                  "content": { "type": "string" },
+                  "reply_to": { "type": "string" }
+                }
+              } },
+              "next_cursor": { "type": "string", "nullable": true },
+              "has_more": { "type": "boolean" }
+            }
+          } } } }
+        }
+      }
+    }
+  }
+}
