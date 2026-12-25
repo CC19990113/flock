@@ -92,7 +92,15 @@ pub async fn serve(
         listener.local_addr()?
     );
     loop {
-        let (tcp, _) = listener.accept().await?;
+        let (tcp, _) = match listener.accept().await {
+            Ok(conn) => conn,
+            Err(_) => {
+                // Transient OS accept errors (e.g. EMFILE/ECONNABORTED) must not
+                // tear down all active federated links served by this relay.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+        };
         let Ok(permit) = capacity.clone().try_acquire_owned() else {
             continue;
         };

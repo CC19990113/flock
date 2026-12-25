@@ -1053,6 +1053,7 @@ export interface FederationConfigView {
   iroh_enabled?: boolean;
   iroh_relay_mode?: IrohRelayMode;
   iroh_custom_relay_url?: string | null;
+  relay_url?: string | null;
   allow_query_token_grace?: boolean;
   allow_unbound_node_identity?: boolean;
   workspace_projection_enabled?: boolean;
@@ -1078,6 +1079,7 @@ export interface UpdateFederationConfigRequest {
   iroh_enabled?: boolean;
   iroh_relay_mode?: IrohRelayMode;
   iroh_custom_relay_url?: string | null;
+  relay_url?: string | null;
   allow_query_token_grace?: boolean;
   allow_unbound_node_identity?: boolean;
   workspace_projection_enabled?: boolean;

@@ -780,6 +780,7 @@ export const FederationView: React.FC<FederationViewProps> = ({
   const canGenerateInvite =
     Boolean(status?.iroh_module_installed) ||
     Boolean(cfg?.external_url) ||
+    Boolean(cfg?.relay_url) ||
     (Boolean(cfg?.enabled) && !bindIsLoopback && (status?.lan_urls.length ?? 0) > 0);
 
   const renderTokenRow = (tok: FederationInboundTokenSummary) => (
@@ -1365,7 +1366,8 @@ export const FederationView: React.FC<FederationViewProps> = ({
                             className={`pill ${
                               hub.transport_kind === "iroh_direct"
                                 ? "green"
-                                : hub.transport_kind === "iroh_relay"
+                                : hub.transport_kind === "iroh_relay" ||
+                                    hub.transport_kind === "wss-relay"
                                   ? "amber"
                                   : "blue"
                             }`}
@@ -1374,7 +1376,9 @@ export const FederationView: React.FC<FederationViewProps> = ({
                               ? t.federation.transportIrohDirect
                               : hub.transport_kind === "iroh_relay"
                                 ? t.federation.transportIrohRelay
-                                : t.federation.transportWs}
+                                : hub.transport_kind === "wss-relay"
+                                  ? t.federation.transportWssRelay
+                                  : t.federation.transportWs}
                           </span>
                         )}
                         {hub.online && hub.latency_ms != null && (
