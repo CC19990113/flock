@@ -320,10 +320,10 @@ pnpm --dir apps/flock-desktop install && pnpm --dir apps/flock-desktop build
 ```
 
 ### 打包 5 平台独立 CLI
-由 [`.github/workflows/build-cli.yml`](./.github/workflows/build-cli.yml) 并行构建 macOS（`arm64` / `x86_64`）、Linux（`x86_64` / `arm64`）与 Windows（`x86_64`）单文件二进制及 `SHA256SUMS-cli.txt`（自动先构建 `apps/flock-desktop/dist` 并通过 `FLOCK_WEB_DIST_DIR` 内嵌 Web 控制台）。
+由统一发布流水线 [`.github/workflows/release.yml`](./.github/workflows/release.yml) 构建 macOS（`arm64` / `x86_64`）、Linux（`x86_64` / `arm64`）与 Windows（`x86_64`）单文件二进制及 `SHA256SUMS-cli.txt` / `SHA256SUMS.txt`（自动先构建 `apps/flock-desktop/dist` 并通过 `FLOCK_WEB_DIST_DIR` 内嵌 Web 控制台，并直接上传到 GitHub Release 草稿）。
 
 ### 打包 Windows `.exe` / `.msi`
-由 [`.github/workflows/build-windows.yml`](./.github/workflows/build-windows.yml) 在 `windows-latest` 原生构建（先构建 Web 控制台 `dist` 再编译 `flock.exe`），或本机参考 workflow 拷贝 `flock.exe` 与 `adapters/`（含 `dsh-plugin-flock/node_modules/ws`）至 `apps/flock-desktop/src-tauri/win-resources/` 后执行：
+由统一发布流水线 [`.github/workflows/release.yml`](./.github/workflows/release.yml) 在单个 `windows-latest` runner 原生构建安装包、`flock.exe`、`flock-iroh-gateway.exe` 与 CLI zip，或本机参考 workflow 拷贝 `flock.exe` 与 `adapters/`（含 `dsh-plugin-flock/node_modules/ws`）至 `apps/flock-desktop/src-tauri/win-resources/` 后执行：
 ```powershell
 cd adapters/dsh-plugin-flock; pnpm install; pnpm build; cd ../..
 cd apps/flock-desktop; pnpm install; pnpm build; cd ../..
