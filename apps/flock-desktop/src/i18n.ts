@@ -839,10 +839,8 @@ export interface Messages {
     copyOpenApi: string;
     copyBridge: string;
     grokBridge: string;
-    orcaBridge: string;
     gptBotsHint: string;
     grokHint: string;
-    orcaHint: string;
     bridgeTokenHint: string;
     bridgeIntro: string;
     bridgeDesc: string;
@@ -2192,10 +2190,8 @@ const EN_MESSAGES: Messages = {
     copyOpenApi: "Copy OpenAPI schema",
     copyBridge: "Copy bridge command",
     grokBridge: "Flock → Grok API · Local bridge",
-    orcaBridge: "Flock → Orca Chat · Local bridge",
     gptBotsHint: "Set GPTBOTS_API_KEY for this agent and choose its data center (sg, jp or th).",
     grokHint: "Set XAI_API_KEY and replace MODEL_ID with an available model. Add --remember to store responses with xAI for multi-turn chats.",
-    orcaHint: "Replace ROOM_ID and SESSION_ID with one authorized room and a dedicated chat from orca agent list --json (Linux uses orca-ide).",
     bridgeTokenHint: "Use this token locally as FLOCK_CLOUD_TOKEN. Keep it out of prompts and cloud agent settings.",
     bridgeIntro: "Run the bridge beside Flock. Enable federation in Advanced. No public URL is needed. Only text sent to this peer in opted-in rooms is forwarded to the chosen agent.",
     bridgeDesc: "Add a cloud peer with peer ID and node ID {id}. Allow calls in both directions and opt in the room. Supply FLOCK_CLOUD_TOKEN to the bridge process.",
@@ -3668,10 +3664,8 @@ const ZH_MESSAGES: Messages = {
     copyOpenApi: "复制 OpenAPI 定义",
     copyBridge: "复制桥接命令",
     grokBridge: "Flock → Grok API · 本地桥接",
-    orcaBridge: "Flock → Orca Chat · 本地桥接",
     gptBotsHint: "设置智能体的 GPTBOTS_API_KEY，将命令里的 sg 换成组织所在的数据中心（sg、jp 或 th）。",
     grokHint: "设置 XAI_API_KEY，把 MODEL_ID 换成可用的模型 ID。默认单轮，添加 --remember 将在 xAI 保存回复以支持多轮。",
-    orcaHint: "将 ROOM_ID 和 SESSION_ID 替换为一个已授权的房间和专用聊天的 ID。运行 orca agent list --json 查看聊天，Linux 使用 orca-ide。",
     bridgeTokenHint: "仅在本地用此凭证设置 FLOCK_CLOUD_TOKEN，请勿写入提示词或云端智能体配置。",
     bridgeIntro: "桥接程序在 Flock 本机运行。请在高级设置启用联邦，无需公网地址。只转发已授权房间中发给该成员的文本。",
     bridgeDesc: "新增云端成员，成员 ID 和节点 ID 都填 {id}，允许被调用和主动调用，并在房间中单独授权。为桥接进程设置 FLOCK_CLOUD_TOKEN。",

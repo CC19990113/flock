@@ -1,5 +1,4 @@
 //! A CloudPull client. It never opens the Hub database or uses local admin credentials.
-mod orca;
 
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand, ValueEnum};
@@ -47,18 +46,6 @@ enum Provider {
         #[arg(long)]
         remember: bool,
     },
-    /// Forward one room to a dedicated, existing Orca Chat via its local CLI.
-    Orca {
-        /// Flock room ID allowed to reach this chat.
-        #[arg(long)]
-        room: String,
-        /// Orca Chat session ID from 'orca agent list --json'.
-        #[arg(long)]
-        session: String,
-        /// Path to the Orca CLI (defaults to orca-ide on Linux, orca elsewhere).
-        #[arg(long)]
-        executable: Option<PathBuf>,
-    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -75,7 +62,6 @@ enum Agent {
         model: String,
         remember: bool,
     },
-    Orca(orca::Chat),
 }
 
 struct Api {
@@ -116,11 +102,6 @@ impl Provider {
                     remember,
                 })
             }
-            Self::Orca {
-                room,
-                session,
-                executable,
-            } => Ok(Agent::Orca(orca::Chat::new(room, session, executable)?)),
         }
     }
 }
@@ -130,7 +111,6 @@ impl Agent {
         match self {
             Self::GptBots(_) => "gptbots",
             Self::Grok { .. } => "grok-api",
-            Self::Orca(_) => "orca",
         }
     }
 
@@ -139,7 +119,6 @@ impl Agent {
         match self {
             Self::GptBots(api) => id_for(&[peer_key, "gptbots", &api.endpoint]),
             Self::Grok { api, model, .. } => id_for(&[peer_key, "grok", &api.endpoint, model]),
-            Self::Orca(chat) => id_for(&[peer_key, &chat.room, &chat.session]),
         }
     }
 
@@ -156,7 +135,6 @@ impl Agent {
         let legacy = match self {
             Self::GptBots(api) => id_for(&[peer_key, &api.endpoint, &api.key]),
             Self::Grok { api, model, .. } => id_for(&[peer_key, &api.endpoint, &api.key, model]),
-            Self::Orca(_) => return Ok((path, State::default())),
         };
         let old = dir.join(format!("{legacy}.json"));
         match fs::read(&old) {
@@ -379,8 +357,6 @@ struct State {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     grok_expires_at: HashMap<String, i64>,
     pending_ack: Option<String>,
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    orca_requests: HashMap<String, orca::Request>,
 }
 
 struct Bridge {
@@ -495,16 +471,12 @@ impl Bridge {
             }
         }
         // A new lease cannot fix these inputs. Record the reason locally without
-        // disclosing any room content or replying into an unconfigured room.
-        let skip = match &self.agent {
-            Agent::Orca(chat) if item.room_id != chat.room => {
-                Some("outside the configured Orca room")
-            }
-            _ if prompt.trim().is_empty() => Some("no text or inline text attachment"),
-            _ => None,
-        };
-        if let Some(reason) = skip {
-            eprintln!("Skipping cloud delivery {} ({reason})", item.delivery_id);
+        // disclosing any room content.
+        if prompt.trim().is_empty() {
+            eprintln!(
+                "Skipping cloud delivery {} (no text or inline text attachment)",
+                item.delivery_id
+            );
             return self.finish_delivery(item.delivery_id).await;
         }
         let room = id_for(&[&self.hub, &self.peer, &item.room_id]);
@@ -564,30 +536,6 @@ impl Bridge {
                 };
                 Api::grok_answer(result, *remember)?
             }
-            Agent::Orca(chat) => {
-                let text = format!("[Flock {}]\n{}", id_for(&[&item.delivery_id]), prompt);
-                let receipt = match self.state.orca_requests.get(&item.delivery_id) {
-                    Some(orca::Request::Accepted(_)) => None,
-                    Some(orca::Request::Unconfirmed { retry_request }) => {
-                        Some(chat.send(&text, Some(retry_request)).await?)
-                    }
-                    None => Some(chat.send(&text, None).await?),
-                };
-                if let Some(receipt) = receipt {
-                    self.state
-                        .orca_requests
-                        .insert(item.delivery_id.clone(), receipt);
-                    self.save()?;
-                }
-                let orca::Request::Accepted(request_id) =
-                    &self.state.orca_requests[&item.delivery_id]
-                else {
-                    anyhow::bail!(
-                        "Orca send outcome unknown, will retry the receipt on redelivery"
-                    );
-                };
-                (chat.wait_and_read(request_id, &text).await?, None)
-            }
         };
         let reply: CloudReplyResponse = request(
             self.client
@@ -614,7 +562,6 @@ impl Bridge {
     }
 
     async fn finish_delivery(&mut self, delivery_id: String) -> Result<()> {
-        self.state.orca_requests.remove(&delivery_id);
         self.state.pending_ack = Some(delivery_id);
         self.save()?;
         self.acknowledge().await
