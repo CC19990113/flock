@@ -26,7 +26,7 @@ use flock_core::{
     ApplyResult, DoctorCheck, FlockError, HarnessDetection, HarnessTarget, Result, now_unix_secs,
 };
 use flock_installer::guard::{
-    build_patched_json_bytes, build_unpatched_json_bytes, format_diff_preview, json_get_key_path,
+    build_patched_json_bytes, build_unpatched_json_bytes, format_json_mcp_preview, json_get_key_path,
     json_has_key_path, json_strict_eq_preserving_order, verify_json_zero_interference,
 };
 use flock_installer::stash::{allocate_backup_dir, load_stash, save_stash};
@@ -662,7 +662,13 @@ fn prepare_json_object_patch(
         true
     };
     let diff_preview = if changed {
-        format_diff_preview(label, &original_bytes, &proposed_bytes)
+        format_json_mcp_preview(
+            label,
+            &original_bytes,
+            &proposed_bytes,
+            key_path,
+            Some(("alwaysAllow", QODER_FLOCK_MCP_TOOLS)),
+        )
     } else {
         String::new()
     };
@@ -714,9 +720,21 @@ fn prepare_qoder_rollback(
     let delete_file = is_empty_obj && stash.is_some_and(|s| !s.existed_before);
     let remove_parent_if_empty = delete_file && stash.is_some_and(|s| !s.parent_existed_before);
     let diff_preview = if delete_file {
-        format_diff_preview("settings.json", &current_bytes, b"")
+        format_json_mcp_preview(
+            "settings.json",
+            &current_bytes,
+            b"",
+            &QODER_MCP_KEY_PATH,
+            Some(("alwaysAllow", QODER_FLOCK_MCP_TOOLS)),
+        )
     } else if changed {
-        format_diff_preview("settings.json", &current_bytes, &restored_bytes)
+        format_json_mcp_preview(
+            "settings.json",
+            &current_bytes,
+            &restored_bytes,
+            &QODER_MCP_KEY_PATH,
+            Some(("alwaysAllow", QODER_FLOCK_MCP_TOOLS)),
+        )
     } else {
         String::new()
     };

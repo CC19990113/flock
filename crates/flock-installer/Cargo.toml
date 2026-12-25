@@ -8,7 +8,7 @@ license-file.workspace = true
 chrono = { workspace = true }
 flock-core = { path = "../flock-core" }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 thiserror = { workspace = true }
 toml_edit = { workspace = true }
 

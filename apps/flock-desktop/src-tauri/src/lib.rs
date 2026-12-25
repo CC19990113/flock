@@ -222,7 +222,7 @@ async fn get_daemon_urls() -> serde_json::Value {
 
 fn base64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(((input.len() + 2) / 3) * 4);
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
         let b0 = chunk[0] as u32;
         let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
@@ -3465,7 +3465,7 @@ mod tests {
         // 2. Missing explicit bundles -> tries `open -a "DeepSeek Harness"` first.
         let mut seen_ls: Vec<Vec<String>> = Vec::new();
         let res_ls = open_dsh_macos_with(
-            &[missing_sys.clone()],
+            std::slice::from_ref(&missing_sys),
             Some("sess-2".to_string()),
             |args| {
                 seen_ls.push(args.iter().map(|a| a.to_string_lossy().into_owned()).collect());
@@ -3483,7 +3483,7 @@ mod tests {
         // 3. If `-a "DeepSeek Harness"` fails -> tries `dsh://open`.
         let mut seen_scheme: Vec<Vec<String>> = Vec::new();
         let res_scheme = open_dsh_macos_with(
-            &[missing_sys.clone()],
+            std::slice::from_ref(&missing_sys),
             Some("sess-3".to_string()),
             |args| {
                 let row: Vec<String> =

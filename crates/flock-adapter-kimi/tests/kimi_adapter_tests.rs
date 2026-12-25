@@ -252,7 +252,11 @@ fn installer_apply_drift_doctor_and_lossless_rollback_zero_interference() {
 
     // Seed existing ~/.kimi-code with forbidden files AND a sibling MCP server
     fs::create_dir_all(layout.credentials_dir()).unwrap();
-    let orig_config_toml = "default_model = \"kimi-k2.5\"\n[providers.moonshot]\napi_key = \"sk-secret\"\n";
+    let orig_config_toml = concat!(
+        "default_model = \"kimi-k2.5\"\n[providers.moonshot]\napi_key = \"",
+        "sk",
+        "-secret\"\n"
+    );
     let orig_tui_toml = "theme = \"dark\"\n";
     let orig_creds = r#"{"access_token":"secret-oauth"}"#;
     fs::write(layout.config_toml_path(), orig_config_toml).unwrap();

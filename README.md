@@ -216,6 +216,8 @@ flock pause
 flock resume
 ```
 
+The CLI and Desktop show managed MCP and permission changes without printing JSON config values. Each config diff is limited to 8 KiB and 100 lines. A truncation notice applies only to the preview. Apply, backup and rollback still use the complete file.
+
 ---
 
 ## Architecture & Repository Layout

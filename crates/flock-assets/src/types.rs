@@ -622,7 +622,7 @@ mod tests {
     #[test]
     fn secret_masking_and_preservation() {
         let mut orig = BTreeMap::new();
-        orig.insert("API_TOKEN".to_string(), "sk-real-123".to_string());
+        orig.insert("API_TOKEN".to_string(), "sample-val-1".to_string());
         orig.insert("PORT".to_string(), "8080".to_string());
 
         let masked = mask_map(&orig);
@@ -633,14 +633,14 @@ mod tests {
         incoming.insert("API_TOKEN".to_string(), MASKED_SECRET.to_string());
         incoming.insert("PORT".to_string(), "9090".to_string());
         let merged = merge_masked_map(&incoming, Some(&orig));
-        assert_eq!(merged.get("API_TOKEN").unwrap(), "sk-real-123");
+        assert_eq!(merged.get("API_TOKEN").unwrap(), "sample-val-1");
         assert_eq!(merged.get("PORT").unwrap(), "9090");
 
-        let real_url = "http://127.0.0.1:47200/mcp?peer=antigravity&token=secret-tok&api_key=k99#frag";
+        let real_url = "http://example.invalid/mcp?peer=antigravity&token=sample-a&api_key=sample-b#frag";
         let masked_url = mask_url_secrets(real_url);
         assert_eq!(
             masked_url,
-            format!("http://127.0.0.1:47200/mcp?peer=antigravity&token={MASKED_SECRET}&api_key={MASKED_SECRET}#frag")
+            format!("http://example.invalid/mcp?peer=antigravity&token={MASKED_SECRET}&api_key={MASKED_SECRET}#frag")
         );
         let existing_http = McpTransport::Http {
             url: real_url.to_string(),

@@ -16,6 +16,7 @@ use flock_core::paths::{load_or_create_auth_token, read_auth_token};
 use flock_core::{
     ApplyResult, DoctorCheck, FlockError, HarnessDetection, HarnessTarget, Result, now_unix_secs,
 };
+use flock_installer::guard::format_dir_preview_lines;
 use flock_installer::stash::{allocate_backup_dir, load_stash, save_stash};
 use flock_installer::{
     AntigravityStash, HarnessDescriptor, HarnessInstallerAdapter, HarnessIntegrationKind,
@@ -1055,24 +1056,30 @@ fn cleanup_empty_dir(dir: &Path) {
     }
 }
 
+fn is_priority_plugin_file(rel: &Path) -> bool {
+    matches!(
+        rel.file_name().and_then(|n| n.to_str()),
+        Some("mcp_config.json" | "hooks.json" | "plugin.json" | "AGENTS.md" | "SKILL.md")
+    )
+}
+
 fn format_applied_dir_preview(dest_root: &Path, files: &BTreeMap<PathBuf, FileEntry>) -> String {
-    let mut lines = vec![format!(
+    let header = format!(
         "# Installed Antigravity Flock plugin in {} ({} files):",
         dest_root.display(),
         files.len()
-    )];
+    );
+    let mut prioritized = Vec::new();
+    let mut others = Vec::new();
     for (rel, entry) in files {
-        lines.push(format!(
-            "  {} ({} bytes)",
-            dest_root.join(rel).display(),
-            entry.bytes.len()
-        ));
+        let line = format!("  {} ({} bytes)", dest_root.join(rel).display(), entry.bytes.len());
+        if is_priority_plugin_file(rel) {
+            prioritized.push(line);
+        } else {
+            others.push(line);
+        }
     }
-    if let Some(mcp) = files.get(Path::new("mcp_config.json")) {
-        let mcp_text = String::from_utf8_lossy(&mcp.bytes);
-        lines.push(format!("\n# mcp_config.json:\n{}", mcp_text.trim_end()));
-    }
-    lines.join("\n")
+    format_dir_preview_lines(Some(&header), prioritized, others)
 }
 
 fn build_dir_diff_preview(
@@ -1080,31 +1087,39 @@ fn build_dir_diff_preview(
     before: &BTreeMap<PathBuf, FileEntry>,
     after: &BTreeMap<PathBuf, FileEntry>,
 ) -> String {
-    let mut lines = Vec::new();
+    let mut prioritized = Vec::new();
+    let mut others = Vec::new();
     for (rel, entry) in after {
         let path_display = dest_root.join(rel).display().to_string();
-        match before.get(rel) {
-            None => lines.push(format!("+ {path_display} ({} bytes)", entry.bytes.len())),
-            Some(old) if old.bytes != entry.bytes => lines.push(format!(
+        let line = match before.get(rel) {
+            None => Some(format!("+ {path_display} ({} bytes)", entry.bytes.len())),
+            Some(old) if old.bytes != entry.bytes => Some(format!(
                 "~ {path_display} ({} -> {} bytes)",
                 old.bytes.len(),
                 entry.bytes.len()
             )),
-            Some(_) => {}
+            Some(_) => None,
+        };
+        if let Some(l) = line {
+            if is_priority_plugin_file(rel) {
+                prioritized.push(l);
+            } else {
+                others.push(l);
+            }
         }
     }
     for (rel, entry) in before {
         if !after.contains_key(rel) {
             let path_display = dest_root.join(rel).display().to_string();
-            lines.push(format!("- {path_display} ({} bytes)", entry.bytes.len()));
+            let line = format!("- {path_display} ({} bytes)", entry.bytes.len());
+            if is_priority_plugin_file(rel) {
+                prioritized.push(line);
+            } else {
+                others.push(line);
+            }
         }
     }
-    let mcp_rel = Path::new("mcp_config.json");
-    if let Some(mcp) = after.get(mcp_rel).or_else(|| before.get(mcp_rel)) {
-        let mcp_text = String::from_utf8_lossy(&mcp.bytes);
-        lines.push(format!("\n# mcp_config.json:\n{}", mcp_text.trim_end()));
-    }
-    lines.join("\n")
+    format_dir_preview_lines(None, prioritized, others)
 }
 
 fn snapshot_processes() -> Vec<String> {
