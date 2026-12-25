@@ -429,6 +429,7 @@ jobs:
         working-directory: release-assets
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.prepare.outputs.tag }}
           IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
           DRAFT: ${{ inputs.draft }}
