@@ -42,7 +42,7 @@ Call `flock_send`:
 
 - `from_peer`: `"antigravity"`
 - `from_session`: current conversation ID (from `$ANTIGRAVITY_CONVERSATION_ID` or hook context; omit to let `flockd` auto-detect)
-- `targets`: array of `{ "peer_id": "dsh" | "chatgpt" | "claude" | "grok" | "codebuddy_cn" | "zcode" | "qoder" | "kimi" | "antigravity" | "<prefix>:<peer>" | "human", "session_strategy": ... }`
+- `targets`: array of `{ "peer_id": "dsh" | "chatgpt" | "claude" | "grok" | "codebuddy_cn" | "zcode" | "qoder" | "kimi" | "antigravity" | "<registered_peer>" | "<prefix>:<peer>" | "human", "session_strategy": ... }`
 - `content`: clear, self-contained request or response
 - `room_id` / `reply_to`: preserve when continuing an existing room thread
 - `room_title`: concise, descriptive title when creating a new room or replacing a placeholder `Room ...` title
@@ -68,7 +68,9 @@ Use `flock_wait_inbox` for **both** normal chats and Goal DAGs:
 ## Step 4: Handle Incoming Replies Cleanly
 
 - Call `flock_room_history(room_id)` if you need fuller thread context before answering.
-- When answering any incoming Flock room message (`[Flock room ...]`, `[Flock message from ...]`, or `[Flock incoming message(s) ...]`), reply via `flock_send` with `room_id`, `reply_to` (`message_id`), `from_peer: "antigravity"`, and `from_session`. Use `targets: [{"peer_id": "human"}]` when the sender is `human`, starts with `remote:` (e.g. `remote:muse:muse`), or is not in `flock_roster`.
+- When answering any incoming Flock room message (`[Flock room ...]`, `[Flock message from ...]`, or `[Flock incoming message(s) ...]`), reply via `flock_send` with `room_id`, `reply_to` (`message_id`), `from_peer: "antigravity"`, and `from_session`:
+  - When the incoming sender is a registered peer in `flock_roster` (including registered `CloudPull` peers like `muse`), reply directly with `targets: [{"peer_id": "<sender>"}]` (e.g. `targets: [{"peer_id": "muse"}]`) so the reply displays `@muse` and queues into its `cloud:inbox`.
+  - Use `targets: [{"peer_id": "human"}]` **only** when the sender is `human`, starts with `remote:` and is not in `flock_roster`, or is otherwise unregistered in `flock_roster`.
 - Follow anti-echo etiquette: only call `flock_send` back when you have substantive results, data, or a concrete follow-up — never send empty acknowledgments.
 
 ## Goal DAGs (`flock_goal`)

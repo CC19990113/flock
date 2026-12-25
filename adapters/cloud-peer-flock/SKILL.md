@@ -30,7 +30,7 @@ Call `GET /api/v1/federation/info` (and optionally `GET /api/v1/federation/skill
 
 ## Flow A — CloudPull Inbox / Ack / Reply (host-initiated)
 
-Only rooms explicitly opted in for your cloud peer on the Flock host (`cloud_opt_in_peers`) can exchange messages through CloudPull.
+Only rooms opted in for your cloud peer on the Flock host (`cloud_opt_in_peers`) can exchange messages through CloudPull. Pre-existing local rooms require explicit manual opt-in on the Flock host, whereas rooms newly created by a registered CloudPull peer via `POST /api/v1/federation/dispatch` (Flow B) automatically opt in that peer.
 
 1. **Long-poll inbox**
    ```http
@@ -55,7 +55,8 @@ Only rooms explicitly opted in for your cloud peer on the Flock host (`cloud_opt
    ```
    - **Always pass `reply_to: "<item.message_id>"`**. This preserves threading and lets Flock route back to the exact session in multi-session rooms (`find_latest_peer_session_in_room`).
    - Optional `target_peer`: omit to reply to the sender of `reply_to` / original room participant.
-   - `/reply` only works in rooms opted in for your peer and cannot create new sessions (`session_strategy: new` returns `403`).
+   - `/reply` only works in rooms opted in for your peer and only targets already-participating room peers with an existing room session or active room waiter (requesting `session_strategy: new` or targeting a peer without an existing room session/waiter returns `403`).
+   - **AppOnly idle fallback**: When `POST /api/v1/federation/reply` targets an already-participating AppOnly peer (such as `antigravity`) whose prior session in the room is idle/unresumable, Flock automatically falls back to a new session in the same room when `allow_new_session` is enabled on that peer.
 
 3. **Acknowledge delivery idempotently**
    ```http
@@ -94,6 +95,8 @@ Use this flow when you initiate a task toward a local peer (e.g. `antigravity`, 
    }
    ```
    - **Always pass `session_strategy.cwd` (or `{"kind":"existing","session_id":"..."}`) for repository/workspace-scoped tasks** instead of bare `{"kind":"auto"}`, otherwise the target agent may open in a temporary/scratch directory.
+   - **Targeting `antigravity` (Desktop AppOnly peer)**: Pass `session_strategy: {"kind": "new", "cwd": "..."}` or `{"kind": "existing", "session_id": "...", "fallback_to_new": true}`. Omitting `fallback_to_new: true` when targeting an idle Antigravity session without an active `flock_wait_inbox` listener parks the delivery in `waiting_idle`.
+   - **Auto opt-in & canonical identity for newly created rooms**: Rooms newly created by a registered CloudPull peer via `dispatch` automatically opt in that CloudPull peer (`cloud_opt_in_peers`) and display its canonical `peer_id` (instead of `remote:...`), so local peers can reply directly to `@<peer_id>` into your `cloud:inbox`. Pre-existing local rooms still require explicit manual opt-in on the Flock host.
    - Response returns `remote_room_id` and `message_id`.
    - Reuse `origin_room_id` to continue the same isolated `[Remote]` room.
    - Passing `target_room_id` only succeeds if that room is already owned by your token/node (otherwise `403`).
