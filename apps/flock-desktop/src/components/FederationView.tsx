@@ -469,7 +469,6 @@ export const FederationView: React.FC<FederationViewProps> = ({
     { value: "generic", label: t.federation.genericCloudKit },
     { value: "gptbots-tool", label: t.federation.gptBotsTool },
     { value: "gptbots-bridge", label: t.federation.gptBotsBridge },
-    { value: "grok-bridge", label: t.federation.grokBridge },
   ];
   const toolSchema = isTool ? gptBotsSchema(status?.config.external_url || "", cloudNodeId) : null;
 
