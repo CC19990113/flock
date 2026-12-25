@@ -91,25 +91,74 @@ fn mcp_adoption_results_hide_transport_values_in_every_action() {
             }
         }
     }
-    for id in ["stdio", "http", "sse"] {
-        let restored = rollback_mcp(
-            &sb.paths,
-            RollbackMcpRequest {
-                server_id: Some(id.to_string()),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert!(
-            !serde_json::to_string(&restored)
-                .unwrap()
-                .contains("SYNTHETIC")
-        );
-    }
+    let restored = rollback_mcp(&sb.paths, RollbackMcpRequest::default()).unwrap();
+    assert!(
+        !serde_json::to_string(&restored)
+            .unwrap()
+            .contains("SYNTHETIC")
+    );
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&fs::read(file).unwrap()).unwrap(),
         config
     );
+}
+
+#[test]
+fn mcp_batch_rollback_restores_every_entry_in_one_file_and_is_retryable() {
+    let sb = Sandbox::new();
+    let mut config = serde_json::json!({"unrelated":42, "mcpServers": {
+        "alpha":{"command":"test-a"}, "beta":{"command":"test-b"}, "other":{"command":"keep"}
+    }});
+    let file = seed_mcp_config(&sb, config.clone());
+    for id in ["alpha", "beta"] {
+        adopt_mcp(&sb.paths, adopt_request(id, false)).unwrap();
+    }
+
+    let mut current = config.clone();
+    current["unrelated"] = serde_json::json!(43);
+    config["unrelated"] = current["unrelated"].clone();
+    for id in ["alpha", "beta"] {
+        current["mcpServers"].as_object_mut().unwrap().remove(id);
+    }
+    let before = serde_json::to_vec(&current).unwrap();
+    fs::write(&file, &before).unwrap();
+    let preview = || {
+        rollback_mcp(
+            &sb.paths,
+            RollbackMcpRequest {
+                dry_run: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let dry = preview();
+    assert_eq!(dry.actions.len(), 2);
+    assert_eq!(fs::read(&file).unwrap(), before);
+
+    // A directory at the destination reliably makes atomic rename fail, even as root.
+    let stash = fs::read(sb.paths.assets_stash_path()).unwrap();
+    fs::remove_file(&file).unwrap();
+    fs::create_dir(&file).unwrap();
+    assert!(rollback_mcp(&sb.paths, RollbackMcpRequest::default()).is_err());
+    assert_eq!(fs::read(sb.paths.assets_stash_path()).unwrap(), stash);
+    fs::remove_dir(&file).unwrap();
+    fs::write(&file, before).unwrap();
+
+    let result = rollback_mcp(&sb.paths, RollbackMcpRequest::default()).unwrap();
+    assert_eq!(
+        serde_json::to_value(result.actions).unwrap(),
+        serde_json::to_value(dry.actions).unwrap()
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&fs::read(file).unwrap()).unwrap(),
+        config
+    );
+    assert!(preview().actions.is_empty());
+    let lib = load_mcp_library(&sb.paths).unwrap();
+    for id in ["alpha", "beta"] {
+        assert!(!lib.servers[id].enabled_peers.contains("antigravity"));
+    }
 }
 
 #[test]
