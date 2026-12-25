@@ -149,10 +149,11 @@ export const FederationView: React.FC<FederationViewProps> = ({
     useState<CreateFederationTokenResponse | null>(null);
 
   // Advanced inbound tokens state
+  const [tokenModalOpen, setTokenModalOpen] = useState(false);
   const [newTokenLabel, setNewTokenLabel] = useState("");
   const [newTokenRemoteNodeId, setNewTokenRemoteNodeId] = useState("");
   const [newTokenScopePreset, setNewTokenScopePreset] =
-    useState<TokenScopePreset>("cloud_peer");
+    useState<TokenScopePreset>("full");
   const [newTokenGrantWorkspaceSync, setNewTokenGrantWorkspaceSync] = useState(false);
   const [creatingToken, setCreatingToken] = useState(false);
   const [createdToken, setCreatedToken] = useState<CreateFederationTokenResponse | null>(null);
@@ -525,6 +526,14 @@ export const FederationView: React.FC<FederationViewProps> = ({
     }
   };
 
+  const openTokenModal = () => {
+    setNewTokenLabel("");
+    setNewTokenRemoteNodeId("");
+    setNewTokenScopePreset("full");
+    setNewTokenGrantWorkspaceSync(false);
+    setTokenModalOpen(true);
+  };
+
   const handleCreateToken = async (e: React.FormEvent) => {
     e.preventDefault();
     const label = newTokenLabel.trim() || "remote-node";
@@ -551,8 +560,10 @@ export const FederationView: React.FC<FederationViewProps> = ({
         ],
       });
       setCreatedToken(res);
+      setTokenModalOpen(false);
       setNewTokenLabel("");
       setNewTokenRemoteNodeId("");
+      setNewTokenScopePreset("full");
       setNewTokenGrantWorkspaceSync(false);
       await onRefresh();
     } catch (err) {
@@ -2212,67 +2223,15 @@ export const FederationView: React.FC<FederationViewProps> = ({
                   <KeyRound size={14} />
                   <span>{t.federation.tokensTitle}</span>
                 </div>
-                <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-                  <input
-                    className="input"
-                    style={{ width: 200 }}
-                    placeholder={t.federation.tokenLabelPlaceholder}
-                    value={newTokenLabel}
-                    onChange={(e) => setNewTokenLabel(e.target.value)}
-                  />
-                  <input
-                    className="input mono"
-                    style={{ width: 190 }}
-                    aria-label={t.federation.tokenRemoteNodeLabel}
-                    placeholder={t.federation.tokenRemoteNodePlaceholder}
-                    value={newTokenRemoteNodeId}
-                    onChange={(e) => setNewTokenRemoteNodeId(e.target.value)}
-                  />
-                  <div style={{ minWidth: 200 }}>
-                    <SelectDropdown
-                      value={newTokenScopePreset}
-                      options={[
-                        {
-                          value: "full",
-                          label: t.federation.tokenScopePresetFull,
-                          description: t.federation.tokenScopePresetFullDesc,
-                        },
-                        {
-                          value: "cloud_peer",
-                          label: t.federation.tokenScopePresetCloudPeer,
-                          description: t.federation.tokenScopePresetCloudPeerDesc,
-                        },
-                      ]}
-                      onChange={(v) => setNewTokenScopePreset(v as TokenScopePreset)}
-                      ariaLabel={t.federation.tokenScopePresetLabel}
-                      size="sm"
-                    />
-                  </div>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    disabled={!online || creatingToken}
-                    onClick={(e) => void handleCreateToken(e)}
-                  >
-                    <Plus size={12} />
-                    {t.federation.createTokenBtn}
-                  </button>
-                </div>
-                <div className="toggle-row" style={{ marginTop: 4 }}>
-                  <label htmlFor="fed-token-ws-scope" style={{ flex: 1, cursor: "pointer" }}>
-                    <div style={{ fontWeight: 600, fontSize: "var(--text-xs)" }}>
-                      {t.federation.workspaceTokenGrantScopesLabel}
-                    </div>
-                    <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                      {t.federation.workspaceTokenGrantScopesDesc}
-                    </div>
-                  </label>
-                  <UiSwitch
-                    id="fed-token-ws-scope"
-                    checked={newTokenGrantWorkspaceSync}
-                    onCheckedChange={setNewTokenGrantWorkspaceSync}
-                  />
-                </div>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  disabled={!online}
+                  onClick={openTokenModal}
+                >
+                  <Plus size={12} />
+                  {t.federation.createTokenBtn}
+                </button>
               </div>
 
               {createdToken && (
@@ -2355,6 +2314,144 @@ export const FederationView: React.FC<FederationViewProps> = ({
 
           <WorkspaceStorageCard online={online} />
         </>
+      )}
+
+      {/* Generate Inbound Token Modal */}
+      {tokenModalOpen && (
+        <div className="modal-backdrop" role="dialog" aria-modal="true">
+          <div className="modal-panel" style={{ maxWidth: 480, width: "92%" }}>
+            <div className="modal-header">
+              <div className="modal-title-wrap">
+                <KeyRound size={15} />
+                <span style={{ fontWeight: 650, fontSize: "var(--text-md)" }}>
+                  {t.federation.tokenModalTitle}
+                </span>
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={creatingToken}
+                onClick={() => setTokenModalOpen(false)}
+              >
+                <X size={14} />
+              </button>
+            </div>
+            <form onSubmit={handleCreateToken}>
+              <div className="modal-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                <label className="field">
+                  <span className="field-label">{t.federation.tokenLabelLabel}</span>
+                  <input
+                    className="input"
+                    autoFocus
+                    placeholder={t.federation.tokenLabelPlaceholder}
+                    value={newTokenLabel}
+                    onChange={(e) => setNewTokenLabel(e.target.value)}
+                  />
+                </label>
+                <label className="field">
+                  <span className="field-label">{t.federation.tokenRemoteNodeLabel}</span>
+                  <input
+                    className="input mono"
+                    placeholder={t.federation.tokenRemoteNodePlaceholder}
+                    value={newTokenRemoteNodeId}
+                    onChange={(e) => setNewTokenRemoteNodeId(e.target.value)}
+                  />
+                </label>
+                {hubs.some((h) => h.remote_node_id) && (
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginTop: -4 }}>
+                    <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                      {t.federation.tokenQuickFillNodeHint}
+                    </span>
+                    {hubs
+                      .filter((h): h is RemoteHubSummary & { remote_node_id: string } =>
+                        Boolean(h.remote_node_id),
+                      )
+                      .map((hub) => (
+                        <button
+                          key={hub.id}
+                          type="button"
+                          className="btn btn-sm"
+                          style={{
+                            fontSize: "var(--text-xs)",
+                            padding: "2px 8px",
+                            borderRadius: 999,
+                            height: "auto",
+                          }}
+                          onClick={() => {
+                            setNewTokenRemoteNodeId(hub.remote_node_id);
+                            if (!newTokenLabel.trim()) {
+                              setNewTokenLabel(hub.display_name);
+                            }
+                          }}
+                        >
+                          {hub.display_name}
+                        </button>
+                      ))}
+                  </div>
+                )}
+                <div className="field">
+                  <span className="field-label">{t.federation.tokenScopePresetLabel}</span>
+                  <SelectDropdown
+                    value={newTokenScopePreset}
+                    options={[
+                      {
+                        value: "full",
+                        label: t.federation.tokenScopePresetFull,
+                        description: t.federation.tokenScopePresetFullDesc,
+                      },
+                      {
+                        value: "cloud_peer",
+                        label: t.federation.tokenScopePresetCloudPeer,
+                        description: t.federation.tokenScopePresetCloudPeerDesc,
+                      },
+                    ]}
+                    onChange={(v) => setNewTokenScopePreset(v as TokenScopePreset)}
+                    ariaLabel={t.federation.tokenScopePresetLabel}
+                    size="sm"
+                  />
+                  <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                    {newTokenScopePreset === "full"
+                      ? t.federation.tokenScopePresetFullDesc
+                      : t.federation.tokenScopePresetCloudPeerDesc}
+                  </div>
+                </div>
+                <div className="toggle-row">
+                  <label htmlFor="fed-token-ws-scope" style={{ flex: 1, cursor: "pointer" }}>
+                    <div style={{ fontWeight: 600, fontSize: "var(--text-xs)" }}>
+                      {t.federation.workspaceTokenGrantScopesLabel}
+                    </div>
+                    <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                      {t.federation.workspaceTokenGrantScopesDesc}
+                    </div>
+                  </label>
+                  <UiSwitch
+                    id="fed-token-ws-scope"
+                    checked={newTokenGrantWorkspaceSync}
+                    onCheckedChange={setNewTokenGrantWorkspaceSync}
+                  />
+                </div>
+              </div>
+              <div className="modal-footer">
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={creatingToken}
+                  onClick={() => setTokenModalOpen(false)}
+                >
+                  {t.federation.cancelBtn}
+                </button>
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  disabled={!online || creatingToken}
+                >
+                  <Plus size={12} />
+                  {t.federation.createTokenBtn}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
       )}
 
       {/* Manual / Edit Hub Modal (available from all tabs) */}
