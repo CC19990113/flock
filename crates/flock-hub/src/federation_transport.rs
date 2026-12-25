@@ -17,10 +17,10 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::protocol::Message as TungsteniteMessage;
 use tokio_tungstenite::WebSocketStream;
 
-/// Maximum serialized federation frame size over length-prefixed Iroh bridge streams (16 MiB).
+/// Maximum serialized federation frame size over Iroh or the encrypted WSS relay (16 MiB).
 pub const MAX_FED_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
-/// Maximum serialized pairing envelope size over `b"flock/pair/1"` bridge streams (64 KiB).
+/// Maximum serialized pairing envelope size over Iroh or the encrypted WSS relay (64 KiB).
 pub const MAX_PAIR_FRAME_BYTES: usize = 64 * 1024;
 
 /// Maximum time any single frame write on a federation link may block before the link is torn down.
@@ -110,6 +110,7 @@ where
 /// Unified frame-level transport backing a [`FederationLinkConn`].
 pub enum FederationFrameTransport {
     InboundWs(WebSocket),
+    Relay(crate::federation_relay::Link),
     OutboundWs(WebSocketStream<MaybeTlsStream>),
     IrohBridge {
         stream: TcpStream,
@@ -128,6 +129,7 @@ enum TransportInbound {
 }
 
 enum TransportSender {
+    Relay(crate::federation_relay::Writer),
     InboundWs(futures_util::stream::SplitSink<WebSocket, AxumWsMessage>),
     OutboundWs(futures_util::stream::SplitSink<WebSocketStream<MaybeTlsStream>, TungsteniteMessage>),
     IrohBridge(OwnedWriteHalf),
@@ -144,6 +146,10 @@ impl TransportSender {
                 Self::OutboundWs(tx) => match serde_json::to_string(frame) {
                     Ok(text) => tx.send(TungsteniteMessage::Text(text.into())).await.is_ok(),
                     Err(_) => true,
+                },
+                Self::Relay(writer) => match serde_json::to_vec(frame) {
+                    Ok(data) => writer.send(&data).await.is_ok(),
+                    Err(_) => false,
                 },
                 Self::IrohBridge(writer) => {
                     write_length_prefixed_json(writer, frame, MAX_FED_FRAME_BYTES)
@@ -165,7 +171,7 @@ impl TransportSender {
                     .send(TungsteniteMessage::Pong(payload.into()))
                     .await
                     .is_ok(),
-                Self::IrohBridge(_) => true,
+                Self::IrohBridge(_) | Self::Relay(_) => true,
             }
         };
         tokio::time::timeout(FED_LINK_CLOSE_TIMEOUT, fut)
@@ -182,6 +188,7 @@ impl TransportSender {
                 Self::OutboundWs(tx) => {
                     let _ = tx.send(TungsteniteMessage::Close(None)).await;
                 }
+                Self::Relay(writer) => writer.close().await,
                 Self::IrohBridge(writer) => {
                     let _ = writer.shutdown().await;
                 }
@@ -191,7 +198,7 @@ impl TransportSender {
     }
 }
 
-/// Shared event loop for all federation links (Inbound/Outbound WebSocket & Iroh sidecar bridge).
+/// Shared event loop for direct WebSockets, the encrypted WSS relay and Iroh.
 pub(crate) async fn drive_federation_link(
     state: Arc<HubState>,
     conn: Arc<FederationLinkConn>,
@@ -210,11 +217,24 @@ pub(crate) async fn drive_federation_link(
         callback_url: state.federation.preferred_callback_url(&cfg).await,
         local_peers: build_local_peer_descriptors(&state).await,
     };
-    let _ = conn.tx.try_send(hello);
 
     let mut registered_bridge_id: Option<String> = None;
 
     let (mut sender, mut inbound_rx, reader_handle) = match transport {
+        FederationFrameTransport::Relay(link) => {
+            conn.set_transport_kind("wss-relay").await;
+            let mut reader = link.reader;
+            let (in_tx, in_rx) = mpsc::channel(2);
+            let rh = tokio::spawn(async move {
+                while let Ok(data) = reader.receive(MAX_FED_FRAME_BYTES).await {
+                    let Ok(text) = String::from_utf8(data) else { break };
+                    if in_tx.send(TransportInbound::Text(text)).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            (TransportSender::Relay(link.writer), in_rx, rh.abort_handle())
+        }
         FederationFrameTransport::InboundWs(socket) => {
             conn.set_transport_kind("ws").await;
             let (ws_tx, mut ws_rx) = socket.split();
@@ -327,6 +347,20 @@ pub(crate) async fn drive_federation_link(
         }
     };
 
+    // Supervisor cancellation must also drop the read half, otherwise the
+    // relay registration (or direct socket) can survive a disabled hub.
+    struct AbortReader(tokio::task::AbortHandle);
+    impl Drop for AbortReader {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let _reader = AbortReader(reader_handle);
+    // The link may already be visible to RPC callers while Hello is being
+    // built. Write it first, even if the outbound queue already contains RPCs.
+    if !conn.disconnected.load(Ordering::Acquire) && !sender.send_frame(&hello).await {
+        conn.fail_all_pending();
+    }
     let mut last_inbound = tokio::time::Instant::now();
     conn.last_inbound_ms
         .store(now_unix_ms(), Ordering::Relaxed);
@@ -391,7 +425,6 @@ pub(crate) async fn drive_federation_link(
         }
     }
 
-    reader_handle.abort();
     if let Some(cid) = registered_bridge_id {
         state.federation.iroh.unregister_active_link(&cid).await;
     }

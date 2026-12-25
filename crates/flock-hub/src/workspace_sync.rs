@@ -31,7 +31,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use uuid::Uuid;
 
-/// Paced chunk size when falling back to `rpc_to_hub` for pure `iroh://` peers (512 KiB).
+/// Paced chunk size when falling back to `rpc_to_hub` for Iroh and WSS relay peers (512 KiB).
 pub const IROH_SYNC_CHUNK_BYTES: usize = 512 * 1024;
 
 /// Max allowed compressed HTTP body for a single workspace blob or seed archive.
@@ -267,8 +267,14 @@ fn current_total_projection_bytes(store: &flock_store::FlockStore) -> u64 {
     blobs.saturating_add(sandboxes)
 }
 
-fn has_http_url(hub: &RemoteHubRecord) -> bool {
-    is_http_federation_url(&hub.url) || hub.fallback_urls.iter().any(|u| is_http_federation_url(u))
+/// A hub can retain an unreachable HTTP address after failing over to WSS.
+/// In that case send manifests and chunks over the authenticated relay link.
+pub(crate) async fn use_http_transport(state: &HubState, hub: &RemoteHubRecord) -> bool {
+    let has_http = is_http_federation_url(&hub.url)
+        || hub.fallback_urls.iter().any(|u| is_http_federation_url(u));
+    has_http && !state.federation.get_active_conn_for_hub(hub).await.is_some_and(|conn| {
+        conn.connected_url.as_deref().is_some_and(|url| flock_core::relay_origin(url).is_some())
+    })
 }
 
 fn b64_encode(bytes: &[u8]) -> String {
@@ -871,7 +877,7 @@ pub async fn handle_worker_ack(
     }))
 }
 
-/// RPC chunk handler for pure `iroh://` fallback uploads (authenticates & checks quotas BEFORE buffering).
+/// RPC chunk handler for Iroh and WSS relay uploads (authenticates & checks quotas BEFORE buffering).
 pub async fn handle_worker_seed_blob_chunk_rpc(
     state: &Arc<HubState>,
     caller: FederationCallerContext<'_>,
@@ -1005,7 +1011,7 @@ pub async fn handle_worker_seed_blob_chunk_rpc(
     }
 }
 
-/// RPC chunk handler for pure `iroh://` fallback candidate downloads (caches compressed blob across slices).
+/// RPC chunk handler for Iroh and WSS relay candidate downloads (caches compressed blob across slices).
 pub async fn handle_worker_candidate_blob_chunk_rpc(
     state: &Arc<HubState>,
     caller: FederationCallerContext<'_>,
@@ -1217,7 +1223,7 @@ pub async fn seed_projection_to_remote(
         }
     }
 
-    let use_http = has_http_url(&hub);
+    let use_http = use_http_transport(state, &hub).await;
     let seed_resp_val = if use_http {
         let payload = json!({
             "manifest": scan.manifest,
@@ -1415,7 +1421,7 @@ pub async fn pull_candidate_for_projection(
         .as_deref()
         .ok_or_else(|| FlockError::InvalidRequest("projection missing peer_hub_id".into()))?;
     let hub = resolve_hub(state, hub_id)?;
-    let use_http = has_http_url(&hub);
+    let use_http = use_http_transport(state, &hub).await;
 
     let cand_val = if use_http {
         let (_, v) = state
@@ -1570,7 +1576,7 @@ async fn notify_worker_promote_revision(
         holder_task_id: None,
         release_lock: false,
     };
-    let use_http = has_http_url(&hub);
+    let use_http = use_http_transport(state, &hub).await;
     let _ = if use_http {
         state
             .federation

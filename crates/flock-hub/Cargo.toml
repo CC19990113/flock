@@ -33,6 +33,7 @@ rustls-pki-types = "1"
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+snow = { version = "0.10.3", default-features = false, features = ["std", "ring-accelerated"] }
 socket2 = "0.6"
 thiserror = { workspace = true }
 tokio = { workspace = true }
@@ -46,5 +47,6 @@ webpki-roots = "1"
 zstd = { workspace = true }
 
 [dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 rusqlite = { workspace = true }
 tempfile = { workspace = true }
