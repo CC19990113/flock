@@ -2977,7 +2977,13 @@ async fn cloud_reply_rejects_unowned_or_missing_or_non_opt_in_room_with_403() {
     let missing_body: Value = missing.json().await.unwrap();
     assert_eq!(missing_body["error"], format!("permission denied: {DENIED_MSG}"));
 
-    // 2. Unowned room (even if cloud_opt_in_peers includes "muse", caller has no link & never participated) -> 403
+    // 2. Unowned room opted in ONLY for another cloud peer ("dot", not "muse") -> 403 for "muse".
+    //    Once the local admin explicitly opts "muse" into that room, "muse" CAN reply to an
+    //    existing participant ("fed-target") without needing a prior room link or delivery.
+    node.state
+        .store
+        .upsert_peer(&cloud_pull_peer("dot", Some("dot-node"), None))
+        .unwrap();
     let unowned = node
         .state
         .store
@@ -2985,7 +2991,7 @@ async fn cloud_reply_rejects_unowned_or_missing_or_non_opt_in_room_with_403() {
         .unwrap();
     node.state
         .store
-        .set_room_cloud_opt_in_peers(&unowned.id, &["muse".to_string()])
+        .set_room_cloud_opt_in_peers(&unowned.id, &["dot".to_string()])
         .unwrap();
     node.state
         .store
@@ -3015,6 +3021,28 @@ async fn cloud_reply_rejects_unowned_or_missing_or_non_opt_in_room_with_403() {
     assert_eq!(unowned_resp.status().as_u16(), 403);
     let unowned_body: Value = unowned_resp.json().await.unwrap();
     assert_eq!(unowned_body["error"], format!("permission denied: {DENIED_MSG}"));
+
+    // Explicitly opting "muse" in grants reply access to existing participant "fed-target".
+    node.state
+        .store
+        .set_room_cloud_opt_in_peers(&unowned.id, &["dot".to_string(), "muse".to_string()])
+        .unwrap();
+    let opted_in_resp = node
+        .http
+        .post(format!("{}/api/v1/federation/reply", node.base_url))
+        .bearer_auth(&muse_tok)
+        .json(&json!({
+            "room_id": unowned.id,
+            "reply_to": "msg-unowned-1",
+            "content": "now allowed after explicit opt-in",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(opted_in_resp.status().as_u16(), 200);
+    let opted_in_body: Value = opted_in_resp.json().await.unwrap();
+    assert_eq!(opted_in_body["from_peer"], "muse");
+    assert_eq!(opted_in_body["target_peer"], "fed-target");
 
     // 3. Owned room (via link) WITHOUT opt-in -> 403
     let no_opt_in = node
@@ -4271,4 +4299,353 @@ async fn cloud_reply_sets_fallback_to_new_for_unresumable_app_only_and_dispatche
         .await
         .unwrap();
     assert_eq!(non_part.status().as_u16(), 403);
+}
+
+#[tokio::test]
+async fn multi_cloud_pull_shared_room_read_reply_and_dispatch_roundtrip() {
+    let node = start_node("multi-cloud-shared-room").await;
+    let (_dot_tid, dot_tok) =
+        mint_bound_token_with_scopes(&node, "dot-token", Some("dot"), CLOUD_PEER_MINIMAL_SCOPES)
+            .await;
+    let (_muse_tid, muse_tok) =
+        mint_bound_token_with_scopes(&node, "muse-token", Some("muse"), CLOUD_PEER_MINIMAL_SCOPES)
+            .await;
+    let (_unreg_tid, unreg_tok) =
+        mint_bound_token_with_scopes(&node, "unreg-token", Some("node-unreg"), CLOUD_PEER_MINIMAL_SCOPES)
+            .await;
+
+    let callable_cloud_peer = |id: &str, node_id: &str| {
+        let mut p = cloud_pull_peer(id, Some(node_id), None);
+        p.permissions.can_be_called = true;
+        p
+    };
+    node.state
+        .store
+        .upsert_peer(&callable_cloud_peer("dot", "dot"))
+        .unwrap();
+    node.state
+        .store
+        .upsert_peer(&callable_cloud_peer("muse", "muse"))
+        .unwrap();
+    node.state
+        .store
+        .upsert_peer(&callable_cloud_peer("other-cloud", "other-cloud"))
+        .unwrap();
+
+    // 1. `dot` dispatches to `fed-target` -> creates room with canonical `from_peer == "dot"` and opt-in `["dot"]`.
+    let d1 = node
+        .http
+        .post(format!("{}/api/v1/federation/dispatch", node.base_url))
+        .bearer_auth(&dot_tok)
+        .json(&json!({
+            "origin_node_id": "dot",
+            "origin_room_id": "dot-greeting-1",
+            "origin_room_title": "Dot greeting",
+            "origin_peer_id": "dot",
+            "target_peer_id": "fed-target",
+            "session_strategy": "auto",
+            "content": "hello from dot"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(d1.status().as_u16(), 200);
+    let d1_body: Value = d1.json().await.unwrap();
+    let shared_room_id = d1_body["remote_room_id"].as_str().unwrap().to_string();
+    let dot_msg_id = d1_body["message_id"].as_str().unwrap().to_string();
+    let shared_room = node
+        .state
+        .store
+        .get_room(&shared_room_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(shared_room.cloud_opt_in_peers, vec!["dot".to_string()]);
+    let initial_msgs = node
+        .state
+        .store
+        .list_room_messages(&shared_room_id, 10)
+        .unwrap();
+    assert_eq!(initial_msgs[0].from_peer, "dot");
+
+    // 2. Before `muse` opt-in: `muse` gets 403 on read, reply, and targeted dispatch.
+    let read_denied = node
+        .http
+        .get(format!(
+            "{}/api/v1/federation/rooms/{}/messages",
+            node.base_url, shared_room_id
+        ))
+        .bearer_auth(&muse_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(read_denied.status().as_u16(), 403);
+
+    let reply_denied = node
+        .http
+        .post(format!("{}/api/v1/federation/reply", node.base_url))
+        .bearer_auth(&muse_tok)
+        .json(&json!({
+            "room_id": shared_room_id,
+            "reply_to": dot_msg_id,
+            "content": "should be denied"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply_denied.status().as_u16(), 403);
+
+    let dispatch_denied = node
+        .http
+        .post(format!("{}/api/v1/federation/dispatch", node.base_url))
+        .bearer_auth(&muse_tok)
+        .json(&json!({
+            "origin_node_id": "muse",
+            "origin_room_id": "muse-join-denied",
+            "target_room_id": shared_room_id,
+            "origin_peer_id": "muse",
+            "target_peer_id": "dot",
+            "session_strategy": "auto",
+            "content": "should be denied"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dispatch_denied.status().as_u16(), 403);
+
+    // 3. Local admin explicitly opts `muse` into the shared room alongside `dot`.
+    node.state
+        .store
+        .set_room_cloud_opt_in_peers(&shared_room_id, &["dot".to_string(), "muse".to_string()])
+        .unwrap();
+
+    // 4. `muse` can now read messages in `shared_room_id` and sees `dot`'s message.
+    let read_ok = node
+        .http
+        .get(format!(
+            "{}/api/v1/federation/rooms/{}/messages",
+            node.base_url, shared_room_id
+        ))
+        .bearer_auth(&muse_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(read_ok.status().as_u16(), 200);
+    let read_body: Value = read_ok.json().await.unwrap();
+    let msgs = read_body["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0]["id"], dot_msg_id);
+    assert_eq!(msgs[0]["from_peer"], "dot");
+
+    // 5. `muse` replies to `dot` (both explicit `target_peer: "dot"` and implicit via `reply_to`).
+    let reply_explicit = node
+        .http
+        .post(format!("{}/api/v1/federation/reply", node.base_url))
+        .bearer_auth(&muse_tok)
+        .json(&json!({
+            "room_id": shared_room_id,
+            "target_peer": "dot",
+            "reply_to": dot_msg_id,
+            "content": "hi dot explicit"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply_explicit.status().as_u16(), 200);
+    let rep_exp_body: Value = reply_explicit.json().await.unwrap();
+    assert_eq!(rep_exp_body["from_peer"], "muse");
+    assert_eq!(rep_exp_body["target_peer"], "dot");
+    assert_eq!(rep_exp_body["deliveries"][0]["status"], "queued");
+
+    let reply_implicit = node
+        .http
+        .post(format!("{}/api/v1/federation/reply", node.base_url))
+        .bearer_auth(&muse_tok)
+        .json(&json!({
+            "room_id": shared_room_id,
+            "reply_to": dot_msg_id,
+            "content": "hi dot implicit"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply_implicit.status().as_u16(), 200);
+    let rep_imp_body: Value = reply_implicit.json().await.unwrap();
+    assert_eq!(rep_imp_body["from_peer"], "muse");
+    assert_eq!(rep_imp_body["target_peer"], "dot");
+
+    let dot_inbox = node
+        .http
+        .get(format!(
+            "{}/api/v1/federation/inbox?target_peer=dot&limit=10&wait_ms=0",
+            node.base_url
+        ))
+        .bearer_auth(&dot_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dot_inbox.status().as_u16(), 200);
+    let dot_items = dot_inbox.json::<Value>().await.unwrap()["items"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(dot_items.len(), 2);
+    assert_eq!(dot_items[0]["from_peer"], "muse");
+    assert_eq!(dot_items[0]["content"], "hi dot explicit");
+    assert_eq!(dot_items[1]["from_peer"], "muse");
+    assert_eq!(dot_items[1]["content"], "hi dot implicit");
+    let ack_ids: Vec<String> = dot_items
+        .iter()
+        .map(|i| i["delivery_id"].as_str().unwrap().to_string())
+        .collect();
+    let ack_resp = node
+        .http
+        .post(format!("{}/api/v1/federation/inbox/ack", node.base_url))
+        .bearer_auth(&dot_tok)
+        .json(&json!({ "target_peer": "dot", "delivery_ids": ack_ids }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ack_resp.status().as_u16(), 200);
+
+    // 6. Replying to un-opted `other-cloud` or `dot` with `can_be_called=false` -> 403.
+    let unopted_target = node
+        .http
+        .post(format!("{}/api/v1/federation/reply", node.base_url))
+        .bearer_auth(&muse_tok)
+        .json(&json!({
+            "room_id": shared_room_id,
+            "target_peer": "other-cloud",
+            "content": "should fail"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unopted_target.status().as_u16(), 403);
+
+    let mut dot_no_call = cloud_pull_peer("dot", Some("dot"), None);
+    dot_no_call.permissions.can_be_called = false;
+    node.state.store.upsert_peer(&dot_no_call).unwrap();
+    let no_call_reply = node
+        .http
+        .post(format!("{}/api/v1/federation/reply", node.base_url))
+        .bearer_auth(&muse_tok)
+        .json(&json!({
+            "room_id": shared_room_id,
+            "target_peer": "dot",
+            "content": "dot not callable"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_call_reply.status().as_u16(), 403);
+    node.state
+        .store
+        .upsert_peer(&callable_cloud_peer("dot", "dot"))
+        .unwrap();
+
+    // 7. `muse` dispatches with `target_room_id` to `dot` -> 200, stays `queued` (NOT `waiting_idle`), claimed by `dot`.
+    let d_shared = node
+        .http
+        .post(format!("{}/api/v1/federation/dispatch", node.base_url))
+        .bearer_auth(&muse_tok)
+        .json(&json!({
+            "origin_node_id": "muse",
+            "origin_room_id": "muse-in-shared",
+            "target_room_id": shared_room_id,
+            "origin_peer_id": "muse",
+            "target_peer_id": "dot",
+            "session_strategy": "auto",
+            "content": "dispatch to dot in shared room"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(d_shared.status().as_u16(), 200);
+    let d_shared_body: Value = d_shared.json().await.unwrap();
+    assert_eq!(d_shared_body["remote_room_id"], shared_room_id);
+    assert_eq!(d_shared_body["remote_status"], "queued");
+
+    let dot_inbox_2 = node
+        .http
+        .get(format!(
+            "{}/api/v1/federation/inbox?target_peer=dot&limit=10&wait_ms=0",
+            node.base_url
+        ))
+        .bearer_auth(&dot_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dot_inbox_2.status().as_u16(), 200);
+    let items_2 = dot_inbox_2.json::<Value>().await.unwrap()["items"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(items_2.len(), 1);
+    assert_eq!(items_2[0]["content"], "dispatch to dot in shared room");
+    assert_eq!(items_2[0]["room_id"], shared_room_id);
+
+    // 8. `muse` dispatches WITHOUT `target_room_id` to `dot` -> brand-new room auto-opts-in BOTH `muse` and `dot`, stays `queued`.
+    let d_new = node
+        .http
+        .post(format!("{}/api/v1/federation/dispatch", node.base_url))
+        .bearer_auth(&muse_tok)
+        .json(&json!({
+            "origin_node_id": "muse",
+            "origin_room_id": "muse-to-dot-direct",
+            "origin_room_title": "Muse to Dot",
+            "origin_peer_id": "muse",
+            "target_peer_id": "dot",
+            "session_strategy": "auto",
+            "content": "hello dot new room"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(d_new.status().as_u16(), 200);
+    let d_new_body: Value = d_new.json().await.unwrap();
+    let new_room_id = d_new_body["remote_room_id"].as_str().unwrap().to_string();
+    assert_ne!(new_room_id, shared_room_id);
+    assert_eq!(d_new_body["remote_status"], "queued");
+    let new_room = node.state.store.get_room(&new_room_id).unwrap().unwrap();
+    assert!(new_room.cloud_opt_in_peers.contains(&"muse".to_string()));
+    assert!(new_room.cloud_opt_in_peers.contains(&"dot".to_string()));
+
+    let dot_inbox_3 = node
+        .http
+        .get(format!(
+            "{}/api/v1/federation/inbox?target_peer=dot&limit=10&wait_ms=0",
+            node.base_url
+        ))
+        .bearer_auth(&dot_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dot_inbox_3.status().as_u16(), 200);
+    let items_3 = dot_inbox_3.json::<Value>().await.unwrap()["items"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(items_3.len(), 1);
+    assert_eq!(items_3[0]["room_id"], new_room_id);
+    assert_eq!(items_3[0]["content"], "hello dot new room");
+
+    // 9. Non-CloudPull remote caller dispatching WITHOUT `target_room_id` to `dot` -> 403 and NO orphan room.
+    let room_count_before = node.state.store.list_rooms().unwrap().len();
+    let d_unreg = node
+        .http
+        .post(format!("{}/api/v1/federation/dispatch", node.base_url))
+        .bearer_auth(&unreg_tok)
+        .json(&json!({
+            "origin_node_id": "node-unreg",
+            "origin_room_id": "unreg-to-dot",
+            "origin_peer_id": "bot",
+            "target_peer_id": "dot",
+            "session_strategy": "auto",
+            "content": "should be rejected"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(d_unreg.status().as_u16(), 403);
+    assert_eq!(node.state.store.list_rooms().unwrap().len(), room_count_before);
 }

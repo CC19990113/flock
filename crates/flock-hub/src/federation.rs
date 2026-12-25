@@ -5233,22 +5233,18 @@ pub async fn handle_federation_rpc(
     }
 }
 
-fn resolve_registered_cloud_pull_peer(
+fn resolve_matching_cloud_pull_peers(
     state: &HubState,
-    origin_node_id: &str,
-    origin_peer_id: &str,
-    caller_token_id: Option<&str>,
-) -> Option<PeerProfile> {
-    let origin_nid = origin_node_id.trim();
-    if origin_nid.is_empty() {
-        return None;
-    }
-    let origin_pid = origin_peer_id.trim();
-    let caller_tid = caller_token_id.map(str::trim).filter(|s| !s.is_empty());
-    let matches: Vec<PeerProfile> = state
+    caller: FederationCallerContext<'_>,
+) -> Result<Vec<PeerProfile>> {
+    let caller_nid = caller
+        .verified_node_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let caller_tid = caller.token_id.map(str::trim).filter(|s| !s.is_empty());
+    let matches = state
         .store
-        .list_peers()
-        .ok()?
+        .list_peers()?
         .into_iter()
         .filter(|peer| match &peer.endpoint {
             PeerEndpoint::CloudPull { node_id, token_id } => {
@@ -5260,12 +5256,27 @@ fn resolve_registered_cloud_pull_peer(
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
-                peer_nid == Some(origin_nid)
-                    && peer_tid.is_none_or(|tid| caller_tid == Some(tid))
+                if let Some(nid) = peer_nid {
+                    caller_nid == Some(nid) && peer_tid.is_none_or(|tid| caller_tid == Some(tid))
+                } else if let Some(tid) = peer_tid {
+                    caller_tid == Some(tid)
+                } else {
+                    false
+                }
             }
             _ => false,
         })
         .collect();
+    Ok(matches)
+}
+
+fn resolve_registered_cloud_pull_peer_for_caller(
+    state: &HubState,
+    caller: FederationCallerContext<'_>,
+    origin_peer_id: &str,
+) -> Option<PeerProfile> {
+    let matches = resolve_matching_cloud_pull_peers(state, caller).ok()?;
+    let origin_pid = origin_peer_id.trim();
     if !origin_pid.is_empty()
         && let Some(exact) = matches.iter().find(|p| p.id == origin_pid)
     {
@@ -5275,6 +5286,34 @@ fn resolve_registered_cloud_pull_peer(
         return matches.into_iter().next();
     }
     None
+}
+
+fn caller_opted_in_cloud_peer_for_room(
+    state: &HubState,
+    room_id: &str,
+    caller: FederationCallerContext<'_>,
+    claimed_peer_id: Option<&str>,
+) -> Result<bool> {
+    let Some(room) = state.store.get_room(room_id)? else {
+        return Ok(false);
+    };
+    let matches = resolve_matching_cloud_pull_peers(state, caller)?;
+    let claimed = claimed_peer_id.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(raw) = claimed {
+        if matches.iter().any(|p| p.id == raw) {
+            return Ok(room.cloud_opt_in_peers.iter().any(|id| id == raw));
+        }
+        if matches.len() == 1 {
+            return Ok(room
+                .cloud_opt_in_peers
+                .iter()
+                .any(|id| id == &matches[0].id));
+        }
+        return Ok(false);
+    }
+    Ok(matches
+        .iter()
+        .any(|p| room.cloud_opt_in_peers.iter().any(|id| id == &p.id)))
 }
 
 async fn resolve_sender_display_for_remote_origin(
@@ -5287,9 +5326,13 @@ async fn resolve_sender_display_for_remote_origin(
     if let Ok(Some(hub)) = state.store.get_remote_hub_by_node_id(origin_node_id) {
         return format!("{}:{}", hub.peer_prefix, origin_peer_id);
     }
-    if let Some(verified_nid) = verified_node_id.map(str::trim).filter(|s| !s.is_empty())
-        && let Some(cloud_peer) =
-            resolve_registered_cloud_pull_peer(state, verified_nid, origin_peer_id, caller_token_id)
+    let caller_ctx = FederationCallerContext {
+        token_id: caller_token_id,
+        verified_node_id,
+        scopes: None,
+    };
+    if let Some(cloud_peer) =
+        resolve_registered_cloud_pull_peer_for_caller(state, caller_ctx, origin_peer_id)
     {
         return cloud_peer.id;
     }
@@ -5344,22 +5387,40 @@ async fn handle_inbound_dispatch(
         .map(|h| h.id.clone())
         .unwrap_or_else(|| origin_node_id.clone());
 
-    // Reuse an existing mapped room only when this caller owns it. An explicit
-    // `target_room_id` must be owned too; the error is identical whether or not the
-    // room exists so room ids cannot be enumerated.
+    let caller_cloud_peer = if remote_hub.is_none() {
+        resolve_registered_cloud_pull_peer_for_caller(state, caller, &req.origin_peer_id)
+    } else {
+        None
+    };
+
+    // Reuse an existing mapped room only when this caller owns it or is an opted-in
+    // CloudPull peer for it. An explicit `target_room_id` returns the same error whether
+    // or not the room exists so room ids cannot be enumerated.
     let explicit_target = req
         .target_room_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let existing_room_id = if let Some(tid) = explicit_target {
-        if !caller_owns_room(state, tid, caller)? {
+        let accessible = caller_owns_room(state, tid, caller)?
+            || caller_opted_in_cloud_peer_for_room(state, tid, caller, Some(&req.origin_peer_id))?;
+        if !accessible {
             return Err(FlockError::PermissionDenied(ROOM_NOT_ACCESSIBLE_MSG.into()));
         }
         Some(tid.to_string())
     } else {
         find_caller_room_by_remote(state, &hub_key, &origin_node_id, &req.origin_room_id, caller)
     };
+
+    if existing_room_id.is_none()
+        && matches!(target_peer.endpoint, PeerEndpoint::CloudPull { .. })
+        && caller_cloud_peer.is_none()
+    {
+        return Err(FlockError::PermissionDenied(format!(
+            "room '<new>' has not opted in for cloud peer '{}'",
+            target_peer.id
+        )));
+    }
 
     let title_hint = req
         .origin_room_title
@@ -5373,24 +5434,21 @@ async fn handle_inbound_dispatch(
         .store
         .ensure_room(existing_room_id.as_deref(), Some(&title_hint))?;
     if existing_room_id.is_none() {
-        // Security invariant: only auto-opt-in a registered CloudPull peer on a brand-new room
-        // created by its own authenticated inbound dispatch — never on pre-existing rooms.
-        if remote_hub.is_none()
-            && let Some(verified_nid) = caller
-                .verified_node_id
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            && let Some(cloud_peer) = resolve_registered_cloud_pull_peer(
-                state,
-                verified_nid,
-                &req.origin_peer_id,
-                caller.token_id,
-            )
-            && let Some(updated_room) = state
+        // Security invariant: only auto-opt-in registered CloudPull peer(s) on a brand-new room
+        // created by an authenticated inbound dispatch — never on pre-existing rooms.
+        if let Some(ref cloud_peer) = caller_cloud_peer {
+            let mut opt_in_peers = vec![cloud_peer.id.clone()];
+            if matches!(target_peer.endpoint, PeerEndpoint::CloudPull { .. })
+                && target_peer.id != cloud_peer.id
+            {
+                opt_in_peers.push(target_peer.id.clone());
+            }
+            if let Some(updated_room) = state
                 .store
-                .set_room_cloud_opt_in_peers(&room.id, &[cloud_peer.id])?
-        {
-            room = updated_room;
+                .set_room_cloud_opt_in_peers(&room.id, &opt_in_peers)?
+            {
+                room = updated_room;
+            }
         }
         state.broadcast_ui(WsUiEvent::RoomUpdated(room.clone()));
     }
@@ -5448,7 +5506,9 @@ async fn handle_inbound_dispatch(
                 &req.origin_room_id,
             );
         }
-        if !first.status.is_terminal() {
+        if !first.status.is_terminal()
+            && !matches!(target_peer.endpoint, PeerEndpoint::CloudPull { .. })
+        {
             let sk = first
                 .target_session
                 .clone()
@@ -8466,6 +8526,9 @@ pub async fn federation_dispatch_route(
     fed_id: Option<Extension<crate::auth::FederationCallerIdentity>>,
     Json(req): Json<FederationDispatchRequest>,
 ) -> ApiResult<Value> {
+    if let Some(Extension(ref identity)) = fed_id {
+        touch_matching_cloud_peer_for_identity(&state, identity).await;
+    }
     let caller_ctx = federation_caller_ctx(fed_id.as_ref().map(|e| &e.0));
     let val = handle_federation_rpc(
         &state,
@@ -8572,7 +8635,9 @@ pub async fn federation_room_messages_route(
         verified_node_id: identity.remote_node_id.as_deref(),
         scopes: Some(identity.scopes.as_slice()),
     };
-    if !caller_owns_room(&state, &room_id, caller)? {
+    let accessible = caller_owns_room(&state, &room_id, caller)?
+        || caller_opted_in_cloud_peer_for_room(&state, &room_id, caller, None)?;
+    if !accessible {
         return Err(denied().into());
     }
     let room = state.store.get_room(&room_id)?.ok_or_else(denied)?;
@@ -8742,21 +8807,6 @@ pub async fn federation_cloud_reply_route(
         return Err(FlockError::PermissionDenied(ROOM_NOT_ACCESSIBLE_MSG.into()).into());
     }
 
-    let caller_ctx = FederationCallerContext {
-        token_id: Some(identity.token_id.as_str()),
-        verified_node_id: identity.remote_node_id.as_deref(),
-        scopes: Some(identity.scopes.as_slice()),
-    };
-    let owns_or_participates = caller_owns_room(&state, &room.id, caller_ctx)?
-        || state
-            .store
-            .list_room_participant_peers(&room.id)?
-            .iter()
-            .any(|p| p == &sender_peer.id);
-    if !owns_or_participates {
-        return Err(FlockError::PermissionDenied(ROOM_NOT_ACCESSIBLE_MSG.into()).into());
-    }
-
     if room.archived {
         return Err(FlockError::InvalidRequest(format!(
             "room '{}' is archived; unarchive it before sending messages",
@@ -8788,23 +8838,38 @@ pub async fn federation_cloud_reply_route(
         None
     };
 
-    let cloud_pull_peer_ids: HashSet<String> = state
+    let cloud_pull_peers: HashMap<String, PeerProfile> = state
         .store
         .list_peers()?
         .into_iter()
         .filter(|p| matches!(p.endpoint, PeerEndpoint::CloudPull { .. }))
-        .map(|p| p.id)
+        .map(|p| (p.id.clone(), p))
         .collect();
-    let original_participants: Vec<String> = state
+    let original_local_participants: Vec<String> = state
         .store
         .list_room_participant_peers(&room.id)?
         .into_iter()
         .filter(|pid| {
             pid != &sender_peer.id
                 && pid != crate::goal::GOAL_SYSTEM_PEER
-                && !cloud_pull_peer_ids.contains(pid)
+                && !cloud_pull_peers.contains_key(pid)
         })
         .collect();
+    let co_opted_cloud_peers: Vec<String> = room
+        .cloud_opt_in_peers
+        .iter()
+        .filter(|pid| {
+            pid.as_str() != sender_peer.id.as_str()
+                && cloud_pull_peers
+                    .get(pid.as_str())
+                    .is_some_and(|p| p.permissions.can_be_called)
+        })
+        .cloned()
+        .collect();
+    let is_allowed_target = |pid: &str| {
+        original_local_participants.iter().any(|p| p == pid)
+            || co_opted_cloud_peers.iter().any(|p| p == pid)
+    };
 
     let resolved_target = if let Some(tp) = req
         .target_peer
@@ -8825,7 +8890,7 @@ pub async fn federation_cloud_reply_route(
                     )
                 })?
         };
-        if !original_participants.iter().any(|p| p == &normalized) {
+        if !is_allowed_target(&normalized) {
             return Err(FlockError::PermissionDenied(
                 "target peer is not an original participant in this room".to_string(),
             )
@@ -8836,9 +8901,10 @@ pub async fn federation_cloud_reply_route(
         reply_to_msg
             .as_ref()
             .map(|m| &m.from_peer)
-            .filter(|fp| original_participants.iter().any(|p| p == *fp))
+            .filter(|fp| is_allowed_target(fp))
             .cloned()
-            .or_else(|| original_participants.first().cloned())
+            .or_else(|| original_local_participants.first().cloned())
+            .or_else(|| co_opted_cloud_peers.first().cloned())
             .ok_or_else(|| {
                 FlockError::InvalidRequest(
                     "no original participant found in room to reply to".to_string(),
@@ -8846,7 +8912,9 @@ pub async fn federation_cloud_reply_route(
             })?
     };
 
-    let session_strategy = if resolved_target == "human" {
+    let session_strategy = if resolved_target == "human"
+        || cloud_pull_peers.contains_key(&resolved_target)
+    {
         SessionStrategy::Auto
     } else if let Some(sid) = state.store.find_latest_peer_session_in_room(
         &room.id,
