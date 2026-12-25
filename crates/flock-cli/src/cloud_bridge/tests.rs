@@ -621,3 +621,77 @@ fn grok_expiry_requires_evidence_about_the_previous_response() {
         &json!({"error":{"message":"previous_response_id cannot be combined with conversation"}})
     ));
 }
+
+#[tokio::test]
+async fn pending_ack_recovers_from_cancelled_or_missing_delivery_but_keeps_peer_errors() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (state, mut bridge) = fixture(dir.path()).await;
+
+    // 1. Unknown/purged delivery (HTTP 404 "unknown delivery '<id>'") clears pending_ack.
+    bridge.state.pending_ack = Some("del-missing-1".into());
+    bridge.save()?;
+    bridge.acknowledge().await?;
+    assert!(bridge.state.pending_ack.is_none());
+
+    // 2. Cancelled delivery (HTTP 400 "delivery '<id>' is in terminal status 'cancelled'") clears pending_ack.
+    send(&state, "room-cancel", "hello").await;
+    let item = bridge.receive(true).await?.unwrap();
+    let del_id = item.delivery_id.clone();
+    state.store.update_delivery(
+        &del_id,
+        DeliveryStatus::Cancelled,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )?;
+    bridge.state.pending_ack = Some(del_id);
+    bridge.save()?;
+    bridge.acknowledge().await?;
+    assert!(bridge.state.pending_ack.is_none());
+
+    // Subsequent deliveries are no longer blocked.
+    send(&state, "room-next", "after recovery").await;
+    let next = bridge.receive(true).await?.unwrap();
+    assert_eq!(next.room_id, "room-next");
+
+    // 3. Unknown target peer (HTTP 404 "unknown target peer '...'") must NOT clear pending_ack.
+    bridge.peer = "nonexistent-peer".into();
+    bridge.state.pending_ack = Some("del-keep-1".into());
+    assert!(bridge.acknowledge().await.is_err());
+    assert_eq!(bridge.state.pending_ack.as_deref(), Some("del-keep-1"));
+
+    // 4. Unit checks for permanent_ack_error matching boundaries.
+    assert!(permanent_ack_error(
+        404,
+        &json!({"error": "not found: unknown delivery 'del-1'"}),
+        "del-1"
+    ));
+    assert!(!permanent_ack_error(
+        404,
+        &json!({"error": "not found: unknown delivery 'del-2'"}),
+        "del-1"
+    ));
+    assert!(!permanent_ack_error(
+        404,
+        &json!({"error": "not found: unknown target peer 'gptbots'"}),
+        "del-1"
+    ));
+    assert!(permanent_ack_error(
+        400,
+        &json!({"error": "invalid request: delivery 'del-1' is in terminal status 'failed'"}),
+        "del-1"
+    ));
+    assert!(!permanent_ack_error(
+        403,
+        &json!({"error": "delivery 'del-1' does not belong to target_peer 'gptbots'"}),
+        "del-1"
+    ));
+    assert!(!permanent_ack_error(
+        500,
+        &json!({"error": "unknown delivery 'del-1'"}),
+        "del-1"
+    ));
+    Ok(())
+}

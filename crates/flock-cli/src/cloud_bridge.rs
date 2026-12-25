@@ -215,6 +215,20 @@ fn stale_grok_response(status: u16, body: &Value) -> bool {
             .any(|reason| message.contains(reason)))
 }
 
+// Clear pending_ack only when the Hub explicitly confirms this exact delivery ID
+// no longer exists or is already in a terminal status (cancelled/failed).
+// Never clear on auth errors, unknown target_peer, or transient server errors.
+fn permanent_ack_error(status: u16, body: &Value, delivery_id: &str) -> bool {
+    let Some(msg) = body.get("error").and_then(Value::as_str) else {
+        return false;
+    };
+    match status {
+        404 => msg.contains(&format!("unknown delivery '{delivery_id}'")),
+        400 => msg.contains(&format!("delivery '{delivery_id}' is in terminal status")),
+        _ => false,
+    }
+}
+
 // Never include remote error bodies, prompts or authorization headers in diagnostics.
 async fn request<T: DeserializeOwned>(req: RequestBuilder, operation: &str) -> Result<T> {
     let resp = req
@@ -414,19 +428,36 @@ impl Bridge {
     }
 
     async fn acknowledge(&mut self) -> Result<()> {
-        let Some(id) = &self.state.pending_ack else {
+        let Some(id) = self.state.pending_ack.clone() else {
             return Ok(());
         };
-        let result: CloudInboxAckResponse = request(
-            self.client
-                .post(format!("{}/inbox/ack", self.hub))
-                .bearer_auth(&self.token)
-                .json(&json!({"target_peer": self.peer, "delivery_id": id})),
-            "Flock ACK",
-        )
-        .await?;
+        let resp = self
+            .client
+            .post(format!("{}/inbox/ack", self.hub))
+            .bearer_auth(&self.token)
+            .json(&json!({"target_peer": self.peer, "delivery_id": id}))
+            .send()
+            .await
+            .context("Flock ACK request failed")?;
+        let status = resp.status();
+        if !status.is_success() {
+            if matches!(status.as_u16(), 400 | 404)
+                && let Ok(body) = resp.json::<Value>().await
+                && permanent_ack_error(status.as_u16(), &body, &id)
+            {
+                eprintln!(
+                    "Clearing obsolete pending ACK for delivery {id} (HTTP {})",
+                    status.as_u16()
+                );
+                self.state.pending_ack = None;
+                return self.save();
+            }
+            anyhow::bail!("Flock ACK returned HTTP {status}");
+        }
+        let result: CloudInboxAckResponse =
+            resp.json().await.context("invalid Flock ACK response")?;
         ensure!(
-            result.acked_ids.contains(id) || result.already_delivered_ids.contains(id),
+            result.acked_ids.contains(&id) || result.already_delivered_ids.contains(&id),
             "Flock did not acknowledge the delivery"
         );
         self.state.pending_ack = None;
