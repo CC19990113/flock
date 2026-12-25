@@ -957,9 +957,12 @@ export interface Messages {
     lanUrlsLabel: string;
     nodeIdLabel: string;
     tokensTitle: string;
+    tokenModalTitle: string;
+    tokenLabelLabel: string;
     tokenLabelPlaceholder: string;
     tokenRemoteNodeLabel: string;
     tokenRemoteNodePlaceholder: string;
+    tokenQuickFillNodeHint: string;
     tokenScopePresetLabel: string;
     tokenScopePresetFull: string;
     tokenScopePresetFullDesc: string;
@@ -2311,9 +2314,12 @@ const EN_MESSAGES: Messages = {
     lanUrlsLabel: "LAN URLs",
     nodeIdLabel: "Node ID",
     tokensTitle: "Inbound Share Tokens (Manual Remote Add)",
+    tokenModalTitle: "Generate Inbound Token",
+    tokenLabelLabel: "Token Label",
     tokenLabelPlaceholder: "Token label (e.g. Windows Work PC)",
     tokenRemoteNodeLabel: "Remote Node ID (optional)",
     tokenRemoteNodePlaceholder: "Pin token to a remote node_id",
+    tokenQuickFillNodeHint: "Quick-fill paired node:",
     tokenScopePresetLabel: "Scope Preset",
     tokenScopePresetFull: "Full Federation",
     tokenScopePresetFullDesc: "Grants all federation endpoints (default)",
@@ -3784,9 +3790,12 @@ const ZH_MESSAGES: Messages = {
     lanUrlsLabel: "局域网地址",
     nodeIdLabel: "Node ID",
     tokensTitle: "入站连接凭证（用于手动添加远端连接）",
+    tokenModalTitle: "生成入站连接凭证",
+    tokenLabelLabel: "凭证备注名",
     tokenLabelPlaceholder: "凭证备注名（如 Windows 台式机）",
     tokenRemoteNodeLabel: "远端 Node ID（可选）",
     tokenRemoteNodePlaceholder: "将凭证绑定到指定远端 node_id",
+    tokenQuickFillNodeHint: "快捷填入已配对节点：",
     tokenScopePresetLabel: "权限范围预设",
     tokenScopePresetFull: "完整联邦权限",
     tokenScopePresetFullDesc: "授予全部联邦端点访问权限（默认）",
