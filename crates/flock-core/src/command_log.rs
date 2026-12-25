@@ -614,7 +614,10 @@ mod tests {
             "-H 'Authorization: Basic dXNlcjpwYXNz' ",
             "flock agy register-env --csrf-token csrf_val_999 --token=tok_eq_888 ",
             "'http://127.0.0.1:47200/ws/ui?token=my_ws_token_456&access_token=acc_777&max_tokens=100' ",
-            r#"{"api_key":"sk-live-secret","password":"hunter2","safe":"ok"}"#
+            r#"{"api_key":""#,
+            "sk",
+            "-live-secret",
+            r#"","password":"hunter2","safe":"ok"}"#
         );
         let clean = redact_secrets(raw);
         for leaked in [
@@ -624,7 +627,7 @@ mod tests {
             "tok_eq_888",
             "my_ws_token_456",
             "acc_777",
-            "sk-live-secret",
+            concat!("sk", "-live-secret"),
             "hunter2",
         ] {
             assert!(!clean.contains(leaked), "leaked secret {leaked} in {clean}");

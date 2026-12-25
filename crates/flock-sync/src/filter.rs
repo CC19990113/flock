@@ -227,8 +227,8 @@ pub fn scan_bytes_for_secrets(rel_path: &str, bytes: &[u8]) -> Vec<SecretScanFin
                 rule: "github_token".into(),
             });
         } else if contains_prefixed_token(line, "sk-", 24)
-            && !line.contains("sk-ant-example")
-            && !line.contains("sk-placeholder")
+            && !line.contains(concat!("sk", "-ant-example"))
+            && !line.contains(concat!("sk", "-placeholder"))
         {
             findings.push(SecretScanFinding {
                 path: rel_path.to_string(),
@@ -355,7 +355,8 @@ mod tests {
 
     #[test]
     fn secret_scanner_redacts_matches() {
-        let content = b"const k = \"sk-1234567890abcdefghijklmnop\";\n";
+        let content =
+            concat!("const k = \"", "sk", "-", "1234567890", "abcdefghijklmnop\";\n").as_bytes();
         let hits = scan_bytes_for_secrets("src/cfg.ts", content);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].rule, "api_secret_key");

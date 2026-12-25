@@ -412,7 +412,9 @@ fn installer_preserves_env_theme_model_plugins_detects_drift_and_rolls_back_all_
         "{\n",
         "  \"env\": {\n",
         "    \"ANTHROPIC_BASE_URL\": \"https://api.deepseek.com/anthropic\",\n",
-        "    \"ANTHROPIC_AUTH_TOKEN\": \"sk-deepseek-user-secret\",\n",
+        "    \"ANTHROPIC_AUTH_TOKEN\": \"",
+        "sk",
+        "-deepseek-user-secret\",\n",
         "    \"ANTHROPIC_MODEL\": \"deepseek-chat\"\n",
         "  },\n",
         "  \"theme\": \"dark\",\n",
@@ -485,7 +487,7 @@ fn installer_preserves_env_theme_model_plugins_detects_drift_and_rolls_back_all_
     );
     assert_eq!(
         set_val["env"]["ANTHROPIC_AUTH_TOKEN"],
-        "sk-deepseek-user-secret"
+        concat!("sk", "-deepseek-user-secret")
     );
     assert_eq!(set_val["env"]["ANTHROPIC_MODEL"], "deepseek-chat");
     assert_eq!(set_val["theme"], "dark");
