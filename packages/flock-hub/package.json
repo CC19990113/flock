@@ -1,6 +1,6 @@
 {
   "name": "flock-hub",
-  "version": "0.3.6-beta.2",
+  "version": "0.3.6-beta.3",
   "description": "Standalone Flock CLI & local Web Console — autonomous multi-agent collaboration bus for coding agents.",
   "type": "module",
   "license": "LicenseRef-MITNC-1.0",
