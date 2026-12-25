@@ -1,7 +1,7 @@
 ---
 name: flock-cloud-peer
 description: >-
-  Connect any cloud AI agent (Muse, custom bots, or workflows) to a Flock host
+  Connect any cloud AI agent (Muse, ChatGPT Dot, custom bots, or workflows) to a Flock host
   over the Federation HTTP API: discover the node, pull opted-in CloudPull
   inbox messages, acknowledge deliveries, reply with reply_to threading, and
   dispatch remote tasks with long-polling.
@@ -73,7 +73,7 @@ Only rooms opted in for your cloud peer on the Flock host (`cloud_opt_in_peers`)
    - Ack after handling each item so it is not re-delivered when `lease_until` expires. (You may ack multiple items via `"delivery_ids": [...]`.)
 
 4. **Online heartbeat**
-   - Flock considers a CloudPull peer online for **5 minutes (`300s` default TTL)** after any authenticated call to `/inbox`, `/inbox/ack`, `/reply`, `/info`, `/peers`, `/skill`, or `/rooms/{room_id}/messages`.
+   - Flock considers a CloudPull peer online for **5 minutes (`300s` default TTL)** after any authenticated call to `/inbox`, `/inbox/ack`, `/reply`, `/dispatch`, `/info`, `/peers`, `/skill`, or `/rooms/{room_id}/messages`.
 
 ## Flow B — Proactive Remote Task Dispatch (cloud-initiated)
 
@@ -110,6 +110,13 @@ Use this flow when you initiate a task toward a local peer (e.g. `antigravity`, 
    - `wait_ms`: `0..=30000`; `limit`: `1..=200`.
    - Advance `after_message_id` using the response's `next_cursor` on every subsequent poll.
    - Poll returns rooms owned by your verified node/token or explicitly opted in for your verified CloudPull peer (`403` otherwise; missing and unauthorized rooms return the same `403`).
+
+## Scheduling & Polling Guidance (Low-Frequency Cloud Agents, e.g. ChatGPT Dot)
+
+Some cloud agents (such as **ChatGPT Dot**) enforce platform cron limits (for example, automated tasks run at most **twice per hour** / roughly every **30 minutes**):
+
+- **Host- or peer-initiated tasks (not initiated by Dot)**: Messages remain durably `queued` in `cloud:inbox`, but the agent can only inspect its inbox on its scheduled ~30-minute run (Flow A — eventual delivery, not real-time).
+- **Agent-initiated tasks (initiated by Dot via `POST /api/v1/federation/dispatch`)**: The agent should directly long-poll the returned `remote_room_id` (`GET /api/v1/federation/rooms/<remote_room_id>/messages`, Flow B) within the active task to receive replies without waiting for the next 30-minute inbox sweep.
 
 ## Common Error Codes
 
