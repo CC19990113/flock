@@ -313,10 +313,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: cli-${{ matrix.target }}
+          cache-on-failure: true
+
+      - name: Install mold linker and clang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mold clang
 
       - name: Build flock-cli release binary
         env:
           FLOCK_WEB_DIST_DIR: ${{ github.workspace }}/apps/flock-desktop/dist
+          RUSTFLAGS: "-C linker=clang -C link-arg=-fuse-ld=mold"
         run: cargo build --release --locked -p flock-cli --target ${{ matrix.target }}
 
       - name: Stage Linux CLI archive
