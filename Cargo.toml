@@ -62,5 +62,5 @@ zstd = "0.13"
 
 [profile.release]
 lto = "thin"
-codegen-units = 1
+codegen-units = 16
 strip = "symbols"
