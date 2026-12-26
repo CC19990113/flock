@@ -12,21 +12,28 @@ use tauri::{AppHandle, Emitter};
 
 static LAST_SYNC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 static POST_UPDATE_SYNC_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+static UPDATE_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
 const GITHUB_LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/CC19990113/flock/releases/latest";
 const GITHUB_RELEASES_LIST_URL: &str =
     "https://api.github.com/repos/CC19990113/flock/releases?per_page=15";
 const GITHUB_REPO_WEB_BASE_URL: &str = "https://github.com/CC19990113/flock";
-const GITHUB_WEB_LATEST_RELEASE_URL: &str =
-    "https://github.com/CC19990113/flock/releases/latest";
-const ALLOWED_DOWNLOAD_PREFIXES: &[&str] = &[
-    "https://github.com/CC19990113/flock/",
-    "https://api.github.com/repos/CC19990113/flock/",
-    "https://objects.githubusercontent.com/",
-    "https://release-assets.githubusercontent.com/",
-];
+const GITHUB_WEB_LATEST_RELEASE_URL: &str = "https://github.com/CC19990113/flock/releases/latest";
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn update_stage_in(parent: &Path) -> Result<tempfile::TempDir, String> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("flock-update-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder
+        .tempdir_in(parent)
+        .map_err(|e| format!("Failed to create update staging directory: {e}"))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -178,7 +185,6 @@ fn write_last_synced_version(flock_home: &Path, version: &str) -> std::io::Resul
     }
 }
 
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn health_matches_expected_version(payload: &DaemonHealthPayload, expected_version: &str) -> bool {
     if !payload.ok {
         return false;
@@ -188,10 +194,18 @@ fn health_matches_expected_version(payload: &DaemonHealthPayload, expected_versi
     !reported.is_empty() && reported == expected
 }
 
+#[cfg(any(windows, test))]
+fn outdated_daemon_pid(payload: &DaemonHealthPayload, expected_version: &str) -> Option<u32> {
+    if !payload.ok || !is_newer_version(&payload.version, expected_version) {
+        return None;
+    }
+    payload.pid.filter(|&pid| pid > 0)
+}
+
 async fn wait_for_daemon_health(
     client: &reqwest::Client,
     health_url: &str,
-    expected_version: Option<&str>,
+    expected_version: &str,
     deadline: Instant,
 ) -> bool {
     while Instant::now() < deadline {
@@ -203,20 +217,24 @@ async fn wait_for_daemon_health(
             .await
         {
             if resp.status().is_success() {
-                match expected_version {
-                    Some(expected) => {
-                        if let Ok(payload) = resp.json::<DaemonHealthPayload>().await {
-                            if health_matches_expected_version(&payload, expected) {
-                                return true;
-                            }
-                        }
+                if let Ok(payload) = resp.json::<DaemonHealthPayload>().await {
+                    if health_matches_expected_version(&payload, expected_version) {
+                        return true;
                     }
-                    None => return true,
                 }
             }
         }
     }
     false
+}
+
+#[cfg(target_os = "windows")]
+fn windows_powershell() -> PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .filter(|root| root.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe")
 }
 
 #[cfg(target_os = "windows")]
@@ -248,70 +266,68 @@ pub(crate) async fn restart_daemon_service_and_wait(
     };
 
     let deadline = Instant::now() + timeout;
-    let running_pid = match client
+    let running = match client
         .get(health_url)
         .timeout(Duration::from_millis(500))
         .send()
         .await
     {
-        Ok(resp) if resp.status().is_success() => resp
-            .json::<DaemonHealthPayload>()
-            .await
-            .ok()
-            .and_then(|p| p.pid)
-            .filter(|&pid| pid > 0),
+        Ok(resp) if resp.status().is_success() => resp.json::<DaemonHealthPayload>().await.ok(),
         _ => None,
     };
-    let bin_for_stop = bin.clone();
+    let Some(running) = running else { return false };
+    // Startup and post-update sync can race. Another caller may already have
+    // started the correct binary since the version mismatch was detected.
+    if health_matches_expected_version(&running, CURRENT_VERSION) {
+        return true;
+    }
+    // /healthz supplies a hint, never authority to stop an arbitrary PID or
+    // every other CLI invocation. Require both the PID and the image path.
+    let Some(pid) = outdated_daemon_pid(&running, CURRENT_VERSION) else {
+        return false;
+    };
+    if !bin.is_absolute() || !bin.is_file() {
+        return false;
+    }
+    let stopped = tokio::process::Command::new(windows_powershell())
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            include_str!("stop-windows-daemon.ps1"),
+        ])
+        .env("FLOCK_DAEMON_BIN", &bin)
+        .env("FLOCK_DAEMON_PID", pid.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .await;
+    if !stopped.is_ok_and(|st| st.success()) {
+        return false;
+    }
 
-    // Windows has no `launchctl`-backed `flock.exe service restart`; stop only the
-    // running daemon by exact PID from `/healthz` (falling back to exact executable path
-    // filtering), wait briefly for the listening socket to release, then spawn a
-    // detached, windowless `flock.exe daemon`.
-    let _ = tokio::task::spawn_blocking(move || {
-        let killed_by_pid = if let Some(pid) = running_pid {
-            Command::new("taskkill")
-                .args(["/F", "/PID", &pid.to_string()])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .creation_flags(CREATE_NO_WINDOW)
-                .status()
-                .is_ok_and(|st| st.success())
-        } else {
-            false
-        };
-        if !killed_by_pid {
-            let _ = Command::new("powershell.exe")
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-WindowStyle",
-                    "Hidden",
-                    "-Command",
-                    "if ($env:FLOCK_DAEMON_BIN) { Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.Equals($env:FLOCK_DAEMON_BIN, [System.StringComparison]::OrdinalIgnoreCase) } | Stop-Process -Force -ErrorAction SilentlyContinue }",
-                ])
-                .env("FLOCK_DAEMON_BIN", &bin_for_stop)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .creation_flags(CREATE_NO_WINDOW)
-                .status();
+    let stop_deadline = deadline.min(Instant::now() + Duration::from_secs(2));
+    loop {
+        if Instant::now() >= stop_deadline {
+            return false;
         }
-    })
-    .await;
-
-    let stop_wait = timeout.min(Duration::from_secs(2));
-    let stop_deadline = Instant::now() + stop_wait;
-    while Instant::now() < stop_deadline {
-        let still_up = client
+        let response = client
             .get(health_url)
             .timeout(Duration::from_millis(300))
             .send()
-            .await
-            .is_ok_and(|r| r.status().is_success());
-        if !still_up {
-            break;
+            .await;
+        match response {
+            Err(err) if err.is_connect() && !err.is_timeout() => break,
+            Ok(resp) if resp.status().is_success() => {
+                if let Ok(payload) = resp.json::<DaemonHealthPayload>().await {
+                    if health_matches_expected_version(&payload, CURRENT_VERSION) {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
@@ -333,7 +349,7 @@ pub(crate) async fn restart_daemon_service_and_wait(
         return false;
     }
 
-    wait_for_daemon_health(client, health_url, Some(CURRENT_VERSION), deadline).await
+    wait_for_daemon_health(client, health_url, CURRENT_VERSION, deadline).await
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -389,7 +405,13 @@ pub(crate) async fn restart_daemon_service_and_wait(
         return false;
     }
 
-    wait_for_daemon_health(client, health_url, None, Instant::now() + timeout).await
+    wait_for_daemon_health(
+        client,
+        health_url,
+        CURRENT_VERSION,
+        Instant::now() + timeout,
+    )
+    .await
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -551,8 +573,9 @@ pub async fn run_post_update_sync() -> Result<PostUpdateSyncResult, String> {
         });
     };
 
+    let needs_restart = is_newer_version(&daemon_ver, CURRENT_VERSION);
     let mut daemon_restarted = false;
-    if !daemon_ver.is_empty() && is_newer_version(&daemon_ver, CURRENT_VERSION) {
+    if needs_restart {
         daemon_restarted =
             restart_daemon_service_and_wait(&client, &health_url, Duration::from_secs(8)).await;
     }
@@ -624,7 +647,8 @@ pub async fn run_post_update_sync() -> Result<PostUpdateSyncResult, String> {
     }
 
     let doctor_ok = failed_checks.is_empty();
-    if apply_ok {
+    // A successful apply against the old daemon must be retried on next launch.
+    if apply_ok && (!needs_restart || daemon_restarted) {
         let _ = write_last_synced_version(&flock_home, CURRENT_VERSION);
     }
 
@@ -750,10 +774,16 @@ fn parse_semver_u64(raw: &str) -> Option<u64> {
 
 fn parse_semver(raw: &str) -> Option<ParsedSemVer<'_>> {
     let without_v = strip_v_prefix(raw);
-    let without_build = without_v
-        .split_once('+')
-        .map(|(before, _)| before)
-        .unwrap_or(without_v);
+    let without_build = if let Some((core, build)) = without_v.split_once('+') {
+        if build.split('.').any(|part| {
+            part.is_empty() || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        }) {
+            return None;
+        }
+        core
+    } else {
+        without_v
+    };
     let (core, pre_opt) = match without_build.split_once('-') {
         Some((c, p)) => (c, Some(p)),
         None => (without_build, None),
@@ -816,53 +846,102 @@ pub(crate) fn expected_asset_name(version: &str, os: &str, arch: &str) -> Option
 }
 
 pub(crate) fn parse_sha256_for_asset(sums_text: &str, filename: &str) -> Option<String> {
-    let target_name = Path::new(filename)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(filename)
-        .trim();
-    if target_name.is_empty() {
+    if !is_safe_asset_name(filename) {
         return None;
     }
-    for line in sums_text.lines() {
+    let mut digest = None;
+    for line in sums_text.trim_start_matches('\u{feff}').lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
         let mut parts = trimmed.splitn(2, char::is_whitespace);
         let hash = parts.next().unwrap_or("").trim();
-        let rest = parts
-            .next()
-            .unwrap_or("")
-            .trim()
-            .trim_start_matches('*')
-            .trim();
-        let entry_name = Path::new(rest)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(rest);
-        if hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()) && entry_name == target_name
-        {
-            return Some(hash.to_ascii_lowercase());
+        let rest = parts.next().unwrap_or("").trim();
+        let rest = rest.strip_prefix('*').unwrap_or(rest);
+        if rest.strip_prefix("./").unwrap_or(rest) != filename {
+            continue;
         }
+        // Never let ordering decide between conflicting rows for one artifact.
+        if digest.is_some() || hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        digest = Some(hash.to_ascii_lowercase());
     }
-    None
+    digest
 }
 
 pub(crate) fn is_safe_asset_name(name: &str) -> bool {
-    let trimmed = name.trim();
-    !trimmed.is_empty()
-        && !trimmed.contains('/')
-        && !trimmed.contains('\\')
-        && !trimmed.contains("..")
-        && !trimmed.contains('\0')
+    !name.is_empty()
+        && !name.contains("..")
+        && !name.ends_with('.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-+".contains(&b))
 }
 
-pub(crate) fn is_trusted_download_url(url: &str) -> bool {
-    let trimmed = url.trim();
-    ALLOWED_DOWNLOAD_PREFIXES
-        .iter()
-        .any(|prefix| trimmed.starts_with(prefix))
+// Only GitHub may redirect a repository download to its asset CDN. A direct
+// CDN URL supplied by the webview cannot establish repository or tag identity.
+fn trusted_redirect(url: &reqwest::Url) -> bool {
+    if url.scheme() != "https"
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return false;
+    }
+    match url.host_str() {
+        Some("github.com") => url.path().starts_with("/CC19990113/flock/releases/"),
+        Some("api.github.com") => {
+            url.path() == "/repos/CC19990113/flock/releases"
+                || url.path().starts_with("/repos/CC19990113/flock/releases/")
+        }
+        Some("objects.githubusercontent.com" | "release-assets.githubusercontent.com") => true,
+        _ => false,
+    }
+}
+
+fn release_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if trusted_redirect(attempt.url()) {
+            reqwest::redirect::Policy::default().redirect(attempt)
+        } else {
+            attempt.error("Unexpected GitHub release redirect")
+        }
+    })
+}
+
+fn validate_release_download(
+    current: &str,
+    os: &str,
+    arch: &str,
+    download_url: &str,
+    asset_name: &str,
+    sum_url: &str,
+) -> Result<(), String> {
+    let (tag, file) = download_url
+        .strip_prefix(GITHUB_REPO_WEB_BASE_URL)
+        .and_then(|path| path.strip_prefix("/releases/download/"))
+        .and_then(|path| path.split_once('/'))
+        .ok_or("Expected a Flock release download URL")?;
+    let decode_plus = |s: &str| s.replace("%2B", "+").replace("%2b", "+");
+    let version = decode_plus(tag);
+    if !is_safe_asset_name(&version)
+        || !is_newer_version(current, &version)
+        || (!is_prerelease_version(current) && is_prerelease_version(&version))
+    {
+        return Err("Update is not a newer release for this channel".into());
+    }
+    if !is_safe_asset_name(asset_name)
+        || expected_asset_name(&version, os, arch).as_deref() != Some(asset_name)
+        || decode_plus(file) != asset_name
+    {
+        return Err("Update asset does not match this version and platform".into());
+    }
+    if sum_url != format!("{GITHUB_REPO_WEB_BASE_URL}/releases/download/{tag}/SHA256SUMS.txt") {
+        return Err("SHA256SUMS.txt must come from the same Flock release".into());
+    }
+    Ok(())
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -903,7 +982,10 @@ fn select_best_release<'a>(
     let include_prereleases = is_prerelease_version(current_version);
     let mut best: Option<(ParsedSemVer<'a>, &'a GithubRelease)> = None;
     for release in releases {
-        if release.draft || (release.prerelease && !include_prereleases) {
+        if release.draft
+            || (!include_prereleases
+                && (release.prerelease || is_prerelease_version(&release.tag_name)))
+        {
             continue;
         }
         let Some(ver) = parse_semver(&release.tag_name) else {
@@ -930,18 +1012,29 @@ fn build_update_check_result(
     let has_update = is_newer_version(current_version, &latest_version);
 
     let desired_name = expected_asset_name(&latest_version, os, arch);
-    let matched_asset = desired_name.as_ref().and_then(|target| {
-        release.assets.iter().find(|a| a.name == *target)
-    });
+    let matched_asset = desired_name
+        .as_ref()
+        .and_then(|target| release.assets.iter().find(|a| a.name == *target));
     let sha256_url = release
         .assets
         .iter()
         .find(|a| a.name == "SHA256SUMS.txt")
         .map(|a| a.browser_download_url.clone());
 
-    let can_install_in_app = matched_asset.is_some()
-        && sha256_url.is_some()
-        && matches!(os, "macos" | "windows");
+    let can_install_in_app =
+        matched_asset
+            .zip(sha256_url.as_deref())
+            .is_some_and(|(asset, sums)| {
+                validate_release_download(
+                    current_version,
+                    os,
+                    arch,
+                    &asset.browser_download_url,
+                    &asset.name,
+                    sums,
+                )
+                .is_ok()
+            });
 
     UpdateCheckResult {
         current_version: current_version.to_string(),
@@ -1012,7 +1105,10 @@ async fn fetch_release_from_api(
         .map_err(|e| format!("Failed to check updates: {e}"))?;
 
     if !resp.status().is_success() {
-        return Err(format!("GitHub Releases API returned HTTP {}", resp.status()));
+        return Err(format!(
+            "GitHub Releases API returned HTTP {}",
+            resp.status()
+        ));
     }
 
     let release: GithubRelease = resp
@@ -1020,7 +1116,10 @@ async fn fetch_release_from_api(
         .await
         .map_err(|e| format!("Failed to parse release metadata: {e}"))?;
 
-    if release.draft || (release.prerelease && !include_prereleases) {
+    if release.draft
+        || (!include_prereleases
+            && (release.prerelease || is_prerelease_version(&release.tag_name)))
+    {
         return Err("Latest GitHub release is not eligible for this update channel".to_string());
     }
 
@@ -1077,8 +1176,12 @@ async fn check_update_via_web_fallback(
     }
 
     let loc = location.ok_or_else(|| "Fallback redirect missing Location header".to_string())?;
-    let tag = extract_tag_from_release_redirect(&loc)
-        .ok_or_else(|| "Fallback redirect did not contain a valid SemVer release tag".to_string())?;
+    let tag = extract_tag_from_release_redirect(&loc).ok_or_else(|| {
+        "Fallback redirect did not contain a valid SemVer release tag".to_string()
+    })?;
+    if !is_prerelease_version(current_version) && is_prerelease_version(&tag) {
+        return Err("Fallback release is not eligible for the stable channel".into());
+    }
 
     let latest_version = strip_v_prefix(&tag).to_string();
     let has_update = is_newer_version(current_version, &latest_version);
@@ -1132,6 +1235,7 @@ async fn check_update_via_web_fallback(
 #[tauri::command]
 pub async fn check_app_update() -> Result<UpdateCheckResult, String> {
     let client = reqwest::Client::builder()
+        .redirect(release_redirect_policy())
         .timeout(Duration::from_secs(12))
         .build()
         .map_err(|e| format!("Failed to initialize HTTP client: {e}"))?;
@@ -1163,12 +1267,6 @@ pub async fn download_and_install_update(
     asset_name: String,
     sha256_url: Option<String>,
 ) -> Result<InstallUpdateResult, String> {
-    if !is_trusted_download_url(&download_url) {
-        return Err("Untrusted update download URL".to_string());
-    }
-    if !is_safe_asset_name(&asset_name) {
-        return Err("Invalid update asset filename".to_string());
-    }
     let sum_url = sha256_url
         .as_deref()
         .map(str::trim)
@@ -1176,11 +1274,20 @@ pub async fn download_and_install_update(
         .ok_or_else(|| {
             "Release is missing SHA256SUMS.txt; refusing unverified installation".to_string()
         })?;
-    if !is_trusted_download_url(sum_url) {
-        return Err("Untrusted SHA256SUMS URL".to_string());
-    }
+    validate_release_download(
+        CURRENT_VERSION,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        &download_url,
+        &asset_name,
+        sum_url,
+    )?;
+    let slot = UPDATE_SLOT
+        .try_acquire()
+        .map_err(|_| "An update is already in progress")?;
 
     let client = reqwest::Client::builder()
+        .redirect(release_redirect_policy())
         .timeout(Duration::from_secs(300))
         .build()
         .map_err(|e| format!("Failed to initialize HTTP client: {e}"))?;
@@ -1208,28 +1315,23 @@ pub async fn download_and_install_update(
         )
     })?;
 
-    let stage_dir = std::env::temp_dir().join(format!("flock-update-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&stage_dir);
-    std::fs::create_dir_all(&stage_dir)
-        .map_err(|e| format!("Failed to create staging dir: {e}"))?;
-    let download_path = stage_dir.join(asset_name.trim());
+    let stage = update_stage_in(&std::env::temp_dir())?;
+    let download_path = stage.path().join(&asset_name);
 
     let mut resp = client
-        .get(download_url.trim())
+        .get(download_url)
         .header("User-Agent", format!("Flock-Desktop/{CURRENT_VERSION}"))
         .send()
         .await
         .map_err(|e| format!("Failed to download update: {e}"))?;
     if !resp.status().is_success() {
-        let _ = std::fs::remove_dir_all(&stage_dir);
         return Err(format!("Download failed: HTTP {}", resp.status()));
     }
 
     let total_bytes = resp.content_length();
     let mut file = OpenOptions::new()
-        .create(true)
+        .create_new(true)
         .write(true)
-        .truncate(true)
         .open(&download_path)
         .map_err(|e| format!("Failed to create update file: {e}"))?;
 
@@ -1278,7 +1380,6 @@ pub async fn download_and_install_update(
 
     let actual_sha = hex_encode(&hasher.finalize());
     if actual_sha != expected_sha256 {
-        let _ = std::fs::remove_dir_all(&stage_dir);
         return Err(format!(
             "SHA-256 checksum mismatch for {asset_name}: expected {expected_sha256}, got {actual_sha}"
         ));
@@ -1292,7 +1393,17 @@ pub async fn download_and_install_update(
         "Installing update...",
     );
 
-    install_platform_package(app, stage_dir, download_path).await
+    let info =
+        install_platform_package(app, stage.path().to_owned(), download_path, expected_sha256)
+            .await?;
+    if matches!(info.action.as_str(), "restarting" | "opened_installer") {
+        let _ = stage.keep();
+    }
+    if info.action == "restarting" {
+        // The helper owns this installation until this process exits.
+        slot.forget();
+    }
+    Ok(info)
 }
 
 #[cfg(target_os = "macos")]
@@ -1323,12 +1434,107 @@ fn is_dir_writable(dir: &Path) -> bool {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn apple_team_id(details: &str) -> Result<&str, String> {
+    details
+        .lines()
+        .find_map(|line| line.strip_prefix("TeamIdentifier="))
+        .filter(|id| {
+            id.len() == 10
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        })
+        .ok_or_else(|| {
+            "No Apple team identity on this build. Install a signed release manually.".into()
+        })
+}
+
+#[cfg(target_os = "macos")]
+fn verify_macos_payload(path: &Path, identifier: &str, team: &str) -> Result<(), String> {
+    // Check Developer ID Application, not just the integrity of an ad-hoc signature.
+    let requirement = format!(
+        r#"-R=anchor apple generic and identifier "{identifier}" and certificate leaf[subject.OU] = "{team}" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"#
+    );
+    let mut verify = Command::new("/usr/bin/codesign");
+    verify.args(["--verify", "--strict"]);
+    if !path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("dmg"))
+    {
+        verify.arg("--all-architectures");
+    }
+    if path.is_dir() {
+        verify.arg("--deep");
+    }
+    let result = verify
+        .arg(requirement)
+        .arg(path)
+        .output()
+        .map_err(|e| format!("Failed to run codesign: {e}"))?;
+    if !result.status.success() {
+        return Err(format!(
+            "Unexpected signature on {identifier}: {}",
+            String::from_utf8_lossy(&result.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn verify_macos_app(app: &Path, team: &str) -> Result<(), String> {
+    let cli = app.join("Contents/MacOS/flock");
+    if !app.is_dir() || app.is_symlink() || !cli.is_file() || cli.is_symlink() {
+        return Err("Expected Flock.app with an embedded CLI".into());
+    }
+    verify_macos_payload(app, "ai.flock.desktop", team)?;
+    verify_macos_payload(&cli, "ai.flock.cli", team)
+}
+
+#[cfg(target_os = "macos")]
+fn assess_macos_update(dmg: &Path) -> Result<String, String> {
+    let current = std::env::current_exe().map_err(|e| e.to_string())?;
+    let details = Command::new("/usr/bin/codesign")
+        .args(["--display", "--verbose=4"])
+        .arg(current)
+        .output()
+        .map_err(|e| format!("Cannot read installed signing identity: {e}"))?;
+    if !details.status.success() {
+        return Err("Unable to verify the installed Flock identity".into());
+    }
+    let team = apple_team_id(&String::from_utf8_lossy(&details.stderr))?.to_owned();
+    verify_macos_payload(dmg, "ai.flock.desktop.dmg", &team)?;
+    let assessment = Command::new("/usr/sbin/spctl")
+        .args([
+            "--assess",
+            "--type",
+            "open",
+            "--context",
+            "context:primary-signature",
+        ])
+        .arg(dmg)
+        .output()
+        .map_err(|e| format!("Failed to run Gatekeeper assessment: {e}"))?;
+    if !assessment.status.success() {
+        return Err(format!(
+            "Gatekeeper rejected the update: {}",
+            String::from_utf8_lossy(&assessment.stderr).trim()
+        ));
+    }
+    Ok(team)
+}
+
 #[cfg(target_os = "macos")]
 async fn install_platform_package(
     app: AppHandle,
     stage_dir: PathBuf,
     dmg_path: PathBuf,
+    _expected_sha256: String,
 ) -> Result<InstallUpdateResult, String> {
+    let dmg = dmg_path.clone();
+    let team = tokio::task::spawn_blocking(move || assess_macos_update(&dmg))
+        .await
+        .map_err(|e| format!("Update verification task failed: {e}"))??;
     let target_app = {
         let detected = resolve_target_app_bundle();
         if detected.parent().is_some_and(is_dir_writable) {
@@ -1350,7 +1556,13 @@ async fn install_platform_package(
         .to_path_buf();
 
     if !is_dir_writable(&parent_dir) {
-        let _ = Command::new("open").arg(&dmg_path).spawn();
+        let opened = Command::new("/usr/bin/open")
+            .arg(&dmg_path)
+            .status()
+            .map_err(|e| format!("Failed to open the verified DMG: {e}"))?;
+        if !opened.success() {
+            return Err(format!("Unable to open the verified DMG: {opened}"));
+        }
         return Ok(InstallUpdateResult {
             action: "opened_installer".to_string(),
             message: format!(
@@ -1363,12 +1575,19 @@ async fn install_platform_package(
     let stage_dir_bg = stage_dir.clone();
     let dmg_bg = dmg_path.clone();
 
-    let new_app = tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
+    // Stay on the destination volume so the helper can rename both bundles.
+    let swap = update_stage_in(&parent_dir)?;
+    let stage_new_app = swap.path().join("Flock.app");
+    let existing_app = target_app.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        if existing_app.try_exists().map_err(|e| e.to_string())? {
+            verify_macos_app(&existing_app, &team)?;
+        }
         let mount_dir = stage_dir_bg.join("mnt");
         std::fs::create_dir_all(&mount_dir)
             .map_err(|e| format!("Failed to create mount point: {e}"))?;
 
-        let attach = Command::new("hdiutil")
+        let attach = Command::new("/usr/bin/hdiutil")
             .arg("attach")
             .arg(&dmg_bg)
             .args(["-nobrowse", "-noautoopen", "-readonly", "-mountpoint"])
@@ -1383,111 +1602,71 @@ async fn install_platform_package(
         }
 
         let mounted_app = mount_dir.join("Flock.app");
-        let stage_new_app = parent_dir.join("Flock.app.update-new");
         let copy_res = (|| -> Result<(), String> {
-            if !mounted_app.is_dir() {
-                return Err("Flock.app not found inside mounted DMG".to_string());
-            }
-            let verify_sig = Command::new("codesign")
-                .args(["--verify", "--deep", "--strict"])
-                .arg(&mounted_app)
-                .output()
-                .map_err(|e| format!("Failed to run codesign verify: {e}"))?;
-            if !verify_sig.status.success() {
-                return Err(format!(
-                    "Mounted Flock.app signature verification failed: {}",
-                    String::from_utf8_lossy(&verify_sig.stderr).trim()
-                ));
-            }
-            let _ = std::fs::remove_dir_all(&stage_new_app);
-            let ditto = Command::new("ditto")
+            verify_macos_app(&mounted_app, &team)?;
+            let ditto = Command::new("/usr/bin/ditto")
                 .arg(&mounted_app)
                 .arg(&stage_new_app)
                 .output()
                 .map_err(|e| format!("Failed to copy Flock.app: {e}"))?;
             if !ditto.status.success() {
-                let _ = std::fs::remove_dir_all(&stage_new_app);
                 return Err(format!(
                     "ditto failed: {}",
                     String::from_utf8_lossy(&ditto.stderr).trim()
                 ));
             }
+            verify_macos_app(&stage_new_app, &team)?;
+            let assessment = Command::new("/usr/sbin/spctl")
+                .args(["--assess", "--type", "execute"])
+                .arg(&stage_new_app)
+                .output()
+                .map_err(|e| format!("Failed to run Gatekeeper on the staged app: {e}"))?;
+            if !assessment.status.success() {
+                return Err(format!(
+                    "Gatekeeper rejected the copied Flock.app: {}",
+                    String::from_utf8_lossy(&assessment.stderr).trim()
+                ));
+            }
             Ok(())
         })();
 
-        let _ = Command::new("hdiutil")
+        let detach = Command::new("/usr/bin/hdiutil")
             .arg("detach")
             .arg(&mount_dir)
             .arg("-force")
             .output();
 
         copy_res?;
-        Ok(stage_new_app)
+        let detached = detach.map_err(|e| format!("Failed to run hdiutil detach: {e}"))?;
+        if !detached.status.success() {
+            return Err(format!(
+                "Could not detach update image: {}",
+                String::from_utf8_lossy(&detached.stderr).trim()
+            ));
+        }
+        Ok(())
     })
     .await
     .map_err(|e| format!("Update prepare task panicked: {e}"))??;
 
-    let old_app = target_app.with_file_name("Flock.app.update-old");
     let pid_str = std::process::id().to_string();
-
-    let script = r#"
-trap 'rm -rf "$TEMP_DIR"' EXIT
-i=0
-while kill -0 "$OLD_PID" 2>/dev/null && [ "$i" -lt 60 ]; do
-  sleep 0.25
-  i=$((i + 1))
-done
-rm -rf "$OLD_APP"
-if [ -e "$TARGET_APP" ]; then
-  mv "$TARGET_APP" "$OLD_APP" || exit 1
-fi
-if ! mv "$NEW_APP" "$TARGET_APP"; then
-  if [ -e "$OLD_APP" ] && [ ! -e "$TARGET_APP" ]; then
-    mv "$OLD_APP" "$TARGET_APP"
-  fi
-  exit 1
-fi
-rm -rf "$OLD_APP"
-xattr -cr "$TARGET_APP" 2>/dev/null || true
-if [ -w "$HOME/.cargo/bin" ] && [ -x "$HOME/.cargo/bin/flock" ] && [ -x "$TARGET_APP/Contents/MacOS/flock" ]; then
-  install -m 755 "$TARGET_APP/Contents/MacOS/flock" "$HOME/.cargo/bin/flock.update-new" && mv "$HOME/.cargo/bin/flock.update-new" "$HOME/.cargo/bin/flock"
-fi
-if [ -x "$TARGET_APP/Contents/MacOS/flock" ]; then
-  if [ -n "$FLOCK_LOG_DIR" ]; then
-    mkdir -p "$FLOCK_LOG_DIR" 2>/dev/null || true
-    LOG_FILE="$FLOCK_LOG_DIR/update-sync.log"
-    echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] [post-update-swap] invoking flock service restart" >>"$LOG_FILE" 2>&1 || true
-    "$TARGET_APP/Contents/MacOS/flock" service restart >>"$LOG_FILE" 2>&1 || true
-    sleep 1
-    echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] [post-update-swap] invoking flock apply all" >>"$LOG_FILE" 2>&1 || true
-    "$TARGET_APP/Contents/MacOS/flock" apply all >>"$LOG_FILE" 2>&1 || true
-  else
-    "$TARGET_APP/Contents/MacOS/flock" service restart >/dev/null 2>&1 || true
-    sleep 1
-    "$TARGET_APP/Contents/MacOS/flock" apply all >/dev/null 2>&1 || true
-  fi
-fi
-open "$TARGET_APP"
-"#;
-
+    let script = include_str!("macos-update.sh");
     let log_dir = crate::flock_home_dir().join("logs");
     Command::new("/bin/sh")
         .arg("-c")
         .arg(script)
         .env("OLD_PID", &pid_str)
         .env("TARGET_APP", &target_app)
-        .env("NEW_APP", &new_app)
-        .env("OLD_APP", &old_app)
+        .env("SWAP_DIR", swap.path())
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
         .env("TEMP_DIR", &stage_dir)
         .env("FLOCK_LOG_DIR", &log_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| {
-            let _ = std::fs::remove_dir_all(&new_app);
-            format!("Failed to launch update swap helper: {e}")
-        })?;
+        .map_err(|e| format!("Failed to launch update swap helper: {e}"))?;
+    let _ = swap.keep();
 
     emit_progress(
         &app,
@@ -1505,7 +1684,7 @@ open "$TARGET_APP"
 
     Ok(InstallUpdateResult {
         action: "restarting".to_string(),
-        message: "Update installed; restarting Flock...".to_string(),
+        message: "Update verified; restarting Flock...".to_string(),
     })
 }
 
@@ -1517,93 +1696,193 @@ fn windows_silent_update_ps_script() -> &'static str {
     // any running `flock.exe` (and lingering desktop processes) holding file locks
     // beforehand, applies harness configs afterward, relaunches Flock Desktop (which
     // spawns `flock.exe daemon`), and always cleans up the temp staging dir.
-    r#"
-$ErrorActionPreference = 'SilentlyContinue'
+    concat!(
+        r#"
 try {
+  $ErrorActionPreference = 'Stop'
+  $installerLock = $null
+
+  function Write-UpdateLog([string]$Message) {
+    if ([string]::IsNullOrWhiteSpace($env:FLOCK_LOG_DIR)) {
+      return
+    }
+    try {
+      New-Item -ItemType Directory -Force -Path $env:FLOCK_LOG_DIR -ErrorAction Stop | Out-Null
+      $logFile = Join-Path $env:FLOCK_LOG_DIR 'update-sync.log'
+      Add-Content -LiteralPath $logFile -Value "[$([DateTime]::UtcNow.ToString('o'))] [windows-update] $Message" -ErrorAction Stop
+    } catch {
+      # Logging must never replace the original update failure.
+    }
+  }
+
+  $normalizePath = {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+      return $null
+    }
+    try {
+      $fullPath = [System.IO.Path]::GetFullPath($Path)
+      return $fullPath.TrimEnd([System.IO.Path]::DirectorySeparatorChar, [System.IO.Path]::AltDirectorySeparatorChar)
+    } catch {
+      return $null
+    }
+  }
+
   $oldPid = [int]$env:FLOCK_OLD_PID
   for ($i = 0; $i -lt 60; $i++) {
     if (-not (Get-Process -Id $oldPid -ErrorAction SilentlyContinue)) { break }
     Start-Sleep -Milliseconds 250
   }
-
-  $findFlockExe = {
-    $candidates = @()
-    if ($env:LOCALAPPDATA) { $candidates += (Join-Path $env:LOCALAPPDATA 'Flock\flock.exe') }
-    if ($env:FLOCK_CLI_HINT) { $candidates += $env:FLOCK_CLI_HINT }
-    $cmd = Get-Command flock.exe -ErrorAction SilentlyContinue
-    if ($cmd) { $candidates += $cmd.Source }
-    $candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+  # Keep the verified bytes read-only through NSIS launch. The detached helper
+  # may have waited several seconds since the desktop finished the download.
+  $installerLock = [IO.File]::Open($env:FLOCK_INSTALLER, 'Open', 'Read', 'Read')
+  $sha = [Security.Cryptography.SHA256]::Create()
+  try {
+    $digest = [BitConverter]::ToString($sha.ComputeHash($installerLock)).Replace('-', '')
+  } finally {
+    $sha.Dispose()
   }
-
-  $findFlockApp = {
-    $appCandidates = @()
-    if ($env:FLOCK_APP_EXE) { $appCandidates += $env:FLOCK_APP_EXE }
-    if ($env:LOCALAPPDATA) {
-      $appCandidates += (Join-Path $env:LOCALAPPDATA 'Flock\flock-desktop.exe')
-    }
-    $appCandidates | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+  if ($digest -ne $env:FLOCK_INSTALLER_SHA256) {
+    throw 'Flock installer SHA-256 changed after download'
   }
+"#,
+        include_str!("verify-windows-update.ps1"),
+        r#"
+  # Only this desktop installation owns these files. A separately installed
+  # CLI, a FLOCK_BIN override or another user's install is outside the update.
+  $appDir = Split-Path -Parent $env:FLOCK_APP_EXE
+  $cliCandidates = @(
+    (Join-Path $appDir 'flock.exe')
+    (Join-Path $appDir 'resources\flock.exe')
+  )
+  $exactPaths = @(
+    ($cliCandidates + $env:FLOCK_APP_EXE) |
+      ForEach-Object { & $normalizePath $_ } |
+      Where-Object { $_ } |
+      Select-Object -Unique
+  )
 
-  # Stop running flock.exe daemon (and any lingering desktop processes) under %LOCALAPPDATA%\Flock
-  # (or matching the exact target executable paths) before NSIS overwrites binaries.
-  $installRoot = if ($env:LOCALAPPDATA) { (Join-Path $env:LOCALAPPDATA 'Flock').TrimEnd('\') + '\' } else { $null }
-  $exactPaths = @()
-  $preFlockExe = & $findFlockExe
-  if ($preFlockExe) { $exactPaths += $preFlockExe }
-  if ($env:FLOCK_CLI_HINT) { $exactPaths += $env:FLOCK_CLI_HINT }
-  $preFlockApp = & $findFlockApp
-  if ($preFlockApp) { $exactPaths += $preFlockApp }
-  if ($env:FLOCK_APP_EXE) { $exactPaths += $env:FLOCK_APP_EXE }
-
-  Get-Process -Name 'flock','flock-desktop' -ErrorAction SilentlyContinue | Where-Object {
-    $p = $_.Path
-    if ($p) {
-      $inInstallRoot = $installRoot -and $p.StartsWith($installRoot, [System.StringComparison]::OrdinalIgnoreCase)
-      $matchesExact = $false
-      foreach ($ep in $exactPaths) {
-        if ($ep -and $p.Equals($ep, [System.StringComparison]::OrdinalIgnoreCase)) {
-          $matchesExact = $true
-          break
-        }
+  $processesToStop = @(
+    Get-Process -Name 'flock','flock-desktop' -ErrorAction SilentlyContinue | Where-Object {
+      # Pin the Windows process object before checking its executable.
+      try {
+        if (-not $_.Handle -or $_.HasExited) { return $false }
+      } catch { return $false }
+      $rawPath = try { $_.Path } catch { $null }
+      $processPath = & $normalizePath $rawPath
+      if (-not $processPath) {
+        # If Windows cannot disclose the image path, leave the process alone.
+        # Killing an inaccessible same-name process could terminate an unrelated
+        # application and would not prove that it owns our install files.
+        return $false
       }
-      $inInstallRoot -or $matchesExact
-    } else {
-      $true
+      $exactPaths -contains $processPath
     }
-  } | Stop-Process -Force -ErrorAction SilentlyContinue
+  )
+  foreach ($process in $processesToStop) {
+    $targetPath = try { $process.Path } catch { '<unknown>' }
+    try {
+      Write-UpdateLog "Stopping Flock process PID $($process.Id) at $targetPath"
+      # Keep the process object captured by the path filter. Reusing the PID
+      # after enumeration must never redirect termination to another process.
+      Stop-Process -InputObject $process -Force -ErrorAction Stop
+    } catch {
+      if ($process.HasExited) {
+        Write-UpdateLog "Flock process PID $($process.Id) already exited"
+        continue
+      }
+      throw "Failed to stop Flock process PID $($process.Id): $($_.Exception.Message)"
+    }
+  }
   Start-Sleep -Milliseconds 400
 
-  $proc = Start-Process -FilePath $env:FLOCK_INSTALLER -ArgumentList '/S' -Wait -PassThru
-  if ($proc -and $proc.ExitCode -eq 0) {
-    $flockExe = & $findFlockExe
-    if ($flockExe) {
-      if ($env:FLOCK_LOG_DIR) {
-        New-Item -ItemType Directory -Force -Path $env:FLOCK_LOG_DIR | Out-Null
-        $logFile = Join-Path $env:FLOCK_LOG_DIR 'update-sync.log'
-        & $flockExe apply all *>> $logFile
-      } else {
-        & $flockExe apply all *> $null
-      }
-    }
+  $proc = Start-Process -FilePath $env:FLOCK_INSTALLER -ArgumentList '/S' -Wait -PassThru -ErrorAction Stop
+  if (-not $proc) {
+    throw 'Flock installer did not return a process result'
+  }
+  Write-UpdateLog "Flock installer exited with code $($proc.ExitCode)"
+  if ($proc.ExitCode -ne 0) {
+    throw "Flock installer failed with exit code $($proc.ExitCode)"
+  }
 
-    $flockApp = & $findFlockApp
-    $alreadyRunning = Get-Process -Name 'flock-desktop' -ErrorAction SilentlyContinue | Where-Object {
-      if ($_.Path -and $flockApp) {
-        $_.Path.Equals($flockApp, [System.StringComparison]::OrdinalIgnoreCase)
-      } else {
-        $true
-      }
-    }
-    if ($flockApp -and -not $alreadyRunning) {
-      Start-Process -FilePath $flockApp
+  $flockApp = $env:FLOCK_APP_EXE
+  if (-not (Test-Path -LiteralPath $flockApp -PathType Leaf)) {
+    throw 'Flock Desktop executable was not found after installation'
+  }
+  $flockExe = $cliCandidates | Where-Object {
+    Test-Path -LiteralPath $_ -PathType Leaf
+  } | Select-Object -First 1
+  if (-not $flockExe) {
+    throw 'Flock CLI executable was not found after installation'
+  }
+  # Desktop also starts the bundled CLI. Verify both before running either.
+  foreach ($installed in @($flockApp, $flockExe)) {
+    if ((Get-FlockPublisher $installed) -cne $publisher) {
+      throw "Unexpected publisher on installed executable: $installed"
     }
   }
+
+  $applyFailure = $null
+  try {
+    $prevErrorAction = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+      $applyOutput = & $flockExe apply all 2>&1
+      $applyExitCode = $LASTEXITCODE
+    } finally {
+      $ErrorActionPreference = $prevErrorAction
+    }
+    $applyText = (($applyOutput | ForEach-Object { $_.ToString() }) -join "`n").Trim()
+    if ($applyText) {
+      Write-UpdateLog "flock apply all output: $applyText"
+    }
+    if ($applyExitCode -ne 0) {
+      throw "Flock CLI apply all failed with exit code $applyExitCode"
+    }
+  } catch {
+    $applyFailure = $_.Exception.Message
+    Write-UpdateLog "WARNING: Post-install CLI sync failed (continuing to relaunch Flock Desktop): $applyFailure"
+  }
+
+  $flockAppPath = & $normalizePath $flockApp
+  $alreadyRunning = @(
+    Get-Process -Name 'flock-desktop' -ErrorAction SilentlyContinue | Where-Object {
+      $rawPath = try { $_.Path } catch { $null }
+      $processPath = & $normalizePath $rawPath
+      $processPath -and $flockAppPath -and
+        $processPath.Equals($flockAppPath, [System.StringComparison]::OrdinalIgnoreCase)
+    }
+  )
+  if (-not $alreadyRunning) {
+    Start-Process -FilePath $flockApp -ErrorAction Stop
+    Write-UpdateLog "Started Flock Desktop at $flockApp"
+  } else {
+    Write-UpdateLog "Flock Desktop is already running at $flockApp"
+  }
+
+  if ($applyFailure) {
+    throw $applyFailure
+  }
+} catch {
+  $message = $_.Exception.Message
+  $position = $_.InvocationInfo.PositionMessage
+  if ($position) {
+    $message = "$message`n$position"
+  }
+  Write-UpdateLog "ERROR: $message"
+  throw
 } finally {
-  if ($env:FLOCK_STAGE_DIR -and (Test-Path -LiteralPath $env:FLOCK_STAGE_DIR)) {
-    Remove-Item -LiteralPath $env:FLOCK_STAGE_DIR -Recurse -Force -ErrorAction SilentlyContinue
+  if ($installerLock) { $installerLock.Dispose() }
+  if ($env:FLOCK_STAGE_DIR -and (Test-Path -LiteralPath $env:FLOCK_STAGE_DIR -ErrorAction SilentlyContinue)) {
+    try {
+      Remove-Item -LiteralPath $env:FLOCK_STAGE_DIR -Recurse -Force -ErrorAction Stop
+    } catch {
+      Write-UpdateLog "Failed to remove staging directory $env:FLOCK_STAGE_DIR`: $($_.Exception.Message)"
+    }
   }
 }
 "#
+    )
 }
 
 #[cfg(target_os = "windows")]
@@ -1611,27 +1890,72 @@ async fn install_platform_package(
     app: AppHandle,
     stage_dir: PathBuf,
     installer_path: PathBuf,
+    expected_sha256: String,
 ) -> Result<InstallUpdateResult, String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+    let log_dir = crate::flock_home_dir().join("logs");
+    let fail = |message: String| {
+        let _ = std::fs::create_dir_all(&log_dir);
+        if let Ok(mut file) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_dir.join("update-sync.log"))
+        {
+            let _ = writeln!(file, "[windows-update] {message}");
+        }
+        message
+    };
     let pid_str = std::process::id().to_string();
-    let app_exe = std::env::current_exe().unwrap_or_default();
-    let cli_hint = app_exe
-        .parent()
-        .map(|d| d.join("flock.exe"))
-        .unwrap_or_default();
-
+    let app_exe = std::env::current_exe()
+        .map_err(|e| fail(format!("Failed to locate installed Flock executable: {e}")))?;
+    // Reject bad packages before quitting. The detached helper repeats the
+    // check before stopping any processes or invoking the installer.
+    let verify = tokio::process::Command::new(windows_powershell())
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            include_str!("verify-windows-update.ps1"),
+        ])
+        .env("FLOCK_INSTALLER", &installer_path)
+        .env("FLOCK_APP_EXE", &app_exe)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .map_err(|e| fail(format!("Failed to start Authenticode verification: {e}")))?;
+    if !verify.status.success() {
+        let stderr = String::from_utf8_lossy(&verify.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&verify.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() {
+            stderr
+        } else if !stdout.is_empty() {
+            stdout
+        } else {
+            format!("PowerShell exited with status {}", verify.status)
+        };
+        return Err(fail(format!(
+            "Windows update signature verification failed: {detail}"
+        )));
+    }
     let ps_script = windows_silent_update_ps_script();
 
-    let log_dir = crate::flock_home_dir().join("logs");
-    Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps_script])
+    Command::new(windows_powershell())
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            ps_script,
+        ])
         .env("FLOCK_OLD_PID", &pid_str)
+        .env("FLOCK_INSTALLER_SHA256", &expected_sha256)
         .env("FLOCK_INSTALLER", &installer_path)
         .env("FLOCK_STAGE_DIR", &stage_dir)
         .env("FLOCK_APP_EXE", &app_exe)
-        .env("FLOCK_CLI_HINT", &cli_hint)
         .env("FLOCK_LOG_DIR", &log_dir)
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
@@ -1639,8 +1963,9 @@ async fn install_platform_package(
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| {
-            let _ = std::fs::remove_dir_all(&stage_dir);
-            format!("Failed to launch Windows silent updater helper: {e}")
+            fail(format!(
+                "Failed to launch Windows silent updater helper: {e}"
+            ))
         })?;
 
     emit_progress(
@@ -1666,18 +1991,16 @@ async fn install_platform_package(
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 async fn install_platform_package(
     _app: AppHandle,
-    stage_dir: PathBuf,
+    _stage_dir: PathBuf,
     _package_path: PathBuf,
+    _expected_sha256: String,
 ) -> Result<InstallUpdateResult, String> {
-    let _ = std::fs::remove_dir_all(&stage_dir);
     Err("In-app update installation is only supported on macOS and Windows.".to_string())
 }
 
 fn validate_external_https_url(url: &str) -> Result<String, String> {
     let trimmed = url.trim();
-    if trimmed.is_empty()
-        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
-    {
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err("Invalid external URL".to_string());
     }
     let parsed = reqwest::Url::parse(trimmed).map_err(|_| "Invalid external URL".to_string())?;
@@ -1830,6 +2153,7 @@ mod tests {
     fn select_best_release_respects_prerelease_channel_and_skips_drafts() {
         let only_beta_and_draft = vec![
             make_release("v0.4.0", true, false),
+            make_release("v0.3.1-beta.1", false, false),
             make_release("v0.3.1-beta.2", false, true),
             make_release("v0.3.0", false, false),
         ];
@@ -1929,7 +2253,8 @@ mod tests {
                             body
                         )
                     } else {
-                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
                     };
                     let _ = socket.write_all(resp.as_bytes()).await;
                     let _ = socket.shutdown().await;
@@ -2015,7 +2340,25 @@ notavalidhash  Flock_0.2.6_x64-setup.exe
             parse_sha256_for_asset(sums, "Flock_0.2.6_x86_64.dmg").as_deref(),
             Some("810b8b376b675c11aaabbc2ba8e0e71111223344556677889900aabbccddeeff")
         );
-        assert_eq!(parse_sha256_for_asset(sums, "Flock_0.2.6_x64-setup.exe"), None);
+        assert_eq!(
+            parse_sha256_for_asset(sums, "Flock_0.2.6_x64-setup.exe"),
+            None
+        );
+        let name = "Flock_0.2.6_arm64.dmg";
+        let digest = "ab".repeat(32);
+        let row = format!("{digest}  {name}");
+        assert_eq!(
+            parse_sha256_for_asset(&format!("\u{feff}{row}\r\n"), name),
+            Some(digest.clone())
+        );
+        for bad in [
+            format!("{row}\n{row}"),
+            format!("invalid  {name}\n{row}"),
+            format!("{digest}  subdir/{name}"),
+            format!("{digest}  ..\\{name}"),
+        ] {
+            assert_eq!(parse_sha256_for_asset(&bad, name), None);
+        }
     }
 
     #[test]
@@ -2024,13 +2367,77 @@ notavalidhash  Flock_0.2.6_x64-setup.exe
         assert!(!is_safe_asset_name("../evil.dmg"));
         assert!(!is_safe_asset_name("sub/Flock.dmg"));
 
-        assert!(is_trusted_download_url(
+        assert!(!is_safe_asset_name("Flock.exe:other"));
+        let allowed = |s: &str| trusted_redirect(&reqwest::Url::parse(s).unwrap());
+        assert!(allowed(
             "https://github.com/CC19990113/flock/releases/download/v0.2.6/Flock_0.2.6_arm64.dmg"
         ));
-        assert!(is_trusted_download_url(
+        assert!(allowed(
             "https://objects.githubusercontent.com/github-production-release-asset/123"
         ));
-        assert!(!is_trusted_download_url("https://evil.example.com/Flock.dmg"));
+        assert!(allowed(
+            "https://release-assets.githubusercontent.com/asset?sig=test"
+        ));
+        for url in [
+            "https://evil.example.com/Flock.dmg",
+            "https://github.com/CC19990113/flock/releases/../../other/download",
+            "https://github.com/other/flock/releases/download/v1.2.3/file",
+            "http://objects.githubusercontent.com/asset",
+            "https://objects.githubusercontent.com:8443/asset",
+            "https://user@release-assets.githubusercontent.com/asset",
+            "https://api.github.com/repos/CC19990113/flock/releases-other",
+        ] {
+            assert!(!allowed(url), "unexpected redirect {url}");
+        }
+    }
+
+    #[test]
+    fn install_requires_a_newer_matching_platform_asset_and_manifest_from_one_tag() {
+        let base = format!("{GITHUB_REPO_WEB_BASE_URL}/releases/download");
+        let name = "Flock_1.2.3_x64-setup.exe";
+        let download = format!("{base}/v1.2.3/{name}");
+        let sums = format!("{base}/v1.2.3/SHA256SUMS.txt");
+        let check = |current: &str, url: &str, asset: &str, manifest: &str| {
+            validate_release_download(current, "windows", "x86_64", url, asset, manifest)
+        };
+        assert!(check("1.2.2", &download, name, &sums).is_ok());
+        assert!(check("1.2.3-beta.2", &download, name, &sums).is_ok());
+        assert!(check("1.2.3", &download, name, &sums).is_err());
+        assert!(check("2.0.0", &download, name, &sums).is_err());
+        assert!(check("1.2.2", &download, name, &sums.replace("1.2.3", "1.2.2")).is_err());
+        assert!(check("1.2.2", &download, name, &format!("{sums}?tag=v2")).is_err());
+        assert!(check("1.2.2", &download, "flock.exe", &sums).is_err());
+        assert!(check("1.2.2", &format!("{download}/../flock.exe"), name, &sums).is_err());
+        assert!(check(
+            "1.2.2",
+            "https://objects.githubusercontent.com/asset",
+            name,
+            &sums
+        )
+        .is_err());
+        assert!(
+            validate_release_download("1.2.2", "macos", "aarch64", &download, name, &sums).is_err()
+        );
+        let tagged = |current: &str, version: &str| {
+            check(
+                current,
+                &download.replace("1.2.3", version),
+                &name.replace("1.2.3", version),
+                &sums.replace("1.2.3", version),
+            )
+        };
+        assert!(tagged("1.2.2", "1.2.3-beta.1").is_err());
+        assert!(tagged("1.2.2-beta.1", "1.2.3-beta.1").is_ok());
+        for invalid in ["1.2.3+", "1.2.3+a+b", "1.2.3+a..b", "1.2.3+a/b"] {
+            assert!(tagged("1.2.2", invalid).is_err());
+        }
+        assert!(check(
+            "1.2.2",
+            &download.replace("1.2.3", "1.2.3%2Bbuild.1"),
+            &name.replace("1.2.3", "1.2.3+build.1"),
+            &sums.replace("1.2.3", "1.2.3%2Bbuild.1")
+        )
+        .is_ok());
     }
 
     #[test]
@@ -2058,6 +2465,25 @@ notavalidhash  Flock_0.2.6_x64-setup.exe
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn update_stage_guard_cleans_failures_and_preserves_detached_work() {
+        let tmp = TempDirGuard::new("flock-update-stage-guard");
+        let kept = update_stage_in(&tmp.0).unwrap();
+        let marker = kept.path().join("payload");
+        std::fs::write(&marker, "verified").unwrap();
+        let failed_stage;
+        {
+            let failed = update_stage_in(&tmp.0).unwrap();
+            failed_stage = failed.path().to_path_buf();
+            assert_ne!(kept.path(), failed.path());
+            std::fs::write(failed.path().join("partial"), "incomplete").unwrap();
+        }
+        assert!(!failed_stage.exists());
+        let kept_stage = kept.keep();
+        assert!(kept_stage.is_dir());
+        assert_eq!(std::fs::read_to_string(marker).unwrap(), "verified");
     }
 
     #[test]
@@ -2098,9 +2524,53 @@ notavalidhash  Flock_0.2.6_x64-setup.exe
     }
 
     #[test]
+    fn apple_team_id_requires_a_stable_signing_identity() {
+        assert_eq!(
+            apple_team_id("Identifier=ai.flock.desktop\nTeamIdentifier=ABC123DE45\n").unwrap(),
+            "ABC123DE45"
+        );
+        for details in [
+            "",
+            "TeamIdentifier=not set",
+            "TeamIdentifier=ABC123DE45\"",
+            "TeamIdentifier=abcdefghij",
+        ] {
+            assert!(apple_team_id(details).is_err());
+        }
+    }
+
+    #[test]
     fn windows_update_ps_script_avoids_macos_service_commands_and_keeps_update_steps() {
         let script = windows_silent_update_ps_script();
 
+        let wait = script.find("Start-Sleep -Milliseconds 250").unwrap();
+        let verify = script
+            .find("Get-FlockPublisher $env:FLOCK_INSTALLER")
+            .unwrap();
+        assert!(script.find("try {").unwrap() < wait && wait < verify);
+        let stop = script
+            .find("Stop-Process -InputObject $process -Force -ErrorAction Stop")
+            .unwrap();
+        assert!(verify < stop);
+        assert!(!script.contains("Stop-Process -Id $process.Id"));
+        let install = script
+            .find("Start-Process -FilePath $env:FLOCK_INSTALLER")
+            .unwrap();
+        assert!(verify < install);
+        let apply_continue = script.find("$ErrorActionPreference = 'Continue'").unwrap();
+        let relaunch = script
+            .find("Start-Process -FilePath $flockApp -ErrorAction Stop")
+            .unwrap();
+        let rethrow_apply = script.find("if ($applyFailure)").unwrap();
+        assert!(install < apply_continue && apply_continue < relaunch && relaunch < rethrow_apply);
+        let catch = script
+            .find("} catch {\n  $message = $_.Exception.Message")
+            .unwrap();
+        let finally = script.rfind("} finally {").unwrap();
+        assert!(rethrow_apply < catch && catch < finally);
+        assert!(script.contains("update-sync.log"));
+        assert!(script.contains("Add-Content -LiteralPath $logFile"));
+        assert!(script[finally..].contains("Remove-Item -LiteralPath $env:FLOCK_STAGE_DIR"));
         assert!(!script.contains("service stop"));
         assert!(!script.contains("service restart"));
         assert!(!script.contains("$prevFlock"));
@@ -2110,14 +2580,81 @@ notavalidhash  Flock_0.2.6_x64-setup.exe
 
         assert!(script.contains("Get-Process -Name 'flock','flock-desktop'"));
         assert!(script.contains("Get-Process -Name 'flock-desktop'"));
-        assert!(script.contains("StartsWith($installRoot"));
-        assert!(script.contains("Stop-Process -Force"));
+        assert!(script.contains("$exactPaths"));
+        assert!(script.contains("$normalizePath"));
+        assert!(script.contains("try { $_.Path } catch { $null }"));
+        assert!(script.contains("already exited"));
+        assert!(script.contains("$applyFailure"));
+        assert!(!script.contains("StartsWith($installRoot"));
+        assert!(!script.contains("$installRoot"));
+        assert!(script.contains("If Windows cannot disclose the image path"));
+        assert!(script.contains("return $false"));
+        assert!(script.contains("resources\\flock.exe"));
+        assert!(!script.contains("FLOCK_CLI_HINT"));
+        assert!(script.find("$_.Handle").unwrap() < stop);
+        assert!(script.find("ComputeHash($installerLock)").unwrap() < verify);
+        assert!(script.find("Get-FlockPublisher $installed").unwrap() < apply_continue);
+        assert!(script.contains("PathType Leaf"));
+        assert!(!script.contains("Get-Command flock.exe"));
         assert!(script.contains("'/S'"));
         assert!(script.contains("-Wait"));
         assert!(script.contains("apply all"));
+        assert!(script.contains("$applyExitCode"));
+        assert!(script.contains("Flock CLI executable was not found"));
+        assert!(script.contains("PositionMessage"));
         assert!(script.contains("update-sync.log"));
-        assert!(script.contains("flock-desktop.exe"));
+        assert!(script.contains("$flockApp = $env:FLOCK_APP_EXE"));
         assert!(script.contains("Start-Process -FilePath $flockApp"));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_update_ps_script_parses_and_enforces_exact_paths_and_stderr_handling() {
+        let root = tempfile::tempdir().unwrap();
+        let harness = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/windows-updater.ps1");
+        let output = Command::new(windows_powershell())
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ])
+            .arg(harness)
+            .env("FLOCK_TEST_ROOT", root.path())
+            .env("FLOCK_TEST_SCRIPT", windows_silent_update_ps_script())
+            .env(
+                "FLOCK_TEST_STOP_DAEMON",
+                include_str!("stop-windows-daemon.ps1"),
+            )
+            .output()
+            .expect("failed to launch powershell.exe");
+        assert!(
+            output.status.success(),
+            "PowerShell check failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn daemon_stop_requires_a_healthy_outdated_version_and_positive_pid() {
+        let mut payload = DaemonHealthPayload {
+            ok: true,
+            version: "1.0.0-beta.2".into(),
+            pid: Some(4242),
+        };
+        assert_eq!(outdated_daemon_pid(&payload, "1.0.0"), Some(4242));
+        for version in ["1.0.0-beta.1", "1.0.0-beta.2", "invalid"] {
+            assert_eq!(outdated_daemon_pid(&payload, version), None);
+        }
+        payload.ok = false;
+        assert_eq!(outdated_daemon_pid(&payload, "1.0.0"), None);
+        payload.ok = true;
+        for pid in [None, Some(0)] {
+            payload.pid = pid;
+            assert_eq!(outdated_daemon_pid(&payload, "1.0.0"), None);
+        }
     }
 
     #[test]
@@ -2176,7 +2713,7 @@ notavalidhash  Flock_0.2.6_x64-setup.exe
         let matched = wait_for_daemon_health(
             &client,
             &health_url,
-            Some("0.2.12"),
+            "0.2.12",
             Instant::now() + Duration::from_secs(3),
         )
         .await;

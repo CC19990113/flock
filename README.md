@@ -170,6 +170,8 @@ Prebuilt installers bundle **Flock Desktop**, **`flock` CLI (including `flockd`)
 | **Windows x64** (NSIS Installer) | `Flock_<version>_x64-setup.exe` | Recommended installer; supports in-app `/S` silent upgrades, config under `%USERPROFILE%\.config\flock` |
 | **Windows x64** (MSI / Standalone CLI) | `Flock_<version>_x64_en-US.msi` / `flock.exe` | Enterprise MSI package, or single-file CLI + `flockd` daemon binary |
 
+Use a [signed release](docs/release-signing.md). If the publisher is missing or unexpected, stop and check the release. A new Windows download may still trigger SmartScreen.
+
 Launch **Flock Desktop** and open **Harnesses** to detect and wire installed local clients in one click; future releases can be upgraded in-app under **Settings → Software Update** with mandatory `SHA256SUMS.txt` verification.
 
 ---

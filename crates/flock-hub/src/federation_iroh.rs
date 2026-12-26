@@ -43,7 +43,38 @@ const LATEST_RELEASE_TTL: Duration = Duration::from_secs(30 * 60);
 const LATEST_RELEASE_RETRY_AFTER: Duration = Duration::from_secs(2 * 60);
 /// Per-request timeout for the release-detection `HEAD` probes.
 const RELEASE_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CHECKSUM_MANIFEST_BYTES: usize = 64 * 1024;
 const SWAP_MAX_ATTEMPTS: u32 = 5;
+
+struct GithubReleases {
+    web: String,
+    api: String,
+}
+
+impl GithubReleases {
+    fn official() -> Self {
+        Self {
+            web: format!("https://github.com/{GITHUB_REPO}/releases"),
+            api: format!("https://api.github.com/repos/{GITHUB_REPO}/releases"),
+        }
+    }
+
+    fn direct_tag_release_urls(&self, tag: &str, asset_name: &str) -> (String, String) {
+        let base = format!("{}/download/{tag}", self.web);
+        (
+            format!("{base}/{asset_name}"),
+            format!("{base}/SHA256SUMS.txt"),
+        )
+    }
+
+    fn direct_latest_release_urls(&self, asset_name: &str) -> (String, String) {
+        let base = format!("{}/latest/download", self.web);
+        (
+            format!("{base}/{asset_name}"),
+            format!("{base}/SHA256SUMS.txt"),
+        )
+    }
+}
 
 /// `(binary path, mtime, length, probed version)` so that an in-place binary replacement at the
 /// same path invalidates the cached `--version` probe immediately.
@@ -156,6 +187,7 @@ struct ActiveSidecarRuntime {
 pub struct IrohGateway {
     flock_home: PathBuf,
     key_path: PathBuf,
+    releases: GithubReleases,
     runtime: RwLock<Option<ActiveSidecarRuntime>>,
     reconcile_lock: TokioMutex<()>,
     last_error: RwLock<Option<String>>,
@@ -177,6 +209,7 @@ impl IrohGateway {
         Self {
             flock_home,
             key_path,
+            releases: GithubReleases::official(),
             runtime: RwLock::new(None),
             reconcile_lock: TokioMutex::new(()),
             last_error: RwLock::new(None),
@@ -381,7 +414,7 @@ impl IrohGateway {
         Some(normalize_federation_url(&raw))
     }
 
-    /// Starts an asynchronous download & SHA-256 verified installation of `flock-iroh-gateway`.
+    /// Installs the optional gateway. GitHub releases require a matching SHA-256 digest.
     pub async fn start_install_module(&self, state: &Arc<HubState>) -> Result<IrohModuleActionResponse> {
         if let Some(existing) = self.resolve_binary_path() {
             let version = self.probe_binary_version(&existing).await;
@@ -509,8 +542,10 @@ impl IrohGateway {
             return;
         };
         let pkg_version = env!("CARGO_PKG_VERSION");
-        let latest_url = format!("https://github.com/{GITHUB_REPO}/releases/latest");
-        let (pkg_asset_url, _) = direct_tag_release_urls(&format!("v{pkg_version}"), asset_name);
+        let latest_url = format!("{}/latest", self.releases.web);
+        let (pkg_asset_url, _) = self
+            .releases
+            .direct_tag_release_urls(&format!("v{pkg_version}"), asset_name);
         let client = match release_probe_client() {
             Ok(c) => c,
             Err(_) => return,
@@ -541,9 +576,9 @@ impl IrohGateway {
 
     /// Starts an asynchronous in-place upgrade of the managed `flock-iroh-gateway`.
     ///
-    /// The running sidecar keeps serving while the new binary downloads and is SHA-256 verified;
-    /// only then is it stopped, the binary swapped atomically (with `.bak` rollback), and the
-    /// supervisor notified to restart it on the new version.
+    /// The running sidecar keeps serving during download and release verification.
+    /// Only then is it stopped, the binary swapped (with `.bak` rollback), and
+    /// the supervisor notified to restart it on the new version.
     pub async fn start_update_module(
         &self,
         state: &Arc<HubState>,
@@ -650,10 +685,7 @@ impl IrohGateway {
         self.shutdown_locked(state).await;
         let swapped = swap_binary_atomically(&target, &part).await;
         *self.cached_version.write().await = None;
-        if let Err(e) = swapped {
-            let _ = std::fs::remove_file(&part);
-            return Err(e);
-        }
+        swapped?;
         Ok(target)
     }
 
@@ -700,11 +732,8 @@ impl IrohGateway {
 
     async fn download_and_install_inner(&self, state: &Arc<HubState>) -> Result<PathBuf> {
         let (target_path, tmp_path) = self.download_verified_part(state, None).await?;
-        if target_path.exists() {
-            let _ = std::fs::remove_file(&target_path);
-        }
-        std::fs::rename(&tmp_path, &target_path).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp_path);
+        // Another installer may have finished while we were downloading.
+        tmp_path.persist_noclobber(&target_path).map_err(|e| {
             FlockError::Internal(format!(
                 "finalize Iroh module at {} failed: {e}",
                 target_path.display()
@@ -713,13 +742,12 @@ impl IrohGateway {
         Ok(target_path)
     }
 
-    /// Downloads the platform gateway asset into `<managed>.part`, verifying `SHA256SUMS.txt`
-    /// when published. Returns `(managed_target, verified_part)` without touching the target.
+    /// Stage on the target volume. Only an explicit URL override can omit the release manifest.
     async fn download_verified_part(
         &self,
         state: &Arc<HubState>,
         preferred_tag: Option<&str>,
-    ) -> Result<(PathBuf, PathBuf)> {
+    ) -> Result<(PathBuf, tempfile::TempPath)> {
         let asset_name = release_asset_name().ok_or_else(|| {
             FlockError::InvalidRequest(format!(
                 "unsupported platform {}/{} for prebuilt flock-iroh-gateway",
@@ -729,8 +757,7 @@ impl IrohGateway {
         })?;
 
         let ua = format!("flock/{}", env!("CARGO_PKG_VERSION"));
-        let (mut resp, download_url, sha256_sums_url) = if let Ok(direct) =
-            std::env::var("FLOCK_IROH_DOWNLOAD_URL")
+        let (mut resp, expected_sha) = if let Ok(direct) = std::env::var("FLOCK_IROH_DOWNLOAD_URL")
             && !direct.trim().is_empty()
         {
             let url = direct.trim().to_string();
@@ -742,57 +769,56 @@ impl IrohGateway {
                 .send()
                 .await
                 .map_err(|e| FlockError::Internal(format!("download request failed: {e}")))?;
-            (r, url, None)
+            if !r.status().is_success() {
+                return Err(FlockError::Internal(format!(
+                    "download failed with HTTP {} from {url}",
+                    r.status()
+                )));
+            }
+            // A user-supplied standalone binary has no release manifest contract.
+            (r, None)
         } else {
-            open_github_release_download(&state.http_client, asset_name, &ua, preferred_tag).await?
-        };
-
-        if !resp.status().is_success() {
-            return Err(FlockError::Internal(format!(
-                "download failed with HTTP {} from {download_url}",
-                resp.status()
-            )));
-        }
-
-        let expected_sha = match sha256_sums_url {
-            Some(ref sums_url) => fetch_expected_sha256(&state.http_client, sums_url, asset_name)
-                .await
-                .ok()
-                .flatten(),
-            None => None,
+            let (response, sums_url) = open_github_release_download(
+                &self.releases,
+                &state.http_client,
+                asset_name,
+                &ua,
+                preferred_tag,
+            )
+            .await?;
+            let digest = fetch_expected_sha256(&state.http_client, &sums_url, asset_name).await?;
+            (response, Some(digest))
         };
 
         let target_path = self.managed_binary_path();
-        if let Some(parent) = target_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                FlockError::Internal(format!("create {} failed: {e}", parent.display()))
-            })?;
-        }
-        let tmp_path = target_path.with_extension("part");
-        let _ = std::fs::remove_file(&tmp_path);
+        let parent = target_path.parent().expect("managed gateway is under bin");
+        std::fs::create_dir_all(parent).map_err(|e| {
+            FlockError::Internal(format!("create {} failed: {e}", parent.display()))
+        })?;
+        // Own a unique file until the final rename. A failed download, flush or
+        // verification drops only this attempt's partial file.
+        let (file, tmp_path) = tempfile::Builder::new()
+            .prefix(".flock-iroh-")
+            .suffix(".part")
+            .tempfile_in(parent)
+            .map_err(|e| FlockError::Internal(format!("create Iroh download file failed: {e}")))?
+            .into_parts();
+        let mut file = tokio::fs::File::from_std(file);
 
         let total_bytes = resp.content_length();
         let mut downloaded: u64 = 0;
         let mut last_pct: u8 = 0;
         let mut hasher = Sha256::new();
-        let mut file = tokio::fs::File::create(&tmp_path).await.map_err(|e| {
-            FlockError::Internal(format!("create temp file {} failed: {e}", tmp_path.display()))
-        })?;
 
-        while let Some(chunk) = match resp.chunk().await {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = tokio::fs::remove_file(&tmp_path).await;
-                return Err(FlockError::Internal(format!(
-                    "download stream interrupted: {e}"
-                )));
-            }
-        } {
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| FlockError::Internal(format!("download stream interrupted: {e}")))?
+        {
             hasher.update(&chunk);
-            if let Err(e) = file.write_all(&chunk).await {
-                let _ = tokio::fs::remove_file(&tmp_path).await;
-                return Err(FlockError::Internal(format!("write download chunk failed: {e}")));
-            }
+            file.write_all(&chunk)
+                .await
+                .map_err(|e| FlockError::Internal(format!("write download chunk failed: {e}")))?;
             downloaded += chunk.len() as u64;
             if let Some(total) = total_bytes
                 && total > 0
@@ -805,13 +831,12 @@ impl IrohGateway {
                 }
             }
         }
-        file.flush().await.map_err(|e| {
-            FlockError::Internal(format!("flush temp download file failed: {e}"))
-        })?;
+        file.flush()
+            .await
+            .map_err(|e| FlockError::Internal(format!("flush temp download file failed: {e}")))?;
         drop(file);
 
         if downloaded < 1024 {
-            let _ = std::fs::remove_file(&tmp_path);
             return Err(FlockError::Internal(
                 "downloaded Iroh module file is unexpectedly small".to_string(),
             ));
@@ -823,8 +848,7 @@ impl IrohGateway {
                 .iter()
                 .map(|b| format!("{b:02x}"))
                 .collect::<String>();
-            if !actual.eq_ignore_ascii_case(&expected) {
-                let _ = std::fs::remove_file(&tmp_path);
+            if actual != expected {
                 return Err(FlockError::Internal(format!(
                     "SHA-256 checksum mismatch for {asset_name} (expected {expected}, got {actual})"
                 )));
@@ -834,7 +858,9 @@ impl IrohGateway {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755));
+            std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755)).map_err(
+                |e| FlockError::Internal(format!("set Iroh executable mode failed: {e}")),
+            )?;
         }
 
         Ok((target_path, tmp_path))
@@ -1882,39 +1908,26 @@ async fn swap_binary_atomically(target: &Path, part: &Path) -> Result<()> {
     swap_binary_with(target, part, |from, to| std::fs::rename(from, to)).await
 }
 
-fn direct_tag_release_urls(tag: &str, asset_name: &str) -> (String, String) {
-    (
-        format!("https://github.com/{GITHUB_REPO}/releases/download/{tag}/{asset_name}"),
-        format!("https://github.com/{GITHUB_REPO}/releases/download/{tag}/SHA256SUMS.txt"),
-    )
-}
-
-fn direct_latest_release_urls(asset_name: &str) -> (String, String) {
-    (
-        format!("https://github.com/{GITHUB_REPO}/releases/latest/download/{asset_name}"),
-        format!("https://github.com/{GITHUB_REPO}/releases/latest/download/SHA256SUMS.txt"),
-    )
-}
-
-/// Opens the download stream for `asset_name`, preferring direct `github.com/releases/download`
-/// URLs (which bypass `api.github.com`'s 60 req/hr unauthenticated IP rate limit) and falling back
-/// to the GitHub Releases API only when both direct tag and `/latest/` return 404.
+/// Prefer direct URLs to avoid the GitHub API rate limit. Once an asset is
+/// selected, its own manifest is mandatory. Never retry a different release
+/// after a verification error.
 async fn open_github_release_download(
+    releases: &GithubReleases,
     client: &reqwest::Client,
     asset_name: &str,
     ua: &str,
     preferred_tag: Option<&str>,
-) -> Result<(reqwest::Response, String, Option<String>)> {
+) -> Result<(reqwest::Response, String)> {
     let exact_tag = format!("v{}", env!("CARGO_PKG_VERSION"));
     let mut direct_candidates = Vec::with_capacity(3);
     if let Some(tag) = preferred_tag.map(str::trim).filter(|t| !t.is_empty()) {
         let tag = format!("v{}", tag.trim_start_matches(['v', 'V']));
-        if tag != exact_tag {
-            direct_candidates.push(direct_tag_release_urls(&tag, asset_name));
+        if tag != exact_tag && valid_release_component(&tag) {
+            direct_candidates.push(releases.direct_tag_release_urls(&tag, asset_name));
         }
     }
-    direct_candidates.push(direct_tag_release_urls(&exact_tag, asset_name));
-    direct_candidates.push(direct_latest_release_urls(asset_name));
+    direct_candidates.push(releases.direct_tag_release_urls(&exact_tag, asset_name));
+    direct_candidates.push(releases.direct_latest_release_urls(asset_name));
 
     for (dl_url, sums_url) in direct_candidates {
         match client
@@ -1925,7 +1938,7 @@ async fn open_github_release_download(
             .await
         {
             Ok(resp) if resp.status().is_success() => {
-                return Ok((resp, dl_url, Some(sums_url)));
+                return Ok((resp, sums_url));
             }
             Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
                 continue;
@@ -1942,7 +1955,8 @@ async fn open_github_release_download(
         }
     }
 
-    let (api_dl_url, api_sums_url) = resolve_github_release_asset(client, asset_name).await?;
+    let (api_dl_url, api_sums_url) =
+        resolve_github_release_asset(releases, client, asset_name).await?;
     let resp = client
         .get(&api_dl_url)
         .header("User-Agent", ua)
@@ -1950,16 +1964,23 @@ async fn open_github_release_download(
         .send()
         .await
         .map_err(|e| FlockError::Internal(format!("download request failed: {e}")))?;
-    Ok((resp, api_dl_url, api_sums_url))
+    if !resp.status().is_success() {
+        return Err(FlockError::Internal(format!(
+            "download failed with HTTP {} from {api_dl_url}",
+            resp.status()
+        )));
+    }
+    Ok((resp, api_sums_url))
 }
 
 async fn resolve_github_release_asset(
+    releases: &GithubReleases,
     client: &reqwest::Client,
     asset_name: &str,
-) -> Result<(String, Option<String>)> {
+) -> Result<(String, String)> {
     let ua = format!("flock/{}", env!("CARGO_PKG_VERSION"));
     let exact_tag = format!("v{}", env!("CARGO_PKG_VERSION"));
-    let exact_url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/tags/{exact_tag}");
+    let exact_url = format!("{}/tags/{exact_tag}", releases.api);
 
     if let Ok(resp) = client
         .get(&exact_url)
@@ -1970,12 +1991,12 @@ async fn resolve_github_release_asset(
         .await
         && resp.status().is_success()
         && let Ok(rel) = resp.json::<Value>().await
-        && let Some(found) = extract_asset_pair(&rel, asset_name)
+        && let Some(found) = extract_asset_pair(releases, &rel, asset_name)?
     {
         return Ok(found);
     }
 
-    let list_url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases?per_page=15");
+    let list_url = format!("{}?per_page=15", releases.api);
     let resp = client
         .get(&list_url)
         .header("User-Agent", &ua)
@@ -1990,12 +2011,12 @@ async fn resolve_github_release_asset(
             resp.status()
         )));
     }
-    let releases: Vec<Value> = resp
+    let results: Vec<Value> = resp
         .json()
         .await
         .map_err(|e| FlockError::Internal(format!("parse GitHub releases JSON failed: {e}")))?;
-    for rel in releases {
-        if let Some(found) = extract_asset_pair(&rel, asset_name) {
+    for rel in results {
+        if let Some(found) = extract_asset_pair(releases, &rel, asset_name)? {
             return Ok(found);
         }
     }
@@ -2005,50 +2026,118 @@ async fn resolve_github_release_asset(
     )))
 }
 
-fn extract_asset_pair(release: &Value, asset_name: &str) -> Option<(String, Option<String>)> {
-    let assets = release.get("assets")?.as_array()?;
-    let mut main_url: Option<String> = None;
-    let mut sums_url: Option<String> = None;
-    for a in assets {
-        let name = a.get("name").and_then(Value::as_str)?;
-        let dl = a.get("browser_download_url").and_then(Value::as_str)?;
-        if name == asset_name {
-            main_url = Some(dl.to_string());
-        } else if name == "SHA256SUMS.txt" {
-            sums_url = Some(dl.to_string());
+fn valid_release_component(name: &str) -> bool {
+    !name.is_empty()
+        && !matches!(name, "." | "..")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-+".contains(&b))
+}
+
+/// Only releases without this platform's gateway can be skipped. An incomplete
+/// pair is an error, even if an older release has both files.
+fn extract_asset_pair(
+    releases: &GithubReleases,
+    release: &Value,
+    asset_name: &str,
+) -> Result<Option<(String, String)>> {
+    let Some(assets) = release.get("assets").and_then(Value::as_array) else {
+        return Ok(None);
+    };
+    if !assets.iter().any(|a| a["name"] == asset_name) {
+        return Ok(None);
+    }
+    let tag = release["tag_name"]
+        .as_str()
+        .filter(|tag| valid_release_component(tag))
+        .ok_or_else(|| FlockError::Internal("invalid GitHub release tag".into()))?;
+    let (download, sums) = releases.direct_tag_release_urls(tag, asset_name);
+    for (name, expected) in [(asset_name, &download), ("SHA256SUMS.txt", &sums)] {
+        let mut matches = assets.iter().filter(|a| a["name"] == name);
+        let url = matches
+            .next()
+            .and_then(|a| a["browser_download_url"].as_str())
+            .ok_or_else(|| {
+                FlockError::Internal(format!("GitHub release {tag} is missing {name}"))
+            })?;
+        if matches.next().is_some() || url.replace("%2B", "+").replace("%2b", "+") != *expected {
+            return Err(FlockError::Internal(format!(
+                "duplicate or invalid {name} URL in GitHub release {tag}"
+            )));
         }
     }
-    main_url.map(|u| (u, sums_url))
+    Ok(Some((download, sums)))
 }
 
 async fn fetch_expected_sha256(
     client: &reqwest::Client,
     sums_url: &str,
     asset_name: &str,
-) -> Result<Option<String>> {
-    let resp = client
+) -> Result<String> {
+    let mut resp = client
         .get(sums_url)
         .header("User-Agent", format!("flock/{}", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(15))
         .send()
         .await
         .map_err(|e| FlockError::Internal(format!("fetch SHA256SUMS.txt failed: {e}")))?;
-    if !resp.status().is_success() {
-        return Ok(None);
+    // Partial content could hide a later conflicting row.
+    if resp.status() != reqwest::StatusCode::OK {
+        return Err(FlockError::Internal(format!(
+            "fetch SHA256SUMS.txt failed with HTTP {}",
+            resp.status()
+        )));
     }
-    let text = resp.text().await.unwrap_or_default();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        let mut parts = trimmed.split_whitespace();
-        let Some(hash) = parts.next() else { continue };
-        let Some(file) = parts.next() else { continue };
-        let clean_file = file.trim_start_matches('*');
-        if clean_file == asset_name && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| FlockError::Internal(format!("read SHA256SUMS.txt failed: {e}")))?
+    {
+        if chunk.len() > MAX_CHECKSUM_MANIFEST_BYTES - bytes.len() {
+            return Err(FlockError::Internal("SHA256SUMS.txt is too large".into()));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| FlockError::Internal("invalid UTF-8 in SHA256SUMS.txt".into()))?;
+    parse_expected_sha256(text, asset_name)
+}
+
+fn parse_expected_sha256(text: &str, asset_name: &str) -> Result<String> {
+    let mut digest = None;
+    for (index, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.split_ascii_whitespace();
+        let hash = fields.next().unwrap_or_default();
+        let file = fields.next().unwrap_or_default();
+        let file = file.strip_prefix('*').unwrap_or(file);
+        let file = file.strip_prefix("./").unwrap_or(file);
+        if hash.len() != 64
+            || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+            || !valid_release_component(file)
+            || fields.next().is_some()
         {
-            return Ok(Some(hash.to_ascii_lowercase()));
+            return Err(FlockError::Internal(format!(
+                "invalid SHA256SUMS.txt entry at line {}",
+                index + 1
+            )));
+        }
+        if file == asset_name {
+            if digest.is_some() {
+                return Err(FlockError::Internal(format!(
+                    "duplicate SHA256SUMS.txt entry for {asset_name}"
+                )));
+            }
+            digest = Some(hash);
         }
     }
-    Ok(None)
+    digest
+        .map(str::to_ascii_lowercase)
+        .ok_or_else(|| FlockError::Internal(format!("SHA256SUMS.txt missing {asset_name}")))
 }
 
 #[cfg(test)]
@@ -2057,8 +2146,9 @@ mod tests {
 
     #[test]
     fn direct_release_urls_target_github_download_without_api_host() {
+        let releases = GithubReleases::official();
         let (dl, sums) =
-            direct_tag_release_urls("v0.3.0", "flock-iroh-gateway-aarch64-apple-darwin");
+            releases.direct_tag_release_urls("v0.3.0", "flock-iroh-gateway-aarch64-apple-darwin");
         assert_eq!(
             dl,
             "https://github.com/CC19990113/flock/releases/download/v0.3.0/flock-iroh-gateway-aarch64-apple-darwin"
@@ -2070,7 +2160,7 @@ mod tests {
         assert!(!dl.contains("api.github.com"));
 
         let (latest_dl, latest_sums) =
-            direct_latest_release_urls("flock-iroh-gateway-x86_64-pc-windows-msvc.exe");
+            releases.direct_latest_release_urls("flock-iroh-gateway-x86_64-pc-windows-msvc.exe");
         assert_eq!(
             latest_dl,
             "https://github.com/CC19990113/flock/releases/latest/download/flock-iroh-gateway-x86_64-pc-windows-msvc.exe"
@@ -2081,6 +2171,7 @@ mod tests {
         );
     }
 
+    use axum::{Router, http::StatusCode, routing::get};
     use flock_core::FederationConfig;
     use flock_store::FlockStore;
     use tokio::io::AsyncReadExt;
@@ -2110,9 +2201,63 @@ mod tests {
     }
 
     fn test_state() -> (tempfile::TempDir, Arc<HubState>) {
+        test_state_with_releases(GithubReleases::official())
+    }
+
+    fn test_state_with_releases(releases: GithubReleases) -> (tempfile::TempDir, Arc<HubState>) {
         let dir = tempfile::tempdir().unwrap();
         let store = FlockStore::open(dir.path()).unwrap();
-        (dir, HubState::new(store))
+        let mut state = HubState::new(store);
+        let hub = Arc::get_mut(&mut state).unwrap();
+        hub.http_client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut gateway = IrohGateway::new(&dir.path().join("federation.json"));
+        gateway.releases = releases;
+        Arc::get_mut(&mut hub.federation).unwrap().iroh = Arc::new(gateway);
+        (dir, state)
+    }
+
+    // Exercise the real GitHub selection and verification paths over loopback,
+    // without opting into FLOCK_IROH_DOWNLOAD_URL or changing process-wide URLs.
+    async fn mock_release_state(
+        routes: impl FnOnce(&GithubReleases) -> Router,
+    ) -> (tempfile::TempDir, Arc<HubState>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let releases = GithubReleases {
+            web: format!("{base}/releases"),
+            api: format!("{base}/api/releases"),
+        };
+        let app = routes(&releases);
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        test_state_with_releases(releases)
+    }
+
+    async fn wait_for_download(gw: &IrohGateway) -> DownloadState {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let dl = gw.download_state.read().await.clone();
+                if !dl.downloading {
+                    return dl;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("Iroh download did not finish")
+    }
+
+    // Seed the version cache so status and update tests need no executable fixture on Windows.
+    async fn seed_managed_gateway(gw: &IrohGateway, version: &str) {
+        let path = gw.managed_binary_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"old-binary").unwrap();
+        let meta = std::fs::metadata(&path).unwrap();
+        *gw.cached_version.write().await = Some((
+            path,
+            meta.modified().ok(),
+            Some(meta.len()),
+            Some(version.to_string()),
+        ));
     }
 
     #[cfg(unix)]
@@ -2127,6 +2272,274 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::rename(&tmp, path).unwrap();
+    }
+
+    // Independent SHA-256 fixtures for these two simulated gateway payloads.
+    const FIRST: &[u8] = &[b'A'; 2048];
+    const FIRST_SHA: &str = "3a34c8dc4aec1554c04e0d0e61179d08362b329029db4632f5f086c37be74caa";
+    const NEXT: &[u8] = &[b'B'; 4096];
+    const NEXT_SHA: &str = "725bcd6c66d02acf6ebeab9c92410e010ea22e336876256aaf05a211f4ce1902";
+
+    fn release_files(path: &str, body: &'static [u8], status: StatusCode, sums: Vec<u8>) -> Router {
+        let name = release_asset_name().unwrap();
+        Router::new()
+            .route(&format!("{path}/{name}"), get(move || async move { body }))
+            .route(
+                &format!("{path}/SHA256SUMS.txt"),
+                get(move || async move { (status, sums) }),
+            )
+    }
+
+    #[tokio::test]
+    async fn github_install_and_update_require_a_valid_manifest() {
+        let _env = ENV_LOCK.lock().await;
+        clear_iroh_env();
+        let Some(name) = release_asset_name() else {
+            return;
+        };
+        let row = format!("{FIRST_SHA}  {name}\n");
+        let path = format!("/releases/download/v{}", env!("CARGO_PKG_VERSION"));
+        let bad = |text: String, error| (StatusCode::OK, text.into_bytes(), error);
+        for (status, sums, error) in [
+            (StatusCode::NOT_FOUND, vec![], "404"),
+            (StatusCode::INTERNAL_SERVER_ERROR, vec![], "500"),
+            (StatusCode::PARTIAL_CONTENT, row.as_bytes().to_vec(), "206"),
+            (StatusCode::OK, [row.as_bytes(), &[0xff]].concat(), "UTF-8"),
+            bad(String::new(), "missing"),
+            bad(" ".repeat(MAX_CHECKSUM_MANIFEST_BYTES + 1), "too large"),
+            bad(format!("{FIRST_SHA}  {name}.zip"), "missing"),
+            bad(format!("bad  {name}\n{row}"), "invalid"),
+            bad(format!("{row}{row}"), "duplicate"),
+            bad(format!("{row}{NEXT_SHA}  {name}"), "duplicate"),
+            bad(format!("{row}{FIRST_SHA} *./{name}"), "duplicate"),
+            bad(format!("{FIRST_SHA}  {name} trailing"), "invalid"),
+            bad(format!("{NEXT_SHA}  {name}"), "mismatch"),
+        ] {
+            let (_dir, state) =
+                mock_release_state(|_| release_files(&path, FIRST, status, sums)).await;
+            let gw = &state.federation.iroh;
+            let managed = gw.managed_binary_path();
+            let err = gw
+                .download_and_install_inner(&state)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(error), "expected {error}, got {err}");
+            assert!(!managed.exists());
+
+            seed_managed_gateway(gw, "0.2.0").await;
+            let backup = backup_path(&managed);
+            std::fs::write(&backup, b"previous-backup").unwrap();
+            // An error must surface without even entering the shutdown/swap section.
+            let _guard = gw.reconcile_lock.lock().await;
+            assert!(gw.start_update_module(&state).await.unwrap().downloading);
+            let dl = wait_for_download(gw).await;
+            assert_eq!(dl.progress, None);
+            assert_eq!(dl.error.as_deref(), Some(err.as_str()));
+            assert_eq!(std::fs::read(&managed).unwrap(), b"old-binary");
+            assert_eq!(std::fs::read(&backup).unwrap(), b"previous-backup");
+            assert_eq!(
+                std::fs::read_dir(managed.parent().unwrap())
+                    .unwrap()
+                    .count(),
+                2
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn github_install_and_preferred_tag_update_verify_matching_assets() {
+        let _env = ENV_LOCK.lock().await;
+        clear_iroh_env();
+        let Some(name) = release_asset_name() else {
+            return;
+        };
+        let path = format!("/releases/download/v{}", env!("CARGO_PKG_VERSION"));
+        let package = |path: &str, body: &'static [u8], hash: &str| {
+            let hash = hash.to_ascii_uppercase();
+            let sums = format!("\u{feff}# release\r\n{hash}  flock.exe\r\n{hash} *./{name}\r\n");
+            release_files(path, body, StatusCode::OK, sums.into_bytes())
+        };
+        let (_dir, state) = mock_release_state(|_| {
+            package(&path, FIRST, FIRST_SHA).merge(package(
+                "/releases/download/v9.8.7",
+                NEXT,
+                NEXT_SHA,
+            ))
+        })
+        .await;
+        let gw = &state.federation.iroh;
+        let target = gw.download_and_install_inner(&state).await.unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), FIRST);
+        gw.store_latest_release(&state, Some("9.8.7".into()), Instant::now())
+            .await;
+        assert!(gw.start_update_module(&state).await.unwrap().downloading);
+        let dl = wait_for_download(gw).await;
+        assert_eq!(dl.error, None);
+        assert_eq!(dl.progress, Some(100));
+        assert_eq!(std::fs::read(&target).unwrap(), NEXT);
+        assert!(!backup_path(&target).exists());
+
+        // A racing fresh install must not unlink or overwrite a newer managed copy.
+        assert!(gw.download_and_install_inner(&state).await.is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), NEXT);
+        assert_eq!(
+            std::fs::read_dir(target.parent().unwrap()).unwrap().count(),
+            1
+        );
+    }
+
+    #[test]
+    fn checksum_rows_require_exact_safe_names_and_hex_digests() {
+        let name = "flock-iroh-gateway-aarch64-apple-darwin";
+        for prefix in ["", "*", "./", "*./"] {
+            let sums = format!("{FIRST_SHA}  {prefix}{name}\n");
+            assert_eq!(parse_expected_sha256(&sums, name).unwrap(), FIRST_SHA);
+        }
+        for bad in [
+            format!("{}  {name}", "g".repeat(64)),
+            format!("{}  {name}", "a".repeat(63)),
+            format!("{FIRST_SHA}  **{name}"),
+            format!("{FIRST_SHA}  subdir/{name}"),
+            format!("{FIRST_SHA}  ..\\{name}"),
+            format!("{FIRST_SHA}  {name}\ninvalid  {name}"),
+        ] {
+            assert!(parse_expected_sha256(&bad, name).is_err(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn github_manifest_request_and_truncated_body_errors_are_fatal() {
+        let _env = ENV_LOCK.lock().await;
+        clear_iroh_env();
+        let Some(name) = release_asset_name() else {
+            return;
+        };
+        let path = "/releases/latest/download";
+        let (_dir, state) = mock_release_state(|_| {
+            Router::new()
+                .route(&format!("{path}/{name}"), get(|| async { FIRST }))
+                .route(
+                    &format!("{path}/SHA256SUMS.txt"),
+                    get(|| async { axum::response::Redirect::temporary("SHA256SUMS.txt") }),
+                )
+        })
+        .await;
+        let gw = &state.federation.iroh;
+        let err = gw.download_and_install_inner(&state).await.unwrap_err();
+        assert!(
+            err.to_string().contains("fetch SHA256SUMS.txt failed"),
+            "{err}"
+        );
+        assert!(!gw.managed_binary_path().exists());
+
+        // Even a matching first row cannot be trusted until the entire body arrives.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/SHA256SUMS.txt", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 2048];
+            let _ = socket.read(&mut buf).await.unwrap();
+            let row = format!("{FIRST_SHA}  {name}\n");
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{row}",
+                row.len() + 10
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+        });
+        let err = fetch_expected_sha256(&state.http_client, &url, name)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("read SHA256SUMS.txt failed"),
+            "{err}"
+        );
+        server.await.unwrap();
+    }
+
+    fn api_release(releases: &GithubReleases, tag: &str, name: &str) -> Value {
+        let (file, sums) = releases.direct_tag_release_urls(tag, name);
+        json!({"tag_name": tag, "assets": [
+            {"name": name, "browser_download_url": file},
+            {"name": "SHA256SUMS.txt", "browser_download_url": sums}
+        ]})
+    }
+
+    #[test]
+    fn github_api_requires_an_unambiguous_pair_from_one_release() {
+        let releases = GithubReleases::official();
+        let name = "flock-iroh-gateway-x86_64-pc-windows-msvc.exe";
+        let extract = |rel: &Value| extract_asset_pair(&releases, rel, name);
+        let release = api_release(&releases, "v1.2.3", name);
+        assert!(extract(&release).unwrap().is_some());
+        assert!(extract(&json!({"assets": []})).unwrap().is_none());
+        for index in [0, 1] {
+            let mut duplicate = release.clone();
+            duplicate["assets"]
+                .as_array_mut()
+                .unwrap()
+                .push(release["assets"][index].clone());
+            assert!(extract(&duplicate).is_err());
+            for url in [
+                "",
+                "https://example.invalid/file",
+                "https://github.com/CC19990113/flock/releases/download/v9.0.0/SHA256SUMS.txt",
+            ] {
+                let mut bad = release.clone();
+                bad["assets"][index]["browser_download_url"] = json!(url);
+                assert!(extract(&bad).is_err());
+            }
+        }
+        assert!(extract(&api_release(&releases, "../other", name)).is_err());
+    }
+
+    #[tokio::test]
+    async fn github_api_fallback_never_skips_a_gateway_missing_its_manifest() {
+        let _env = ENV_LOCK.lock().await;
+        clear_iroh_env();
+        let Some(name) = release_asset_name() else {
+            return;
+        };
+        for missing_manifest in [true, false] {
+            let (_dir, state) = mock_release_state(|releases| {
+                let tag = format!("v{}", env!("CARGO_PKG_VERSION"));
+                let exact = if missing_manifest {
+                    let mut release = api_release(releases, &tag, name);
+                    release["assets"].as_array_mut().unwrap().pop();
+                    release
+                } else {
+                    // A release without our platform may use the list fallback.
+                    json!({"tag_name": tag, "assets": []})
+                };
+                let list = vec![api_release(releases, "v1.0.0", name)];
+                let sums = format!("{FIRST_SHA}  {name}\n");
+                release_files(
+                    "/releases/download/v1.0.0",
+                    FIRST,
+                    StatusCode::OK,
+                    sums.into_bytes(),
+                )
+                .route(
+                    &format!("/api/releases/tags/{tag}"),
+                    get(move || async move { axum::Json(exact) }),
+                )
+                .route(
+                    "/api/releases",
+                    get(move || async move { axum::Json(list) }),
+                )
+            })
+            .await;
+            let gw = &state.federation.iroh;
+            let result = gw.download_and_install_inner(&state).await;
+            if missing_manifest {
+                let err = result.unwrap_err();
+                assert!(err.to_string().contains("missing SHA256SUMS.txt"), "{err}");
+                assert!(!gw.managed_binary_path().exists());
+            } else {
+                assert_eq!(std::fs::read(result.unwrap()).unwrap(), FIRST);
+            }
+        }
     }
 
     /// Minimal HTTP mock: `routes` maps request path -> (status, optional Location header).
@@ -2208,7 +2621,7 @@ mod tests {
         let (dir, state) = test_state();
         let gw = IrohGateway::new(&dir.path().join("federation.json"));
         let cfg = FederationConfig::default();
-        write_fake_gateway(&gw.managed_binary_path(), "0.2.0");
+        seed_managed_gateway(&gw, "0.2.0").await;
 
         let snap = gw.status_snapshot(&cfg).await;
         assert!(snap.module_installed);
@@ -2434,15 +2847,17 @@ mod tests {
         assert!(!backup_path(&target).exists());
     }
 
-    #[cfg(unix)]
     #[tokio::test]
-    async fn update_module_downloads_verifies_and_swaps_in_place() {
+    async fn explicit_download_url_updates_without_a_release_manifest() {
+        if release_asset_name().is_none() {
+            return;
+        }
         let _env = ENV_LOCK.lock().await;
         clear_iroh_env();
         let (_dir, state) = test_state();
         let gw = &state.federation.iroh;
         let managed = gw.managed_binary_path();
-        write_fake_gateway(&managed, "0.1.0");
+        seed_managed_gateway(gw, "0.1.0").await;
         let new_body = format!(
             "#!/bin/sh\necho \"flock-iroh-gateway 0.9.0\"\n# {}\n",
             "x".repeat(2048)
@@ -2458,16 +2873,12 @@ mod tests {
         );
         assert!(gw.download_state.read().await.downloading);
 
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while gw.download_state.read().await.downloading {
-            assert!(Instant::now() < deadline, "update did not finish");
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        let dl = wait_for_download(gw).await;
         clear_iroh_env();
-        let dl = gw.download_state.read().await.clone();
         assert_eq!(dl.error, None);
         assert_eq!(std::fs::read(&managed).unwrap(), new_body);
         assert!(!backup_path(&managed).exists());
+        #[cfg(unix)]
         assert_eq!(
             gw.probe_binary_version(&managed).await.as_deref(),
             Some("0.9.0")
@@ -2481,18 +2892,12 @@ mod tests {
         let (_dir, state) = test_state();
         let gw = &state.federation.iroh;
         let managed = gw.managed_binary_path();
-        std::fs::create_dir_all(managed.parent().unwrap()).unwrap();
-        std::fs::write(&managed, b"old-binary").unwrap();
+        seed_managed_gateway(gw, "0.1.0").await;
         let base = spawn_mock_http(vec![], Vec::new()).await;
         set_env("FLOCK_IROH_DOWNLOAD_URL", &format!("{base}/missing"));
         gw.start_update_module(&state).await.unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while gw.download_state.read().await.downloading {
-            assert!(Instant::now() < deadline, "update did not finish");
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        let dl = wait_for_download(gw).await;
         clear_iroh_env();
-        let dl = gw.download_state.read().await.clone();
         assert!(dl.error.is_some());
         assert_eq!(std::fs::read(&managed).unwrap(), b"old-binary");
     }

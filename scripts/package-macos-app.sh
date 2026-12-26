@@ -10,8 +10,13 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 TARGET_ARCH="${FLOCK_BUILD_TARGET:-universal}"
+STAGE_ONLY=false
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --stage-only)
+      STAGE_ONLY=true
+      shift
+      ;;
     --target)
       TARGET_ARCH="${2:-}"
       shift 2
@@ -21,7 +26,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     -h|--help)
-      echo "Usage: $0 [--target universal|arm64|x86_64]"
+      echo "Usage: $0 [--target universal|arm64|x86_64] [--stage-only]"
       exit 0
       ;;
     *)
@@ -63,8 +68,8 @@ echo "[package-macos-app] Step 2/6: Building ${CARGO_PKGS[*]} (release, target=$
 export FLOCK_WEB_DIST_DIR="${REPO_ROOT}/apps/flock-desktop/dist"
 case "${TARGET_ARCH}" in
   universal)
-    (cd "${REPO_ROOT}" && cargo build --release --target aarch64-apple-darwin "${CARGO_PKGS[@]}")
-    (cd "${REPO_ROOT}" && cargo build --release --target x86_64-apple-darwin "${CARGO_PKGS[@]}")
+    (cd "${REPO_ROOT}" && cargo build --release --locked --target aarch64-apple-darwin "${CARGO_PKGS[@]}")
+    (cd "${REPO_ROOT}" && cargo build --release --locked --target x86_64-apple-darwin "${CARGO_PKGS[@]}")
     mkdir -p "${REPO_ROOT}/target/universal"
     CLI_BIN="${REPO_ROOT}/target/universal/flock"
     lipo -create \
@@ -75,13 +80,13 @@ case "${TARGET_ARCH}" in
     TAURI_TARGET="universal-apple-darwin"
     ;;
   arm64)
-    (cd "${REPO_ROOT}" && cargo build --release --target aarch64-apple-darwin "${CARGO_PKGS[@]}")
+    (cd "${REPO_ROOT}" && cargo build --release --locked --target aarch64-apple-darwin "${CARGO_PKGS[@]}")
     CLI_BIN="${REPO_ROOT}/target/aarch64-apple-darwin/release/flock"
     IROH_TARGETS=(aarch64-apple-darwin)
     TAURI_TARGET="aarch64-apple-darwin"
     ;;
   x86_64)
-    (cd "${REPO_ROOT}" && cargo build --release --target x86_64-apple-darwin "${CARGO_PKGS[@]}")
+    (cd "${REPO_ROOT}" && cargo build --release --locked --target x86_64-apple-darwin "${CARGO_PKGS[@]}")
     CLI_BIN="${REPO_ROOT}/target/x86_64-apple-darwin/release/flock"
     IROH_TARGETS=(x86_64-apple-darwin)
     TAURI_TARGET="x86_64-apple-darwin"
@@ -148,6 +153,14 @@ if [[ ! -e "${WS_SRC}/package.json" ]]; then
   exit 1
 fi
 cp -RL "${WS_SRC}" "${RESOURCES_ADAPTERS}/dsh-plugin-flock/node_modules/ws"
+
+if [[ "${STAGE_ONLY}" == true ]]; then
+  echo "Staged ${APP_BUNDLE}"
+  if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+    echo "${TARGET_ARCH}=${APP_BUNDLE}" >> "${GITHUB_OUTPUT}"
+  fi
+  exit 0
+fi
 
 echo "[package-macos-app] Step 5/6: Ad-hoc signing complete Flock.app..."
 codesign --force --deep --sign - "${APP_BUNDLE}"
