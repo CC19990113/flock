@@ -22,7 +22,7 @@ pub struct ParsedEntry {
     pub time: i64,
     /// Turn the entry belongs to, when the event records one.
     pub turn: Option<i64>,
-    /// What the entry is: `user`, `assistant`, `tool`, or `title`.
+    /// What the entry is: `user`, `assistant`, `tool`, `tool_result`, or `title`.
     pub kind: &'static str,
     /// Entry text, already bounded by the parse limits.
     pub text: String,
@@ -231,6 +231,42 @@ pub fn parse_jsonl(text: &str, fallback_id: &str, limits: &ParseLimits) -> Parse
                     limits.tool_call_chars,
                 );
             }
+            "tool/result" => {
+                let Some(data) = record.get("data") else {
+                    continue;
+                };
+                let msg = data.get("message");
+                let tool_name = msg
+                    .and_then(|m| string_field(m, "toolName").or_else(|| string_field(m, "name")))
+                    .or_else(|| string_field(data, "toolName"))
+                    .or_else(|| string_field(data, "name"));
+                let status = msg
+                    .and_then(|m| string_field(m, "status"))
+                    .or_else(|| string_field(data, "status"));
+                let is_error = msg
+                    .and_then(|m| m.get("isError").and_then(Value::as_bool))
+                    .or_else(|| data.get("isError").and_then(Value::as_bool))
+                    .or_else(|| data.get("is_error").and_then(Value::as_bool));
+                let output = msg
+                    .and_then(|m| m.get("content").or_else(|| m.get("output")))
+                    .or_else(|| data.get("content"))
+                    .or_else(|| data.get("output"))
+                    .or_else(|| data.get("result"))
+                    .map(extract_text_from_value)
+                    .unwrap_or_default();
+                let text = format_tool_result_text(tool_name, status, is_error, &output);
+                if !text.is_empty() {
+                    push_entry(
+                        &mut entries,
+                        "tool_result",
+                        text,
+                        seq,
+                        event_time,
+                        number_field(data, "turn"),
+                        limits.tool_call_chars,
+                    );
+                }
+            }
             _ => {}
         }
     }
@@ -345,6 +381,92 @@ pub(crate) fn argument_text(value: Option<&Value>) -> String {
         Some(Value::String(text)) => text.clone(),
         None | Some(Value::Null) => String::new(),
         Some(value) => serde_json::to_string(value).unwrap_or_default(),
+    }
+}
+
+/// Extract plain text from a structured JSON value (`string`, content-block `array`, or `object`).
+pub(crate) fn extract_text_from_value(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        Value::Array(items) => {
+            let parts: Vec<String> = items
+                .iter()
+                .filter_map(|item| match item {
+                    Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+                    Value::Object(_) => {
+                        let btype = string_field(item, "type").unwrap_or("text");
+                        if matches!(
+                            btype,
+                            "text" | "input_text" | "output_text" | "summary_text"
+                        ) {
+                            string_field(item, "text")
+                                .or_else(|| string_field(item, "content"))
+                                .filter(|s| !s.trim().is_empty())
+                                .map(str::to_owned)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                })
+                .collect();
+            parts.join("\n")
+        }
+        Value::Object(map) => {
+            if let Some(text) = map.get("text").and_then(Value::as_str) {
+                return text.to_owned();
+            }
+            if let Some(content) = map.get("content") {
+                let inner = extract_text_from_value(content);
+                if !inner.trim().is_empty() {
+                    return inner;
+                }
+            }
+            serde_json::to_string(value).unwrap_or_default()
+        }
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+/// Format a lightweight `tool_result` entry with an optional concise metadata prefix.
+pub fn format_tool_result_text(
+    tool_name: Option<&str>,
+    status: Option<&str>,
+    is_error: Option<bool>,
+    output: &str,
+) -> String {
+    let body = output.trim();
+    if body.is_empty() {
+        return String::new();
+    }
+    let mut tags: Vec<String> = Vec::new();
+    if let Some(name) = tool_name.map(str::trim).filter(|s| !s.is_empty()) {
+        tags.push(name.to_owned());
+    }
+    let normalized_status = status.map(str::trim).filter(|s| !s.is_empty());
+    let status_is_err = normalized_status.is_some_and(|s| {
+        s.eq_ignore_ascii_case("ERROR")
+            || s.eq_ignore_ascii_case("FAILED")
+            || s.eq_ignore_ascii_case("CANCELED")
+            || s.eq_ignore_ascii_case("CANCELLED")
+    });
+    if is_error == Some(true) {
+        tags.push("error".to_owned());
+    } else if status_is_err {
+        if let Some(st) = normalized_status {
+            tags.push(st.to_ascii_lowercase());
+        }
+    } else if let Some(st) = normalized_status
+        && !st.eq_ignore_ascii_case("DONE")
+        && !st.eq_ignore_ascii_case("OK")
+    {
+        tags.push(format!("status={st}"));
+    }
+    if tags.is_empty() {
+        body.to_owned()
+    } else {
+        format!("[{}] {body}", tags.join(" "))
     }
 }
 
@@ -617,5 +739,31 @@ mod tests {
         assert_eq!(parse_iso_millis("1970-01-01T00:00:00.000Z"), Some(0));
         assert_eq!(parse_iso_millis("2026-03-27T01:58:23.430Z"), Some(1_774_576_703_430));
         assert_eq!(parse_iso_millis("1970-01-01T08:00:00+08:00"), Some(0));
+    }
+
+    #[test]
+    fn indexes_dsh_tool_result_with_cap() {
+        let long_out = "y".repeat(40);
+        let log = [
+            r#"{"type":"session","id":"abc","createdAt":1}"#.to_owned(),
+            r#"{"type":"tool/result","seq":3,"time":20,"data":{"turn":2,"message":{"toolCallId":"c1","toolName":"read_file","isError":true,"content":[{"type":"text","text":"permission denied"}]}}}"#.to_owned(),
+            format!(
+                r#"{{"type":"tool/result","seq":4,"time":21,"data":{{"turn":2,"message":{{"toolCallId":"c2","content":[{{"type":"text","text":"{long_out}"}}]}}}}}}"#
+            ),
+        ]
+        .join("\n");
+        let limits = ParseLimits {
+            max_entry_chars: 100,
+            tool_call_chars: 25,
+        };
+        let session = parse_jsonl(&log, "fallback", &limits);
+        assert_eq!(session.entries.len(), 2);
+        assert_eq!(session.entries[0].kind, "tool_result");
+        assert_eq!(session.entries[0].turn, Some(2));
+        assert_eq!(session.entries[0].text, "[read_file error] permiss");
+        assert!(session.entries[0].clipped);
+        assert_eq!(session.entries[1].kind, "tool_result");
+        assert_eq!(session.entries[1].text, "y".repeat(25));
+        assert!(session.entries[1].clipped);
     }
 }

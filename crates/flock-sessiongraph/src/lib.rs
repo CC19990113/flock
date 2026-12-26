@@ -19,6 +19,8 @@ use serde::{Deserialize, Serialize};
 
 pub mod antigravity;
 pub mod decode;
+pub mod digest;
+pub mod embed;
 pub mod flock_rooms;
 pub mod parse;
 pub mod query;
@@ -28,8 +30,10 @@ pub mod work_record;
 pub mod write;
 
 pub use antigravity::AntigravityScanner;
+pub use embed::{HashedCharNgramEmbedder, LocalEmbedder};
 pub use flock_rooms::FlockRoomsScanner;
 pub use parse::{ParseLimits, ParsedEntry, ParsedSession};
+pub use query::{HybridDigestHit, HybridDigestSearchResult};
 pub use scan::{
     default_scanners, default_scanners_with_override, scan_with_scanners, DiscoveredPayload,
     DiscoveredSession, DiscoveredWorkspace, DshScanner, SessionSourceScanner,
@@ -222,16 +226,30 @@ pub struct IndexProgress {
     pub recent_item: Option<String>,
 }
 
-/// Unified query request supporting all 9 sessiongraph operations:
-/// `search` (default), `session`, `event`, `trace`, `timeline`, `workspaces`, `status`, `touched`, `index`.
+/// Unified query request supporting all sessiongraph operations:
+/// `search` (default), `recall`, `session`, `event`, `trace`, `timeline`, `workspaces`, `status`, `touched`, `index`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionGraphQuery {
     pub operation: Option<String>,
+    #[serde(default)]
+    pub mode: Option<String>,
     pub query: Option<String>,
     #[serde(alias = "session_id")]
     pub session_id: Option<String>,
     pub seq: Option<i64>,
+    #[serde(default, alias = "around_seq")]
+    pub around_seq: Option<i64>,
+    #[serde(default, alias = "start_seq")]
+    pub start_seq: Option<i64>,
+    #[serde(default, alias = "end_seq")]
+    pub end_seq: Option<i64>,
+    #[serde(default, alias = "window_turns")]
+    pub window_turns: Option<usize>,
+    #[serde(default, alias = "fold_tools")]
+    pub fold_tools: Option<bool>,
+    #[serde(default, alias = "max_chars")]
+    pub max_chars: Option<usize>,
     pub limit: Option<usize>,
     pub offset: Option<usize>,
     #[serde(alias = "window_before")]
@@ -255,6 +273,7 @@ pub struct SessionGraphQuery {
 pub struct SessionGraphEngine {
     config: SessionGraphConfig,
     scanners: Vec<Box<dyn SessionSourceScanner>>,
+    embedder: Box<dyn LocalEmbedder>,
     pool: rayon::ThreadPool,
     num_threads: usize,
     index_lock: Mutex<()>,
@@ -280,10 +299,22 @@ impl SessionGraphEngine {
         Self {
             config,
             scanners,
+            embedder: Box::new(HashedCharNgramEmbedder::default()),
             pool,
             num_threads,
             index_lock: Mutex::new(()),
         }
+    }
+
+    /// Override the pluggable [`LocalEmbedder`] used for indexing and hybrid search.
+    pub fn with_embedder(mut self, embedder: Box<dyn LocalEmbedder>) -> Self {
+        self.embedder = embedder;
+        self
+    }
+
+    /// Read-only access to the active [`LocalEmbedder`].
+    pub fn embedder(&self) -> &dyn LocalEmbedder {
+        self.embedder.as_ref()
     }
 
     /// Read-only access to the engine configuration.
@@ -409,10 +440,10 @@ impl SessionGraphEngine {
         let mut active_list: Vec<&dyn SessionSourceScanner> = Vec::new();
         for scanner in &self.scanners {
             let sid = scanner.source_id();
-            if let Some(ref allow) = source_allowlist {
-                if !allow.contains(sid) {
-                    continue;
-                }
+            if let Some(ref allow) = source_allowlist
+                && !allow.contains(sid)
+            {
+                continue;
             }
             active_scanners.insert(sid, scanner.as_ref());
             active_list.push(scanner.as_ref());
@@ -485,8 +516,9 @@ impl SessionGraphEngine {
         }
 
         let discovered_count = discovered_items.len();
-        let previous = write::read_index_state(&self.config.index_path);
-        let force = opts.force || previous.is_none();
+        let previous_state = write::read_index_state(&self.config.index_path);
+        let previous = previous_state.as_ref().map(|state| &state.sessions);
+        let force = opts.force || previous_state.is_none();
         let scoped = opts.workspace_filter.is_some()
             || opts.session_filter.is_some()
             || opts.sources.is_some();
@@ -502,10 +534,11 @@ impl SessionGraphEngine {
             let unchanged =
                 existing.is_some_and(|row| row.mtime == item.mtime && row.size == item.size);
             if unchanged && !force {
-                if let Some(row) = existing {
-                    if scoped && !in_scope(&opts, &row.workspace, &row.id) {
-                        continue;
-                    }
+                if let Some(row) = existing
+                    && scoped
+                    && !in_scope(&opts, &row.workspace, &row.id)
+                {
+                    continue;
                 }
                 skipped += 1;
                 continue;
@@ -687,7 +720,7 @@ impl SessionGraphEngine {
         let registered_sources: HashSet<&str> =
             self.scanners.iter().map(|s| s.source_id()).collect();
         let mut removed: Vec<String> = Vec::new();
-        if let Some(rows) = previous.as_ref() {
+        if let Some(rows) = previous {
             for (source_path, row) in rows {
                 if write::is_live_source(source_path) {
                     continue;
@@ -699,10 +732,10 @@ impl SessionGraphEngine {
                 if seen.contains(source_path) {
                     continue;
                 }
-                if let Some(ref allow) = source_allowlist {
-                    if !allow.contains(row.source.as_str()) {
-                        continue;
-                    }
+                if let Some(ref allow) = source_allowlist
+                    && !allow.contains(row.source.as_str())
+                {
+                    continue;
                 }
                 if scoped && !in_scope(&opts, &row.workspace, &row.id) {
                     continue;
@@ -762,7 +795,11 @@ impl SessionGraphEngine {
             failed: failed.len(),
             indexed_at,
         };
-        let summary = write::write_index_with_progress(&write_plan, |written, total, entries_written, item| {
+        let summary = write::write_index_with_embedder(
+            &write_plan,
+            self.embedder.as_ref(),
+            None,
+            |written, total, entries_written, item| {
             let should_emit = written == 1
                 || written == total
                 || written % 64 == 0
@@ -822,8 +859,9 @@ impl SessionGraphEngine {
         })
     }
 
-    /// Execute any of the 9 operations:
-    /// `search` (default), `session`, `event`, `trace`, `timeline`, `workspaces`, `status`, `touched`, `index`.
+    /// Execute any of the supported operations:
+    /// `search` (default; delegates to `recall` when `mode="cards"`), `recall`, `session`, `event`,
+    /// `trace`, `timeline`, `workspaces`, `status`, `touched`, `index`.
     pub fn query(&self, req: SessionGraphQuery) -> Result<serde_json::Value> {
         ensure_safe_index_path(
             &self.config.index_path,
@@ -859,7 +897,18 @@ impl SessionGraphEngine {
             &self.config.index_path,
             self.config.flock_db_path.as_deref(),
             &req,
+            self.embedder.as_ref(),
         )
+    }
+
+    /// Execute hybrid BM25 (`digest_fts`) + quantized vector cosine RRF search over L1 digests.
+    pub fn hybrid_search(&self, req: &SessionGraphQuery) -> Result<HybridDigestSearchResult> {
+        ensure_safe_index_path(
+            &self.config.index_path,
+            self.config.dsh_sessions_root.as_deref(),
+        )?;
+        let conn = query::open_index(&self.config.index_path)?;
+        query::hybrid_search_digests(&conn, req, self.embedder.as_ref())
     }
 }
 
@@ -1164,7 +1213,7 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
-    use rusqlite::{params, Connection};
+    use rusqlite::{params, Connection, OptionalExtension};
     use serde_json::{json, Value};
     use tempfile::TempDir;
 
@@ -2114,5 +2163,1026 @@ mod tests {
             .unwrap();
         assert_eq!(filtered["total"], 1);
         assert_eq!(filtered["workspaces"][0]["workspace"], "/Users/dev/other-proj");
+    }
+
+    fn create_v4_db(
+        index_path: &Path,
+        session_id: &str,
+        source: &str,
+        workspace: &str,
+        source_path: &str,
+        mtime: i64,
+        size: i64,
+    ) {
+        let conn = Connection::open(index_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE session (
+               id TEXT PRIMARY KEY,
+               source TEXT NOT NULL,
+               workspace TEXT NOT NULL,
+               title TEXT,
+               created_at INTEGER NOT NULL,
+               last_at INTEGER NOT NULL,
+               parent_session TEXT,
+               origin TEXT,
+               agent_preset TEXT,
+               turns INTEGER NOT NULL DEFAULT 0,
+               entries INTEGER NOT NULL DEFAULT 0,
+               source_path TEXT NOT NULL,
+               source_mtime INTEGER NOT NULL,
+               source_size INTEGER NOT NULL
+             );
+             CREATE TABLE entry (
+               id INTEGER PRIMARY KEY,
+               session_id TEXT NOT NULL,
+               seq INTEGER NOT NULL,
+               time INTEGER NOT NULL,
+               turn INTEGER,
+               kind TEXT NOT NULL,
+               text TEXT NOT NULL,
+               clipped INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE INDEX idx_entry_session ON entry (session_id, seq);
+             CREATE INDEX idx_session_last ON session (last_at DESC);
+             CREATE INDEX idx_session_workspace ON session (workspace, last_at DESC);
+             CREATE TABLE workspace_registry (
+               source TEXT NOT NULL,
+               workspace TEXT NOT NULL,
+               name TEXT,
+               updated_at INTEGER NOT NULL DEFAULT 0,
+               PRIMARY KEY (source, workspace)
+             );
+             CREATE INDEX idx_workspace_registry_ws ON workspace_registry (workspace);
+             CREATE VIRTUAL TABLE entry_fts USING fts5(
+               tokens,
+               content = '',
+               contentless_delete = 1,
+               tokenize = 'unicode61 remove_diacritics 0'
+             );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('schema_version', '4'), ('indexed_at', '1000')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session (id, source, workspace, title, created_at, last_at, turns, entries, source_path, source_mtime, source_size)
+             VALUES (?1, ?2, ?3, 'v4 legacy session', 100, 200, 1, 1, ?4, ?5, ?6)",
+            params![session_id, source, workspace, source_path, mtime, size],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO entry (id, session_id, seq, time, turn, kind, text, clipped)
+             VALUES (1, ?1, 1, 150, 1, 'user', 'v4 历史内容检索测试', 0)",
+            params![session_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO entry_fts (rowid, tokens) VALUES (1, ?1)",
+            params![tokenize::joined("v4 历史内容检索测试")],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn v4_index_opens_readonly_and_migrates_in_place_to_v5_without_rescan() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let dsh_root = root.join("dsh");
+        let log_path = dsh_root.join("ws-v4/sess-v4/session.v4.jsonl.zstd");
+        write_zstd_jsonl(
+            &log_path,
+            &[
+                json!({"type":"session","version":4,"id":"sess-v4","createdAt":100,"cwd":"/ws-v4"}),
+                json!({"type":"user/message","seq":1,"time":150,"data":{"source":{"kind":"user"},"content":[{"type":"text","text":"v4 历史内容检索测试"}]}}),
+            ],
+        );
+        let meta = fs::metadata(&log_path).unwrap();
+        let mtime = meta
+            .modified()
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let size = meta.len() as i64;
+
+        let index_path = root.join("sessiongraph.db");
+        create_v4_db(
+            &index_path,
+            "sess-v4",
+            "dsh",
+            "/ws-v4",
+            &log_path.to_string_lossy(),
+            mtime,
+            size,
+        );
+
+        // 1. read_index_state reads v4 without forcing rebuild.
+        let state = write::read_index_state(&index_path).expect("v4 index state");
+        assert_eq!(state.schema_version, 4);
+        assert_eq!(state.sessions.len(), 1);
+        assert!(state.sessions.contains_key(log_path.to_string_lossy().as_ref()));
+
+        // 2. query engine opens v4 read-only; status reports schemaVersion=4, digests=0.
+        let mut cfg = SessionGraphConfig::isolated(&index_path);
+        cfg.dsh_sessions_root = Some(dsh_root);
+        let engine = SessionGraphEngine::new(cfg);
+        let st_v4 = engine
+            .query(SessionGraphQuery {
+                operation: Some("status".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(st_v4["indexed"], true);
+        assert_eq!(st_v4["schemaVersion"], 4);
+        assert_eq!(st_v4["digests"], 0);
+        assert_eq!(st_v4["sessions"], 1);
+
+        let v4_search = engine
+            .query(SessionGraphQuery {
+                query: Some("历史内容".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(v4_search["total"], 1);
+
+        // 3. Incremental index detects v4->v5, skips unchanged file (no force rescan),
+        //    creates session_digest / digest_fts, and updates schema_version = 5.
+        let report = engine.index(IndexRequest::default()).unwrap();
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.added, 0);
+        assert_eq!(report.updated, 0);
+        assert_eq!(report.sessions, 1);
+
+        let st_v5 = engine
+            .query(SessionGraphQuery {
+                operation: Some("status".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(st_v5["schemaVersion"], 5);
+        assert_eq!(st_v5["digests"], 1);
+        assert_eq!(st_v5["sessions"], 1);
+
+        let conn = Connection::open(&index_path).unwrap();
+        let backfilled_intent: String = conn
+            .query_row(
+                "SELECT intent FROM session_digest WHERE session_id = 'sess-v4'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(backfilled_intent.contains("v4 历史内容检索测试"));
+        let backfilled_fts_hits: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM digest_fts WHERE digest_fts MATCH ?1",
+                params![tokenize::joined("历史内容")],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(backfilled_fts_hits, 1);
+        let digest_table_exists: bool = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_digest'",
+                [],
+                |_| Ok(true),
+            )
+            .optional()
+            .unwrap()
+            .unwrap_or(false);
+        let digest_fts_exists: bool = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'digest_fts'",
+                [],
+                |_| Ok(true),
+            )
+            .optional()
+            .unwrap()
+            .unwrap_or(false);
+        assert!(digest_table_exists);
+        assert!(digest_fts_exists);
+        let idx_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN ('idx_digest_session', 'idx_digest_source_ws')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(idx_count, 2);
+    }
+
+    #[test]
+    fn v4_migration_hook_receives_existing_sessions_and_corrupt_versions_fail() {
+        let tmp = TempDir::new().unwrap();
+        let index_path = tmp.path().join("sg.db");
+        create_v4_db(&index_path, "sess-hook-1", "dsh", "/ws", "/tmp/h1.jsonl", 10, 20);
+
+        let mut captured_ids: Vec<String> = Vec::new();
+        let mut hook = |_conn: &Connection, ids: &[String]| -> std::result::Result<(), String> {
+            captured_ids.extend_from_slice(ids);
+            Ok(())
+        };
+        let plan = write::WritePlan {
+            index_path: &index_path,
+            force: false,
+            preserve_existing: false,
+            sessions: &[],
+            removed: &[],
+            workspaces: &[],
+            workspace_sources: &[],
+            discovered: 1,
+            failed: 0,
+            indexed_at: 2000,
+        };
+        write::write_index_with_hooks(&plan, Some(&mut hook), |_, _, _, _| {}).unwrap();
+        assert_eq!(captured_ids, vec!["sess-hook-1".to_owned()]);
+        assert_eq!(
+            write::read_index_state(&index_path).unwrap().schema_version,
+            5
+        );
+
+        // Non-4/5 versions must be rejected as SESSIONGRAPH_CORRUPT and return None in read_index_state.
+        for bad_ver in ["3", "6", "bad"] {
+            let bad_path = tmp.path().join(format!("bad-{bad_ver}.db"));
+            create_v4_db(&bad_path, "s1", "dsh", "/ws", "/tmp/x", 1, 1);
+            let conn = Connection::open(&bad_path).unwrap();
+            conn.execute(
+                "UPDATE meta SET value = ?1 WHERE key = 'schema_version'",
+                params![bad_ver],
+            )
+            .unwrap();
+            drop(conn);
+
+            assert!(write::read_index_state(&bad_path).is_none());
+            let engine = SessionGraphEngine::new(SessionGraphConfig::isolated(&bad_path));
+            let err = engine
+                .query(SessionGraphQuery {
+                    operation: Some("status".to_owned()),
+                    ..Default::default()
+                })
+                .unwrap_err();
+            assert_eq!(err.code(), "SESSIONGRAPH_CORRUPT");
+        }
+    }
+
+    #[test]
+    fn copy_existing_handles_v4_without_digests_and_v5_with_digests() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let dsh_root = root.join("dsh");
+        write_zstd_jsonl(
+            &dsh_root.join("ws-a/sess-a/session.v4.jsonl.zstd"),
+            &[
+                json!({"type":"session","version":4,"id":"sess-a","createdAt":100,"cwd":"/ws-a"}),
+                json!({"type":"user/message","seq":1,"time":110,"data":{"source":{"kind":"user"},"content":[{"type":"text","text":"alpha"}]}}),
+            ],
+        );
+        write_zstd_jsonl(
+            &dsh_root.join("ws-b/sess-b/session.v4.jsonl.zstd"),
+            &[
+                json!({"type":"session","version":4,"id":"sess-b","createdAt":200,"cwd":"/ws-b"}),
+                json!({"type":"user/message","seq":1,"time":210,"data":{"source":{"kind":"user"},"content":[{"type":"text","text":"beta"}]}}),
+            ],
+        );
+
+        // Case 1: scoped force on a v4 DB (no session_digest / digest_fts in existing).
+        let v4_path = root.join("v4-preserve.db");
+        create_v4_db(&v4_path, "sess-legacy", "dsh", "/ws-legacy", "/tmp/legacy.jsonl", 1, 1);
+        let mut cfg_v4 = SessionGraphConfig::isolated(&v4_path);
+        cfg_v4.dsh_sessions_root = Some(dsh_root.clone());
+        let engine_v4 = SessionGraphEngine::new(cfg_v4);
+        let rep_v4 = engine_v4
+            .index(IndexRequest {
+                force: true,
+                workspace_filter: Some("/ws-a".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(rep_v4.sessions, 2);
+        assert_eq!(write::read_index_state(&v4_path).unwrap().schema_version, 5);
+
+        // Case 2: scoped force on a v5 DB with session_digest & digest_fts rows preserves untouched digests.
+        let v5_path = root.join("v5-preserve.db");
+        let mut cfg_v5 = SessionGraphConfig::isolated(&v5_path);
+        cfg_v5.dsh_sessions_root = Some(dsh_root);
+        let engine_v5 = SessionGraphEngine::new(cfg_v5);
+        engine_v5.index(IndexRequest { force: true, ..Default::default() }).unwrap();
+
+        {
+            let conn = Connection::open(&v5_path).unwrap();
+            conn.execute(
+                "UPDATE session_digest SET intent = 'preserved beta marker', digest_text = 'preserved beta marker' WHERE session_id = 'sess-b'",
+                [],
+            )
+            .unwrap();
+            let b_rowid: i64 = conn
+                .query_row(
+                    "SELECT id FROM session_digest WHERE session_id = 'sess-b'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            conn.execute("DELETE FROM digest_fts WHERE rowid = ?1", params![b_rowid])
+                .unwrap();
+            conn.execute(
+                "INSERT INTO digest_fts (rowid, tokens) VALUES (?1, ?2)",
+                params![b_rowid, tokenize::joined("preserved beta marker")],
+            )
+            .unwrap();
+        }
+
+        let st_before = engine_v5
+            .query(SessionGraphQuery {
+                operation: Some("status".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(st_before["digests"], 2);
+
+        // Force rebuild scoped only to /ws-a: sess-a digest is regenerated, sess-b digest & digest_fts are preserved.
+        engine_v5
+            .index(IndexRequest {
+                force: true,
+                workspace_filter: Some("/ws-a".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let st_after = engine_v5
+            .query(SessionGraphQuery {
+                operation: Some("status".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(st_after["digests"], 2);
+        assert_eq!(st_after["schemaVersion"], 5);
+
+        let conn = Connection::open(&v5_path).unwrap();
+        let preserved_text: String = conn
+            .query_row(
+                "SELECT digest_text FROM session_digest WHERE session_id = 'sess-b'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(preserved_text, "preserved beta marker");
+        let fts_hits: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM digest_fts WHERE digest_fts MATCH 'preserved'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fts_hits, 1);
+    }
+
+    #[test]
+    fn updating_and_removing_sessions_syncs_session_digest_and_digest_fts() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let dsh_root = root.join("dsh");
+        let log_a = dsh_root.join("ws/sess-a/session.v4.jsonl.zstd");
+        let log_b = dsh_root.join("ws/sess-b/session.v4.jsonl.zstd");
+
+        write_zstd_jsonl(
+            &log_a,
+            &[
+                json!({"type":"session","version":4,"id":"sess-a","createdAt":100,"cwd":"/ws","title":"alpha"}),
+                json!({"type":"turn/start","seq":1,"time":110,"data":{"turn":1}}),
+                json!({"type":"user/message","seq":2,"time":120,"data":{"turn":1,"source":{"kind":"user"},"content":[{"type":"text","text":"oldkeyword_alpha 检索"}]}}),
+                json!({"type":"assistant/message","seq":3,"time":130,"data":{"turn":1,"message":{"content":[{"type":"text","text":"完成 oldalpha"}]}}}),
+            ],
+        );
+        write_zstd_jsonl(
+            &log_b,
+            &[
+                json!({"type":"session","version":4,"id":"sess-b","createdAt":200,"cwd":"/ws","title":"beta"}),
+                json!({"type":"user/message","seq":1,"time":210,"data":{"source":{"kind":"user"},"content":[{"type":"text","text":"ephemeral_beta_term"}]}}),
+            ],
+        );
+
+        let index_path = root.join("sg.db");
+        let mut cfg = SessionGraphConfig::isolated(&index_path);
+        cfg.dsh_sessions_root = Some(dsh_root);
+        let engine = SessionGraphEngine::new(cfg);
+
+        engine.index(IndexRequest::default()).unwrap();
+
+        let conn = Connection::open(&index_path).unwrap();
+        let count_old: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM digest_fts WHERE digest_fts MATCH 'oldkeyword'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count_old, 1);
+        let count_beta: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM digest_fts WHERE digest_fts MATCH 'ephemeral'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count_beta, 1);
+        drop(conn);
+
+        // Overwrite sess-a and delete sess-b on disk, then re-index incrementally.
+        write_zstd_jsonl(
+            &log_a,
+            &[
+                json!({"type":"session","version":4,"id":"sess-a","createdAt":100,"cwd":"/ws","title":"alpha v2"}),
+                json!({"type":"turn/start","seq":1,"time":110,"data":{"turn":1}}),
+                json!({"type":"user/message","seq":2,"time":120,"data":{"turn":1,"source":{"kind":"user"},"content":[{"type":"text","text":"newkeyword_gamma 检索"}]}}),
+                json!({"type":"assistant/message","seq":3,"time":130,"data":{"turn":1,"message":{"content":[{"type":"text","text":"完成 newgamma"}]}}}),
+            ],
+        );
+        fs::remove_file(&log_b).unwrap();
+
+        engine.index(IndexRequest::default()).unwrap();
+
+        let conn = Connection::open(&index_path).unwrap();
+        let total_digests: i64 = conn
+            .query_row("SELECT COUNT(*) FROM session_digest", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(total_digests, 1);
+        let old_after: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM digest_fts WHERE digest_fts MATCH 'oldkeyword'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(old_after, 0);
+        let beta_after: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM digest_fts WHERE digest_fts MATCH 'ephemeral'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(beta_after, 0);
+        let new_after: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM digest_fts WHERE digest_fts MATCH 'newkeyword'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(new_after, 1);
+    }
+
+    #[test]
+    fn v4_migration_batch_backfills_more_than_one_batch_from_entries() {
+        let tmp = TempDir::new().unwrap();
+        let index_path = tmp.path().join("sg-batch.db");
+        create_v4_db(&index_path, "sess-0", "dsh", "/ws", "/tmp/s0", 10, 20);
+
+        {
+            let conn = Connection::open(&index_path).unwrap();
+            for i in 1..=70 {
+                let sid = format!("sess-{i}");
+                let spath = format!("/tmp/s{i}");
+                conn.execute(
+                    "INSERT INTO session (id, source, workspace, title, created_at, last_at, turns, entries, source_path, source_mtime, source_size)
+                     VALUES (?1, 'dsh', '/ws', ?2, 100, 200, 1, 2, ?3, 10, 20)",
+                    params![sid, format!("title {i}"), spath],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO entry (session_id, seq, time, turn, kind, text, clipped)
+                     VALUES (?1, 1, 110, 1, 'user', ?2, 0),
+                            (?1, 2, 120, 1, 'assistant', '修复完毕', 0)",
+                    params![sid, format!("batch_token_{i} 修复请求")],
+                )
+                .unwrap();
+            }
+        }
+
+        let plan = write::WritePlan {
+            index_path: &index_path,
+            force: false,
+            preserve_existing: false,
+            sessions: &[],
+            removed: &[],
+            workspaces: &[],
+            workspace_sources: &[],
+            discovered: 71,
+            failed: 0,
+            indexed_at: 3000,
+        };
+        let summary = write::write_index(&plan).unwrap();
+        assert_eq!(summary.sessions, 71);
+        assert_eq!(summary.digests, 71);
+
+        let conn = Connection::open(&index_path).unwrap();
+        let hits: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM digest_fts WHERE digest_fts MATCH ?1",
+                params![tokenize::joined("batch_token_70")],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(hits, 1);
+
+        let (blob_len, vec_norm): (i64, f64) = conn
+            .query_row(
+                "SELECT length(vec_blob), vec_norm FROM session_digest WHERE session_id = 'sess-70'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(blob_len, 256);
+        assert!(vec_norm > 0.0);
+    }
+
+    #[test]
+    fn write_backfills_empty_vec_blobs_and_hybrid_search_runs_rrf_with_filters() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let dsh_root = root.join("dsh");
+
+        // Session A (multi-chunk, workspace /ws/alpha, time 100..=300): Chinese DB migration failure
+        write_zstd_jsonl(
+            &dsh_root.join("ws-a/sess-alpha/session.v4.jsonl.zstd"),
+            &[
+                json!({"type":"session","version":4,"id":"sess-alpha","createdAt":100,"cwd":"/ws/alpha","title":"数据库迁移排障"}),
+                json!({"type":"turn/start","seq":1,"time":100,"data":{"turn":1}}),
+                json!({"type":"user/message","seq":2,"time":110,"data":{"turn":1,"source":{"kind":"user"},"content":[{"type":"text","text":"数据库迁移报错 panic"}]}}),
+                json!({"type":"assistant/message","seq":3,"time":120,"data":{"turn":1,"message":{"content":[{"type":"text","text":"已定位 SQLite schema 迁移失败原因"}]}}}),
+                json!({"type":"turn/start","seq":4,"time":150,"data":{"turn":2}}),
+                json!({"type":"user/message","seq":5,"time":160,"data":{"turn":2,"source":{"kind":"user"},"content":[{"type":"text","text":"继续检查第二轮"}]}}),
+                json!({"type":"turn/start","seq":6,"time":170,"data":{"turn":3}}),
+                json!({"type":"user/message","seq":7,"time":180,"data":{"turn":3,"source":{"kind":"user"},"content":[{"type":"text","text":"第三轮验证"}]}}),
+                json!({"type":"turn/start","seq":8,"time":190,"data":{"turn":4}}),
+                json!({"type":"user/message","seq":9,"time":200,"data":{"turn":4,"source":{"kind":"user"},"content":[{"type":"text","text":"第四轮确认"}]}}),
+                json!({"type":"turn/start","seq":10,"time":210,"data":{"turn":5}}),
+                json!({"type":"user/message","seq":11,"time":220,"data":{"turn":5,"source":{"kind":"user"},"content":[{"type":"text","text":"第五轮收尾"}]}}),
+                json!({"type":"turn/start","seq":12,"time":250,"data":{"turn":6}}),
+                json!({"type":"user/message","seq":13,"time":260,"data":{"turn":6,"source":{"kind":"user"},"content":[{"type":"text","text":"数据库迁移第二阶段验证"}]}}),
+                json!({"type":"assistant/message","seq":14,"time":300,"data":{"turn":6,"message":{"content":[{"type":"text","text":"已完成数据库迁移与单元测试"}]}}}),
+            ],
+        );
+
+        // Session B (workspace /ws/beta, time 400..=450): English hybrid search / RRF
+        write_zstd_jsonl(
+            &dsh_root.join("ws-b/sess-beta/session.v4.jsonl.zstd"),
+            &[
+                json!({"type":"session","version":4,"id":"sess-beta","createdAt":400,"cwd":"/ws/beta","title":"Implement hybrid search recall"}),
+                json!({"type":"turn/start","seq":1,"time":400,"data":{"turn":1}}),
+                json!({"type":"user/message","seq":2,"time":410,"data":{"turn":1,"source":{"kind":"user"},"content":[{"type":"text","text":"Add RRF vector semantic search in crates/flock-sessiongraph/src/query.rs"}]}}),
+                json!({"type":"assistant/message","seq":3,"time":450,"data":{"turn":1,"message":{"content":[{"type":"text","text":"Implemented hybrid search recall with BM25 and cosine similarity"}]}}}),
+            ],
+        );
+
+        // Session C (antigravity source, workspace /ws/alpha/sub, time 600..=620)
+        let ag_root = root.join("gemini/antigravity/brain");
+        let ag_logs = ag_root.join("ag-gamma/.system_generated/logs");
+        fs::create_dir_all(&ag_logs).unwrap();
+        fs::write(
+            ag_logs.join("transcript.jsonl"),
+            [
+                r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"1970-01-01T00:00:00.600Z","cwd":"/ws/alpha/sub","content":"上下文窗口折叠与 token 预算控制"}"#,
+                r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"1970-01-01T00:00:00.620Z","content":"已实现上下文折叠预算保护"}"#,
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+
+        let index_path = root.join("sg.db");
+        let mut cfg = SessionGraphConfig::isolated(&index_path);
+        cfg.dsh_sessions_root = Some(dsh_root);
+        cfg.antigravity_root = Some(ag_root);
+        let engine = SessionGraphEngine::new(cfg);
+        engine.index(IndexRequest::default()).unwrap();
+
+        // Verify all digest rows received 256B vec_blob and positive vec_norm.
+        {
+            let conn = Connection::open(&index_path).unwrap();
+            let empty_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM session_digest WHERE length(vec_blob) != 256 OR vec_norm <= 0.0",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(empty_count, 0);
+
+            // Simulate pre-T1.4 empty vec_blob rows and verify incremental write backfills them.
+            conn.execute(
+                "UPDATE session_digest SET vec_blob = X'', vec_norm = 0.0",
+                [],
+            )
+            .unwrap();
+        }
+        engine.index(IndexRequest::default()).unwrap();
+        {
+            let conn = Connection::open(&index_path).unwrap();
+            let empty_after: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM session_digest WHERE length(vec_blob) != 256 OR vec_norm <= 0.0",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(empty_after, 0);
+        }
+
+        // 1. Long Chinese query triggers OR fallback (no single chunk contains every filler bigram)
+        //    and ranks sess-alpha #1 with both bm25_rank and vec_rank fused via exact RRF formula.
+        let long_zh = engine
+            .hybrid_search(&SessionGraphQuery {
+                query: Some("为什么之前那个数据库迁移突然报错崩溃了呢".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!long_zh.hits.is_empty());
+        let top = &long_zh.hits[0];
+        assert_eq!(top.session_id, "sess-alpha");
+        let expected_rrf = top.bm25_rank.map_or(0.0, |r| 1.0 / (60.0 + r as f64))
+            + top.vec_rank.map_or(0.0, |r| 0.85 / (60.0 + r as f64));
+        assert!((top.rrf_score - expected_rrf).abs() < 1e-12);
+
+        // 2. Cross-lingual query ("检索召回" -> matches English "search recall" via vector path).
+        let cross_lingual = engine
+            .hybrid_search(&SessionGraphQuery {
+                query: Some("历史检索召回".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(
+            cross_lingual.hits.iter().any(|h| h.session_id == "sess-beta"),
+            "expected cross-lingual vector recall to surface sess-beta: {:?}",
+            cross_lingual.hits
+        );
+
+        // 3. Filters: source, workspace (exact & prefix), session_id, since/until, dedupe_by_session.
+        let by_source = engine
+            .hybrid_search(&SessionGraphQuery {
+                query: Some("折叠".to_owned()),
+                source: Some("antigravity".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(by_source.total, 1);
+        assert_eq!(by_source.hits[0].session_id, "ag-gamma");
+
+        let ws_exact = engine
+            .hybrid_search(&SessionGraphQuery {
+                query: Some("数据库迁移".to_owned()),
+                workspace: Some("/ws/alpha".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(ws_exact.hits.iter().all(|h| h.workspace == "/ws/alpha"));
+
+        let ws_prefix = engine
+            .hybrid_search(&SessionGraphQuery {
+                query: Some("上下文折叠".to_owned()),
+                workspace: Some("/ws/alpha/".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(ws_prefix
+            .hits
+            .iter()
+            .any(|h| h.session_id == "ag-gamma" && h.workspace == "/ws/alpha/sub"));
+
+        let by_time = engine
+            .hybrid_search(&SessionGraphQuery {
+                query: Some("数据库迁移".to_owned()),
+                since: Some(250),
+                until: Some(350),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(by_time.total, 1);
+        assert_eq!(by_time.hits[0].chunk_idx, 1);
+
+        let no_dedupe = engine
+            .hybrid_search(&SessionGraphQuery {
+                query: Some("数据库迁移".to_owned()),
+                session_id: Some("sess-al".to_owned()),
+                dedupe_by_session: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(no_dedupe.total, 2);
+
+        let deduped = engine
+            .hybrid_search(&SessionGraphQuery {
+                query: Some("数据库迁移".to_owned()),
+                session_id: Some("sess-alpha".to_owned()),
+                dedupe_by_session: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(deduped.total, 1);
+    }
+
+    #[test]
+    fn hybrid_search_handles_readonly_v4_without_digest_table_and_custom_embedder() {
+        let tmp = TempDir::new().unwrap();
+        let v4_path = tmp.path().join("v4.db");
+        create_v4_db(&v4_path, "s1", "dsh", "/ws", "/tmp/s1", 1, 1);
+
+        let engine_v4 = SessionGraphEngine::new(SessionGraphConfig::isolated(&v4_path));
+        let res_v4 = engine_v4
+            .hybrid_search(&SessionGraphQuery {
+                query: Some("历史内容".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(res_v4.total, 0);
+        assert!(res_v4.hits.is_empty());
+
+        struct CustomEmbedder;
+        impl LocalEmbedder for CustomEmbedder {
+            fn dim(&self) -> usize {
+                8
+            }
+            fn embed(&self, text: &str) -> Vec<f32> {
+                let mut v = vec![0.0_f32; 8];
+                if text.contains("magic_alpha") {
+                    v[0] = 1.0;
+                } else {
+                    v[1] = 1.0;
+                }
+                v
+            }
+            fn model_id(&self) -> &'static str {
+                "custom-8"
+            }
+        }
+
+        let dsh_root = tmp.path().join("dsh");
+        write_zstd_jsonl(
+            &dsh_root.join("ws/s-custom/session.v4.jsonl.zstd"),
+            &[
+                json!({"type":"session","version":4,"id":"s-custom","createdAt":10,"cwd":"/ws"}),
+                json!({"type":"user/message","seq":1,"time":20,"data":{"source":{"kind":"user"},"content":[{"type":"text","text":"magic_alpha payload"}]}}),
+            ],
+        );
+        let custom_db = tmp.path().join("custom.db");
+        let mut cfg = SessionGraphConfig::isolated(&custom_db);
+        cfg.dsh_sessions_root = Some(dsh_root);
+        let custom_engine = SessionGraphEngine::new(cfg).with_embedder(Box::new(CustomEmbedder));
+        assert_eq!(custom_engine.embedder().model_id(), "custom-8");
+        custom_engine.index(IndexRequest::default()).unwrap();
+
+        let conn = Connection::open(&custom_db).unwrap();
+        let blob_len: i64 = conn
+            .query_row(
+                "SELECT length(vec_blob) FROM session_digest WHERE session_id = 's-custom'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(blob_len, 8);
+
+        let hits = custom_engine
+            .hybrid_search(&SessionGraphQuery {
+                query: Some("magic_alpha".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(hits.total, 1);
+        assert_eq!(hits.hits[0].session_id, "s-custom");
+        assert_eq!(hits.hits[0].vec_rank, Some(1));
+
+        // Verify engine.query(recall) also uses the custom embedder.
+        let recall_custom = custom_engine
+            .query(SessionGraphQuery {
+                operation: Some("recall".to_owned()),
+                query: Some("magic_alpha".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(recall_custom["operation"], "recall");
+        assert_eq!(recall_custom["total"], 1);
+        assert_eq!(recall_custom["cards"][0]["sessionId"], "s-custom");
+        assert_eq!(recall_custom["cards"][0]["matchSignals"]["vecScore"], 1.0);
+    }
+
+    #[test]
+    fn recall_and_search_cards_mode_return_thin_cards_within_token_budget_and_preserve_search() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let dsh_root = root.join("dsh");
+
+        for i in 1..=7 {
+            let sid = format!("3b4eab2a-f48f-4a26-a2bb-c90a50e6490{i}");
+            let title = format!("会话 {i}: 修复 SessionGraph v5 检索延迟与上下文折叠预算问题");
+            let user_msg = format!(
+                "请帮我排查第 {i} 个模块中数据库迁移报错并优化 crates/flock-sessiongraph/src/query.rs 与 crates/flock-sessiongraph/src/digest.rs 的混合检索召回排序"
+            );
+            let asst_msg = format!(
+                "已完成第 {i} 个模块的数据库迁移修复与混合检索召回优化，补充了 crates/flock-sessiongraph/src/embed.rs 的单元测试，全部通过。"
+            );
+            write_zstd_jsonl(
+                &dsh_root.join(format!("ws/sess-{i}/session.v4.jsonl.zstd")),
+                &[
+                    json!({"type":"session","version":4,"id":sid,"createdAt":1000 * i,"cwd":"/Users/admin/www/flock"}),
+                    json!({"type":"session/title","seq":0,"time":1000 * i,"data":{"title":title}}),
+                    json!({"type":"turn/start","seq":1,"time":1000 * i + 1,"data":{"turn":1}}),
+                    json!({"type":"user/message","seq":2,"time":1000 * i + 2,"data":{"turn":1,"source":{"kind":"user"},"content":[{"type":"text","text":user_msg}]}}),
+                    json!({"type":"assistant/message","seq":3,"time":1000 * i + 3,"data":{"turn":1,"message":{"content":[{"type":"text","text":asst_msg}]}}}),
+                ],
+            );
+        }
+
+        let index_path = root.join("sg.db");
+        let mut cfg = SessionGraphConfig::isolated(&index_path);
+        cfg.dsh_sessions_root = Some(dsh_root);
+        let engine = SessionGraphEngine::new(cfg);
+        engine.index(IndexRequest::default()).unwrap();
+
+        // 1. Default recall uses limit = 5 and stays strictly in Top-5 thin-card budget.
+        let recall_res = engine
+            .query(SessionGraphQuery {
+                operation: Some("recall".to_owned()),
+                query: Some("数据库迁移 混合检索".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(recall_res["operation"], "recall");
+        assert!(recall_res.get("degraded").is_none());
+        assert_eq!(recall_res["total"], 7);
+        assert_eq!(recall_res["truncated"], true);
+
+        let cards = recall_res["cards"].as_array().unwrap();
+        assert_eq!(cards.len(), 5);
+        for card in cards {
+            assert_eq!(card["source"], "dsh");
+            assert!(card["sessionId"].as_str().is_some());
+            assert_eq!(card["workspace"], "/Users/admin/www/flock");
+            assert!(card["title"].as_str().is_some());
+            assert_eq!(card["chunkIdx"], 0);
+            assert!(card["startSeq"].as_i64().is_some());
+            assert!(card["endSeq"].as_i64().is_some());
+            assert_eq!(card["startTurn"], 1);
+            assert_eq!(card["endTurn"], 1);
+            assert!(card["time"].as_i64().is_some());
+            assert!(!card["digest"].as_str().unwrap().is_empty());
+            assert!(card["files"].is_array());
+            assert!(card["score"].as_f64().unwrap() > 0.0);
+            assert!(card["matchSignals"].is_object());
+            assert!(card["matchSignals"].get("bm25Rank").is_some());
+            assert!(card["matchSignals"].get("vecScore").is_some());
+        }
+
+        let total_chars = recall_res["totalChars"].as_u64().unwrap();
+        let est_tokens = recall_res["estimatedTokens"].as_u64().unwrap();
+        assert!(
+            (1000..=2200).contains(&total_chars),
+            "Top-5 totalChars should be in 1000..=2200, got {total_chars}"
+        );
+        assert!(
+            (450..=850).contains(&est_tokens),
+            "Top-5 estimatedTokens should be ~500-800, got {est_tokens}"
+        );
+
+        // 2. operation="search" without mode remains 100% backward compatible.
+        let search_default = engine
+            .query(SessionGraphQuery {
+                operation: Some("search".to_owned()),
+                query: Some("数据库迁移".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(search_default["operation"], "search");
+        assert!(search_default["hits"].is_array());
+        assert!(search_default.get("cards").is_none());
+
+        // 3. operation="search" with mode="cards" delegates to recall.
+        let search_cards = engine
+            .query(SessionGraphQuery {
+                operation: Some("search".to_owned()),
+                mode: Some("cards".to_owned()),
+                query: Some("数据库迁移 混合检索".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(search_cards, recall_res);
+
+        // 4. Serde JSON round-trip with optional mode field (omitted vs "cards").
+        let parsed_default: SessionGraphQuery =
+            serde_json::from_str(r#"{"operation":"search","query":"foo"}"#).unwrap();
+        assert_eq!(parsed_default.mode, None);
+        assert_eq!(parsed_default.around_seq, None);
+        assert_eq!(parsed_default.start_seq, None);
+        assert_eq!(parsed_default.end_seq, None);
+        assert_eq!(parsed_default.window_turns, None);
+        assert_eq!(parsed_default.fold_tools, None);
+        assert_eq!(parsed_default.max_chars, None);
+
+        let parsed_cards: SessionGraphQuery =
+            serde_json::from_str(r#"{"operation":"search","mode":"cards","query":"foo"}"#).unwrap();
+        assert_eq!(parsed_cards.mode.as_deref(), Some("cards"));
+
+        // 5. Serde JSON round-trip for L3 session window & valve fields (camelCase and snake_case).
+        let parsed_camel: SessionGraphQuery = serde_json::from_str(
+            r#"{"operation":"session","sessionId":"s1","aroundSeq":12,"startSeq":5,"endSeq":30,"windowTurns":6,"foldTools":false,"maxChars":8000}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed_camel.session_id.as_deref(), Some("s1"));
+        assert_eq!(parsed_camel.around_seq, Some(12));
+        assert_eq!(parsed_camel.start_seq, Some(5));
+        assert_eq!(parsed_camel.end_seq, Some(30));
+        assert_eq!(parsed_camel.window_turns, Some(6));
+        assert_eq!(parsed_camel.fold_tools, Some(false));
+        assert_eq!(parsed_camel.max_chars, Some(8000));
+
+        let parsed_snake: SessionGraphQuery = serde_json::from_str(
+            r#"{"operation":"session","session_id":"s2","around_seq":15,"start_seq":10,"end_seq":25,"window_turns":3,"fold_tools":true,"max_chars":4096}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed_snake.session_id.as_deref(), Some("s2"));
+        assert_eq!(parsed_snake.around_seq, Some(15));
+        assert_eq!(parsed_snake.start_seq, Some(10));
+        assert_eq!(parsed_snake.end_seq, Some(25));
+        assert_eq!(parsed_snake.window_turns, Some(3));
+        assert_eq!(parsed_snake.fold_tools, Some(true));
+        assert_eq!(parsed_snake.max_chars, Some(4096));
+    }
+
+    #[test]
+    fn recall_degrades_gracefully_on_readonly_v4_database() {
+        let tmp = TempDir::new().unwrap();
+        let v4_path = tmp.path().join("legacy_v4.db");
+        create_v4_db(&v4_path, "sess-v4-legacy", "dsh", "/ws/legacy", "/tmp/v4", 1, 1);
+
+        // Add a second session and multiple entries to verify OR fallback + entry window digesting.
+        {
+            let conn = Connection::open(&v4_path).unwrap();
+            conn.execute(
+                "INSERT INTO session (id, source, workspace, title, created_at, last_at, turns, entries, source_path, source_mtime, source_size)
+                 VALUES ('sess-v4-two', 'antigravity', '/ws/two', 'v4 second session', 200, 300, 1, 2, '/tmp/v4-2', 2, 2)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO entry (id, session_id, seq, time, turn, kind, text, clipped)
+                 VALUES (2, 'sess-v4-two', 1, 250, 1, 'user', '检查 crates/flock-sessiongraph/src/query.rs 报错', 0),
+                        (3, 'sess-v4-two', 2, 280, 1, 'assistant', '已定位并修复 query.rs 问题', 0)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO entry_fts (rowid, tokens) VALUES (2, ?1), (3, ?2)",
+                params![
+                    tokenize::joined("检查 crates/flock-sessiongraph/src/query.rs 报错"),
+                    tokenize::joined("已定位并修复 query.rs 问题"),
+                ],
+            )
+            .unwrap();
+        }
+
+        let engine_v4 = SessionGraphEngine::new(SessionGraphConfig::isolated(&v4_path));
+        let res = engine_v4
+            .query(SessionGraphQuery {
+                operation: Some("recall".to_owned()),
+                query: Some("为什么之前那个历史内容检索突然出问题".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        assert_eq!(res["operation"], "recall");
+        assert_eq!(res["degraded"], true);
+        assert!(res["total"].as_u64().unwrap() >= 1);
+        let cards = res["cards"].as_array().unwrap();
+        assert!(!cards.is_empty());
+        assert_eq!(cards[0]["sessionId"], "sess-v4-legacy");
+        assert_eq!(cards[0]["source"], "dsh");
+        assert!(cards[0]["matchSignals"]["bm25Rank"].as_u64().is_some());
+        assert!(cards[0]["matchSignals"]["vecScore"].is_null());
+        assert!(res["totalChars"].as_u64().unwrap() > 0);
+        assert!(res["estimatedTokens"].as_u64().unwrap() > 0);
+
+        // Also test search(mode="cards") on v4 DB + file path extraction from entry window.
+        let res2 = engine_v4
+            .query(SessionGraphQuery {
+                operation: Some("search".to_owned()),
+                mode: Some("cards".to_owned()),
+                query: Some("query.rs 报错".to_owned()),
+                source: Some("antigravity".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(res2["degraded"], true);
+        assert_eq!(res2["cards"][0]["sessionId"], "sess-v4-two");
+        assert_eq!(res2["cards"][0]["startSeq"], 1);
+        assert_eq!(res2["cards"][0]["endSeq"], 2);
+        assert!(res2["cards"][0]["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f == "crates/flock-sessiongraph/src/query.rs"));
+
+        // Verify the v4 database remained untouched (still schema_version 4, no session_digest table).
+        let conn = Connection::open(&v4_path).unwrap();
+        assert_eq!(write::read_schema_version(&conn), Some(4));
     }
 }

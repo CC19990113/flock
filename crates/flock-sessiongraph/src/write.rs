@@ -7,12 +7,23 @@ use std::path::{Path, PathBuf};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde_json::json;
 
+use crate::digest::{
+    build_fts_source_text, extract_digests_from_entries, extract_session_digests, DigestInputEntry,
+    SessionDigestChunk,
+};
+use crate::embed::{quantize_i8, HashedCharNgramEmbedder, LocalEmbedder};
 use crate::parse::ParsedSession;
 use crate::scan::DiscoveredWorkspace;
 use crate::tokenize;
 
 /// Current on-disk schema version.
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
+/// Oldest schema version supported for read-only queries and in-place migration.
+pub const MIN_READABLE_SCHEMA_VERSION: i64 = 4;
+
+pub(crate) fn is_supported_schema_version(version: i64) -> bool {
+    matches!(version, MIN_READABLE_SCHEMA_VERSION..=SCHEMA_VERSION)
+}
 
 /// Prefix of synthetic live session markers (preserved across file scans).
 pub const LIVE_SOURCE_PREFIX: &str = "live://";
@@ -76,6 +87,36 @@ pub const SCHEMA_STATEMENTS: &[&str] = &[
      contentless_delete = 1,
      tokenize = 'unicode61 remove_diacritics 0'
    )",
+    "CREATE TABLE IF NOT EXISTS session_digest (
+     id INTEGER PRIMARY KEY,
+     source TEXT NOT NULL,
+     session_id TEXT NOT NULL,
+     chunk_idx INTEGER NOT NULL,
+     workspace TEXT NOT NULL,
+     title TEXT,
+     start_seq INTEGER NOT NULL,
+     end_seq INTEGER NOT NULL,
+     start_turn INTEGER,
+     end_turn INTEGER,
+     start_time INTEGER NOT NULL,
+     end_time INTEGER NOT NULL,
+     intent TEXT NOT NULL DEFAULT '',
+     conclusion TEXT NOT NULL DEFAULT '',
+     errors TEXT NOT NULL DEFAULT '',
+     files_json TEXT NOT NULL DEFAULT '[]',
+     digest_text TEXT NOT NULL,
+     vec_blob BLOB NOT NULL,
+     vec_norm REAL NOT NULL DEFAULT 0.0,
+     UNIQUE(source, session_id, chunk_idx)
+   )",
+    "CREATE INDEX IF NOT EXISTS idx_digest_session ON session_digest (session_id, chunk_idx)",
+    "CREATE INDEX IF NOT EXISTS idx_digest_source_ws ON session_digest (source, workspace, end_time DESC)",
+    "CREATE VIRTUAL TABLE IF NOT EXISTS digest_fts USING fts5(
+     tokens,
+     content = '',
+     contentless_delete = 1,
+     tokenize = 'unicode61 remove_diacritics 0'
+   )",
 ];
 
 /// What a previous index already holds for one source path.
@@ -91,6 +132,13 @@ pub struct ExistingSession {
 
 /// Previous index rows keyed by `source_path`.
 pub type ExistingIndex = HashMap<String, ExistingSession>;
+
+/// Snapshot of an existing index's schema version and indexed sessions.
+#[derive(Debug, Clone)]
+pub struct IndexState {
+    pub schema_version: i64,
+    pub sessions: ExistingIndex,
+}
 
 /// One parsed session paired with its source metadata.
 pub struct IndexedSession {
@@ -119,14 +167,17 @@ pub struct WritePlan<'a> {
 #[derive(Debug, Clone, Copy)]
 pub struct WriteSummary {
     pub entries: i64,
+    pub digests: i64,
     pub sessions: i64,
     pub workspaces: i64,
     pub bytes: i64,
 }
 
-/// Read existing state from `index_path` if readable and matching [`SCHEMA_VERSION`].
-pub fn read_index_state(index_path: &Path) -> Option<ExistingIndex> {
-    let connection = Connection::open_with_flags(index_path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+/// Optional callback invoked during v4 -> v5 in-place migration with pre-existing
+/// session IDs that need digest backfill.
+pub type DigestBackfillHook<'a> = &'a mut dyn FnMut(&Connection, &[String]) -> Result<(), String>;
+
+pub(crate) fn read_schema_version(connection: &Connection) -> Option<i64> {
     let version: Option<String> = connection
         .query_row(
             "SELECT value FROM meta WHERE key = ?1",
@@ -135,7 +186,14 @@ pub fn read_index_state(index_path: &Path) -> Option<ExistingIndex> {
         )
         .optional()
         .ok()?;
-    if version.and_then(|value| value.parse::<i64>().ok()) != Some(SCHEMA_VERSION) {
+    version.and_then(|value| value.parse::<i64>().ok())
+}
+
+/// Read existing state from `index_path` if readable and at a supported schema version (v4 or v5).
+pub fn read_index_state(index_path: &Path) -> Option<IndexState> {
+    let connection = Connection::open_with_flags(index_path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    let schema_version = read_schema_version(&connection)?;
+    if !is_supported_schema_version(schema_version) {
         return None;
     }
 
@@ -154,12 +212,53 @@ pub fn read_index_state(index_path: &Path) -> Option<ExistingIndex> {
             })
         })
         .ok()?;
-    let mut existing = ExistingIndex::new();
+    let mut sessions = ExistingIndex::new();
     for row in rows {
         let row = row.ok()?;
-        existing.insert(row.source_path.clone(), row);
+        sessions.insert(row.source_path.clone(), row);
     }
-    Some(existing)
+    Some(IndexState {
+        schema_version,
+        sessions,
+    })
+}
+
+/// Query IDs of indexed sessions that do not yet have any rows in `session_digest`.
+pub fn sessions_missing_digests(connection: &Connection) -> Result<Vec<String>, String> {
+    let mut stmt = connection
+        .prepare(
+            "SELECT s.id FROM session s
+              WHERE NOT EXISTS (SELECT 1 FROM session_digest d WHERE d.session_id = s.id)
+              ORDER BY s.last_at DESC",
+        )
+        .map_err(database_error)?;
+    let rows = stmt
+        .query_map([], |row| row.get(0))
+        .map_err(database_error)?;
+    let mut ids = Vec::new();
+    for row in rows {
+        ids.push(row.map_err(database_error)?);
+    }
+    Ok(ids)
+}
+
+fn sessions_missing_digests_with_entries(connection: &Connection) -> Result<Vec<String>, String> {
+    let mut stmt = connection
+        .prepare(
+            "SELECT s.id FROM session s
+              WHERE EXISTS (SELECT 1 FROM entry e WHERE e.session_id = s.id)
+                AND NOT EXISTS (SELECT 1 FROM session_digest d WHERE d.session_id = s.id)
+              ORDER BY s.last_at DESC",
+        )
+        .map_err(database_error)?;
+    let rows = stmt
+        .query_map([], |row| row.get(0))
+        .map_err(database_error)?;
+    let mut ids = Vec::new();
+    for row in rows {
+        ids.push(row.map_err(database_error)?);
+    }
+    Ok(ids)
 }
 
 /// Execute `write_index` and shrink SQLite heap memory afterward.
@@ -170,6 +269,34 @@ pub fn write_index(plan: &WritePlan<'_>) -> Result<WriteSummary, String> {
 /// Execute `write_index` with per-session write progress callbacks and shrink SQLite heap memory afterward.
 pub fn write_index_with_progress<F>(
     plan: &WritePlan<'_>,
+    on_progress: F,
+) -> Result<WriteSummary, String>
+where
+    F: FnMut(usize, usize, usize, &IndexedSession),
+{
+    let embedder = HashedCharNgramEmbedder::default();
+    write_index_with_embedder(plan, &embedder, None, on_progress)
+}
+
+/// Execute `write_index` with an optional v4 -> v5 backfill hook and per-session progress callbacks.
+pub fn write_index_with_hooks<F>(
+    plan: &WritePlan<'_>,
+    backfill_hook: Option<DigestBackfillHook<'_>>,
+    on_progress: F,
+) -> Result<WriteSummary, String>
+where
+    F: FnMut(usize, usize, usize, &IndexedSession),
+{
+    let embedder = HashedCharNgramEmbedder::default();
+    write_index_with_embedder(plan, &embedder, backfill_hook, on_progress)
+}
+
+/// Execute `write_index` with an explicit [`LocalEmbedder`], optional v4 -> v5 backfill hook,
+/// and per-session progress callbacks.
+pub fn write_index_with_embedder<F>(
+    plan: &WritePlan<'_>,
+    embedder: &dyn LocalEmbedder,
+    backfill_hook: Option<DigestBackfillHook<'_>>,
     mut on_progress: F,
 ) -> Result<WriteSummary, String>
 where
@@ -177,11 +304,11 @@ where
 {
     crate::ensure_safe_index_path(plan.index_path, None).map_err(|error| error.to_string())?;
 
-    if let Some(parent) = plan.index_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .map_err(|error| format!("create {}: {error}", parent.display()))?;
-        }
+    if let Some(parent) = plan.index_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("create {}: {error}", parent.display()))?;
     }
 
     let target = if plan.force {
@@ -195,8 +322,20 @@ where
     let preserve = plan.force && plan.preserve_existing && plan.index_path.exists();
 
     let connection = open_writer(&target)?;
-    let written = create_schema(&connection)
-        .and_then(|()| write_all(&connection, plan, preserve, &mut on_progress));
+    let pre_existing_version = if !plan.force && target.exists() {
+        read_schema_version(&connection)
+    } else {
+        None
+    };
+    let written = write_all(
+        &connection,
+        plan,
+        embedder,
+        preserve,
+        pre_existing_version,
+        backfill_hook,
+        &mut on_progress,
+    );
     if let Err(error) = written {
         let _ = connection.execute_batch("PRAGMA shrink_memory;");
         drop(connection);
@@ -263,7 +402,10 @@ pub fn shrink_memory(connection: &Connection) -> Result<(), String> {
 fn write_all<F>(
     connection: &Connection,
     plan: &WritePlan<'_>,
+    embedder: &dyn LocalEmbedder,
     preserve: bool,
+    pre_existing_version: Option<i64>,
+    backfill_hook: Option<DigestBackfillHook<'_>>,
     on_progress: &mut F,
 ) -> Result<(), String>
 where
@@ -276,7 +418,15 @@ where
             .map_err(|error| format!("attach previous index: {error}"))?;
     }
 
-    let outcome = apply_plan(connection, plan, preserve, on_progress);
+    let outcome = apply_plan(
+        connection,
+        plan,
+        embedder,
+        preserve,
+        pre_existing_version,
+        backfill_hook,
+        on_progress,
+    );
     if outcome.is_err() {
         let _ = connection.execute_batch("ROLLBACK;");
     }
@@ -286,10 +436,26 @@ where
     outcome
 }
 
+fn migrate_v4_to_v5_in_place(
+    connection: &Connection,
+    backfill_hook: Option<DigestBackfillHook<'_>>,
+) -> Result<(), String> {
+    let pending_ids = sessions_missing_digests(connection)?;
+    if let Some(callback) = backfill_hook
+        && !pending_ids.is_empty()
+    {
+        callback(connection, &pending_ids)?;
+    }
+    Ok(())
+}
+
 fn apply_plan<F>(
     connection: &Connection,
     plan: &WritePlan<'_>,
+    embedder: &dyn LocalEmbedder,
     preserve: bool,
+    pre_existing_version: Option<i64>,
+    backfill_hook: Option<DigestBackfillHook<'_>>,
     on_progress: &mut F,
 ) -> Result<(), String>
 where
@@ -299,10 +465,24 @@ where
         .execute_batch("BEGIN IMMEDIATE;")
         .map_err(|error| format!("begin: {error}"))?;
 
+    create_schema(connection)?;
+
+    if !plan.force && pre_existing_version == Some(4) {
+        migrate_v4_to_v5_in_place(connection, backfill_hook)?;
+    }
+
     if preserve {
         copy_existing(connection)?;
     }
 
+    let mut remove_digest_fts = connection
+        .prepare(
+            "DELETE FROM digest_fts WHERE rowid IN (SELECT id FROM session_digest WHERE session_id = ?1)",
+        )
+        .map_err(database_error)?;
+    let mut remove_digests = connection
+        .prepare("DELETE FROM session_digest WHERE session_id = ?1")
+        .map_err(database_error)?;
     let mut remove_fts = connection
         .prepare("DELETE FROM entry_fts WHERE rowid IN (SELECT id FROM entry WHERE session_id = ?1)")
         .map_err(database_error)?;
@@ -313,11 +493,25 @@ where
         .prepare("DELETE FROM session WHERE id = ?1")
         .map_err(database_error)?;
     for id in plan.removed {
+        remove_digest_fts.execute(params![id]).map_err(database_error)?;
+        remove_digests.execute(params![id]).map_err(database_error)?;
         remove_fts.execute(params![id]).map_err(database_error)?;
         remove_entries.execute(params![id]).map_err(database_error)?;
         remove_session.execute(params![id]).map_err(database_error)?;
     }
 
+    let mut remove_digest_fts_for_source = connection
+        .prepare(
+            "DELETE FROM digest_fts WHERE rowid IN (SELECT id FROM session_digest
+              WHERE session_id IN (SELECT id FROM session WHERE id = ?1 OR source_path = ?2))",
+        )
+        .map_err(database_error)?;
+    let mut remove_digests_for_source = connection
+        .prepare(
+            "DELETE FROM session_digest
+              WHERE session_id IN (SELECT id FROM session WHERE id = ?1 OR source_path = ?2)",
+        )
+        .map_err(database_error)?;
     let mut remove_fts_for_source = connection
         .prepare(
             "DELETE FROM entry_fts WHERE rowid IN (SELECT id FROM entry
@@ -350,11 +544,29 @@ where
     let mut insert_fts = connection
         .prepare("INSERT INTO entry_fts (rowid, tokens) VALUES (?1, ?2)")
         .map_err(database_error)?;
+    let mut insert_digest = connection
+        .prepare(
+            "INSERT INTO session_digest (
+                source, session_id, chunk_idx, workspace, title,
+                start_seq, end_seq, start_turn, end_turn, start_time, end_time,
+                intent, conclusion, errors, files_json, digest_text, vec_blob, vec_norm
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+        )
+        .map_err(database_error)?;
+    let mut insert_digest_fts = connection
+        .prepare("INSERT INTO digest_fts (rowid, tokens) VALUES (?1, ?2)")
+        .map_err(database_error)?;
 
     let total_sessions = plan.sessions.len();
     let mut entries_written = 0usize;
     for (idx, item) in plan.sessions.iter().enumerate() {
         let source_path = &item.source_path;
+        remove_digest_fts_for_source
+            .execute(params![item.session.id, source_path])
+            .map_err(database_error)?;
+        remove_digests_for_source
+            .execute(params![item.session.id, source_path])
+            .map_err(database_error)?;
         remove_fts_for_source
             .execute(params![item.session.id, source_path])
             .map_err(database_error)?;
@@ -403,9 +615,34 @@ where
                 ])
                 .map_err(database_error)?;
         }
+
+        let chunks = extract_session_digests(item.session.title.as_deref(), &item.session.entries);
+        insert_digest_chunks(
+            connection,
+            &mut insert_digest,
+            &mut insert_digest_fts,
+            embedder,
+            DigestInsertMeta {
+                source: item.source,
+                session_id: &item.session.id,
+                workspace: &item.session.cwd,
+                title: item.session.title.as_deref(),
+            },
+            &chunks,
+        )?;
+
         entries_written += item.session.entries.len();
         on_progress(idx + 1, total_sessions, entries_written, item);
     }
+
+    drop(insert_digest);
+    drop(insert_digest_fts);
+
+    let pending_backfill = sessions_missing_digests_with_entries(connection)?;
+    if !pending_backfill.is_empty() {
+        backfill_missing_digests(connection, embedder, &pending_backfill)?;
+    }
+    backfill_missing_digest_vectors(connection, embedder)?;
 
     if !plan.workspace_sources.is_empty() {
         let mut del_ws = connection
@@ -458,35 +695,404 @@ where
         .map_err(|error| format!("commit: {error}"))
 }
 
-fn copy_existing(connection: &Connection) -> Result<(), String> {
+fn existing_has_table(connection: &Connection, table_name: &str) -> bool {
     connection
-        .execute_batch(
-            "INSERT INTO session SELECT * FROM existing.session;
-             INSERT INTO entry SELECT * FROM existing.entry;
-             INSERT INTO entry_fts (rowid, tokens) SELECT rowid, tokens FROM existing.entry_fts;",
-        )
-        .map_err(|error| format!("copy previous index: {error}"))?;
-    let has_ws_table: bool = connection
         .query_row(
-            "SELECT 1 FROM existing.sqlite_master WHERE type = 'table' AND name = 'workspace_registry' LIMIT 1",
-            [],
+            "SELECT 1 FROM existing.sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+            params![table_name],
             |_| Ok(true),
         )
         .optional()
         .unwrap_or(None)
-        .unwrap_or(false);
-    if has_ws_table {
+        .unwrap_or(false)
+}
+
+fn copy_existing(connection: &Connection) -> Result<(), String> {
+    connection
+        .execute_batch(
+            "INSERT INTO session SELECT * FROM existing.session;
+             INSERT INTO entry SELECT * FROM existing.entry;",
+        )
+        .map_err(|error| format!("copy previous index: {error}"))?;
+    {
+        // SQLite FTS5 contentless tables (`content = ''`) return NULL for `tokens`,
+        // so rebuild `entry_fts` from `entry.text` rather than selecting from `existing.entry_fts`.
+        let mut entry_stmt = connection
+            .prepare("SELECT id, text FROM entry ORDER BY id ASC")
+            .map_err(database_error)?;
+        let mut insert_entry_fts = connection
+            .prepare("INSERT INTO entry_fts (rowid, tokens) VALUES (?1, ?2)")
+            .map_err(database_error)?;
+        let entry_rows = entry_stmt
+            .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))
+            .map_err(database_error)?;
+        for row in entry_rows {
+            let (id, text) = row.map_err(database_error)?;
+            insert_entry_fts
+                .execute(params![id, tokenize::joined(&text)])
+                .map_err(database_error)?;
+        }
+    }
+    if existing_has_table(connection, "workspace_registry") {
         let _ = connection.execute_batch(
             "INSERT OR REPLACE INTO workspace_registry (source, workspace, name, updated_at)
              SELECT source, workspace, name, updated_at FROM existing.workspace_registry;",
         );
     }
+    if existing_has_table(connection, "session_digest") {
+        connection
+            .execute_batch(
+                "INSERT INTO session_digest (
+                     id, source, session_id, chunk_idx, workspace, title,
+                     start_seq, end_seq, start_turn, end_turn, start_time, end_time,
+                     intent, conclusion, errors, files_json, digest_text, vec_blob, vec_norm
+                 )
+                 SELECT
+                     id, source, session_id, chunk_idx, workspace, title,
+                     start_seq, end_seq, start_turn, end_turn, start_time, end_time,
+                     intent, conclusion, errors, files_json, digest_text, vec_blob, vec_norm
+                 FROM existing.session_digest;",
+            )
+            .map_err(|error| format!("copy previous session_digest: {error}"))?;
+        if existing_has_table(connection, "digest_fts") {
+            let mut stmt = connection
+                .prepare(
+                    "SELECT id, title, intent, conclusion, errors, files_json, digest_text
+                       FROM session_digest",
+                )
+                .map_err(database_error)?;
+            let mut insert_digest_fts = connection
+                .prepare("INSERT INTO digest_fts (rowid, tokens) VALUES (?1, ?2)")
+                .map_err(database_error)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, String>(6)?,
+                    ))
+                })
+                .map_err(database_error)?;
+            for row in rows {
+                let (id, title, intent, conclusion, errors, files_json, digest_text) =
+                    row.map_err(database_error)?;
+                let files: Vec<String> = serde_json::from_str(&files_json).unwrap_or_default();
+                let fts_source = build_fts_source_text(
+                    title.as_deref(),
+                    &intent,
+                    &conclusion,
+                    &errors,
+                    &files,
+                    &digest_text,
+                );
+                insert_digest_fts
+                    .execute(params![id, tokenize::joined(&fts_source)])
+                    .map_err(database_error)?;
+            }
+        }
+    }
     Ok(())
+}
+
+struct DigestInsertMeta<'a> {
+    source: &'a str,
+    session_id: &'a str,
+    workspace: &'a str,
+    title: Option<&'a str>,
+}
+
+fn insert_digest_chunks(
+    connection: &Connection,
+    insert_digest: &mut rusqlite::Statement<'_>,
+    insert_digest_fts: &mut rusqlite::Statement<'_>,
+    embedder: &dyn LocalEmbedder,
+    meta: DigestInsertMeta<'_>,
+    chunks: &[SessionDigestChunk],
+) -> Result<(), String> {
+    for chunk in chunks {
+        let embed_source = if chunk.fts_source_text.trim().is_empty() {
+            chunk.digest_text.as_str()
+        } else {
+            chunk.fts_source_text.as_str()
+        };
+        let embedding = embedder.embed(embed_source);
+        let (vec_blob, vec_norm) = quantize_i8(&embedding);
+        insert_digest
+            .execute(params![
+                meta.source,
+                meta.session_id,
+                chunk.chunk_idx,
+                meta.workspace,
+                meta.title,
+                chunk.start_seq,
+                chunk.end_seq,
+                chunk.start_turn,
+                chunk.end_turn,
+                chunk.start_time,
+                chunk.end_time,
+                chunk.intent,
+                chunk.conclusion,
+                chunk.errors,
+                chunk.files_json,
+                chunk.digest_text,
+                &vec_blob[..],
+                vec_norm,
+            ])
+            .map_err(database_error)?;
+        insert_digest_fts
+            .execute(params![
+                connection.last_insert_rowid(),
+                tokenize::joined(&chunk.fts_source_text),
+            ])
+            .map_err(database_error)?;
+    }
+    Ok(())
+}
+
+struct StoredEntryRow {
+    seq: i64,
+    time: i64,
+    turn: Option<i64>,
+    kind: String,
+    text: String,
+}
+
+struct StoredSessionMeta {
+    source: String,
+    workspace: String,
+    title: Option<String>,
+}
+
+const BACKFILL_BATCH_SIZE: usize = 64;
+
+fn backfill_missing_digests(
+    connection: &Connection,
+    embedder: &dyn LocalEmbedder,
+    session_ids: &[String],
+) -> Result<(), String> {
+    if session_ids.is_empty() {
+        return Ok(());
+    }
+
+    let mut insert_digest = connection
+        .prepare(
+            "INSERT INTO session_digest (
+                source, session_id, chunk_idx, workspace, title,
+                start_seq, end_seq, start_turn, end_turn, start_time, end_time,
+                intent, conclusion, errors, files_json, digest_text, vec_blob, vec_norm
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+        )
+        .map_err(database_error)?;
+    let mut insert_digest_fts = connection
+        .prepare("INSERT INTO digest_fts (rowid, tokens) VALUES (?1, ?2)")
+        .map_err(database_error)?;
+
+    for batch in session_ids.chunks(BACKFILL_BATCH_SIZE) {
+        let placeholders = (1..=batch.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        let meta_sql = format!(
+            "SELECT id, source, workspace, title FROM session WHERE id IN ({placeholders})"
+        );
+        let mut meta_stmt = connection.prepare(&meta_sql).map_err(database_error)?;
+        let meta_rows = meta_stmt
+            .query_map(rusqlite::params_from_iter(batch.iter()), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    StoredSessionMeta {
+                        source: row.get(1)?,
+                        workspace: row.get(2)?,
+                        title: row.get(3)?,
+                    },
+                ))
+            })
+            .map_err(database_error)?;
+        let mut meta_map: HashMap<String, StoredSessionMeta> = HashMap::with_capacity(batch.len());
+        for row in meta_rows {
+            let (id, meta) = row.map_err(database_error)?;
+            meta_map.insert(id, meta);
+        }
+
+        let entries_sql = format!(
+            "SELECT session_id, seq, time, turn, kind, text
+               FROM entry
+              WHERE session_id IN ({placeholders})
+              ORDER BY session_id ASC, seq ASC, id ASC"
+        );
+        let mut entries_stmt = connection.prepare(&entries_sql).map_err(database_error)?;
+        let entry_rows = entries_stmt
+            .query_map(rusqlite::params_from_iter(batch.iter()), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    StoredEntryRow {
+                        seq: row.get(1)?,
+                        time: row.get(2)?,
+                        turn: row.get(3)?,
+                        kind: row.get(4)?,
+                        text: row.get(5)?,
+                    },
+                ))
+            })
+            .map_err(database_error)?;
+
+        let mut current_sid: Option<String> = None;
+        let mut current_entries: Vec<StoredEntryRow> = Vec::new();
+
+        for row in entry_rows {
+            let (sid, entry_row) = row.map_err(database_error)?;
+            if current_sid.as_deref() != Some(sid.as_str()) {
+                if let Some(prev_sid) = current_sid.take()
+                    && let Some(meta) = meta_map.get(&prev_sid)
+                {
+                    flush_backfill_session(
+                        connection,
+                        &mut insert_digest,
+                        &mut insert_digest_fts,
+                        embedder,
+                        &prev_sid,
+                        meta,
+                        &current_entries,
+                    )?;
+                }
+                current_entries.clear();
+                current_sid = Some(sid);
+            }
+            current_entries.push(entry_row);
+        }
+
+        if let Some(last_sid) = current_sid.take()
+            && let Some(meta) = meta_map.get(&last_sid)
+        {
+            flush_backfill_session(
+                connection,
+                &mut insert_digest,
+                &mut insert_digest_fts,
+                embedder,
+                &last_sid,
+                meta,
+                &current_entries,
+            )?;
+        }
+    }
+
+    Ok(())
+}
+
+fn backfill_missing_digest_vectors(
+    connection: &Connection,
+    embedder: &dyn LocalEmbedder,
+) -> Result<(), String> {
+    if embedder.dim() == 0 {
+        return Ok(());
+    }
+    let mut select_stmt = connection
+        .prepare(
+            "SELECT id, title, intent, conclusion, errors, files_json, digest_text
+               FROM session_digest
+              WHERE length(vec_blob) = 0
+              ORDER BY id ASC
+              LIMIT ?1",
+        )
+        .map_err(database_error)?;
+    let mut update_stmt = connection
+        .prepare("UPDATE session_digest SET vec_blob = ?1, vec_norm = ?2 WHERE id = ?3")
+        .map_err(database_error)?;
+
+    loop {
+        let rows = select_stmt
+            .query_map(params![BACKFILL_BATCH_SIZE as i64], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                ))
+            })
+            .map_err(database_error)?;
+
+        let mut batch = Vec::new();
+        for row in rows {
+            batch.push(row.map_err(database_error)?);
+        }
+        if batch.is_empty() {
+            break;
+        }
+
+        for (id, title, intent, conclusion, errors, files_json, digest_text) in batch {
+            let files: Vec<String> = serde_json::from_str(&files_json).unwrap_or_default();
+            let mut source = build_fts_source_text(
+                title.as_deref(),
+                &intent,
+                &conclusion,
+                &errors,
+                &files,
+                &digest_text,
+            );
+            if source.trim().is_empty() {
+                source = digest_text;
+            }
+            let embedding = embedder.embed(&source);
+            let (vec_blob, vec_norm) = quantize_i8(&embedding);
+            update_stmt
+                .execute(params![&vec_blob[..], vec_norm, id])
+                .map_err(database_error)?;
+        }
+    }
+
+    Ok(())
+}
+
+fn flush_backfill_session(
+    connection: &Connection,
+    insert_digest: &mut rusqlite::Statement<'_>,
+    insert_digest_fts: &mut rusqlite::Statement<'_>,
+    embedder: &dyn LocalEmbedder,
+    session_id: &str,
+    meta: &StoredSessionMeta,
+    rows: &[StoredEntryRow],
+) -> Result<(), String> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let inputs: Vec<DigestInputEntry<'_>> = rows
+        .iter()
+        .map(|r| DigestInputEntry {
+            seq: r.seq,
+            time: r.time,
+            turn: r.turn,
+            kind: &r.kind,
+            text: &r.text,
+        })
+        .collect();
+    let chunks = extract_digests_from_entries(meta.title.as_deref(), &inputs);
+    insert_digest_chunks(
+        connection,
+        insert_digest,
+        insert_digest_fts,
+        embedder,
+        DigestInsertMeta {
+            source: &meta.source,
+            session_id,
+            workspace: &meta.workspace,
+            title: meta.title.as_deref(),
+        },
+        &chunks,
+    )
 }
 
 fn summarize(connection: &Connection, path: &Path) -> Result<WriteSummary, String> {
     let sessions = count(connection, "SELECT COUNT(*) FROM session")?;
     let entries = count(connection, "SELECT COUNT(*) FROM entry")?;
+    let digests = count(connection, "SELECT COUNT(*) FROM session_digest")?;
     let workspaces = count(
         connection,
         "SELECT COUNT(DISTINCT workspace) FROM (
@@ -500,6 +1106,7 @@ fn summarize(connection: &Connection, path: &Path) -> Result<WriteSummary, Strin
         .len() as i64;
     Ok(WriteSummary {
         entries,
+        digests,
         sessions,
         workspaces,
         bytes,
@@ -524,6 +1131,7 @@ fn write_status_file(
         "indexedAt": indexed_at,
         "sessions": summary.sessions,
         "entries": summary.entries,
+        "digests": summary.digests,
         "workspaces": summary.workspaces,
         "bytes": summary.bytes,
     });

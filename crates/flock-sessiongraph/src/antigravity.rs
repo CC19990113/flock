@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use crate::parse::{
-    argument_text, fallback_title_from_text, number_field, parse_iso_millis, parse_record,
-    push_entry, push_title_entry, string_field, strip_tag_blocks, ParseLimits, ParsedSession,
+    argument_text, extract_text_from_value, fallback_title_from_text, format_tool_result_text,
+    number_field, parse_iso_millis, parse_record, push_entry, push_title_entry, string_field,
+    strip_tag_blocks, ParseLimits, ParsedSession,
 };
 use crate::scan::{
     mtime_millis, DiscoveredPayload, DiscoveredSession, DiscoveredWorkspace, SessionSourceScanner,
@@ -386,6 +387,38 @@ pub fn parse_antigravity_lines(
                     }
                 }
             }
+            "GENERIC" | "TOOL_RESULT" | "tool_response" | "ERROR_MESSAGE"
+                if source != "SYSTEM" =>
+            {
+                let output = record
+                    .get("output")
+                    .or_else(|| record.get("content"))
+                    .or_else(|| record.get("result"))
+                    .or_else(|| record.get("error"))
+                    .or_else(|| record.get("message"))
+                    .or_else(|| record.get("error_message"))
+                    .map(extract_text_from_value)
+                    .unwrap_or_default();
+                let tool_name =
+                    string_field(&record, "name").or_else(|| string_field(&record, "tool_name"));
+                let status = string_field(&record, "status");
+                let is_error = record
+                    .get("is_error")
+                    .and_then(Value::as_bool)
+                    .or_else(|| (kind == "ERROR_MESSAGE").then_some(true));
+                let text = format_tool_result_text(tool_name, status, is_error, &output);
+                if !text.is_empty() {
+                    push_entry(
+                        &mut entries,
+                        "tool_result",
+                        text,
+                        seq,
+                        event_time,
+                        Some(turns),
+                        limits.tool_call_chars,
+                    );
+                }
+            }
             _ => {}
         }
     }
@@ -548,5 +581,33 @@ mod tests {
         });
         collect_candidate_paths(Some(&args), &mut out);
         assert_eq!(out, vec![r"C:\Users\dev\flock\Cargo.toml".to_owned(), r"D:/work/repo".to_owned()]);
+    }
+
+    #[test]
+    fn captures_generic_tool_result_and_error_message() {
+        let log = [
+            r#"{"step_index":1,"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-12-03T08:00:01Z","content":"run tests"}"#,
+            r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-03T08:00:02Z","name":"run_command","content":"42 passed"}"#,
+            r#"{"step_index":3,"source":"MODEL","type":"TOOL_RESULT","created_at":"2026-12-03T08:00:03Z","tool_name":"read_file","is_error":true,"output":"not found"}"#,
+            r#"{"step_index":4,"source":"MODEL","type":"ERROR_MESSAGE","created_at":"2026-12-03T08:00:04Z","error":"rate limited"}"#,
+        ]
+        .join("\n");
+
+        let parsed = parse_antigravity_lines(&log, "conv-tr", None, &LIMITS);
+        let kinds: Vec<(&str, &str)> = parsed
+            .entries
+            .iter()
+            .map(|e| (e.kind, e.text.as_str()))
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                ("user", "run tests"),
+                ("tool_result", "[run_command] 42 passed"),
+                ("tool_result", "[read_file error] not found"),
+                ("tool_result", "[error] rate limited"),
+                ("title", "run tests"),
+            ]
+        );
     }
 }

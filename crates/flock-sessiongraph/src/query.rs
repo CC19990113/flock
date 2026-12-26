@@ -10,6 +10,11 @@ use rusqlite::{params, params_from_iter, Connection, OpenFlags, OptionalExtensio
 use serde_json::{json, Map, Value};
 
 use crate::decode::decompress_session_log;
+use crate::digest::{
+    extract_digests_from_entries, extract_touched_paths, line_has_error_signal, scan_source_paths,
+    truncate_chars_with_ellipsis, DigestInputEntry, MAX_DIGEST_TEXT_CHARS,
+};
+use crate::embed::{cosine_similarity_quantized, l2_norm, LocalEmbedder};
 use crate::flock_rooms::{read_flock_room_raw_events, FLOCK_ROOM_SOURCE_PREFIX};
 use crate::parse::{number_field, parse_iso_millis, parse_record, string_field};
 use crate::tokenize;
@@ -20,9 +25,38 @@ use crate::{SessionGraphError, SessionGraphQuery};
 pub const DEFAULT_MAX_SNIPPET_CHARS: usize = 240;
 
 const DEFAULT_PAGE_LIMIT: usize = 20;
+const DEFAULT_RECALL_LIMIT: usize = 5;
 const DEFAULT_DETAIL_LIMIT: usize = 50;
+const DEFAULT_WINDOW_TURNS: usize = 4;
+const MAX_WINDOW_TURNS: usize = 20;
+const MAX_WINDOW_DEFAULT_LIMIT: usize = 500;
+const ENTRY_WINDOW_PER_TURN: usize = 3;
+const HEAVY_TOOL_CHARS_THRESHOLD: usize = 240;
+const HEAVY_TOOL_LINES_THRESHOLD: usize = 4;
+const MAX_FOLDED_TOOL_NAME_CHARS: usize = 64;
+const MAX_FOLDED_TOOL_PATH_CHARS: usize = 120;
+const DEFAULT_SESSION_MAX_CHARS: usize = 10_000;
 const MAX_LINEAGE_DEPTH: usize = 64;
 const ID_CHUNK: usize = 500;
+
+const MAX_RECALL_LIMIT: usize = 200;
+const MAX_RECALL_CARD_WORKSPACE_CHARS: usize = 72;
+
+const MAX_RECALL_CARD_DIGEST_CHARS: usize = 160;
+const MIN_RECALL_CARD_DIGEST_CHARS: usize = 64;
+const MAX_RECALL_CARD_TITLE_CHARS: usize = 64;
+const MAX_RECALL_CARD_FILES: usize = 3;
+const MAX_RECALL_CARD_FILES_CHARS: usize = 100;
+const RECALL_TOP5_TARGET_CHARS: usize = 2150;
+
+const RRF_K: f64 = 60.0;
+const RRF_BM25_WEIGHT: f64 = 1.0;
+const RRF_VEC_WEIGHT: f64 = 0.85;
+const BM25_CANDIDATE_LIMIT: usize = 200;
+const VEC_SCAN_LIMIT: usize = 50_000;
+const VEC_TOP_K: usize = 200;
+const MIN_VEC_COSINE: f64 = 0.12;
+const MAX_FTS_QUERY_TOKENS: usize = 48;
 
 const SESSION_COLUMNS_S: &str = "s.id, s.source, s.workspace, s.title, s.created_at, s.last_at, \
      s.parent_session, s.origin, s.agent_preset, s.turns, s.entries";
@@ -52,6 +86,7 @@ pub(crate) fn run_query(
     index_path: &Path,
     flock_db_path: Option<&Path>,
     request: &SessionGraphQuery,
+    embedder: &dyn LocalEmbedder,
 ) -> QResult<Value> {
     let op = request
         .operation
@@ -59,11 +94,24 @@ pub(crate) fn run_query(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("search");
+    let mode = request
+        .mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
     match op {
+        "search" if matches!(mode, Some(m) if m.eq_ignore_ascii_case("cards")) => {
+            let connection = open_index(index_path)?;
+            recall(&connection, request, embedder)
+        }
         "search" => {
             let connection = open_index(index_path)?;
             search(&connection, request)
+        }
+        "recall" => {
+            let connection = open_index(index_path)?;
+            recall(&connection, request, embedder)
         }
         "session" => {
             let connection = open_index(index_path)?;
@@ -118,10 +166,11 @@ pub(crate) fn open_index(index_path: &Path) -> QResult<Connection> {
     let version = version
         .and_then(|value| value.parse::<i64>().ok())
         .ok_or_else(|| corrupt("the session-graph index records no readable schema version"))?;
-    if version != write::SCHEMA_VERSION {
+    if !write::is_supported_schema_version(version) {
         return Err(corrupt(format!(
-            "the session-graph index at \"{}\" is schema version {version}; expected {}",
+            "the session-graph index at \"{}\" is schema version {version}; expected {} or {}",
             index_path.display(),
+            write::MIN_READABLE_SCHEMA_VERSION,
             write::SCHEMA_VERSION
         )));
     }
@@ -155,6 +204,7 @@ fn kind_weight(kind: &str) -> f64 {
         "session_link" => 1.1,
         "assistant" => 1.2,
         "tool" => 1.5,
+        "tool_result" => 1.6,
         _ => 1.0,
     }
 }
@@ -174,7 +224,7 @@ fn beats(candidate: &MatchRow, current: &MatchRow) -> bool {
 }
 
 fn cmp_score(left: f64, right: f64) -> Ordering {
-    left.partial_cmp(&right).unwrap_or(Ordering::Equal)
+    left.total_cmp(&right)
 }
 
 fn cmp_ranked(left: &MatchRow, right: &MatchRow) -> Ordering {
@@ -207,10 +257,10 @@ fn search(connection: &Connection, request: &SessionGraphQuery) -> QResult<Value
     let Some(match_expr) = match_expression(query) else {
         return Ok(search_result(Vec::new(), 0, false));
     };
-    if let Some(kinds) = &request.kinds {
-        if kinds.is_empty() {
-            return Ok(search_result(Vec::new(), 0, false));
-        }
+    if let Some(kinds) = &request.kinds
+        && kinds.is_empty()
+    {
+        return Ok(search_result(Vec::new(), 0, false));
     }
 
     let transaction = connection
@@ -452,8 +502,1212 @@ fn search_result(hits: Vec<Value>, total: i64, truncated: bool) -> Value {
 }
 
 // ---------------------------------------------------------------------------------------------
-// session
+// Hybrid digest search (digest_fts BM25 AND/OR + quantized vector cosine + RRF)
 // ---------------------------------------------------------------------------------------------
+
+/// One ranked L1 digest hit produced by [`hybrid_search_digests`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct HybridDigestHit {
+    pub digest_id: i64,
+    pub source: String,
+    pub session_id: String,
+    pub chunk_idx: i64,
+    pub workspace: String,
+    pub title: Option<String>,
+    pub start_seq: i64,
+    pub end_seq: i64,
+    pub start_turn: Option<i64>,
+    pub end_turn: Option<i64>,
+    pub start_time: i64,
+    pub end_time: i64,
+    pub intent: String,
+    pub conclusion: String,
+    pub errors: String,
+    pub files: Vec<String>,
+    pub digest_text: String,
+    pub rrf_score: f64,
+    pub bm25_rank: Option<usize>,
+    pub vec_rank: Option<usize>,
+    pub vec_similarity: Option<f64>,
+}
+
+/// Paginated output from [`hybrid_search_digests`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct HybridDigestSearchResult {
+    pub hits: Vec<HybridDigestHit>,
+    pub total: usize,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone)]
+struct DigestCandidateMeta {
+    digest_id: i64,
+    session_id: String,
+    chunk_idx: i64,
+    end_time: i64,
+    bm25_rank: Option<usize>,
+    vec_rank: Option<usize>,
+    vec_similarity: Option<f64>,
+    rrf_score: f64,
+}
+
+#[derive(Debug, Clone)]
+struct DigestRowDetail {
+    digest_id: i64,
+    source: String,
+    session_id: String,
+    chunk_idx: i64,
+    workspace: String,
+    title: Option<String>,
+    start_seq: i64,
+    end_seq: i64,
+    start_turn: Option<i64>,
+    end_turn: Option<i64>,
+    start_time: i64,
+    end_time: i64,
+    intent: String,
+    conclusion: String,
+    errors: String,
+    files: Vec<String>,
+    digest_text: String,
+}
+
+fn table_exists(connection: &Connection, table_name: &str) -> QResult<bool> {
+    Ok(connection
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+            params![table_name],
+            |_| Ok(true),
+        )
+        .optional()
+        .map_err(|error| corrupt(format!("check table {table_name}: {error}")))?
+        .unwrap_or(false))
+}
+
+fn build_digest_filters(
+    connection: &Connection,
+    request: &SessionGraphQuery,
+    alias: &str,
+) -> QResult<(Vec<String>, Vec<SqlValue>)> {
+    let mut filters = Vec::new();
+    let mut values = Vec::new();
+
+    if let Some(session_id) = &request.session_id {
+        let resolved = resolve_session_id(connection, session_id, SessionReference::SearchFilter)?;
+        filters.push(format!("{alias}.session_id = ?"));
+        values.push(SqlValue::Text(resolved));
+    }
+    if let Some(source) = request.source.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        filters.push(format!("{alias}.source = ?"));
+        values.push(SqlValue::Text(source.to_owned()));
+    }
+    if let Some((clause, value)) =
+        workspace_clause(&format!("{alias}.workspace"), request.workspace.as_deref())
+    {
+        filters.push(clause);
+        values.push(SqlValue::Text(value));
+    }
+    if let Some(since) = request.since {
+        filters.push(format!("{alias}.end_time >= ?"));
+        values.push(SqlValue::Integer(since));
+    }
+    if let Some(until) = request.until {
+        filters.push(format!("{alias}.start_time <= ?"));
+        values.push(SqlValue::Integer(until));
+    }
+
+    Ok((filters, values))
+}
+
+fn query_tokens_deduped(query: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut tokens = Vec::new();
+    for token in tokenize::tokenize(query) {
+        if seen.insert(token.clone()) {
+            tokens.push(token);
+            if tokens.len() >= MAX_FTS_QUERY_TOKENS {
+                break;
+            }
+        }
+    }
+    tokens
+}
+
+fn build_fts_match_expr(tokens: &[String], operator: &str) -> Option<String> {
+    if tokens.is_empty() {
+        return None;
+    }
+    let sep = format!(" {operator} ");
+    Some(
+        tokens
+            .iter()
+            .map(|token| format!("\"{}\"", token.replace('"', "\"\"")))
+            .collect::<Vec<_>>()
+            .join(&sep),
+    )
+}
+
+#[derive(Debug, Clone)]
+struct Bm25DigestRow {
+    digest_id: i64,
+    session_id: String,
+    chunk_idx: i64,
+    end_time: i64,
+}
+
+fn scan_digest_bm25(
+    connection: &Connection,
+    match_expr: &str,
+    filters: &[String],
+    filter_values: &[SqlValue],
+    limit: usize,
+) -> QResult<Vec<Bm25DigestRow>> {
+    let mut all_filters = Vec::with_capacity(filters.len() + 1);
+    all_filters.push("digest_fts MATCH ?".to_owned());
+    all_filters.extend(filters.iter().cloned());
+
+    let mut values = Vec::with_capacity(filter_values.len() + 2);
+    values.push(SqlValue::Text(match_expr.to_owned()));
+    values.extend(filter_values.iter().cloned());
+    values.push(SqlValue::Integer(as_sql_int(limit)));
+
+    let sql = format!(
+        "SELECT d.id, d.session_id, d.chunk_idx, d.end_time
+           FROM digest_fts
+           JOIN session_digest d ON d.id = digest_fts.rowid
+          WHERE {}
+          ORDER BY bm25(digest_fts) ASC, d.end_time DESC, d.chunk_idx ASC, d.id ASC
+          LIMIT ?",
+        all_filters.join(" AND ")
+    );
+    let mut stmt = connection
+        .prepare(&sql)
+        .map_err(|error| corrupt(format!("hybrid bm25 search: {error}")))?;
+    let rows = stmt
+        .query_map(params_from_iter(values.iter()), |row| {
+            Ok(Bm25DigestRow {
+                digest_id: row.get(0)?,
+                session_id: row.get(1)?,
+                chunk_idx: row.get(2)?,
+                end_time: row.get(3)?,
+            })
+        })
+        .map_err(|error| corrupt(format!("hybrid bm25 search: {error}")))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|error| corrupt(format!("hybrid bm25 search: {error}")))?);
+    }
+    Ok(out)
+}
+
+fn scan_digest_bm25_with_or_fallback(
+    connection: &Connection,
+    query: &str,
+    filters: &[String],
+    filter_values: &[SqlValue],
+) -> QResult<Vec<Bm25DigestRow>> {
+    let tokens = query_tokens_deduped(query);
+    if tokens.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut merged = Vec::new();
+    let mut seen_ids = HashSet::new();
+
+    if let Some(and_expr) = build_fts_match_expr(&tokens, "AND") {
+        let and_rows = scan_digest_bm25(
+            connection,
+            &and_expr,
+            filters,
+            filter_values,
+            BM25_CANDIDATE_LIMIT,
+        )?;
+        for row in and_rows {
+            if seen_ids.insert(row.digest_id) {
+                merged.push(row);
+            }
+        }
+    }
+
+    if tokens.len() > 1
+        && merged.len() < BM25_CANDIDATE_LIMIT
+        && let Some(or_expr) = build_fts_match_expr(&tokens, "OR")
+    {
+        let or_rows = scan_digest_bm25(
+            connection,
+            &or_expr,
+            filters,
+            filter_values,
+            BM25_CANDIDATE_LIMIT,
+        )?;
+        for row in or_rows {
+            if seen_ids.insert(row.digest_id) {
+                merged.push(row);
+                if merged.len() >= BM25_CANDIDATE_LIMIT {
+                    break;
+                }
+            }
+        }
+    }
+
+    Ok(merged)
+}
+
+#[derive(Debug, Clone)]
+struct VecDigestCandidate {
+    digest_id: i64,
+    session_id: String,
+    chunk_idx: i64,
+    end_time: i64,
+    similarity: f64,
+}
+
+fn scan_digest_vectors(
+    connection: &Connection,
+    query: &str,
+    embedder: &dyn LocalEmbedder,
+    filters: &[String],
+    filter_values: &[SqlValue],
+    top_k: usize,
+) -> QResult<Vec<VecDigestCandidate>> {
+    let query_vec = embedder.embed(query);
+    if l2_norm(&query_vec) <= 1e-12 || top_k == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut all_filters = Vec::with_capacity(filters.len() + 2);
+    all_filters.push("length(d.vec_blob) > 0".to_owned());
+    all_filters.push("d.vec_norm > 0.0".to_owned());
+    all_filters.extend(filters.iter().cloned());
+
+    let mut values = Vec::with_capacity(filter_values.len() + 1);
+    values.extend(filter_values.iter().cloned());
+    values.push(SqlValue::Integer(as_sql_int(VEC_SCAN_LIMIT)));
+
+    let sql = format!(
+        "SELECT d.id, d.session_id, d.chunk_idx, d.end_time, d.vec_blob, d.vec_norm
+           FROM session_digest d
+          WHERE {}
+          ORDER BY d.end_time DESC, d.chunk_idx ASC, d.id ASC
+          LIMIT ?",
+        all_filters.join(" AND ")
+    );
+    let mut stmt = connection
+        .prepare(&sql)
+        .map_err(|error| corrupt(format!("hybrid vector scan: {error}")))?;
+    let rows = stmt
+        .query_map(params_from_iter(values.iter()), |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, Vec<u8>>(4)?,
+                row.get::<_, f64>(5)?,
+            ))
+        })
+        .map_err(|error| corrupt(format!("hybrid vector scan: {error}")))?;
+
+    let mut scored = Vec::new();
+    for row in rows {
+        let (digest_id, session_id, chunk_idx, end_time, blob, vec_norm) =
+            row.map_err(|error| corrupt(format!("hybrid vector scan: {error}")))?;
+        let similarity = cosine_similarity_quantized(&query_vec, &blob, vec_norm);
+        if similarity >= MIN_VEC_COSINE {
+            scored.push(VecDigestCandidate {
+                digest_id,
+                session_id,
+                chunk_idx,
+                end_time,
+                similarity,
+            });
+        }
+    }
+
+    scored.sort_by(|a, b| {
+        b.similarity
+            .partial_cmp(&a.similarity)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| b.end_time.cmp(&a.end_time))
+            .then_with(|| a.chunk_idx.cmp(&b.chunk_idx))
+            .then_with(|| a.digest_id.cmp(&b.digest_id))
+    });
+    scored.truncate(top_k);
+    Ok(scored)
+}
+
+fn cmp_hybrid_candidates(a: &DigestCandidateMeta, b: &DigestCandidateMeta) -> Ordering {
+    b.rrf_score
+        .partial_cmp(&a.rrf_score)
+        .unwrap_or(Ordering::Equal)
+        .then_with(|| {
+            let sa = a.vec_similarity.unwrap_or(0.0);
+            let sb = b.vec_similarity.unwrap_or(0.0);
+            sb.partial_cmp(&sa).unwrap_or(Ordering::Equal)
+        })
+        .then_with(|| b.end_time.cmp(&a.end_time))
+        .then_with(|| a.chunk_idx.cmp(&b.chunk_idx))
+        .then_with(|| a.digest_id.cmp(&b.digest_id))
+}
+
+fn read_digest_details(
+    connection: &Connection,
+    ids: &[i64],
+) -> QResult<HashMap<i64, DigestRowDetail>> {
+    let mut details = HashMap::with_capacity(ids.len());
+    for chunk in ids.chunks(ID_CHUNK) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "SELECT id, source, session_id, chunk_idx, workspace, title,
+                    start_seq, end_seq, start_turn, end_turn, start_time, end_time,
+                    intent, conclusion, errors, files_json, digest_text
+               FROM session_digest
+              WHERE id IN ({placeholders})"
+        );
+        let mut stmt = connection
+            .prepare(&sql)
+            .map_err(|error| corrupt(format!("read digest page: {error}")))?;
+        let values: Vec<SqlValue> = chunk.iter().map(|id| SqlValue::Integer(*id)).collect();
+        let rows = stmt
+            .query_map(params_from_iter(values.iter()), |row| {
+                let files_json: String = row.get(15)?;
+                let files: Vec<String> = serde_json::from_str(&files_json).unwrap_or_default();
+                Ok(DigestRowDetail {
+                    digest_id: row.get(0)?,
+                    source: row.get(1)?,
+                    session_id: row.get(2)?,
+                    chunk_idx: row.get(3)?,
+                    workspace: row.get(4)?,
+                    title: row.get(5)?,
+                    start_seq: row.get(6)?,
+                    end_seq: row.get(7)?,
+                    start_turn: row.get(8)?,
+                    end_turn: row.get(9)?,
+                    start_time: row.get(10)?,
+                    end_time: row.get(11)?,
+                    intent: row.get(12)?,
+                    conclusion: row.get(13)?,
+                    errors: row.get(14)?,
+                    files,
+                    digest_text: row.get(16)?,
+                })
+            })
+            .map_err(|error| corrupt(format!("read digest page: {error}")))?;
+        for row in rows {
+            let detail = row.map_err(|error| corrupt(format!("read digest page: {error}")))?;
+            details.insert(detail.digest_id, detail);
+        }
+    }
+    Ok(details)
+}
+
+/// Hybrid L1 digest retrieval combining:
+/// 1. `digest_fts` BM25 (`AND` priority + `OR` wide recall fallback)
+/// 2. Quantized `i8` vector cosine similarity Top-K
+/// 3. Reciprocal Rank Fusion (`1.0 / (60.0 + rank_bm25) + 0.85 / (60.0 + rank_vec)`)
+///
+/// Supports `source`, `workspace`, `session_id`, `since`, `until`, and `dedupe_by_session` filters.
+pub fn hybrid_search_digests(
+    connection: &Connection,
+    request: &SessionGraphQuery,
+    embedder: &dyn LocalEmbedder,
+) -> QResult<HybridDigestSearchResult> {
+    let query = request.query.as_deref().map(str::trim).unwrap_or("");
+    if query.is_empty() {
+        return Ok(HybridDigestSearchResult {
+            hits: Vec::new(),
+            total: 0,
+            truncated: false,
+        });
+    }
+
+    if !table_exists(connection, "session_digest")? || !table_exists(connection, "digest_fts")? {
+        return Ok(HybridDigestSearchResult {
+            hits: Vec::new(),
+            total: 0,
+            truncated: false,
+        });
+    }
+
+    let (filters, filter_values) = build_digest_filters(connection, request, "d")?;
+    let bm25_rows = scan_digest_bm25_with_or_fallback(connection, query, &filters, &filter_values)?;
+    let limit = request.limit.unwrap_or(DEFAULT_PAGE_LIMIT);
+    let vec_top_k = VEC_TOP_K.max(limit.saturating_mul(4));
+    let vec_rows = scan_digest_vectors(
+        connection,
+        query,
+        embedder,
+        &filters,
+        &filter_values,
+        vec_top_k,
+    )?;
+
+    let mut fused: HashMap<i64, DigestCandidateMeta> =
+        HashMap::with_capacity(bm25_rows.len() + vec_rows.len());
+
+    for (idx, row) in bm25_rows.into_iter().enumerate() {
+        let rank = idx + 1;
+        let entry = fused.entry(row.digest_id).or_insert(DigestCandidateMeta {
+            digest_id: row.digest_id,
+            session_id: row.session_id,
+            chunk_idx: row.chunk_idx,
+            end_time: row.end_time,
+            bm25_rank: None,
+            vec_rank: None,
+            vec_similarity: None,
+            rrf_score: 0.0,
+        });
+        entry.bm25_rank = Some(rank);
+        entry.rrf_score += RRF_BM25_WEIGHT / (RRF_K + rank as f64);
+    }
+
+    for (idx, row) in vec_rows.into_iter().enumerate() {
+        let rank = idx + 1;
+        let entry = fused.entry(row.digest_id).or_insert(DigestCandidateMeta {
+            digest_id: row.digest_id,
+            session_id: row.session_id,
+            chunk_idx: row.chunk_idx,
+            end_time: row.end_time,
+            bm25_rank: None,
+            vec_rank: None,
+            vec_similarity: None,
+            rrf_score: 0.0,
+        });
+        entry.vec_rank = Some(rank);
+        entry.vec_similarity = Some(row.similarity);
+        entry.rrf_score += RRF_VEC_WEIGHT / (RRF_K + rank as f64);
+    }
+
+    let dedupe = request.dedupe_by_session != Some(false);
+    let mut ranked: Vec<DigestCandidateMeta> = if dedupe {
+        let mut by_session: HashMap<String, DigestCandidateMeta> = HashMap::new();
+        for cand in fused.into_values() {
+            match by_session.get(&cand.session_id) {
+                Some(current) if cmp_hybrid_candidates(&cand, current) != Ordering::Less => {}
+                _ => {
+                    by_session.insert(cand.session_id.clone(), cand);
+                }
+            }
+        }
+        by_session.into_values().collect()
+    } else {
+        fused.into_values().collect()
+    };
+
+    ranked.sort_by(cmp_hybrid_candidates);
+
+    let total = ranked.len();
+    let offset = request.offset.unwrap_or(0);
+    let page: Vec<DigestCandidateMeta> = if limit == 0 {
+        Vec::new()
+    } else {
+        ranked.into_iter().skip(offset).take(limit).collect()
+    };
+
+    let page_ids: Vec<i64> = page.iter().map(|c| c.digest_id).collect();
+    let details = read_digest_details(connection, &page_ids)?;
+
+    let mut hits = Vec::with_capacity(page.len());
+    for cand in page {
+        let Some(detail) = details.get(&cand.digest_id) else {
+            continue;
+        };
+        hits.push(HybridDigestHit {
+            digest_id: detail.digest_id,
+            source: detail.source.clone(),
+            session_id: detail.session_id.clone(),
+            chunk_idx: detail.chunk_idx,
+            workspace: detail.workspace.clone(),
+            title: optional_text(&detail.title).map(ToOwned::to_owned),
+            start_seq: detail.start_seq,
+            end_seq: detail.end_seq,
+            start_turn: detail.start_turn,
+            end_turn: detail.end_turn,
+            start_time: detail.start_time,
+            end_time: detail.end_time,
+            intent: detail.intent.clone(),
+            conclusion: detail.conclusion.clone(),
+            errors: detail.errors.clone(),
+            files: detail.files.clone(),
+            digest_text: detail.digest_text.clone(),
+            rrf_score: cand.rrf_score,
+            bm25_rank: cand.bm25_rank,
+            vec_rank: cand.vec_rank,
+            vec_similarity: cand.vec_similarity,
+        });
+    }
+
+    let truncated = total > offset.saturating_add(hits.len());
+    Ok(HybridDigestSearchResult {
+        hits,
+        total,
+        truncated,
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// L2 thin-card recall (default limit = 5, ~500-800 tokens, v4 degraded fallback)
+// ---------------------------------------------------------------------------------------------
+
+struct RecallCardSpec {
+    source: String,
+    session_id: String,
+    workspace: String,
+    title: Option<String>,
+    chunk_idx: i64,
+    start_seq: i64,
+    end_seq: i64,
+    start_turn: Option<i64>,
+    end_turn: Option<i64>,
+    time: i64,
+    digest: String,
+    files: Vec<String>,
+    score: f64,
+    bm25_rank: Option<usize>,
+    vec_score: Option<f64>,
+}
+
+fn recall(
+    connection: &Connection,
+    request: &SessionGraphQuery,
+    embedder: &dyn LocalEmbedder,
+) -> QResult<Value> {
+    let query = request.query.as_deref().map(str::trim).unwrap_or("");
+    let has_digests =
+        table_exists(connection, "session_digest")? && table_exists(connection, "digest_fts")?;
+    let degraded = !has_digests;
+
+    if query.is_empty() || matches!(&request.kinds, Some(k) if k.is_empty()) {
+        return Ok(recall_result(Vec::new(), 0, false, degraded));
+    }
+
+    let limit = request
+        .limit
+        .unwrap_or(DEFAULT_RECALL_LIMIT)
+        .min(MAX_RECALL_LIMIT);
+    let offset = request.offset.unwrap_or(0);
+    let digest_cap = request
+        .max_snippet_chars
+        .map(|v| v.clamp(1, MAX_DIGEST_TEXT_CHARS))
+        .unwrap_or(MAX_RECALL_CARD_DIGEST_CHARS);
+
+    let (mut cards, total, truncated) = if has_digests {
+        let mut effective_req = request.clone();
+        if effective_req.limit.is_none() {
+            effective_req.limit = Some(limit);
+        }
+        let res = hybrid_search_digests(connection, &effective_req, embedder)?;
+        let specs = res
+            .hits
+            .into_iter()
+            .map(|hit| RecallCardSpec {
+                source: hit.source,
+                session_id: hit.session_id,
+                workspace: hit.workspace,
+                title: hit
+                    .title
+                    .as_deref()
+                    .map(|t| truncate_chars_with_ellipsis(t.trim(), MAX_RECALL_CARD_TITLE_CHARS))
+                    .filter(|t| !t.is_empty()),
+                chunk_idx: hit.chunk_idx,
+                start_seq: hit.start_seq,
+                end_seq: hit.end_seq,
+                start_turn: hit.start_turn,
+                end_turn: hit.end_turn,
+                time: hit.end_time,
+                digest: truncate_chars_with_ellipsis(
+                    &clean_inline_space(&hit.digest_text),
+                    digest_cap,
+                ),
+                files: bound_card_files(&hit.files, MAX_RECALL_CARD_FILES, MAX_RECALL_CARD_FILES_CHARS),
+                score: round_n(hit.rrf_score, 6),
+                bm25_rank: hit.bm25_rank,
+                vec_score: hit.vec_similarity.map(|v| round_n(v, 4)),
+            })
+            .collect();
+        (specs, res.total, res.truncated)
+    } else {
+        recall_v4_fallback(connection, request, query, limit, offset, digest_cap)?
+    };
+
+    if !cards.is_empty()
+        && request.max_snippet_chars.is_none()
+        && limit <= DEFAULT_RECALL_LIMIT
+    {
+        enforce_top5_char_budget(&mut cards, RECALL_TOP5_TARGET_CHARS);
+    }
+
+    let card_values: Vec<Value> = cards.iter().map(recall_card_json).collect();
+    Ok(recall_result(card_values, total, truncated, degraded))
+}
+
+fn recall_v4_fallback(
+    connection: &Connection,
+    request: &SessionGraphQuery,
+    query: &str,
+    limit: usize,
+    offset: usize,
+    digest_cap: usize,
+) -> QResult<(Vec<RecallCardSpec>, usize, bool)> {
+    let tokens = query_tokens_deduped(query);
+    if tokens.is_empty() {
+        return Ok((Vec::new(), 0, false));
+    }
+
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(|error| corrupt(format!("begin recall fallback: {error}")))?;
+
+    let dedupe = request.dedupe_by_session != Some(false);
+    let mut ranked: Vec<MatchRow> = Vec::new();
+    let mut seen_sessions: HashSet<String> = HashSet::new();
+    let mut seen_entry_ids: HashSet<i64> = HashSet::new();
+
+    if let Some(and_expr) = build_fts_match_expr(&tokens, "AND") {
+        let and_matches = scan_matches(&transaction, request, &and_expr)?;
+        let and_ranked = if dedupe {
+            rank_deduped(and_matches)
+        } else {
+            let mut rows = and_matches;
+            rows.sort_by(cmp_plain);
+            rows
+        };
+        for row in and_ranked {
+            seen_sessions.insert(row.session_id.clone());
+            seen_entry_ids.insert(row.id);
+            ranked.push(row);
+        }
+    }
+
+    if tokens.len() > 1
+        && ranked.len() < BM25_CANDIDATE_LIMIT
+        && let Some(or_expr) = build_fts_match_expr(&tokens, "OR")
+    {
+        let or_matches = scan_matches(&transaction, request, &or_expr)?;
+        let filtered_or: Vec<MatchRow> = or_matches
+            .into_iter()
+            .filter(|row| {
+                if dedupe {
+                    !seen_sessions.contains(&row.session_id)
+                } else {
+                    !seen_entry_ids.contains(&row.id)
+                }
+            })
+            .collect();
+        let or_ranked = if dedupe {
+            rank_deduped(filtered_or)
+        } else {
+            let mut rows = filtered_or;
+            rows.sort_by(cmp_plain);
+            rows
+        };
+        for row in or_ranked {
+            ranked.push(row);
+            if ranked.len() >= BM25_CANDIDATE_LIMIT {
+                break;
+            }
+        }
+    }
+
+    let total = ranked.len();
+    let page: Vec<MatchRow> = if limit == 0 {
+        Vec::new()
+    } else {
+        ranked.into_iter().skip(offset).take(limit).collect()
+    };
+
+    let ids: Vec<i64> = page.iter().map(|r| r.id).collect();
+    let details = read_hit_details(&transaction, &ids)?;
+    let terms = highlight_terms(query);
+
+    let mut cards = Vec::with_capacity(page.len());
+    for (idx, row) in page.iter().enumerate() {
+        let Some(detail) = details.get(&row.id) else {
+            continue;
+        };
+        validate_kind(&detail.kind)?;
+
+        let window = read_entry_window(&transaction, &detail.session_id, detail.seq)?;
+        let (start_seq, end_seq, start_turn, end_turn, chunk_digest, chunk_files) =
+            if !window.is_empty() {
+                let inputs: Vec<DigestInputEntry<'_>> = window
+                    .iter()
+                    .map(|w| DigestInputEntry {
+                        seq: w.seq,
+                        time: w.time,
+                        turn: w.turn,
+                        kind: w.kind.as_str(),
+                        text: w.text.as_str(),
+                    })
+                    .collect();
+                let chunks = extract_digests_from_entries(detail.title.as_deref(), &inputs);
+                if let Some(chunk) = chunks.into_iter().next() {
+                    (
+                        chunk.start_seq,
+                        chunk.end_seq,
+                        chunk.start_turn.or(detail.turn),
+                        chunk.end_turn.or(detail.turn),
+                        chunk.digest_text,
+                        chunk.files,
+                    )
+                } else {
+                    (detail.seq, detail.seq, detail.turn, detail.turn, String::new(), Vec::new())
+                }
+            } else {
+                (detail.seq, detail.seq, detail.turn, detail.turn, String::new(), Vec::new())
+            };
+
+        let digest_raw = if !chunk_digest.is_empty()
+            && (terms.is_empty() || text_mentions_any_term(&chunk_digest, &terms))
+        {
+            chunk_digest
+        } else {
+            render_clean_excerpt(&detail.text, &terms, digest_cap)
+        };
+
+        let files = if !chunk_files.is_empty() {
+            chunk_files
+        } else if detail.kind == "tool" {
+            let (_, touched) = extract_touched_paths(&detail.text);
+            if !touched.is_empty() {
+                touched
+            } else {
+                scan_source_paths(&detail.text)
+            }
+        } else {
+            scan_source_paths(&detail.text)
+        };
+
+        let rank = offset + idx + 1;
+        cards.push(RecallCardSpec {
+            source: detail.source.clone(),
+            session_id: detail.session_id.clone(),
+            workspace: detail.workspace.clone(),
+            title: detail
+                .title
+                .as_deref()
+                .map(|t| truncate_chars_with_ellipsis(t.trim(), MAX_RECALL_CARD_TITLE_CHARS))
+                .filter(|t| !t.is_empty()),
+            chunk_idx: 0,
+            start_seq,
+            end_seq,
+            start_turn,
+            end_turn,
+            time: detail.time,
+            digest: truncate_chars_with_ellipsis(&clean_inline_space(&digest_raw), digest_cap),
+            files: bound_card_files(&files, MAX_RECALL_CARD_FILES, MAX_RECALL_CARD_FILES_CHARS),
+            score: round_n(1.0 / (RRF_K + rank as f64), 6),
+            bm25_rank: Some(rank),
+            vec_score: None,
+        });
+    }
+
+    transaction
+        .commit()
+        .map_err(|error| corrupt(format!("end recall fallback: {error}")))?;
+
+    let truncated = total > offset.saturating_add(cards.len());
+    Ok((cards, total, truncated))
+}
+
+struct WindowEntryRow {
+    seq: i64,
+    time: i64,
+    turn: Option<i64>,
+    kind: String,
+    text: String,
+}
+
+fn read_entry_window(
+    connection: &Connection,
+    session_id: &str,
+    center_seq: i64,
+) -> QResult<Vec<WindowEntryRow>> {
+    let min_seq = center_seq.saturating_sub(2);
+    let max_seq = center_seq.saturating_add(3);
+    let mut stmt = connection
+        .prepare(
+            "SELECT seq, time, turn, kind, text
+               FROM entry
+              WHERE session_id = ?1 AND seq >= ?2 AND seq <= ?3
+              ORDER BY seq ASC
+              LIMIT 8",
+        )
+        .map_err(|error| corrupt(format!("read recall entry window: {error}")))?;
+    let rows = stmt
+        .query_map(params![session_id, min_seq, max_seq], |row| {
+            Ok(WindowEntryRow {
+                seq: row.get(0)?,
+                time: row.get(1)?,
+                turn: row.get(2)?,
+                kind: row.get(3)?,
+                text: row.get(4)?,
+            })
+        })
+        .map_err(|error| corrupt(format!("read recall entry window: {error}")))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|error| corrupt(format!("read recall entry window: {error}")))?);
+    }
+    Ok(out)
+}
+
+fn text_mentions_any_term(text: &str, terms: &[String]) -> bool {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let needles: Vec<Vec<u16>> = terms.iter().map(|t| t.encode_utf16().collect()).collect();
+    anchor_span(&units, &needles).is_some()
+}
+
+fn render_clean_excerpt(text: &str, terms: &[String], max_chars: usize) -> String {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let cap = max_chars.max(1);
+    let needles: Vec<Vec<u16>> = terms.iter().map(|t| t.encode_utf16().collect()).collect();
+    let anchor = anchor_span(&units, &needles);
+    let anchor_len = anchor.map(|s| s.end - s.start).unwrap_or(0);
+    let mut start = match anchor {
+        Some(span) => span
+            .start
+            .saturating_sub((cap.saturating_sub(anchor_len.min(cap))) / 2),
+        None => 0,
+    };
+    start = start.min(units.len().saturating_sub(cap));
+    let mut end = (start + cap).min(units.len());
+    if let Some(span) = anchor
+        && span.end > end
+    {
+        start = span.start;
+        end = (span.start + cap).min(units.len());
+    }
+    let raw = String::from_utf16_lossy(&units[start..end]);
+    let cleaned = clean_inline_space(&raw);
+    truncate_chars_with_ellipsis(&cleaned, cap)
+}
+
+fn clean_inline_space(text: &str) -> String {
+    let mut out = String::with_capacity(text.len().min(256));
+    for word in text.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
+}
+
+fn bound_card_files(files: &[String], max_count: usize, max_total_chars: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut used_chars = 0usize;
+    for path in files.iter().take(max_count) {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let candidate = if trimmed.chars().count() > 64 {
+            compact_tail_path(trimmed, 64)
+        } else {
+            trimmed.to_owned()
+        };
+        let len = candidate.chars().count();
+        if !out.is_empty() && used_chars + len > max_total_chars {
+            break;
+        }
+        used_chars += len;
+        out.push(candidate);
+    }
+    out
+}
+
+fn compact_tail_path(path: &str, max_chars: usize) -> String {
+    let count = path.chars().count();
+    if count <= max_chars {
+        return path.to_owned();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let tail: String = path.chars().skip(count.saturating_sub(keep)).collect();
+    format!("…{tail}")
+}
+
+fn enforce_top5_char_budget(cards: &mut [RecallCardSpec], target_chars: usize) {
+    let measure = |items: &[RecallCardSpec]| -> usize {
+        let vals: Vec<Value> = items.iter().map(recall_card_json).collect();
+        serde_json::to_string(&vals)
+            .map(|s| s.chars().count())
+            .unwrap_or(0)
+    };
+
+    let current = measure(cards);
+    if current <= target_chars {
+        return;
+    }
+
+    let mut excess = current - target_chars;
+    let count = cards.len().max(1);
+    let per_card_trim = excess.div_ceil(count);
+    for card in cards.iter_mut() {
+        let len = card.digest.chars().count();
+        let next_cap = len.saturating_sub(per_card_trim).max(MIN_RECALL_CARD_DIGEST_CHARS);
+        if next_cap < len {
+            card.digest = truncate_chars_with_ellipsis(&card.digest, next_cap);
+        }
+    }
+
+    let after_digest = measure(cards);
+    if after_digest <= target_chars {
+        return;
+    }
+
+    excess = after_digest - target_chars;
+    for card in cards.iter_mut() {
+        if excess == 0 {
+            break;
+        }
+        while card.files.len() > 1 && excess > 0 {
+            if let Some(removed) = card.files.pop() {
+                excess = excess.saturating_sub(removed.chars().count() + 3);
+            }
+        }
+        if let Some(first) = card.files.first_mut() {
+            let flen = first.chars().count();
+            if flen > 36 && excess > 0 {
+                let shortened = compact_tail_path(first, 36);
+                excess = excess.saturating_sub(flen.saturating_sub(shortened.chars().count()));
+                *first = shortened;
+            }
+        }
+        if let Some(ref title) = card.title {
+            let tlen = title.chars().count();
+            if tlen > 32 && excess > 0 {
+                let shortened = truncate_chars_with_ellipsis(title, 32);
+                excess = excess.saturating_sub(tlen.saturating_sub(shortened.chars().count()));
+                card.title = Some(shortened);
+            }
+        }
+    }
+
+    if measure(cards) > target_chars {
+        for card in cards.iter_mut() {
+            if card.digest.chars().count() > 48 {
+                card.digest = truncate_chars_with_ellipsis(&card.digest, 48);
+            }
+        }
+    }
+
+    // Remove remaining dead-zone overshoot caused by long paths/titles/escaping.
+    if measure(cards) > target_chars {
+        for idx in 0..cards.len() {
+            {
+                let card = &mut cards[idx];
+                if card.workspace.chars().count() > 40 {
+                    card.workspace = compact_tail_path(&card.workspace, 40);
+                }
+                if let Some(ref title) = card.title
+                    && title.chars().count() > 24
+                {
+                    card.title = Some(truncate_chars_with_ellipsis(title, 24));
+                }
+                card.files.clear();
+            }
+            if measure(cards) <= target_chars {
+                return;
+            }
+        }
+    }
+    if measure(cards) > target_chars {
+        for idx in 0..cards.len() {
+            {
+                let card = &mut cards[idx];
+                card.title = None;
+                if card.digest.chars().count() > 24 {
+                    card.digest = truncate_chars_with_ellipsis(&card.digest, 24);
+                }
+            }
+            if measure(cards) <= target_chars {
+                return;
+            }
+        }
+    }
+}
+
+fn round_n(value: f64, decimals: u32) -> f64 {
+    let factor = 10f64.powi(decimals as i32);
+    (value * factor).round() / factor
+}
+
+fn recall_card_json(card: &RecallCardSpec) -> Value {
+    let mut map = Map::new();
+    map.insert("source".to_owned(), json!(card.source));
+    map.insert("sessionId".to_owned(), json!(card.session_id));
+    map.insert(
+        "workspace".to_owned(),
+        json!(compact_tail_path(
+            &card.workspace,
+            MAX_RECALL_CARD_WORKSPACE_CHARS
+        )),
+    );
+    if let Some(ref title) = card.title {
+        map.insert("title".to_owned(), json!(title));
+    }
+    map.insert("chunkIdx".to_owned(), json!(card.chunk_idx));
+    map.insert("startSeq".to_owned(), json!(card.start_seq));
+    map.insert("endSeq".to_owned(), json!(card.end_seq));
+    if let Some(start_turn) = card.start_turn {
+        map.insert("startTurn".to_owned(), json!(start_turn));
+    }
+    if let Some(end_turn) = card.end_turn {
+        map.insert("endTurn".to_owned(), json!(end_turn));
+    }
+    map.insert("time".to_owned(), json!(card.time));
+    map.insert("digest".to_owned(), json!(card.digest));
+    map.insert("files".to_owned(), json!(card.files));
+    map.insert("score".to_owned(), json!(card.score));
+
+    let mut signals = Map::new();
+    signals.insert(
+        "bm25Rank".to_owned(),
+        card.bm25_rank.map_or(Value::Null, |r| json!(r)),
+    );
+    signals.insert(
+        "vecScore".to_owned(),
+        card.vec_score.map_or(Value::Null, |v| json!(v)),
+    );
+    map.insert("matchSignals".to_owned(), Value::Object(signals));
+    Value::Object(map)
+}
+
+fn estimate_tokens(text: &str) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    let mut wide = 0usize;
+    let mut other = 0usize;
+    for ch in text.chars() {
+        if is_wide_token_char(ch) {
+            wide += 1;
+        } else {
+            other += 1;
+        }
+    }
+    let est = (wide as f64) * 0.70 + (other as f64) * 0.285;
+    (est.ceil() as usize).max(1)
+}
+
+fn is_wide_token_char(ch: char) -> bool {
+    let cp = ch as u32;
+    matches!(
+        cp,
+        0x3000..=0x303F
+            | 0x3040..=0x30FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0xFF00..=0xFFEF
+            | 0x20000..=0x2EBFF
+    )
+}
+
+fn recall_result(cards: Vec<Value>, total: usize, truncated: bool, degraded: bool) -> Value {
+    let (total_chars, estimated_tokens) = if cards.is_empty() {
+        (0, 0)
+    } else {
+        let serialized = serde_json::to_string(&cards).unwrap_or_else(|_| "[]".to_owned());
+        let chars = serialized.chars().count();
+        let tokens = estimate_tokens(&serialized);
+        (chars, tokens)
+    };
+
+    let mut map = Map::new();
+    map.insert("operation".to_owned(), json!("recall"));
+    map.insert("cards".to_owned(), Value::Array(cards));
+    map.insert("total".to_owned(), json!(total));
+    map.insert("truncated".to_owned(), json!(truncated));
+    map.insert("totalChars".to_owned(), json!(total_chars));
+    map.insert("estimatedTokens".to_owned(), json!(estimated_tokens));
+    if degraded {
+        map.insert("degraded".to_owned(), json!(true));
+    }
+    Value::Object(map)
+}
+
+// ---------------------------------------------------------------------------------------------
+// session (L3 anchor window + heavy tool folding + hard char budget & cursor)
+// ---------------------------------------------------------------------------------------------
+
+struct SessionEntryRow {
+    seq: i64,
+    time: i64,
+    kind: String,
+    turn: Option<i64>,
+    text: String,
+    clipped: bool,
+}
+
+struct SessionEntryMeta {
+    seq: i64,
+    turn: Option<i64>,
+}
+
+struct FoldedToolMeta {
+    event_seq: i64,
+    original_chars: usize,
+    tool_name: Option<String>,
+    path: Option<String>,
+    status: Option<String>,
+    exit_code: Option<i64>,
+    error_hint: Option<String>,
+}
+
+struct RenderedSessionEntry {
+    seq: i64,
+    time: i64,
+    kind: String,
+    turn: Option<i64>,
+    text: String,
+    clipped: bool,
+    folded: Option<FoldedToolMeta>,
+}
+
+impl RenderedSessionEntry {
+    fn into_json(self) -> Value {
+        let mut map = Map::new();
+        map.insert("seq".to_owned(), json!(self.seq));
+        map.insert("time".to_owned(), json!(self.time));
+        map.insert("kind".to_owned(), json!(self.kind));
+        if let Some(turn) = self.turn {
+            map.insert("turn".to_owned(), json!(turn));
+        }
+        map.insert("text".to_owned(), json!(self.text));
+        map.insert("clipped".to_owned(), json!(self.clipped));
+        if let Some(folded) = self.folded {
+            map.insert("folded".to_owned(), json!(true));
+            map.insert("eventSeq".to_owned(), json!(folded.event_seq));
+            map.insert("originalChars".to_owned(), json!(folded.original_chars));
+            let mut summary = Map::new();
+            summary.insert(
+                "toolName".to_owned(),
+                folded.tool_name.map_or(Value::Null, |v| json!(v)),
+            );
+            summary.insert(
+                "path".to_owned(),
+                folded.path.map_or(Value::Null, |v| json!(v)),
+            );
+            summary.insert(
+                "status".to_owned(),
+                folded.status.map_or(Value::Null, |v| json!(v)),
+            );
+            summary.insert(
+                "exitCode".to_owned(),
+                folded.exit_code.map_or(Value::Null, |v| json!(v)),
+            );
+            summary.insert(
+                "errorHint".to_owned(),
+                folded.error_hint.map_or(Value::Null, |v| json!(v)),
+            );
+            map.insert("toolSummary".to_owned(), Value::Object(summary));
+        }
+        Value::Object(map)
+    }
+}
 
 fn session(connection: &Connection, request: &SessionGraphQuery) -> QResult<Value> {
     let id = resolve_session_id(
@@ -462,40 +1716,201 @@ fn session(connection: &Connection, request: &SessionGraphQuery) -> QResult<Valu
         SessionReference::Read,
     )?;
     let summary = read_session_row(connection, &id)?;
-    let limit = request.limit.unwrap_or(DEFAULT_DETAIL_LIMIT);
-    let offset = request.offset.unwrap_or(0);
-    let total = count(
-        connection,
-        "SELECT count(*) FROM entry WHERE session_id = ?1",
-        params![id],
-    )?;
 
+    let fold_tools = request.fold_tools.unwrap_or(true);
+    let budget_chars = request.max_chars.unwrap_or(DEFAULT_SESSION_MAX_CHARS);
+    let explicit_window_turns = request.window_turns.map(|w| w.min(MAX_WINDOW_TURNS));
+    let effective_window_turns = request
+        .around_seq
+        .map(|_| explicit_window_turns.unwrap_or(DEFAULT_WINDOW_TURNS))
+        .or(explicit_window_turns);
+
+    // Valve 1: resolve window / range / pagination bounds.
+    let (mut range_start_seq, mut range_end_seq, is_window_mode) =
+        if let Some(around) = request.around_seq {
+            let meta = read_session_entry_meta(connection, &id)?;
+            if meta.is_empty() {
+                (request.start_seq, request.end_seq, true)
+            } else {
+                let win_turns = effective_window_turns.unwrap_or(DEFAULT_WINDOW_TURNS);
+                let (mut win_start, mut win_end) =
+                    resolve_around_seq_bounds(&meta, around, win_turns);
+                if let Some(s) = request.start_seq {
+                    win_start = win_start.max(s);
+                }
+                if let Some(e) = request.end_seq {
+                    win_end = win_end.min(e);
+                }
+                (Some(win_start), Some(win_end), true)
+            }
+        } else if request.start_seq.is_some() || request.end_seq.is_some() {
+            (request.start_seq, request.end_seq, true)
+        } else {
+            (None, None, false)
+        };
+
+    let empty_bounds = matches!((range_start_seq, range_end_seq), (Some(s), Some(e)) if s > e);
+
+    let (mut candidate_rows, trailing_next_seq) = if empty_bounds {
+        (Vec::new(), None)
+    } else if is_window_mode {
+        let offset = request.offset.unwrap_or(0);
+        let window_limit = request.limit.unwrap_or(MAX_WINDOW_DEFAULT_LIMIT);
+        fetch_session_entries_range(
+            connection,
+            &id,
+            range_start_seq,
+            range_end_seq,
+            Some(window_limit),
+            offset,
+        )?
+    } else {
+        let limit = request.limit.unwrap_or(DEFAULT_DETAIL_LIMIT);
+        let offset = request.offset.unwrap_or(0);
+        fetch_session_entries_range(connection, &id, None, None, Some(limit), offset)?
+    };
+
+    // Valve 2 & Valve 3: heavy tool folding + hard UTF-8 char budget + strictly monotonic cursor.
     let mut entries: Vec<Value> = Vec::new();
-    if limit > 0 {
-        let mut statement = connection
-            .prepare(
-                "SELECT seq, time, kind, turn, text, clipped FROM entry
-                  WHERE session_id = ?1 ORDER BY seq ASC LIMIT ?2 OFFSET ?3",
-            )
-            .map_err(|error| corrupt(format!("session entries: {error}")))?;
-        let rows = statement
-            .query_map(params![id, as_sql_int(limit), as_sql_int(offset)], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, Option<i64>>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, i64>(5)? != 0,
-                ))
-            })
-            .map_err(|error| corrupt(format!("session entries: {error}")))?;
-        for row in rows {
-            let (seq, time, kind, turn, text, clipped) =
-                row.map_err(|error| corrupt(format!("session entries: {error}")))?;
-            validate_kind(&kind)?;
-            entries.push(entry_json(seq, time, &kind, turn, &text, clipped));
+    let mut used_chars: usize = 0;
+    let mut budget_truncated = false;
+    let mut next_seq: Option<i64> = None;
+    let mut first_returned_seq: Option<i64> = None;
+    let mut last_returned_seq: Option<i64> = None;
+
+    let entry_charge = |item: &RenderedSessionEntry| -> usize {
+        let base = item.text.chars().count();
+        let meta_chars = item.folded.as_ref().map_or(0, |f| {
+            f.tool_name.as_deref().map_or(0, |s| s.chars().count())
+                + f.path.as_deref().map_or(0, |s| s.chars().count())
+                + f.status.as_deref().map_or(0, |s| s.chars().count())
+                + f.error_hint.as_deref().map_or(0, |s| s.chars().count())
+        });
+        base.saturating_add(meta_chars)
+    };
+
+    let next_strictly_greater_seq = |rows: &[SessionEntryRow], from_idx: usize, last_seq: i64, trailing: Option<i64>| -> Option<i64> {
+        rows.iter()
+            .skip(from_idx)
+            .map(|r| r.seq)
+            .find(|&s| s > last_seq)
+            .or_else(|| trailing.filter(|&s| s > last_seq))
+    };
+
+    let total_candidates = candidate_rows.len();
+    for idx in 0..total_candidates {
+        let row = std::mem::replace(
+            &mut candidate_rows[idx],
+            SessionEntryRow {
+                seq: 0,
+                time: 0,
+                kind: String::new(),
+                turn: None,
+                text: String::new(),
+                clipped: false,
+            },
+        );
+        validate_kind(&row.kind)?;
+
+        let mut rendered = if fold_tools && is_heavy_tool_entry(&row.kind, &row.text) {
+            build_folded_tool_entry(row)
+        } else {
+            RenderedSessionEntry {
+                seq: row.seq,
+                time: row.time,
+                kind: row.kind,
+                turn: row.turn,
+                text: row.text,
+                clipped: row.clipped,
+                folded: None,
+            }
+        };
+
+        let entry_chars = entry_charge(&rendered);
+        if budget_chars > 0 && used_chars.saturating_add(entry_chars) > budget_chars {
+            if entries.is_empty() {
+                if let Some(ref mut f) = rendered.folded {
+                    f.error_hint = None;
+                    let max_name = MAX_FOLDED_TOOL_NAME_CHARS.min(budget_chars / 4);
+                    let max_path = MAX_FOLDED_TOOL_PATH_CHARS.min(budget_chars / 4);
+                    f.tool_name = f
+                        .tool_name
+                        .as_deref()
+                        .filter(|_| max_name > 0)
+                        .map(|s| truncate_chars_with_ellipsis(s, max_name));
+                    f.path = f
+                        .path
+                        .as_deref()
+                        .filter(|_| max_path > 0)
+                        .map(|s| compact_tail_path(s, max_path));
+                    if budget_chars < 16 {
+                        f.status = None;
+                        f.tool_name = None;
+                        f.path = None;
+                    }
+                }
+                let meta_chars = rendered.folded.as_ref().map_or(0, |f| {
+                    f.tool_name.as_deref().map_or(0, |s| s.chars().count())
+                        + f.path.as_deref().map_or(0, |s| s.chars().count())
+                        + f.status.as_deref().map_or(0, |s| s.chars().count())
+                        + f.error_hint.as_deref().map_or(0, |s| s.chars().count())
+                });
+                let text_budget = budget_chars.saturating_sub(meta_chars);
+                if text_budget == 0 {
+                    rendered.text.clear();
+                } else {
+                    rendered.text = truncate_chars_with_ellipsis(&rendered.text, text_budget);
+                }
+                rendered.clipped = true;
+                let clipped_chars = entry_charge(&rendered);
+                used_chars = used_chars.saturating_add(clipped_chars);
+                let cur_seq = rendered.seq;
+                first_returned_seq.get_or_insert(cur_seq);
+                last_returned_seq = Some(cur_seq);
+                entries.push(rendered.into_json());
+                budget_truncated = true;
+                next_seq = next_strictly_greater_seq(
+                    &candidate_rows,
+                    idx + 1,
+                    cur_seq,
+                    trailing_next_seq,
+                );
+            } else {
+                budget_truncated = true;
+                // Ensure `start_seq = nextSeq` strictly advances past `last_returned_seq`
+                // so duplicate-seq entries (e.g. PLANNER_RESPONSE + tool calls) never loop forever.
+                next_seq = match last_returned_seq {
+                    Some(prev) if rendered.seq > prev => Some(rendered.seq),
+                    Some(prev) => next_strictly_greater_seq(&candidate_rows, idx, prev, trailing_next_seq),
+                    None => Some(rendered.seq),
+                };
+            }
+            break;
         }
+
+        used_chars = used_chars.saturating_add(entry_chars);
+        first_returned_seq.get_or_insert(rendered.seq);
+        last_returned_seq = Some(rendered.seq);
+        entries.push(rendered.into_json());
+    }
+
+    let truncated = if budget_truncated {
+        true
+    } else if let Some(trailing) = trailing_next_seq {
+        next_seq = match last_returned_seq {
+            Some(prev) if trailing <= prev => None,
+            _ => Some(trailing),
+        };
+        true
+    } else {
+        false
+    };
+
+    if range_start_seq.is_none() {
+        range_start_seq = first_returned_seq;
+    }
+    if range_end_seq.is_none() {
+        range_end_seq = last_returned_seq;
     }
 
     let children = {
@@ -517,34 +1932,433 @@ fn session(connection: &Connection, request: &SessionGraphQuery) -> QResult<Valu
         children
     };
 
-    let truncated = total > offset as i64 + entries.len() as i64;
+    let mut window = Map::new();
+    window.insert(
+        "aroundSeq".to_owned(),
+        request.around_seq.map_or(Value::Null, |v| json!(v)),
+    );
+    window.insert(
+        "startSeq".to_owned(),
+        range_start_seq.map_or(Value::Null, |v| json!(v)),
+    );
+    window.insert(
+        "endSeq".to_owned(),
+        range_end_seq.map_or(Value::Null, |v| json!(v)),
+    );
+    window.insert(
+        "windowTurns".to_owned(),
+        effective_window_turns.map_or(Value::Null, |v| json!(v)),
+    );
+    window.insert("foldTools".to_owned(), json!(fold_tools));
+
     let mut map = Map::new();
     map.insert("operation".to_owned(), json!("session"));
     map.insert("session".to_owned(), session_summary_json(&summary));
     map.insert("entries".to_owned(), Value::Array(entries));
     map.insert("children".to_owned(), Value::Array(children));
+    map.insert("budgetChars".to_owned(), json!(budget_chars));
+    map.insert("usedChars".to_owned(), json!(used_chars));
     map.insert("truncated".to_owned(), json!(truncated));
+    map.insert(
+        "nextSeq".to_owned(),
+        next_seq.map_or(Value::Null, |v| json!(v)),
+    );
+    map.insert("window".to_owned(), Value::Object(window));
     Ok(Value::Object(map))
 }
 
-fn entry_json(
-    seq: i64,
-    time: i64,
-    kind: &str,
-    turn: Option<i64>,
-    text: &str,
-    clipped: bool,
-) -> Value {
-    let mut map = Map::new();
-    map.insert("seq".to_owned(), json!(seq));
-    map.insert("time".to_owned(), json!(time));
-    map.insert("kind".to_owned(), json!(kind));
-    if let Some(turn) = turn {
-        map.insert("turn".to_owned(), json!(turn));
+fn read_session_entry_meta(
+    connection: &Connection,
+    session_id: &str,
+) -> QResult<Vec<SessionEntryMeta>> {
+    let mut statement = connection
+        .prepare("SELECT seq, turn FROM entry WHERE session_id = ?1 ORDER BY seq ASC")
+        .map_err(|error| corrupt(format!("session entry meta: {error}")))?;
+    let rows = statement
+        .query_map(params![session_id], |row| {
+            Ok(SessionEntryMeta {
+                seq: row.get(0)?,
+                turn: row.get(1)?,
+            })
+        })
+        .map_err(|error| corrupt(format!("session entry meta: {error}")))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|error| corrupt(format!("session entry meta: {error}")))?);
     }
-    map.insert("text".to_owned(), json!(text));
-    map.insert("clipped".to_owned(), json!(clipped));
-    Value::Object(map)
+    Ok(out)
+}
+
+fn resolve_around_seq_bounds(
+    meta: &[SessionEntryMeta],
+    around_seq: i64,
+    window_turns: usize,
+) -> (i64, i64) {
+    let anchor_idx = meta
+        .iter()
+        .position(|m| m.seq == around_seq)
+        .unwrap_or_else(|| {
+            meta.iter()
+                .enumerate()
+                .min_by_key(|(_, m)| (m.seq.abs_diff(around_seq), m.seq))
+                .map(|(idx, _)| idx)
+                .unwrap_or(0)
+        });
+
+    if let Some(anchor_turn) = meta[anchor_idx].turn {
+        let min_turn = anchor_turn.saturating_sub(window_turns as i64);
+        let max_turn = anchor_turn.saturating_add(window_turns as i64);
+        let mut first_seq = meta[anchor_idx].seq;
+        let mut last_seq = meta[anchor_idx].seq;
+        let mut found = false;
+        for m in meta {
+            if let Some(t) = m.turn
+                && t >= min_turn
+                && t <= max_turn
+            {
+                if !found {
+                    first_seq = m.seq;
+                    found = true;
+                }
+                last_seq = m.seq;
+            }
+        }
+        (first_seq, last_seq)
+    } else {
+        let radius = window_turns.saturating_mul(ENTRY_WINDOW_PER_TURN);
+        let start_idx = anchor_idx.saturating_sub(radius);
+        let end_idx = anchor_idx.saturating_add(radius).min(meta.len() - 1);
+        (meta[start_idx].seq, meta[end_idx].seq)
+    }
+}
+
+fn fetch_session_entries_range(
+    connection: &Connection,
+    session_id: &str,
+    start_seq: Option<i64>,
+    end_seq: Option<i64>,
+    limit: Option<usize>,
+    offset: usize,
+) -> QResult<(Vec<SessionEntryRow>, Option<i64>)> {
+    let mut clauses = vec!["session_id = ?".to_owned()];
+    let mut values: Vec<SqlValue> = vec![SqlValue::Text(session_id.to_owned())];
+    if let Some(start) = start_seq {
+        clauses.push("seq >= ?".to_owned());
+        values.push(SqlValue::Integer(start));
+    }
+    if let Some(end) = end_seq {
+        clauses.push("seq <= ?".to_owned());
+        values.push(SqlValue::Integer(end));
+    }
+
+    let where_sql = clauses.join(" AND ");
+    let mut sql = format!(
+        "SELECT seq, time, kind, turn, text, clipped FROM entry
+          WHERE {where_sql} ORDER BY seq ASC, id ASC"
+    );
+    if let Some(lim) = limit {
+        let fetch_limit = lim.saturating_add(1);
+        sql.push_str(" LIMIT ? OFFSET ?");
+        values.push(SqlValue::Integer(as_sql_int(fetch_limit)));
+        values.push(SqlValue::Integer(as_sql_int(offset)));
+    } else if offset > 0 {
+        sql.push_str(" LIMIT -1 OFFSET ?");
+        values.push(SqlValue::Integer(as_sql_int(offset)));
+    }
+
+    let mut statement = connection
+        .prepare(&sql)
+        .map_err(|error| corrupt(format!("session entries: {error}")))?;
+    let mapped = statement
+        .query_map(params_from_iter(values.iter()), |row| {
+            Ok(SessionEntryRow {
+                seq: row.get(0)?,
+                time: row.get(1)?,
+                kind: row.get(2)?,
+                turn: row.get(3)?,
+                text: row.get(4)?,
+                clipped: row.get::<_, i64>(5)? != 0,
+            })
+        })
+        .map_err(|error| corrupt(format!("session entries: {error}")))?;
+
+    let mut rows = Vec::new();
+    for item in mapped {
+        rows.push(item.map_err(|error| corrupt(format!("session entries: {error}")))?);
+    }
+
+    let trailing_next_seq = if let Some(lim) = limit {
+        if rows.len() > lim {
+            let extra = rows.remove(lim);
+            rows.truncate(lim);
+            Some(extra.seq)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Ok((rows, trailing_next_seq))
+}
+
+fn is_heavy_tool_entry(kind: &str, text: &str) -> bool {
+    if kind != "tool" && kind != "tool_result" {
+        return false;
+    }
+    text.chars().count() > HEAVY_TOOL_CHARS_THRESHOLD
+        || text.lines().count() > HEAVY_TOOL_LINES_THRESHOLD
+}
+
+fn build_folded_tool_entry(row: SessionEntryRow) -> RenderedSessionEntry {
+    let original_chars = row.text.chars().count();
+    let line_count = row.text.lines().count().max(1);
+
+    let (tool_name, path, status, exit_code, error_hint, fallback_preview) = if row.kind == "tool"
+    {
+        let (raw_name, touched) = extract_touched_paths(&row.text);
+        let tool_name = (!raw_name.trim().is_empty())
+            .then(|| truncate_chars_with_ellipsis(raw_name.trim(), MAX_FOLDED_TOOL_NAME_CHARS));
+        let path = touched
+            .into_iter()
+            .next()
+            .or_else(|| scan_source_paths(&row.text).into_iter().next())
+            .map(|p| compact_tail_path(&p, MAX_FOLDED_TOOL_PATH_CHARS));
+        let exit_code = extract_exit_code(&row.text);
+        let error_hint = extract_error_head_tail(&row.text);
+        let status = if exit_code.is_some_and(|c| c != 0) || error_hint.is_some() {
+            Some("error".to_owned())
+        } else {
+            None
+        };
+        let preview = if path.is_none() && error_hint.is_none() {
+            let arg_body = row
+                .text
+                .trim()
+                .split_once(char::is_whitespace)
+                .map(|(_, rest)| rest.trim())
+                .unwrap_or("");
+            let cleaned = clean_inline_space(arg_body);
+            (!cleaned.is_empty()).then(|| truncate_chars_with_ellipsis(&cleaned, 80))
+        } else {
+            None
+        };
+        (tool_name, path, status, exit_code, error_hint, preview)
+    } else {
+        let (prefix_tool, prefix_status, body) = parse_tool_result_prefix(&row.text);
+        let prefix_tool = prefix_tool
+            .map(|s| truncate_chars_with_ellipsis(s.trim(), MAX_FOLDED_TOOL_NAME_CHARS))
+            .filter(|s| !s.is_empty());
+        let (_, touched) = extract_touched_paths(body);
+        let path = touched
+            .into_iter()
+            .next()
+            .or_else(|| scan_source_paths(body).into_iter().next())
+            .map(|p| compact_tail_path(&p, MAX_FOLDED_TOOL_PATH_CHARS));
+        let exit_code = extract_exit_code(body);
+        let error_hint = extract_error_head_tail(body);
+        let status = prefix_status.or_else(|| {
+            if exit_code == Some(0) {
+                Some("ok".to_owned())
+            } else if exit_code.is_some_and(|c| c != 0) || error_hint.is_some() {
+                Some("error".to_owned())
+            } else if prefix_tool.is_some() {
+                Some("ok".to_owned())
+            } else {
+                None
+            }
+        });
+        let preview = if error_hint.is_none() {
+            summarize_head_tail_lines(body)
+        } else {
+            None
+        };
+        (prefix_tool, path, status, exit_code, error_hint, preview)
+    };
+
+    let mut parts = Vec::new();
+    let header = match &tool_name {
+        Some(name) => format!("folded {}: {name}", row.kind),
+        None => format!("folded {}", row.kind),
+    };
+    parts.push(header);
+
+    if let Some(ref p) = path {
+        parts.push(format!("path={}", compact_tail_path(p, 80)));
+    }
+    match (&status, exit_code) {
+        (Some(s), Some(c)) => parts.push(format!("status={s} (exit={c})")),
+        (Some(s), None) => parts.push(format!("status={s}")),
+        (None, Some(c)) => parts.push(format!("exit={c}")),
+        (None, None) => {}
+    }
+    if let Some(ref err) = error_hint {
+        parts.push(format!("err: {err}"));
+    } else if let Some(ref prev) = fallback_preview {
+        parts.push(prev.clone());
+    }
+    parts.push(format!(
+        "{original_chars} chars ({line_count} lines) | use operation=\"event\", seq={} to expand",
+        row.seq
+    ));
+
+    let summary_text = format!("[{}]", parts.join(" | "));
+    RenderedSessionEntry {
+        seq: row.seq,
+        time: row.time,
+        kind: row.kind,
+        turn: row.turn,
+        text: summary_text,
+        clipped: row.clipped,
+        folded: Some(FoldedToolMeta {
+            event_seq: row.seq,
+            original_chars,
+            tool_name,
+            path,
+            status,
+            exit_code,
+            error_hint,
+        }),
+    }
+}
+
+fn parse_tool_result_prefix(text: &str) -> (Option<String>, Option<String>, &str) {
+    let trimmed = text.trim_start();
+    if !trimmed.starts_with('[') {
+        return (None, None, trimmed);
+    }
+    let first_line = trimmed.lines().next().unwrap_or("");
+    let Some(close_idx) = first_line.find(']') else {
+        return (None, None, trimmed);
+    };
+    if close_idx > 80 {
+        return (None, None, trimmed);
+    }
+    let tag_content = &first_line[1..close_idx];
+    let mut tool_name: Option<String> = None;
+    let mut status: Option<String> = None;
+    for tok in tag_content.split_whitespace() {
+        if tok.eq_ignore_ascii_case("error")
+            || tok.eq_ignore_ascii_case("failed")
+            || tok.eq_ignore_ascii_case("canceled")
+            || tok.eq_ignore_ascii_case("cancelled")
+        {
+            status = Some(tok.to_ascii_lowercase());
+        } else if let Some(st) = tok.strip_prefix("status=") {
+            if !st.is_empty() {
+                status = Some(st.to_ascii_lowercase());
+            }
+        } else if tool_name.is_none() && !tok.is_empty() {
+            tool_name = Some(tok.to_owned());
+        }
+    }
+    let body = trimmed[close_idx + 1..].trim();
+    (tool_name, status, body)
+}
+
+fn extract_exit_code(text: &str) -> Option<i64> {
+    let lower = text.to_ascii_lowercase();
+    let markers = [
+        "exited with code",
+        "exit status",
+        "exit code",
+        "exit_code",
+        "\"exitcode\"",
+        "returncode",
+    ];
+    for marker in markers {
+        let mut search_from = 0usize;
+        while let Some(pos) = lower[search_from..].find(marker) {
+            let after = search_from + pos + marker.len();
+            let rest = &lower[after..];
+            let trimmed = rest.trim_start_matches(|c: char| {
+                c.is_ascii_whitespace() || matches!(c, ':' | '=' | '"' | '\'')
+            });
+            if let Some(code) = parse_leading_i64(trimmed) {
+                return Some(code);
+            }
+            search_from = after;
+        }
+    }
+    None
+}
+
+fn parse_leading_i64(s: &str) -> Option<i64> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut end = 0usize;
+    if bytes[0] == b'-' {
+        if bytes.len() < 2 || !bytes[1].is_ascii_digit() {
+            return None;
+        }
+        end = 1;
+    } else if !bytes[0].is_ascii_digit() {
+        return None;
+    }
+    while end < bytes.len() && bytes[end].is_ascii_digit() {
+        end += 1;
+    }
+    if end < bytes.len() && (bytes[end].is_ascii_alphabetic() || bytes[end] == b'_') {
+        return None;
+    }
+    s[..end].parse::<i64>().ok()
+}
+
+fn extract_error_head_tail(text: &str) -> Option<String> {
+    let mut first_err: Option<String> = None;
+    let mut last_err: Option<String> = None;
+
+    for raw_line in text.lines() {
+        let cleaned = clean_inline_space(raw_line);
+        if cleaned.is_empty() || !line_has_error_signal(&cleaned) {
+            continue;
+        }
+        if first_err.is_none() {
+            first_err = Some(cleaned.clone());
+        }
+        last_err = Some(cleaned);
+    }
+
+    match (first_err, last_err) {
+        (Some(first), Some(last)) if first != last => Some(format!(
+            "{} ... {}",
+            truncate_chars_with_ellipsis(&first, 56),
+            truncate_chars_with_ellipsis(&last, 56)
+        )),
+        (Some(first), _) => Some(truncate_chars_with_ellipsis(&first, 116)),
+        _ => None,
+    }
+}
+
+fn summarize_head_tail_lines(body: &str) -> Option<String> {
+    let mut first_line: Option<String> = None;
+    let mut last_line: Option<String> = None;
+    let mut count = 0usize;
+    for raw in body.lines() {
+        let cleaned = clean_inline_space(raw);
+        if cleaned.is_empty() {
+            continue;
+        }
+        count += 1;
+        if first_line.is_none() {
+            first_line = Some(cleaned.clone());
+        }
+        last_line = Some(cleaned);
+    }
+    match (first_line, last_line) {
+        (Some(head), Some(tail)) if count > 1 && head != tail => Some(format!(
+            "head: {} | tail: {}",
+            truncate_chars_with_ellipsis(&head, 48),
+            truncate_chars_with_ellipsis(&tail, 48)
+        )),
+        (Some(head), _) => Some(format!(
+            "preview: {}",
+            truncate_chars_with_ellipsis(&head, 88)
+        )),
+        _ => None,
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1125,12 +2939,14 @@ fn status(index_path: &Path) -> QResult<Value> {
                 ("sessions", json!(0)),
                 ("liveSessions", json!(0)),
                 ("entries", json!(0)),
+                ("digests", json!(0)),
                 ("workspaces", json!(0)),
                 ("bytes", json!(0)),
             ]))
         }
     };
     let connection = open_index(index_path)?;
+    let schema_version = write::read_schema_version(&connection);
     let sessions = count(&connection, "SELECT count(*) FROM session", [])?;
     let live_sessions = count(
         &connection,
@@ -1138,6 +2954,20 @@ fn status(index_path: &Path) -> QResult<Value> {
         params![format!("{}%", write::LIVE_SOURCE_PREFIX)],
     )?;
     let entries = count(&connection, "SELECT count(*) FROM entry", [])?;
+    let has_digest_table: bool = connection
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_digest' LIMIT 1",
+            [],
+            |_| Ok(true),
+        )
+        .optional()
+        .map_err(|error| corrupt(format!("status: {error}")))?
+        .unwrap_or(false);
+    let digests = if has_digest_table {
+        count(&connection, "SELECT count(*) FROM session_digest", [])?
+    } else {
+        0
+    };
     let workspaces = count(
         &connection,
         "SELECT count(DISTINCT workspace) FROM session",
@@ -1158,9 +2988,13 @@ fn status(index_path: &Path) -> QResult<Value> {
     map.insert("operation".to_owned(), json!("status"));
     map.insert("indexed".to_owned(), json!(true));
     map.insert("indexPath".to_owned(), json!(index_path.to_string_lossy()));
+    if let Some(version) = schema_version {
+        map.insert("schemaVersion".to_owned(), json!(version));
+    }
     map.insert("sessions".to_owned(), json!(sessions));
     map.insert("liveSessions".to_owned(), json!(live_sessions));
     map.insert("entries".to_owned(), json!(entries));
+    map.insert("digests".to_owned(), json!(digests));
     map.insert("workspaces".to_owned(), json!(workspaces));
     if let Some(indexed_at) = indexed_at_num {
         map.insert("indexedAt".to_owned(), json!(indexed_at));
@@ -1235,10 +3069,10 @@ fn touched(connection: &Connection, request: &SessionGraphQuery) -> QResult<Valu
         let (session_id, time, text) = row.map_err(|error| corrupt(format!("touched: {error}")))?;
         let (tool_name, paths) = extract_touched_paths(&text);
         for path in paths {
-            if let Some(ref filter) = path_filter {
-                if !path.to_ascii_lowercase().contains(filter) {
-                    continue;
-                }
+            if let Some(ref filter) = path_filter
+                && !path.to_ascii_lowercase().contains(filter)
+            {
+                continue;
             }
             let entry = agg.entry(path).or_insert_with(|| TouchedAgg {
                 count: 0,
@@ -1295,54 +3129,6 @@ fn touched(connection: &Connection, request: &SessionGraphQuery) -> QResult<Valu
         ("total", json!(total)),
         ("truncated", json!(truncated)),
     ]))
-}
-
-fn extract_touched_paths(tool_text: &str) -> (String, Vec<String>) {
-    let trimmed = tool_text.trim();
-    let (tool_name, rest) = match trimmed.split_once(char::is_whitespace) {
-        Some((name, args)) => (name.to_owned(), args.trim()),
-        None => return (trimmed.to_owned(), Vec::new()),
-    };
-
-    let mut paths = Vec::new();
-    if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(rest) {
-        for key in [
-            "path",
-            "Path",
-            "file_path",
-            "filePath",
-            "TargetFile",
-            "target_file",
-            "filename",
-            "file",
-            "Directory",
-            "directory",
-            "SearchDirectory",
-            "AbsolutePath",
-        ] {
-            if let Some(raw) = obj.get(key).and_then(Value::as_str) {
-                let cleaned = raw.trim().trim_matches('"').trim();
-                if !cleaned.is_empty() {
-                    paths.push(cleaned.to_owned());
-                }
-            }
-        }
-    }
-
-    // Also parse `apply_patch` markers if present.
-    for line in rest.lines() {
-        let l = line.trim();
-        for prefix in ["*** Update File: ", "*** Add File: ", "*** Delete File: "] {
-            if let Some(p) = l.strip_prefix(prefix) {
-                let p = p.trim();
-                if !p.is_empty() {
-                    paths.push(p.to_owned());
-                }
-            }
-        }
-    }
-
-    (tool_name, paths)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1527,7 +3313,7 @@ fn optional_text(value: &Option<String>) -> Option<&str> {
 
 fn validate_kind(kind: &str) -> QResult<()> {
     match kind {
-        "user" | "assistant" | "tool" | "title" | "session_link" => Ok(()),
+        "user" | "assistant" | "tool" | "tool_result" | "title" | "session_link" => Ok(()),
         _ => Err(corrupt(format!(
             "an indexed entry has an unknown kind \"{kind}\""
         ))),
@@ -1621,18 +3407,18 @@ fn parse_raw_events(text: &str, source_kind: &str) -> RawLog {
     let lines: Vec<&str> = text.split('\n').collect();
     let first = lines.iter().position(|line| !line.trim().is_empty());
     let mut start = 0usize;
-    if source_kind == "dsh" {
-        if let Some(first_idx) = first {
-            let record = parse_record(lines[first_idx].trim());
-            if record
-                .as_ref()
-                .and_then(|r| string_field(r, "type"))
-                == Some("session")
-            {
-                start = first_idx + 1;
-            } else {
-                start = first_idx;
-            }
+    if source_kind == "dsh"
+        && let Some(first_idx) = first
+    {
+        let record = parse_record(lines[first_idx].trim());
+        if record
+            .as_ref()
+            .and_then(|r| string_field(r, "type"))
+            == Some("session")
+        {
+            start = first_idx + 1;
+        } else {
+            start = first_idx;
         }
     }
 
@@ -1851,11 +3637,11 @@ fn render_snippet(text: &[u16], terms: &[String], max_chars: usize) -> RenderedS
     let furthest = text.len().saturating_sub(cap);
     start = start.min(furthest);
     let mut end = (start + cap).min(text.len());
-    if let Some(span) = anchor {
-        if span.end > end {
-            start = span.start;
-            end = (span.start + cap).min(text.len());
-        }
+    if let Some(span) = anchor
+        && span.end > end
+    {
+        start = span.start;
+        end = (span.start + cap).min(text.len());
     }
     let excerpt = &text[start..end];
     let mut spans: Vec<Span> = Vec::new();
@@ -1906,7 +3692,7 @@ fn envelope(entries: Vec<(&str, Value)>) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::workspace_clause;
+    use super::{kind_weight, validate_kind, workspace_clause};
 
     #[test]
     fn workspace_clause_supports_windows_trailing_backslash() {
@@ -1918,5 +3704,457 @@ mod tests {
             workspace_clause("workspace", Some(r"C:\Users\dev\proj")).unwrap();
         assert_eq!(exact_sql, "workspace = ?");
         assert_eq!(exact_param, r"C:\Users\dev\proj");
+    }
+
+    #[test]
+    fn allows_and_weights_tool_result_kind() {
+        assert!(validate_kind("tool_result").is_ok());
+        assert!(validate_kind("unknown_kind").is_err());
+        assert!((kind_weight("tool_result") - 1.6).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn search_and_session_return_indexed_tool_result_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let brain = tmp.path().join("brain");
+        let logs = brain.join("conv-tool-res").join(".system_generated").join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(
+            logs.join("transcript.jsonl"),
+            [
+                r#"{"step_index":1,"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-12-03T08:00:01Z","cwd":"/tmp/ws","content":"check tests"}"#,
+                r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-03T08:00:02Z","name":"run_command","content":"unique_diagnostic_token passed"}"#,
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+
+        let cfg = crate::SessionGraphConfig {
+            index_path: tmp.path().join("sg.db"),
+            dsh_sessions_root: None,
+            antigravity_root: Some(brain),
+            flock_db_path: None,
+            num_threads: 1,
+            max_entry_chars: 4_000,
+            tool_call_chars: 2_000,
+            max_file_bytes: 1024 * 1024,
+        };
+        let engine = crate::SessionGraphEngine::new(cfg);
+        engine.index(crate::IndexRequest::default()).unwrap();
+
+        let search_res = engine
+            .query(crate::SessionGraphQuery {
+                operation: Some("search".to_owned()),
+                query: Some("unique_diagnostic_token".to_owned()),
+                kinds: Some(vec!["tool_result".to_owned()]),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(search_res["total"], 1);
+        assert_eq!(search_res["hits"][0]["kind"], "tool_result");
+
+        let sess_res = engine
+            .query(crate::SessionGraphQuery {
+                operation: Some("session".to_owned()),
+                session_id: Some("conv-tool-res".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        let entries = sess_res["entries"].as_array().unwrap();
+        assert!(entries
+            .iter()
+            .any(|e| e["kind"] == "tool_result"
+                && e["text"] == "[run_command] unique_diagnostic_token passed"));
+    }
+
+    fn write_test_zstd_jsonl(path: &std::path::Path, rows: &[serde_json::Value]) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let body = rows
+            .iter()
+            .map(serde_json::to_string)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+            .join("\n");
+        let compressed = zstd::stream::encode_all(body.as_bytes(), 1).unwrap();
+        std::fs::write(path, compressed).unwrap();
+    }
+
+    #[test]
+    fn session_anchor_window_supports_turns_turnless_fallback_and_clamping() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dsh_root = tmp.path().join("dsh");
+
+        // 1. Session with 12 explicit turns (seqs 1..=24).
+        let mut turn_rows = vec![serde_json::json!({
+            "type": "session",
+            "version": 4,
+            "id": "sess-turns",
+            "createdAt": 1000,
+            "cwd": "/Users/dev/flock"
+        })];
+        turn_rows.push(serde_json::json!({
+            "type": "session/title",
+            "seq": 0,
+            "time": 1000,
+            "data": {"title": "Twelve turns"}
+        }));
+        let mut seq = 1i64;
+        for turn in 1..=12i64 {
+            turn_rows.push(serde_json::json!({
+                "type": "user/message",
+                "seq": seq,
+                "time": 1000 + seq,
+                "data": {"turn": turn, "source": {"kind": "user"}, "content": [{"type": "text", "text": format!("user turn {turn}")}]}
+            }));
+            seq += 1;
+            turn_rows.push(serde_json::json!({
+                "type": "assistant/message",
+                "seq": seq,
+                "time": 1000 + seq,
+                "data": {"turn": turn, "message": {"content": [{"type": "text", "text": format!("assistant turn {turn}")}]}}
+            }));
+            seq += 1;
+        }
+        write_test_zstd_jsonl(
+            &dsh_root.join("ws/sess-turns/session.v4.jsonl.zstd"),
+            &turn_rows,
+        );
+
+        let mut cfg = crate::SessionGraphConfig::isolated(tmp.path().join("sg.db"));
+        cfg.dsh_sessions_root = Some(dsh_root);
+        let engine = crate::SessionGraphEngine::new(cfg);
+        engine.index(crate::IndexRequest::default()).unwrap();
+
+        // Default window_turns = 4 around turn 6 (seq 11) -> turns 2..=10 (seqs 3..=20).
+        let around_default = engine
+            .query(crate::SessionGraphQuery {
+                operation: Some("session".to_owned()),
+                session_id: Some("sess-turns".to_owned()),
+                around_seq: Some(11),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(around_default["truncated"], false);
+        assert!(around_default["nextSeq"].is_null());
+        assert_eq!(around_default["window"]["aroundSeq"], 11);
+        assert_eq!(around_default["window"]["windowTurns"], 4);
+        assert_eq!(around_default["window"]["startSeq"], 3);
+        assert_eq!(around_default["window"]["endSeq"], 20);
+        assert_eq!(around_default["window"]["foldTools"], true);
+        let entries = around_default["entries"].as_array().unwrap();
+        assert_eq!(entries.first().unwrap()["turn"], 2);
+        assert_eq!(entries.last().unwrap()["turn"], 10);
+        assert_eq!(entries.len(), 18);
+
+        // Custom window_turns = 1 around turn 6 (seq 11) -> turns 5..=7 (seqs 9..=14).
+        let around_one = engine
+            .query(crate::SessionGraphQuery {
+                operation: Some("session".to_owned()),
+                session_id: Some("sess-turns".to_owned()),
+                around_seq: Some(11),
+                window_turns: Some(1),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(around_one["window"]["windowTurns"], 1);
+        assert_eq!(around_one["window"]["startSeq"], 9);
+        assert_eq!(around_one["window"]["endSeq"], 14);
+        let e1 = around_one["entries"].as_array().unwrap();
+        assert_eq!(e1.len(), 6);
+        assert_eq!(e1[0]["turn"], 5);
+        assert_eq!(e1[5]["turn"], 7);
+
+        // Excessive window_turns = 99 clamps to 20.
+        let around_clamped = engine
+            .query(crate::SessionGraphQuery {
+                operation: Some("session".to_owned()),
+                session_id: Some("sess-turns".to_owned()),
+                around_seq: Some(11),
+                window_turns: Some(99),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(around_clamped["window"]["windowTurns"], 20);
+        assert_eq!(around_clamped["entries"].as_array().unwrap().len(), 24);
+
+        // 2. Turnless session: add directly into entry table with turn = NULL and test entry-index window.
+        {
+            let conn = rusqlite::Connection::open(tmp.path().join("sg.db")).unwrap();
+            conn.execute(
+                "INSERT INTO session (id, source, workspace, title, created_at, last_at, turns, entries, source_path, source_mtime, source_size)
+                 VALUES ('sess-noturn', 'dsh', '/ws/noturn', 'No turn', 100, 200, 0, 20, '/tmp/nt', 1, 1)",
+                [],
+            )
+            .unwrap();
+            for i in 1..=20i64 {
+                conn.execute(
+                    "INSERT INTO entry (session_id, seq, time, turn, kind, text, clipped)
+                     VALUES ('sess-noturn', ?1, ?2, NULL, 'assistant', ?3, 0)",
+                    rusqlite::params![i * 10, 100 + i, format!("msg {i}")],
+                )
+                .unwrap();
+            }
+        }
+
+        // Anchor at seq 100 (index 9) with window_turns = 1 -> +-3 entries -> indices 6..=12 (seqs 70..=130).
+        let noturn_res = engine
+            .query(crate::SessionGraphQuery {
+                operation: Some("session".to_owned()),
+                session_id: Some("sess-noturn".to_owned()),
+                around_seq: Some(100),
+                window_turns: Some(1),
+                ..Default::default()
+            })
+            .unwrap();
+        let nt_entries = noturn_res["entries"].as_array().unwrap();
+        assert_eq!(nt_entries.len(), 7);
+        assert_eq!(nt_entries.first().unwrap()["seq"], 70);
+        assert_eq!(nt_entries.last().unwrap()["seq"], 130);
+        assert_eq!(noturn_res["window"]["startSeq"], 70);
+        assert_eq!(noturn_res["window"]["endSeq"], 130);
+    }
+
+    #[test]
+    fn session_folds_heavy_tools_preserves_short_tools_and_supports_event_expand() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dsh_root = tmp.path().join("dsh");
+
+        let long_code = "fn heavy() {}\n".repeat(40); // > 240 chars and > 4 lines
+        let long_err_output = format!(
+            "Compiling flock-sessiongraph v0.3.6\n\
+             error[E0308]: mismatched types in crates/flock-sessiongraph/src/query.rs\n\
+             {}\n\
+             error: aborting due to previous error\n\
+             Command exited with code 101.",
+            "  note: intermediate build output line\n".repeat(12)
+        );
+        let multiline_ok_output =
+            "line 1: alpha\nline 2: beta\nline 3: gamma\nline 4: delta\nline 5: epsilon";
+
+        write_test_zstd_jsonl(
+            &dsh_root.join("ws/sess-tools/session.v4.jsonl.zstd"),
+            &[
+                serde_json::json!({"type":"session","version":4,"id":"sess-tools","createdAt":1000,"cwd":"/Users/dev/flock"}),
+                serde_json::json!({"type":"user/message","seq":1,"time":1001,"data":{"turn":1,"source":{"kind":"user"},"content":[{"type":"text","text":"fix build"}]}}),
+                // Short tool (<= 240 chars, 1 line) -> stays unfolded
+                serde_json::json!({"type":"tool/call","seq":2,"time":1002,"data":{"turn":1,"name":"read_file","arguments":{"path":"Cargo.toml"}}}),
+                // Heavy tool (> 240 chars) -> folded
+                serde_json::json!({"type":"tool/call","seq":3,"time":1003,"data":{"turn":1,"name":"write_to_file","arguments":{"TargetFile":"crates/flock-sessiongraph/src/query.rs","CodeContent":long_code}}}),
+                // Heavy tool_result with error & exitCode -> folded with toolSummary
+                serde_json::json!({"type":"tool/result","seq":4,"time":1004,"data":{"turn":1,"toolName":"run_command","status":"ERROR","isError":true,"output":long_err_output}}),
+                // Multiline (> 4 lines) tool_result even under 240 chars -> folded
+                serde_json::json!({"type":"tool/result","seq":5,"time":1005,"data":{"turn":1,"toolName":"bash","status":"DONE","output":multiline_ok_output}}),
+            ],
+        );
+
+        let mut cfg = crate::SessionGraphConfig::isolated(tmp.path().join("sg.db"));
+        cfg.dsh_sessions_root = Some(dsh_root);
+        let engine = crate::SessionGraphEngine::new(cfg);
+        engine.index(crate::IndexRequest::default()).unwrap();
+
+        // 1. Default fold_tools = true
+        let folded_res = engine
+            .query(crate::SessionGraphQuery {
+                operation: Some("session".to_owned()),
+                session_id: Some("sess-tools".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(folded_res["window"]["foldTools"], true);
+        let entries = folded_res["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 5);
+
+        // Short tool at seq 2 is NOT folded
+        let short_tool = &entries[1];
+        assert_eq!(short_tool["seq"], 2);
+        assert!(short_tool.get("folded").is_none());
+        assert!(short_tool["text"].as_str().unwrap().contains("read_file"));
+
+        // Heavy tool at seq 3 IS folded
+        let heavy_tool = &entries[2];
+        assert_eq!(heavy_tool["seq"], 3);
+        assert_eq!(heavy_tool["folded"], true);
+        assert_eq!(heavy_tool["eventSeq"], 3);
+        assert!(heavy_tool["originalChars"].as_u64().unwrap() > 240);
+        assert_eq!(heavy_tool["toolSummary"]["toolName"], "write_to_file");
+        assert_eq!(
+            heavy_tool["toolSummary"]["path"],
+            "crates/flock-sessiongraph/src/query.rs"
+        );
+        assert!(heavy_tool["text"]
+            .as_str()
+            .unwrap()
+            .contains("operation=\"event\", seq=3"));
+
+        // Heavy error tool_result at seq 4 IS folded with exitCode, status, path, and errorHint
+        let heavy_err = &entries[3];
+        assert_eq!(heavy_err["seq"], 4);
+        assert_eq!(heavy_err["folded"], true);
+        assert_eq!(heavy_err["eventSeq"], 4);
+        assert_eq!(heavy_err["toolSummary"]["toolName"], "run_command");
+        assert_eq!(heavy_err["toolSummary"]["status"], "error");
+        assert_eq!(heavy_err["toolSummary"]["exitCode"], 101);
+        assert_eq!(
+            heavy_err["toolSummary"]["path"],
+            "crates/flock-sessiongraph/src/query.rs"
+        );
+        let err_hint = heavy_err["toolSummary"]["errorHint"].as_str().unwrap();
+        assert!(err_hint.contains("error[E0308]"));
+        assert!(err_hint.contains("101"));
+        assert!(heavy_err["text"]
+            .as_str()
+            .unwrap()
+            .contains("operation=\"event\", seq=4"));
+
+        // Multiline ok tool_result at seq 5 IS folded
+        let multi_ok = &entries[4];
+        assert_eq!(multi_ok["seq"], 5);
+        assert_eq!(multi_ok["folded"], true);
+        assert_eq!(multi_ok["toolSummary"]["toolName"], "bash");
+        assert_eq!(multi_ok["toolSummary"]["status"], "ok");
+
+        // Expand seq 4 via operation="event"
+        let expanded = engine
+            .query(crate::SessionGraphQuery {
+                operation: Some("event".to_owned()),
+                session_id: Some("sess-tools".to_owned()),
+                seq: Some(4),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(expanded["event"]["seq"], 4);
+        assert!(expanded["event"]["data"]["output"]
+            .as_str()
+            .unwrap()
+            .contains("note: intermediate build output line"));
+
+        // 2. fold_tools = false returns raw unfolded text
+        let raw_res = engine
+            .query(crate::SessionGraphQuery {
+                operation: Some("session".to_owned()),
+                session_id: Some("sess-tools".to_owned()),
+                fold_tools: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(raw_res["window"]["foldTools"], false);
+        let raw_entries = raw_res["entries"].as_array().unwrap();
+        assert!(raw_entries[2].get("folded").is_none());
+        assert!(raw_entries[2]["text"].as_str().unwrap().contains("fn heavy() {}"));
+        assert!(raw_entries[3].get("folded").is_none());
+        assert!(raw_entries[3]["text"]
+            .as_str()
+            .unwrap()
+            .contains("note: intermediate build output line"));
+    }
+
+    #[test]
+    fn session_budget_truncates_safely_on_utf8_and_paginates_via_next_seq() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dsh_root = tmp.path().join("dsh");
+
+        let mut rows = vec![serde_json::json!({
+            "type": "session",
+            "version": 4,
+            "id": "sess-budget",
+            "createdAt": 1000,
+            "cwd": "/Users/dev/flock"
+        })];
+        // 6 entries of ~350 UTF-8 chars each (Chinese + emoji), total ~2100 chars.
+        for i in 1..=6i64 {
+            let text = format!("第{i}段测试内容🚀").repeat(35);
+            rows.push(serde_json::json!({
+                "type": "assistant/message",
+                "seq": i,
+                "time": 1000 + i,
+                "data": {"turn": i, "message": {"content": [{"type": "text", "text": text}]}}
+            }));
+        }
+        write_test_zstd_jsonl(&dsh_root.join("ws/sess-budget/session.v4.jsonl.zstd"), &rows);
+
+        let mut cfg = crate::SessionGraphConfig::isolated(tmp.path().join("sg.db"));
+        cfg.dsh_sessions_root = Some(dsh_root);
+        let engine = crate::SessionGraphEngine::new(cfg);
+        engine.index(crate::IndexRequest::default()).unwrap();
+
+        // 1. Default max_chars = 10_000 returns all 6 entries without budget truncation.
+        let default_res = engine
+            .query(crate::SessionGraphQuery {
+                operation: Some("session".to_owned()),
+                session_id: Some("sess-budget".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(default_res["budgetChars"], 10_000);
+        assert_eq!(default_res["truncated"], false);
+        assert!(default_res["nextSeq"].is_null());
+        assert_eq!(default_res["entries"].as_array().unwrap().len(), 6);
+
+        // 2. Paginate with max_chars = 800 using start_seq = nextSeq.
+        let mut collected_seqs = Vec::new();
+        let mut cursor: Option<i64> = None;
+        let mut pages = 0usize;
+        loop {
+            pages += 1;
+            assert!(pages <= 10, "pagination loop did not terminate");
+            let page = engine
+                .query(crate::SessionGraphQuery {
+                    operation: Some("session".to_owned()),
+                    session_id: Some("sess-budget".to_owned()),
+                    start_seq: cursor,
+                    max_chars: Some(800),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(page["budgetChars"], 800);
+            assert!(page["usedChars"].as_u64().unwrap() <= 800);
+            for entry in page["entries"].as_array().unwrap() {
+                collected_seqs.push(entry["seq"].as_i64().unwrap());
+            }
+            if page["truncated"] == true {
+                cursor = page["nextSeq"].as_i64();
+                assert!(cursor.is_some());
+            } else {
+                assert!(page["nextSeq"].is_null());
+                break;
+            }
+        }
+        assert_eq!(collected_seqs, vec![1, 2, 3, 4, 5, 6]);
+        assert!(pages >= 3);
+
+        // 3. Single entry exceeding max_chars is safely truncated on UTF-8 char boundary.
+        let tiny_budget = engine
+            .query(crate::SessionGraphQuery {
+                operation: Some("session".to_owned()),
+                session_id: Some("sess-budget".to_owned()),
+                max_chars: Some(50),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(tiny_budget["budgetChars"], 50);
+        assert!(tiny_budget["usedChars"].as_u64().unwrap() <= 50);
+        assert_eq!(tiny_budget["truncated"], true);
+        assert_eq!(tiny_budget["nextSeq"], 2);
+        let first_entry = &tiny_budget["entries"][0];
+        assert_eq!(first_entry["seq"], 1);
+        assert_eq!(first_entry["clipped"], true);
+        assert!(first_entry["text"].as_str().unwrap().chars().count() <= 50);
+
+        // 4. max_chars = 0 disables budget cap (unlimited).
+        let unlimited = engine
+            .query(crate::SessionGraphQuery {
+                operation: Some("session".to_owned()),
+                session_id: Some("sess-budget".to_owned()),
+                max_chars: Some(0),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(unlimited["budgetChars"], 0);
+        assert_eq!(unlimited["truncated"], false);
+        assert!(unlimited["nextSeq"].is_null());
+        assert_eq!(unlimited["entries"].as_array().unwrap().len(), 6);
+        assert!(unlimited["usedChars"].as_u64().unwrap() > 1500);
     }
 }
