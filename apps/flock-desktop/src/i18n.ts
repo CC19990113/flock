@@ -347,6 +347,42 @@ export interface Messages {
     nodeLabel: string;
     nodeLocal: string;
     nodeAll: string;
+    modeLabel: string;
+    modeRecall: string;
+    modeSearch: string;
+    modeRecallHint: string;
+    modeSearchHint: string;
+    anchorLabel: string;
+    anchorSeqRange: string;
+    anchorTurnRange: string;
+    recallMeta: string;
+    degradedBadge: string;
+    scoreLabel: string;
+    filesLabel: string;
+    expandWindowBtn: string;
+    closeWindowBtn: string;
+    loadingWindow: string;
+    windowHeader: string;
+    windowEmpty: string;
+    foldToolsLabel: string;
+    foldedBadge: string;
+    expandToolBtn: string;
+    collapseToolBtn: string;
+    loadingEvent: string;
+    toolExitCodeLabel: string;
+    budgetLabel: string;
+    budgetUsage: string;
+    budgetTruncatedBadge: string;
+    loadMoreBtn: string;
+    loadingMoreBtn: string;
+    entryKinds: {
+      user: string;
+      assistant: string;
+      tool: string;
+      tool_result: string;
+      title: string;
+      session_link: string;
+    };
   };
   wizard: {
     title: string;
@@ -1581,6 +1617,42 @@ const EN_MESSAGES: Messages = {
     nodeLabel: "Node",
     nodeLocal: "Local Node Only",
     nodeAll: "All Nodes (Local + Remote)",
+    modeLabel: "Mode",
+    modeRecall: "Thin Cards (Recall)",
+    modeSearch: "Exact Snippets",
+    modeRecallHint: "BM25 + local vector hybrid recall with compact anchors",
+    modeSearchHint: "Full-text exact snippet matches",
+    anchorLabel: "Anchor",
+    anchorSeqRange: "seq {start}–{end}",
+    anchorTurnRange: "turns {start}–{end}",
+    recallMeta: "{cards} cards · ~{tokens} tokens ({chars} chars)",
+    degradedBadge: "BM25 fallback",
+    scoreLabel: "Score {score}",
+    filesLabel: "Files",
+    expandWindowBtn: "Inspect Local Window",
+    closeWindowBtn: "Close Window",
+    loadingWindow: "Loading session window...",
+    windowHeader: "Local Context · seq {start}–{end}",
+    windowEmpty: "No entries in this window.",
+    foldToolsLabel: "Fold heavy tool outputs",
+    foldedBadge: "Folded ({chars} chars)",
+    expandToolBtn: "Expand Full Tool Output",
+    collapseToolBtn: "Collapse Tool Output",
+    loadingEvent: "Loading full event...",
+    toolExitCodeLabel: "Exit {code}",
+    budgetLabel: "Char budget",
+    budgetUsage: "{used} / {budget} chars",
+    budgetTruncatedBadge: "Budget capped",
+    loadMoreBtn: "Load More Snippets",
+    loadingMoreBtn: "Loading...",
+    entryKinds: {
+      user: "User",
+      assistant: "Assistant",
+      tool: "Tool",
+      tool_result: "Tool Result",
+      title: "Title",
+      session_link: "Session Link",
+    },
   },
   wizard: {
     title: "SessionGraph Setup & Live Sync",
@@ -3063,6 +3135,42 @@ const ZH_MESSAGES: Messages = {
     nodeLabel: "检索节点",
     nodeLocal: "仅本机",
     nodeAll: "全部节点（本机 + 远端）",
+    modeLabel: "检索模式",
+    modeRecall: "精简卡召回",
+    modeSearch: "精确原文",
+    modeRecallHint: "BM25 + 本地向量混合召回，返回紧凑锚点卡片",
+    modeSearchHint: "全文精确片段匹配",
+    anchorLabel: "锚点",
+    anchorSeqRange: "seq {start}–{end}",
+    anchorTurnRange: "第 {start}–{end} 轮",
+    recallMeta: "{cards} 张卡片 · 约 {tokens} tokens（{chars} 字符）",
+    degradedBadge: "已降级为 BM25",
+    scoreLabel: "相关度 {score}",
+    filesLabel: "涉及文件",
+    expandWindowBtn: "展开局部片段",
+    closeWindowBtn: "收起片段",
+    loadingWindow: "正在加载局部片段...",
+    windowHeader: "局部上下文 · seq {start}–{end}",
+    windowEmpty: "该区间暂无记录。",
+    foldToolsLabel: "折叠长工具输出",
+    foldedBadge: "已折叠（{chars} 字符）",
+    expandToolBtn: "展开完整工具输出",
+    collapseToolBtn: "折叠完整工具输出",
+    loadingEvent: "正在加载完整事件...",
+    toolExitCodeLabel: "退出码 {code}",
+    budgetLabel: "字符预算",
+    budgetUsage: "{used} / {budget} 字符",
+    budgetTruncatedBadge: "已达预算上限",
+    loadMoreBtn: "加载更多片段",
+    loadingMoreBtn: "正在加载...",
+    entryKinds: {
+      user: "用户",
+      assistant: "助手",
+      tool: "工具",
+      tool_result: "工具输出",
+      title: "标题",
+      session_link: "会话关联",
+    },
   },
   wizard: {
     title: "SessionGraph 初始化与实时同步",

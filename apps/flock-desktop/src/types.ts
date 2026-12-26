@@ -612,6 +612,7 @@ export type SessionGraphSource =
   | "flock_rooms";
 
 export type SessionGraphOperation =
+  | "recall"
   | "search"
   | "session"
   | "event"
@@ -624,9 +625,16 @@ export type SessionGraphOperation =
 
 export interface SessionGraphQueryRequest {
   operation?: SessionGraphOperation;
+  mode?: "cards" | string;
   query?: string;
   session_id?: string;
   seq?: number;
+  around_seq?: number;
+  start_seq?: number;
+  end_seq?: number;
+  window_turns?: number;
+  fold_tools?: boolean;
+  max_chars?: number;
   limit?: number;
   offset?: number;
   window_before?: number;
@@ -666,13 +674,129 @@ export interface SessionGraphSearchResponse {
   truncated: boolean;
 }
 
+export interface SessionGraphRecallMatchSignals {
+  bm25Rank: number | null;
+  vecScore: number | null;
+}
+
+export interface SessionGraphRecallCard {
+  source: string;
+  sessionId: string;
+  workspace: string;
+  title?: string;
+  chunkIdx: number;
+  startSeq: number;
+  endSeq: number;
+  startTurn?: number;
+  endTurn?: number;
+  time: number;
+  digest: string;
+  files: string[];
+  score: number;
+  matchSignals: SessionGraphRecallMatchSignals;
+  nodeId?: string;
+  nodeName?: string;
+  peerPrefix?: string;
+}
+
+export interface SessionGraphRemoteError {
+  hubId: string;
+  displayName: string;
+  error: string;
+}
+
+export interface SessionGraphRecallResponse {
+  operation: "recall";
+  cards: SessionGraphRecallCard[];
+  total: number;
+  truncated: boolean;
+  totalChars: number;
+  estimatedTokens: number;
+  degraded?: boolean;
+  nodeId?: string;
+  nodeName?: string;
+  peerPrefix?: string;
+  remoteErrors?: SessionGraphRemoteError[];
+}
+
+export interface SessionGraphToolSummary {
+  toolName: string | null;
+  path: string | null;
+  status: string | null;
+  exitCode: number | null;
+  errorHint: string | null;
+}
+
+export interface SessionGraphSessionEntry {
+  seq: number;
+  time: number;
+  kind: string;
+  turn?: number;
+  text: string;
+  clipped: boolean;
+  folded?: boolean;
+  eventSeq?: number;
+  originalChars?: number;
+  toolSummary?: SessionGraphToolSummary;
+}
+
+export interface SessionGraphSessionWindow {
+  aroundSeq: number | null;
+  startSeq: number | null;
+  endSeq: number | null;
+  windowTurns: number | null;
+  foldTools: boolean;
+}
+
+export interface SessionGraphSessionResponse {
+  operation: "session";
+  session: SessionGraphTimelineSession;
+  entries: SessionGraphSessionEntry[];
+  children: string[];
+  budgetChars: number;
+  usedChars: number;
+  truncated: boolean;
+  nextSeq: number | null;
+  window: SessionGraphSessionWindow;
+  nodeId?: string;
+  nodeName?: string;
+  peerPrefix?: string;
+}
+
+export interface SessionGraphRawEventSummary {
+  seq: number;
+  time: number;
+  type: string;
+}
+
+export interface SessionGraphRawEvent {
+  seq: number;
+  time: number;
+  type: string;
+  data?: unknown;
+  record?: unknown;
+}
+
+export interface SessionGraphEventResponse {
+  operation: "event";
+  session: SessionGraphTimelineSession;
+  event: SessionGraphRawEvent;
+  before: SessionGraphRawEventSummary[];
+  after: SessionGraphRawEventSummary[];
+  nodeId?: string;
+  nodeName?: string;
+  peerPrefix?: string;
+}
+
 export interface SessionGraphStatusResponse {
   operation: "status";
   indexed: boolean;
   indexPath: string;
+  schemaVersion?: number;
   sessions: number;
   liveSessions: number;
   entries: number;
+  digests?: number;
   workspaces: number;
   indexedAt?: number;
   bytes: number;
