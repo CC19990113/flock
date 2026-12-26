@@ -10,14 +10,17 @@ use crate::summaries_db::{
     ConversationSummary, read_registered_workspaces, read_summaries_from_paths,
 };
 use crate::transcript::{
-    TranscriptEventKind, extract_work_record_from_transcript, infer_workspace_from_paths,
-    parse_transcript_file,
+    TranscriptEventKind, extract_work_record_from_transcript, has_truncated_fields,
+    infer_workspace_from_paths, parse_transcript_file,
 };
+use chrono::DateTime;
 use flock_sessiongraph::parse::format_tool_result_text;
 use flock_sessiongraph::{
     DiscoveredPayload, DiscoveredSession, DiscoveredWorkspace, ParseLimits, ParsedEntry,
-    ParsedSession, SessionGraphConfig, SessionSourceScanner, WorkRecordRequest, WorkRecordResult,
+    ParsedSession, SessionGraphConfig, SessionGraphError, SessionSourceScanner, WorkRecordRequest,
+    WorkRecordResult,
 };
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs;
 use std::io::ErrorKind;
@@ -392,6 +395,110 @@ impl SessionSourceScanner for AntigravitySessionScanner {
     }
 }
 
+/// Reads one raw event from an Antigravity `transcript.jsonl` file at `seq` (`step_index`,
+/// falling back to 0-based line index), lazily hydrating `truncated_fields` from sibling
+/// `transcript_full.jsonl` when present.
+pub fn read_raw_event_from_source(
+    source_path: &Path,
+    seq: i64,
+) -> flock_sessiongraph::Result<Option<Value>> {
+    if seq < 0 || !source_path.is_file() {
+        return Ok(None);
+    }
+    let text = fs::read_to_string(source_path)
+        .map_err(|e| SessionGraphError::Io(format!("read {}: {e}", source_path.display())))?;
+
+    let mut matched: Option<(usize, Value)> = None;
+    for (idx, raw_line) in text.split('\n').enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(compact) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if !compact.is_object() {
+            continue;
+        }
+        let step_index = json_i64(&compact, "step_index").unwrap_or(idx as i64);
+        if step_index == seq {
+            matched = Some((idx, compact));
+            break;
+        }
+    }
+
+    let Some((line_idx, compact)) = matched else {
+        return Ok(None);
+    };
+
+    let hydrated = if has_truncated_fields(&compact) {
+        hydrate_from_transcript_full(source_path, seq, line_idx, compact)
+    } else {
+        compact
+    };
+
+    let event_seq = json_i64(&hydrated, "step_index").unwrap_or(seq);
+    let event_time = hydrated
+        .get("created_at")
+        .and_then(Value::as_str)
+        .and_then(|s| DateTime::parse_from_rfc3339(s.trim()).ok())
+        .map(|dt| dt.timestamp_millis())
+        .or_else(|| json_i64(&hydrated, "time"))
+        .unwrap_or(0);
+    let event_type = hydrated
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("event")
+        .to_owned();
+
+    Ok(Some(json!({
+        "seq": event_seq,
+        "time": event_time,
+        "type": event_type,
+        "record": hydrated,
+    })))
+}
+
+fn hydrate_from_transcript_full(
+    transcript_path: &Path,
+    target_step: i64,
+    target_line_idx: usize,
+    compact: Value,
+) -> Value {
+    let full_path = AntigravityLayout::transcript_full_path_for(transcript_path);
+    let Ok(full_text) = fs::read_to_string(&full_path) else {
+        return compact;
+    };
+    let mut by_line_idx: Option<Value> = None;
+    for (idx, raw_line) in full_text.split('\n').enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if !val.is_object() {
+            continue;
+        }
+        if json_i64(&val, "step_index") == Some(target_step) {
+            return val;
+        }
+        if idx == target_line_idx {
+            by_line_idx = Some(val);
+        }
+    }
+    by_line_idx.unwrap_or(compact)
+}
+
+fn json_i64(val: &Value, key: &str) -> Option<i64> {
+    val.get(key).and_then(|v| {
+        v.as_i64()
+            .or_else(|| v.as_u64().and_then(|u| i64::try_from(u).ok()))
+            .or_else(|| v.as_f64().filter(|f| f.is_finite()).map(|f| f as i64))
+    })
+}
+
 fn detect_gemini_home_from_brain_root(root: &Path) -> Option<PathBuf> {
     if root.file_name().and_then(|n| n.to_str()) != Some("brain") {
         return None;
@@ -711,5 +818,47 @@ mod tests {
             assert_eq!(err.code(), "SESSIONGRAPH_INVALID_REQUEST");
             assert!(!forbidden.exists());
         }
+    }
+
+    #[test]
+    fn read_raw_event_from_source_hydrates_transcript_full_and_handles_missing_seq() {
+        let tmp = TempDir::new().unwrap();
+        let logs = tmp.path().join(".system_generated").join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        let transcript = logs.join("transcript.jsonl");
+        let full_transcript = logs.join("transcript_full.jsonl");
+
+        let compact = [
+            r#"{"step_index":1,"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-12-26T03:00:01Z","content":"run build"}"#,
+            r#"{"step_index":3,"source":"MODEL","type":"GENERIC","created_at":"2026-12-26T03:00:03Z","name":"run_command","status":"FAILED","truncated_fields":["content"],"content":"truncated..."}"#,
+        ];
+        let full = [
+            compact[0],
+            r#"{"step_index":3,"source":"MODEL","type":"GENERIC","created_at":"2026-12-26T03:00:03Z","name":"run_command","status":"FAILED","content":"full untruncated compiler error output"}"#,
+        ];
+        fs::write(&transcript, format!("{}\n", compact.join("\n"))).unwrap();
+        fs::write(&full_transcript, format!("{}\n", full.join("\n"))).unwrap();
+
+        let ev1 = read_raw_event_from_source(&transcript, 1).unwrap().unwrap();
+        assert_eq!(ev1["seq"], 1);
+        assert_eq!(ev1["type"], "USER_INPUT");
+        assert!(ev1["time"].as_i64().unwrap() > 0);
+        assert_eq!(ev1["record"]["content"], "run build");
+
+        let ev3 = read_raw_event_from_source(&transcript, 3).unwrap().unwrap();
+        assert_eq!(ev3["seq"], 3);
+        assert_eq!(ev3["type"], "GENERIC");
+        assert_eq!(
+            ev3["record"]["content"],
+            "full untruncated compiler error output"
+        );
+
+        assert!(read_raw_event_from_source(&transcript, 99).unwrap().is_none());
+        assert!(read_raw_event_from_source(&transcript, -1).unwrap().is_none());
+        assert!(
+            read_raw_event_from_source(&tmp.path().join("missing.jsonl"), 1)
+                .unwrap()
+                .is_none()
+        );
     }
 }

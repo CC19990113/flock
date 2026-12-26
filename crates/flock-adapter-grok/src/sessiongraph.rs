@@ -13,14 +13,17 @@
 use crate::layout::{GROK_DISPLAY_NAME, GROK_PEER_ID, GrokLayout, validate_session_id};
 use crate::session_log::{
     AcpSessionMeta, extract_work_record_from_grok_log, global_vscdb_has_composer,
-    grok_fallback_id, load_acp_session_metadata, parse_grok_log_file, resolve_project_cwd,
+    grok_fallback_id, load_acp_session_metadata, parse_grok_log_file,
+    read_global_vscdb_raw_event, read_workspace_vscdb_raw_event, resolve_project_cwd,
     scan_global_vscdb_composers, scan_workspace_storage_composers, to_parsed_session,
 };
+use chrono::DateTime;
 use flock_sessiongraph::{
     DiscoveredPayload, DiscoveredSession, DiscoveredWorkspace, ParseLimits, ParsedEntry,
-    ParsedSession, SessionGraphConfig, SessionSourceScanner, WorkRecordRequest, WorkRecordResult,
+    ParsedSession, SessionGraphConfig, SessionGraphError, SessionSourceScanner, WorkRecordRequest,
+    WorkRecordResult,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
@@ -130,6 +133,118 @@ impl SessionSourceScanner for GrokSessionScanner {
     ) -> flock_sessiongraph::Result<Option<WorkRecordResult>> {
         extract_work_record_from_grok_log(source_path, req)
     }
+}
+
+/// Reads one raw event from a Grok Build source (`cursor-vscdb://global/<id>`,
+/// `cursor-vscdb://workspace/<ws>/<id>`, or CLI `.jsonl` transcript) strictly read-only.
+pub fn read_raw_event_from_source(
+    source_path: &Path,
+    seq: i64,
+) -> flock_sessiongraph::Result<Option<Value>> {
+    read_raw_event_with_layout(&GrokLayout::from_env(), source_path, seq)
+}
+
+/// Layout-explicit variant of [`read_raw_event_from_source`] (ideal for hermetic tests and
+/// `GrokSessionScanner::read_raw_event`).
+pub fn read_raw_event_with_layout(
+    layout: &GrokLayout,
+    source_path: &Path,
+    seq: i64,
+) -> flock_sessiongraph::Result<Option<Value>> {
+    if seq < 0 {
+        return Ok(None);
+    }
+    let raw_str = source_path.to_string_lossy();
+    if let Some(composer_id) = raw_str.strip_prefix("cursor-vscdb://global/") {
+        let cid = composer_id.trim();
+        if !validate_session_id(cid) {
+            return Ok(None);
+        }
+        return read_global_vscdb_raw_event(&layout.global_state_db_path(), cid, seq)
+            .map_err(SessionGraphError::Io);
+    }
+    if let Some(rest) = raw_str.strip_prefix("cursor-vscdb://workspace/") {
+        let Some((ws_dir, composer_id)) = rest.split_once('/') else {
+            return Ok(None);
+        };
+        let ws_dir = ws_dir.trim();
+        let cid = composer_id.trim();
+        if ws_dir.is_empty()
+            || ws_dir == "."
+            || ws_dir == ".."
+            || ws_dir.contains('/')
+            || ws_dir.contains('\\')
+            || !validate_session_id(cid)
+        {
+            return Ok(None);
+        }
+        let db_path = layout
+            .workspace_storage_dir()
+            .join(ws_dir)
+            .join("state.vscdb");
+        return read_workspace_vscdb_raw_event(&db_path, cid, seq).map_err(SessionGraphError::Io);
+    }
+    if !source_path.is_file() {
+        return Ok(None);
+    }
+    if source_path.extension().and_then(|e| e.to_str()) != Some("jsonl") || seq == 0 {
+        return Ok(None);
+    }
+    read_jsonl_line_event(source_path, seq)
+}
+
+fn read_jsonl_line_event(path: &Path, target_seq: i64) -> flock_sessiongraph::Result<Option<Value>> {
+    let text = fs::read_to_string(path)
+        .map_err(|e| SessionGraphError::Io(format!("read {}: {e}", path.display())))?;
+    for (idx, raw_line) in text.split('\n').enumerate() {
+        let seq = (idx + 1) as i64;
+        if seq != target_seq {
+            continue;
+        }
+        let line = raw_line.trim();
+        if line.is_empty() {
+            return Ok(None);
+        }
+        let Ok(record) = serde_json::from_str::<Value>(line) else {
+            return Ok(None);
+        };
+        if !record.is_object() {
+            return Ok(None);
+        }
+        let event_type = record
+            .get("role")
+            .or_else(|| record.get("type"))
+            .and_then(Value::as_str)
+            .unwrap_or("event")
+            .to_owned();
+        let event_time = ["timestamp_ms", "timestamp", "createdAt", "updatedAt"]
+            .into_iter()
+            .find_map(|k| record.get(k).and_then(value_time_ms))
+            .unwrap_or(0);
+        return Ok(Some(json!({
+            "seq": seq,
+            "time": event_time,
+            "type": event_type,
+            "record": record,
+        })));
+    }
+    Ok(None)
+}
+
+fn value_time_ms(v: &Value) -> Option<i64> {
+    if let Some(n) = v.as_i64() {
+        return Some(if n > 0 && n < 1_000_000_000_000 {
+            n.saturating_mul(1_000)
+        } else {
+            n
+        });
+    }
+    if let Some(s) = v.as_str() {
+        return DateTime::parse_from_rfc3339(s.trim())
+            .ok()
+            .map(|dt| dt.timestamp_millis());
+    }
+    None
 }
 
 /// Scans only `<cursor_dir>/projects/*/agent-transcripts/**/*.jsonl` (primary CLI transcripts).
@@ -517,4 +632,201 @@ pub fn scan_grok_registered_workspaces(layout: &GrokLayout) -> Vec<DiscoveredWor
     let mut out: Vec<DiscoveredWorkspace> = by_key.into_values().collect();
     out.sort_by(|a, b| a.workspace.cmp(&b.workspace));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+    use tempfile::TempDir;
+
+    #[test]
+    fn parse_captures_grok_tool_result_jsonl_and_reads_vscdb_raw_events() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let cursor_dir = home.join(".cursor");
+        let grok_home = home.join(".grok");
+        let user_data = tmp.path().join("Cursor");
+        let global_dir = user_data.join("User").join("globalStorage");
+        let ws_dir = user_data.join("User").join("workspaceStorage").join("ws-1");
+        fs::create_dir_all(&global_dir).unwrap();
+        fs::create_dir_all(&ws_dir).unwrap();
+
+        // 1. JSONL tool_result capture with resolved tool name and clipping
+        let log_path = tmp.path().join("grok-tr.jsonl");
+        let lines = [
+            r#"{"role":"user","session_id":"g1","timestamp":"2026-12-26T01:00:01Z","message":{"content":"run"}}"#,
+            r#"{"role":"assistant","session_id":"g1","timestamp":"2026-12-26T01:00:02Z","message":{"content":[{"type":"tool_use","id":"c1","name":"Shell","input":{"cmd":"ls"}}]}}"#,
+            r#"{"role":"user","session_id":"g1","timestamp":"2026-12-26T01:00:03Z","message":{"content":[{"type":"tool_result","tool_use_id":"c1","is_error":true,"content":"command failed with exit code 2"}]}}"#,
+        ];
+        fs::write(&log_path, format!("{}\n", lines.join("\n"))).unwrap();
+
+        let layout = GrokLayout::from_roots_full(&home, &cursor_dir, &grok_home, &user_data);
+        let scanner = GrokSessionScanner::with_layout(layout.clone());
+        let discovered = DiscoveredSession {
+            source: GROK_PEER_ID,
+            source_path: log_path.to_string_lossy().into_owned(),
+            session_dir: tmp.path().to_path_buf(),
+            file_path: log_path.clone(),
+            workspace_fallback: "/repo".to_owned(),
+            id_fallback: "g1".to_owned(),
+            mtime: 1,
+            size: 1,
+            payload: DiscoveredPayload::File(log_path.clone()),
+        };
+        let limits = ParseLimits {
+            max_entry_chars: 500,
+            tool_call_chars: 26,
+        };
+        let parsed = scanner.parse(&discovered, &limits).unwrap();
+        let trs: Vec<_> = parsed
+            .entries
+            .iter()
+            .filter(|e| e.kind == "tool_result")
+            .collect();
+        assert_eq!(trs.len(), 1);
+        assert_eq!(trs[0].text, "[Shell error] command fail");
+        assert!(trs[0].clipped);
+
+        // JSONL raw event via read_raw_event_from_source
+        let raw_line = read_raw_event_from_source(&log_path, 2).unwrap().unwrap();
+        assert_eq!(raw_line["seq"], 2);
+        assert_eq!(raw_line["type"], "assistant");
+        assert!(read_raw_event_from_source(&log_path, 99).unwrap().is_none());
+        assert!(read_raw_event_from_source(&log_path, -1).unwrap().is_none());
+
+        // 2. globalStorage state.vscdb read-only raw events + tool_result capture
+        let global_db = layout.global_state_db_path();
+        let conn = Connection::open(&global_db).unwrap();
+        conn.execute(
+            "CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value TEXT)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cursorDiskKV VALUES ('composerData:comp-1', ?1)",
+            [json!({
+                "composerId": "comp-1",
+                "name": "Debug build",
+                "createdAt": 1000,
+                "lastUpdatedAt": 2000,
+                "fullConversationHeadersOnly": [{"bubbleId": "b1"}, {"bubbleId": "b2"}]
+            })
+            .to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cursorDiskKV VALUES ('bubbleId:comp-1:b1', ?1)",
+            [json!({"type": 1, "text": "fix it", "createdAt": 1100}).to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cursorDiskKV VALUES ('bubbleId:comp-1:b2', ?1)",
+            [json!({
+                "type": 2,
+                "text": "checked",
+                "createdAt": 1200,
+                "toolFormerData": {
+                    "name": "Shell",
+                    "toolCallId": "tc1",
+                    "status": "error",
+                    "result": "boom"
+                }
+            })
+            .to_string()],
+        )
+        .unwrap();
+        drop(conn);
+
+        let scanned = scan_grok_sessions_with_layout(&layout);
+        let global_sess = scanned
+            .iter()
+            .find(|s| s.source_path == "cursor-vscdb://global/comp-1")
+            .unwrap();
+        if let DiscoveredPayload::Preparsed(ref ps) = global_sess.payload {
+            let tr = ps.entries.iter().find(|e| e.kind == "tool_result").unwrap();
+            assert_eq!(tr.text, "[Shell error] boom");
+        } else {
+            panic!("expected preparsed global session");
+        }
+
+        let ev0 = read_raw_event_with_layout(
+            &layout,
+            Path::new("cursor-vscdb://global/comp-1"),
+            0,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(ev0["type"], "composer_data");
+        let ev2 = read_raw_event_with_layout(
+            &layout,
+            Path::new("cursor-vscdb://global/comp-1"),
+            2,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(ev2["seq"], 2);
+        assert_eq!(ev2["type"], "assistant");
+        assert_eq!(ev2["data"]["toolFormerData"]["result"], "boom");
+        assert!(
+            read_raw_event_with_layout(&layout, Path::new("cursor-vscdb://global/comp-1"), 99)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            read_raw_event_with_layout(&layout, Path::new("cursor-vscdb://global/../bad"), 0)
+                .unwrap()
+                .is_none()
+        );
+
+        // 3. workspaceStorage state.vscdb read-only raw event
+        let ws_db = ws_dir.join("state.vscdb");
+        let wconn = Connection::open(&ws_db).unwrap();
+        wconn
+            .execute("CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT)", [])
+            .unwrap();
+        wconn
+            .execute(
+                "INSERT INTO ItemTable VALUES ('composer.composerData', ?1)",
+                [json!({
+                    "allComposers": [{
+                        "composerId": "wc-1",
+                        "name": "WS meta",
+                        "createdAt": 1000,
+                        "lastUpdatedAt": 1500
+                    }]
+                })
+                .to_string()],
+            )
+            .unwrap();
+        drop(wconn);
+
+        let w0 = read_raw_event_with_layout(
+            &layout,
+            Path::new("cursor-vscdb://workspace/ws-1/wc-1"),
+            0,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(w0["type"], "composer_meta");
+        assert_eq!(w0["data"]["name"], "WS meta");
+        assert!(
+            read_raw_event_with_layout(
+                &layout,
+                Path::new("cursor-vscdb://workspace/ws-1/wc-1"),
+                1
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            read_raw_event_with_layout(
+                &layout,
+                Path::new("cursor-vscdb://workspace/../wc-1"),
+                0
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
 }

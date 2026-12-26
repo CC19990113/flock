@@ -7,6 +7,7 @@
 //! reasoning steps, and tool calls/results enter SessionGraph and `WorkRecordResult`.
 
 use crate::layout::ZCODE_SESSIONGRAPH_SOURCE_ID;
+use flock_sessiongraph::parse::format_tool_result_text;
 use flock_sessiongraph::{
     ParseLimits, ParsedEntry, ParsedSession, WorkRecordRequest, WorkRecordResult, WorkRecordStep,
     WorkStepKind,
@@ -51,9 +52,21 @@ struct ParsedMessageRow {
 
 #[derive(Debug, Clone)]
 enum ZCodeEntryKind {
-    User { text: String },
-    Assistant { text: String },
-    Tool { text: String },
+    User {
+        text: String,
+    },
+    Assistant {
+        text: String,
+    },
+    Tool {
+        text: String,
+    },
+    ToolResult {
+        tool_name: Option<String>,
+        status: Option<String>,
+        output: String,
+        is_error: Option<bool>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -444,7 +457,11 @@ pub fn read_zcode_session_data(
                             },
                         });
 
-                        let status = state.get("status").and_then(Value::as_str).unwrap_or("");
+                        let status_opt = state
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        let status = status_opt.as_deref().unwrap_or("");
                         let is_err = status == "error"
                             || state.get("error").is_some_and(|v| !v.is_null());
                         let output_val = state
@@ -460,11 +477,24 @@ pub fn read_zcode_session_data(
                                 kind: WorkStepKind::ToolResult,
                                 text: None,
                                 call_id,
-                                tool_name: Some(tool_name),
+                                tool_name: Some(tool_name.clone()),
                                 tool_input: None,
-                                tool_output: (!output_text.is_empty()).then_some(output_text),
+                                tool_output: (!output_text.is_empty()).then_some(output_text.clone()),
                                 is_error: is_err.then_some(true).or(Some(false)),
                             });
+                            if !output_text.is_empty() {
+                                out.entries.push(ZCodeLogEntry {
+                                    seq,
+                                    time: step_ts,
+                                    turn: turn.turn_index,
+                                    kind: ZCodeEntryKind::ToolResult {
+                                        tool_name: Some(tool_name),
+                                        status: status_opt,
+                                        output: output_text,
+                                        is_error: is_err.then_some(true),
+                                    },
+                                });
+                            }
                         }
                     }
                     _ => {}
@@ -522,22 +552,65 @@ pub fn to_parsed_session(
 ) -> ParsedSession {
     let mut entries = Vec::with_capacity(parsed.entries.len() + 1);
     for e in &parsed.entries {
-        let (kind, text, max_units) = match &e.kind {
-            ZCodeEntryKind::User { text } => ("user", text.as_str(), limits.max_entry_chars),
-            ZCodeEntryKind::Assistant { text } => {
-                ("assistant", text.as_str(), limits.max_entry_chars)
+        match &e.kind {
+            ZCodeEntryKind::User { text } => {
+                push_entry(
+                    &mut entries,
+                    "user",
+                    text,
+                    e.seq,
+                    e.time,
+                    Some(e.turn),
+                    limits.max_entry_chars,
+                );
             }
-            ZCodeEntryKind::Tool { text } => ("tool", text.as_str(), limits.tool_call_chars),
-        };
-        push_entry(
-            &mut entries,
-            kind,
-            text,
-            e.seq,
-            e.time,
-            Some(e.turn),
-            max_units,
-        );
+            ZCodeEntryKind::Assistant { text } => {
+                push_entry(
+                    &mut entries,
+                    "assistant",
+                    text,
+                    e.seq,
+                    e.time,
+                    Some(e.turn),
+                    limits.max_entry_chars,
+                );
+            }
+            ZCodeEntryKind::Tool { text } => {
+                push_entry(
+                    &mut entries,
+                    "tool",
+                    text,
+                    e.seq,
+                    e.time,
+                    Some(e.turn),
+                    limits.tool_call_chars,
+                );
+            }
+            ZCodeEntryKind::ToolResult {
+                tool_name,
+                status,
+                output,
+                is_error,
+            } => {
+                let text = format_tool_result_text(
+                    tool_name.as_deref(),
+                    status.as_deref(),
+                    *is_error,
+                    output,
+                );
+                if !text.is_empty() {
+                    push_entry(
+                        &mut entries,
+                        "tool_result",
+                        &text,
+                        e.seq,
+                        e.time,
+                        Some(e.turn),
+                        limits.tool_call_chars,
+                    );
+                }
+            }
+        }
     }
 
     if let Some(ref t) = parsed.title
@@ -566,6 +639,266 @@ pub fn to_parsed_session(
         turns: parsed.turn_count,
         entries,
     }
+}
+
+/// Reads one raw event from ZCode's `db.sqlite` strictly read-only at `seq`
+/// (matching the exact sequence numbering emitted by [`read_zcode_session_data`]).
+/// `seq == 0` returns the session row metadata.
+pub fn read_zcode_raw_event(
+    db_path: &Path,
+    session_id: &str,
+    target_seq: i64,
+) -> Result<Option<Value>, String> {
+    if target_seq < 0 {
+        return Ok(None);
+    }
+    let Some(conn) = open_sqlite_read_only(db_path) else {
+        return Ok(None);
+    };
+
+    let session_row = conn.query_row(
+        "SELECT id, directory, path, owner_project_path, title, time_created, time_updated, task_type
+         FROM session
+         WHERE id = ?1 AND time_deleted IS NULL",
+        [session_id],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                row.get::<_, Option<String>>(4)?,
+                normalize_epoch_ms(row.get::<_, i64>(5)?),
+                normalize_epoch_ms(row.get::<_, i64>(6)?),
+                row.get::<_, Option<String>>(7)?,
+            ))
+        },
+    );
+    let Ok((sid, directory, path, owner_path, title, tc, tu, task_type)) = session_row else {
+        return Ok(None);
+    };
+
+    if target_seq == 0 {
+        return Ok(Some(serde_json::json!({
+            "seq": 0,
+            "time": tu.max(tc),
+            "type": "session",
+            "data": {
+                "id": sid,
+                "directory": directory,
+                "path": path,
+                "owner_project_path": owner_path,
+                "title": title,
+                "time_created": tc,
+                "time_updated": tu,
+                "task_type": task_type,
+            },
+        })));
+    }
+
+    let mut messages: Vec<(String, String, i64, Value)> = Vec::new();
+    {
+        let mut msg_stmt = conn
+            .prepare(
+                "SELECT id, time_created, data
+                 FROM message
+                 WHERE session_id = ?1
+                 ORDER BY COALESCE(sequence, 0) ASC, time_created ASC, id ASC",
+            )
+            .map_err(|e| format!("failed to prepare ZCode message query: {e}"))?;
+        let msg_rows = msg_stmt
+            .query_map([session_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|e| format!("failed to query ZCode messages: {e}"))?;
+
+        for row in msg_rows.flatten() {
+            let (msg_id, row_ts, raw_json) = row;
+            let Ok(val) = serde_json::from_str::<Value>(&raw_json) else {
+                continue;
+            };
+            if is_hidden_runtime_message(&val) {
+                continue;
+            }
+            let role = val
+                .get("role")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            if role != "user" && role != "assistant" {
+                continue;
+            }
+            let msg_ts = val
+                .pointer("/time/created")
+                .and_then(Value::as_i64)
+                .map(normalize_epoch_ms)
+                .unwrap_or_else(|| normalize_epoch_ms(row_ts));
+            messages.push((msg_id, role, msg_ts, val));
+        }
+    }
+
+    let mut parts_by_msg: BTreeMap<String, Vec<(i64, Value)>> = BTreeMap::new();
+    {
+        let mut part_stmt = conn
+            .prepare(
+                "SELECT message_id, time_created, data
+                 FROM part
+                 WHERE session_id = ?1
+                 ORDER BY COALESCE(sequence, 0) ASC, time_created ASC, id ASC",
+            )
+            .map_err(|e| format!("failed to prepare ZCode part query: {e}"))?;
+        let part_rows = part_stmt
+            .query_map([session_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|e| format!("failed to query ZCode parts: {e}"))?;
+
+        for row in part_rows.flatten() {
+            let (msg_id, p_ts, raw_json) = row;
+            if let Ok(val) = serde_json::from_str::<Value>(&raw_json) {
+                parts_by_msg
+                    .entry(msg_id)
+                    .or_default()
+                    .push((normalize_epoch_ms(p_ts), val));
+            }
+        }
+    }
+
+    let mut seq = 0_i64;
+    for (msg_id, role, msg_ts, msg_val) in &messages {
+        let Some(parts) = parts_by_msg.get(msg_id) else {
+            continue;
+        };
+        if role == "user" {
+            let text_parts: Vec<&Value> = parts
+                .iter()
+                .filter_map(|(_pts, part)| {
+                    if part.get("type").and_then(Value::as_str) != Some("text") {
+                        return None;
+                    }
+                    if part.get("synthetic").and_then(Value::as_bool) == Some(true)
+                        || part.get("ignored").and_then(Value::as_bool) == Some(true)
+                    {
+                        return None;
+                    }
+                    part.get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| !t.trim().is_empty())
+                        .then_some(part)
+                })
+                .collect();
+            if !text_parts.is_empty() {
+                seq += 1;
+                if seq == target_seq {
+                    return Ok(Some(serde_json::json!({
+                        "seq": seq,
+                        "time": msg_ts,
+                        "type": "user_message",
+                        "data": {
+                            "message": msg_val,
+                            "parts": text_parts,
+                        },
+                    })));
+                }
+            }
+        } else if role == "assistant" {
+            let mut assistant_text_parts: Vec<&Value> = Vec::new();
+            for (pts, part) in parts {
+                let step_ts = (*pts).max(*msg_ts);
+                let p_type = part.get("type").and_then(Value::as_str).unwrap_or("");
+                match p_type {
+                    "reasoning" => {
+                        if part
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .is_some_and(|t| !t.trim().is_empty())
+                        {
+                            seq += 1;
+                            if seq == target_seq {
+                                return Ok(Some(serde_json::json!({
+                                    "seq": seq,
+                                    "time": step_ts,
+                                    "type": "reasoning",
+                                    "data": part,
+                                })));
+                            }
+                        }
+                    }
+                    "text" => {
+                        if part.get("synthetic").and_then(Value::as_bool) == Some(true)
+                            || part.get("ignored").and_then(Value::as_bool) == Some(true)
+                        {
+                            continue;
+                        }
+                        if part
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .is_some_and(|t| !t.trim().is_empty())
+                        {
+                            assistant_text_parts.push(part);
+                        }
+                    }
+                    "tool" => {
+                        seq += 1;
+                        if seq == target_seq {
+                            return Ok(Some(serde_json::json!({
+                                "seq": seq,
+                                "time": step_ts,
+                                "type": "tool_call",
+                                "data": part,
+                            })));
+                        }
+                        let state = part.get("state").unwrap_or(part);
+                        let status = state.get("status").and_then(Value::as_str).unwrap_or("");
+                        let is_err = status == "error"
+                            || state.get("error").is_some_and(|v| !v.is_null());
+                        let output_val = state
+                            .get("output")
+                            .or_else(|| state.get("result"))
+                            .or_else(|| state.get("error"));
+                        let output_text = summarize_json_opt(output_val);
+                        if !output_text.is_empty() || is_err {
+                            seq += 1;
+                            if seq == target_seq {
+                                return Ok(Some(serde_json::json!({
+                                    "seq": seq,
+                                    "time": step_ts,
+                                    "type": "tool_result",
+                                    "data": part,
+                                })));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !assistant_text_parts.is_empty() {
+                seq += 1;
+                if seq == target_seq {
+                    return Ok(Some(serde_json::json!({
+                        "seq": seq,
+                        "time": msg_ts,
+                        "type": "assistant_message",
+                        "data": {
+                            "message": msg_val,
+                            "parts": assistant_text_parts,
+                        },
+                    })));
+                }
+            }
+        }
+    }
+
+    Ok(None)
 }
 
 /// Strips optional `#<session_id>` suffix from synthetic ZCode DB source paths.
