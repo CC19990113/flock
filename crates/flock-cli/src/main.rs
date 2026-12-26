@@ -782,6 +782,15 @@ struct SessiongraphArgs {
     /// Force full re-index (when --op index)
     #[arg(long)]
     force: bool,
+    /// Filter recall results to chunks with error signals
+    #[arg(long)]
+    has_errors: bool,
+    /// Filter recall results to chunks touching this file path or basename
+    #[arg(long)]
+    file: Option<String>,
+    /// Exclusive upper sequence bound for upward session pagination (use prevSeq from previous response)
+    #[arg(long)]
+    before_seq: Option<i64>,
     /// Federation node scope ("all", "local", or hub prefix/ID)
     #[arg(long)]
     node: Option<String>,
@@ -5771,6 +5780,7 @@ fn build_sessiongraph_payload(args: &SessiongraphArgs) -> Value {
     } else {
         None
     };
+    let has_errors = if args.has_errors { Some(true) } else { None };
     json!({
         "operation": args.op,
         "mode": args.mode,
@@ -5788,6 +5798,9 @@ fn build_sessiongraph_payload(args: &SessiongraphArgs) -> Value {
         "fold_tools": fold_tools,
         "max_chars": args.max_chars,
         "force": args.force,
+        "has_errors": has_errors,
+        "file": args.file,
+        "before_seq": args.before_seq,
         "node": args.node,
     })
 }
@@ -5911,6 +5924,9 @@ fn format_sessiongraph_output(val: &Value) -> String {
             "entries: {} | usedChars/budgetChars: {used_chars}/{budget_chars} | nextSeq: {next_seq_str}",
             entries.len()
         );
+        if let Some(prev_seq) = val.get("prevSeq").and_then(Value::as_i64) {
+            meta_line.push_str(&format!(" | prevSeq: {prev_seq} (--before-seq {prev_seq})"));
+        }
         if val.get("truncated").and_then(Value::as_bool) == Some(true) {
             meta_line.push_str(" | truncated: true");
         }
@@ -7156,6 +7172,64 @@ mod tests {
             }
             _ => panic!("expected Commands::Sessiongraph"),
         }
+
+        // v6 recall/session flags: --has-errors, --file, --before-seq
+        let v6_recall_cli = Cli::try_parse_from([
+            "flock",
+            "sessiongraph",
+            "--op",
+            "recall",
+            "--has-errors",
+            "--file",
+            "crates/flock-hub/src/routes.rs",
+            "panic",
+        ])
+        .unwrap();
+        match v6_recall_cli.command {
+            Commands::Sessiongraph(args) => {
+                let payload = build_sessiongraph_payload(&args);
+                assert_eq!(payload["operation"], "recall");
+                assert_eq!(payload["has_errors"], true);
+                assert_eq!(payload["file"], "crates/flock-hub/src/routes.rs");
+                assert!(payload["before_seq"].is_null());
+            }
+            _ => panic!("expected Commands::Sessiongraph"),
+        }
+
+        let v6_session_cli = Cli::try_parse_from([
+            "flock",
+            "sessiongraph",
+            "--op",
+            "session",
+            "--session",
+            "sess-1",
+            "--before-seq",
+            "42",
+        ])
+        .unwrap();
+        match v6_session_cli.command {
+            Commands::Sessiongraph(args) => {
+                let payload = build_sessiongraph_payload(&args);
+                assert_eq!(payload["operation"], "session");
+                assert!(payload["has_errors"].is_null());
+                assert_eq!(payload["before_seq"], 42);
+            }
+            _ => panic!("expected Commands::Sessiongraph"),
+        }
+
+        // prevSeq display in session output
+        let prev_seq_val = json!({
+            "operation": "session",
+            "session": { "sessionId": "sess-prev", "source": "claude" },
+            "entries": [{ "seq": 50, "kind": "user", "text": "hello" }],
+            "budgetChars": 10000,
+            "usedChars": 5,
+            "prevSeq": 49,
+            "nextSeq": 51
+        });
+        let prev_seq_text = format_sessiongraph_output(&prev_seq_val);
+        assert!(prev_seq_text.contains("nextSeq: 51 (--start-seq 51)"));
+        assert!(prev_seq_text.contains("prevSeq: 49 (--before-seq 49)"));
 
         // Invalid numeric values rejected
         assert!(

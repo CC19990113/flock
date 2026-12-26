@@ -819,13 +819,40 @@ pub struct SessionGraphQueryPayload {
     #[serde(alias = "max_snippet_chars")]
     pub max_snippet_chars: Option<usize>,
     pub force: Option<bool>,
+    #[serde(alias = "has_errors")]
+    pub has_errors: Option<bool>,
+    pub file: Option<String>,
+    #[serde(alias = "before_seq")]
+    pub before_seq: Option<i64>,
     #[serde(default)]
     pub node: Option<String>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct SessionGraphStatusQuery {
+    #[serde(default)]
+    pub node: Option<String>,
+}
+
+#[inline]
+fn apply_v6_sessiongraph_fields(
+    _q: &mut SessionGraphQuery,
+    _has_errors: Option<bool>,
+    _file: Option<String>,
+    _before_seq: Option<i64>,
+) {
+    // TODO(v6-wire): uncomment after merging sg-core (adds has_errors, file, before_seq to SessionGraphQuery)
+    // _q.has_errors = _has_errors;
+    // _q.file = _file;
+    // _q.before_seq = _before_seq;
+}
+
 impl From<SessionGraphQueryPayload> for SessionGraphQuery {
     fn from(p: SessionGraphQueryPayload) -> Self {
-        Self {
+        let has_errors = p.has_errors;
+        let file = p.file;
+        let before_seq = p.before_seq;
+        let mut q = Self {
             operation: p.operation,
             mode: p.mode,
             query: p.query,
@@ -850,7 +877,9 @@ impl From<SessionGraphQueryPayload> for SessionGraphQuery {
             dedupe_by_session: p.dedupe_by_session,
             max_snippet_chars: p.max_snippet_chars,
             force: p.force,
-        }
+        };
+        apply_v6_sessiongraph_fields(&mut q, has_errors, file, before_seq);
+        q
     }
 }
 
@@ -877,7 +906,16 @@ pub async fn sessiongraph_query(
     Ok(Json(res))
 }
 
-pub async fn sessiongraph_status(State(state): State<Arc<HubState>>) -> ApiResult<Value> {
+pub async fn sessiongraph_status(
+    State(state): State<Arc<HubState>>,
+    Query(params): Query<SessionGraphStatusQuery>,
+) -> ApiResult<Value> {
+    let node = params
+        .node
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(Some("all"));
     let res = state
         .federation
         .query_federated_sessiongraph(
@@ -886,7 +924,7 @@ pub async fn sessiongraph_status(State(state): State<Arc<HubState>>) -> ApiResul
                 operation: Some("status".to_string()),
                 ..Default::default()
             },
-            Some("all"),
+            node,
         )
         .await
         .map_err(map_sg_error)?;
@@ -1833,5 +1871,35 @@ mod tests {
         assert_eq!(q_snake.window_turns, Some(3));
         assert_eq!(q_snake.fold_tools, Some(true));
         assert_eq!(q_snake.max_chars, Some(8000));
+
+        let v6_camel: SessionGraphQueryPayload = serde_json::from_value(json!({
+            "operation": "recall",
+            "query": "compile error",
+            "hasErrors": true,
+            "file": "src/main.rs",
+            "beforeSeq": 77
+        }))
+        .expect("deserialize camelCase v6 SessionGraphQueryPayload");
+        assert_eq!(v6_camel.has_errors, Some(true));
+        assert_eq!(v6_camel.file.as_deref(), Some("src/main.rs"));
+        assert_eq!(v6_camel.before_seq, Some(77));
+
+        let v6_snake: SessionGraphQueryPayload = serde_json::from_value(json!({
+            "operation": "session",
+            "session_id": "sess-1",
+            "has_errors": false,
+            "file": "routes.rs",
+            "before_seq": 19
+        }))
+        .expect("deserialize snake_case v6 SessionGraphQueryPayload");
+        assert_eq!(v6_snake.has_errors, Some(false));
+        assert_eq!(v6_snake.file.as_deref(), Some("routes.rs"));
+        assert_eq!(v6_snake.before_seq, Some(19));
+
+        let status_q: SessionGraphStatusQuery =
+            serde_json::from_value(json!({ "node": "hub-win" })).unwrap();
+        assert_eq!(status_q.node.as_deref(), Some("hub-win"));
+        let status_empty: SessionGraphStatusQuery = serde_json::from_value(json!({})).unwrap();
+        assert!(status_empty.node.is_none());
     }
 }

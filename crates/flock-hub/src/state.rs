@@ -1007,6 +1007,9 @@ impl HubState {
 
     /// Schedules a debounced single-flight incremental SessionGraph index run with an explicit delay.
     pub fn schedule_background_index_with_delay(self: &Arc<Self>, delay: std::time::Duration) {
+        if self.is_sleeping() || self.store.is_paused().unwrap_or(false) {
+            return;
+        }
         let cfg = self.load_sessiongraph_user_config();
         if !cfg.initialized || cfg.enabled_sources.is_empty() {
             return;
@@ -1024,10 +1027,49 @@ impl HubState {
                 tokio::time::sleep(delay).await;
             }
             state.sg_bg_scheduled.store(false, Ordering::SeqCst);
-            if state.sg_syncing.load(Ordering::SeqCst) {
+            if state.sg_syncing.load(Ordering::SeqCst)
+                || state.is_sleeping()
+                || state.store.is_paused().unwrap_or(false)
+            {
                 return;
             }
             state.spawn_background_index();
+        });
+    }
+
+    /// Spawns a lightweight background loop (every 180s) that keeps SessionGraph incrementally
+    /// fresh when initialized, awake, not paused, and idle.
+    pub fn spawn_sessiongraph_freshness_loop(self: &Arc<Self>) {
+        let state = Arc::clone(self);
+        tokio::spawn(async move {
+            const FRESHNESS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(180);
+            let mut ticker = tokio::time::interval(FRESHNESS_INTERVAL);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Skip immediate boot tick to avoid startup I/O spike.
+            ticker.tick().await;
+            loop {
+                if state.is_sleeping() {
+                    state.sleep_wake_notify.notified().await;
+                    continue;
+                }
+                tokio::select! {
+                    _ = ticker.tick() => {}
+                    _ = state.sleep_wake_notify.notified() => {
+                        continue;
+                    }
+                }
+                if state.is_sleeping()
+                    || state.store.is_paused().unwrap_or(false)
+                    || state.sg_syncing.load(Ordering::SeqCst)
+                {
+                    continue;
+                }
+                let cfg = state.load_sessiongraph_user_config();
+                if !cfg.initialized || cfg.enabled_sources.is_empty() {
+                    continue;
+                }
+                state.schedule_background_index_with_delay(std::time::Duration::ZERO);
+            }
         });
     }
 
