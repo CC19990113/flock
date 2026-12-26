@@ -278,26 +278,10 @@ pub struct SessionGraphParams {
     pub node: Option<String>,
 }
 
-#[inline]
-fn apply_v6_sessiongraph_fields(
-    _q: &mut SessionGraphQuery,
-    _has_errors: Option<bool>,
-    _file: Option<String>,
-    _before_seq: Option<i64>,
-) {
-    // TODO(v6-wire): uncomment after merging sg-core (adds has_errors, file, before_seq to SessionGraphQuery)
-    // _q.has_errors = _has_errors;
-    // _q.file = _file;
-    // _q.before_seq = _before_seq;
-}
-
 impl SessionGraphParams {
     /// Converts MCP parameters into a [`SessionGraphQuery`], forwarding all v5/v6 recall and windowing fields.
     pub fn into_query(self) -> SessionGraphQuery {
-        let has_errors = self.has_errors;
-        let file = self.file;
-        let before_seq = self.before_seq;
-        let mut q = SessionGraphQuery {
+        SessionGraphQuery {
             operation: self.operation,
             mode: self.mode,
             query: self.query,
@@ -306,6 +290,7 @@ impl SessionGraphParams {
             around_seq: self.around_seq,
             start_seq: self.start_seq,
             end_seq: self.end_seq,
+            before_seq: self.before_seq,
             window_turns: self.window_turns,
             fold_tools: self.fold_tools,
             max_chars: self.max_chars,
@@ -316,15 +301,15 @@ impl SessionGraphParams {
             depth: self.depth,
             workspace: self.workspace,
             source: self.source,
+            file: self.file,
+            has_errors: self.has_errors,
             since: self.after,
             until: self.before,
             kinds: self.kinds,
             dedupe_by_session: self.dedupe_by_session,
             max_snippet_chars: self.max_snippet_chars,
             force: self.force,
-        };
-        apply_v6_sessiongraph_fields(&mut q, has_errors, file, before_seq);
-        q
+        }
     }
 }
 

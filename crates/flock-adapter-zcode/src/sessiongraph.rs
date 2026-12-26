@@ -54,6 +54,14 @@ impl SessionSourceScanner for ZCodeSessionScanner {
         ZCODE_SESSIONGRAPH_DISPLAY_NAME
     }
 
+    fn read_raw_event(
+        &self,
+        source_path: &Path,
+        seq: i64,
+    ) -> flock_sessiongraph::Result<Option<serde_json::Value>> {
+        read_raw_event_from_source(source_path, seq)
+    }
+
     fn root_path(&self, _config: &SessionGraphConfig) -> Option<PathBuf> {
         Some(self.resolve_layout().cli_db_path())
     }

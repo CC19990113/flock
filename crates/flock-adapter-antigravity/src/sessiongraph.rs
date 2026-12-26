@@ -102,6 +102,14 @@ impl SessionSourceScanner for AntigravitySessionScanner {
         "Antigravity"
     }
 
+    fn read_raw_event(
+        &self,
+        source_path: &Path,
+        seq: i64,
+    ) -> flock_sessiongraph::Result<Option<serde_json::Value>> {
+        read_raw_event_from_source(source_path, seq)
+    }
+
     fn root_path(&self, config: &SessionGraphConfig) -> Option<PathBuf> {
         if let Some(ref layout) = self.layout {
             return Some(layout.gemini_home.join("antigravity").join("brain"));
@@ -755,8 +763,10 @@ mod tests {
             })
             .unwrap();
         let entries = folded["entries"].as_array().unwrap();
-        let tr_heavy = entries.iter().find(|e| e["seq"] == 3).unwrap();
-        assert_eq!(tr_heavy["kind"], "tool_result");
+        let tr_heavy = entries
+            .iter()
+            .find(|e| e["kind"] == "tool_result" && e["eventSeq"] == 3)
+            .unwrap();
         assert_eq!(tr_heavy["folded"], true);
         assert_eq!(tr_heavy["eventSeq"], 3);
         assert_eq!(tr_heavy["toolSummary"]["toolName"], "run_command");
@@ -767,8 +777,10 @@ mod tests {
             .unwrap()
             .contains("error[E0308]"));
 
-        let tr_short = entries.iter().find(|e| e["seq"] == 4).unwrap();
-        assert_eq!(tr_short["kind"], "tool_result");
+        let tr_short = entries
+            .iter()
+            .find(|e| e["kind"] == "tool_result" && e["eventSeq"] == 4)
+            .unwrap();
         assert!(tr_short.get("folded").is_none());
         assert_eq!(tr_short["text"], "[read_file] ok");
 
@@ -785,7 +797,7 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .find(|e| e["seq"] == 3)
+            .find(|e| e["kind"] == "tool_result" && e["eventSeq"] == 3)
             .unwrap();
         assert!(raw_tr.get("folded").is_none());
         assert!(raw_tr["text"]

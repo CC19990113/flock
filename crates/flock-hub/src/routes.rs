@@ -834,25 +834,9 @@ pub struct SessionGraphStatusQuery {
     pub node: Option<String>,
 }
 
-#[inline]
-fn apply_v6_sessiongraph_fields(
-    _q: &mut SessionGraphQuery,
-    _has_errors: Option<bool>,
-    _file: Option<String>,
-    _before_seq: Option<i64>,
-) {
-    // TODO(v6-wire): uncomment after merging sg-core (adds has_errors, file, before_seq to SessionGraphQuery)
-    // _q.has_errors = _has_errors;
-    // _q.file = _file;
-    // _q.before_seq = _before_seq;
-}
-
 impl From<SessionGraphQueryPayload> for SessionGraphQuery {
     fn from(p: SessionGraphQueryPayload) -> Self {
-        let has_errors = p.has_errors;
-        let file = p.file;
-        let before_seq = p.before_seq;
-        let mut q = Self {
+        Self {
             operation: p.operation,
             mode: p.mode,
             query: p.query,
@@ -861,6 +845,7 @@ impl From<SessionGraphQueryPayload> for SessionGraphQuery {
             around_seq: p.around_seq,
             start_seq: p.start_seq,
             end_seq: p.end_seq,
+            before_seq: p.before_seq,
             window_turns: p.window_turns,
             fold_tools: p.fold_tools,
             max_chars: p.max_chars,
@@ -871,15 +856,15 @@ impl From<SessionGraphQueryPayload> for SessionGraphQuery {
             depth: p.depth,
             workspace: p.workspace,
             source: p.source,
+            file: p.file,
+            has_errors: p.has_errors,
             since: p.since,
             until: p.until,
             kinds: p.kinds,
             dedupe_by_session: p.dedupe_by_session,
             max_snippet_chars: p.max_snippet_chars,
             force: p.force,
-        };
-        apply_v6_sessiongraph_fields(&mut q, has_errors, file, before_seq);
-        q
+        }
     }
 }
 

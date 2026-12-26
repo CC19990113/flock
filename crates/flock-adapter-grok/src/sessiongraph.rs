@@ -66,6 +66,14 @@ impl SessionSourceScanner for GrokSessionScanner {
         GROK_DISPLAY_NAME
     }
 
+    fn read_raw_event(
+        &self,
+        source_path: &Path,
+        seq: i64,
+    ) -> flock_sessiongraph::Result<Option<serde_json::Value>> {
+        read_raw_event_with_layout(&self.resolve_layout(), source_path, seq)
+    }
+
     fn root_path(&self, _config: &SessionGraphConfig) -> Option<PathBuf> {
         Some(self.resolve_layout().projects_dir())
     }
