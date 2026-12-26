@@ -170,6 +170,8 @@ flock self-update                            # 原地升级独立 CLI
 | **Windows x64**（NSIS 安装包） | `Flock_<version>_x64-setup.exe` | 推荐安装包；支持应用内 `/S` 静默升级，配置目录位于 `%USERPROFILE%\.config\flock` |
 | **Windows x64**（MSI / 独立 CLI） | `Flock_<version>_x64_en-US.msi` / `flock.exe` | 企业部署 MSI 包，或独立单文件 CLI + `flockd` 守护进程 |
 
+请使用[已签名的发布包](docs/release-signing.md)。如果未显示发布者或发布者不符，请停止安装并核对来源。Windows 新版本仍可能出现 SmartScreen 信誉提示。
+
 打开 **Flock Desktop** 后，进入「接入管理」即可一键探测并接入本机客户端；后续版本可在「设置 → 应用更新」中经 `SHA256SUMS.txt` 校验一键升级。
 
 ---

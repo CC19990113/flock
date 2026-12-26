@@ -1033,6 +1033,7 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tauri-plugin-notification",
+ "tempfile",
  "tokio",
  "tokio-tungstenite",
 ]

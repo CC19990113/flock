@@ -1,0 +1,74 @@
+name: Set up Microsoft Artifact Signing
+description: Authenticate with OIDC and prepare the pinned x64 SignTool plugin.
+inputs:
+  client-id:
+    description: Azure application client ID
+    required: true
+  tenant-id:
+    description: Azure tenant ID
+    required: true
+  subscription-id:
+    description: Azure subscription ID
+    required: true
+  endpoint:
+    description: Regional Artifact Signing endpoint
+    required: true
+  account:
+    description: Artifact Signing account
+    required: true
+  profile:
+    description: Public Trust certificate profile
+    required: true
+  subject:
+    description: Expected full Authenticode signer subject
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-dotnet@v4
+      with:
+        dotnet-version: '10.0.x'
+    - name: Prepare Artifact Signing client
+      shell: pwsh
+      env:
+        ENDPOINT: ${{ inputs.endpoint }}
+        ACCOUNT: ${{ inputs.account }}
+        PROFILE_NAME: ${{ inputs.profile }}
+        SUBJECT: ${{ inputs.subject }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        foreach ($value in @($env:ACCOUNT, $env:PROFILE_NAME, $env:SUBJECT)) {
+          if ([string]::IsNullOrWhiteSpace($value) -or $value -match '[\r\n]') {
+            throw 'Missing or invalid Artifact Signing setting'
+          }
+        }
+        if ($env:ENDPOINT -notmatch '^https://[a-z0-9-]+\.codesigning\.azure\.net/?\z') {
+          throw 'Invalid Artifact Signing endpoint'
+        }
+        $dir = Join-Path $env:RUNNER_TEMP 'flock-signing'
+        $package = Join-Path $env:RUNNER_TEMP 'flock-signing.zip'
+        $url = 'https://api.nuget.org/v3-flatcontainer/microsoft.artifactsigning.client/1.0.151/microsoft.artifactsigning.client.1.0.151.nupkg'
+        Invoke-WebRequest -Uri $url -OutFile $package
+        if ((Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash -ne '35375A4BC4E1102DA729FC3D8D9925F774C3BAAE6B8B7FF6398D948CA9AB0D8A') {
+          throw 'Unexpected Microsoft.ArtifactSigning.Client package digest'
+        }
+        Expand-Archive -LiteralPath $package -DestinationPath $dir
+        @{
+          Endpoint = $env:ENDPOINT
+          CodeSigningAccountName = $env:ACCOUNT
+          CertificateProfileName = $env:PROFILE_NAME
+          CorrelationId = $env:GITHUB_RUN_ID
+        } | ConvertTo-Json | Set-Content -LiteralPath "$dir/metadata.json" -Encoding utf8
+        # The 64-bit plugin must be paired with an x64 Windows SDK SignTool.
+        $sdk = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits/10/bin'
+        $tool = Get-ChildItem -Path "$sdk/10.*/x64/signtool.exe" -File |
+            Sort-Object { [version]$_.Directory.Parent.Name } -Descending |
+            Select-Object -First 1
+        if (-not $tool) { throw 'Windows SDK x64 signtool.exe was not found' }
+        "TAURI_WINDOWS_SIGNTOOL_PATH=$($tool.FullName)" >> $env:GITHUB_ENV
+        "WINDOWS_SIGNER_SUBJECT=$env:SUBJECT" >> $env:GITHUB_ENV
+    - uses: azure/login@v2
+      with:
+        client-id: ${{ inputs.client-id }}
+        tenant-id: ${{ inputs.tenant-id }}
+        subscription-id: ${{ inputs.subscription-id }}
