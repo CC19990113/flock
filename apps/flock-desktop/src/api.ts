@@ -348,6 +348,11 @@ export const api = {
       "hits"
     );
   },
+  sendMessage: (body: SendMessageRequest) =>
+    request<SendMessageResponse>("/api/v1/messages", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
   sendRoomMessage: (roomId: string, body: SendMessageRequest) =>
     request<SendMessageResponse>(
       `/api/v1/rooms/${encodeURIComponent(roomId)}/messages`,
@@ -382,8 +387,14 @@ export const api = {
       method: "POST",
       body: JSON.stringify(req),
     }),
-  sessionGraphStatus: () =>
-    request<SessionGraphStatusResponse>("/api/v1/sessiongraph/status"),
+  sessionGraphStatus: (node?: string) => {
+    const trimmed = node?.trim();
+    const qs =
+      trimmed && trimmed !== "local"
+        ? `?node=${encodeURIComponent(trimmed)}`
+        : "";
+    return request<SessionGraphStatusResponse>(`/api/v1/sessiongraph/status${qs}`);
+  },
   sessionGraphSetup: () =>
     request<SessionGraphSetupResponse>("/api/v1/sessiongraph/setup"),
   discoverSessionGraph: async (): Promise<SessionGraphSourceDiscovery[]> =>

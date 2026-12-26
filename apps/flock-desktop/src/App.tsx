@@ -2476,6 +2476,12 @@ export const App: React.FC = () => {
                 syncing={sgSyncing}
                 onOpenWizard={handleOpenWizard}
                 remoteHubs={federationStatus?.hubs}
+                rooms={rooms}
+                peers={peers}
+                onNavigateToRoom={(rid) => {
+                  setSelectedRoomId(rid);
+                  switchTab("rooms");
+                }}
               />
             )}
 

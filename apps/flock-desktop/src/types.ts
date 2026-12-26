@@ -214,6 +214,7 @@ export interface SendMessageRequest {
   from_peer?: string;
   from_session?: string;
   room_id?: string;
+  room_title?: string;
   targets: TargetRoute[];
   content: string;
   reply_to?: string;
@@ -632,6 +633,7 @@ export interface SessionGraphQueryRequest {
   around_seq?: number;
   start_seq?: number;
   end_seq?: number;
+  before_seq?: number;
   window_turns?: number;
   fold_tools?: boolean;
   max_chars?: number;
@@ -645,6 +647,8 @@ export interface SessionGraphQueryRequest {
   since?: number;
   until?: number;
   kinds?: string[];
+  has_errors?: boolean;
+  file?: string;
   dedupe_by_session?: boolean;
   max_snippet_chars?: number;
   force?: boolean;
@@ -677,6 +681,8 @@ export interface SessionGraphSearchResponse {
 export interface SessionGraphRecallMatchSignals {
   bm25Rank: number | null;
   vecScore: number | null;
+  exactAnd?: boolean;
+  termCoverage?: number;
 }
 
 export interface SessionGraphRecallCard {
@@ -744,6 +750,7 @@ export interface SessionGraphSessionWindow {
   aroundSeq: number | null;
   startSeq: number | null;
   endSeq: number | null;
+  boundedEndSeq?: number | null;
   windowTurns: number | null;
   foldTools: boolean;
 }
@@ -757,6 +764,7 @@ export interface SessionGraphSessionResponse {
   usedChars: number;
   truncated: boolean;
   nextSeq: number | null;
+  prevSeq?: number | null;
   window: SessionGraphSessionWindow;
   nodeId?: string;
   nodeName?: string;
