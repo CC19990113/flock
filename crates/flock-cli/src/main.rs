@@ -732,11 +732,14 @@ struct SearchArgs {
 
 #[derive(Args)]
 struct SessiongraphArgs {
-    /// Query string (required for "search")
+    /// Query string (required for "search" and "recall")
     query: Option<String>,
-    /// SessionGraph operation: search, session, event, trace, timeline, workspaces, status, touched, index
+    /// SessionGraph operation: recall, search, session, event, trace, timeline, workspaces, status, touched, index
     #[arg(long, default_value = "search")]
     op: String,
+    /// Search mode ("cards" delegates search to recall)
+    #[arg(long)]
+    mode: Option<String>,
     /// Session ID or prefix
     #[arg(long)]
     session: Option<String>,
@@ -749,9 +752,33 @@ struct SessiongraphArgs {
     /// Maximum results to return
     #[arg(long)]
     limit: Option<usize>,
+    /// Pagination offset
+    #[arg(long)]
+    offset: Option<usize>,
     /// Event sequence number (for event/trace)
     #[arg(long)]
     seq: Option<i64>,
+    /// Anchor sequence number for bounded window retrieval (session op)
+    #[arg(long)]
+    around_seq: Option<i64>,
+    /// Inclusive start sequence number (session op)
+    #[arg(long)]
+    start_seq: Option<i64>,
+    /// Inclusive end sequence number (session op)
+    #[arg(long)]
+    end_seq: Option<i64>,
+    /// Number of conversation turns around --around-seq (session op)
+    #[arg(long)]
+    window_turns: Option<usize>,
+    /// Fold heavy tool payloads in session entries (server default: true)
+    #[arg(long, conflicts_with = "no_fold_tools")]
+    fold_tools: bool,
+    /// Disable folding of heavy tool payloads in session entries (sends fold_tools: false)
+    #[arg(long, conflicts_with = "fold_tools")]
+    no_fold_tools: bool,
+    /// Maximum UTF-8 character budget for session entries
+    #[arg(long)]
+    max_chars: Option<usize>,
     /// Force full re-index (when --op index)
     #[arg(long)]
     force: bool,
@@ -2089,35 +2116,12 @@ async fn execute_command(
             Ok(())
         }
         Commands::Sessiongraph(args) => {
-            let payload = json!({
-                "operation": args.op,
-                "query": args.query,
-                "session_id": args.session,
-                "workspace": args.workspace,
-                "source": args.source,
-                "limit": args.limit,
-                "seq": args.seq,
-                "force": args.force,
-                "node": args.node,
-            });
+            let payload = build_sessiongraph_payload(&args);
             let v: Value =
                 post_json(client, &format!("{base_url}/api/v1/sessiongraph/query"), &payload)
                     .await?;
             print_output(&v, json_out, |val| {
-                if let Some(hits) = val.get("hits").and_then(|h| h.as_array()) {
-                    println!("hits: {} (total: {})", hits.len(), val["total"]);
-                    for h in hits {
-                        println!(
-                            "[{}] {} ({}) - {}",
-                            h["source"].as_str().unwrap_or(""),
-                            h["sessionId"].as_str().unwrap_or(""),
-                            h["title"].as_str().unwrap_or(""),
-                            h["snippet"].as_str().unwrap_or("")
-                        );
-                    }
-                } else {
-                    println!("{}", serde_json::to_string_pretty(val).unwrap_or_default());
-                }
+                println!("{}", format_sessiongraph_output(val));
             });
             Ok(())
         }
@@ -5759,6 +5763,224 @@ fn print_iroh_update_hint(status: &Value) {
     }
 }
 
+fn build_sessiongraph_payload(args: &SessiongraphArgs) -> Value {
+    let fold_tools = if args.no_fold_tools {
+        Some(false)
+    } else if args.fold_tools {
+        Some(true)
+    } else {
+        None
+    };
+    json!({
+        "operation": args.op,
+        "mode": args.mode,
+        "query": args.query,
+        "session_id": args.session,
+        "workspace": args.workspace,
+        "source": args.source,
+        "limit": args.limit,
+        "offset": args.offset,
+        "seq": args.seq,
+        "around_seq": args.around_seq,
+        "start_seq": args.start_seq,
+        "end_seq": args.end_seq,
+        "window_turns": args.window_turns,
+        "fold_tools": fold_tools,
+        "max_chars": args.max_chars,
+        "force": args.force,
+        "node": args.node,
+    })
+}
+
+fn format_folded_tool_summary(entry: &Value, text: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(summary) = entry.get("toolSummary").and_then(Value::as_object) {
+        if let Some(name) = summary.get("toolName").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            parts.push(name.to_string());
+        }
+        if let Some(path) = summary.get("path").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            parts.push(format!("path={path}"));
+        }
+        match (
+            summary.get("status").and_then(Value::as_str).filter(|s| !s.is_empty()),
+            summary.get("exitCode").and_then(Value::as_i64),
+        ) {
+            (Some(s), Some(c)) => parts.push(format!("status={s} (exit={c})")),
+            (Some(s), None) => parts.push(format!("status={s}")),
+            (None, Some(c)) => parts.push(format!("exit={c}")),
+            (None, None) => {}
+        }
+        if let Some(err) = summary.get("errorHint").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            parts.push(format!("err={err}"));
+        }
+    }
+    if let Some(orig) = entry.get("originalChars").and_then(Value::as_u64) {
+        parts.push(format!("{orig} chars"));
+    }
+
+    if text.is_empty() {
+        parts.join(" | ")
+    } else if text.starts_with("[folded") || parts.is_empty() {
+        text.to_string()
+    } else {
+        format!("{} ({})", text, parts.join(" | "))
+    }
+}
+
+fn format_sessiongraph_output(val: &Value) -> String {
+    if let Some(cards) = val.get("cards").and_then(Value::as_array) {
+        let total = val
+            .get("total")
+            .and_then(Value::as_u64)
+            .unwrap_or(cards.len() as u64);
+        let total_chars = val.get("totalChars").and_then(Value::as_u64).unwrap_or(0);
+        let est_tokens = val
+            .get("estimatedTokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let mut header = format!(
+            "cards: {} (total: {total}, totalChars: {total_chars}, estimatedTokens: {est_tokens})",
+            cards.len()
+        );
+        if val.get("truncated").and_then(Value::as_bool) == Some(true) {
+            header.push_str(" [truncated]");
+        }
+        if val.get("degraded").and_then(Value::as_bool) == Some(true) {
+            header.push_str(" [degraded]");
+        }
+
+        let mut lines = vec![header];
+        for c in cards {
+            let source = c.get("source").and_then(Value::as_str).unwrap_or("");
+            let session_id = c.get("sessionId").and_then(Value::as_str).unwrap_or("");
+            let chunk_idx = c.get("chunkIdx").and_then(Value::as_i64).unwrap_or(0);
+            let start_seq = c.get("startSeq").and_then(Value::as_i64).unwrap_or(0);
+            let end_seq = c.get("endSeq").and_then(Value::as_i64).unwrap_or(0);
+            let score_str = c
+                .get("score")
+                .and_then(Value::as_f64)
+                .map(|s| format!("{s:.4}"))
+                .unwrap_or_else(|| "?".to_string());
+            let digest = c.get("digest").and_then(Value::as_str).unwrap_or("");
+            let node_suffix = c
+                .get("peerPrefix")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(|p| format!(" @{p}"))
+                .unwrap_or_default();
+            lines.push(format!(
+                "[{source}]{node_suffix} {session_id} chunk#{chunk_idx} seq[{start_seq}..{end_seq}] score={score_str} {digest}"
+            ));
+            if let Some(files) = c.get("files").and_then(Value::as_array) {
+                let file_list: Vec<&str> = files.iter().filter_map(Value::as_str).collect();
+                if !file_list.is_empty() {
+                    lines.push(format!("  files: {}", file_list.join(", ")));
+                }
+            }
+        }
+        if let Some(remote_errors) = val.get("remoteErrors").and_then(Value::as_array)
+            && !remote_errors.is_empty()
+        {
+            lines.push(format!("remoteErrors: {}", remote_errors.len()));
+        }
+        lines.join("\n")
+    } else if let Some(entries) = val.get("entries").and_then(Value::as_array) {
+        let mut lines = Vec::new();
+        let session_id_for_hint = val
+            .get("session")
+            .and_then(|s| s.get("sessionId"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if let Some(sess) = val.get("session").and_then(Value::as_object) {
+            let source = sess.get("source").and_then(Value::as_str).unwrap_or("");
+            let title = sess.get("title").and_then(Value::as_str).unwrap_or("");
+            if title.is_empty() {
+                lines.push(format!("session: [{source}] {session_id_for_hint}"));
+            } else {
+                lines.push(format!("session: [{source}] {session_id_for_hint} ({title})"));
+            }
+        }
+
+        let used_chars = val.get("usedChars").and_then(Value::as_u64).unwrap_or(0);
+        let budget_chars = val.get("budgetChars").and_then(Value::as_u64).unwrap_or(0);
+        let next_seq_str = match val.get("nextSeq").and_then(Value::as_i64) {
+            Some(n) => format!("{n} (--start-seq {n})"),
+            None => "none".to_string(),
+        };
+        let mut meta_line = format!(
+            "entries: {} | usedChars/budgetChars: {used_chars}/{budget_chars} | nextSeq: {next_seq_str}",
+            entries.len()
+        );
+        if val.get("truncated").and_then(Value::as_bool) == Some(true) {
+            meta_line.push_str(" | truncated: true");
+        }
+        if let Some(win) = val.get("window").and_then(Value::as_object)
+            && let (Some(s), Some(e)) = (
+                win.get("startSeq").and_then(Value::as_i64),
+                win.get("endSeq").and_then(Value::as_i64),
+            )
+        {
+            let fold = win
+                .get("foldTools")
+                .and_then(Value::as_bool)
+                .map(|b| format!(" foldTools={b}"))
+                .unwrap_or_default();
+            meta_line.push_str(&format!(" | window: seq[{s}..{e}]{fold}"));
+        }
+        lines.push(meta_line);
+
+        for e in entries {
+            let seq = e.get("seq").and_then(Value::as_i64).unwrap_or(0);
+            let kind = e.get("kind").and_then(Value::as_str).unwrap_or("");
+            let turn_part = e
+                .get("turn")
+                .and_then(Value::as_i64)
+                .map(|t| format!(" turn={t}"))
+                .unwrap_or_default();
+            let text = e.get("text").and_then(Value::as_str).unwrap_or("");
+            let folded = e.get("folded").and_then(Value::as_bool) == Some(true);
+            if folded {
+                let event_seq = e.get("eventSeq").and_then(Value::as_i64).unwrap_or(seq);
+                let summary_display = format_folded_tool_summary(e, text);
+                lines.push(format!(
+                    "#{seq} [{kind}]{turn_part} [folded | eventSeq={event_seq}] {summary_display}"
+                ));
+                if session_id_for_hint.is_empty() {
+                    lines.push(format!(
+                        "  expand: flock sessiongraph --op event --seq {event_seq}"
+                    ));
+                } else {
+                    lines.push(format!(
+                        "  expand: flock sessiongraph --op event --session {session_id_for_hint} --seq {event_seq}"
+                    ));
+                }
+            } else {
+                let clipped_tag = if e.get("clipped").and_then(Value::as_bool) == Some(true) {
+                    " [clipped]"
+                } else {
+                    ""
+                };
+                lines.push(format!("#{seq} [{kind}]{turn_part}{clipped_tag}: {text}"));
+            }
+        }
+        lines.join("\n")
+    } else if let Some(hits) = val.get("hits").and_then(Value::as_array) {
+        let mut lines = vec![format!("hits: {} (total: {})", hits.len(), val["total"])];
+        for h in hits {
+            lines.push(format!(
+                "[{}] {} ({}) - {}",
+                h["source"].as_str().unwrap_or(""),
+                h["sessionId"].as_str().unwrap_or(""),
+                h["title"].as_str().unwrap_or(""),
+                h["snippet"].as_str().unwrap_or("")
+            ));
+        }
+        lines.join("\n")
+    } else {
+        serde_json::to_string_pretty(val).unwrap_or_default()
+    }
+}
+
 fn print_output<F: FnOnce(&Value)>(val: &Value, as_json: bool, text_printer: F) {
     if as_json {
         println!("{}", serde_json::to_string_pretty(val).unwrap_or_default());
@@ -6639,6 +6861,325 @@ mod tests {
             }
             _ => panic!("expected Commands::Sessiongraph"),
         }
+    }
+
+    #[test]
+    fn cli_sessiongraph_recall_and_session_flags_payload_and_rendering() {
+        let recall_cli = Cli::try_parse_from([
+            "flock",
+            "sessiongraph",
+            "--op",
+            "recall",
+            "--mode",
+            "cards",
+            "--limit",
+            "5",
+            "--offset",
+            "10",
+            "--source",
+            "antigravity",
+            "--workspace",
+            "/tmp/ws",
+            "--node",
+            "local",
+            "hybrid search",
+        ])
+        .unwrap();
+        match recall_cli.command {
+            Commands::Sessiongraph(args) => {
+                let payload = build_sessiongraph_payload(&args);
+                assert_eq!(payload["operation"], "recall");
+                assert_eq!(payload["mode"], "cards");
+                assert_eq!(payload["query"], "hybrid search");
+                assert_eq!(payload["limit"], 5);
+                assert_eq!(payload["offset"], 10);
+                assert_eq!(payload["source"], "antigravity");
+                assert_eq!(payload["workspace"], "/tmp/ws");
+                assert_eq!(payload["node"], "local");
+                assert!(payload["fold_tools"].is_null());
+            }
+            _ => panic!("expected Commands::Sessiongraph"),
+        }
+
+        let session_cli = Cli::try_parse_from([
+            "flock",
+            "sessiongraph",
+            "--op",
+            "session",
+            "--session",
+            "sess-abc",
+            "--around-seq",
+            "42",
+            "--start-seq",
+            "30",
+            "--end-seq",
+            "60",
+            "--window-turns",
+            "4",
+            "--no-fold-tools",
+            "--max-chars",
+            "8000",
+        ])
+        .unwrap();
+        match session_cli.command {
+            Commands::Sessiongraph(args) => {
+                let payload = build_sessiongraph_payload(&args);
+                assert_eq!(payload["operation"], "session");
+                assert_eq!(payload["session_id"], "sess-abc");
+                assert_eq!(payload["around_seq"], 42);
+                assert_eq!(payload["start_seq"], 30);
+                assert_eq!(payload["end_seq"], 60);
+                assert_eq!(payload["window_turns"], 4);
+                assert_eq!(payload["fold_tools"], false);
+                assert_eq!(payload["max_chars"], 8000);
+            }
+            _ => panic!("expected Commands::Sessiongraph"),
+        }
+
+        let fold_cli = Cli::try_parse_from([
+            "flock",
+            "sessiongraph",
+            "--op",
+            "session",
+            "--session",
+            "sess-abc",
+            "--fold-tools",
+        ])
+        .unwrap();
+        match fold_cli.command {
+            Commands::Sessiongraph(args) => {
+                let payload = build_sessiongraph_payload(&args);
+                assert_eq!(payload["fold_tools"], true);
+            }
+            _ => panic!("expected Commands::Sessiongraph"),
+        }
+
+        assert!(
+            Cli::try_parse_from([
+                "flock",
+                "sessiongraph",
+                "--op",
+                "session",
+                "--session",
+                "sess-abc",
+                "--fold-tools",
+                "--no-fold-tools",
+            ])
+            .is_err()
+        );
+
+        let cards_val = json!({
+            "operation": "recall",
+            "cards": [
+                {
+                    "source": "claude",
+                    "sessionId": "sess-123",
+                    "chunkIdx": 2,
+                    "startSeq": 10,
+                    "endSeq": 18,
+                    "score": 0.9125,
+                    "digest": "Fixed RRF ranking and vector hydration.",
+                    "files": ["crates/flock-sessiongraph/src/query.rs", "src/main.rs"]
+                }
+            ],
+            "total": 4,
+            "truncated": true,
+            "totalChars": 380,
+            "estimatedTokens": 110
+        });
+        let cards_text = format_sessiongraph_output(&cards_val);
+        assert!(cards_text.contains("cards: 1"));
+        assert!(cards_text.contains("total: 4"));
+        assert!(cards_text.contains("totalChars: 380"));
+        assert!(cards_text.contains("estimatedTokens: 110"));
+        assert!(cards_text.contains("[claude] sess-123 chunk#2 seq[10..18] score=0.9125"));
+        assert!(cards_text.contains("Fixed RRF ranking and vector hydration."));
+        assert!(cards_text.contains("files: crates/flock-sessiongraph/src/query.rs, src/main.rs"));
+
+        let session_val = json!({
+            "operation": "session",
+            "session": {
+                "sessionId": "sess-xyz",
+                "source": "antigravity",
+                "title": "Test session"
+            },
+            "entries": [
+                {
+                    "seq": 1,
+                    "kind": "user",
+                    "turn": 1,
+                    "text": "Run tests",
+                    "clipped": false
+                },
+                {
+                    "seq": 2,
+                    "kind": "tool_result",
+                    "turn": 1,
+                    "text": "[folded tool_result: bash | path=Cargo.toml | status=error (exit=1) | 900 chars (20 lines) | use operation=\"event\", seq=2 to expand]",
+                    "clipped": false,
+                    "folded": true,
+                    "eventSeq": 2,
+                    "originalChars": 900,
+                    "toolSummary": {
+                        "toolName": "bash",
+                        "path": "Cargo.toml",
+                        "status": "error",
+                        "exitCode": 1,
+                        "errorHint": "compile failed"
+                    }
+                }
+            ],
+            "budgetChars": 10000,
+            "usedChars": 180,
+            "truncated": true,
+            "nextSeq": 3,
+            "window": {
+                "startSeq": 1,
+                "endSeq": 2,
+                "foldTools": true
+            }
+        });
+        let session_text = format_sessiongraph_output(&session_val);
+        assert!(session_text.contains("usedChars/budgetChars: 180/10000"));
+        assert!(session_text.contains("nextSeq: 3"));
+        assert!(session_text.contains("[folded | eventSeq=2]"));
+        assert!(session_text.contains("folded tool_result: bash"));
+        assert!(session_text.contains("flock sessiongraph --op event --session sess-xyz --seq 2"));
+    }
+
+    #[test]
+    fn cli_sessiongraph_args_defaults_conflicts_and_event_flags() {
+        // Default values when only positional query is supplied
+        let default_cli = Cli::try_parse_from(["flock", "sessiongraph", "needle"]).unwrap();
+        match default_cli.command {
+            Commands::Sessiongraph(args) => {
+                assert_eq!(args.op, "search");
+                assert_eq!(args.query.as_deref(), Some("needle"));
+                assert!(args.mode.is_none());
+                assert!(args.around_seq.is_none());
+                assert!(args.start_seq.is_none());
+                assert!(args.end_seq.is_none());
+                assert!(args.window_turns.is_none());
+                assert!(!args.fold_tools);
+                assert!(!args.no_fold_tools);
+                assert!(args.max_chars.is_none());
+                assert!(args.offset.is_none());
+
+                let payload = build_sessiongraph_payload(&args);
+                assert_eq!(payload["operation"], "search");
+                assert_eq!(payload["query"], "needle");
+                assert!(payload["fold_tools"].is_null());
+                assert!(payload["around_seq"].is_null());
+                assert!(payload["max_chars"].is_null());
+            }
+            _ => panic!("expected Commands::Sessiongraph"),
+        }
+
+        // Recall shorthand without --mode
+        let recall_cli = Cli::try_parse_from([
+            "flock",
+            "sessiongraph",
+            "--op",
+            "recall",
+            "--limit",
+            "3",
+            "--offset",
+            "6",
+            "rrf query",
+        ])
+        .unwrap();
+        match recall_cli.command {
+            Commands::Sessiongraph(args) => {
+                assert_eq!(args.op, "recall");
+                assert_eq!(args.limit, Some(3));
+                assert_eq!(args.offset, Some(6));
+                assert_eq!(args.query.as_deref(), Some("rrf query"));
+                let payload = build_sessiongraph_payload(&args);
+                assert_eq!(payload["operation"], "recall");
+                assert_eq!(payload["limit"], 3);
+                assert_eq!(payload["offset"], 6);
+                assert!(payload["mode"].is_null());
+            }
+            _ => panic!("expected Commands::Sessiongraph"),
+        }
+
+        // Session with around-seq, window-turns, max-chars=0 (uncapped), no-fold-tools
+        let uncapped_cli = Cli::try_parse_from([
+            "flock",
+            "sessiongraph",
+            "--op",
+            "session",
+            "--session",
+            "sess-1",
+            "--around-seq",
+            "15",
+            "--window-turns",
+            "2",
+            "--max-chars",
+            "0",
+            "--no-fold-tools",
+        ])
+        .unwrap();
+        match uncapped_cli.command {
+            Commands::Sessiongraph(args) => {
+                assert_eq!(args.around_seq, Some(15));
+                assert_eq!(args.window_turns, Some(2));
+                assert_eq!(args.max_chars, Some(0));
+                assert!(args.no_fold_tools);
+                let payload = build_sessiongraph_payload(&args);
+                assert_eq!(payload["around_seq"], 15);
+                assert_eq!(payload["window_turns"], 2);
+                assert_eq!(payload["max_chars"], 0);
+                assert_eq!(payload["fold_tools"], false);
+            }
+            _ => panic!("expected Commands::Sessiongraph"),
+        }
+
+        // Event expansion flags
+        let event_cli = Cli::try_parse_from([
+            "flock",
+            "sessiongraph",
+            "--op",
+            "event",
+            "--session",
+            "sess-1",
+            "--seq",
+            "7",
+        ])
+        .unwrap();
+        match event_cli.command {
+            Commands::Sessiongraph(args) => {
+                let payload = build_sessiongraph_payload(&args);
+                assert_eq!(payload["operation"], "event");
+                assert_eq!(payload["session_id"], "sess-1");
+                assert_eq!(payload["seq"], 7);
+            }
+            _ => panic!("expected Commands::Sessiongraph"),
+        }
+
+        // Invalid numeric values rejected
+        assert!(
+            Cli::try_parse_from([
+                "flock",
+                "sessiongraph",
+                "--op",
+                "session",
+                "--around-seq",
+                "not-a-number",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "flock",
+                "sessiongraph",
+                "--op",
+                "session",
+                "--max-chars",
+                "-10",
+            ])
+            .is_err()
+        );
     }
 
     #[test]
