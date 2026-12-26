@@ -1713,6 +1713,658 @@ async fn test_sessiongraph_rest_and_mcp_tool() {
 }
 
 #[tokio::test]
+async fn test_sessiongraph_v5_three_tier_http_and_mcp_e2e() {
+    use flock_sessiongraph::{SessionGraphConfig, SessionGraphEngine};
+
+    let dir = tempfile::tempdir().unwrap();
+    let antigravity_root = dir.path().join("antigravity_brain");
+    let logs_dir = antigravity_root
+        .join("sg-v5-e2e")
+        .join(".system_generated")
+        .join("logs");
+    std::fs::create_dir_all(&logs_dir).unwrap();
+
+    let padding_init = "init-log-line\n".repeat(25);
+    let heavy_tool_err_output = format!(
+        "running 12 tests in crates/flock-sessiongraph/src/query.rs\n\
+         test query::hybrid_rrf_anchor ... FAILED\n\
+         error: assertion failed at FULL_UNFOLDED_MARKER_98765\n\
+         {}\n\
+         process exited with code 1",
+        "stack-trace-frame\n".repeat(20)
+    );
+
+    let lines = vec![
+        json!({
+            "step_index": 0,
+            "type": "USER_INPUT",
+            "created_at": "2026-12-10T10:00:00Z",
+            "cwd": "/tmp/ws-v5",
+            "title": "Hybrid Recall V5 E2E",
+            "content": "Turn one initial setup question"
+        })
+        .to_string(),
+        json!({
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-10T10:00:05Z",
+            "content": "Turn one initial setup answer"
+        })
+        .to_string(),
+        json!({
+            "step_index": 2,
+            "type": "USER_INPUT",
+            "created_at": "2026-12-10T10:01:00Z",
+            "content": "Inspect crates/flock-hub/src/routes.rs before refactor"
+        })
+        .to_string(),
+        json!({
+            "step_index": 3,
+            "type": "TOOL_RESULT",
+            "created_at": "2026-12-10T10:01:05Z",
+            "tool_name": "read_file",
+            "status": "DONE",
+            "output": format!("crates/flock-hub/src/routes.rs\n{padding_init}")
+        })
+        .to_string(),
+        json!({
+            "step_index": 4,
+            "type": "USER_INPUT",
+            "created_at": "2026-12-10T10:02:00Z",
+            "content": "Investigate hybrid rrf recall anchor in crates/flock-sessiongraph/src/query.rs"
+        })
+        .to_string(),
+        json!({
+            "step_index": 5,
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-10T10:02:05Z",
+            "content": "Found hybrid rrf recall anchor ranking issue in crates/flock-sessiongraph/src/query.rs and running tests."
+        })
+        .to_string(),
+        json!({
+            "step_index": 6,
+            "type": "TOOL_RESULT",
+            "created_at": "2026-12-10T10:02:10Z",
+            "tool_name": "cargo_test",
+            "is_error": true,
+            "output": heavy_tool_err_output
+        })
+        .to_string(),
+        json!({
+            "step_index": 7,
+            "type": "USER_INPUT",
+            "created_at": "2026-12-10T10:03:00Z",
+            "content": "Turn four follow up after fixing RRF anchor"
+        })
+        .to_string(),
+        json!({
+            "step_index": 8,
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-10T10:03:05Z",
+            "content": "Turn four follow up completed cleanly"
+        })
+        .to_string(),
+        json!({
+            "step_index": 9,
+            "type": "USER_INPUT",
+            "created_at": "2026-12-10T10:04:00Z",
+            "content": "Final verification turn five boundary sentinel"
+        })
+        .to_string(),
+        json!({
+            "step_index": 10,
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-10T10:04:05Z",
+            "content": "Turn five final summary done"
+        })
+        .to_string(),
+    ];
+    std::fs::write(logs_dir.join("transcript.jsonl"), lines.join("\n")).unwrap();
+
+    let mut cfg = SessionGraphConfig::isolated(dir.path().join("sessiongraph.db"));
+    cfg.antigravity_root = Some(antigravity_root);
+    let engine = Arc::new(SessionGraphEngine::new(cfg));
+
+    let store = FlockStore::open(dir.path()).unwrap();
+    let state = HubState::with_sessiongraph(store, engine);
+    let addr = start_hub_with_state(state).await;
+    let http = reqwest::Client::new();
+
+    // 1. index
+    let idx_res: Value = http
+        .post(format!("http://{addr}/api/v1/sessiongraph/query"))
+        .json(&json!({ "operation": "index", "force": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(idx_res["operation"], "index");
+    assert_eq!(idx_res["sessions"], 1);
+
+    // 2. recall (L2 thin cards + budget metrics + anchors)
+    let recall_res: Value = http
+        .post(format!("http://{addr}/api/v1/sessiongraph/query"))
+        .json(&json!({
+            "operation": "recall",
+            "query": "hybrid rrf recall anchor",
+            "limit": 5
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(recall_res["operation"], "recall");
+    assert!(recall_res["total"].as_u64().unwrap() >= 1);
+    assert!(recall_res["totalChars"].as_u64().unwrap() > 0);
+    assert!(recall_res["estimatedTokens"].as_u64().unwrap() > 0);
+
+    let cards = recall_res["cards"].as_array().expect("cards array");
+    assert!(!cards.is_empty(), "expected at least one recall card");
+    let card = &cards[0];
+    assert_eq!(card["sessionId"], "sg-v5-e2e");
+    assert_eq!(card["source"], "antigravity");
+    assert!(card["chunkIdx"].is_u64());
+    let start_seq = card["startSeq"].as_i64().unwrap();
+    let end_seq = card["endSeq"].as_i64().unwrap();
+    assert!(start_seq <= end_seq, "expected valid card seq anchor");
+    assert!(!card["digest"].as_str().unwrap().is_empty());
+    assert!(card["files"].is_array());
+    assert!(card["score"].as_f64().unwrap() > 0.0);
+    assert!(card["matchSignals"].is_object());
+
+    // search with mode="cards" delegates to recall
+    let mode_cards_res: Value = http
+        .post(format!("http://{addr}/api/v1/sessiongraph/query"))
+        .json(&json!({
+            "operation": "search",
+            "mode": "cards",
+            "query": "hybrid rrf recall anchor",
+            "limit": 5
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mode_cards_res["operation"], "recall");
+    assert!(!mode_cards_res["cards"].as_array().unwrap().is_empty());
+
+    // 3a. session with around_seq + window_turns=1 + fold_tools=true
+    let anchor_seq = 5_i64.clamp(start_seq, end_seq);
+    let session_folded: Value = http
+        .post(format!("http://{addr}/api/v1/sessiongraph/query"))
+        .json(&json!({
+            "operation": "session",
+            "session_id": "sg-v5-e2e",
+            "around_seq": anchor_seq,
+            "window_turns": 1,
+            "fold_tools": true,
+            "max_chars": 10000
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(session_folded["operation"], "session");
+    assert_eq!(session_folded["window"]["aroundSeq"], anchor_seq);
+    assert_eq!(session_folded["window"]["windowTurns"], 1);
+    assert_eq!(session_folded["window"]["foldTools"], true);
+    assert_eq!(session_folded["budgetChars"], 10000);
+
+    let entries = session_folded["entries"].as_array().expect("entries array");
+    assert!(!entries.is_empty());
+    // Turn 5 sentinel should be outside window_turns=1 around turn 3
+    let joined_texts: String = entries
+        .iter()
+        .filter_map(|e| e["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !joined_texts.contains("Final verification turn five boundary sentinel"),
+        "window_turns=1 around turn 3 must exclude turn 5"
+    );
+
+    let folded_entry = entries
+        .iter()
+        .find(|e| {
+            e["folded"].as_bool() == Some(true)
+                && e["toolSummary"]["toolName"].as_str() == Some("cargo_test")
+        })
+        .expect("expected folded cargo_test tool_result entry");
+    let folded_event_seq = folded_entry["eventSeq"].as_i64().unwrap();
+    assert!(folded_entry["originalChars"].as_u64().unwrap() > 240);
+    assert_eq!(folded_entry["toolSummary"]["status"], "error");
+    assert_eq!(folded_entry["toolSummary"]["exitCode"], 1);
+    let folded_text = folded_entry["text"].as_str().unwrap();
+    assert!(folded_text.starts_with("[folded "));
+    assert!(folded_text.contains("operation=\"event\""));
+    assert!(!folded_text.contains("FULL_UNFOLDED_MARKER_98765"));
+
+    // 3b. session with tight max_chars triggers truncation & nextSeq pagination
+    let session_capped: Value = http
+        .post(format!("http://{addr}/api/v1/sessiongraph/query"))
+        .json(&json!({
+            "operation": "session",
+            "session_id": "sg-v5-e2e",
+            "fold_tools": false,
+            "max_chars": 350
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(session_capped["budgetChars"], 350);
+    assert!(session_capped["usedChars"].as_u64().unwrap() <= 350);
+    assert_eq!(session_capped["truncated"], true);
+    let next_seq = session_capped["nextSeq"]
+        .as_i64()
+        .expect("expected nextSeq when capped by max_chars");
+
+    let session_page2: Value = http
+        .post(format!("http://{addr}/api/v1/sessiongraph/query"))
+        .json(&json!({
+            "operation": "session",
+            "session_id": "sg-v5-e2e",
+            "start_seq": next_seq,
+            "fold_tools": false,
+            "max_chars": 5000
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let page2_entries = session_page2["entries"].as_array().unwrap();
+    assert!(!page2_entries.is_empty());
+    assert!(page2_entries[0]["seq"].as_i64().unwrap() >= next_seq);
+
+    // 4. event (expand full raw payload)
+    let event_res: Value = http
+        .post(format!("http://{addr}/api/v1/sessiongraph/query"))
+        .json(&json!({
+            "operation": "event",
+            "session_id": "sg-v5-e2e",
+            "seq": folded_event_seq,
+            "window_before": 1,
+            "window_after": 1
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(event_res["operation"], "event");
+    assert_eq!(event_res["event"]["seq"], folded_event_seq);
+    assert!(
+        serde_json::to_string(&event_res["event"])
+            .unwrap()
+            .contains("FULL_UNFOLDED_MARKER_98765"),
+        "event op must return full unfolded raw tool output"
+    );
+
+    // 5. MCP flock_sessiongraph end-to-end (SessionGraphParams: recall -> session -> event)
+    let mcp_url = format!("http://{addr}/mcp?peer=antigravity");
+    let init_resp = http
+        .post(&mcp_url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "sg-v5-test", "version": "0.1.0" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    let mcp_sid = init_resp
+        .headers()
+        .get("mcp-session-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    http.post(&mcp_url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Mcp-Session-Id", &mcp_sid)
+        .json(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
+        .send()
+        .await
+        .unwrap();
+
+    let mcp_recall_resp = http
+        .post(&mcp_url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Mcp-Session-Id", &mcp_sid)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "flock_sessiongraph",
+                "arguments": {
+                    "operation": "recall",
+                    "query": "hybrid rrf recall anchor",
+                    "limit": 3,
+                    "offset": 0,
+                    "node": "local"
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    let mcp_recall_body = parse_mcp_json_or_sse(mcp_recall_resp).await;
+    let mcp_recall_json: Value = serde_json::from_str(
+        mcp_recall_body["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(mcp_recall_json["operation"], "recall");
+    assert!(!mcp_recall_json["cards"].as_array().unwrap().is_empty());
+    assert!(mcp_recall_json["totalChars"].as_u64().unwrap() > 0);
+    assert!(mcp_recall_json["estimatedTokens"].as_u64().unwrap() > 0);
+
+    let mcp_session_resp = http
+        .post(&mcp_url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Mcp-Session-Id", &mcp_sid)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "flock_sessiongraph",
+                "arguments": {
+                    "operation": "session",
+                    "session_id": "sg-v5-e2e",
+                    "around_seq": anchor_seq,
+                    "window_turns": 1,
+                    "fold_tools": true,
+                    "max_chars": 5000,
+                    "node": "local"
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    let mcp_session_body = parse_mcp_json_or_sse(mcp_session_resp).await;
+    let mcp_session_json: Value = serde_json::from_str(
+        mcp_session_body["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(mcp_session_json["operation"], "session");
+    assert_eq!(mcp_session_json["budgetChars"], 5000);
+    assert_eq!(mcp_session_json["window"]["foldTools"], true);
+    assert!(
+        mcp_session_json["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["folded"].as_bool() == Some(true))
+    );
+
+    let mcp_event_resp = http
+        .post(&mcp_url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Mcp-Session-Id", &mcp_sid)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "flock_sessiongraph",
+                "arguments": {
+                    "operation": "event",
+                    "session_id": "sg-v5-e2e",
+                    "seq": folded_event_seq,
+                    "node": "local"
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    let mcp_event_body = parse_mcp_json_or_sse(mcp_event_resp).await;
+    let mcp_event_json: Value = serde_json::from_str(
+        mcp_event_body["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(mcp_event_json["operation"], "event");
+    assert!(
+        serde_json::to_string(&mcp_event_json["event"])
+            .unwrap()
+            .contains("FULL_UNFOLDED_MARKER_98765")
+    );
+}
+
+#[tokio::test]
+async fn test_sessiongraph_federation_cards_tagging_and_fanout() {
+    use flock_core::{FederationListenMode, UpdateFederationConfigRequest};
+    use flock_sessiongraph::{SessionGraphConfig, SessionGraphEngine};
+
+    async fn spawn_fed_sg_node(
+        name: &str,
+        session_id: &str,
+        content: &str,
+    ) -> (String, Arc<HubState>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let agy_root = dir.path().join("antigravity_brain");
+        let logs = agy_root
+            .join(session_id)
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(
+            logs.join("transcript.jsonl"),
+            [
+                json!({
+                    "step_index": 0,
+                    "type": "USER_INPUT",
+                    "created_at": "2026-12-10T11:00:00Z",
+                    "content": content
+                })
+                .to_string(),
+                json!({
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-10T11:00:05Z",
+                    "content": format!("Completed federated card task: {content}")
+                })
+                .to_string(),
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+
+        let mut cfg = SessionGraphConfig::isolated(dir.path().join("sessiongraph.db"));
+        cfg.antigravity_root = Some(agy_root);
+        let sg = Arc::new(SessionGraphEngine::new(cfg));
+        let store = FlockStore::open(dir.path()).unwrap();
+        let state = HubState::with_sessiongraph(store, sg);
+        state
+            .federation
+            .update_config(UpdateFederationConfigRequest {
+                display_name: Some(name.to_string()),
+                enabled: Some(true),
+                listen_mode: Some(FederationListenMode::LoopbackOnly),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let state_bg = Arc::clone(&state);
+        tokio::spawn(async move {
+            let _ = flock_hub::serve(listener, state_bg).await;
+        });
+
+        let http = reqwest::Client::new();
+        let base_url = format!("http://127.0.0.1:{port}");
+        let idx = http
+            .post(format!("{base_url}/api/v1/sessiongraph/query"))
+            .json(&json!({ "operation": "index", "force": true }))
+            .send()
+            .await
+            .unwrap();
+        assert!(idx.status().is_success());
+        (base_url, state, dir)
+    }
+
+    let (mac_url, mac_state, _mac_dir) = spawn_fed_sg_node(
+        "Mac Local",
+        "mac-fed-card-1",
+        "federated hybrid card query on mac node",
+    )
+    .await;
+    let (win_url, win_state, _win_dir) = spawn_fed_sg_node(
+        "Windows Node",
+        "win-fed-card-1",
+        "federated hybrid card query on windows node",
+    )
+    .await;
+
+    let http = reqwest::Client::new();
+    let mac_node_id = mac_state.federation.config_snapshot().await.node_id;
+    let tok_res: Value = http
+        .post(format!("{win_url}/api/v1/federation/tokens"))
+        .json(&json!({
+            "label": "mac-sg-cards",
+            "remote_node_id": mac_node_id,
+            "preset": "full"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let win_token = tok_res["token"].as_str().unwrap().to_string();
+
+    let added_hub: Value = http
+        .post(format!("{mac_url}/api/v1/federation/hubs"))
+        .json(&json!({
+            "display_name": "Windows Node",
+            "url": win_url,
+            "auth_token": win_token,
+            "peer_prefix": "win",
+            "auto_sync_peers": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let win_hub_id = added_hub["id"].as_str().unwrap().to_string();
+
+    // Wait until WS connection to Windows Node is active so node="all" fans out cleanly
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(Some(hub)) = mac_state.store.get_remote_hub(&win_hub_id)
+            && mac_state.federation.get_active_conn_for_hub(&hub).await.is_some()
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for federation link to become active"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    // 1. Specific remote target tags top-level and every item in `cards`
+    let win_only: Value = http
+        .post(format!("{mac_url}/api/v1/sessiongraph/query"))
+        .json(&json!({
+            "operation": "recall",
+            "query": "federated hybrid card",
+            "node": "win",
+            "limit": 5
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(win_only["operation"], "recall");
+    assert_eq!(win_only["nodeId"], win_hub_id);
+    assert_eq!(win_only["nodeName"], "Windows Node");
+    assert_eq!(win_only["peerPrefix"], "win");
+    let win_cards = win_only["cards"].as_array().unwrap();
+    assert_eq!(win_cards.len(), 1);
+    assert_eq!(win_cards[0]["sessionId"], "win-fed-card-1");
+    assert_eq!(win_cards[0]["nodeId"], win_hub_id);
+    assert_eq!(win_cards[0]["nodeName"], "Windows Node");
+    assert_eq!(win_cards[0]["peerPrefix"], "win");
+
+    // 2. Fan-out across node="all" merges and tags local + remote cards
+    let all_recall: Value = http
+        .post(format!("{mac_url}/api/v1/sessiongraph/query"))
+        .json(&json!({
+            "operation": "recall",
+            "query": "federated hybrid card",
+            "node": "all",
+            "limit": 10
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(all_recall["operation"], "recall");
+    assert_eq!(all_recall["nodeId"], "local");
+    assert_eq!(all_recall["peerPrefix"], "local");
+    assert_eq!(all_recall["total"], 2);
+    assert!(all_recall["totalChars"].as_u64().unwrap() > 0);
+    assert!(all_recall["estimatedTokens"].as_u64().unwrap() > 0);
+
+    let all_cards = all_recall["cards"].as_array().unwrap();
+    assert_eq!(all_cards.len(), 2);
+    assert!(all_cards.iter().any(|c| {
+        c["sessionId"] == "mac-fed-card-1"
+            && c["nodeId"] == "local"
+            && c["nodeName"] == "Mac Local"
+            && c["peerPrefix"] == "local"
+    }));
+    assert!(all_cards.iter().any(|c| {
+        c["sessionId"] == "win-fed-card-1"
+            && c["nodeId"] == win_hub_id
+            && c["nodeName"] == "Windows Node"
+            && c["peerPrefix"] == "win"
+    }));
+    drop(win_state);
+}
+
+#[tokio::test]
 async fn test_sessiongraph_first_run_gate_discover_and_streaming_sync() {
     use flock_core::{SessionGraphSetupResponse, SessionGraphSourceDiscovery, WsUiEvent};
     use flock_sessiongraph::{SessionGraphConfig, SessionGraphEngine};

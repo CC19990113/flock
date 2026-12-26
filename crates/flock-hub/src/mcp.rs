@@ -192,15 +192,36 @@ pub struct ListSessionsParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct SessionGraphParams {
-    /// Operation: "search" (default), "session", "event", "trace", "timeline", "workspaces", "status", "touched", or "index".
+    /// Operation: "recall" (recommended L2 thin-card BM25+vector hybrid recall), "search" (default; delegates to "recall" when mode="cards"), "session", "event", "trace", "timeline", "workspaces", "status", "touched", or "index".
     #[serde(default)]
     pub operation: Option<String>,
-    /// Search query string (Chinese bigrams + BM25).
+    /// Query mode (for "search": set "cards" to delegate to L2 thin-card "recall").
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// Search or recall query string (BM25 + offline local vector RRF hybrid search).
     #[serde(default)]
     pub query: Option<String>,
     /// Session ID or prefix.
-    #[serde(default)]
+    #[serde(default, alias = "sessionId")]
     pub session_id: Option<String>,
+    /// Center sequence number for L3 "session" windowing (returns ±`window_turns` turns around this seq).
+    #[serde(default, alias = "aroundSeq")]
+    pub around_seq: Option<i64>,
+    /// Inclusive lower sequence bound for L3 "session" range reading.
+    #[serde(default, alias = "startSeq")]
+    pub start_seq: Option<i64>,
+    /// Inclusive upper sequence bound for L3 "session" range reading.
+    #[serde(default, alias = "endSeq")]
+    pub end_seq: Option<i64>,
+    /// Number of turns before/after `around_seq` for L3 "session" windowing (default 4, max 20).
+    #[serde(default, alias = "windowTurns")]
+    pub window_turns: Option<usize>,
+    /// Fold heavy tool call/result payloads into compact `[tool_folded]` placeholders in "session" output (default true; expand individual entries via operation="event" + seq).
+    #[serde(default, alias = "foldTools")]
+    pub fold_tools: Option<bool>,
+    /// Hard UTF-8 char budget for "session" output (default 10000; 0 disables budget cap).
+    #[serde(default, alias = "maxChars")]
+    pub max_chars: Option<usize>,
     /// Workspace path filter.
     #[serde(default)]
     pub workspace: Option<String>,
@@ -216,36 +237,68 @@ pub struct SessionGraphParams {
     /// Entry kind filter (e.g. ["user", "assistant", "tool", "title"]).
     #[serde(default)]
     pub kinds: Option<Vec<String>>,
-    /// Maximum results to return.
+    /// Maximum results to return (default 5 for "recall", 20 for "search", 50 for unwindowed "session").
     #[serde(default)]
     pub limit: Option<usize>,
     /// Pagination offset.
     #[serde(default)]
     pub offset: Option<usize>,
     /// Deduplicate search hits by session.
-    #[serde(default)]
+    #[serde(default, alias = "dedupeBySession")]
     pub dedupe_by_session: Option<bool>,
     /// Event sequence number (for "event" and "trace").
     #[serde(default)]
     pub seq: Option<i64>,
     /// Context entries before seq (for "event").
-    #[serde(default)]
+    #[serde(default, alias = "windowBefore")]
     pub window_before: Option<usize>,
     /// Context entries after seq (for "event").
-    #[serde(default)]
+    #[serde(default, alias = "windowAfter")]
     pub window_after: Option<usize>,
-    /// Lineage depth (for "timeline").
+    /// Lineage depth (for "trace").
     #[serde(default)]
     pub depth: Option<usize>,
     /// Max snippet length in UTF-16 code units.
-    #[serde(default)]
+    #[serde(default, alias = "maxSnippetChars")]
     pub max_snippet_chars: Option<usize>,
     /// Force full index rebuild (for "index").
     #[serde(default)]
     pub force: Option<bool>,
-    /// Optional federation node scope: "all" (default for search/timeline/workspaces/status), "local", or a remote hub ID / peer_prefix / node_id.
+    /// Optional federation node scope: "all" (default for search/recall/timeline/workspaces/status), "local", or a remote hub ID / peer_prefix / node_id.
     #[serde(default)]
     pub node: Option<String>,
+}
+
+impl SessionGraphParams {
+    /// Converts MCP parameters into a [`SessionGraphQuery`], forwarding all v5 recall and windowing fields.
+    pub fn into_query(self) -> SessionGraphQuery {
+        SessionGraphQuery {
+            operation: self.operation,
+            mode: self.mode,
+            query: self.query,
+            session_id: self.session_id,
+            seq: self.seq,
+            around_seq: self.around_seq,
+            start_seq: self.start_seq,
+            end_seq: self.end_seq,
+            window_turns: self.window_turns,
+            fold_tools: self.fold_tools,
+            max_chars: self.max_chars,
+            limit: self.limit,
+            offset: self.offset,
+            window_before: self.window_before,
+            window_after: self.window_after,
+            depth: self.depth,
+            workspace: self.workspace,
+            source: self.source,
+            since: self.after,
+            until: self.before,
+            kinds: self.kinds,
+            dedupe_by_session: self.dedupe_by_session,
+            max_snippet_chars: self.max_snippet_chars,
+            force: self.force,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -764,31 +817,13 @@ impl FlockMcpServer {
         }))
     }
 
-    #[tool(description = "Query or index the cross-harness SessionGraph across local and connected remote Flock machines (dsh, antigravity, chatgpt, claude, grok, codebuddy, zcode, qoder, kimi, flock_rooms). Supports operations: search (default), session, event, trace, timeline, workspaces (supports `source` & `workspace` filters and includes registered IDE/harness workspaces even before any session exists), status, touched, index, and optional `node` ('all', 'local', or remote hub prefix/ID).")]
+    #[tool(description = "Query or index the cross-harness SessionGraph across local and connected remote Flock machines (dsh, antigravity, chatgpt, claude, grok, codebuddy, zcode, qoder, kimi, flock_rooms). Supports operations: recall (recommended L2 thin-card BM25+vector hybrid search), search (default; delegates to recall when mode='cards'), session, event, trace, timeline, workspaces (supports `source` & `workspace` filters and includes registered IDE/harness workspaces even before any session exists), status, touched, index, and optional `node` ('all', 'local', or remote hub prefix/ID). Recommended 3-tier retrieval workflow: (1) call operation='recall' first to get compact thin cards with `session_id` and (`startSeq`, `endSeq`); (2) call operation='session' with `around_seq` (or `start_seq`/`end_seq`), default `fold_tools=true`, and `max_chars` to read bounded local context; (3) only call operation='event' with `seq=eventSeq` when full unclipped tool logs are needed.")]
     pub async fn flock_sessiongraph(
         &self,
         Parameters(params): Parameters<SessionGraphParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let node = params.node;
-        let req = SessionGraphQuery {
-            operation: params.operation,
-            query: params.query,
-            session_id: params.session_id,
-            seq: params.seq,
-            limit: params.limit,
-            offset: params.offset,
-            window_before: params.window_before,
-            window_after: params.window_after,
-            depth: params.depth,
-            workspace: params.workspace,
-            source: params.source,
-            since: params.after,
-            until: params.before,
-            kinds: params.kinds,
-            dedupe_by_session: params.dedupe_by_session,
-            max_snippet_chars: params.max_snippet_chars,
-            force: params.force,
-        };
+        let node = params.node.clone();
+        let req = params.into_query();
         let res = self
             .state
             .federation
@@ -1622,7 +1657,7 @@ fn compact_goal_detail_json(detail: &flock_core::GoalDetail) -> Value {
 
 #[tool_handler(
     name = "flock",
-    instructions = "Flock multi-harness communication hub & unified MCP gateway. Use flock_roster (check inbound_mode: push_gui | push_cli | pull_inbox), flock_list_sessions, flock_send, flock_wait_inbox (supports goal_id, room_id + after_message_id, or Antigravity session_id; includes status_snapshot on timeout), flock_room_history, flock_report_status, flock_sessiongraph, flock_goal (create/get/report/control Goal DAGs), and flock_workspace (cross-machine workspace projection preview/seed/status/diff/apply/rollback/storage/cleanup) for multi-agent collaboration, and flock_mcp_list / flock_mcp_schema / flock_mcp_call to discover and call managed MCP tools."
+    instructions = "Flock multi-harness communication hub & unified MCP gateway. Use flock_roster (check inbound_mode: push_gui | push_cli | pull_inbox), flock_list_sessions, flock_send, flock_wait_inbox (supports goal_id, room_id + after_message_id, or Antigravity session_id; includes status_snapshot on timeout), flock_room_history, flock_report_status, flock_sessiongraph (for history lookup follow the 3-tier workflow: operation='recall' for L2 thin cards with session_id + startSeq/endSeq -> operation='session' with around_seq, default fold_tools=true & max_chars -> operation='event' with seq=eventSeq only when full tool logs are needed), flock_goal (create/get/report/control Goal DAGs), and flock_workspace (cross-machine workspace projection preview/seed/status/diff/apply/rollback/storage/cleanup) for multi-agent collaboration, and flock_mcp_list / flock_mcp_schema / flock_mcp_call to discover and call managed MCP tools."
 )]
 impl rmcp::ServerHandler for FlockMcpServer {
     async fn call_tool(
@@ -1749,18 +1784,160 @@ async fn resolve_latest_antigravity_session(
     if let Some(entry) = adapter.registry().any_ls_entry().await {
         return Some(entry.conversation_id);
     }
-    if let Ok(mut stored) = state.store.list_sessions(Some("antigravity")) {
-        if !stored.is_empty() {
-            stored.sort_by(|a, b| {
-                b.updated_at
-                    .cmp(&a.updated_at)
-                    .then_with(|| a.session_id.cmp(&b.session_id))
-            });
-            if let Some(active) = stored.iter().find(|s| s.run_state != RunState::Offline) {
-                return Some(active.session_id.clone());
-            }
-            return Some(stored.remove(0).session_id);
+    if let Ok(mut stored) = state.store.list_sessions(Some("antigravity"))
+        && !stored.is_empty()
+    {
+        stored.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
+        if let Some(active) = stored.iter().find(|s| s.run_state != RunState::Offline) {
+            return Some(active.session_id.clone());
         }
+        return Some(stored.remove(0).session_id);
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rmcp::ServerHandler;
+
+    #[test]
+    fn sessiongraph_params_forwards_all_v5_fields_to_query() {
+        let params: SessionGraphParams = serde_json::from_value(json!({
+            "operation": "session",
+            "mode": "cards",
+            "query": "hybrid recall",
+            "session_id": "sess-123",
+            "around_seq": 42,
+            "start_seq": 10,
+            "end_seq": 80,
+            "window_turns": 6,
+            "fold_tools": false,
+            "max_chars": 4096,
+            "limit": 5,
+            "offset": 2,
+            "seq": 43,
+            "window_before": 1,
+            "window_after": 3,
+            "depth": 4,
+            "workspace": "/ws/demo",
+            "source": "antigravity",
+            "after": 1000,
+            "before": 2000,
+            "kinds": ["user", "assistant"],
+            "dedupe_by_session": true,
+            "max_snippet_chars": 180,
+            "force": true,
+            "node": "local"
+        }))
+        .expect("deserialize SessionGraphParams");
+
+        assert_eq!(params.node.as_deref(), Some("local"));
+        let q = params.into_query();
+        assert_eq!(q.operation.as_deref(), Some("session"));
+        assert_eq!(q.mode.as_deref(), Some("cards"));
+        assert_eq!(q.query.as_deref(), Some("hybrid recall"));
+        assert_eq!(q.session_id.as_deref(), Some("sess-123"));
+        assert_eq!(q.around_seq, Some(42));
+        assert_eq!(q.start_seq, Some(10));
+        assert_eq!(q.end_seq, Some(80));
+        assert_eq!(q.window_turns, Some(6));
+        assert_eq!(q.fold_tools, Some(false));
+        assert_eq!(q.max_chars, Some(4096));
+        assert_eq!(q.limit, Some(5));
+        assert_eq!(q.offset, Some(2));
+        assert_eq!(q.seq, Some(43));
+        assert_eq!(q.window_before, Some(1));
+        assert_eq!(q.window_after, Some(3));
+        assert_eq!(q.depth, Some(4));
+        assert_eq!(q.workspace.as_deref(), Some("/ws/demo"));
+        assert_eq!(q.source.as_deref(), Some("antigravity"));
+        assert_eq!(q.since, Some(1000));
+        assert_eq!(q.until, Some(2000));
+        assert_eq!(
+            q.kinds,
+            Some(vec!["user".to_string(), "assistant".to_string()])
+        );
+        assert_eq!(q.dedupe_by_session, Some(true));
+        assert_eq!(q.max_snippet_chars, Some(180));
+        assert_eq!(q.force, Some(true));
+    }
+
+    #[test]
+    fn mcp_tool_schema_and_instructions_expose_recall_and_three_tier_workflow() {
+        let tool = FlockMcpServer::tool_router()
+            .get("flock_sessiongraph")
+            .expect("flock_sessiongraph tool registered")
+            .clone();
+
+        let desc = tool.description.as_deref().unwrap_or("");
+        for needle in [
+            "recall",
+            "session_id",
+            "startSeq",
+            "endSeq",
+            "around_seq",
+            "fold_tools=true",
+            "max_chars",
+            "event",
+            "seq=eventSeq",
+        ] {
+            assert!(
+                desc.contains(needle),
+                "tool description should mention '{needle}': {desc}"
+            );
+        }
+
+        let props = tool
+            .input_schema
+            .get("properties")
+            .and_then(|v| v.as_object())
+            .expect("input_schema properties");
+        for field in [
+            "mode",
+            "around_seq",
+            "start_seq",
+            "end_seq",
+            "window_turns",
+            "fold_tools",
+            "max_chars",
+        ] {
+            assert!(
+                props.contains_key(field),
+                "JSON schema missing '{field}' property"
+            );
+            let field_desc = props[field]
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            assert!(
+                !field_desc.is_empty(),
+                "JSON schema property '{field}' should have a doc description"
+            );
+        }
+
+        let store = flock_store::FlockStore::open_in_memory().expect("open in-memory flock store");
+        let state = HubState::new(store);
+        let server = FlockMcpServer::new(state);
+        let info = server.get_info();
+        let instructions = info.instructions.as_deref().unwrap_or("");
+        for needle in [
+            "recall",
+            "startSeq",
+            "endSeq",
+            "around_seq",
+            "fold_tools=true",
+            "max_chars",
+            "seq=eventSeq",
+        ] {
+            assert!(
+                instructions.contains(needle),
+                "server instructions should mention '{needle}': {instructions}"
+            );
+        }
+    }
 }

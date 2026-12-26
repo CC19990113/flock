@@ -445,7 +445,7 @@ fn flock_err_to_sessiongraph_err(err: FlockError) -> SessionGraphError {
 fn sessiongraph_rpc_timeout(op: &str) -> Duration {
     match op {
         "status" => Duration::from_secs(8),
-        "search" | "timeline" | "workspaces" | "session" => Duration::from_secs(15),
+        "search" | "recall" | "timeline" | "workspaces" | "session" => Duration::from_secs(15),
         "event" | "trace" | "touched" => Duration::from_secs(20),
         "index" => Duration::from_secs(90),
         _ => Duration::from_secs(15),
@@ -4092,13 +4092,23 @@ impl FederationManager {
         query: SessionGraphQuery,
         node_filter: Option<&str>,
     ) -> std::result::Result<Value, SessionGraphError> {
-        let op = query
+        let raw_op = query
             .operation
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("search")
             .to_ascii_lowercase();
+        let is_cards_mode = query
+            .mode
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|m| m.eq_ignore_ascii_case("cards"));
+        let op = if raw_op == "search" && is_cards_mode {
+            "recall".to_string()
+        } else {
+            raw_op
+        };
         let node_raw = node_filter
             .map(str::trim)
             .filter(|s| !s.is_empty());
@@ -4205,9 +4215,16 @@ impl FederationManager {
             }
         }
 
-        // Fan-out operations: search, timeline, workspaces, touched (without session_id), status, index(node=all)
-        let is_paginated_op = matches!(op.as_str(), "search" | "timeline" | "workspaces" | "touched");
-        let default_limit = if op == "touched" { 50 } else { 25 };
+        // Fan-out operations: search, recall, timeline, workspaces, touched (without session_id), status, index(node=all)
+        let is_paginated_op = matches!(
+            op.as_str(),
+            "search" | "recall" | "timeline" | "workspaces" | "touched"
+        );
+        let default_limit = match op.as_str() {
+            "recall" => 5,
+            "touched" => 50,
+            _ => 25,
+        };
         let limit = query.limit.unwrap_or(default_limit).min(200);
         let offset = query.offset.unwrap_or(0);
         let node_query = if is_paginated_op {
@@ -4310,6 +4327,10 @@ impl FederationManager {
                         obj.insert("remoteErrors".to_string(), Value::Array(remote_errors));
                     }
                 }
+            }
+            "recall" => {
+                let remote_vals: Vec<Value> = remote_ok.into_iter().map(|(_, val)| val).collect();
+                merge_recall_fanout(&mut base, remote_vals, remote_errors, offset, limit);
             }
             "timeline" => {
                 let mut all_sessions = base
@@ -4539,21 +4560,228 @@ fn tag_sessiongraph_value(val: &mut Value, node_id: &str, node_name: &str, peer_
     obj.insert("nodeId".to_string(), json!(node_id));
     obj.insert("nodeName".to_string(), json!(node_name));
     obj.insert("peerPrefix".to_string(), json!(peer_prefix));
-    for array_key in ["hits", "sessions", "workspaces", "entries", "files"] {
+    for array_key in ["hits", "cards", "sessions", "workspaces", "entries", "files"] {
         if let Some(arr) = obj.get_mut(array_key).and_then(Value::as_array_mut) {
             for item in arr {
                 if let Some(item_obj) = item.as_object_mut() {
-                    item_obj
-                        .entry("nodeId".to_string())
-                        .or_insert_with(|| json!(node_id));
-                    item_obj
-                        .entry("nodeName".to_string())
-                        .or_insert_with(|| json!(node_name));
-                    item_obj
-                        .entry("peerPrefix".to_string())
-                        .or_insert_with(|| json!(peer_prefix));
+                    item_obj.insert("nodeId".to_string(), json!(node_id));
+                    item_obj.insert("nodeName".to_string(), json!(node_name));
+                    item_obj.insert("peerPrefix".to_string(), json!(peer_prefix));
                 }
             }
+        }
+    }
+}
+
+fn is_wide_token_char(ch: char) -> bool {
+    let cp = ch as u32;
+    matches!(
+        cp,
+        0x3000..=0x303F
+            | 0x3040..=0x30FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0xFF00..=0xFFEF
+            | 0x20000..=0x2EBFF
+    )
+}
+
+fn estimate_recall_tokens(text: &str) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    let mut wide = 0usize;
+    let mut other = 0usize;
+    for ch in text.chars() {
+        if is_wide_token_char(ch) {
+            wide += 1;
+        } else {
+            other += 1;
+        }
+    }
+    let est = (wide as f64) * 0.70 + (other as f64) * 0.285;
+    (est.ceil() as usize).max(1)
+}
+
+fn estimate_recall_metrics(cards: &[Value]) -> (usize, usize) {
+    if cards.is_empty() {
+        return (0, 0);
+    }
+    let serialized = serde_json::to_string(cards).unwrap_or_else(|_| "[]".to_string());
+    let chars = serialized.chars().count();
+    let tokens = estimate_recall_tokens(&serialized);
+    (chars, tokens)
+}
+
+fn truncate_json_str_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    if max_chars <= 1 {
+        return "…".to_string();
+    }
+    let mut end = s.len();
+    if let Some((idx, _)) = s.char_indices().nth(max_chars - 1) {
+        end = idx;
+    }
+    format!("{}…", &s[..end])
+}
+
+fn enforce_federated_recall_budget(cards: &mut [Value], target_chars: usize) {
+    let measure = |items: &[Value]| -> usize {
+        serde_json::to_string(items)
+            .map(|s| s.chars().count())
+            .unwrap_or(0)
+    };
+    if measure(cards) <= target_chars {
+        return;
+    }
+    for cap in [120usize, 80, 48, 24] {
+        for card in cards.iter_mut() {
+            if let Some(obj) = card.as_object_mut()
+                && let Some(d) = obj.get("digest").and_then(Value::as_str).map(str::to_string)
+                && d.chars().count() > cap
+            {
+                obj.insert("digest".to_string(), json!(truncate_json_str_chars(&d, cap)));
+            }
+        }
+        if measure(cards) <= target_chars {
+            return;
+        }
+    }
+    for card in cards.iter_mut() {
+        if let Some(obj) = card.as_object_mut() {
+            if let Some(files) = obj.get_mut("files").and_then(Value::as_array_mut) {
+                files.truncate(1);
+            }
+            if let Some(t) = obj.get("title").and_then(Value::as_str).map(str::to_string)
+                && t.chars().count() > 24
+            {
+                obj.insert("title".to_string(), json!(truncate_json_str_chars(&t, 24)));
+            }
+        }
+    }
+    if measure(cards) <= target_chars {
+        return;
+    }
+    for idx in 0..cards.len() {
+        if let Some(obj) = cards[idx].as_object_mut() {
+            obj.insert("files".to_string(), json!([]));
+            obj.remove("title");
+        }
+        if measure(cards) <= target_chars {
+            return;
+        }
+    }
+}
+
+/// Merge local and remote `recall` responses, sorting cards by score desc + time desc,
+/// applying global `offset`/`limit`, recomputing `total`/`truncated`/`totalChars`/`estimatedTokens`,
+/// and preserving `remoteErrors`.
+fn merge_recall_fanout(
+    base: &mut Value,
+    remote_vals: Vec<Value>,
+    remote_errors: Vec<Value>,
+    offset: usize,
+    limit: usize,
+) {
+    let mut all_cards = base
+        .get("cards")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut total = base
+        .get("total")
+        .and_then(Value::as_u64)
+        .unwrap_or(all_cards.len() as u64);
+    let mut truncated = base
+        .get("truncated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut degraded = base
+        .get("degraded")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    for val in remote_vals {
+        if let Some(arr) = val.get("cards").and_then(Value::as_array) {
+            all_cards.extend(arr.iter().cloned());
+        }
+        total += val.get("total").and_then(Value::as_u64).unwrap_or(0);
+        truncated |= val
+            .get("truncated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        degraded |= val
+            .get("degraded")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    }
+
+    all_cards.sort_by(|a, b| {
+        let sb = b
+            .get("score")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+            .unwrap_or(f64::NEG_INFINITY);
+        let sa = a
+            .get("score")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+            .unwrap_or(f64::NEG_INFINITY);
+        sb.total_cmp(&sa).then_with(|| {
+            let tb = b.get("time").and_then(Value::as_i64).unwrap_or(0);
+            let ta = a.get("time").and_then(Value::as_i64).unwrap_or(0);
+            tb.cmp(&ta)
+        })
+    });
+
+    // Deduplicate identical (nodeId, sessionId, chunkIdx) cards (or shared flock_rooms across nodes).
+    let mut seen_keys = std::collections::HashSet::new();
+    let mut deduped_cards = Vec::with_capacity(all_cards.len());
+    for card in all_cards {
+        let node_id = card.get("nodeId").and_then(Value::as_str).unwrap_or("");
+        let source = card.get("source").and_then(Value::as_str).unwrap_or("");
+        let session_id = card.get("sessionId").and_then(Value::as_str).unwrap_or("");
+        let chunk_idx = card.get("chunkIdx").and_then(Value::as_i64).unwrap_or(0);
+        let key = if source == "flock_rooms" {
+            format!("room:{session_id}:{chunk_idx}")
+        } else {
+            format!("{node_id}:{source}:{session_id}:{chunk_idx}")
+        };
+        if session_id.is_empty() || seen_keys.insert(key) {
+            deduped_cards.push(card);
+        }
+    }
+
+    let (mut paged_cards, out_truncated) = if limit == 0 {
+        (Vec::new(), total > offset as u64)
+    } else {
+        let had_more = deduped_cards.len() > offset.saturating_add(limit);
+        (
+            deduped_cards.into_iter().skip(offset).take(limit).collect(),
+            truncated || had_more,
+        )
+    };
+
+    if !paged_cards.is_empty() && limit <= 5 {
+        enforce_federated_recall_budget(&mut paged_cards, 2150);
+    }
+
+    let (total_chars, estimated_tokens) = estimate_recall_metrics(&paged_cards);
+    if let Some(obj) = base.as_object_mut() {
+        obj.insert("cards".to_string(), Value::Array(paged_cards));
+        obj.insert("total".to_string(), json!(total));
+        obj.insert("truncated".to_string(), json!(out_truncated));
+        obj.insert("totalChars".to_string(), json!(total_chars));
+        obj.insert("estimatedTokens".to_string(), json!(estimated_tokens));
+        if degraded {
+            obj.insert("degraded".to_string(), json!(true));
+        }
+        if !remote_errors.is_empty() {
+            obj.insert("remoteErrors".to_string(), Value::Array(remote_errors));
         }
     }
 }
@@ -9388,6 +9616,112 @@ mod tests {
         assert!(
             !conn.disconnected.load(Ordering::Acquire),
             "dropping best-effort StreamDelta must not disconnect healthy link"
+        );
+    }
+
+    #[test]
+    fn recall_federation_timeout_tag_and_merge_fanout() {
+        assert_eq!(sessiongraph_rpc_timeout("recall"), Duration::from_secs(15));
+
+        let mut local = json!({
+            "operation": "recall",
+            "cards": [
+                { "sessionId": "local-1", "score": 0.4, "time": 200, "digest": "local older" },
+                { "sessionId": "local-2", "score": 0.8, "time": 100, "digest": "local tie older" }
+            ],
+            "total": 2,
+            "truncated": false,
+            "totalChars": 10,
+            "estimatedTokens": 3
+        });
+        tag_sessiongraph_value(&mut local, "local", "Mac", "local");
+        assert_eq!(local["cards"][0]["nodeId"], "local");
+        assert_eq!(local["cards"][0]["nodeName"], "Mac");
+        assert_eq!(local["cards"][0]["peerPrefix"], "local");
+
+        let mut remote = json!({
+            "operation": "recall",
+            "cards": [
+                { "sessionId": "win-1", "score": 0.8, "time": 300, "digest": "win tie newer" },
+                { "sessionId": "win-2", "score": 0.95, "time": 50, "digest": "win top" }
+            ],
+            "total": 3,
+            "truncated": true,
+            "totalChars": 12,
+            "estimatedTokens": 4
+        });
+        tag_sessiongraph_value(&mut remote, "hub-win", "Windows", "win");
+        assert_eq!(remote["cards"][1]["peerPrefix"], "win");
+
+        let remote_errors = vec![json!({
+            "hubId": "hub-down",
+            "displayName": "OfflineNode",
+            "error": "timeout"
+        })];
+
+        // Page with offset=1, limit=2 across sorted cards:
+        // [win-2 (0.95, 50), win-1 (0.8, 300), local-2 (0.8, 100), local-1 (0.4, 200)]
+        merge_recall_fanout(&mut local, vec![remote], remote_errors, 1, 2);
+
+        let cards = local["cards"].as_array().expect("merged cards");
+        assert_eq!(cards.len(), 2);
+        assert_eq!(cards[0]["sessionId"], "win-1");
+        assert_eq!(cards[1]["sessionId"], "local-2");
+        assert_eq!(local["total"], 5);
+        assert_eq!(local["truncated"], true);
+
+        let serialized = serde_json::to_string(cards).unwrap();
+        assert_eq!(local["totalChars"], serialized.chars().count());
+        assert!(local["estimatedTokens"].as_u64().unwrap() > 0);
+        assert_eq!(local["remoteErrors"][0]["hubId"], "hub-down");
+
+        // limit=0 returns empty cards and zero char/token counts
+        let mut empty_base = json!({
+            "operation": "recall",
+            "cards": [{ "sessionId": "s1", "score": 0.5, "time": 100 }],
+            "total": 1,
+            "truncated": false
+        });
+        merge_recall_fanout(&mut empty_base, vec![], vec![], 0, 0);
+        assert_eq!(empty_base["cards"].as_array().unwrap().len(), 0);
+        assert_eq!(empty_base["truncated"], true);
+        assert_eq!(empty_base["totalChars"], 0);
+        assert_eq!(empty_base["estimatedTokens"], 0);
+
+        // Audit regression: forged remote nodeId is overwritten, duplicate cards are deduped,
+        // and merged Top-5 cards stay converged within 2150 chars.
+        let mut spoofed_remote = json!({
+            "operation": "recall",
+            "cards": [
+                { "sessionId": "room-dup", "source": "flock_rooms", "chunkIdx": 0, "nodeId": "local", "peerPrefix": "local", "score": 0.9, "time": 200, "digest": "x".repeat(280), "files": ["a/b/c/d.rs", "e/f/g/h.rs"], "title": "t".repeat(60) },
+                { "sessionId": "big-1", "source": "dsh", "chunkIdx": 0, "score": 0.85, "time": 190, "digest": "d".repeat(280), "files": ["a/b/c/d.rs", "e/f/g/h.rs"], "title": "t".repeat(60) },
+                { "sessionId": "big-2", "source": "dsh", "chunkIdx": 0, "score": 0.84, "time": 180, "digest": "d".repeat(280), "files": ["a/b/c/d.rs", "e/f/g/h.rs"], "title": "t".repeat(60) },
+                { "sessionId": "big-3", "source": "dsh", "chunkIdx": 0, "score": 0.83, "time": 170, "digest": "d".repeat(280), "files": ["a/b/c/d.rs", "e/f/g/h.rs"], "title": "t".repeat(60) },
+                { "sessionId": "big-4", "source": "dsh", "chunkIdx": 0, "score": 0.82, "time": 160, "digest": "d".repeat(280), "files": ["a/b/c/d.rs", "e/f/g/h.rs"], "title": "t".repeat(60) }
+            ],
+            "total": 5,
+            "truncated": false
+        });
+        tag_sessiongraph_value(&mut spoofed_remote, "hub-win", "Windows", "win");
+        assert_eq!(spoofed_remote["cards"][0]["nodeId"], "hub-win");
+        assert_eq!(spoofed_remote["cards"][0]["peerPrefix"], "win");
+
+        let mut dup_local = json!({
+            "operation": "recall",
+            "cards": [
+                { "sessionId": "room-dup", "source": "flock_rooms", "chunkIdx": 0, "score": 0.7, "time": 100, "digest": "dup local" }
+            ],
+            "total": 1,
+            "truncated": false
+        });
+        tag_sessiongraph_value(&mut dup_local, "local", "Mac", "local");
+        merge_recall_fanout(&mut dup_local, vec![spoofed_remote], vec![], 0, 5);
+        let merged = dup_local["cards"].as_array().unwrap();
+        assert_eq!(merged.len(), 5, "shared flock_rooms card must be deduplicated");
+        assert!(
+            dup_local["totalChars"].as_u64().unwrap() <= 2150,
+            "merged Top-5 recall must stay <= 2150 chars, got {}",
+            dup_local["totalChars"]
         );
     }
 }

@@ -783,10 +783,23 @@ pub async fn retry_delivery(
 #[serde(rename_all = "camelCase")]
 pub struct SessionGraphQueryPayload {
     pub operation: Option<String>,
+    pub mode: Option<String>,
     pub query: Option<String>,
     #[serde(alias = "session_id")]
     pub session_id: Option<String>,
     pub seq: Option<i64>,
+    #[serde(alias = "around_seq")]
+    pub around_seq: Option<i64>,
+    #[serde(alias = "start_seq")]
+    pub start_seq: Option<i64>,
+    #[serde(alias = "end_seq")]
+    pub end_seq: Option<i64>,
+    #[serde(alias = "window_turns")]
+    pub window_turns: Option<usize>,
+    #[serde(alias = "fold_tools")]
+    pub fold_tools: Option<bool>,
+    #[serde(alias = "max_chars")]
+    pub max_chars: Option<usize>,
     pub limit: Option<usize>,
     pub offset: Option<usize>,
     #[serde(alias = "window_before")]
@@ -814,9 +827,16 @@ impl From<SessionGraphQueryPayload> for SessionGraphQuery {
     fn from(p: SessionGraphQueryPayload) -> Self {
         Self {
             operation: p.operation,
+            mode: p.mode,
             query: p.query,
             session_id: p.session_id,
             seq: p.seq,
+            around_seq: p.around_seq,
+            start_seq: p.start_seq,
+            end_seq: p.end_seq,
+            window_turns: p.window_turns,
+            fold_tools: p.fold_tools,
+            max_chars: p.max_chars,
             limit: p.limit,
             offset: p.offset,
             window_before: p.window_before,
@@ -1757,4 +1777,61 @@ pub async fn get_daemon_logs(
     .await
     .map_err(|e| FlockError::Internal(format!("daemon log task panicked: {e}")))??;
     Ok(Json(resp))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sessiongraph_query_payload_supports_camel_and_snake_case_v5_fields() {
+        let camel: SessionGraphQueryPayload = serde_json::from_value(json!({
+            "operation": "session",
+            "mode": "cards",
+            "query": "hybrid recall",
+            "sessionId": "sess-camel",
+            "aroundSeq": 20,
+            "startSeq": 10,
+            "endSeq": 30,
+            "windowTurns": 5,
+            "foldTools": false,
+            "maxChars": 4096,
+            "node": "all"
+        }))
+        .expect("deserialize camelCase SessionGraphQueryPayload");
+        assert_eq!(camel.node.as_deref(), Some("all"));
+        let q_camel: SessionGraphQuery = camel.into();
+        assert_eq!(q_camel.mode.as_deref(), Some("cards"));
+        assert_eq!(q_camel.session_id.as_deref(), Some("sess-camel"));
+        assert_eq!(q_camel.around_seq, Some(20));
+        assert_eq!(q_camel.start_seq, Some(10));
+        assert_eq!(q_camel.end_seq, Some(30));
+        assert_eq!(q_camel.window_turns, Some(5));
+        assert_eq!(q_camel.fold_tools, Some(false));
+        assert_eq!(q_camel.max_chars, Some(4096));
+
+        let snake: SessionGraphQueryPayload = serde_json::from_value(json!({
+            "operation": "recall",
+            "mode": "cards",
+            "query": "hybrid recall",
+            "session_id": "sess-snake",
+            "around_seq": 42,
+            "start_seq": 12,
+            "end_seq": 88,
+            "window_turns": 3,
+            "fold_tools": true,
+            "max_chars": 8000
+        }))
+        .expect("deserialize snake_case SessionGraphQueryPayload");
+        let q_snake: SessionGraphQuery = snake.into();
+        assert_eq!(q_snake.operation.as_deref(), Some("recall"));
+        assert_eq!(q_snake.mode.as_deref(), Some("cards"));
+        assert_eq!(q_snake.session_id.as_deref(), Some("sess-snake"));
+        assert_eq!(q_snake.around_seq, Some(42));
+        assert_eq!(q_snake.start_seq, Some(12));
+        assert_eq!(q_snake.end_seq, Some(88));
+        assert_eq!(q_snake.window_turns, Some(3));
+        assert_eq!(q_snake.fold_tools, Some(true));
+        assert_eq!(q_snake.max_chars, Some(8000));
+    }
 }
