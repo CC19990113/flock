@@ -13,6 +13,7 @@ use crate::transcript::{
     TranscriptEventKind, extract_work_record_from_transcript, infer_workspace_from_paths,
     parse_transcript_file,
 };
+use flock_sessiongraph::parse::format_tool_result_text;
 use flock_sessiongraph::{
     DiscoveredPayload, DiscoveredSession, DiscoveredWorkspace, ParseLimits, ParsedEntry,
     ParsedSession, SessionGraphConfig, SessionSourceScanner, WorkRecordRequest, WorkRecordResult,
@@ -234,7 +235,37 @@ impl SessionSourceScanner for AntigravitySessionScanner {
                         }
                     }
                 }
-                TranscriptEventKind::ToolResult { .. } | TranscriptEventKind::Ignored => {}
+                TranscriptEventKind::ToolResult {
+                    tool_name,
+                    output,
+                    is_error,
+                    ..
+                } => {
+                    let turn_num = if current_turn == 0 {
+                        current_turn = 1;
+                        1
+                    } else {
+                        current_turn
+                    };
+                    let text = format_tool_result_text(
+                        tool_name.as_deref(),
+                        None,
+                        *is_error,
+                        output,
+                    );
+                    if !text.is_empty() {
+                        push_entry(
+                            &mut entries,
+                            "tool_result",
+                            text,
+                            event.step_index,
+                            event_time,
+                            Some(turn_num),
+                            limits.tool_call_chars,
+                        );
+                    }
+                }
+                TranscriptEventKind::Ignored => {}
             }
         }
 
@@ -503,4 +534,182 @@ fn mtime_millis(metadata: &fs::Metadata) -> i64 {
         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|duration| duration.as_millis() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use tempfile::TempDir;
+
+    #[test]
+    fn parse_captures_tool_result_with_prefix_and_cap() {
+        let tmp = TempDir::new().unwrap();
+        let brain_dir = tmp.path().join("antigravity").join("brain").join("conv-tr");
+        let logs = brain_dir.join(".system_generated").join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        let transcript = logs.join("transcript.jsonl");
+        let lines = [
+            r#"{"step_index":1,"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-12-08T10:00:01Z","content":"check build"}"#,
+            r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-12-08T10:00:02Z","tool_calls":[{"id":"c1","name":"run_command","args":{"CommandLine":"cargo test"}}],"content":"running"}"#,
+            r#"{"step_index":3,"source":"MODEL","type":"GENERIC","created_at":"2026-12-08T10:00:03Z","call_id":"c1","name":"run_command","status":"FAILED","content":"exit code 101: compile failed"}"#,
+        ];
+        fs::write(&transcript, format!("{}\n", lines.join("\n"))).unwrap();
+
+        let scanner = AntigravitySessionScanner::new();
+        let discovered = DiscoveredSession {
+            source: "antigravity",
+            source_path: transcript.to_string_lossy().into_owned(),
+            session_dir: brain_dir,
+            file_path: transcript,
+            workspace_fallback: "antigravity".to_owned(),
+            id_fallback: "conv-tr".to_owned(),
+            mtime: 1,
+            size: 1,
+            payload: DiscoveredPayload::File(PathBuf::new()),
+        };
+        let limits = ParseLimits {
+            max_entry_chars: 500,
+            tool_call_chars: 30,
+        };
+        let parsed = scanner.parse(&discovered, &limits).unwrap();
+        let tool_results: Vec<_> = parsed
+            .entries
+            .iter()
+            .filter(|e| e.kind == "tool_result")
+            .collect();
+        assert_eq!(tool_results.len(), 1);
+        assert_eq!(tool_results[0].turn, Some(1));
+        assert_eq!(tool_results[0].text, "[run_command error] exit code ");
+        assert!(tool_results[0].clipped);
+    }
+
+    #[test]
+    fn hydrates_truncated_tool_result_and_folds_via_sessiongraph_engine() {
+        let tmp = TempDir::new().unwrap();
+        let gemini_home = tmp.path().join("gemini");
+        let brain_dir = gemini_home
+            .join("antigravity")
+            .join("brain")
+            .join("conv-ag-fold");
+        let logs = brain_dir.join(".system_generated").join("logs");
+        fs::create_dir_all(&logs).unwrap();
+
+        let full_err = format!(
+            "Compiling flock-sessiongraph\n\
+             error[E0308]: mismatched types in crates/flock-sessiongraph/src/query.rs:88\n\
+             {}\n\
+             Command exited with code 101",
+            "  note: compiler detail line\n".repeat(12)
+        );
+        let compact_lines = [
+            r#"{"step_index":1,"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-12-26T02:00:01Z","cwd":"/Users/dev/flock","content":"<USER_REQUEST>\n排查 Antigravity ToolResult 折叠\n</USER_REQUEST><ADDITIONAL_METADATA>meta</ADDITIONAL_METADATA>"}"#.to_owned(),
+            r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-12-26T02:00:02Z","tool_calls":[{"id":"c1","name":"run_command","args":{"CommandLine":"cargo test"}}],"content":"运行检查。"}"#.to_owned(),
+            r#"{"step_index":3,"source":"MODEL","type":"GENERIC","created_at":"2026-12-26T02:00:03Z","call_id":"c1","name":"run_command","status":"FAILED","truncated_fields":["content"],"content":"truncated..."}"#.to_owned(),
+            r#"{"step_index":4,"source":"MODEL","type":"TOOL_RESULT","created_at":"2026-12-26T02:00:04Z","call_id":"c2","name":"read_file","output":"ok"}"#.to_owned(),
+        ];
+        let full_lines = [
+            compact_lines[0].clone(),
+            compact_lines[1].clone(),
+            serde_json::json!({
+                "step_index": 3,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "created_at": "2026-12-26T02:00:03Z",
+                "call_id": "c1",
+                "name": "run_command",
+                "status": "FAILED",
+                "content": full_err
+            })
+            .to_string(),
+            compact_lines[3].clone(),
+        ];
+
+        fs::write(logs.join("transcript.jsonl"), format!("{}\n", compact_lines.join("\n"))).unwrap();
+        fs::write(logs.join("transcript_full.jsonl"), format!("{}\n", full_lines.join("\n"))).unwrap();
+
+        let index_path = tmp.path().join("sessiongraph.db");
+        let mut cfg = SessionGraphConfig::isolated(&index_path);
+        cfg.antigravity_root = Some(gemini_home.join("antigravity").join("brain"));
+        let mut engine = flock_sessiongraph::SessionGraphEngine::new(cfg);
+        engine.replace_scanner(Box::new(AntigravitySessionScanner::new()));
+
+        let report = engine
+            .index(flock_sessiongraph::IndexRequest::default())
+            .unwrap();
+        assert_eq!(report.sessions, 1);
+
+        // L3 session with default fold_tools=true folds heavy seq 3 while keeping short seq 4 raw
+        let folded = engine
+            .query(flock_sessiongraph::SessionGraphQuery {
+                operation: Some("session".to_owned()),
+                session_id: Some("conv-ag-fold".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        let entries = folded["entries"].as_array().unwrap();
+        let tr_heavy = entries.iter().find(|e| e["seq"] == 3).unwrap();
+        assert_eq!(tr_heavy["kind"], "tool_result");
+        assert_eq!(tr_heavy["folded"], true);
+        assert_eq!(tr_heavy["eventSeq"], 3);
+        assert_eq!(tr_heavy["toolSummary"]["toolName"], "run_command");
+        assert_eq!(tr_heavy["toolSummary"]["status"], "error");
+        assert_eq!(tr_heavy["toolSummary"]["exitCode"], 101);
+        assert!(tr_heavy["toolSummary"]["errorHint"]
+            .as_str()
+            .unwrap()
+            .contains("error[E0308]"));
+
+        let tr_short = entries.iter().find(|e| e["seq"] == 4).unwrap();
+        assert_eq!(tr_short["kind"], "tool_result");
+        assert!(tr_short.get("folded").is_none());
+        assert_eq!(tr_short["text"], "[read_file] ok");
+
+        // fold_tools=false preserves hydrated full output
+        let unfolded = engine
+            .query(flock_sessiongraph::SessionGraphQuery {
+                operation: Some("session".to_owned()),
+                session_id: Some("conv-ag-fold".to_owned()),
+                fold_tools: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        let raw_tr = unfolded["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["seq"] == 3)
+            .unwrap();
+        assert!(raw_tr.get("folded").is_none());
+        assert!(raw_tr["text"]
+            .as_str()
+            .unwrap()
+            .contains("note: compiler detail line"));
+    }
+
+    #[test]
+    fn zero_interference_guards_reject_config_json_and_dsh_sessiongraph_index() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let gemini = home.join(".gemini");
+        let layout = AntigravityLayout::from_roots(&home, &gemini);
+        assert!(layout.is_forbidden_path(&gemini.join("config").join("config.json")));
+        assert!(!layout.is_forbidden_path(&layout.global_mcp_config_path()));
+
+        let dsh_home = tmp.path().join("custom-dsh");
+        fs::create_dir_all(dsh_home.join("sessions")).unwrap();
+        for name in ["index.db", "index.db-wal", "index.db-shm"] {
+            let forbidden = dsh_home.join("sessiongraph").join(name);
+            let mut cfg = SessionGraphConfig::isolated(&forbidden);
+            cfg.dsh_sessions_root = Some(dsh_home.join("sessions"));
+            let mut engine = flock_sessiongraph::SessionGraphEngine::new(cfg);
+            engine.replace_scanner(Box::new(AntigravitySessionScanner::new()));
+
+            let err = engine
+                .index(flock_sessiongraph::IndexRequest::default())
+                .unwrap_err();
+            assert_eq!(err.code(), "SESSIONGRAPH_INVALID_REQUEST");
+            assert!(!forbidden.exists());
+        }
+    }
 }
