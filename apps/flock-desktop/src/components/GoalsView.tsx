@@ -1,9 +1,10 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   Check,
   ChevronDown,
   ChevronRight,
+  Crosshair,
   ExternalLink,
   Pause,
   Play,
@@ -15,6 +16,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { api, formatDateTime } from "../api";
+import { buildGoalDag, dagStatus, resolveGoalDetail } from "../goalDag";
 import { resolvePeerHarnessKind } from "../harnesses";
 import { fmt } from "../i18n";
 import { usePreferences } from "../PreferencesContext";
@@ -24,10 +26,10 @@ import type {
   GoalEvent,
   GoalStatus,
   GoalTask,
-  GoalTaskStatus,
   PeerStatusSummary,
 } from "../types";
 import { PeerAvatar } from "./PeerAvatar";
+import { GoalDagView, type GoalDagHandle } from "./GoalDagView";
 
 function formatDisplayPath(raw: string): string {
   if (!raw) return raw;
@@ -65,8 +67,13 @@ const GOAL_STATUS_TONE: Record<GoalStatus, string> = {
   cancelled: "slate",
 };
 
-const TASK_STATUS_TONE: Record<GoalTaskStatus, string> = {
+const TASK_STATUS_TONE: Record<ReturnType<typeof dagStatus>, string> = {
   pending: "slate",
+  unknown: "slate",
+  blocked: "slate",
+  locked: "slate",
+  paused: "slate",
+  approval: "amber",
   running: "blue",
   needs_input: "amber",
   needs_review: "purple",
@@ -94,10 +101,15 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
   const [confirmDeleteGoalId, setConfirmDeleteGoalId] = useState<string | null>(null);
   const [attentionCollapsed, setAttentionCollapsed] = useState<boolean>(false);
   const [expandedOutputs, setExpandedOutputs] = useState<Record<string, boolean>>({});
+  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const graphRef = useRef<GoalDagHandle>(null);
+  const taskCards = useRef(new Map<string, HTMLDivElement>());
   const [extraEventsByGoal, setExtraEventsByGoal] = useState<
-    Record<string, { events: GoalEvent[]; total: number; hasMore: boolean }>
+    Record<string, {
+      page?: { events: GoalEvent[]; total: number; hasMore: boolean };
+      request?: symbol;
+    }>
   >({});
-  const [loadingEventsGoalId, setLoadingEventsGoalId] = useState<string | null>(null);
 
   const peerHarnessMap = useMemo(() => {
     const map = new Map<string, PeerStatusSummary>();
@@ -124,6 +136,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
         });
       }
       for (const task of detail.tasks) {
+        if (!task) continue;
         if (
           task.status === "needs_input" ||
           task.status === "needs_review" ||
@@ -156,9 +169,9 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
           d.goal.status === "failed" ||
           d.tasks.some(
             (tk) =>
-              tk.status === "needs_input" ||
-              tk.status === "needs_review" ||
-              tk.status === "failed"
+              tk?.status === "needs_input" ||
+              tk?.status === "needs_review" ||
+              tk?.status === "failed"
           )
         );
       }
@@ -167,22 +180,51 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
   }, [goals, filter]);
 
   const selectedDetail = useMemo(
-    () =>
-      goals.find((d) => d.goal.id === selectedGoalId) ??
-      filteredGoals[0] ??
-      goals[0] ??
-      null,
+    () => resolveGoalDetail(goals, filteredGoals, selectedGoalId),
     [goals, filteredGoals, selectedGoalId]
   );
 
+  const graph = useMemo(() => buildGoalDag(selectedDetail?.tasks ?? []), [selectedDetail?.tasks]);
+
   useEffect(() => {
+    setSelectedTaskId(null);
     setConfirmApproveKey(null);
     setConfirmCancelKey(null);
+    setConfirmDeleteGoalId(null);
   }, [selectedDetail?.goal.id]);
 
+  useEffect(() => {
+    setSelectedTaskId((current) =>
+      current && graph.nodes.some((node) => node.id === current) ? current : null,
+    );
+    const taskIds = new Set(graph.nodes.map((node) => node.task.id));
+    setExpandedOutputs((current) => {
+      const next = Object.fromEntries(Object.entries(current).filter(([id]) => taskIds.has(id)));
+      return Object.keys(next).length === Object.keys(current).length ? current : next;
+    });
+  }, [graph]);
+
+  // The attention panel accepts answers for every goal, including unselected ones.
+  useEffect(() => {
+    const waiting = new Set(attentionItems.filter((item) => item.kind === "needs_input").map((item) => item.task?.id));
+    setAnswerDrafts((current) => {
+      const next = Object.fromEntries(Object.entries(current).filter(([id]) => waiting.has(id)));
+      return Object.keys(next).length === Object.keys(current).length ? current : next;
+    });
+  }, [attentionItems]);
+
+  useEffect(() => {
+    const goalIds = new Set(goals.map((detail) => detail.goal.id));
+    setExtraEventsByGoal((current) => {
+      const next = Object.fromEntries(Object.entries(current).filter(([id]) => goalIds.has(id)));
+      return Object.keys(next).length === Object.keys(current).length ? current : next;
+    });
+  }, [goals]);
+
+  const loadingEvents = !!(selectedDetail && extraEventsByGoal[selectedDetail.goal.id]?.request);
   const displayedEvents = useMemo(() => {
     if (!selectedDetail) return { events: [] as GoalEvent[], hasMore: false, total: 0 };
-    const cached = extraEventsByGoal[selectedDetail.goal.id];
+    const cached = extraEventsByGoal[selectedDetail.goal.id]?.page;
     if (!cached) {
       const recent = selectedDetail.recent_events;
       const shown = recent.slice(0, 8);
@@ -206,13 +248,17 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
   }, [selectedDetail, extraEventsByGoal]);
 
   const handleLoadMoreEvents = async (goalId: string) => {
-    setLoadingEventsGoalId(goalId);
+    const existing = extraEventsByGoal[goalId];
+    if (existing?.request) return;
+    const request = Symbol();
+    setExtraEventsByGoal((prev) => ({ ...prev, [goalId]: { ...prev[goalId], request } }));
     try {
-      const existing = extraEventsByGoal[goalId];
-      const nextOffset = existing ? existing.events.length : 0;
+      const nextOffset = existing?.page?.events.length ?? 0;
       const page = await api.listGoalEvents(goalId, { limit: 50, offset: nextOffset });
       setExtraEventsByGoal((prev) => {
-        const prevEvents = prev[goalId]?.events ?? [];
+        // A deleted goal or a newer request has invalidated this response.
+        if (prev[goalId]?.request !== request) return prev;
+        const prevEvents = prev[goalId].page?.events ?? [];
         const seen = new Set(prevEvents.map((e) => e.id));
         const combined = [...prevEvents];
         for (const ev of page.events) {
@@ -223,17 +269,14 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
         }
         return {
           ...prev,
-          [goalId]: {
-            events: combined,
-            total: page.total,
-            hasMore: page.has_more,
-          },
+          [goalId]: { page: { events: combined, total: page.total, hasMore: page.has_more } },
         };
       });
     } catch (err) {
+      setExtraEventsByGoal((prev) => prev[goalId]?.request === request
+        ? { ...prev, [goalId]: { page: prev[goalId].page } }
+        : prev);
       toast.error(err instanceof Error ? err.message : String(err));
-    } finally {
-      setLoadingEventsGoalId(null);
     }
   };
 
@@ -247,6 +290,10 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
     setBusyKey(key);
     try {
       await onControlGoal(goalId, req);
+      if (req.action === "answer" && req.task_id) {
+        const id = req.task_id;
+        setAnswerDrafts((prev) => prev[id]?.trim() === req.text ? { ...prev, [id]: "" } : prev);
+      }
       if (req.action === "approve") {
         setConfirmApproveKey(null);
       }
@@ -317,6 +364,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
 
   return (
     <div
+      className="goals-view"
       style={{
         display: "flex",
         flexDirection: "column",
@@ -449,7 +497,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                       </div>
                       <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
                         {detail.tasks
-                          .filter((tk) => tk.verify_cmd)
+                          .filter((tk) => tk?.verify_cmd)
                           .map((tk) => (
                             <div
                               key={tk.id}
@@ -568,9 +616,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                                 action: "answer",
                                 task_id: task.id,
                                 text,
-                              }).then(() =>
-                                setAnswerDrafts((prev) => ({ ...prev, [task.id]: "" }))
-                              );
+                              });
                             }
                           }}
                         />
@@ -585,9 +631,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                               action: "answer",
                               task_id: task.id,
                               text,
-                            }).then(() =>
-                              setAnswerDrafts((prev) => ({ ...prev, [task.id]: "" }))
-                            );
+                            });
                           }}
                         >
                           {t.goals.answerBtn}
@@ -659,15 +703,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
       )}
 
       {/* Main Split Area */}
-      <div
-        style={{
-          display: "grid",
-          gridTemplateColumns: "310px minmax(0, 1fr)",
-          gap: 14,
-          flex: 1,
-          minHeight: 0,
-        }}
-      >
+      <div className="goals-split">
         {/* Left List */}
         <aside
           className="card"
@@ -680,7 +716,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
             gap: 10,
           }}
         >
-          <div style={{ display: "flex", gap: 6 }}>
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
             {(["all", "active", "attention"] as const).map((f) => (
               <button
                 key={f}
@@ -714,7 +750,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
               </div>
             ) : (
               filteredGoals.map((d) => {
-                const done = d.tasks.filter((tk) => tk.status === "done").length;
+                const done = d.tasks.filter((tk) => tk?.status === "done").length;
                 const active = selectedDetail?.goal.id === d.goal.id;
                 const originPeer = peerHarnessMap.get(d.goal.origin_peer);
                 return (
@@ -790,7 +826,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
 
         {/* Right Detail */}
         <section
-          className="card"
+          className="card goals-detail"
           style={{
             display: "flex",
             flexDirection: "column",
@@ -827,7 +863,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                   flexShrink: 0,
                 }}
               >
-                <div style={{ minWidth: 0, flex: 1 }}>
+                <div style={{ minWidth: 0, flex: "1 1 190px" }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                     <h2 style={{ margin: 0, fontSize: "var(--text-lg)" }}>
                       {selectedDetail.goal.title}
@@ -1003,7 +1039,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                     selectedDetail.goal.status === "cancelled" ||
                     selectedDetail.goal.status === "failed") &&
                     (confirmDeleteGoalId === selectedDetail.goal.id ? (
-                      <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                      <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
                         <span style={{ fontSize: "var(--text-xs)", color: "var(--red)" }}>
                           {t.goals.confirmDeletePrompt}
                         </span>
@@ -1051,6 +1087,8 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
               </div>
 
               <div
+                key={selectedDetail.goal.id}
+                className="goals-scroll"
                 style={{
                   flex: 1,
                   minHeight: 0,
@@ -1099,14 +1137,37 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                   </div>
                 )}
 
+              <GoalDagView
+                ref={graphRef}
+                goalId={selectedDetail.goal.id}
+                goalTitle={selectedDetail.goal.title}
+                goalStatus={selectedDetail.goal.status}
+                graph={graph}
+                selectedId={selectedTaskId}
+                onSelect={setSelectedTaskId}
+                onOpenTask={(id) => {
+                  const card = taskCards.current.get(id);
+                  card?.focus({ preventScroll: true });
+                  card?.scrollIntoView({ block: "start" });
+                }}
+              />
+
               {/* Task Cards */}
               <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                {selectedDetail.tasks.map((task) => {
+                {graph.nodes.map((node) => {
+                  const { task, id } = node;
+                  const status = dagStatus(node, graph.nodes, selectedDetail.goal.status);
                   const hasOutput = Boolean(task.summary || task.verify_output);
                   const expanded = Boolean(expandedOutputs[task.id]);
                   return (
                     <div
-                      key={task.id}
+                      key={id}
+                      ref={(el) => {
+                        if (el) taskCards.current.set(id, el);
+                        else taskCards.current.delete(id);
+                      }}
+                      tabIndex={-1}
+                      className={`goal-task-card${selectedTaskId === id ? " selected" : ""}`}
                       style={{
                         padding: 12,
                         borderRadius: 10,
@@ -1126,14 +1187,19 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                           flexWrap: "wrap",
                         }}
                       >
-                        <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flexWrap: "wrap" }}>
                           <PeerAvatar
                             peerId={task.assignee_peer}
                             harnessKind={resolvePeerHarnessKind(task.assignee_peer, peers)}
                             avatarUrl={peerAvatars?.[task.assignee_peer]}
                             size={22}
                           />
-                          <span className="pill slate mono">[{task.key}]</span>
+                          <button type="button" className="pill slate mono goal-task-locate"
+                            title={t.goals.dag.locate}
+                            aria-label={`${t.goals.dag.locate} · ${task.key}`}
+                            onClick={() => graphRef.current?.locate(id)}>
+                            <Crosshair size={12} />[{task.key}]
+                          </button>
                           <span style={{ fontWeight: 600, fontSize: "var(--text-sm)" }}>
                             {task.title}
                           </span>
@@ -1141,8 +1207,8 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                             @{task.assignee_peer}
                           </span>
                         </div>
-                        <span className={`pill ${TASK_STATUS_TONE[task.status]}`}>
-                          {t.goals.taskStatuses[task.status] ?? task.status}
+                        <span className={`pill ${TASK_STATUS_TONE[status]}`}>
+                          {t.goals.taskStatuses[status] ?? t.goals.taskStatuses.unknown}
                         </span>
                       </div>
 
@@ -1176,6 +1242,15 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                         )}
                         {task.verify_cmd && (
                           <span className="mono">verify: `{task.verify_cmd}`</span>
+                        )}
+                        {task.attempt > 0 && (
+                          <span>{t.goals.attemptLabel}: {task.attempt}</span>
+                        )}
+                        {task.retry_count > 0 && (
+                          <span>{t.goals.retryLabel}: {task.retry_count}</span>
+                        )}
+                        {task.lease_expires_at && task.status === "running" && (
+                          <span>{t.goals.leaseLabel}: {formatDateTime(task.lease_expires_at, resolvedLocale)}</span>
                         )}
                       </div>
 
@@ -1282,10 +1357,10 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                       <button
                         type="button"
                         className="btn btn-sm"
-                        disabled={loadingEventsGoalId === selectedDetail.goal.id}
+                        disabled={loadingEvents}
                         onClick={() => void handleLoadMoreEvents(selectedDetail.goal.id)}
                       >
-                        {loadingEventsGoalId === selectedDetail.goal.id
+                        {loadingEvents
                           ? t.goals.loadingEventsLabel
                           : t.goals.loadMoreEventsBtn}
                       </button>

@@ -769,11 +769,51 @@ export interface Messages {
     verifyHeading: string;
     blockedByLabel: string;
     lockLabel: string;
+    attemptLabel: string;
+    retryLabel: string;
+    leaseLabel: string;
     summaryLabel: string;
     verifyOutputLabel: string;
     eventsHeading: string;
     roomBannerViewGoal: string;
     roomBannerProgress: string;
+    dag: {
+      heading: string;
+      empty: string;
+      hint: string;
+      upstream: string;
+      downstream: string;
+      zoomIn: string;
+      zoomOut: string;
+      reset: string;
+      fit: string;
+      expand: string;
+      collapse: string;
+      locate: string;
+      details: string;
+      distribution: string;
+      nextStatus: string;
+      canvas: string;
+      minimap: string;
+      issues: string;
+      invalid: string;
+      duplicateKey: string;
+      duplicateDependency: string;
+      unresolved: string;
+      cycle: string;
+      blockedByDependency: string;
+      blockedByFailed: string;
+      blockedByCancelled: string;
+      blockedByLock: string;
+      blockedByInvalid: string;
+      locateBlocker: string;
+      search: string;
+      searchPlaceholder: string;
+      searchCount: string;
+      searchAll: string;
+      clearSearch: string;
+      nextMatch: string;
+    };
     statuses: Record<string, string>;
     taskStatuses: Record<string, string>;
     toastAction: string;
@@ -2145,11 +2185,51 @@ const EN_MESSAGES: Messages = {
     verifyHeading: "Verification Commands Requiring Approval",
     blockedByLabel: "Blocked by",
     lockLabel: "Lock",
+    attemptLabel: "Attempt",
+    retryLabel: "Retries",
+    leaseLabel: "Lease expires",
     summaryLabel: "Delivery Summary",
     verifyOutputLabel: "Verify Output",
     eventsHeading: "Recent Events",
     roomBannerViewGoal: "View Goal",
     roomBannerProgress: "Goal Progress: {done}/{total} done",
+    dag: {
+      heading: "Dependencies",
+      empty: "This goal has no tasks yet.",
+      hint: "Select a task to trace its dependencies. Drag the canvas to pan.",
+      upstream: "Upstream",
+      downstream: "Downstream",
+      zoomIn: "Zoom in",
+      zoomOut: "Zoom out",
+      reset: "Reset to 100%",
+      fit: "Fit all tasks",
+      expand: "Focus view",
+      collapse: "Exit focus view",
+      locate: "Show in graph",
+      details: "Task details",
+      distribution: "Tasks by status",
+      nextStatus: "{status} ({count}) · Show next task with this status",
+      canvas: "Task graph. Use the arrow keys to scroll.",
+      minimap: "Task overview. Click to jump or drag the visible area to pan.",
+      issues: "Tasks with dependency issues ({count})",
+      invalid: "Invalid task key or dependency data",
+      duplicateKey: "Duplicate key",
+      duplicateDependency: "Repeated dependencies shown once",
+      unresolved: "Missing or ambiguous dependencies",
+      cycle: "Dependency cycle. Edges within the cycle are hidden.",
+      blockedByDependency: "Waiting for {tasks}",
+      blockedByFailed: "Blocked by failed upstream: {tasks}",
+      blockedByCancelled: "Blocked by cancelled upstream: {tasks}",
+      blockedByLock: "Waiting for lock held by {holder}",
+      blockedByInvalid: "Cannot schedule because dependency data is invalid",
+      locateBlocker: "Show blocker",
+      search: "Find tasks",
+      searchPlaceholder: "Search key, title or assignee",
+      searchCount: "{matches}/{total} matched",
+      searchAll: "{total} tasks",
+      clearSearch: "Clear task search",
+      nextMatch: "Show next match",
+    },
     statuses: {
       pending_approval: "Pending Approval",
       active: "Active",
@@ -2160,7 +2240,12 @@ const EN_MESSAGES: Messages = {
       cancelled: "Cancelled",
     },
     taskStatuses: {
-      pending: "Pending",
+      pending: "Ready to schedule",
+      blocked: "Blocked",
+      locked: "Waiting for lock",
+      paused: "Goal paused",
+      approval: "Awaiting approval",
+      unknown: "Unknown",
       running: "Running",
       needs_input: "Needs Input",
       needs_review: "Needs Review",
@@ -3660,11 +3745,51 @@ const ZH_MESSAGES: Messages = {
     verifyHeading: "以下验证命令需你确认后才会启动执行",
     blockedByLabel: "前置依赖",
     lockLabel: "资源锁",
+    attemptLabel: "尝试次数",
+    retryLabel: "重试",
+    leaseLabel: "租约到期",
     summaryLabel: "交付摘要",
     verifyOutputLabel: "验证输出",
     eventsHeading: "最近事件",
     roomBannerViewGoal: "查看目标",
     roomBannerProgress: "目标进度：{done}/{total} 已完成",
+    dag: {
+      heading: "任务依赖图",
+      empty: "该目标暂无子任务。",
+      hint: "选择任务查看依赖路径，拖动画布平移。",
+      upstream: "上游",
+      downstream: "下游",
+      zoomIn: "放大",
+      zoomOut: "缩小",
+      reset: "重置为 100%",
+      fit: "适应画布",
+      expand: "专注视图",
+      collapse: "退出专注视图",
+      locate: "在图中定位",
+      details: "任务详情",
+      distribution: "任务状态分布",
+      nextStatus: "{status}（共 {count} 个）· 定位下一个同状态任务",
+      canvas: "任务依赖图，可用方向键滚动。",
+      minimap: "任务小地图，点击跳转或拖动可视区域框平移。",
+      issues: "有 {count} 个任务的依赖数据异常",
+      invalid: "任务标识或依赖数据无效",
+      duplicateKey: "任务标识重复",
+      duplicateDependency: "重复依赖已合并",
+      unresolved: "前置任务不存在或标识不唯一",
+      cycle: "存在循环依赖，已隐藏环内连线",
+      blockedByDependency: "等待 {tasks}",
+      blockedByFailed: "被失败的上游任务阻塞：{tasks}",
+      blockedByCancelled: "被取消的上游任务阻塞：{tasks}",
+      blockedByLock: "等待资源锁，当前持有者：{holder}",
+      blockedByInvalid: "依赖数据无效，无法调度",
+      locateBlocker: "定位阻塞任务",
+      search: "查找任务",
+      searchPlaceholder: "搜索标识、标题或负责人",
+      searchCount: "匹配 {matches}/{total}",
+      searchAll: "共 {total} 个任务",
+      clearSearch: "清空任务查找",
+      nextMatch: "定位下一个匹配任务",
+    },
     statuses: {
       pending_approval: "待审批启动",
       active: "执行中",
@@ -3675,7 +3800,12 @@ const ZH_MESSAGES: Messages = {
       cancelled: "已取消",
     },
     taskStatuses: {
-      pending: "排队等待",
+      pending: "可调度",
+      blocked: "等待前置任务",
+      locked: "等待资源锁",
+      paused: "目标已暂停",
+      approval: "等待审批",
+      unknown: "未知状态",
       running: "执行中",
       needs_input: "待回答",
       needs_review: "待验收",
