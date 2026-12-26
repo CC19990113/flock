@@ -1,0 +1,169 @@
+import { useEffect, useMemo, useState } from "react";
+import { Archive, ChevronRight, Hash, MessageSquare, Settings2, Target } from "lucide-react";
+import { formatTimestamp } from "../../../../api";
+import { Badge, Button, IconButton, SplitPane, UiSwitch } from "../../../../components/ui";
+import { fmt } from "../../../../i18n";
+import { usePreferences } from "../../../../PreferencesContext";
+import { useDesktop, useViewState, type LegacyPageProps, type Resource } from "../../../../runtime";
+import type { MessageSearchHit, Room } from "../../../../types";
+import type { RoomStore } from "../../stream/view";
+import { createDeliveryLock } from "../model";
+import { roomMessages } from "./messages";
+import { RoomDetails } from "./RoomDetails";
+import { Search } from "./Search";
+import { Timeline } from "./Timeline";
+import styles from "./Timeline.module.css";
+
+type ReadStatus = Pick<Resource<unknown>, "status" | "refreshing" | "error" | "retry">;
+export type RoomsPageProps = Omit<LegacyPageProps["rooms"], "liveStreams" | "recentWorkRecords"> & {
+  /** One store per desktop scope, fed and reconciled by the controller even while unmounted. */
+  store: RoomStore;
+  roomRead?: ReadStatus;
+  messageRead?: ReadStatus;
+};
+
+export function RoomsPage(props: RoomsPageProps) {
+  const { scopeId } = useDesktop();
+  return <Workspace key={scopeId} {...props} />;
+}
+
+function Workspace(props: RoomsPageProps) {
+  const {
+    rooms, selectedRoomId: id, onSelectRoom, store, peers, sessions, peerAvatars,
+    goalDetail, onOpenGoal, paused, approvalAlerts, roomRead, onCancelDelivery, onRetryDelivery,
+  } = props;
+  const { t, resolvedLocale } = usePreferences();
+  const labels = roomMessages[resolvedLocale];
+  const { navigate, route } = useDesktop();
+  const [showArchived, setArchived] = useViewState("rooms", "showArchived", false);
+  const [directory, setDirectory] = useState(!id);
+  const [details, setDetails] = useState<string | null>(null);
+  const [hit, setHit] = useState<MessageSearchHit | null>(null);
+  const [localLock] = useState(createDeliveryLock);
+  const lock = props.deliveryLock ?? localLock;
+  const actions = useMemo(() => ({
+    lock, onCancelDelivery, onRetryDelivery,
+  }), [lock, onCancelDelivery, onRetryDelivery]);
+  const room = rooms.find(r => r.id === id);
+  const goal = room?.goal_id && goalDetail?.goal.id === room.goal_id ? goalDetail : null;
+  const approvals = approvalAlerts.filter(a => a.room_id === id && id);
+  const archivedCount = rooms.filter(r => r.archived).length;
+  const ordered = rooms.filter(r => showArchived || !r.archived || r.id === id)
+    .sort((a, b) => b.updated_at - a.updated_at);
+
+  useEffect(() => {
+    setDirectory(!id);
+    if (room?.archived) setArchived(true);
+  }, [id, room?.archived, setArchived]);
+  useEffect(() => {
+    if (route.tab === "rooms" && route.roomId && route.roomId === id) setDirectory(false);
+    if (route.tab !== "rooms" || !route.messageId || route.roomId !== id) setHit(null);
+    setDetails(null);
+  }, [id, route]);
+
+  function select(next: string) {
+    setDirectory(false);
+    setHit(null);
+    onSelectRoom(next);
+  }
+
+  function locate(result: MessageSearchHit) {
+    setHit(result);
+    setDirectory(false);
+    navigate({ tab: "rooms", roomId: result.message.room_id, messageId: result.message.id });
+  }
+
+  const directoryTitle = fmt(t.rooms.roomsHeading, { count: ordered.length });
+  const list = <div className={styles.directory}>
+    <header className={styles.directoryHead}>
+      <h2>{directoryTitle}</h2>
+      <label className={styles.line}>
+        <UiSwitch size="sm" checked={showArchived} ariaLabel={t.rooms.showArchived}
+          onCheckedChange={checked => {
+            setArchived(checked);
+            if (!checked && room?.archived) select(rooms.find(r => !r.archived)?.id ?? "");
+          }} />
+        {archivedCount ? fmt(t.rooms.showArchivedCount, { count: archivedCount }) : t.rooms.showArchived}
+      </label>
+    </header>
+    {roomRead?.status === "error" && <div role="alert" className={styles.note}>
+      {roomRead.error?.message} {rooms.length > 0 && labels.stale}
+      <Button busy={roomRead.refreshing} onClick={() => void roomRead.retry()}>{labels.retry}</Button>
+    </div>}
+    {roomRead?.status === "loading" && <p role="status" className={styles.note}>{labels.refresh}</p>}
+    <div className={styles.roomList}>
+      {ordered.map(entry => <RoomRow key={entry.id} room={entry} active={entry.id === id} select={select} />)}
+      {!ordered.length && roomRead?.status !== "loading" && roomRead?.status !== "error" &&
+        <div className={styles.empty}>{archivedCount ? t.rooms.noActiveRooms : t.rooms.emptyTitle}</div>}
+    </div>
+  </div>;
+
+  const content = <div className={styles.content}>
+    <header className={styles.header}>
+      <div className={styles.line}>
+        <Hash size={18} aria-hidden />
+        <h2 className={styles.title} title={room?.title || id}>{room?.title ||
+          (id ? fmt(t.rooms.roomFallbackTitle, { id }) : directoryTitle)}</h2>
+        {room?.archived && <Badge>{t.rooms.archivedBadge}</Badge>}
+        {!!room?.cloud_opt_in_peers?.length && <Badge tone="warning">
+          {fmt(t.rooms.cloudOptInBadge, { count: room.cloud_opt_in_peers.length })}
+        </Badge>}
+        {room && <IconButton variant="ghost" aria-label={labels.details} title={labels.details}
+          onClick={() => setDetails(id)}><Settings2 size={18} aria-hidden /></IconButton>}
+      </div>
+      <Search key={id} rooms={rooms} roomId={id} onHit={locate} />
+      {goal && <div className={styles.line}>
+        <Target size={16} aria-hidden />
+        <strong>{goal.goal.title}</strong>
+        <Badge>{t.goals.statuses[goal.goal.status]}</Badge>
+        <span>{fmt(t.goals.roomBannerProgress, {
+          done: goal.tasks.filter(task => task.status === "done").length, total: goal.tasks.length,
+        })}</span>
+        {goal.tasks.filter(task => task.projection).slice(0, 2).map(task =>
+          <code key={task.id}>{task.projection?.projection_id}</code>)}
+        <Button variant="ghost" onClick={() => onOpenGoal
+          ? onOpenGoal(goal.goal.id) : navigate({ tab: "goals", goalId: goal.goal.id })}>
+          {t.goals.roomBannerViewGoal}
+        </Button>
+      </div>}
+      {paused && <Badge tone="warning">{t.rooms.killSwitchPill}</Badge>}
+      {approvals.map((alert, index) => <div className={styles.line} role="alert" key={alert.request_id ?? index}>
+        <Badge tone="warning">{t.rooms.approvalBlocked}</Badge>
+        @{alert.peer_id} · {alert.session_id} · {alert.reason}
+      </div>)}
+    </header>
+    {room ? <Timeline key={id} store={store} selectedRoomId={id}
+      messages={props.messages} messageRead={props.messageRead} deliveries={props.deliveries}
+      peers={peers} peerAvatars={peerAvatars} sessions={sessions}
+      hit={hit} actions={actions} clear={() => select(id)} />
+      : <p className={styles.empty}>{roomRead?.status === "loading" ? labels.refresh
+        : roomRead?.status === "error" ? roomRead.error?.message
+        : id ? labels.removed : t.rooms.emptyTitle}</p>}
+  </div>;
+
+  return <div className={styles.page} data-rooms-page="">
+    <SplitPane primary={list} secondary={content}
+      labels={{ primary: directoryTitle, secondary: labels.timeline }}
+      activePane={directory ? "primary" : "secondary"}
+      onPaneChange={pane => setDirectory(pane === "primary")} />
+    {room && details === id && <RoomDetails key={id} room={room} peers={peers}
+      onUpdateRoom={props.onUpdateRoom} onDeleteRoom={props.onDeleteRoom}
+      close={() => setDetails(null)} onArchived={() => {
+        if (!showArchived) select(rooms.find(r => !r.archived && r.id !== id)?.id ?? "");
+      }} />}
+  </div>;
+}
+
+function RoomRow({ room, active, select }: { room: Room; active: boolean; select: (id: string) => void }) {
+  const { t, resolvedLocale } = usePreferences();
+  const Icon = room.archived ? Archive : MessageSquare;
+  return <button type="button" data-room-id={room.id} aria-current={active || undefined}
+    className={styles.roomRow + " room-list-item"} onClick={() => select(room.id)}>
+    <Icon size={17} aria-hidden />
+    <span title={room.id}><strong>{room.title || room.id}</strong>
+      <small>{room.archived && t.rooms.archivedBadge + " · "}{formatTimestamp(room.updated_at, resolvedLocale)}
+        {" · "}{room.id}</small>
+    </span>
+    {active && <ChevronRight size={16} aria-hidden />}
+  </button>;
+}

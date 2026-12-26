@@ -1,4 +1,5 @@
 import schemaTemplate from "../../../adapters/gptbots-flock/openapi.json?raw";
+import type { CreateFederationTokenRequest } from "./types";
 
 export const cloudDefaults = {
   generic: "muse",
@@ -27,6 +28,24 @@ export const toolScopes = [
   "federation:rooms:read",
 ];
 export const bridgeScopes = ["cloud:inbox", "cloud:reply"];
+
+export function cloudTarget(provider: CloudKit, name: string) {
+  const displayName = name.trim() || cloudDefaults[provider];
+  const nodeId = displayName.toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
+  return { provider, displayName, nodeId: nodeId || "cloud-agent" };
+}
+
+export function cloudTokenRequest(
+  { provider, displayName, nodeId }: ReturnType<typeof cloudTarget>,
+): CreateFederationTokenRequest {
+  return {
+    label: provider === "generic" ? displayName : `${displayName} (${provider})`,
+    remote_node_id: nodeId,
+    preset: "cloud_peer",
+    scopes: provider === "generic" ? [...toolScopes, ...bridgeScopes]
+      : provider === "gptbots-tool" ? [...toolScopes] : [...bridgeScopes],
+  };
+}
 
 export function gptBotsSchema(baseUrl: string, node: string): string | null {
   let url: URL;

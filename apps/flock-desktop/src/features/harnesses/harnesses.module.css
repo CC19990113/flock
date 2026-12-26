@@ -1,0 +1,73 @@
+.page {
+  display: flex;
+  flex-direction: column;
+  min-inline-size: 0;
+  min-block-size: 0;
+  padding: var(--space-16);
+  gap: var(--space-12);
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.header,
+.row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  min-inline-size: 0;
+  gap: var(--space-8);
+}
+
+.header {
+  justify-content: space-between;
+}
+
+.title {
+  margin: 0;
+  font-size: var(--text-lg);
+  font-weight: 650;
+}
+
+.actions,
+.options {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: var(--space-12);
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+.actions {
+  flex: 1 1 auto;
+}
+
+.options {
+  padding-block-start: var(--space-12);
+  border-block-start: 1px solid var(--border-subtle);
+  font-size: var(--text-sm);
+}
+
+.options bdi,
+.scope {
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  font-weight: 400;
+}
+
+.scope {
+  margin: 0;
+  line-height: var(--line-height-sm);
+}
+
+.catalog {
+  /* Let the shell's page-scroll restore the reading position for longer lists. */
+  flex: 1 0 auto;
+  min-inline-size: 0;
+  min-block-size: 20rem;
+}
+
+.row > * {
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}

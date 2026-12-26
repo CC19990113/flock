@@ -1,10 +1,11 @@
-import React, { useEffect, useRef } from "react";
+import React, { useLayoutEffect, useRef } from "react";
 
 interface SessionGraphRingParticlesProps {
   pct: number;
   isDone: boolean;
   isError: boolean;
   active?: boolean;
+  className?: string;
 }
 
 type Rgb = [number, number, number];
@@ -87,24 +88,23 @@ export const SessionGraphRingParticles: React.FC<SessionGraphRingParticlesProps>
   isDone,
   isError,
   active = true,
+  className = "sg-orbit-canvas",
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const targetPctRef = useRef(pct);
-  const isDoneRef = useRef(isDone);
-  const isErrorRef = useRef(isError);
+  const running = active && !isDone && !isError;
 
-  targetPctRef.current = pct;
-  isDoneRef.current = isDone;
-  isErrorRef.current = isError;
+  useLayoutEffect(() => {
+    targetPctRef.current = pct;
+  }, [pct]);
 
-  useEffect(() => {
-    if (!active) return;
+  useLayoutEffect(() => {
+    if (!running) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
-    const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
     let width = 0;
     let height = 0;
     let dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -149,17 +149,7 @@ export const SessionGraphRingParticles: React.FC<SessionGraphRingParticlesProps>
         style.getPropertyValue("--teal"),
         isDark ? [45, 212, 191] : [13, 148, 136]
       );
-      const red = parseCssColor(
-        style.getPropertyValue("--red"),
-        isDark ? [248, 113, 113] : [220, 38, 38]
-      );
-      if (isErrorRef.current) {
-        palette = [red, [251, 146, 60], accent];
-      } else if (isDoneRef.current) {
-        palette = [green, teal, isDark ? [167, 243, 208] : green];
-      } else {
-        palette = [accent, green, teal];
-      }
+      palette = [accent, green, teal];
     };
 
     refreshPalette();
@@ -169,56 +159,21 @@ export const SessionGraphRingParticles: React.FC<SessionGraphRingParticlesProps>
       attributeFilter: ["data-theme", "data-ui-style"],
     });
 
-    if (reducedMotion) {
-      return () => {
-        ro.disconnect();
-        themeObserver.disconnect();
-      };
-    }
-
     const motes = createMotes(24);
     const sparks: SparkParticle[] = [];
     const dust: AmbientDust[] = [];
 
     let displayedPct = targetPctRef.current;
-    let prevDone = isDoneRef.current;
-    let prevError = isErrorRef.current;
     let sparkSpawnAccum = 0;
     let dustSpawnAccum = 0;
     let lastTime = performance.now();
-    let frameCount = 0;
     let rafId = 0;
-
-    const spawnBurst = (count: number) => {
-      for (let i = 0; i < count; i++) {
-        const baseAngle = (i / count) * Math.PI * 2 + (Math.random() - 0.5) * 0.2;
-        sparks.push({
-          angle: baseAngle,
-          radius: 40 + (Math.random() - 0.3) * 4,
-          vAngle: (Math.random() - 0.5) * 0.9,
-          vRadius: 24 + Math.random() * 34,
-          life: 0,
-          maxLife: 0.65 + Math.random() * 0.45,
-          size: 1.4 + Math.random() * 1.9,
-          colorIdx: i % 3,
-          bright: true,
-        });
-      }
-    };
+    let stopped = false;
 
     const tick = (now: number) => {
+      if (stopped) return;
       const dt = Math.min(0.05, Math.max(0.004, (now - lastTime) / 1000));
       lastTime = now;
-      frameCount++;
-
-      if (prevDone !== isDoneRef.current || prevError !== isErrorRef.current || frameCount % 45 === 0) {
-        if (!prevDone && isDoneRef.current && !isErrorRef.current) {
-          spawnBurst(30);
-        }
-        prevDone = isDoneRef.current;
-        prevError = isErrorRef.current;
-        refreshPalette();
-      }
 
       if (width > 0 && height > 0) {
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -237,14 +192,12 @@ export const SessionGraphRingParticles: React.FC<SessionGraphRingParticlesProps>
         ctx.save();
         ctx.globalCompositeOperation = isDark ? "lighter" : "source-over";
 
-        const doneNow = isDoneRef.current;
-        const errorNow = isErrorRef.current;
         const t = now / 1000;
 
         // 1. Orbital perimeter motes (strictly outside text inner area)
         for (let i = 0; i < motes.length; i++) {
           const m = motes[i];
-          m.angle += m.angularVel * dt * (doneNow ? 0.45 : 1);
+          m.angle += m.angularVel * dt;
           const radialOffset =
             (m.radiusOffset + Math.sin(t * m.wobbleFreq + m.phase) * m.wobbleAmp) * scale;
           const r = Math.max(minSafeR, ringR + radialOffset);
@@ -276,7 +229,7 @@ export const SessionGraphRingParticles: React.FC<SessionGraphRingParticlesProps>
         }
 
         // 2. Ambient outward energy dust while syncing
-        if (!doneNow && !errorNow) {
+        {
           dustSpawnAccum += dt * 14;
           while (dustSpawnAccum >= 1 && dust.length < 18) {
             dustSpawnAccum -= 1;
@@ -317,7 +270,7 @@ export const SessionGraphRingParticles: React.FC<SessionGraphRingParticlesProps>
         }
 
         // 3. Arc-tip comet sparks & luminous head
-        if (!doneNow && !errorNow && displayedPct > 1) {
+        if (displayedPct > 1) {
           sparkSpawnAccum += dt * 42;
           while (sparkSpawnAccum >= 1 && sparks.length < 44) {
             sparkSpawnAccum -= 1;
@@ -353,7 +306,7 @@ export const SessionGraphRingParticles: React.FC<SessionGraphRingParticlesProps>
           ctx.fill();
         }
 
-        // 4. Update & draw sparks (both arc-tip sparks & completion burst)
+        // 4. Update and draw arc-tip sparks
         for (let i = sparks.length - 1; i >= 0; i--) {
           const s = sparks[i];
           s.life += dt;
@@ -396,11 +349,12 @@ export const SessionGraphRingParticles: React.FC<SessionGraphRingParticlesProps>
 
     rafId = window.requestAnimationFrame(tick);
     return () => {
+      stopped = true;
       window.cancelAnimationFrame(rafId);
       ro.disconnect();
       themeObserver.disconnect();
     };
-  }, [active]);
+  }, [running]);
 
-  return <canvas ref={canvasRef} className="sg-orbit-canvas" aria-hidden="true" />;
+  return running ? <canvas ref={canvasRef} className={className} aria-hidden="true" /> : null;
 };

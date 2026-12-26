@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   AlertTriangle,
   Archive,
@@ -16,7 +16,10 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { api, formatTimestamp, isTauriEnv } from "../api";
+import { api, formatTimestamp } from "../api";
+import { createDeliveryLock } from "../features/rooms/timeline/model";
+import { roomMessages as timelineLabels } from "../features/rooms/timeline/view/messages";
+import { copyToClipboard, openSession } from "../features/rooms/timeline/view/session";
 import {
   getHarnessMeta,
   getHarnessShortLabel,
@@ -26,6 +29,7 @@ import { SelectDropdown } from "./Dropdown";
 import { PeerAvatar } from "./PeerAvatar";
 import { WorkRecordPanel } from "./WorkRecordPanel";
 import { ConfirmDialog } from "./ui/AlertDialog";
+import { Badge } from "./ui";
 import { UiSwitch } from "./ui/Switch";
 import { UiTooltip } from "./ui/Tooltip";
 import { usePreferences } from "../PreferencesContext";
@@ -45,39 +49,6 @@ import type {
   WorkRecordStep,
 } from "../types";
 
-interface OpenInHarnessResult {
-  mode: "terminal_session" | "app_activated" | "copied_fallback" | string;
-  target: string;
-  session_id?: string | null;
-  command?: string | null;
-  message: string;
-}
-
-async function copyToClipboard(text: string): Promise<boolean> {
-  if (!text) return false;
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    // Fall back to textarea copy below
-  }
-  try {
-    const ta = document.createElement("textarea");
-    ta.value = text;
-    ta.style.position = "fixed";
-    ta.style.opacity = "0";
-    document.body.appendChild(ta);
-    ta.select();
-    const ok = document.execCommand("copy");
-    document.body.removeChild(ta);
-    return ok;
-  } catch {
-    return false;
-  }
-}
-
 interface RoomsViewProps {
   rooms: Room[];
   selectedRoomId: string;
@@ -94,6 +65,8 @@ interface RoomsViewProps {
   onDeleteRoom: (id: string) => Promise<void>;
   onCancelDelivery?: (id: string) => Promise<void>;
   onRetryDelivery?: (id: string) => Promise<void>;
+  /** Share the UI lock with the queue across route changes. Acquire it only once per action. */
+  deliveryLock?: ReturnType<typeof createDeliveryLock>;
   peerAvatars?: Record<string, string>;
   goalDetail?: GoalDetail | null;
   onOpenGoal?: (goalId: string) => void;
@@ -138,6 +111,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
   onDeleteRoom,
   onCancelDelivery,
   onRetryDelivery,
+  deliveryLock: sharedLock,
   peerAvatars,
   goalDetail,
   onOpenGoal,
@@ -157,7 +131,11 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
   const [searchHits, setSearchHits] = useState<MessageSearchHit[] | null>(null);
   const [lastSearchedQuery, setLastSearchedQuery] = useState("");
   const [toastMessage, setToastMessage] = useState<string | null>(null);
-  const [busyDeliveryId, setBusyDeliveryId] = useState<string | null>(null);
+  const [localLock] = useState(createDeliveryLock);
+  const deliveryLock = sharedLock ?? localLock;
+  const busyDeliveries = useSyncExternalStore(
+    deliveryLock.subscribe, deliveryLock.getSnapshot, deliveryLock.getSnapshot,
+  );
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
   const [cloudOptInOverrides, setCloudOptInOverrides] = useState<
     Record<string, string[]>
@@ -171,6 +149,15 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
   const lastRoomIdRef = useRef(selectedRoomId);
   const toastTimerRef = useRef<number | null>(null);
   const copiedRoomTimerRef = useRef<number | null>(null);
+  const searchGeneration = useRef(0);
+  const [searchError, setSearchError] = useState("");
+
+  useEffect(() => {
+    setSearchHits(null);
+    setSearchError("");
+    setSearching(false);
+    return () => { searchGeneration.current++; };
+  }, [searchQuery, searchScope, selectedRoomId]);
 
   useEffect(() => {
     return () => {
@@ -273,12 +260,13 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
   const deliveriesByMessage = useMemo(() => {
     const map = new Map<string, DeliveryRecord[]>();
     for (const d of deliveries) {
+      if (d.room_id !== selectedRoomId) continue;
       const arr = map.get(d.message_id) ?? [];
       arr.push(d);
       map.set(d.message_id, arr);
     }
     return map;
-  }, [deliveries]);
+  }, [deliveries, selectedRoomId]);
 
   const activeStreams = useMemo(
     () =>
@@ -411,48 +399,9 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
   };
 
   const handleOpenInApp = async (peerId: string, sessionId?: string | null) => {
-    const matchedPeer = peers.find((p) => p.id === peerId);
-    const kind = matchedPeer?.harness_kind ?? resolvePeerHarnessKind(peerId, peers);
-    const dispatchPreference = matchedPeer?.permissions.dispatch_preference ?? null;
-    const workspacePath =
-      sessions.find(
-        (s) => s.peer_id === peerId && (!sessionId || s.session_id === sessionId)
-      )?.workspace_path ?? null;
-
-    if (!isTauriEnv()) {
-      if (sessionId) {
-        const ok = await copyToClipboard(sessionId);
-        if (ok) {
-          showToast(t.rooms.copiedSessionToast);
-        }
-      }
-      return;
-    }
-
-    try {
-      const { invoke } = await import("@tauri-apps/api/core");
-      const res = await invoke<OpenInHarnessResult>("open_in_harness", {
-        harnessKind: kind === "remote" ? peerId : kind,
-        sessionId: sessionId ?? null,
-        workspacePath,
-        dispatchPreference,
-      });
-      if (res.mode === "terminal_session") {
-        showToast(fmt(t.rooms.openedTerminalToast, { target: res.target }));
-      } else if (res.mode === "app_activated") {
-        if (sessionId) {
-          await copyToClipboard(sessionId);
-          showToast(fmt(t.rooms.openedAppCopiedToast, { target: res.target }));
-        } else {
-          showToast(fmt(t.rooms.openedAppToast, { target: res.target }));
-        }
-      } else {
-        await copyToClipboard(res.command || sessionId || "");
-        showToast(t.rooms.copiedFallbackToast);
-      }
-    } catch {
-      showToast(t.rooms.openFailedToast);
-    }
+    showToast(await openSession(
+      peerId, sessionId, peers, sessions, t.rooms, timelineLabels[resolvedLocale].copyFailed,
+    ));
   };
 
   const handleSaveRename = async () => {
@@ -523,6 +472,8 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
   const handleSearchMessages = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     const q = searchQuery.trim();
+    const request = ++searchGeneration.current;
+    setSearchError("");
     if (!q) {
       setSearchHits(null);
       setLastSearchedQuery("");
@@ -535,13 +486,15 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
         searchScope === "current" && selectedRoomId ? selectedRoomId : undefined,
         50
       );
+      if (request !== searchGeneration.current) return;
       setSearchHits(hits);
       setLastSearchedQuery(q);
-    } catch {
-      setSearchHits([]);
-      setLastSearchedQuery(q);
+    } catch (error) {
+      if (request === searchGeneration.current) {
+        setSearchError(error instanceof Error ? error.message : timelineLabels[resolvedLocale].actionFailed);
+      }
     } finally {
-      setSearching(false);
+      if (request === searchGeneration.current) setSearching(false);
     }
   };
 
@@ -549,12 +502,11 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
     id: string,
     fn?: (deliveryId: string) => Promise<void>
   ) => {
-    if (!fn || busyDeliveryId) return;
-    setBusyDeliveryId(id);
+    if (!fn) return;
     try {
-      await fn(id);
-    } finally {
-      setBusyDeliveryId(null);
+      await deliveryLock.run(id, fn);
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : timelineLabels[resolvedLocale].actionFailed);
     }
   };
 
@@ -579,6 +531,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
           <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer" }}>
             <UiSwitch
               size="sm"
+              ariaLabel={t.rooms.showArchived}
               checked={showArchived}
               onCheckedChange={(checked) => {
                 setShowArchived(checked);
@@ -606,47 +559,27 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
             </div>
           ) : (
             sortedRooms.map((room) => (
-              <div
-                key={room.id}
-                role="button"
-                tabIndex={0}
-                className={`list-row room-list-item ${selectedRoomId === room.id ? "active" : ""}`}
-                onClick={() => onSelectRoom(room.id)}
-                onKeyDown={(e) => {
-                  if (
-                    e.target === e.currentTarget &&
-                    (e.key === "Enter" || e.key === " ")
-                  ) {
-                    e.preventDefault();
-                    onSelectRoom(room.id);
-                  }
-                }}
-              >
-                <div className="list-row-top">
-                  <span className="list-row-title">{room.title || room.id}</span>
-                  {(room.cloud_opt_in_peers?.length ?? 0) > 0 && (
-                    <span
-                      className="pill"
-                      style={{
-                        fontSize: 10,
-                        padding: "1px 6px",
-                        background: "rgba(245, 158, 11, 0.14)",
-                        color: "#d97706",
-                      }}
-                    >
-                      {fmt(t.rooms.cloudOptInBadge, {
-                        count: room.cloud_opt_in_peers?.length ?? 0,
-                      })}
-                    </span>
-                  )}
-                  {room.archived && (
-                    <span className="pill slate">{t.rooms.archivedBadge}</span>
-                  )}
-                </div>
-                <div className="list-row-sub">
-                  <span className="mono" title={room.id}>{room.id}</span>
-                  <span>{formatTimestamp(room.updated_at, resolvedLocale)}</span>
-                </div>
+              <div key={room.id} className="room-list-item">
+                <button
+                  type="button"
+                  aria-current={selectedRoomId === room.id || undefined}
+                  className={`list-row ${selectedRoomId === room.id ? "active" : ""}`}
+                  onClick={() => onSelectRoom(room.id)}
+                >
+                  <span className="list-row-top">
+                    <span className="list-row-title">{room.title || room.id}</span>
+                    {!!room.cloud_opt_in_peers?.length && (
+                      <Badge tone="warning">
+                        {fmt(t.rooms.cloudOptInBadge, { count: room.cloud_opt_in_peers.length })}
+                      </Badge>
+                    )}
+                    {room.archived && <span className="pill slate">{t.rooms.archivedBadge}</span>}
+                  </span>
+                  <span className="list-row-sub">
+                    <span className="mono" title={room.id}>{room.id}</span>
+                    <span>{formatTimestamp(room.updated_at, resolvedLocale)}</span>
+                  </span>
+                </button>
                 <div className="room-row-actions">
                   <UiTooltip
                     content={room.archived ? t.rooms.unarchiveRoom : t.rooms.archiveRoom}
@@ -974,12 +907,14 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
               className="input"
               style={{ width: "100%", height: 28, padding: "4px 10px 4px 28px", fontSize: "var(--text-sm)" }}
               placeholder={t.rooms.searchPlaceholder}
+              aria-label={t.rooms.searchPlaceholder}
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
             />
           </div>
           <SelectDropdown
             size="sm"
+            ariaLabel={timelineLabels[resolvedLocale].scope}
             value={searchScope}
             options={
               selectedRoomId
@@ -1065,6 +1000,9 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
           </div>
         )}
 
+        {searchError && <div className="ui-error" role="alert">
+          {searchError} {searchHits && timelineLabels[resolvedLocale].stale}
+        </div>}
         {searchHits !== null && (
           <div
             style={{
@@ -1088,7 +1026,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
             ) : (
               searchHits.map((hit) => (
                 <div
-                  key={hit.message.id}
+                  key={JSON.stringify([hit.message.room_id, hit.message.id])}
                   style={{
                     display: "flex",
                     alignItems: "center",
@@ -1271,7 +1209,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
                               const canRetry =
                                 Boolean(onRetryDelivery) &&
                                 RETRYABLE_DELIVERY_STATUSES.has(d.status);
-                              const busy = busyDeliveryId === d.id;
+                              const busy = busyDeliveries.has(d.id);
                               const waitReason =
                                 d.remote_wait_reason || d.wait_reason || null;
                               const isWaiting =

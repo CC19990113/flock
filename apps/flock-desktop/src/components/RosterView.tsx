@@ -15,6 +15,9 @@ import { MultiSelectDropdown, SelectDropdown, type DropdownOption } from "./Drop
 import { PeerAvatar } from "./PeerAvatar";
 import { ConfirmDialog } from "./ui/AlertDialog";
 import { UiSwitch } from "./ui/Switch";
+import type { ImmediatePermissionKey as BooleanPermissionKey } from "../features/roster/model";
+import { useRosterEditor } from "../features/roster/view/useRosterEditor";
+import { RosterLeaveDialog } from "../features/roster/view/RosterLeaveDialog";
 import type {
   DispatchPreference,
   ElicitationPolicy,
@@ -27,55 +30,12 @@ import type {
 
 interface RosterViewProps {
   peers: PeerStatusSummary[];
+  peerId?: string;
   harnesses?: HarnessDetection[];
   onSavePeer: (peer: PeerProfile) => Promise<void>;
   onDeletePeer: (id: string) => Promise<void>;
   peerAvatars?: Record<string, string>;
 }
-
-const DEFAULT_NEW_PEER: PeerProfile = {
-  id: "",
-  display_name: "",
-  aliases: [],
-  harness_kind: "remote",
-  capabilities: ["chat"],
-  description: "",
-  endpoint: { kind: "remote", url: "" },
-  permissions: {
-    can_be_called: true,
-    can_initiate: true,
-    allow_new_session: true,
-    allow_reuse_session: true,
-    allowed_callers: null,
-    max_autonomous_hops: 8,
-    debounce_ms: 2000,
-    dispatch_preference: "app_first",
-    elicitation_policy: "approve_computer_use",
-    skip_permissions: false,
-  },
-};
-
-type BooleanPermissionKey =
-  | "can_be_called"
-  | "can_initiate"
-  | "allow_new_session"
-  | "allow_reuse_session"
-  | "skip_permissions";
-
-function toPeerProfile(found: PeerStatusSummary): PeerProfile {
-  return {
-    id: found.id,
-    display_name: found.display_name,
-    aliases: [...(found.aliases ?? [])],
-    harness_kind: found.harness_kind,
-    capabilities: [...found.capabilities],
-    description: found.description,
-    endpoint: found.endpoint,
-    permissions: { ...found.permissions },
-  };
-}
-
-type RosterTab = "local" | "remote" | "cloud";
 
 function isCloudPullEndpoint(peer: {
   harness_kind: HarnessKind;
@@ -84,45 +44,26 @@ function isCloudPullEndpoint(peer: {
   return peer.endpoint.kind === "cloud_pull" || peer.harness_kind === "cloud";
 }
 
-function classifyPeerTab(peer: {
-  harness_kind: HarnessKind;
-  endpoint: PeerEndpoint;
-}): RosterTab {
-  if (isCloudPullEndpoint(peer)) return "cloud";
-  if (peer.endpoint.kind === "remote" || peer.harness_kind === "remote") {
-    return "remote";
-  }
-  return "local";
-}
-
 export const RosterView: React.FC<RosterViewProps> = ({
   peers,
+  peerId,
   harnesses,
   onSavePeer,
   onDeletePeer,
   peerAvatars,
 }) => {
   const { t, resolvedLocale } = usePreferences();
-  const [activeTab, setActiveTab] = useState<RosterTab>("local");
-  const [selectedId, setSelectedId] = useState<string>("");
-  const [draft, setDraft] = useState<PeerProfile | null>(null);
-  const [isNew, setIsNew] = useState(false);
-  const [newAlias, setNewAlias] = useState("");
-  const [newCap, setNewCap] = useState("");
-  const [allowedCallers, setAllowedCallers] = useState<string[]>([]);
-  const [saving, setSaving] = useState(false);
-  const [togglingPerm, setTogglingPerm] = useState<string | null>(null);
-  const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
+  const {
+    activeTab, selectedId, filteredPeers, tabCounts, current: draft, selectedRecord, isNew,
+    newAlias, setNewAlias, newCapability: newCap, setNewCapability: setNewCap,
+    updateCurrent, updatePermission,
+    busy, writing: saving, submit: handleSave, confirmDelete: handleDelete,
+    deleteOpen: deleteConfirmOpen, setDeleteOpen: setDeleteConfirmOpen,
+    requestLeave, leaveDialog,
+  } = useRosterEditor({ peers, peerId, onSavePeer, onDeletePeer });
+  const allowedCallers = draft?.permissions.allowed_callers ?? [];
   const [fetchedHarnesses, setFetchedHarnesses] = useState<HarnessDetection[]>([]);
   const fallbackFetchedRef = useRef(false);
-  const loadedPeerIdRef = useRef<string>("");
-  const loadedServerProfileRef = useRef<PeerProfile | null>(null);
-  const loadedServerKeyRef = useRef<string>("");
-  const draftRef = useRef<PeerProfile | null>(null);
-  const allowedCallersRef = useRef<string[]>([]);
-
-  draftRef.current = draft;
-  allowedCallersRef.current = allowedCallers;
 
   useEffect(() => {
     if (harnesses && harnesses.length > 0) return;
@@ -199,191 +140,6 @@ export const RosterView: React.FC<RosterViewProps> = ({
     return found && isCloudPullEndpoint(found) ? found : undefined;
   }, [peers, draft, isNew]);
 
-  const tabCounts = useMemo(() => {
-    const counts = { local: 0, remote: 0, cloud: 0 };
-    for (const p of peers) {
-      counts[classifyPeerTab(p)] += 1;
-    }
-    return counts;
-  }, [peers]);
-
-  const filteredPeers = useMemo(
-    () => peers.filter((p) => classifyPeerTab(p) === activeTab),
-    [peers, activeTab]
-  );
-
-  useEffect(() => {
-    if (isNew) return;
-    if (filteredPeers.length === 0) {
-      if (selectedId) setSelectedId("");
-      return;
-    }
-    if (!selectedId || !filteredPeers.some((p) => p.id === selectedId)) {
-      setSelectedId(filteredPeers[0].id);
-    }
-  }, [filteredPeers, selectedId, isNew]);
-
-  useEffect(() => {
-    if (isNew) {
-      loadedPeerIdRef.current = "";
-      loadedServerProfileRef.current = null;
-      loadedServerKeyRef.current = "";
-      return;
-    }
-    const found = peers.find((p) => p.id === selectedId);
-    if (!found) {
-      loadedPeerIdRef.current = "";
-      loadedServerProfileRef.current = null;
-      loadedServerKeyRef.current = "";
-      setDraft(null);
-      setAllowedCallers([]);
-      return;
-    }
-
-    const profile = toPeerProfile(found);
-    const serverKey = JSON.stringify(profile);
-    const peerSwitched =
-      loadedPeerIdRef.current !== selectedId || draftRef.current === null;
-
-    if (!peerSwitched && loadedServerKeyRef.current === serverKey) {
-      return;
-    }
-
-    const prevServer = loadedServerProfileRef.current;
-    loadedPeerIdRef.current = selectedId;
-    loadedServerProfileRef.current = profile;
-    loadedServerKeyRef.current = serverKey;
-
-    if (peerSwitched || !prevServer || !draftRef.current) {
-      setDraft(profile);
-      setNewAlias("");
-      setAllowedCallers(
-        profile.permissions.allowed_callers
-          ? [...profile.permissions.allowed_callers]
-          : []
-      );
-      return;
-    }
-
-    const currentDraft = draftRef.current;
-    const prevCallers = prevServer.permissions.allowed_callers ?? [];
-    const currentCallers = allowedCallersRef.current;
-    const callersDirty =
-      JSON.stringify(currentCallers) !== JSON.stringify(prevCallers);
-
-    const hasDraftEdits =
-      currentDraft.display_name !== prevServer.display_name ||
-      JSON.stringify(currentDraft.aliases ?? []) !==
-        JSON.stringify(prevServer.aliases ?? []) ||
-      currentDraft.description !== prevServer.description ||
-      JSON.stringify(currentDraft.capabilities) !==
-        JSON.stringify(prevServer.capabilities) ||
-      JSON.stringify(currentDraft.endpoint) !==
-        JSON.stringify(prevServer.endpoint) ||
-      JSON.stringify({
-        ...currentDraft.permissions,
-        allowed_callers: currentCallers.length > 0 ? currentCallers : null,
-      }) !==
-        JSON.stringify({
-          ...prevServer.permissions,
-          allowed_callers: prevCallers.length > 0 ? prevCallers : null,
-        });
-
-    if (!hasDraftEdits && !callersDirty) {
-      setDraft(profile);
-      setAllowedCallers(
-        profile.permissions.allowed_callers
-          ? [...profile.permissions.allowed_callers]
-          : []
-      );
-      return;
-    }
-
-    // Preserve local unsaved edits while merging server changes on untouched fields.
-    setDraft((prev) => {
-      if (!prev) return profile;
-      const mergedPermissions = { ...prev.permissions };
-      const permKeys: (keyof PeerProfile["permissions"])[] = [
-        "can_be_called",
-        "can_initiate",
-        "allow_new_session",
-        "allow_reuse_session",
-        "skip_permissions",
-        "max_autonomous_hops",
-        "debounce_ms",
-        "max_retries",
-        "retry_backoff_ms",
-        "dispatch_preference",
-        "elicitation_policy",
-      ];
-      for (const k of permKeys) {
-        if (
-          JSON.stringify(prev.permissions[k]) ===
-          JSON.stringify(prevServer.permissions[k])
-        ) {
-          (mergedPermissions as Record<string, unknown>)[k] =
-            profile.permissions[k];
-        }
-      }
-      return {
-        ...prev,
-        display_name:
-          prev.display_name === prevServer.display_name
-            ? profile.display_name
-            : prev.display_name,
-        aliases:
-          JSON.stringify(prev.aliases ?? []) ===
-          JSON.stringify(prevServer.aliases ?? [])
-            ? [...(profile.aliases ?? [])]
-            : prev.aliases,
-        capabilities:
-          JSON.stringify(prev.capabilities) ===
-          JSON.stringify(prevServer.capabilities)
-            ? [...profile.capabilities]
-            : prev.capabilities,
-        description:
-          prev.description === prevServer.description
-            ? profile.description
-            : prev.description,
-        endpoint:
-          JSON.stringify(prev.endpoint) ===
-          JSON.stringify(prevServer.endpoint)
-            ? profile.endpoint
-            : prev.endpoint,
-        permissions: mergedPermissions,
-      };
-    });
-
-    if (!callersDirty) {
-      setAllowedCallers(
-        profile.permissions.allowed_callers
-          ? [...profile.permissions.allowed_callers]
-          : []
-      );
-    }
-  }, [selectedId, peers, isNew]);
-
-  const startNewPeer = () => {
-    setIsNew(true);
-    setSelectedId("");
-    const base = structuredClone(DEFAULT_NEW_PEER);
-    if (activeTab === "cloud") {
-      base.harness_kind = "cloud";
-      base.endpoint = { kind: "cloud_pull" };
-      base.permissions.can_be_called = false;
-    }
-    setDraft(base);
-    setNewAlias("");
-    setNewCap("");
-    setAllowedCallers([]);
-  };
-
-  const selectExistingPeer = (id: string) => {
-    setIsNew(false);
-    setNewAlias("");
-    setSelectedId(id);
-  };
-
   const validateSingleAlias = (raw: string, selfId: string): string | null => {
     const cleaned = raw.trim().replace(/^@+/, "").trim().toLowerCase();
     if (!cleaned) return null;
@@ -429,15 +185,14 @@ export const RosterView: React.FC<RosterViewProps> = ({
       }
     }
     if (changed) {
-      setDraft({ ...draft, aliases: current });
+      updateCurrent({ aliases: current });
     }
     setNewAlias("");
   };
 
   const removeAlias = (alias: string) => {
     if (!draft) return;
-    setDraft({
-      ...draft,
+    updateCurrent({
       aliases: (draft.aliases ?? []).filter((a) => a !== alias),
     });
   };
@@ -446,171 +201,16 @@ export const RosterView: React.FC<RosterViewProps> = ({
     const tag = newCap.trim();
     if (!tag || !draft) return;
     if (!draft.capabilities.includes(tag)) {
-      setDraft({ ...draft, capabilities: [...draft.capabilities, tag] });
+      updateCurrent({ capabilities: [...draft.capabilities, tag] });
     }
     setNewCap("");
   };
 
   const removeCapability = (tag: string) => {
     if (!draft) return;
-    setDraft({
-      ...draft,
+    updateCurrent({
       capabilities: draft.capabilities.filter((c) => c !== tag),
     });
-  };
-
-  const handleSave = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!draft || !draft.id.trim()) return;
-    setSaving(true);
-    try {
-      const callers = Array.from(
-        new Set(allowedCallers.map((s) => s.trim()).filter(Boolean))
-      );
-
-      const normalizedAliases: string[] = [];
-      for (const raw of draft.aliases ?? []) {
-        const valid = validateSingleAlias(raw, draft.id.trim());
-        if (!valid) {
-          setSaving(false);
-          return;
-        }
-        if (!normalizedAliases.includes(valid)) {
-          normalizedAliases.push(valid);
-        }
-      }
-
-      if (draft.endpoint.kind === "remote" && !draft.endpoint.url.trim()) {
-        toast.error(t.roster.remoteUrlRequired);
-        setSaving(false);
-        return;
-      }
-
-      const payload: PeerProfile = {
-        ...draft,
-        id: draft.id.trim(),
-        display_name: draft.display_name.trim() || draft.id.trim(),
-        aliases: normalizedAliases,
-        endpoint:
-          draft.endpoint.kind === "remote"
-            ? {
-                ...draft.endpoint,
-                url: draft.endpoint.url.trim(),
-                remote_peer_id:
-                  draft.endpoint.remote_peer_id?.trim() || undefined,
-                auth_ref: draft.endpoint.auth_ref?.trim() || undefined,
-              }
-            : draft.endpoint.kind === "cloud_pull"
-              ? {
-                  ...draft.endpoint,
-                  node_id: draft.endpoint.node_id?.trim() || undefined,
-                  token_id: draft.endpoint.token_id?.trim() || undefined,
-                }
-              : draft.endpoint,
-        permissions: {
-          ...draft.permissions,
-          allowed_callers: callers.length > 0 ? callers : null,
-          max_autonomous_hops: Math.max(1, Number(draft.permissions.max_autonomous_hops) || 8),
-          debounce_ms: Math.max(0, Number(draft.permissions.debounce_ms) || 0),
-        },
-      };
-
-      await onSavePeer(payload);
-      loadedPeerIdRef.current = payload.id;
-      loadedServerProfileRef.current = payload;
-      loadedServerKeyRef.current = JSON.stringify(payload);
-      setIsNew(false);
-      setActiveTab(classifyPeerTab(payload));
-      setSelectedId(payload.id);
-      toast.success(fmt(t.roster.savedFeedback, { id: payload.id }));
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const handleTogglePermission = async (
-    key: BooleanPermissionKey,
-    checked: boolean
-  ) => {
-    const current = draftRef.current;
-    if (!current) return;
-    const prevValue = Boolean(current.permissions[key]);
-
-    setDraft((prev) =>
-      prev
-        ? {
-            ...prev,
-            permissions: {
-              ...prev.permissions,
-              [key]: checked,
-            },
-          }
-        : prev
-    );
-
-    if (isNew) return;
-
-    const found = peers.find((p) => p.id === current.id);
-    if (!found) return;
-
-    const payload: PeerProfile = {
-      ...toPeerProfile(found),
-      permissions: {
-        ...found.permissions,
-        [key]: checked,
-      },
-    };
-
-    setTogglingPerm(key);
-    try {
-      await onSavePeer(payload);
-      loadedServerProfileRef.current = payload;
-      loadedServerKeyRef.current = JSON.stringify(payload);
-      if (key === "skip_permissions") {
-        toast.success(
-          fmt(
-            checked
-              ? t.harnesses.skipPermissionsSavedOn
-              : t.harnesses.skipPermissionsSavedOff,
-            { name: found.display_name || found.id }
-          )
-        );
-      } else {
-        toast.success(fmt(t.roster.savedFeedback, { id: found.id }));
-      }
-    } catch (err) {
-      setDraft((prev) =>
-        prev
-          ? {
-              ...prev,
-              permissions: {
-                ...prev.permissions,
-                [key]: prevValue,
-              },
-            }
-          : prev
-      );
-      toast.error(err instanceof Error ? err.message : String(err));
-    } finally {
-      setTogglingPerm(null);
-    }
-  };
-
-  const handleDelete = async () => {
-    if (!draft || isNew) return;
-    setSaving(true);
-    try {
-      await onDeletePeer(draft.id);
-      setDeleteConfirmOpen(false);
-      setDraft(null);
-      setSelectedId("");
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSaving(false);
-    }
   };
 
   const callerOptions: DropdownOption[] = useMemo(
@@ -667,7 +267,7 @@ export const RosterView: React.FC<RosterViewProps> = ({
       <aside className="list-pane">
         <div className="pane-header">
           <span>{fmt(t.roster.peersHeading, { count: peers.length })}</span>
-          <button type="button" className="btn btn-sm" onClick={startNewPeer}>
+          <button type="button" className="btn btn-sm" disabled={busy} onClick={() => requestLeave({ type: "new" })}>
             <Plus size={13} />
             {t.roster.addBtn}
           </button>
@@ -688,10 +288,8 @@ export const RosterView: React.FC<RosterViewProps> = ({
                 role="tab"
                 aria-selected={active}
                 className={`roster-tab-btn ${active ? "active" : ""}`}
-                onClick={() => {
-                  setIsNew(false);
-                  setActiveTab(tab.id);
-                }}
+                disabled={busy}
+                onClick={() => requestLeave({ type: "tab", tab: tab.id })}
               >
                 <span>{tab.label}</span>
                 <span className="roster-tab-count">{tab.count}</span>
@@ -707,14 +305,15 @@ export const RosterView: React.FC<RosterViewProps> = ({
             const visualKind = resolvePeerHarnessKind(peer.id, peers);
             const meta = getHarnessMeta(visualKind);
             const isCloudPeer = isCloudPullEndpoint(peer);
-            const busy =
+            const peerBusy =
               Boolean(peer.busy) || (peer.unacked_deliveries ?? 0) > 0;
             return (
               <button
                 key={peer.id}
                 type="button"
                 className={`list-row ${!isNew && selectedId === peer.id ? "active" : ""}`}
-                onClick={() => selectExistingPeer(peer.id)}
+                disabled={busy}
+                onClick={() => requestLeave({ type: "peer", id: peer.id })}
               >
                 <div className="list-row-top">
                   <span className="list-row-title" style={{ display: "flex", alignItems: "center", gap: 6 }}>
@@ -766,7 +365,7 @@ export const RosterView: React.FC<RosterViewProps> = ({
                         {t.roster.cloudBadge}
                       </span>
                     )}
-                    {isCloudPeer && busy && (
+                    {isCloudPeer && peerBusy && (
                       <span className="pill amber" style={{ fontSize: 10, padding: "1px 6px" }}>
                         {t.roster.cloudBusyBadge}
                         {(peer.unacked_deliveries ?? 0) > 0
@@ -879,7 +478,7 @@ export const RosterView: React.FC<RosterViewProps> = ({
                       type="button"
                       className="btn btn-danger btn-sm"
                       onClick={() => setDeleteConfirmOpen(true)}
-                      disabled={saving}
+                      disabled={busy}
                     >
                       <Trash2 size={13} />
                       {t.roster.deleteBtn}
@@ -888,13 +487,16 @@ export const RosterView: React.FC<RosterViewProps> = ({
                   <button
                     type="submit"
                     className="btn btn-primary btn-sm"
-                    disabled={saving || !draft.id.trim()}
+                    disabled={busy || !draft.id.trim()}
                   >
                     <Save size={13} />
                     {saving ? t.roster.savingBtn : t.roster.saveBtn}
                   </button>
                 </div>
               </div>
+
+              {selectedRecord?.permission.error && <div role="alert">{selectedRecord.permission.error}</div>}
+              {selectedRecord?.saveError && <div role="alert">{selectedRecord.saveError}</div>}
 
               {draftIsCloudPull && (
                 <div
@@ -1027,7 +629,7 @@ export const RosterView: React.FC<RosterViewProps> = ({
                     value={draft.id}
                     disabled={!isNew}
                     placeholder={t.roster.peerIdPlaceholder}
-                    onChange={(e) => setDraft({ ...draft, id: e.target.value })}
+                    onChange={(e) => updateCurrent({ id: e.target.value })}
                   />
                 </label>
 
@@ -1038,7 +640,7 @@ export const RosterView: React.FC<RosterViewProps> = ({
                     value={draft.display_name}
                     placeholder={t.roster.displayNamePlaceholder}
                     onChange={(e) =>
-                      setDraft({ ...draft, display_name: e.target.value })
+                      updateCurrent({ display_name: e.target.value })
                     }
                   />
                 </label>
@@ -1066,14 +668,13 @@ export const RosterView: React.FC<RosterViewProps> = ({
                         } else {
                           nextEndpoint = { kind: "local" };
                         }
-                        setDraft({
-                          ...draft,
+                        updateCurrent({
                           harness_kind: kind,
                           endpoint: nextEndpoint,
                           permissions:
                             kind === "cloud"
-                              ? { ...draft.permissions, can_be_called: false }
-                              : draft.permissions,
+                              ? { can_be_called: false }
+                              : undefined,
                         });
                       }}
                     />
@@ -1092,8 +693,7 @@ export const RosterView: React.FC<RosterViewProps> = ({
                             value={cloudEndpoint.node_id ?? ""}
                             placeholder={t.roster.cloudNodeIdPlaceholder}
                             onChange={(e) =>
-                              setDraft({
-                                ...draft,
+                              updateCurrent({
                                 endpoint: {
                                   ...cloudEndpoint,
                                   node_id: e.target.value || undefined,
@@ -1110,8 +710,7 @@ export const RosterView: React.FC<RosterViewProps> = ({
                             value={cloudEndpoint.token_id ?? ""}
                             placeholder={t.roster.cloudTokenIdPlaceholder}
                             onChange={(e) =>
-                              setDraft({
-                                ...draft,
+                              updateCurrent({
                                 endpoint: {
                                   ...cloudEndpoint,
                                   token_id: e.target.value || undefined,
@@ -1148,8 +747,7 @@ export const RosterView: React.FC<RosterViewProps> = ({
                             value={remoteEndpoint.url}
                             placeholder={t.roster.remoteUrlPlaceholder}
                             onChange={(e) =>
-                              setDraft({
-                                ...draft,
+                              updateCurrent({
                                 endpoint: {
                                   ...remoteEndpoint,
                                   url: e.target.value,
@@ -1166,8 +764,7 @@ export const RosterView: React.FC<RosterViewProps> = ({
                             value={remoteEndpoint.remote_peer_id ?? ""}
                             placeholder={t.roster.remotePeerIdPlaceholder}
                             onChange={(e) =>
-                              setDraft({
-                                ...draft,
+                              updateCurrent({
                                 endpoint: {
                                   ...remoteEndpoint,
                                   remote_peer_id: e.target.value || undefined,
@@ -1191,8 +788,7 @@ export const RosterView: React.FC<RosterViewProps> = ({
                             }
                             onChange={(e) => {
                               const nextVal = e.target.value;
-                              setDraft({
-                                ...draft,
+                              updateCurrent({
                                 endpoint: {
                                   ...remoteEndpoint,
                                   auth_ref: nextVal
@@ -1217,7 +813,7 @@ export const RosterView: React.FC<RosterViewProps> = ({
                     value={draft.description}
                     placeholder={t.roster.descriptionPlaceholder}
                     onChange={(e) =>
-                      setDraft({ ...draft, description: e.target.value })
+                      updateCurrent({ description: e.target.value })
                     }
                   />
                 </label>
@@ -1379,9 +975,9 @@ export const RosterView: React.FC<RosterViewProps> = ({
                       <UiSwitch
                         id={switchId}
                         checked={Boolean(draft.permissions[key])}
-                        disabled={saving || togglingPerm === key}
+                        disabled={saving || selectedRecord?.permission.inFlight?.key === key}
                         onCheckedChange={(checked) =>
-                          void handleTogglePermission(key, checked)
+                          void updatePermission(key, checked)
                         }
                       />
                     </div>
@@ -1399,10 +995,8 @@ export const RosterView: React.FC<RosterViewProps> = ({
                     className="input mono"
                     value={draft.permissions.max_autonomous_hops}
                     onChange={(e) =>
-                      setDraft({
-                        ...draft,
+                      updateCurrent({
                         permissions: {
-                          ...draft.permissions,
                           max_autonomous_hops: Number(e.target.value),
                         },
                       })
@@ -1419,10 +1013,8 @@ export const RosterView: React.FC<RosterViewProps> = ({
                     className="input mono"
                     value={draft.permissions.debounce_ms}
                     onChange={(e) =>
-                      setDraft({
-                        ...draft,
+                      updateCurrent({
                         permissions: {
-                          ...draft.permissions,
                           debounce_ms: Number(e.target.value),
                         },
                       })
@@ -1441,10 +1033,8 @@ export const RosterView: React.FC<RosterViewProps> = ({
                         { value: "cli_only", label: t.harnesses.dispatchModes.cli_only },
                       ]}
                       onChange={(val) =>
-                        setDraft({
-                          ...draft,
+                        updateCurrent({
                           permissions: {
-                            ...draft.permissions,
                             dispatch_preference: val as DispatchPreference,
                           },
                         })
@@ -1477,10 +1067,8 @@ export const RosterView: React.FC<RosterViewProps> = ({
                         },
                       ]}
                       onChange={(val) =>
-                        setDraft({
-                          ...draft,
+                        updateCurrent({
                           permissions: {
-                            ...draft.permissions,
                             elicitation_policy: val as ElicitationPolicy,
                           },
                         })
@@ -1498,7 +1086,7 @@ export const RosterView: React.FC<RosterViewProps> = ({
                   <MultiSelectDropdown
                     values={allowedCallers}
                     options={callerOptions}
-                    onChange={setAllowedCallers}
+                    onChange={values => updateCurrent({ permissions: { allowed_callers: values.length ? values : null } })}
                     placeholder={t.roster.allowedCallersPlaceholder}
                     emptyText={t.roster.allowedCallersEmpty}
                     clearLabel={t.roster.clearSelection}
@@ -1511,6 +1099,7 @@ export const RosterView: React.FC<RosterViewProps> = ({
         )}
       </section>
 
+      <RosterLeaveDialog {...leaveDialog} />
       <ConfirmDialog
         open={deleteConfirmOpen && draft !== null && !isNew}
         onOpenChange={setDeleteConfirmOpen}
@@ -1529,3 +1118,7 @@ export const RosterView: React.FC<RosterViewProps> = ({
     </div>
   );
 };
+
+// Keep both public exports available to the routed and fallback entries.
+export { RosterPage } from "../features/roster";
+export type { RosterPageProps } from "../features/roster";

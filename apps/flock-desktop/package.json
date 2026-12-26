@@ -6,6 +6,9 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
+    "test:ui": "vitest run --config vitest.config.ts",
+    "test:e2e": "playwright test --project=e2e",
+    "test:matrix": "playwright test --project=matrix",
     "preview": "vite preview",
     "tauri": "tauri"
   },
@@ -19,11 +22,15 @@
     "sonner": "^2.0.8"
   },
   "devDependencies": {
+    "@axe-core/playwright": "^4.14.1",
+    "@playwright/test": "^1.66.1",
     "@tauri-apps/cli": "^2.2.0",
+    "@types/node": "^22.20.8",
     "@types/react": "^19.0.10",
     "@types/react-dom": "^19.0.4",
     "@vitejs/plugin-react": "^4.3.4",
     "typescript": "^5.7.3",
-    "vite": "^6.1.0"
+    "vite": "^6.1.0",
+    "vitest": "^3.2.7"
   }
 }

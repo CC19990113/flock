@@ -1,0 +1,46 @@
+import type { ResolvedLocale } from "../../preferences";
+
+export const skillMessages = {
+  en: {
+    save: "Save SKILL.md",
+    saveImpact: "This writes SKILL.md and replaces any existing file with this ID. Distribution after saving will be {peers}.",
+    importImpact: "Import from {path}. A matching skill directory will be replaced. Distribution will be {peers}.",
+    inferredId: "Use the folder or archive name",
+    distribution: "Change distribution",
+    peersImpact: "Update the managed links for this skill. The enabled peers will be {peers}.",
+    none: "none",
+    noChanges: "No file changes to apply.",
+    invalid: "The Hub returned invalid skill data. Refresh and check the current state.",
+    changed: "The skill changed during this session. Reopen it to review the current version.",
+    choosePeers: "Choose at least one peer. An empty selection lets the Hub choose peers automatically.",
+    chooseTargets: "Choose at least one directory. An empty selection would take over all supported directories. To copy only, import the folder instead.",
+    ambiguous: "Several paths use the same source ID. They cannot be selected individually.",
+    chooseSource: "Select an unlocked, unambiguous source.",
+    takeover: "Back up and take over selected directories",
+    takeoverHint: "The source replaces any managed directory with the same skill ID. Native directories become managed links. External copies or links may be removed after backup. Review each path in the preview.",
+    retry: "Retry",
+    stale: "The last scan is shown. Reconnect and refresh before making changes.",
+  },
+  "zh-CN": {
+    save: "保存 SKILL.md",
+    saveImpact: "将写入 SKILL.md，并覆盖同一 ID 下的现有文件。保存后的分发范围为 {peers}。",
+    importImpact: "将从 {path} 导入，覆盖同一 ID 的技能目录。导入后的分发范围为 {peers}。",
+    inferredId: "使用文件夹或压缩包名称",
+    distribution: "更改分发范围",
+    peersImpact: "将更新此技能的托管链接，启用的客户端为 {peers}。",
+    none: "无",
+    noChanges: "没有需要应用的文件变更。",
+    invalid: "Hub 返回的技能数据无效，请刷新并核对实际状态。",
+    changed: "技能信息已变更，请重新打开以核对当前版本。",
+    choosePeers: "请至少选择一个客户端。留空会让 Hub 自动选择分发范围。",
+    chooseTargets: "请至少选择一个目录。留空会接管全部支持的目录。只需复制时，请使用导入功能。",
+    ambiguous: "同一来源 ID 对应多个路径，无法单独指定其中一个。",
+    chooseSource: "请选择未锁定且路径唯一的来源。",
+    takeover: "备份并接管所选目录",
+    takeoverHint: "所选来源会覆盖同一技能 ID 的托管目录。原生客户端目录会替换为托管链接。外部副本或链接可能在备份后移除，请在预览中逐项核对路径。",
+    retry: "重试",
+    stale: "当前显示上次扫描结果。请重新连接并刷新后再更改。",
+  },
+} satisfies Record<ResolvedLocale, Record<string, string>>;
+
+export type SkillLabels = typeof skillMessages.en;
