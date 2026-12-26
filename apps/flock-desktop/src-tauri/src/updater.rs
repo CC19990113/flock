@@ -229,6 +229,9 @@ async fn wait_for_daemon_health(
 }
 
 #[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[cfg(target_os = "windows")]
 fn windows_powershell() -> PathBuf {
     let root = std::env::var_os("SystemRoot")
         .map(PathBuf::from)
@@ -258,7 +261,6 @@ pub(crate) async fn restart_daemon_service_and_wait(
     timeout: Duration,
 ) -> bool {
     use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
     let Some(bin) = crate::resolve_flock_binary() else {
@@ -491,6 +493,11 @@ pub async fn run_post_update_sync() -> Result<PostUpdateSyncResult, String> {
     let _guard = lock.lock().await;
 
     let flock_home = crate::flock_home_dir();
+    #[cfg(windows)]
+    if let Some(failure) = windows_update_failure(&flock_home).await {
+        // A failed installer may leave the old, already synced version in place.
+        return Ok(failure);
+    }
     let previous_version = match evaluate_post_update_sync_action(&flock_home, CURRENT_VERSION) {
         PostUpdateSyncDecision::AlreadySynced => {
             return Ok(PostUpdateSyncResult {
@@ -1406,6 +1413,31 @@ pub async fn download_and_install_update(
     Ok(info)
 }
 
+// The desktop exits before the helper finishes. Open both streams before
+// spawning, outside the primary log directory and both cleanup directories.
+#[cfg(any(windows, target_os = "macos", test))]
+fn capture_update_output(command: &mut Command, dir: &Path) -> Result<PathBuf, String> {
+    let prepare = || -> std::io::Result<_> {
+        let mut log = tempfile::Builder::new()
+            .prefix("flock-update-helper-")
+            .suffix(".log")
+            .tempfile_in(dir)?;
+        writeln!(log, "[update-helper] desktop PID {}", std::process::id())?;
+        log.as_file().sync_data()?;
+        let stderr = log.as_file().try_clone()?;
+        let (stdout, path) = log.keep()?;
+        Ok((stdout, stderr, path))
+    };
+    let (stdout, stderr, path) = prepare().map_err(|e| {
+        format!(
+            "Cannot prepare update helper diagnostics in {}: {e}",
+            dir.display()
+        )
+    })?;
+    command.stdout(stdout).stderr(stderr);
+    Ok(path)
+}
+
 #[cfg(target_os = "macos")]
 fn resolve_target_app_bundle() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
@@ -1652,7 +1684,9 @@ async fn install_platform_package(
     let pid_str = std::process::id().to_string();
     let script = include_str!("macos-update.sh");
     let log_dir = crate::flock_home_dir().join("logs");
-    Command::new("/bin/sh")
+    let mut helper = Command::new("/bin/sh");
+    let diagnostics = capture_update_output(&mut helper, &std::env::temp_dir())?;
+    helper
         .arg("-c")
         .arg(script)
         .env("OLD_PID", &pid_str)
@@ -1662,8 +1696,6 @@ async fn install_platform_package(
         .env("TEMP_DIR", &stage_dir)
         .env("FLOCK_LOG_DIR", &log_dir)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("Failed to launch update swap helper: {e}"))?;
     let _ = swap.keep();
@@ -1684,7 +1716,10 @@ async fn install_platform_package(
 
     Ok(InstallUpdateResult {
         action: "restarting".to_string(),
-        message: "Update verified; restarting Flock...".to_string(),
+        message: format!(
+            "Update verified; restarting Flock... Helper diagnostics: {}",
+            diagnostics.display()
+        ),
     })
 }
 
@@ -1698,20 +1733,35 @@ fn windows_silent_update_ps_script() -> &'static str {
     // spawns `flock.exe daemon`), and always cleans up the temp staging dir.
     concat!(
         r#"
+$resultPath = $env:FLOCK_UPDATE_RESULT
+$env:FLOCK_UPDATE_RESULT = $null
+$result = @{ phase = 'initialization'; installer = $null; cli = $null }
 try {
   $ErrorActionPreference = 'Stop'
   $installerLock = $null
+  $logStatus = @{ Failure = $null }
+  # The redirected diagnostic file must preserve non-ASCII paths on PowerShell 5.1.
+  [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 
   function Write-UpdateLog([string]$Message) {
-    if ([string]::IsNullOrWhiteSpace($env:FLOCK_LOG_DIR)) {
-      return
-    }
+    $line = "[$([DateTime]::UtcNow.ToString('o'))] [windows-update] $Message"
     try {
-      New-Item -ItemType Directory -Force -Path $env:FLOCK_LOG_DIR -ErrorAction Stop | Out-Null
+      if ([string]::IsNullOrWhiteSpace($env:FLOCK_LOG_DIR)) {
+        throw 'FLOCK_LOG_DIR is missing'
+      }
+      [IO.Directory]::CreateDirectory($env:FLOCK_LOG_DIR) | Out-Null
       $logFile = Join-Path $env:FLOCK_LOG_DIR 'update-sync.log'
-      Add-Content -LiteralPath $logFile -Value "[$([DateTime]::UtcNow.ToString('o'))] [windows-update] $Message" -ErrorAction Stop
+      Add-Content -LiteralPath $logFile -Value $line -Encoding UTF8 -ErrorAction Stop
     } catch {
-      # Logging must never replace the original update failure.
+      # Rust captures stderr independently. Defer failure until after relaunch
+      # and cleanup so we never mask the original update error.
+      $logStatus.Failure = "Cannot write update-sync.log in '$env:FLOCK_LOG_DIR': $($_.Exception.Message)"
+      try {
+        [Console]::Error.WriteLine($logStatus.Failure)
+        [Console]::Error.WriteLine($line)
+      } catch {
+        # The independent result still records the original failure.
+      }
     }
   }
 
@@ -1733,6 +1783,7 @@ try {
     if (-not (Get-Process -Id $oldPid -ErrorAction SilentlyContinue)) { break }
     Start-Sleep -Milliseconds 250
   }
+  $result.phase = 'digest'
   # Keep the verified bytes read-only through NSIS launch. The detached helper
   # may have waited several seconds since the desktop finished the download.
   $installerLock = [IO.File]::Open($env:FLOCK_INSTALLER, 'Open', 'Read', 'Read')
@@ -1745,6 +1796,7 @@ try {
   if ($digest -ne $env:FLOCK_INSTALLER_SHA256) {
     throw 'Flock installer SHA-256 changed after download'
   }
+  $result.phase = 'publisher'
 "#,
         include_str!("verify-windows-update.ps1"),
         r#"
@@ -1762,6 +1814,7 @@ try {
       Select-Object -Unique
   )
 
+  $result.phase = 'process'
   $processesToStop = @(
     Get-Process -Name 'flock','flock-desktop' -ErrorAction SilentlyContinue | Where-Object {
       # Pin the Windows process object before checking its executable.
@@ -1796,15 +1849,18 @@ try {
   }
   Start-Sleep -Milliseconds 400
 
+  $result.phase = 'installer'
   $proc = Start-Process -FilePath $env:FLOCK_INSTALLER -ArgumentList '/S' -Wait -PassThru -ErrorAction Stop
   if (-not $proc) {
     throw 'Flock installer did not return a process result'
   }
+  $result.installer = $proc.ExitCode
   Write-UpdateLog "Flock installer exited with code $($proc.ExitCode)"
   if ($proc.ExitCode -ne 0) {
     throw "Flock installer failed with exit code $($proc.ExitCode)"
   }
 
+  $result.phase = 'installed_files'
   $flockApp = $env:FLOCK_APP_EXE
   if (-not (Test-Path -LiteralPath $flockApp -PathType Leaf)) {
     throw 'Flock Desktop executable was not found after installation'
@@ -1815,6 +1871,7 @@ try {
   if (-not $flockExe) {
     throw 'Flock CLI executable was not found after installation'
   }
+  $result.phase = 'installed_publisher'
   # Desktop also starts the bundled CLI. Verify both before running either.
   foreach ($installed in @($flockApp, $flockExe)) {
     if ((Get-FlockPublisher $installed) -cne $publisher) {
@@ -1822,13 +1879,16 @@ try {
     }
   }
 
+  $result.phase = 'cli'
   $applyFailure = $null
   try {
     $prevErrorAction = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
+      $global:LASTEXITCODE = $null
       $applyOutput = & $flockExe apply all 2>&1
       $applyExitCode = $LASTEXITCODE
+      $result.cli = $applyExitCode
     } finally {
       $ErrorActionPreference = $prevErrorAction
     }
@@ -1844,6 +1904,7 @@ try {
     Write-UpdateLog "WARNING: Post-install CLI sync failed (continuing to relaunch Flock Desktop): $applyFailure"
   }
 
+  if (-not $applyFailure) { $result.phase = 'relaunch' }
   $flockAppPath = & $normalizePath $flockApp
   $alreadyRunning = @(
     Get-Process -Name 'flock-desktop' -ErrorAction SilentlyContinue | Where-Object {
@@ -1863,6 +1924,7 @@ try {
   if ($applyFailure) {
     throw $applyFailure
   }
+  $result.phase = 'complete'
 } catch {
   $message = $_.Exception.Message
   $position = $_.InvocationInfo.PositionMessage
@@ -1880,9 +1942,242 @@ try {
       Write-UpdateLog "Failed to remove staging directory $env:FLOCK_STAGE_DIR`: $($_.Exception.Message)"
     }
   }
+  if ($result.phase -eq 'complete' -and $logStatus.Failure) { $result.phase = 'log' }
+  if ($resultPath) {
+    $bytes = [Text.Encoding]::ASCII.GetBytes((ConvertTo-Json -Compress -InputObject $result))
+    $outcome = [IO.File]::Open($resultPath, 'Append', 'Write', 'Write')
+    try { $outcome.Write($bytes, 0, $bytes.Length) } finally { $outcome.Dispose() }
+  }
 }
+if ($logStatus.Failure) { throw $logStatus.Failure }
 "#
     )
+}
+
+// The desktop has to quit before NSIS can run. A separate process owns the
+// worker handle and records the OS exit code, even if the worker never gets
+// to its finally block. Deny readers until both parts of the report are ready.
+#[cfg(windows)]
+const WINDOWS_UPDATE_SUPERVISOR: &str = r#"
+$ErrorActionPreference = 'Stop'
+$file = [IO.File]::Open($env:FLOCK_UPDATE_RESULT, 'Open', 'Write', 'Write')
+$worker = [Diagnostics.Process]::new()
+try {
+  $worker.StartInfo.FileName = Join-Path $PSHOME 'powershell.exe'
+  $worker.StartInfo.UseShellExecute = $false
+  $worker.StartInfo.CreateNoWindow = $true
+  $worker.StartInfo.RedirectStandardInput = $true
+  $worker.StartInfo.Arguments = '-NoProfile -NonInteractive -WindowStyle Hidden -Command $code = $env:FLOCK_UPDATE_WORKER; $env:FLOCK_UPDATE_WORKER = $null; & ([scriptblock]::Create($code))'
+  if (!$worker.Start()) { throw 'Cannot start update worker' }
+  $worker.StandardInput.Close()
+  $worker.WaitForExit()
+  $code = $worker.ExitCode
+  $bytes = [Text.Encoding]::ASCII.GetBytes([char]10 + $code.ToString())
+  [void]$file.Seek(0, 'End')
+  $file.Write($bytes, 0, $bytes.Length)
+  $file.Flush($true)
+} finally {
+  $worker.Dispose()
+  $file.Dispose()
+}
+exit $code
+"#;
+
+#[cfg(windows)]
+const WINDOWS_UPDATE_RESULT: &str = "windows-update.result";
+#[cfg(windows)]
+const WINDOWS_UPDATE_PENDING: &str = "windows-update.pending";
+#[cfg(windows)]
+const WINDOWS_UPDATE_PREFIX: &str = "windows-update-";
+#[cfg(windows)]
+const WINDOWS_UPDATE_ID_LEN: usize = 16;
+
+#[cfg(windows)]
+fn prepare_windows_update_result(home: &Path) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(home)?;
+    // Do not overwrite a report from a pre-marker desktop.
+    if home.join(WINDOWS_UPDATE_RESULT).try_exists()? {
+        return Err(std::io::ErrorKind::AlreadyExists.into());
+    }
+
+    // Publish the unique result name atomically before the helper can run.
+    // A second launch cannot replace the pending update, even if its result vanished.
+    let result = tempfile::Builder::new()
+        .prefix(WINDOWS_UPDATE_PREFIX)
+        .rand_bytes(WINDOWS_UPDATE_ID_LEN)
+        .suffix(".result")
+        .tempfile_in(home)?;
+    let mut pending = tempfile::NamedTempFile::new_in(home)?;
+    pending.write_all(result.path().file_name().unwrap().as_encoded_bytes())?;
+    pending.as_file().sync_all()?;
+    pending.persist_noclobber(home.join(WINDOWS_UPDATE_PENDING))?;
+    let (file, path) = result.keep().map_err(|e| e.error)?;
+    drop(file);
+
+    Ok(path)
+}
+
+#[cfg(windows)]
+fn launch_windows_update(
+    helper: &mut Command,
+    home: &Path,
+) -> std::io::Result<std::process::Child> {
+    let path = prepare_windows_update_result(home)?;
+    helper
+        .env("FLOCK_UPDATE_RESULT", &path)
+        .spawn()
+        .inspect_err(|_| {
+            // No supervisor will write a final exit code. Leave the launch failure
+            // for the same read/archive path instead of silently cancelling it.
+            let _ = std::fs::write(
+                &path,
+                r#"{"phase":"initialization","installer":null,"cli":null}"#,
+            );
+        })
+}
+
+#[cfg(windows)]
+fn windows_update_error(report: &str) -> Option<String> {
+    #[derive(Deserialize, Default)]
+    #[serde(deny_unknown_fields)]
+    struct Outcome {
+        phase: String,
+        // Both keys are required. A failed phase can explicitly report null.
+        #[serde(deserialize_with = "Deserialize::deserialize")]
+        installer: Option<i32>,
+        #[serde(deserialize_with = "Deserialize::deserialize")]
+        cli: Option<i32>,
+    }
+    let (detail, exit) = report.rsplit_once('\n').unwrap_or((report, ""));
+    // Only the supervisor reports the actual helper exit code. Reject any
+    // second status source, including a "helper" property in the worker JSON.
+    let helper = exit.parse::<i32>().ok().filter(|n| n.to_string() == exit);
+    // Serde's derived struct visitor also accepts positional arrays.
+    let outcome = if detail.starts_with('{') && !detail.contains('\n') {
+        serde_json::from_str::<Outcome>(detail).unwrap_or_default()
+    } else {
+        Outcome::default()
+    };
+    let nonzero = |code: Option<i32>| code.is_some_and(|n| n != 0);
+    let category = match outcome.phase.as_str() {
+        "complete" if (helper, outcome.installer, outcome.cli) == (Some(0), Some(0), Some(0)) => {
+            return None;
+        }
+        "complete" | "" if nonzero(helper) => "helper",
+        "complete" if nonzero(outcome.installer) => "installer",
+        "complete" if nonzero(outcome.cli) => "cli",
+        "complete" | "" => "incomplete",
+        phase @ ("initialization"
+        | "digest"
+        | "publisher"
+        | "process"
+        | "installer"
+        | "installed_files"
+        | "installed_publisher"
+        | "cli"
+        | "relaunch"
+        | "log") => phase,
+        _ => "invalid_result",
+    };
+    let status = |code: Option<i32>| code.map_or_else(|| "unknown".to_owned(), |n| n.to_string());
+    Some(format!(
+        "Windows update failed [{category}] (helper={}, installer={}, cli={})",
+        status(helper),
+        status(outcome.installer),
+        status(outcome.cli)
+    ))
+}
+
+#[cfg(windows)]
+async fn consume_windows_update_result(home: &Path) -> Result<(), String> {
+    use std::io::ErrorKind;
+
+    let pending = home.join(WINDOWS_UPDATE_PENDING);
+    let (path, tracked) = match std::fs::read_to_string(&pending) {
+        Ok(name) => {
+            // Accept only a basename generated by prepare_windows_update_result.
+            let id = name
+                .strip_prefix(WINDOWS_UPDATE_PREFIX)
+                .and_then(|s| s.strip_suffix(".result"));
+            if !id.is_some_and(|id| {
+                id.len() == WINDOWS_UPDATE_ID_LEN && id.bytes().all(|c| c.is_ascii_alphanumeric())
+            }) {
+                return Err("Windows update failed [pending_invalid]".into());
+            }
+            (home.join(name), true)
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => (home.join(WINDOWS_UPDATE_RESULT), false),
+        Err(_) => return Err("Windows update failed [pending_unavailable]".into()),
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let report = loop {
+        match std::fs::read_to_string(&path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                if tracked {
+                    return Err("Windows update failed [pending_result_missing]".into());
+                }
+                return Ok(());
+            }
+            // The relaunched desktop can reach us while its helper is still
+            // cleaning up. An empty file also covers the supervisor startup gap.
+            Err(e) if e.raw_os_error() == Some(32) && Instant::now() < deadline => {}
+            Ok(report) if report.is_empty() && Instant::now() < deadline => {}
+            Ok(report) => break report,
+            Err(_) => return Err("Windows update failed [result_unavailable]".into()),
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+
+    // Archive even failed worker outcomes for diagnosis. A read or archive
+    // failure must leave the pending record in place for the next startup.
+    let error = windows_update_error(&report);
+    std::fs::rename(&path, home.join("windows-update.last")).map_err(|_| {
+        error
+            .clone()
+            .unwrap_or_else(|| "Windows update failed [result_archive]".into())
+    })?;
+    if tracked {
+        std::fs::remove_file(&pending).map_err(|_| "Windows update failed [pending_cleanup]")?;
+    }
+    error.map_or(Ok(()), Err)
+}
+
+#[cfg(windows)]
+async fn windows_update_failure(home: &Path) -> Option<PostUpdateSyncResult> {
+    let error = consume_windows_update_result(home).await.err()?;
+    Some(PostUpdateSyncResult {
+        ran: true,
+        previous_version: None,
+        current_version: CURRENT_VERSION.to_string(),
+        daemon_restarted: false,
+        apply_ok: false,
+        apply_changed: false,
+        apply_error: Some(error),
+        doctor_ok: false,
+        failed_checks: vec![],
+        iroh_update_triggered: false,
+        iroh_update_target_version: None,
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn windows_update_helper(diagnostics_dir: &Path) -> Result<(Command, PathBuf), String> {
+    use std::os::windows::process::CommandExt;
+    let mut helper = Command::new(windows_powershell());
+    helper
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            WINDOWS_UPDATE_SUPERVISOR,
+        ])
+        .env("FLOCK_UPDATE_WORKER", windows_silent_update_ps_script())
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null());
+    let diagnostics = capture_update_output(&mut helper, diagnostics_dir)?;
+    Ok((helper, diagnostics))
 }
 
 #[cfg(target_os = "windows")]
@@ -1892,20 +2187,17 @@ async fn install_platform_package(
     installer_path: PathBuf,
     expected_sha256: String,
 ) -> Result<InstallUpdateResult, String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-    let log_dir = crate::flock_home_dir().join("logs");
+    let home = crate::flock_home_dir();
+    let log_dir = home.join("logs");
     let fail = |message: String| {
-        let _ = std::fs::create_dir_all(&log_dir);
-        if let Ok(mut file) = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(log_dir.join("update-sync.log"))
+        let path = log_dir.join("update-sync.log");
+        match std::fs::create_dir_all(&log_dir)
+            .and_then(|()| OpenOptions::new().create(true).append(true).open(&path))
+            .and_then(|mut file| writeln!(file, "[windows-update] {message}"))
         {
-            let _ = writeln!(file, "[windows-update] {message}");
+            Ok(()) => message,
+            Err(e) => format!("{message} (cannot write {}: {e})", path.display()),
         }
-        message
     };
     let pid_str = std::process::id().to_string();
     let app_exe = std::env::current_exe()
@@ -1940,33 +2232,19 @@ async fn install_platform_package(
             "Windows update signature verification failed: {detail}"
         )));
     }
-    let ps_script = windows_silent_update_ps_script();
-
-    Command::new(windows_powershell())
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
-            "-Command",
-            ps_script,
-        ])
+    let (mut helper, diagnostics) = windows_update_helper(&std::env::temp_dir()).map_err(fail)?;
+    helper
         .env("FLOCK_OLD_PID", &pid_str)
         .env("FLOCK_INSTALLER_SHA256", &expected_sha256)
         .env("FLOCK_INSTALLER", &installer_path)
         .env("FLOCK_STAGE_DIR", &stage_dir)
         .env("FLOCK_APP_EXE", &app_exe)
-        .env("FLOCK_LOG_DIR", &log_dir)
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| {
-            fail(format!(
-                "Failed to launch Windows silent updater helper: {e}"
-            ))
-        })?;
+        .env("FLOCK_LOG_DIR", &log_dir);
+    let _supervisor = launch_windows_update(&mut helper, &home).map_err(|e| {
+        fail(format!(
+            "Failed to launch Windows silent updater helper: {e}"
+        ))
+    })?;
 
     emit_progress(
         &app,
@@ -1984,7 +2262,10 @@ async fn install_platform_package(
 
     Ok(InstallUpdateResult {
         action: "restarting".to_string(),
-        message: "Update verified; installing silently and restarting Flock...".to_string(),
+        message: format!(
+            "Update verified. Installation pending. Flock will check the result on startup. Helper diagnostics: {}",
+            diagnostics.display()
+        ),
     })
 }
 
@@ -2540,6 +2821,34 @@ notavalidhash  Flock_0.2.6_x64-setup.exe
     }
 
     #[test]
+    fn update_helper_requires_an_independent_diagnostic_file() {
+        let root = tempfile::tempdir().unwrap();
+        let blocked = root.path().join("not-a-directory");
+        std::fs::write(&blocked, "unchanged").unwrap();
+        let mut command = Command::new("unused");
+        let error = capture_update_output(&mut command, &blocked).unwrap_err();
+        assert!(error.contains(blocked.to_string_lossy().as_ref()));
+        assert_eq!(std::fs::read_to_string(blocked).unwrap(), "unchanged");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn update_helper_captures_both_streams_in_a_private_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let mut command = Command::new("/bin/sh");
+        let log = capture_update_output(&mut command, root.path()).unwrap();
+        let status = command
+            .args(["-c", "echo helper-out; echo helper-err >&2; exit 7"])
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(7));
+        assert_eq!(log.metadata().unwrap().permissions().mode() & 0o077, 0);
+        let output = std::fs::read_to_string(log).unwrap();
+        assert!(output.contains("helper-out") && output.contains("helper-err"));
+    }
+
+    #[test]
     fn windows_update_ps_script_avoids_macos_service_commands_and_keeps_update_steps() {
         let script = windows_silent_update_ps_script();
 
@@ -2566,7 +2875,7 @@ notavalidhash  Flock_0.2.6_x64-setup.exe
         let catch = script
             .find("} catch {\n  $message = $_.Exception.Message")
             .unwrap();
-        let finally = script.rfind("} finally {").unwrap();
+        let finally = script.find("} finally {\n  if ($installerLock)").unwrap();
         assert!(rethrow_apply < catch && catch < finally);
         assert!(script.contains("update-sync.log"));
         assert!(script.contains("Add-Content -LiteralPath $logFile"));
@@ -2608,11 +2917,319 @@ notavalidhash  Flock_0.2.6_x64-setup.exe
     }
 
     #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn windows_helper_keeps_digest_error_after_staging_cleanup_with_no_primary_log() {
+        let root = tempfile::tempdir().unwrap();
+        let stage = update_stage_in(root.path()).unwrap();
+        let installer = stage.path().join("fixture");
+        let blocked = root.path().join("blocked-日志");
+        std::fs::write(&installer, "invalid payload").unwrap();
+        std::fs::write(&blocked, "not a directory").unwrap();
+        let (mut helper, diagnostics) = windows_update_helper(root.path()).unwrap();
+        helper
+            .env("FLOCK_OLD_PID", i32::MAX.to_string())
+            .env("FLOCK_INSTALLER_SHA256", "0".repeat(64))
+            .env("FLOCK_INSTALLER", &installer)
+            .env("FLOCK_STAGE_DIR", stage.path())
+            .env("FLOCK_APP_EXE", root.path().join("absent.exe"))
+            .env("FLOCK_LOG_DIR", &blocked);
+        let status = launch_windows_update(&mut helper, root.path())
+            .unwrap()
+            .wait()
+            .unwrap();
+        let output = std::fs::read_to_string(diagnostics).unwrap();
+        assert!(!status.success() && !stage.path().exists(), "{output}");
+        assert!(output.contains("Cannot write update-sync.log"), "{output}");
+        assert!(output.contains("blocked-日志"), "{output}");
+        assert!(
+            output.contains("ERROR: Flock installer SHA-256 changed after download"),
+            "{output}"
+        );
+        let failure = windows_update_failure(root.path()).await.unwrap();
+        assert_eq!(
+            failure.apply_error.as_deref(),
+            Some("Windows update failed [digest] (helper=1, installer=unknown, cli=unknown)")
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    async fn run_windows_update_worker(case: &str) -> Option<String> {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path();
+        let (mut helper, diagnostics) = windows_update_helper(home).unwrap();
+        let harness = include_str!("../tests/windows-updater.ps1");
+        helper
+            .env("FLOCK_TEST_ROOT", home)
+            .env("FLOCK_TEST_SCRIPT", windows_silent_update_ps_script())
+            .env(
+                "FLOCK_UPDATE_WORKER",
+                format!("& {{\n{harness}\n}} -WorkerCase '{case}'"),
+            );
+        let header_len = diagnostics.metadata().unwrap().len();
+        // Match production: no Rust wait and no retained process handle.
+        drop(launch_windows_update(&mut helper, home).unwrap());
+        assert!(home.join(WINDOWS_UPDATE_PENDING).is_file());
+        let result = windows_update_failure(home).await;
+        assert!(!home.join(WINDOWS_UPDATE_PENDING).exists());
+        assert!(home.join("windows-update.last").is_file());
+        assert!(windows_update_failure(home).await.is_none());
+        if case == "dual-failure" {
+            assert!(header_len > 0);
+            assert_eq!(diagnostics.metadata().unwrap().len(), header_len);
+            let primary =
+                std::fs::read_to_string(home.join("logs-dual-failure/update-sync.log")).unwrap();
+            assert!(!primary.is_empty() && !primary.contains("exit code 17"));
+        }
+        result.map(|sync| {
+            assert!(sync.ran && !sync.apply_ok && !sync.doctor_ok);
+            sync.apply_error.unwrap()
+        })
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_update_publishes_pending_before_worker_and_archives_success() {
+        assert!(run_windows_update_worker("success").await.is_none());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_update_final_exit_status_reaches_startup() {
+        assert_eq!(run_windows_update_worker("success").await, None);
+        for (case, expected) in [
+            (
+                "install-failed",
+                "[installer] (helper=1, installer=17, cli=unknown)",
+            ),
+            ("apply-failed", "[cli] (helper=1, installer=0, cli=13)"),
+            ("dir-blocked", "[log] (helper=1, installer=0, cli=0)"),
+            ("late-failure", "[helper] (helper=23, installer=0, cli=0)"),
+        ] {
+            assert_eq!(
+                run_windows_update_worker(case).await,
+                Some(format!("Windows update failed {expected}"))
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_update_both_logs_fail_during_install() {
+        assert_eq!(
+            run_windows_update_worker("dual-failure").await.as_deref(),
+            Some("Windows update failed [installer] (helper=1, installer=17, cli=unknown)")
+        );
+    }
+
+    #[cfg(windows)]
+    const WINDOWS_UPDATE_OK: &str = "{\"phase\":\"complete\",\"installer\":0,\"cli\":0}\n0";
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_update_enforces_named_reports_at_parse_and_startup() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path();
+        let valid = r#"{"phase":"complete","installer":0,"cli":0}"#;
+        for (detail, exit, accepted) in [
+            (valid, "0", true),
+            (r#"["complete",0,0]"#, "0", false),
+            (
+                r#"{"phase":"complete","installer":0,"cli":0,"extra":0}"#,
+                "0",
+                false,
+            ),
+            (r#"{"installer":0,"cli":0}"#, "0", false),
+            (r#"{"phase":"complete","cli":0}"#, "0", false),
+            (r#"{"phase":"complete","installer":0}"#, "0", false),
+            (r#"{"phase":0,"installer":0,"cli":0}"#, "0", false),
+            (
+                r#"{"phase":"complete","installer":"0","cli":0}"#,
+                "0",
+                false,
+            ),
+            (
+                r#"{"phase":"complete","installer":0,"cli":false}"#,
+                "0",
+                false,
+            ),
+            (
+                r#"{"phase":"complete","installer":null,"cli":0}"#,
+                "0",
+                false,
+            ),
+            (
+                r#"{"phase":"complete","installer":0,"cli":0,"cli":0}"#,
+                "0",
+                false,
+            ),
+            (
+                r#"{"phase":"complete","installer":0,"cli":0,"helper":23}"#,
+                "0",
+                false,
+            ),
+            (
+                r#"{"phase":"complete","installer":0,"cli":0,"helper":0}"#,
+                "23",
+                false,
+            ),
+            (r#"{"phase":"complete","installer":17,"cli":0}"#, "0", false),
+            (r#"{"phase":"complete","installer":0,"cli":13}"#, "0", false),
+            (valid, "23", false),
+            (valid, "23\n0", false),
+            (valid, "+0", false),
+            (valid, "", false),
+        ] {
+            let report = format!("{detail}\n{exit}");
+            assert_eq!(windows_update_error(&report).is_none(), accepted);
+            let path = prepare_windows_update_result(home).unwrap();
+            std::fs::write(&path, &report).unwrap();
+            let result = windows_update_failure(home).await;
+            assert_eq!(result.is_none(), accepted);
+            if let Some(failure) = result {
+                assert!(!failure.apply_ok && !failure.doctor_ok && failure.apply_error.is_some());
+            }
+            assert_eq!(
+                std::fs::read_to_string(home.join("windows-update.last")).unwrap(),
+                report
+            );
+            assert!(!home.join(WINDOWS_UPDATE_PENDING).exists());
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_update_missing_result_cannot_reuse_an_older_success() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path();
+        assert!(windows_update_failure(home).await.is_none());
+        let first = prepare_windows_update_result(home).unwrap();
+        std::fs::write(&first, WINDOWS_UPDATE_OK).unwrap();
+        assert!(windows_update_failure(home).await.is_none());
+        let current = prepare_windows_update_result(home).unwrap();
+        assert_ne!(first, current);
+        std::fs::remove_file(current).unwrap();
+        assert!(prepare_windows_update_result(home).is_err());
+        std::fs::write(first, WINDOWS_UPDATE_OK).unwrap();
+        std::fs::write(home.join(WINDOWS_UPDATE_RESULT), WINDOWS_UPDATE_OK).unwrap();
+        for _ in 0..2 {
+            let failure = windows_update_failure(home).await.unwrap();
+            assert!(!failure.apply_ok && !failure.doctor_ok);
+            assert!(failure
+                .apply_error
+                .unwrap()
+                .contains("[pending_result_missing]"));
+            assert!(home.join(WINDOWS_UPDATE_PENDING).is_file());
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_update_keeps_pending_until_read_and_archive_succeed() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path();
+        let path = prepare_windows_update_result(home).unwrap();
+        let pending = home.join(WINDOWS_UPDATE_PENDING);
+        let archive = home.join("windows-update.last");
+        std::fs::write(&path, [0xff]).unwrap();
+        let failure = windows_update_failure(home).await.unwrap();
+        assert!(failure
+            .apply_error
+            .unwrap()
+            .contains("[result_unavailable]"));
+        assert!(pending.is_file() && path.is_file());
+        std::fs::write(&path, WINDOWS_UPDATE_OK).unwrap();
+        std::fs::create_dir(&archive).unwrap();
+        let failure = windows_update_failure(home).await.unwrap();
+        assert!(failure.apply_error.unwrap().contains("[result_archive]"));
+        assert!(pending.is_file() && path.is_file());
+        std::fs::remove_dir(&archive).unwrap();
+        assert!(windows_update_failure(home).await.is_none());
+        assert!(!pending.exists() && !path.exists());
+        assert_eq!(std::fs::read_to_string(archive).unwrap(), WINDOWS_UPDATE_OK);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_update_rejects_unavailable_or_invalid_channels() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path();
+        let pending = home.join(WINDOWS_UPDATE_PENDING);
+        std::fs::create_dir(&pending).unwrap();
+        assert!(prepare_windows_update_result(home).is_err());
+        let failure = windows_update_failure(home).await.unwrap();
+        assert!(failure
+            .apply_error
+            .unwrap()
+            .contains("[pending_unavailable]"));
+        std::fs::remove_dir(&pending).unwrap();
+        std::fs::write(&pending, "../windows-update.result").unwrap();
+        let failure = windows_update_failure(home).await.unwrap();
+        assert!(failure.apply_error.unwrap().contains("[pending_invalid]"));
+        assert!(pending.is_file());
+        std::fs::remove_file(&pending).unwrap();
+        std::fs::create_dir(home.join(WINDOWS_UPDATE_RESULT)).unwrap();
+        assert!(prepare_windows_update_result(home).is_err());
+        let failure = windows_update_failure(home).await.unwrap();
+        assert!(failure
+            .apply_error
+            .unwrap()
+            .contains("[result_unavailable]"));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_update_spawn_failure_survives_until_startup() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path();
+        let mut missing = Command::new(home.join("absent.exe"));
+        assert!(launch_windows_update(&mut missing, home).is_err());
+        assert!(home.join(WINDOWS_UPDATE_PENDING).is_file());
+        let failure = windows_update_failure(home).await.unwrap();
+        assert!(failure.apply_error.unwrap().contains("[initialization]"));
+        assert!(home.join("windows-update.last").is_file());
+        assert!(!home.join(WINDOWS_UPDATE_PENDING).exists());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_update_requires_complete_matching_statuses() {
+        for (report, category) in [
+            ("\n1", "helper"),
+            ("\n0", "incomplete"),
+            (
+                r#"{"phase":"complete","installer":0,"cli":0}"#,
+                "incomplete",
+            ),
+            ("{\"installer\":0,\"cli\":0}\n0", "incomplete"),
+            (
+                "{\"phase\":\"complete\",\"installer\":17,\"cli\":0}\n0",
+                "installer",
+            ),
+            (
+                "{\"phase\":\"complete\",\"installer\":0,\"cli\":13}\n0",
+                "cli",
+            ),
+            (
+                "{\"phase\":\"other\",\"installer\":0,\"cli\":0}\n0",
+                "invalid_result",
+            ),
+        ] {
+            let error = windows_update_error(report).unwrap();
+            assert!(error.starts_with(&format!("Windows update failed [{category}]")));
+        }
+    }
+
+    #[cfg(target_os = "windows")]
     #[test]
     fn windows_update_ps_script_parses_and_enforces_exact_paths_and_stderr_handling() {
+        use std::os::windows::process::CommandExt;
         let root = tempfile::tempdir().unwrap();
         let harness = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/windows-updater.ps1");
-        let output = Command::new(windows_powershell())
+        let mut command = Command::new(windows_powershell());
+        let diagnostics = capture_update_output(&mut command, root.path()).unwrap();
+        let status = command
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -2622,19 +3239,26 @@ notavalidhash  Flock_0.2.6_x64-setup.exe
             ])
             .arg(harness)
             .env("FLOCK_TEST_ROOT", root.path())
+            .env_remove("FLOCK_UPDATE_RESULT")
             .env("FLOCK_TEST_SCRIPT", windows_silent_update_ps_script())
             .env(
                 "FLOCK_TEST_STOP_DAEMON",
                 include_str!("stop-windows-daemon.ps1"),
             )
-            .output()
+            .status()
             .expect("failed to launch powershell.exe");
-        assert!(
-            output.status.success(),
-            "PowerShell check failed:\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let output = std::fs::read_to_string(diagnostics).unwrap();
+        assert!(status.success(), "PowerShell check failed: {output}");
+        for expected in [
+            "Windows update and daemon checks passed",
+            "Cannot write update-sync.log",
+            "logs-dir-blocked",
+            "Started Flock Desktop at",
+            "logs-file-locked",
+            "ERROR: Flock installer failed with exit code 17",
+        ] {
+            assert!(output.contains(expected), "Missing {expected}: {output}");
+        }
     }
 
     #[test]

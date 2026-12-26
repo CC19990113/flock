@@ -5,12 +5,32 @@ case "${SWAP_DIR##*/}" in flock-update-?*) ;; *) exit 1 ;; esac
 case "${TEMP_DIR##*/}" in flock-update-?*) ;; *) exit 1 ;; esac
 NEW_APP="$SWAP_DIR/Flock.app"
 OLD_APP="$SWAP_DIR/previous.app"
-LOG_FILE=/dev/null
+# Rust directs stderr to a separate file that survives staging cleanup.
+# Finish recovery even if logging fails, then return a failure status.
+result=0
+LOG_FILE=
 if [ -n "${FLOCK_LOG_DIR:-}" ] && mkdir -p "$FLOCK_LOG_DIR"; then
   LOG_FILE="$FLOCK_LOG_DIR/update-sync.log"
+else
+  printf 'Cannot create update log directory: %s\n' "${FLOCK_LOG_DIR:-<unset>}" >&2
+  result=1
 fi
 log() {
-  printf '[%s] [post-update-swap] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" >>"$LOG_FILE" 2>/dev/null || :
+  line="[$(date -u +%Y-%m-%dT%H:%M:%SZ)] [post-update-swap] $1"
+  if [ -n "$LOG_FILE" ]; then
+    if printf '%s\n' "$line" >>"$LOG_FILE"; then return; fi
+    printf 'Cannot append to %s\n' "$LOG_FILE" >&2
+    LOG_FILE=
+    result=1
+  fi
+  printf '%s\n' "$line" >&2
+}
+run_cli() {
+  # Redirecting directly to the primary log could prevent the CLI from running.
+  cli_output=$("$@" 2>&1)
+  cli_status=$?
+  if [ -n "$cli_output" ]; then log "$cli_output"; fi
+  return "$cli_status"
 }
 cleanup() {
   rm -rf "$TEMP_DIR"
@@ -45,8 +65,11 @@ fi
 restore() {
   if [ -d "$OLD_APP" ] && [ ! -e "$TARGET_APP" ] && mv "$OLD_APP" "$TARGET_APP"; then
     log "Restored previous application."
-    "$TARGET_APP/Contents/MacOS/flock" service restart >>"$LOG_FILE" 2>&1 || :
+    run_cli "$TARGET_APP/Contents/MacOS/flock" service restart ||
+      log "Service restart failed after rollback (exit $?)."
     open "$TARGET_APP" || log "Could not reopen the restored application."
+  else
+    log "Rollback failed. Could not restore $OLD_APP to $TARGET_APP."
   fi
   exit 1
 }
@@ -57,19 +80,24 @@ fi
 
 cli="$TARGET_APP/Contents/MacOS/flock"
 log "Restarting the Flock service."
-"$cli" service restart >>"$LOG_FILE" 2>&1 || log "Service restart failed."
+run_cli "$cli" service restart || {
+  log "Service restart failed (exit $?)."
+  result=1
+}
 sleep 1
-"$cli" apply all >>"$LOG_FILE" 2>&1 || log "Post-update apply failed."
+run_cli "$cli" apply all || log "Post-update apply failed (exit $?)."
 if ! open "$TARGET_APP"; then
   log "Launch failed. Attempting rollback."
   if [ -d "$OLD_APP" ] && mv "$TARGET_APP" "$NEW_APP"; then restore; fi
+  log "Rollback failed. Could not replace $TARGET_APP with $OLD_APP."
   exit 1
 fi
 rm -rf "$OLD_APP"
 if [ -w "$HOME/.cargo/bin" ] && [ -x "$HOME/.cargo/bin/flock" ] && [ ! -L "$HOME/.cargo/bin/flock" ]; then
-  tmp_cli="$(mktemp "$HOME/.cargo/bin/flock.update.XXXXXXXX")" || exit 0
+  tmp_cli="$(mktemp "$HOME/.cargo/bin/flock.update.XXXXXXXX")" || exit "$result"
   if ! install -m 755 "$cli" "$tmp_cli" || ! mv "$tmp_cli" "$HOME/.cargo/bin/flock"; then
     rm -f "$tmp_cli"
     log "Unable to refresh the existing Cargo CLI."
   fi
 fi
+exit "$result"

@@ -82,8 +82,12 @@ Publish the verified payloads with `SHA256SUMS.txt` and `SHA256SUMS-cli.txt`. Ke
 
 The updater accepts a newer release for the current channel, OS and architecture. Both initial download URLs must point to the same Flock release tag. The updater checks the digest before installation. If the identity changes or the current build is unsigned, install a verified release manually.
 
-- **Windows** checks the installed desktop and NSIS publisher before quitting. The detached helper holds the installer open for reading, rechecks its digest and signatures, then stops processes from the desktop's installation directory. It checks the installed desktop and bundled CLI before running either. A CLI `apply all` error is logged and the verified desktop still relaunches. A signature failure blocks execution. Check `$FLOCK_HOME/logs/update-sync.log` for details.
+- **Windows** checks the installed desktop and NSIS publisher before quitting. The detached helper holds the installer open for reading, rechecks its digest and signatures, then stops processes from the desktop's installation directory. It checks the installed desktop and bundled CLI before running either. A CLI `apply all` error is logged and the verified desktop still relaunches. A signature failure blocks execution.
 - **macOS** checks the signed DMG, the mounted and copied app and both copies of the embedded CLI against the installed team. Gatekeeper assesses the image and the staged application. The helper keeps a backup until `open` accepts the launch request. If replacement or launch fails it attempts to restore the previous installation. If restoring the backup also fails, the log records its location. A successful `open` request does not detect later application crashes.
+
+On both platforms, check `$FLOCK_HOME/logs/update-sync.log` first. The restart message also gives the path to a per-update `flock-update-helper-*.log` in the user temporary directory (`%TEMP%` on Windows, `$TMPDIR` on macOS). It captures helper stdout and stderr and survives staging cleanup. If the desktop cannot prepare this file, it reports the error before quitting. If the primary log fails, the helper records the write error and the affected messages in this file and exits with a failure status after cleanup.
+
+On macOS, look for `Previous installation retained at` to locate a backup after a failed rollback. A failed service restart is recorded with its exit code, including after a successful restore. The helper still tries to open the app and reports a nonzero status even if it opens.
 
 ## Iroh gateway updates
 

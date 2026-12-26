@@ -1,10 +1,16 @@
 # Called by the desktop tests in a fresh Windows PowerShell 5.1 process.
 # Execute the embedded scripts unmodified. Fake process control, installation
 # and signatures, but exercise real file locks, hashes, logging and native I/O.
+param([string]$WorkerCase)
+
 $ErrorActionPreference = 'Stop'
 $root = (Get-Item -LiteralPath $env:FLOCK_TEST_ROOT).FullName
+if ($WorkerCase) {
+    $pending = [IO.File]::ReadAllText((Join-Path $root 'windows-update.pending'))
+    if ($pending -cne [IO.Path]::GetFileName($env:FLOCK_UPDATE_RESULT)) { exit 93 }
+}
 $update = [scriptblock]::Create($env:FLOCK_TEST_SCRIPT)
-$stopDaemon = [scriptblock]::Create($env:FLOCK_TEST_STOP_DAEMON)
+if (-not $WorkerCase) { $stopDaemon = [scriptblock]::Create($env:FLOCK_TEST_STOP_DAEMON) }
 $appDir = Join-Path $root 'Flock Test'
 $resources = Join-Path $appDir 'resources'
 New-Item -ItemType Directory -Path $resources -Force | Out-Null
@@ -82,12 +88,24 @@ function Start-Process {
     } catch [IO.IOException] { $blocked = $true }
     if (-not $blocked) { throw 'Verified installer was writable at launch' }
     $script:installed = $true
-    $status = if ($case -eq 'install-failed') { 17 } else { 0 }
+    if ($case -eq 'dual-failure') {
+        # Both destinations were available when the helper started. Lock the
+        # primary after its first append and close the fallback writer.
+        $script:lock = [IO.File]::Open($log, 'Open', 'ReadWrite', 'Read')
+        $writer = [IO.StreamWriter]::new([Console]::OpenStandardError())
+        [Console]::SetError($writer)
+        $writer.Dispose()
+        try { [Console]::Error.WriteLine('probe'); exit 91 } catch {}
+    }
+    $status = if ($case -in @('install-failed', 'file-locked', 'dual-failure')) { 17 } else { 0 }
     [pscustomobject]@{ ExitCode = $status }
 }
 
-foreach ($case in @('success', 'exited', 'already-running', 'wrong-hash', 'foreign-installer',
-        'denied', 'install-failed', 'foreign-cli', 'foreign-app', 'apply-failed')) {
+$cases = @('success', 'exited', 'already-running', 'wrong-hash', 'foreign-installer',
+        'denied', 'install-failed', 'foreign-cli', 'foreign-app', 'apply-failed',
+        'dir-blocked', 'file-locked')
+if ($WorkerCase) { $cases = @($WorkerCase) }
+foreach ($case in $cases) {
     $script:stops = 0
     $script:launches = 0
     $script:installed = $false
@@ -108,18 +126,49 @@ foreach ($case in @('success', 'exited', 'already-running', 'wrong-hash', 'forei
     } finally { $sha.Dispose() }
     if ($case -eq 'wrong-hash') { Add-Content -LiteralPath $env:FLOCK_INSTALLER -Value 'changed' }
 
+    $log = Join-Path $env:FLOCK_LOG_DIR 'update-sync.log'
+    $lock = $null
+    if ($case -eq 'dir-blocked') {
+        Set-Content -LiteralPath $env:FLOCK_LOG_DIR -Value 'not a directory'
+    } elseif ($case -eq 'file-locked') {
+        New-Item -ItemType Directory -Path $env:FLOCK_LOG_DIR | Out-Null
+        $lock = [IO.File]::Open($log, 'CreateNew', 'ReadWrite', 'Read')
+    }
+    if ($WorkerCase) {
+        # The real supervisor must observe the worker process exit, even
+        # when the update itself produced a complete success record.
+        if ($case -eq 'dual-failure') {
+            try { & $update } catch { exit 1 }
+        } else {
+            & $update
+        }
+        if ($case -eq 'late-failure') { exit 23 }
+        exit 0
+    }
     $failure = $null
-    try { & $update } catch { $failure = $_.Exception.Message }
+    try { & $update } catch { $failure = $_.Exception.Message } finally {
+        if ($lock) { $lock.Dispose() }
+    }
     $precheckFailed = $case -in @('wrong-hash', 'foreign-installer')
-    $apply = $case -in @('success', 'exited', 'already-running', 'apply-failed')
-    $expectError = -not $apply -or $case -eq 'apply-failed'
+    $apply = $case -in @('success', 'exited', 'already-running', 'apply-failed', 'dir-blocked')
+    $expectError = -not $apply -or $case -in @('apply-failed', 'dir-blocked')
     if ([bool]$failure -ne $expectError -or $script:stops -ne [int](-not $precheckFailed) -or
         $script:installed -ne (-not $precheckFailed -and $case -ne 'denied') -or
         $script:launches -ne [int]($apply -and $case -ne 'already-running')) {
         throw "$case failed: stops=$script:stops installed=$script:installed launches=$script:launches error=$failure"
     }
     if (Test-Path -LiteralPath $env:FLOCK_STAGE_DIR) { throw "$case left its staging directory" }
-    $log = Get-Content -LiteralPath (Join-Path $env:FLOCK_LOG_DIR 'update-sync.log') -Raw
+    if ($case -eq 'dir-blocked') {
+        if ($failure -notlike 'Cannot write update-sync.log*') { throw "Silent log failure: $failure" }
+        continue
+    }
+    if ($case -eq 'file-locked') {
+        if ($failure -ne 'Flock installer failed with exit code 17' -or (Get-Item -LiteralPath $log).Length) {
+            throw "Lost original failure or wrote through lock: $failure"
+        }
+        continue
+    }
+    $log = Get-Content -LiteralPath $log -Raw
     if (($log -match 'ERROR:') -ne $expectError -or ($log -match 'native warning') -ne $apply) {
         throw "$case unexpected log: $log"
     }
