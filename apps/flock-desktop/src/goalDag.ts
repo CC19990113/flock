@@ -1,4 +1,4 @@
-import type { GoalTask } from "./types";
+import type { GoalDetail, GoalTask } from "./types";
 
 export const NODE_WIDTH = 172;
 export const NODE_HEIGHT = 84;
@@ -194,6 +194,16 @@ function edgePath(nodes: DagNode[], from: number, to: number, top: number) {
     ` H${endX - 44} C${endX - 14} ${top} ${endX - 36} ${endY} ${endX - 7} ${endY} H${endX}`;
 }
 
+export function resolveGoalDetail(
+  goals: readonly GoalDetail[],
+  filteredGoals: readonly GoalDetail[],
+  selectedGoalId: string,
+) {
+  // A notification can select a goal before its snapshot arrives.
+  if (selectedGoalId) return goals.find((d) => d.goal.id === selectedGoalId) ?? null;
+  return filteredGoals[0] ?? goals[0] ?? null;
+}
+
 export function buildGoalDag(tasks: readonly GoalTask[]): GoalDag {
   const nodes = makeNodes(tasks);
   if (!nodes.length) return { nodes, order: [], edges: [], width: 0, height: 0 };
@@ -257,7 +267,8 @@ export function nextDagNode(nodes: DagNode[], candidates: number[], selectedId: 
 }
 
 function invalidDependencies(node: DagNode) {
-  return node.issues.has("cycle") || node.issues.has("invalid") || node.unresolved.length > 0;
+  return node.issues.has("cycle") || node.issues.has("invalid") ||
+    node.issues.has("duplicateKey") || node.unresolved.length > 0;
 }
 
 export function dagBlocker(index: number, nodes: DagNode[]): DagBlocker | null {

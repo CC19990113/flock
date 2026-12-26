@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   buildGoalDag, dagBlocker, dagCenter, dagStatus, dagViewport, findDagMatches, nextDagNode,
-  NODE_HEIGHT, NODE_WIDTH, summarizeDag, traceDag,
+  NODE_HEIGHT, NODE_WIDTH, resolveGoalDetail, summarizeDag, traceDag,
 } from "../src/goalDag.ts";
 
 function task(key, blocked_by = [], status = "pending") {
@@ -35,6 +35,23 @@ test("empty and single-task goals", () => {
   assertLayout(single);
   assert.equal(single.edges.length, 0);
   assert.deepEqual(traceDag(single.nodes, 0), { upstream: new Set(), downstream: new Set() });
+});
+
+test("a notification selection survives empty and partial snapshots until its goal arrives", () => {
+  const other = { goal: { id: "other" } };
+  const target = { goal: { id: "target" } };
+  const selected = (goals, filtered = goals) => resolveGoalDetail(goals, filtered, target.goal.id);
+  assert.equal(selected([]), null);
+  assert.equal(selected([other]), null);
+  assert.equal(selected([other, target], [other]), target);
+});
+
+test("without an explicit selection the first filtered goal takes precedence", () => {
+  const first = { goal: { id: "first" } };
+  const second = { goal: { id: "second" } };
+  assert.equal(resolveGoalDetail([first, second], [second], ""), second);
+  assert.equal(resolveGoalDetail([first, second], [], ""), first);
+  assert.equal(resolveGoalDetail([], [], ""), null);
 });
 
 test("search matches normalized keys, titles and assignees in graph order without dropping edges", () => {
@@ -115,6 +132,15 @@ test("key normalization, repeated edges, unresolved keys and malformed payloads"
   assert.equal(dagStatus(nodes[4], nodes), "blocked");
   for (const i of [5, 6, 7]) assert.ok(nodes[i].issues.has("invalid"));
   assert.equal(dagStatus(nodes[8], nodes), "unknown");
+});
+
+test("pending roots with duplicate keys are blocked and never counted as schedulable", () => {
+  const graph = buildGoalDag([task("job"), task(" job "), task("ready")]);
+  for (const i of [0, 1]) {
+    assert.equal(dagStatus(graph.nodes[i], graph.nodes, "active"), "blocked");
+    assert.deepEqual(dagBlocker(i, graph.nodes), { reason: "invalid", nodes: [] });
+  }
+  assert.deepEqual(summarizeDag(graph, "active").groups.pending, [2]);
 });
 
 test("shortcuts sharing a source use separate lanes above the task cards", () => {

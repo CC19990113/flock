@@ -16,7 +16,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { api, formatDateTime } from "../api";
-import { buildGoalDag, dagStatus } from "../goalDag";
+import { buildGoalDag, dagStatus, resolveGoalDetail } from "../goalDag";
 import { resolvePeerHarnessKind } from "../harnesses";
 import { fmt } from "../i18n";
 import { usePreferences } from "../PreferencesContext";
@@ -180,11 +180,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
   }, [goals, filter]);
 
   const selectedDetail = useMemo(
-    () =>
-      goals.find((d) => d.goal.id === selectedGoalId) ??
-      filteredGoals[0] ??
-      goals[0] ??
-      null,
+    () => resolveGoalDetail(goals, filteredGoals, selectedGoalId),
     [goals, filteredGoals, selectedGoalId]
   );
 
@@ -196,12 +192,6 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
     setConfirmCancelKey(null);
     setConfirmDeleteGoalId(null);
   }, [selectedDetail?.goal.id]);
-
-  useEffect(() => {
-    if (selectedGoalId && !goals.some((detail) => detail.goal.id === selectedGoalId)) {
-      onSelectGoal(selectedDetail?.goal.id ?? "");
-    }
-  }, [goals, onSelectGoal, selectedDetail?.goal.id, selectedGoalId]);
 
   useEffect(() => {
     setSelectedTaskId((current) =>
