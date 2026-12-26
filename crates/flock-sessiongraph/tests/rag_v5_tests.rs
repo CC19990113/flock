@@ -1229,3 +1229,45 @@ fn audit_regressions_duplicate_seq_huge_tool_top5_budget_and_copy_existing_fts()
         "copy_existing must rebuild entry_fts so preserved sessions remain searchable"
     );
 }
+
+#[test]
+fn status_includes_by_source_distribution() {
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("index.db");
+    let agy_root = dir.path().join("agy");
+    write_antigravity_transcript(
+        &agy_root,
+        "conv-status-1",
+        &[
+            r#"{"step_index":0,"source":"USER","type":"USER_INPUT","created_at":"2026-12-20T10:00:00Z","content":"check status distribution"}"#,
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-12-20T10:00:05Z","content":"ok done"}"#,
+        ],
+    );
+
+    let mut cfg = SessionGraphConfig::isolated(&db);
+    cfg.antigravity_root = Some(agy_root);
+    let engine = SessionGraphEngine::new(cfg);
+
+    let before = engine
+        .query(SessionGraphQuery {
+            operation: Some("status".to_owned()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(before["bySource"].as_array().unwrap().len(), 0);
+
+    engine.index(IndexRequest::default()).unwrap();
+
+    let after = engine
+        .query(SessionGraphQuery {
+            operation: Some("status".to_owned()),
+            ..Default::default()
+        })
+        .unwrap();
+    let by_source = after["bySource"].as_array().unwrap();
+    assert_eq!(by_source.len(), 1);
+    assert_eq!(by_source[0]["source"], "antigravity");
+    assert_eq!(by_source[0]["sessions"], 1);
+    assert!(by_source[0]["entries"].as_i64().unwrap() >= 2);
+    assert!(by_source[0]["digests"].as_i64().unwrap() >= 1);
+}

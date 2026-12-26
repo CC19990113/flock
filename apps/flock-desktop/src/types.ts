@@ -788,6 +788,13 @@ export interface SessionGraphEventResponse {
   peerPrefix?: string;
 }
 
+export interface SessionGraphSourceStat {
+  source: string;
+  sessions: number;
+  entries: number;
+  digests: number;
+}
+
 export interface SessionGraphStatusResponse {
   operation: "status";
   indexed: boolean;
@@ -800,6 +807,36 @@ export interface SessionGraphStatusResponse {
   workspaces: number;
   indexedAt?: number;
   bytes: number;
+  bySource?: SessionGraphSourceStat[];
+}
+
+export interface SessionGraphTouchedFile {
+  path: string;
+  count: number;
+  lastAt: number;
+  sessionIds: string[];
+  tools: string[];
+}
+
+export interface SessionGraphTouchedResponse {
+  operation: "touched";
+  files: SessionGraphTouchedFile[];
+  total: number;
+  truncated: boolean;
+}
+
+export interface SessionGraphTraceNode {
+  session: SessionGraphTimelineSession;
+  descendants: SessionGraphTraceNode[];
+}
+
+export interface SessionGraphTraceResponse {
+  operation: "trace";
+  kind: "session" | "event";
+  target?: SessionGraphTimelineSession;
+  ancestors?: SessionGraphTimelineSession[];
+  descendants?: SessionGraphTraceNode[];
+  complete?: boolean;
 }
 
 export interface SessionGraphIndexResponse {

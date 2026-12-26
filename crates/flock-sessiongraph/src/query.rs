@@ -2942,6 +2942,7 @@ fn status(index_path: &Path) -> QResult<Value> {
                 ("digests", json!(0)),
                 ("workspaces", json!(0)),
                 ("bytes", json!(0)),
+                ("bySource", json!([])),
             ]))
         }
     };
@@ -2984,6 +2985,53 @@ fn status(index_path: &Path) -> QResult<Value> {
     let indexed_at_num = indexed_at
         .and_then(|value| value.parse::<i64>().ok());
 
+    let mut digest_counts: HashMap<String, i64> = HashMap::new();
+    if has_digest_table {
+        let mut d_stmt = connection
+            .prepare("SELECT source, COUNT(*) FROM session_digest GROUP BY source")
+            .map_err(|error| corrupt(format!("status digests by source: {error}")))?;
+        let d_rows = d_stmt
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))
+            .map_err(|error| corrupt(format!("status digests by source: {error}")))?;
+        for row in d_rows {
+            let (source, cnt) =
+                row.map_err(|error| corrupt(format!("status digests by source: {error}")))?;
+            digest_counts.insert(source, cnt);
+        }
+    }
+
+    let mut by_source: Vec<Value> = Vec::new();
+    {
+        let mut s_stmt = connection
+            .prepare(
+                "SELECT source, COUNT(*), COALESCE(SUM(entries), 0)
+                   FROM session
+                  GROUP BY source
+                  ORDER BY COUNT(*) DESC, source ASC",
+            )
+            .map_err(|error| corrupt(format!("status by source: {error}")))?;
+        let s_rows = s_stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(|error| corrupt(format!("status by source: {error}")))?;
+        for row in s_rows {
+            let (source, sess_cnt, entry_cnt) =
+                row.map_err(|error| corrupt(format!("status by source: {error}")))?;
+            let digest_cnt = digest_counts.get(&source).copied().unwrap_or(0);
+            by_source.push(json!({
+                "source": source,
+                "sessions": sess_cnt,
+                "entries": entry_cnt,
+                "digests": digest_cnt,
+            }));
+        }
+    }
+
     let mut map = Map::new();
     map.insert("operation".to_owned(), json!("status"));
     map.insert("indexed".to_owned(), json!(true));
@@ -3000,6 +3048,7 @@ fn status(index_path: &Path) -> QResult<Value> {
         map.insert("indexedAt".to_owned(), json!(indexed_at));
     }
     map.insert("bytes".to_owned(), json!(bytes));
+    map.insert("bySource".to_owned(), Value::Array(by_source));
     Ok(Value::Object(map))
 }
 
