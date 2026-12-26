@@ -15,12 +15,15 @@ use crate::layout::{
 use crate::session_log::{
     CodeBuddyDbSnapshot, codebuddy_db_has_conversation, codebuddy_fallback_id,
     decode_workspace_slug, extract_work_record_from_codebuddy_log, parse_codebuddy_log_file,
-    read_codebuddy_db_snapshot, to_parsed_session,
+    read_codebuddy_db_raw_event, read_codebuddy_db_snapshot, to_parsed_session,
 };
+use chrono::DateTime;
 use flock_sessiongraph::{
     DiscoveredPayload, DiscoveredSession, DiscoveredWorkspace, ParseLimits, ParsedEntry,
-    ParsedSession, SessionGraphConfig, SessionSourceScanner, WorkRecordRequest, WorkRecordResult,
+    ParsedSession, SessionGraphConfig, SessionGraphError, SessionSourceScanner, WorkRecordRequest,
+    WorkRecordResult,
 };
+use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::fs;
 use std::io::ErrorKind;
@@ -60,6 +63,14 @@ impl SessionSourceScanner for CodeBuddySessionScanner {
 
     fn display_name(&self) -> &'static str {
         CODEBUDDY_SESSIONGRAPH_DISPLAY_NAME
+    }
+
+    fn read_raw_event(
+        &self,
+        source_path: &Path,
+        seq: i64,
+    ) -> flock_sessiongraph::Result<Option<serde_json::Value>> {
+        read_raw_event_with_layout(&self.resolve_layout(), source_path, seq)
     }
 
     fn root_path(&self, _config: &SessionGraphConfig) -> Option<PathBuf> {
@@ -165,6 +176,93 @@ impl SessionSourceScanner for CodeBuddySessionScanner {
     ) -> flock_sessiongraph::Result<Option<WorkRecordResult>> {
         extract_work_record_from_codebuddy_log(source_path, req)
     }
+}
+
+/// Reads one raw event from a CodeBuddy source (`codebuddy-db://conversations/<id>` or
+/// `.jsonl` transcript) strictly read-only.
+pub fn read_raw_event_from_source(
+    source_path: &Path,
+    seq: i64,
+) -> flock_sessiongraph::Result<Option<Value>> {
+    read_raw_event_with_layout(&CodeBuddyLayout::from_env(), source_path, seq)
+}
+
+/// Layout-explicit variant of [`read_raw_event_from_source`] (ideal for hermetic tests and
+/// `CodeBuddySessionScanner::read_raw_event`).
+pub fn read_raw_event_with_layout(
+    layout: &CodeBuddyLayout,
+    source_path: &Path,
+    seq: i64,
+) -> flock_sessiongraph::Result<Option<Value>> {
+    if seq < 0 {
+        return Ok(None);
+    }
+    let raw_str = source_path.to_string_lossy();
+    if let Some(conv_id) = raw_str.strip_prefix("codebuddy-db://conversations/") {
+        let cid = conv_id.trim();
+        if !validate_session_id(cid) {
+            return Ok(None);
+        }
+        return read_codebuddy_db_raw_event(&layout.db_path(), cid, seq)
+            .map_err(SessionGraphError::Io);
+    }
+    if !source_path.is_file() {
+        return Ok(None);
+    }
+    if source_path.extension().and_then(|e| e.to_str()) != Some("jsonl") || seq == 0 {
+        return Ok(None);
+    }
+    let text = fs::read_to_string(source_path)
+        .map_err(|e| SessionGraphError::Io(format!("read {}: {e}", source_path.display())))?;
+    for (idx, raw_line) in text.split('\n').enumerate() {
+        let line_seq = (idx + 1) as i64;
+        if line_seq != seq {
+            continue;
+        }
+        let line = raw_line.trim();
+        if line.is_empty() {
+            return Ok(None);
+        }
+        let Ok(record) = serde_json::from_str::<Value>(line) else {
+            return Ok(None);
+        };
+        if !record.is_object() {
+            return Ok(None);
+        }
+        let event_type = record
+            .get("type")
+            .or_else(|| record.get("role"))
+            .and_then(Value::as_str)
+            .unwrap_or("event")
+            .to_owned();
+        let event_time = ["timestamp", "time", "createdAt", "created_at"]
+            .into_iter()
+            .find_map(|k| record.get(k).and_then(value_time_ms))
+            .unwrap_or(0);
+        return Ok(Some(json!({
+            "seq": line_seq,
+            "time": event_time,
+            "type": event_type,
+            "record": record,
+        })));
+    }
+    Ok(None)
+}
+
+fn value_time_ms(v: &Value) -> Option<i64> {
+    if let Some(n) = v.as_i64() {
+        return Some(if n > 0 && n < 100_000_000_000 {
+            n.saturating_mul(1_000)
+        } else {
+            n
+        });
+    }
+    if let Some(s) = v.as_str() {
+        return DateTime::parse_from_rfc3339(s.trim())
+            .ok()
+            .map(|dt| dt.timestamp_millis());
+    }
+    None
 }
 
 /// Scans `<codebuddy_home>/projects/**/*.jsonl` (primary CLI & IDE transcripts).
@@ -418,4 +516,117 @@ fn mtime_millis(metadata: &fs::Metadata) -> i64 {
         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|duration| duration.as_millis() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+    use tempfile::TempDir;
+
+    #[test]
+    fn parse_captures_codebuddy_tool_result_and_reads_db_raw_event() {
+        let tmp = TempDir::new().unwrap();
+        let cb_home = tmp.path().join("codebuddy");
+        fs::create_dir_all(&cb_home).unwrap();
+        let layout = CodeBuddyLayout::from_codebuddy_home(&cb_home);
+
+        // 1. Tencent + Claude-style JSONL tool_result capture
+        let log_path = tmp.path().join("cb-tr.jsonl");
+        let lines = [
+            r#"{"type":"session-meta","sessionId":"cb-1","cwd":"/repo","timestamp":"2026-12-26T01:00:01Z"}"#,
+            r#"{"type":"function_call","call_id":"fc1","name":"run_bash","arguments":"cargo check","timestamp":"2026-12-26T01:00:02Z"}"#,
+            r#"{"type":"function_call_result","call_id":"fc1","status":"error","output":"compiler exploded with errors","timestamp":"2026-12-26T01:00:03Z"}"#,
+            r#"{"type":"user","timestamp":"2026-12-26T01:00:04Z","message":{"content":[{"type":"tool_result","tool_use_id":"fc1","content":"ok retry result"}]}}"#,
+        ];
+        fs::write(&log_path, format!("{}\n", lines.join("\n"))).unwrap();
+
+        let scanner = CodeBuddySessionScanner::with_layout(layout.clone());
+        let discovered = DiscoveredSession {
+            source: CODEBUDDY_SESSIONGRAPH_SOURCE_ID,
+            source_path: log_path.to_string_lossy().into_owned(),
+            session_dir: tmp.path().to_path_buf(),
+            file_path: log_path.clone(),
+            workspace_fallback: "/repo".to_owned(),
+            id_fallback: "cb-1".to_owned(),
+            mtime: 1,
+            size: 1,
+            payload: DiscoveredPayload::File(log_path.clone()),
+        };
+        let limits = ParseLimits {
+            max_entry_chars: 500,
+            tool_call_chars: 30,
+        };
+        let parsed = scanner.parse(&discovered, &limits).unwrap();
+        let trs: Vec<_> = parsed
+            .entries
+            .iter()
+            .filter(|e| e.kind == "tool_result")
+            .collect();
+        assert_eq!(trs.len(), 2);
+        assert_eq!(trs[0].text, "[run_bash error] compiler expl");
+        assert!(trs[0].clipped);
+        assert_eq!(trs[1].text, "[run_bash] ok retry result");
+
+        // JSONL raw event
+        let raw_ev = read_raw_event_from_source(&log_path, 3).unwrap().unwrap();
+        assert_eq!(raw_ev["seq"], 3);
+        assert_eq!(raw_ev["type"], "function_call_result");
+        assert!(read_raw_event_from_source(&log_path, 99).unwrap().is_none());
+
+        // 2. codebuddy.db read-only raw event
+        let db_path = layout.db_path();
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "CREATE TABLE conversations (id TEXT PRIMARY KEY, workspace TEXT, title TEXT, created_at INTEGER, last_message_at INTEGER)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversations VALUES ('conv-1', '/repo', 'DB Only Title', 1000, 2000)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let db_ev = read_raw_event_with_layout(
+            &layout,
+            Path::new("codebuddy-db://conversations/conv-1"),
+            0,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(db_ev["seq"], 0);
+        assert_eq!(db_ev["type"], "conversation");
+        assert_eq!(db_ev["data"]["title"], "DB Only Title");
+        assert_eq!(db_ev["time"], 2_000_000);
+
+        assert!(
+            read_raw_event_with_layout(
+                &layout,
+                Path::new("codebuddy-db://conversations/conv-1"),
+                1
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            read_raw_event_with_layout(
+                &layout,
+                Path::new("codebuddy-db://conversations/missing"),
+                0
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            read_raw_event_with_layout(
+                &layout,
+                Path::new("codebuddy-db://conversations/../bad"),
+                0
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
 }

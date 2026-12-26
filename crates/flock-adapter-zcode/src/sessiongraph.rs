@@ -10,13 +10,14 @@ use crate::layout::{
     ZCODE_SESSIONGRAPH_DISPLAY_NAME, ZCODE_SESSIONGRAPH_SOURCE_ID, ZCodeLayout, validate_session_id,
 };
 use crate::session_log::{
-    extract_work_record_from_zcode_db, read_zcode_db_snapshot, read_zcode_session_data,
-    to_parsed_session, zcode_db_has_session,
+    extract_work_record_from_zcode_db, read_zcode_db_snapshot, read_zcode_raw_event,
+    read_zcode_session_data, to_parsed_session, zcode_db_has_session,
 };
 use flock_sessiongraph::{
     DiscoveredPayload, DiscoveredSession, ParseLimits, ParsedSession, SessionGraphConfig,
-    SessionSourceScanner, WorkRecordRequest, WorkRecordResult,
+    SessionGraphError, SessionSourceScanner, WorkRecordRequest, WorkRecordResult,
 };
+use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 /// SessionGraph scanner for ZCode (`source_id = "zcode"`).
@@ -51,6 +52,14 @@ impl SessionSourceScanner for ZCodeSessionScanner {
 
     fn display_name(&self) -> &'static str {
         ZCODE_SESSIONGRAPH_DISPLAY_NAME
+    }
+
+    fn read_raw_event(
+        &self,
+        source_path: &Path,
+        seq: i64,
+    ) -> flock_sessiongraph::Result<Option<serde_json::Value>> {
+        read_raw_event_from_source(source_path, seq)
     }
 
     fn root_path(&self, _config: &SessionGraphConfig) -> Option<PathBuf> {
@@ -96,6 +105,26 @@ impl SessionSourceScanner for ZCodeSessionScanner {
     ) -> flock_sessiongraph::Result<Option<WorkRecordResult>> {
         extract_work_record_from_zcode_db(source_path, req)
     }
+}
+
+/// Reads one raw event from a ZCode synthetic source path `<db.sqlite>#<session_id>`
+/// strictly read-only (`SQLITE_OPEN_READ_ONLY`).
+pub fn read_raw_event_from_source(
+    source_path: &Path,
+    seq: i64,
+) -> flock_sessiongraph::Result<Option<Value>> {
+    if seq < 0 {
+        return Ok(None);
+    }
+    let raw = source_path.to_string_lossy();
+    let Some((db_str, session_id)) = raw.rsplit_once('#') else {
+        return Ok(None);
+    };
+    let sid = session_id.trim();
+    if db_str.is_empty() || !validate_session_id(sid) {
+        return Ok(None);
+    }
+    read_zcode_raw_event(Path::new(db_str), sid, seq).map_err(SessionGraphError::Io)
 }
 
 /// Scans `<zcode_home>/cli/db/db.sqlite` strictly read-only for SessionGraph indexing.
@@ -160,4 +189,124 @@ pub fn locate_zcode_session_db(layout: &ZCodeLayout, session_id: &str) -> Option
     }
     let db_path = layout.cli_db_path();
     zcode_db_has_session(&db_path, session_id).then_some(db_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+    use tempfile::TempDir;
+
+    #[test]
+    fn parse_captures_zcode_tool_result_and_reads_sqlite_raw_event() {
+        let tmp = TempDir::new().unwrap();
+        let zhome = tmp.path().join(".zcode");
+        let db_dir = zhome.join("cli").join("db");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        let db_path = db_dir.join("db.sqlite");
+
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session (
+                id TEXT PRIMARY KEY,
+                directory TEXT,
+                path TEXT,
+                owner_project_path TEXT,
+                title TEXT,
+                time_created INTEGER,
+                time_updated INTEGER,
+                task_type TEXT,
+                time_deleted INTEGER
+            );
+            CREATE TABLE message (
+                id TEXT PRIMARY KEY,
+                session_id TEXT,
+                sequence INTEGER,
+                time_created INTEGER,
+                data TEXT
+            );
+            CREATE TABLE part (
+                id TEXT PRIMARY KEY,
+                session_id TEXT,
+                message_id TEXT,
+                sequence INTEGER,
+                time_created INTEGER,
+                data TEXT
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session VALUES ('ses-1', '/repo', '', '', 'ZCode TR', 1000, 2000, NULL, NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message VALUES ('m1', 'ses-1', 1, 1001, ?1)",
+            [serde_json::json!({"role":"user","time":{"created":1001}}).to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO part VALUES ('p1', 'ses-1', 'm1', 1, 1001, ?1)",
+            [serde_json::json!({"type":"text","text":"run tests"}).to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message VALUES ('m2', 'ses-1', 2, 1002, ?1)",
+            [serde_json::json!({"role":"assistant","time":{"created":1002}}).to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO part VALUES ('p2', 'ses-1', 'm2', 1, 1002, ?1)",
+            [serde_json::json!({"type":"reasoning","text":"thinking"}).to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO part VALUES ('p3', 'ses-1', 'm2', 2, 1003, ?1)",
+            [serde_json::json!({
+                "type": "tool",
+                "callId": "c1",
+                "tool": "bash",
+                "state": {"status": "error", "input": {"cmd": "cargo test"}, "output": "exit code 101"}
+            })
+            .to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO part VALUES ('p4', 'ses-1', 'm2', 3, 1004, ?1)",
+            [serde_json::json!({"type":"text","text":"done checking"}).to_string()],
+        )
+        .unwrap();
+        drop(conn);
+
+        let layout = ZCodeLayout::from_roots(tmp.path(), &zhome);
+        let sessions = scan_zcode_sessions_with_layout(&layout);
+        assert_eq!(sessions.len(), 1);
+        if let DiscoveredPayload::Preparsed(ref ps) = sessions[0].payload {
+            let tr = ps.entries.iter().find(|e| e.kind == "tool_result").unwrap();
+            assert_eq!(tr.seq, 4);
+            assert_eq!(tr.text, "[bash error] exit code 101");
+        } else {
+            panic!("expected preparsed session");
+        }
+
+        let synthetic = PathBuf::from(format!("{}#ses-1", db_path.display()));
+        let ev0 = read_raw_event_from_source(&synthetic, 0).unwrap().unwrap();
+        assert_eq!(ev0["type"], "session");
+        assert_eq!(ev0["data"]["id"], "ses-1");
+        let ev1 = read_raw_event_from_source(&synthetic, 1).unwrap().unwrap();
+        assert_eq!(ev1["type"], "user_message");
+        let ev2 = read_raw_event_from_source(&synthetic, 2).unwrap().unwrap();
+        assert_eq!(ev2["type"], "reasoning");
+        let ev3 = read_raw_event_from_source(&synthetic, 3).unwrap().unwrap();
+        assert_eq!(ev3["type"], "tool_call");
+        let ev4 = read_raw_event_from_source(&synthetic, 4).unwrap().unwrap();
+        assert_eq!(ev4["type"], "tool_result");
+        assert_eq!(ev4["data"]["state"]["output"], "exit code 101");
+        let ev5 = read_raw_event_from_source(&synthetic, 5).unwrap().unwrap();
+        assert_eq!(ev5["type"], "assistant_message");
+
+        assert!(read_raw_event_from_source(&synthetic, 99).unwrap().is_none());
+        assert!(read_raw_event_from_source(&synthetic, -1).unwrap().is_none());
+        assert!(read_raw_event_from_source(&db_path, 1).unwrap().is_none());
+    }
 }

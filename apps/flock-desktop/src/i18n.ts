@@ -383,6 +383,128 @@ export interface Messages {
       title: string;
       session_link: string;
     };
+    engineBadge: string;
+    searchShortcutHint: string;
+    workspaceAll: string;
+    workspaceLabel: string;
+    timeRangeLabel: string;
+    timeRangeAll: string;
+    timeRange24h: string;
+    timeRange7d: string;
+    timeRange30d: string;
+    clearFiltersBtn: string;
+    recentMemoriesTitle: string;
+    recentMemoriesCount: string;
+    activeWorkspacesTitle: string;
+    quickQueriesLabel: string;
+    quickQueries: string[];
+    digestIntentTag: string;
+    digestAnswerTag: string;
+    digestErrorTag: string;
+    digestFilesTag: string;
+    inspectorTitle: string;
+    inspectorEmptyTitle: string;
+    inspectorEmptyDesc: string;
+    inspectorLayer1Title: string;
+    inspectorLayer1Desc: string;
+    inspectorLayer2Title: string;
+    inspectorLayer2Desc: string;
+    inspectorLayer3Title: string;
+    inspectorLayer3Desc: string;
+    inspectorCloseBtn: string;
+    inspectorBackBtn: string;
+    foldedCountBadge: string;
+    copyRawBtn: string;
+    recentSessionMeta: string;
+    windowRangeNote: string;
+    windowSliceNote: string;
+    recallModeShort: string;
+    searchModeShort: string;
+    notIndexedCta: string;
+    loadMoreNextSeq: string;
+    modeTouched: string;
+    modeTouchedHint: string;
+    touchedSearchPlaceholder: string;
+    touchedCountBadge: string;
+    touchedSessionsLabel: string;
+    touchedEmpty: string;
+    touchedFilterTip: string;
+    roleFilterLabel: string;
+    roleAll: string;
+    sourceMapTitle: string;
+    metricSessions: string;
+    metricDigests: string;
+    metricWorkspaces: string;
+    metricSize: string;
+    lastSyncedLabel: string;
+    recentSearchesLabel: string;
+    clearHistoryBtn: string;
+    loadMoreHistoryBtn: string;
+    inspectorTabContext: string;
+    inspectorTabFiles: string;
+    inspectorTabLineage: string;
+    windowTurnsLabel: string;
+    budgetUnlimited: string;
+    jumpToAnchorBtn: string;
+    copyMarkdownBtn: string;
+    copiedMarkdownBadge: string;
+    lineageAncestors: string;
+    lineageDescendants: string;
+    lineageCurrent: string;
+    lineageEmpty: string;
+    lineageLoading: string;
+    filesLoading: string;
+    filesEmpty: string;
+    keyboardHint: string;
+    signalBm25: string;
+    signalVec: string;
+    copyMsgTooltip: string;
+    sourceChipAll: string;
+    searchModeRecallBadge: string;
+    errorsOnlyToggle: string;
+    errorsOnlyHint: string;
+    loadMoreResultsBtn: string;
+    loadEarlierBtn: string;
+    loadingEarlierBtn: string;
+    engineTooltip: string;
+    signalExactAnd: string;
+    signalCoverage: string;
+    signalBm25Tooltip: string;
+    signalVecTooltip: string;
+    signalExactAndTooltip: string;
+    signalCoverageTooltip: string;
+    recentErrorsTitle: string;
+    recentErrorsEmpty: string;
+    recentErrorsHint: string;
+    sendToCollabBtn: string;
+    sendToCollabTooltip: string;
+    sendDialogTitle: string;
+    sendModeRoom: string;
+    sendModePeer: string;
+    sendSelectRoomLabel: string;
+    sendNoRoomsHint: string;
+    sendSelectPeersLabel: string;
+    sendNoPeersHint: string;
+    sendRoomTitleLabel: string;
+    sendRoomTitlePlaceholder: string;
+    sendContentFormatLabel: string;
+    sendFormatDigest: string;
+    sendFormatMarkdown: string;
+    sendNoteLabel: string;
+    sendNotePlaceholder: string;
+    sendPreviewLabel: string;
+    sendSubmitBtn: string;
+    sendingBtn: string;
+    sendToastSent: string;
+    sendToastOpenRoom: string;
+    sendOnlineBadge: string;
+    sendOfflineBadge: string;
+    sendErrorNoPeer: string;
+    sendErrorNoRoom: string;
+    sendCloseBtn: string;
+    codeCopyBtn: string;
+    codeCopiedBadge: string;
+    cancelBtn: string;
   };
   wizard: {
     title: string;
@@ -1161,9 +1283,9 @@ const EN_MESSAGES: Messages = {
         subtitle: "Deterministic dependency scheduling, cross-goal locks & verification gates",
       },
       sessiongraph: {
-        nav: "Session History",
-        title: "Cross-Harness History",
-        subtitle: "Chinese bigram & BM25 search across all 9 AI harnesses & Flock Rooms",
+        nav: "Global Memory",
+        title: "Global Memory",
+        subtitle: "Tiered cross-harness RAG memory · L1/L2 hybrid recall & L3 anchor drill-down",
       },
       roster: {
         nav: "Roster & Profiles",
@@ -1653,6 +1775,129 @@ const EN_MESSAGES: Messages = {
       title: "Title",
       session_link: "Session Link",
     },
+    engineBadge: "v6 RAG",
+    searchShortcutHint: "⌘K",
+    workspaceAll: "All Workspaces",
+    workspaceLabel: "Workspace",
+    timeRangeLabel: "Time range",
+    timeRangeAll: "All",
+    timeRange24h: "24h",
+    timeRange7d: "7d",
+    timeRange30d: "30d",
+    clearFiltersBtn: "Reset filters",
+    recentMemoriesTitle: "Recent Cross-Harness Memories",
+    recentMemoriesCount: "{count} sessions",
+    activeWorkspacesTitle: "Active Workspaces",
+    quickQueriesLabel: "Try recalling",
+    quickQueries: ["error failed", "migration upgrade", "build compile", "config auth"],
+    digestIntentTag: "Intent",
+    digestAnswerTag: "Conclusion",
+    digestErrorTag: "Error",
+    digestFilesTag: "Files",
+    inspectorTitle: "Context Reader",
+    inspectorEmptyTitle: "Cross-Harness Memory Overview",
+    inspectorEmptyDesc:
+      "Select any memory card or session on the left to read its focused context slice, check touched files, or share it with a room.",
+    inspectorLayer1Title: "1 · Unified Local Index",
+    inspectorLayer1Desc: "Scans and indexes conversations across all connected AI tools locally without modifying source files.",
+    inspectorLayer2Title: "2 · Compact Memory Cards",
+    inspectorLayer2Desc: "Highlights intent, conclusion, errors, and touched files so you can scan matches at a glance.",
+    inspectorLayer3Title: "3 · Focused Context Reader",
+    inspectorLayer3Desc: "Opens right at the matching turn with long tool outputs collapsed by default and adjustable reading length.",
+    inspectorCloseBtn: "Close inspector",
+    inspectorBackBtn: "Back to memories",
+    foldedCountBadge: "{count} folded",
+    copyRawBtn: "Copy JSON",
+    recentSessionMeta: "{turns} turns · {entries} entries",
+    windowRangeNote: "around #{seq} · ±{turns} turns",
+    windowSliceNote: "paginated slice",
+    recallModeShort: "Recall",
+    searchModeShort: "Exact",
+    notIndexedCta: "Configure Sources",
+    loadMoreNextSeq: "Load more from seq #{seq}",
+    modeTouched: "File Trail",
+    modeTouchedHint: "Trace files modified or inspected across all harnesses",
+    touchedSearchPlaceholder: "Filter file path (e.g. query.rs, styles.css)...",
+    touchedCountBadge: "{count}× touched",
+    touchedSessionsLabel: "Sessions",
+    touchedEmpty: "No matching file activity found.",
+    touchedFilterTip: "Click a file chip to trace it across all harnesses",
+    roleFilterLabel: "Role",
+    roleAll: "All Roles",
+    sourceMapTitle: "Cross-Harness Memory Map",
+    metricSessions: "Sessions",
+    metricDigests: "Memory Cards",
+    metricWorkspaces: "Workspaces",
+    metricSize: "Index Size",
+    lastSyncedLabel: "Last indexed {time}",
+    recentSearchesLabel: "Recent",
+    clearHistoryBtn: "Clear",
+    loadMoreHistoryBtn: "Load more history",
+    inspectorTabContext: "Context",
+    inspectorTabFiles: "Files",
+    inspectorTabLineage: "Lineage",
+    windowTurnsLabel: "Turns",
+    budgetUnlimited: "Full",
+    jumpToAnchorBtn: "Jump to anchor",
+    copyMarkdownBtn: "Copy Markdown",
+    copiedMarkdownBadge: "Copied MD",
+    lineageAncestors: "Parent Sessions",
+    lineageDescendants: "Child Sessions",
+    lineageCurrent: "Current",
+    lineageEmpty: "No parent or child sessions linked.",
+    lineageLoading: "Loading session lineage...",
+    filesLoading: "Extracting touched files...",
+    filesEmpty: "No tool-touched files recorded in this session.",
+    keyboardHint: "⌘K search · ↑↓ navigate · Esc back",
+    signalBm25: "Lexical",
+    signalVec: "Semantic",
+    copyMsgTooltip: "Copy message text",
+    sourceChipAll: "All",
+    searchModeRecallBadge: "Smart Match",
+    errorsOnlyToggle: "Errors only",
+    errorsOnlyHint: "Only show memory cards containing real error signals",
+    loadMoreResultsBtn: "Load more results",
+    loadEarlierBtn: "Load earlier context",
+    loadingEarlierBtn: "Loading earlier...",
+    engineTooltip: "v6 RAG local hybrid engine: CJK/EN BM25 + 512-dim offline hashed vectors fused via RRF",
+    signalExactAnd: "Exact",
+    signalCoverage: "{pct}% match",
+    signalBm25Tooltip: "Lexical BM25 rank #{rank}",
+    signalVecTooltip: "Local vector similarity score {score}",
+    signalExactAndTooltip: "All query terms matched directly (exact AND)",
+    signalCoverageTooltip: "Query term coverage: {pct}%",
+    recentErrorsTitle: "Recent Error Memories",
+    recentErrorsEmpty: "No recent error memories detected.",
+    recentErrorsHint: "Click to jump straight to the failing context",
+    sendToCollabBtn: "Send to Room",
+    sendToCollabTooltip: "Send this memory digest or excerpt to a collaboration room or peer",
+    sendDialogTitle: "Share Memory to Collaboration",
+    sendModeRoom: "Existing Room",
+    sendModePeer: "New Room with Peer",
+    sendSelectRoomLabel: "Destination room",
+    sendNoRoomsHint: "No active rooms yet — switch to \"New Room with Peer\" to start one.",
+    sendSelectPeersLabel: "Notify peer(s)",
+    sendNoPeersHint: "No peers registered yet.",
+    sendRoomTitleLabel: "New room title (optional)",
+    sendRoomTitlePlaceholder: "e.g. Follow up on build failure",
+    sendContentFormatLabel: "Content format",
+    sendFormatDigest: "Compact Digest",
+    sendFormatMarkdown: "L3 Context Markdown",
+    sendNoteLabel: "Lead-in note (optional)",
+    sendNotePlaceholder: "Add context or ask a follow-up question...",
+    sendPreviewLabel: "Message preview",
+    sendSubmitBtn: "Send Memory",
+    sendingBtn: "Sending...",
+    sendToastSent: "Sent memory to {target}",
+    sendToastOpenRoom: "Open Room",
+    sendOnlineBadge: "online",
+    sendOfflineBadge: "offline",
+    sendErrorNoPeer: "Select at least one target peer to deliver this message.",
+    sendErrorNoRoom: "Select an existing room first.",
+    sendCloseBtn: "Close",
+    codeCopyBtn: "Copy",
+    codeCopiedBadge: "Copied",
+    cancelBtn: "Cancel",
   },
   wizard: {
     title: "SessionGraph Setup & Live Sync",
@@ -1696,7 +1941,7 @@ const EN_MESSAGES: Messages = {
     doneTitle: "SessionGraph Ready",
     doneSummary:
       "Indexed {sessions} sessions ({entries} entries across {workspaces} workspaces) in {elapsed}.",
-    openSearchBtn: "Open SessionGraph Search",
+    openSearchBtn: "Open Global Memory",
     enterConsoleBtn: "Enter Console",
     resyncBtn: "Reconfigure Sources",
     retrySyncBtn: "Retry Sync",
@@ -2684,9 +2929,9 @@ const ZH_MESSAGES: Messages = {
         subtitle: "确定性依赖调度、跨目标事务锁与人工审批门禁",
       },
       sessiongraph: {
-        nav: "跨端历史检索",
-        title: "跨端历史检索",
-        subtitle: "支持中文二元组与 BM25 排序的全 9 端与 Flock 房间检索",
+        nav: "全局记忆",
+        title: "全局记忆",
+        subtitle: "跨端分层 RAG 记忆库 · L1/L2 混合召回与 L3 锚点直达",
       },
       roster: {
         nav: "节点名录",
@@ -3171,6 +3416,129 @@ const ZH_MESSAGES: Messages = {
       title: "标题",
       session_link: "会话关联",
     },
+    engineBadge: "v6 RAG",
+    searchShortcutHint: "⌘K",
+    workspaceAll: "全部工作区",
+    workspaceLabel: "工作区",
+    timeRangeLabel: "时间范围",
+    timeRangeAll: "全部",
+    timeRange24h: "24h",
+    timeRange7d: "7天",
+    timeRange30d: "30天",
+    clearFiltersBtn: "重置筛选",
+    recentMemoriesTitle: "最近跨端记忆",
+    recentMemoriesCount: "{count} 条会话",
+    activeWorkspacesTitle: "活跃工作区",
+    quickQueriesLabel: "快捷召回",
+    quickQueries: ["报错 失败", "迁移 升级", "构建 编译", "配置 权限"],
+    digestIntentTag: "意图",
+    digestAnswerTag: "结论",
+    digestErrorTag: "报错",
+    digestFilesTag: "文件",
+    inspectorTitle: "上下文阅读器",
+    inspectorEmptyTitle: "跨端记忆总览",
+    inspectorEmptyDesc:
+      "点击左侧任意记忆卡或会话，即可直达对应上下文切片、查看涉及文件，或一键发送到协作房间。",
+    inspectorLayer1Title: "1 · 统一本地索引",
+    inspectorLayer1Desc: "只读扫描并索引各端 AI 对话历史，完全本地离线存储，不改动源端文件。",
+    inspectorLayer2Title: "2 · 精简记忆卡",
+    inspectorLayer2Desc: "提炼意图、结论、报错与涉及文件，让你一眼判断是否值得深入查看。",
+    inspectorLayer3Title: "3 · 聚焦上下文阅读",
+    inspectorLayer3Desc: "直达命中的关键轮次，默认折叠冗长工具输出，并可按需向上/向下翻页。",
+    inspectorCloseBtn: "收起检查器",
+    inspectorBackBtn: "返回记忆列表",
+    foldedCountBadge: "已折叠 {count} 条",
+    copyRawBtn: "复制原文",
+    recentSessionMeta: "{turns} 轮 · {entries} 条记录",
+    windowRangeNote: "锚点 #{seq} · ±{turns} 轮",
+    windowSliceNote: "分页切片",
+    recallModeShort: "精简卡召回",
+    searchModeShort: "精确原文",
+    notIndexedCta: "配置同步源",
+    loadMoreNextSeq: "继续加载（seq #{seq} 起）",
+    modeTouched: "文件轨迹",
+    modeTouchedHint: "反查全 10 端历史上修改/读取过的文件与关联会话",
+    touchedSearchPlaceholder: "按文件路径过滤（如 query.rs、styles.css）...",
+    touchedCountBadge: "触达 {count} 次",
+    touchedSessionsLabel: "关联会话",
+    touchedEmpty: "未找到匹配的文件轨迹记录。",
+    touchedFilterTip: "点击文件标签可反查全端轨迹",
+    roleFilterLabel: "角色",
+    roleAll: "全部角色",
+    sourceMapTitle: "跨端记忆版图",
+    metricSessions: "会话总数",
+    metricDigests: "精简记忆卡",
+    metricWorkspaces: "活跃工作区",
+    metricSize: "索引体积",
+    lastSyncedLabel: "上次同步 {time}",
+    recentSearchesLabel: "最近搜索",
+    clearHistoryBtn: "清空",
+    loadMoreHistoryBtn: "加载更多历史",
+    inspectorTabContext: "局部上下文",
+    inspectorTabFiles: "涉及文件",
+    inspectorTabLineage: "血缘谱系",
+    windowTurnsLabel: "轮次",
+    budgetUnlimited: "不限",
+    jumpToAnchorBtn: "定位锚点",
+    copyMarkdownBtn: "复制 Markdown",
+    copiedMarkdownBadge: "已复制 MD",
+    lineageAncestors: "父会话 (Ancestors)",
+    lineageDescendants: "子会话 (Descendants)",
+    lineageCurrent: "当前",
+    lineageEmpty: "当前会话暂无关联的父/子派生会话。",
+    lineageLoading: "正在加载会话血缘...",
+    filesLoading: "正在解析涉及文件...",
+    filesEmpty: "当前会话暂无工具触达的文件记录。",
+    keyboardHint: "⌘K 搜索 · ↑↓ 切换 · Esc 收起",
+    signalBm25: "字面",
+    signalVec: "语义",
+    copyMsgTooltip: "复制消息内容",
+    sourceChipAll: "全部",
+    searchModeRecallBadge: "智能混合",
+    errorsOnlyToggle: "仅看报错",
+    errorsOnlyHint: "仅筛选包含真实报错信号的记忆卡",
+    loadMoreResultsBtn: "加载更多结果",
+    loadEarlierBtn: "加载更早上下文",
+    loadingEarlierBtn: "正在加载更早记录...",
+    engineTooltip: "v6 RAG 本地混合引擎：中英文 BM25 + 512 维离线哈希向量，经 RRF 融合排序",
+    signalExactAnd: "精准",
+    signalCoverage: "命中 {pct}%",
+    signalBm25Tooltip: "字面 BM25 排名 #{rank}",
+    signalVecTooltip: "本地向量相似度 {score}",
+    signalExactAndTooltip: "查询词全部直接命中（精确 AND）",
+    signalCoverageTooltip: "查询词覆盖率：{pct}%",
+    recentErrorsTitle: "近期报错记忆",
+    recentErrorsEmpty: "暂无近期报错记忆。",
+    recentErrorsHint: "点击直达报错上下文",
+    sendToCollabBtn: "发送到房间",
+    sendToCollabTooltip: "将此记忆摘要或上下文片段发送到协作房间或伙伴",
+    sendDialogTitle: "发送记忆到协作空间",
+    sendModeRoom: "已有房间",
+    sendModePeer: "新建房间（指定伙伴）",
+    sendSelectRoomLabel: "目标房间",
+    sendNoRoomsHint: "暂无活跃房间，请切换到「新建房间（指定伙伴）」。",
+    sendSelectPeersLabel: "通知伙伴",
+    sendNoPeersHint: "当前暂无已注册伙伴。",
+    sendRoomTitleLabel: "新房间标题（可选）",
+    sendRoomTitlePlaceholder: "例如：排查构建失败问题",
+    sendContentFormatLabel: "发送内容",
+    sendFormatDigest: "精简摘要",
+    sendFormatMarkdown: "L3 上下文 Markdown",
+    sendNoteLabel: "附言（可选）",
+    sendNotePlaceholder: "补充背景或提出需要协作的问题...",
+    sendPreviewLabel: "发送预览",
+    sendSubmitBtn: "确认发送",
+    sendingBtn: "发送中...",
+    sendToastSent: "已将记忆发送至 {target}",
+    sendToastOpenRoom: "前往房间",
+    sendOnlineBadge: "在线",
+    sendOfflineBadge: "离线",
+    sendErrorNoPeer: "请至少选择一位目标伙伴以投递该消息。",
+    sendErrorNoRoom: "请先选择一个已有房间。",
+    sendCloseBtn: "关闭",
+    codeCopyBtn: "复制",
+    codeCopiedBadge: "已复制",
+    cancelBtn: "取消",
   },
   wizard: {
     title: "SessionGraph 初始化与实时同步",
@@ -3214,7 +3582,7 @@ const ZH_MESSAGES: Messages = {
     doneTitle: "SessionGraph 同步完成",
     doneSummary:
       "已在 {elapsed} 内完成 {sessions} 个会话（{workspaces} 个工作区，共 {entries} 条记录）的索引。",
-    openSearchBtn: "体验跨端检索",
+    openSearchBtn: "打开全局记忆",
     enterConsoleBtn: "进入控制台",
     resyncBtn: "重新选择同步源",
     retrySyncBtn: "重试同步",

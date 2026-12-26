@@ -8,9 +8,9 @@ import React, {
 } from "react";
 import {
   Ban,
+  Brain,
   Compass,
   Globe,
-  History,
   MessageSquare,
   Moon,
   PanelLeftClose,
@@ -1765,7 +1765,7 @@ export const App: React.FC = () => {
     {
       id: "sessiongraph",
       label: t.app.tabs.sessiongraph.nav,
-      icon: <History size={14} />,
+      icon: <Brain size={14} />,
     },
     {
       id: "roster",
@@ -2207,7 +2207,7 @@ export const App: React.FC = () => {
               onClick={() => switchTab("sessiongraph")}
             >
               <span className="nav-item-left">
-                <History size={15} />
+                <Brain size={15} />
                 {t.app.tabs.sessiongraph.nav}
               </span>
             </button>
@@ -2476,6 +2476,12 @@ export const App: React.FC = () => {
                 syncing={sgSyncing}
                 onOpenWizard={handleOpenWizard}
                 remoteHubs={federationStatus?.hubs}
+                rooms={rooms}
+                peers={peers}
+                onNavigateToRoom={(rid) => {
+                  setSelectedRoomId(rid);
+                  switchTab("rooms");
+                }}
               />
             )}
 

@@ -14,14 +14,15 @@ use crate::layout::{
 };
 use crate::session_log::{
     KimiIndexEntry, KimiSessionState, extract_work_record_from_kimi_log, fallback_title_from_text,
-    kimi_fallback_id, parse_kimi_log_file, read_kimi_session_index, read_kimi_session_state,
-    session_dir_from_log_path, to_parsed_session,
+    kimi_fallback_id, parse_kimi_log_file, parse_timestamp_ms, read_kimi_session_index,
+    read_kimi_session_state, record_time_ms, session_dir_from_log_path, to_parsed_session,
 };
 use flock_sessiongraph::{
     DiscoveredPayload, DiscoveredSession, DiscoveredWorkspace, ParseLimits, ParsedEntry,
-    ParsedSession, SessionGraphConfig, SessionSourceScanner, WorkRecordRequest, WorkRecordResult,
+    ParsedSession, SessionGraphConfig, SessionGraphError, SessionSourceScanner, WorkRecordRequest,
+    WorkRecordResult,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
@@ -70,6 +71,14 @@ impl SessionSourceScanner for KimiSessionScanner {
 
     fn display_name(&self) -> &'static str {
         KIMI_SESSIONGRAPH_DISPLAY_NAME
+    }
+
+    fn read_raw_event(
+        &self,
+        source_path: &Path,
+        seq: i64,
+    ) -> flock_sessiongraph::Result<Option<serde_json::Value>> {
+        read_raw_event_from_source(source_path, seq)
     }
 
     fn root_path(&self, _config: &SessionGraphConfig) -> Option<PathBuf> {
@@ -157,6 +166,105 @@ impl SessionSourceScanner for KimiSessionScanner {
         req: &WorkRecordRequest,
     ) -> flock_sessiongraph::Result<Option<WorkRecordResult>> {
         extract_work_record_from_kimi_log(source_path, req)
+    }
+}
+
+/// Reads one raw event from either a Kimi JSON state file (`state.json`) or a JSONL session
+/// log (`wire.jsonl` / `context.jsonl`).
+pub fn read_raw_event_from_source(
+    source_path: &Path,
+    seq: i64,
+) -> flock_sessiongraph::Result<Option<Value>> {
+    if seq < 0 || !source_path.is_file() {
+        return Ok(None);
+    }
+    let ext = source_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("json") => {
+            let bytes = fs::read(source_path)
+                .map_err(|e| SessionGraphError::Io(format!("read {}: {e}", source_path.display())))?;
+            let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+                return Ok(None);
+            };
+            if !val.is_object() {
+                return Ok(None);
+            }
+            let ts = ["updatedAt", "updated_at", "createdAt", "created_at"]
+                .into_iter()
+                .find_map(|k| val.get(k).and_then(parse_timestamp_ms))
+                .unwrap_or(0);
+            if seq == 0 {
+                return Ok(Some(json!({
+                    "seq": 0,
+                    "time": ts,
+                    "type": "state",
+                    "data": val,
+                })));
+            }
+            if seq == 1 {
+                let has_prompt = val
+                    .get("lastPrompt")
+                    .or_else(|| val.get("last_prompt"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+                if has_prompt {
+                    return Ok(Some(json!({
+                        "seq": 1,
+                        "time": ts,
+                        "type": "last_prompt",
+                        "data": val,
+                    })));
+                }
+            }
+            Ok(None)
+        }
+        Some("jsonl") => {
+            if seq == 0 {
+                return Ok(None);
+            }
+            let text = fs::read_to_string(source_path)
+                .map_err(|e| SessionGraphError::Io(format!("read {}: {e}", source_path.display())))?;
+            for (idx, raw_line) in text.split('\n').enumerate() {
+                let line_seq = (idx + 1) as i64;
+                if line_seq != seq {
+                    continue;
+                }
+                let line = raw_line.trim();
+                if line.is_empty() {
+                    return Ok(None);
+                }
+                let Ok(record) = serde_json::from_str::<Value>(line) else {
+                    return Ok(None);
+                };
+                if !record.is_object() {
+                    return Ok(None);
+                }
+                let event_type = record
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        record
+                            .get("message")
+                            .and_then(|m| m.get("type"))
+                            .and_then(Value::as_str)
+                    })
+                    .or_else(|| record.get("role").and_then(Value::as_str))
+                    .unwrap_or("event")
+                    .to_owned();
+                let event_time = record_time_ms(&record).unwrap_or(0);
+                return Ok(Some(json!({
+                    "seq": line_seq,
+                    "time": event_time,
+                    "type": event_type,
+                    "record": record,
+                })));
+            }
+            Ok(None)
+        }
+        _ => Ok(None),
     }
 }
 
@@ -668,5 +776,79 @@ mod workspace_tests {
         assert_eq!(found[0].workspace, "/Users/dev/kimi-proj");
         assert_eq!(found[0].name.as_deref(), Some("kimi-proj"));
         assert!(found[0].updated_at > 0);
+    }
+
+    #[test]
+    fn parse_captures_kimi_tool_result_and_reads_json_and_jsonl_raw_events() {
+        let dir = TempDir::new().unwrap();
+        let wire_path = dir.path().join("wire.jsonl");
+        let lines = [
+            r#"{"type":"metadata","session_id":"k1","cwd":"/repo","timestamp":"2026-12-26T01:00:01Z"}"#,
+            r#"{"type":"turn.prompt","input":"run tests","timestamp":"2026-12-26T01:00:02Z"}"#,
+            r#"{"type":"context.append_loop_event","timestamp":"2026-12-26T01:00:03Z","event":{"type":"tool.call","tool_call":{"id":"c1","name":"Shell","arguments":"cargo test"}}}"#,
+            r#"{"type":"context.append_loop_event","timestamp":"2026-12-26T01:00:04Z","event":{"type":"tool.result","result":{"tool_call_id":"c1","is_error":true,"output":"exit code 101 compilation failed"}}}"#,
+            r#"{"role":"tool","tool_call_id":"c1","content":"follow-up tool ok","timestamp":"2026-12-26T01:00:05Z"}"#,
+        ];
+        fs::write(&wire_path, format!("{}\n", lines.join("\n"))).unwrap();
+
+        let layout = KimiLayout::from_kimi_home(dir.path());
+        let scanner = KimiSessionScanner::with_layout(layout);
+        let discovered = DiscoveredSession {
+            source: KIMI_SESSIONGRAPH_SOURCE_ID,
+            source_path: wire_path.to_string_lossy().into_owned(),
+            session_dir: dir.path().to_path_buf(),
+            file_path: wire_path.clone(),
+            workspace_fallback: "/repo".to_owned(),
+            id_fallback: "k1".to_owned(),
+            mtime: 1,
+            size: 1,
+            payload: DiscoveredPayload::File(wire_path.clone()),
+        };
+        let limits = ParseLimits {
+            max_entry_chars: 500,
+            tool_call_chars: 28,
+        };
+        let parsed = scanner.parse(&discovered, &limits).unwrap();
+        let trs: Vec<_> = parsed
+            .entries
+            .iter()
+            .filter(|e| e.kind == "tool_result")
+            .collect();
+        assert_eq!(trs.len(), 2);
+        assert_eq!(trs[0].text, "[Shell error] exit code 101 ");
+        assert!(trs[0].clipped);
+        assert_eq!(trs[1].text, "[Shell] follow-up tool ok");
+
+        // JSONL raw events
+        let ev2 = read_raw_event_from_source(&wire_path, 2).unwrap().unwrap();
+        assert_eq!(ev2["seq"], 2);
+        assert_eq!(ev2["type"], "turn.prompt");
+        assert!(read_raw_event_from_source(&wire_path, 0).unwrap().is_none());
+        assert!(read_raw_event_from_source(&wire_path, 99).unwrap().is_none());
+        assert!(read_raw_event_from_source(&wire_path, -1).unwrap().is_none());
+
+        // state.json raw events
+        let state_path = dir.path().join("state.json");
+        fs::write(
+            &state_path,
+            serde_json::json!({
+                "id": "k-state",
+                "title": "State only",
+                "lastPrompt": "hello kimi",
+                "updatedAt": "2026-12-26T02:00:00Z"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let st0 = read_raw_event_from_source(&state_path, 0).unwrap().unwrap();
+        assert_eq!(st0["seq"], 0);
+        assert_eq!(st0["type"], "state");
+        assert_eq!(st0["data"]["title"], "State only");
+        assert!(st0["time"].as_i64().unwrap() > 0);
+        let st1 = read_raw_event_from_source(&state_path, 1).unwrap().unwrap();
+        assert_eq!(st1["seq"], 1);
+        assert_eq!(st1["type"], "last_prompt");
+        assert!(read_raw_event_from_source(&state_path, 2).unwrap().is_none());
+        assert!(read_raw_event_from_source(&state_path, -1).unwrap().is_none());
     }
 }

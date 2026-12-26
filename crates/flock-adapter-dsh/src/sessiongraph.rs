@@ -290,3 +290,60 @@ fn mtime_millis(metadata: &fs::Metadata) -> i64 {
         .map(|duration| duration.as_millis() as i64)
         .unwrap_or(0)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn parse_captures_dsh_tool_result_with_name_status_and_cap() {
+        let tmp = TempDir::new().unwrap();
+        let log_path = tmp.path().join("session.jsonl");
+        let lines = [
+            r#"{"type":"session","version":4,"id":"dsh-tr-1","cwd":"/repo","createdAt":1000}"#,
+            r#"{"type":"turn/start","seq":1,"time":1001,"data":{"turn":1}}"#,
+            r#"{"type":"user/message","seq":2,"time":1002,"data":{"turn":1,"source":{"kind":"user"},"content":[{"type":"text","text":"run tests"}]}}"#,
+            r#"{"type":"assistant/message","seq":3,"time":1003,"data":{"turn":1,"message":{"content":[{"type":"text","text":"running now"}]}}}"#,
+            r#"{"type":"tool/call","seq":4,"time":1004,"data":{"turn":1,"callId":"c1","name":"Bash","arguments":{"cmd":"cargo test"}}}"#,
+            r#"{"type":"tool/result","seq":5,"time":1005,"data":{"turn":1,"message":{"toolCallId":"c1","isError":true,"content":[{"type":"text","text":"exit code 101: compile failed badly"}]}}}"#,
+            r#"{"type":"tool/result","seq":6,"time":1006,"data":{"turn":1,"toolName":"read_file","status":"FAILED","output":"permission denied"}}"#,
+        ];
+        fs::write(&log_path, format!("{}\n", lines.join("\n"))).unwrap();
+
+        let scanner = DshSessionScanner::new();
+        let discovered = DiscoveredSession {
+            source: DSH_PEER_ID,
+            source_path: log_path.to_string_lossy().into_owned(),
+            session_dir: tmp.path().to_path_buf(),
+            file_path: log_path,
+            workspace_fallback: "/repo".to_owned(),
+            id_fallback: "dsh-tr-1".to_owned(),
+            mtime: 2000,
+            size: 100,
+            payload: DiscoveredPayload::File(PathBuf::new()),
+        };
+        let limits = ParseLimits {
+            max_entry_chars: 500,
+            tool_call_chars: 28,
+        };
+        let parsed = scanner.parse(&discovered, &limits).unwrap();
+        let trs: Vec<_> = parsed
+            .entries
+            .iter()
+            .filter(|e| e.kind == "tool_result")
+            .collect();
+        assert_eq!(trs.len(), 2);
+        assert_eq!(trs[0].seq, 5);
+        assert_eq!(trs[0].turn, Some(1));
+        assert_eq!(trs[0].text, "[Bash error] exit code 101: ");
+        assert!(trs[0].clipped);
+
+        assert_eq!(trs[1].seq, 6);
+        assert_eq!(trs[1].text, "[read_file failed] permissio");
+        assert!(trs[1].clipped);
+
+        assert!(parsed.entries.iter().any(|e| e.kind == "tool"));
+        assert!(parsed.entries.iter().any(|e| e.kind == "assistant"));
+    }
+}

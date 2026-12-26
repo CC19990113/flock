@@ -4159,15 +4159,20 @@ impl FederationManager {
             || specific_target.is_some()
             || (op == "index" && !is_explicit_all)
         {
-            return run_local_sessiongraph_query(state, query).await;
+            let mut val = run_local_sessiongraph_query(state, query).await?;
+            tag_sessiongraph_value(&mut val, "local", &cfg.display_name, "local");
+            return Ok(val);
         }
 
         let online_hubs = self.list_online_enabled_hubs(state).await;
         if online_hubs.is_empty() {
-            return run_local_sessiongraph_query(state, query).await;
+            let mut val = run_local_sessiongraph_query(state, query).await?;
+            tag_sessiongraph_value(&mut val, "local", &cfg.display_name, "local");
+            return Ok(val);
         }
 
-        // Single-session detail operations: try local first, then cascade to remote hubs on NotFound.
+        // Single-session detail operations: try local first, then fan out concurrently across
+        // online remote hubs on NotFound (returning the first Ok instead of stacking timeouts).
         // `touched` without `session_id` is a workspace/global query and must fan out across all nodes.
         let has_session_id = query
             .session_id
@@ -4185,26 +4190,30 @@ impl FederationManager {
                 Err(SessionGraphError::NotFound(_)) => {
                     let payload = serde_json::to_value(&query)
                         .map_err(|e| SessionGraphError::Io(e.to_string()))?;
-                    for hub in online_hubs {
-                        if let Ok(mut val) = self
-                            .rpc_to_hub(
-                                state,
+                    if let Some((hub, mut val)) = first_ok_concurrent(online_hubs, |hub| {
+                        let st = Arc::clone(state);
+                        let p = payload.clone();
+                        async move {
+                            self.rpc_to_hub(
+                                &st,
                                 &hub,
                                 "sessiongraph_query",
                                 "/api/v1/federation/sessiongraph/query",
-                                &payload,
+                                &p,
                                 rpc_timeout,
                             )
                             .await
-                        {
-                            tag_sessiongraph_value(
-                                &mut val,
-                                &hub.id,
-                                &hub.display_name,
-                                &hub.peer_prefix,
-                            );
-                            return Ok(val);
                         }
+                    })
+                    .await
+                    {
+                        tag_sessiongraph_value(
+                            &mut val,
+                            &hub.id,
+                            &hub.display_name,
+                            &hub.peer_prefix,
+                        );
+                        return Ok(val);
                     }
                     return Err(SessionGraphError::NotFound(format!(
                         "session '{}' not found on local or remote hubs",
@@ -4677,9 +4686,82 @@ fn enforce_federated_recall_budget(cards: &mut [Value], target_chars: usize) {
     }
 }
 
-/// Merge local and remote `recall` responses, sorting cards by score desc + time desc,
-/// applying global `offset`/`limit`, recomputing `total`/`truncated`/`totalChars`/`estimatedTokens`,
-/// and preserving `remoteErrors`.
+async fn first_ok_concurrent<T, F, Fut>(items: Vec<T>, f: F) -> Option<(T, Value)>
+where
+    T: Clone,
+    F: Fn(T) -> Fut,
+    Fut: std::future::Future<Output = Result<Value>>,
+{
+    use futures_util::stream::{FuturesUnordered, StreamExt};
+    let mut futs = FuturesUnordered::new();
+    for item in items {
+        let fut = f(item.clone());
+        futs.push(async move { (item, fut.await) });
+    }
+    while let Some((item, res)) = futs.next().await {
+        if let Ok(val) = res {
+            return Some((item, val));
+        }
+    }
+    None
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct RecallMatchSignals {
+    exact_and: bool,
+    term_coverage: Option<f64>,
+    vec_score: Option<f64>,
+    has_cross_signals: bool,
+}
+
+fn extract_recall_match_signals(card: &Value) -> RecallMatchSignals {
+    let Some(ms) = card.get("matchSignals").and_then(Value::as_object) else {
+        return RecallMatchSignals::default();
+    };
+    let exact_and_opt = ms.get("exactAnd").and_then(Value::as_bool);
+    let term_coverage = ms
+        .get("termCoverage")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.0, 1.0));
+    let vec_score = ms
+        .get("vecScore")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.0, 1.0));
+    RecallMatchSignals {
+        exact_and: exact_and_opt.unwrap_or(false),
+        term_coverage,
+        vec_score,
+        has_cross_signals: exact_and_opt.is_some()
+            || term_coverage.is_some()
+            || vec_score.is_some(),
+    }
+}
+
+fn compute_recall_comparable_score(
+    signals: RecallMatchSignals,
+    raw_score: f64,
+    node_max_score: f64,
+) -> f64 {
+    let exact_boost = if signals.exact_and { 0.40 } else { 0.0 };
+    let coverage = signals.term_coverage.unwrap_or(0.0);
+    let vec = signals.vec_score.unwrap_or(0.0);
+    let norm_rrf = if node_max_score > 0.0 && raw_score.is_finite() && raw_score > 0.0 {
+        (raw_score / node_max_score).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    exact_boost + 0.30 * coverage + 0.20 * vec + 0.10 * norm_rrf
+}
+
+/// Merge local and remote `recall` responses across sparse and dense hubs.
+///
+/// When cards carry cross-corpus comparable `matchSignals` (`exactAnd`, `termCoverage`,
+/// or `vecScore`), ranks by `exactAnd` boost + `termCoverage` + absolute `vecScore` +
+/// normalized local RRF fallback so a low-signal #1 hit on a sparse hub does not beat a
+/// strong exact match on a dense hub. Falls back cleanly to raw `score` desc + `time` desc
+/// when no card carries those fields (backward compatibility with legacy v4/v5 nodes).
 fn merge_recall_fanout(
     base: &mut Value,
     remote_vals: Vec<Value>,
@@ -4720,23 +4802,85 @@ fn merge_recall_fanout(
             .unwrap_or(false);
     }
 
-    all_cards.sort_by(|a, b| {
-        let sb = b
-            .get("score")
-            .and_then(Value::as_f64)
-            .filter(|v| v.is_finite())
-            .unwrap_or(f64::NEG_INFINITY);
-        let sa = a
-            .get("score")
-            .and_then(Value::as_f64)
-            .filter(|v| v.is_finite())
-            .unwrap_or(f64::NEG_INFINITY);
-        sb.total_cmp(&sa).then_with(|| {
-            let tb = b.get("time").and_then(Value::as_i64).unwrap_or(0);
-            let ta = a.get("time").and_then(Value::as_i64).unwrap_or(0);
-            tb.cmp(&ta)
-        })
-    });
+    let any_cross_signals = all_cards
+        .iter()
+        .any(|c| extract_recall_match_signals(c).has_cross_signals);
+
+    if any_cross_signals {
+        let mut node_max_scores: std::collections::HashMap<String, f64> =
+            std::collections::HashMap::new();
+        for card in &all_cards {
+            let node_id = card
+                .get("nodeId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let raw_score = card
+                .get("score")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(0.0);
+            node_max_scores
+                .entry(node_id)
+                .and_modify(|m| {
+                    if raw_score > *m {
+                        *m = raw_score;
+                    }
+                })
+                .or_insert(raw_score);
+        }
+
+        all_cards.sort_by(|a, b| {
+            let node_a = a.get("nodeId").and_then(Value::as_str).unwrap_or("");
+            let node_b = b.get("nodeId").and_then(Value::as_str).unwrap_or("");
+            let raw_a = a
+                .get("score")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0);
+            let raw_b = b
+                .get("score")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0);
+            let comp_a = compute_recall_comparable_score(
+                extract_recall_match_signals(a),
+                raw_a,
+                node_max_scores.get(node_a).copied().unwrap_or(0.0),
+            );
+            let comp_b = compute_recall_comparable_score(
+                extract_recall_match_signals(b),
+                raw_b,
+                node_max_scores.get(node_b).copied().unwrap_or(0.0),
+            );
+            comp_b
+                .total_cmp(&comp_a)
+                .then_with(|| raw_b.total_cmp(&raw_a))
+                .then_with(|| {
+                    let tb = b.get("time").and_then(Value::as_i64).unwrap_or(0);
+                    let ta = a.get("time").and_then(Value::as_i64).unwrap_or(0);
+                    tb.cmp(&ta)
+                })
+        });
+    } else {
+        all_cards.sort_by(|a, b| {
+            let sb = b
+                .get("score")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())
+                .unwrap_or(f64::NEG_INFINITY);
+            let sa = a
+                .get("score")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())
+                .unwrap_or(f64::NEG_INFINITY);
+            sb.total_cmp(&sa).then_with(|| {
+                let tb = b.get("time").and_then(Value::as_i64).unwrap_or(0);
+                let ta = a.get("time").and_then(Value::as_i64).unwrap_or(0);
+                tb.cmp(&ta)
+            })
+        });
+    }
 
     // Deduplicate identical (nodeId, sessionId, chunkIdx) cards (or shared flock_rooms across nodes).
     let mut seen_keys = std::collections::HashSet::new();
@@ -9723,5 +9867,292 @@ mod tests {
             "merged Top-5 recall must stay <= 2150 chars, got {}",
             dup_local["totalChars"]
         );
+    }
+
+    #[test]
+    fn merge_recall_fanout_ranks_cross_corpus_signals_fairly_and_handles_legacy_nodes() {
+        // Sparse hub #1 hit has higher raw RRF score (0.95) but weak signals (partial noise).
+        let mut sparse = json!({
+            "operation": "recall",
+            "cards": [
+                {
+                    "sessionId": "sparse-noise",
+                    "source": "dsh",
+                    "chunkIdx": 0,
+                    "score": 0.95,
+                    "time": 500,
+                    "digest": "only one keyword matched",
+                    "matchSignals": { "bm25Rank": 1, "vecScore": 0.12, "exactAnd": false, "termCoverage": 0.25 }
+                }
+            ],
+            "total": 1,
+            "truncated": false
+        });
+        tag_sessiongraph_value(&mut sparse, "hub-sparse", "Sparse", "sp");
+
+        // Dense hub #4 hit has lower raw RRF score (0.38 vs hub max 0.90) but exact AND + high vecScore.
+        let mut dense = json!({
+            "operation": "recall",
+            "cards": [
+                {
+                    "sessionId": "dense-top-filler",
+                    "source": "claude",
+                    "chunkIdx": 0,
+                    "score": 0.90,
+                    "time": 100,
+                    "digest": "filler high rank",
+                    "matchSignals": { "bm25Rank": 1, "vecScore": 0.45, "exactAnd": false, "termCoverage": 0.50 }
+                },
+                {
+                    "sessionId": "dense-exact-hit",
+                    "source": "claude",
+                    "chunkIdx": 1,
+                    "score": 0.38,
+                    "time": 200,
+                    "digest": "exact root cause match",
+                    "matchSignals": { "bm25Rank": 4, "vecScore": 0.78, "exactAnd": true, "termCoverage": 1.0 }
+                }
+            ],
+            "total": 2,
+            "truncated": false
+        });
+        tag_sessiongraph_value(&mut dense, "hub-dense", "Dense", "dn");
+
+        // Legacy v4/v5 remote node lacking exactAnd and termCoverage (only vecScore).
+        let mut legacy = json!({
+            "operation": "recall",
+            "cards": [
+                {
+                    "sessionId": "legacy-high-vec",
+                    "source": "codex",
+                    "chunkIdx": 0,
+                    "score": 0.70,
+                    "time": 300,
+                    "digest": "v5 remote card",
+                    "matchSignals": { "bm25Rank": 1, "vecScore": 0.85 }
+                },
+                {
+                    "sessionId": "legacy-no-signals",
+                    "source": "codex",
+                    "chunkIdx": 1,
+                    "score": 0.50,
+                    "time": 150,
+                    "digest": "v4 remote card without matchSignals"
+                }
+            ],
+            "total": 2,
+            "truncated": false
+        });
+        tag_sessiongraph_value(&mut legacy, "hub-legacy", "Legacy", "lg");
+
+        merge_recall_fanout(&mut sparse, vec![dense, legacy], vec![], 0, 5);
+        let cards = sparse["cards"].as_array().unwrap();
+        assert_eq!(cards.len(), 5);
+        assert_eq!(cards[0]["sessionId"], "dense-exact-hit");
+        // dense-top-filler (0.30*0.5 + 0.20*0.45 + 0.10*1.0 = 0.34)
+        // legacy-high-vec (0.20*0.85 + 0.10*1.0 = 0.27)
+        // sparse-noise (0.30*0.25 + 0.20*0.12 + 0.10*1.0 = 0.199)
+        // legacy-no-signals (0.10*(0.5/0.7) = 0.071)
+        assert_eq!(cards[1]["sessionId"], "dense-top-filler");
+        assert_eq!(cards[2]["sessionId"], "legacy-high-vec");
+        assert_eq!(cards[3]["sessionId"], "sparse-noise");
+        assert_eq!(cards[4]["sessionId"], "legacy-no-signals");
+    }
+
+    #[tokio::test]
+    async fn first_ok_concurrent_returns_fastest_ok_without_waiting_for_slow_hub() {
+        let start = tokio::time::Instant::now();
+        let hubs = vec!["slow", "fail", "fast"];
+        let res = first_ok_concurrent(hubs, |id| async move {
+            match id {
+                "slow" => {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    Ok(json!({ "from": "slow" }))
+                }
+                "fail" => Err(FlockError::NotFound("missing".to_string())),
+                "fast" => {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    Ok(json!({ "from": "fast" }))
+                }
+                _ => unreachable!(),
+            }
+        })
+        .await;
+        let elapsed = start.elapsed();
+        let (winner, val) = res.expect("fast hub should win");
+        assert_eq!(winner, "fast");
+        assert_eq!(val["from"], "fast");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "concurrent lookup should not wait for slow hub (took {elapsed:?})"
+        );
+
+        let all_fail = first_ok_concurrent(vec!["a", "b"], |_| async {
+            Err(FlockError::NotFound("missing".to_string()))
+        })
+        .await;
+        assert!(all_fail.is_none());
+    }
+
+    #[tokio::test]
+    async fn query_federated_sessiongraph_routes_status_and_workspaces_by_node() {
+        let store = flock_store::FlockStore::open_in_memory().unwrap();
+        let state = HubState::new(store);
+        // Initialize the isolated in-memory test SessionGraph DB so `workspaces` can open it.
+        state
+            .sessiongraph
+            .index(IndexRequest::default())
+            .expect("init isolated test sessiongraph");
+        state
+            .store
+            .upsert_remote_hub(&RemoteHubRecord {
+                id: "hub-win".to_string(),
+                remote_node_id: Some("node-win-uuid".to_string()),
+                display_name: "Windows Box".to_string(),
+                os: Some("windows".to_string()),
+                url: "http://127.0.0.1:9".to_string(),
+                fallback_urls: Vec::new(),
+                auth_token: "tok".to_string(),
+                peer_prefix: "win".to_string(),
+                mode: RemoteHubMode::Paired,
+                enabled: true,
+                auto_sync_peers: true,
+                exposed_remote_peers: None,
+                last_seen_at: None,
+                last_error: None,
+                created_at: 0,
+                updated_at: 0,
+            })
+            .unwrap();
+
+        // node="local" returns local status tagged with nodeId="local"
+        let local_status = state
+            .federation
+            .query_federated_sessiongraph(
+                &state,
+                SessionGraphQuery {
+                    operation: Some("status".to_string()),
+                    ..Default::default()
+                },
+                Some("local"),
+            )
+            .await
+            .expect("local status succeeds");
+        assert_eq!(local_status["nodeId"], "local");
+        assert_eq!(local_status["peerPrefix"], "local");
+
+        // node="local" for workspaces also tags local node
+        let local_ws = state
+            .federation
+            .query_federated_sessiongraph(
+                &state,
+                SessionGraphQuery {
+                    operation: Some("workspaces".to_string()),
+                    ..Default::default()
+                },
+                Some("local"),
+            )
+            .await
+            .expect("local workspaces succeeds");
+        assert_eq!(local_ws["nodeId"], "local");
+
+        // node="hub-unknown" returns NotFound
+        let unknown_err = state
+            .federation
+            .query_federated_sessiongraph(
+                &state,
+                SessionGraphQuery {
+                    operation: Some("status".to_string()),
+                    ..Default::default()
+                },
+                Some("hub-unknown"),
+            )
+            .await
+            .expect_err("unknown node must error");
+        assert!(matches!(unknown_err, SessionGraphError::NotFound(_)));
+
+        // Live mock remote hub verifying GET-style node-scoped status & workspaces routing
+        let remote_router = axum::Router::new().route(
+            "/api/v1/federation/sessiongraph/query",
+            axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
+                let op = body["operation"].as_str().unwrap_or("");
+                if op == "workspaces" {
+                    axum::Json(json!({
+                        "operation": "workspaces",
+                        "workspaces": [{ "workspace": "C:/repo/demo", "sessions": 3 }],
+                        "total": 1
+                    }))
+                } else {
+                    axum::Json(json!({
+                        "operation": "status",
+                        "indexed": true,
+                        "digests": 42,
+                        "bySource": { "claude": { "sessions": 3, "entries": 99 } }
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, remote_router).await;
+        });
+
+        state
+            .store
+            .upsert_remote_hub(&RemoteHubRecord {
+                id: "hub-win".to_string(),
+                remote_node_id: Some("node-win-uuid".to_string()),
+                display_name: "Windows Box".to_string(),
+                os: Some("windows".to_string()),
+                url: format!("http://{addr}"),
+                fallback_urls: Vec::new(),
+                auth_token: "tok".to_string(),
+                peer_prefix: "win".to_string(),
+                mode: RemoteHubMode::Paired,
+                enabled: true,
+                auto_sync_peers: true,
+                exposed_remote_peers: None,
+                last_seen_at: None,
+                last_error: None,
+                created_at: 0,
+                updated_at: 0,
+            })
+            .unwrap();
+
+        let remote_status = state
+            .federation
+            .query_federated_sessiongraph(
+                &state,
+                SessionGraphQuery {
+                    operation: Some("status".to_string()),
+                    ..Default::default()
+                },
+                Some("win"),
+            )
+            .await
+            .expect("remote status routed by peer prefix");
+        assert_eq!(remote_status["nodeId"], "hub-win");
+        assert_eq!(remote_status["peerPrefix"], "win");
+        assert_eq!(remote_status["digests"], 42);
+        assert_eq!(remote_status["bySource"]["claude"]["sessions"], 3);
+
+        let remote_ws = state
+            .federation
+            .query_federated_sessiongraph(
+                &state,
+                SessionGraphQuery {
+                    operation: Some("workspaces".to_string()),
+                    ..Default::default()
+                },
+                Some("hub-win"),
+            )
+            .await
+            .expect("remote workspaces routed by hub id");
+        assert_eq!(remote_ws["nodeId"], "hub-win");
+        assert_eq!(remote_ws["workspaces"][0]["workspace"], "C:/repo/demo");
+        assert_eq!(remote_ws["workspaces"][0]["nodeId"], "hub-win");
+
+        server.abort();
     }
 }

@@ -208,6 +208,7 @@ async fn antigravity_adapter_hook_bridge(
             .filter(|s| !s.is_empty())
             .map(str::to_string);
         if is_stop && !continuation_active && staged_deliveries.is_empty() {
+            state.schedule_background_index_with_delay(std::time::Duration::from_secs(5));
             if let Some(cid) = conv_id {
                 let st = Arc::clone(&state);
                 tokio::spawn(async move {
@@ -252,6 +253,23 @@ async fn antigravity_adapter_hook_bridge(
             }
         }
     } else {
+        if let Some(ref hook_req) = parsed_req {
+            let event = if !hook_req.event.trim().is_empty() {
+                hook_req.event.trim()
+            } else {
+                hook_req
+                    .payload
+                    .hook_event_name
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+            };
+            let is_stop = matches!(event, "Stop" | "stop");
+            let continuation_active = hook_req.payload.continuation_active.unwrap_or(false);
+            if is_stop && !continuation_active {
+                state.schedule_background_index_with_delay(std::time::Duration::from_secs(5));
+            }
+        }
         for (d, _) in &staged_deliveries {
             if let Ok(Some(updated)) = state.store.update_delivery(
                 &d.id,
@@ -853,6 +871,7 @@ async fn init_and_spawn_workers(state: &Arc<HubState>) {
         Arc::clone(&state.sleep_wake_notify),
     );
     federation::spawn_federation_workers(Arc::clone(state));
+    state.spawn_sessiongraph_freshness_loop();
     spawn_idle_sleep_monitor(Arc::clone(state));
 }
 

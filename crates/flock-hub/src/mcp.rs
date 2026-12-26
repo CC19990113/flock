@@ -234,7 +234,7 @@ pub struct SessionGraphParams {
     /// Upper bound timestamp in Unix ms.
     #[serde(default, alias = "until")]
     pub before: Option<i64>,
-    /// Entry kind filter (e.g. ["user", "assistant", "tool", "title"]).
+    /// Entry kind filter (e.g. ["user", "assistant", "tool", "tool_result", "title"]).
     #[serde(default)]
     pub kinds: Option<Vec<String>>,
     /// Maximum results to return (default 5 for "recall", 20 for "search", 50 for unwindowed "session").
@@ -264,13 +264,22 @@ pub struct SessionGraphParams {
     /// Force full index rebuild (for "index").
     #[serde(default)]
     pub force: Option<bool>,
+    /// Filter recall results to chunks containing error signals (for "recall").
+    #[serde(default, alias = "hasErrors")]
+    pub has_errors: Option<bool>,
+    /// Filter recall results to chunks/sessions touching this file path or basename (for "recall").
+    #[serde(default)]
+    pub file: Option<String>,
+    /// Exclusive upper sequence bound for upward pagination in L3 "session" reads (typically previous `prevSeq`).
+    #[serde(default, alias = "beforeSeq")]
+    pub before_seq: Option<i64>,
     /// Optional federation node scope: "all" (default for search/recall/timeline/workspaces/status), "local", or a remote hub ID / peer_prefix / node_id.
     #[serde(default)]
     pub node: Option<String>,
 }
 
 impl SessionGraphParams {
-    /// Converts MCP parameters into a [`SessionGraphQuery`], forwarding all v5 recall and windowing fields.
+    /// Converts MCP parameters into a [`SessionGraphQuery`], forwarding all v5/v6 recall and windowing fields.
     pub fn into_query(self) -> SessionGraphQuery {
         SessionGraphQuery {
             operation: self.operation,
@@ -281,6 +290,7 @@ impl SessionGraphParams {
             around_seq: self.around_seq,
             start_seq: self.start_seq,
             end_seq: self.end_seq,
+            before_seq: self.before_seq,
             window_turns: self.window_turns,
             fold_tools: self.fold_tools,
             max_chars: self.max_chars,
@@ -291,6 +301,8 @@ impl SessionGraphParams {
             depth: self.depth,
             workspace: self.workspace,
             source: self.source,
+            file: self.file,
+            has_errors: self.has_errors,
             since: self.after,
             until: self.before,
             kinds: self.kinds,
@@ -810,6 +822,10 @@ impl FlockMcpServer {
             .broadcast_ui(WsUiEvent::SessionUpdated(stored.clone()));
         self.state.broadcast_peer_update(&canonical_peer_id).await;
         self.state.queue_notify.notify_one();
+        if stored.run_state == RunState::Idle {
+            self.state
+                .schedule_background_index_with_delay(std::time::Duration::from_secs(5));
+        }
 
         json_result(json!({
             "ok": true,
@@ -1905,6 +1921,9 @@ mod tests {
             "window_turns",
             "fold_tools",
             "max_chars",
+            "has_errors",
+            "file",
+            "before_seq",
         ] {
             assert!(
                 props.contains_key(field),
@@ -1919,6 +1938,38 @@ mod tests {
                 "JSON schema property '{field}' should have a doc description"
             );
         }
+        let kinds_desc = props["kinds"]
+            .get("description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        assert!(
+            kinds_desc.contains("tool_result"),
+            "kinds doc description should mention 'tool_result': {kinds_desc}"
+        );
+
+        let v6_camel: SessionGraphParams = serde_json::from_value(json!({
+            "operation": "recall",
+            "query": "panic",
+            "hasErrors": true,
+            "file": "crates/flock-hub/src/routes.rs",
+            "beforeSeq": 42
+        }))
+        .expect("deserialize camelCase v6 SessionGraphParams");
+        assert_eq!(v6_camel.has_errors, Some(true));
+        assert_eq!(v6_camel.file.as_deref(), Some("crates/flock-hub/src/routes.rs"));
+        assert_eq!(v6_camel.before_seq, Some(42));
+
+        let v6_snake: SessionGraphParams = serde_json::from_value(json!({
+            "operation": "session",
+            "session_id": "s-1",
+            "has_errors": false,
+            "file": "main.rs",
+            "before_seq": 10
+        }))
+        .expect("deserialize snake_case v6 SessionGraphParams");
+        assert_eq!(v6_snake.has_errors, Some(false));
+        assert_eq!(v6_snake.file.as_deref(), Some("main.rs"));
+        assert_eq!(v6_snake.before_seq, Some(10));
 
         let store = flock_store::FlockStore::open_in_memory().expect("open in-memory flock store");
         let state = HubState::new(store);

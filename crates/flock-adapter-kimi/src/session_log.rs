@@ -13,6 +13,7 @@
 
 use crate::layout::KIMI_SESSIONGRAPH_SOURCE_ID;
 use chrono::DateTime;
+use flock_sessiongraph::parse::format_tool_result_text;
 use flock_sessiongraph::{
     ParseLimits, ParsedEntry, ParsedSession, WorkRecordRequest, WorkRecordResult, WorkRecordStep,
     WorkStepKind,
@@ -85,9 +86,20 @@ impl KimiParsedTurn {
 /// Raw parsed event emitted during single-pass Kimi JSONL parsing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KimiLogEntryKind {
-    User { text: String },
-    Assistant { text: String },
-    Tool { text: String },
+    User {
+        text: String,
+    },
+    Assistant {
+        text: String,
+    },
+    Tool {
+        text: String,
+    },
+    ToolResult {
+        tool_name: Option<String>,
+        output: String,
+        is_error: Option<bool>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -518,7 +530,14 @@ pub fn parse_kimi_jsonl(text: &str) -> ParsedKimiLog {
                             let tr = event.get("result").filter(|v| v.is_object()).unwrap_or(event);
                             let t = ensure_active_turn(&mut turns, turn_seq, event_time);
                             turn_seq = t.turn_index;
-                            record_tool_result(tr, seq, event_time, t, &tool_names);
+                            record_tool_result(
+                                tr,
+                                seq,
+                                event_time,
+                                t,
+                                &mut entries,
+                                &tool_names,
+                            );
                         }
                         _ => {}
                     }
@@ -803,7 +822,7 @@ fn handle_legacy_wire_event<F>(
             );
             let t = ensure_active_turn(turns, *turn_seq, event_time);
             *turn_seq = t.turn_index;
-            record_tool_result(payload, seq, event_time, t, tool_names);
+            record_tool_result(payload, seq, event_time, t, entries, tool_names);
         }
         _ => {}
     }
@@ -1024,7 +1043,7 @@ fn process_chat_message(
             *last_turn_prompt_text = None;
             let turn = ensure_active_turn(turns, *turn_seq, event_time);
             *turn_seq = turn.turn_index;
-            record_tool_result(msg, seq, event_time, turn, tool_names);
+            record_tool_result(msg, seq, event_time, turn, entries, tool_names);
         }
         _ => {}
     }
@@ -1115,6 +1134,7 @@ fn record_tool_result(
     seq: i64,
     event_time: i64,
     turn: &mut KimiParsedTurn,
+    entries: &mut Vec<KimiLogEntry>,
     tool_names: &HashMap<String, String>,
 ) {
     let call_id = string_field(tr, "tool_call_id")
@@ -1148,11 +1168,23 @@ fn record_tool_result(
         kind: WorkStepKind::ToolResult,
         text: None,
         call_id,
-        tool_name,
+        tool_name: tool_name.clone(),
         tool_input: None,
-        tool_output: output,
+        tool_output: output.clone(),
         is_error,
     });
+    if let Some(output_text) = output {
+        entries.push(KimiLogEntry {
+            seq,
+            time: event_time,
+            turn: turn.turn_index,
+            kind: KimiLogEntryKind::ToolResult {
+                tool_name,
+                output: output_text,
+                is_error,
+            },
+        });
+    }
 }
 
 /// Converts [`ParsedKimiLog`] into a normalized SessionGraph [`ParsedSession`].
@@ -1206,22 +1238,64 @@ pub fn to_parsed_session(
 
     let mut entries = Vec::with_capacity(parsed.entries.len() + 1);
     for e in &parsed.entries {
-        let (kind, text, max_units) = match &e.kind {
-            KimiLogEntryKind::User { text } => ("user", text.as_str(), limits.max_entry_chars),
-            KimiLogEntryKind::Assistant { text } => {
-                ("assistant", text.as_str(), limits.max_entry_chars)
+        match &e.kind {
+            KimiLogEntryKind::User { text } => {
+                push_entry(
+                    &mut entries,
+                    "user",
+                    text,
+                    e.seq,
+                    e.time,
+                    Some(e.turn),
+                    limits.max_entry_chars,
+                );
             }
-            KimiLogEntryKind::Tool { text } => ("tool", text.as_str(), limits.tool_call_chars),
-        };
-        push_entry(
-            &mut entries,
-            kind,
-            text,
-            e.seq,
-            e.time,
-            Some(e.turn),
-            max_units,
-        );
+            KimiLogEntryKind::Assistant { text } => {
+                push_entry(
+                    &mut entries,
+                    "assistant",
+                    text,
+                    e.seq,
+                    e.time,
+                    Some(e.turn),
+                    limits.max_entry_chars,
+                );
+            }
+            KimiLogEntryKind::Tool { text } => {
+                push_entry(
+                    &mut entries,
+                    "tool",
+                    text,
+                    e.seq,
+                    e.time,
+                    Some(e.turn),
+                    limits.tool_call_chars,
+                );
+            }
+            KimiLogEntryKind::ToolResult {
+                tool_name,
+                output,
+                is_error,
+            } => {
+                let text = format_tool_result_text(
+                    tool_name.as_deref(),
+                    None,
+                    *is_error,
+                    output,
+                );
+                if !text.is_empty() {
+                    push_entry(
+                        &mut entries,
+                        "tool_result",
+                        &text,
+                        e.seq,
+                        e.time,
+                        Some(e.turn),
+                        limits.tool_call_chars,
+                    );
+                }
+            }
+        }
     }
 
     if let Some(ref t) = title
@@ -1430,7 +1504,7 @@ pub fn normalize_epoch_ms(ts: i64) -> i64 {
     }
 }
 
-fn parse_timestamp_ms(val: &Value) -> Option<i64> {
+pub(crate) fn parse_timestamp_ms(val: &Value) -> Option<i64> {
     match val {
         Value::Number(n) => {
             if let Some(i) = n.as_i64() {
@@ -1474,7 +1548,7 @@ fn parse_timestamp_ms(val: &Value) -> Option<i64> {
     }
 }
 
-fn record_time_ms(record: &Value) -> Option<i64> {
+pub(crate) fn record_time_ms(record: &Value) -> Option<i64> {
     for key in ["timestamp", "time", "created_at", "createdAt", "ts", "at"] {
         if let Some(v) = record.get(key)
             && let Some(ms) = parse_timestamp_ms(v)

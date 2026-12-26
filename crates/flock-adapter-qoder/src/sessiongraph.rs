@@ -258,3 +258,50 @@ fn mtime_millis(metadata: &fs::Metadata) -> i64 {
         .map(|duration| duration.as_millis() as i64)
         .unwrap_or(0)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn parse_captures_qoder_tool_result_both_shapes_and_caps() {
+        let tmp = TempDir::new().unwrap();
+        let log_path = tmp.path().join("q-tr.jsonl");
+        let lines = [
+            r#"{"type":"user","cwd":"/repo","session_id":"q-tr","timestamp":"2026-12-26T01:00:01Z","message":{"content":"run"}}"#,
+            r#"{"type":"tool_use","id":"c1","name":"Bash","input":{"cmd":"cargo test"},"timestamp":"2026-12-26T01:00:02Z"}"#,
+            r#"{"type":"user","timestamp":"2026-12-26T01:00:03Z","message":{"content":[{"type":"tool_result","tool_use_id":"c1","is_error":true,"content":"failed with exit code 101"}]}}"#,
+            r#"{"type":"tool_result","tool_use_id":"c1","content":"second output line","timestamp":"2026-12-26T01:00:04Z"}"#,
+        ];
+        fs::write(&log_path, format!("{}\n", lines.join("\n"))).unwrap();
+
+        let scanner = QoderSessionScanner::new();
+        let discovered = DiscoveredSession {
+            source: QODER_SESSIONGRAPH_SOURCE_ID,
+            source_path: log_path.to_string_lossy().into_owned(),
+            session_dir: tmp.path().to_path_buf(),
+            file_path: log_path,
+            workspace_fallback: "/repo".to_owned(),
+            id_fallback: "q-tr".to_owned(),
+            mtime: 1,
+            size: 1,
+            payload: DiscoveredPayload::File(PathBuf::new()),
+        };
+        let limits = ParseLimits {
+            max_entry_chars: 500,
+            tool_call_chars: 26,
+        };
+        let parsed = scanner.parse(&discovered, &limits).unwrap();
+        let trs: Vec<_> = parsed
+            .entries
+            .iter()
+            .filter(|e| e.kind == "tool_result")
+            .collect();
+        assert_eq!(trs.len(), 2);
+        assert_eq!(trs[0].text, "[Bash error] failed with e");
+        assert!(trs[0].clipped);
+        assert_eq!(trs[1].text, "[Bash] second output line");
+        assert!(!trs[1].clipped);
+    }
+}

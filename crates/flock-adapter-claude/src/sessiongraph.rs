@@ -317,3 +317,50 @@ fn mtime_millis(metadata: &fs::Metadata) -> i64 {
         .map(|duration| duration.as_millis() as i64)
         .unwrap_or(0)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn parse_captures_claude_tool_result_with_resolved_name_and_cap() {
+        let tmp = TempDir::new().unwrap();
+        let log_path = tmp.path().join("cl-tr-1.jsonl");
+        let lines = [
+            r#"{"type":"user","cwd":"/repo","sessionId":"cl-tr-1","timestamp":"2026-12-26T01:00:01Z","message":{"role":"user","content":"check tests"}}"#,
+            r#"{"type":"assistant","cwd":"/repo","sessionId":"cl-tr-1","timestamp":"2026-12-26T01:00:02Z","message":{"role":"assistant","content":[{"type":"text","text":"running"},{"type":"tool_use","id":"tu1","name":"Bash","input":{"command":"cargo test"}}]}}"#,
+            r#"{"type":"user","cwd":"/repo","sessionId":"cl-tr-1","timestamp":"2026-12-26T01:00:03Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu1","is_error":true,"content":"error[E0308]: mismatched types here"}]}}"#,
+        ];
+        fs::write(&log_path, format!("{}\n", lines.join("\n"))).unwrap();
+
+        let scanner = ClaudeSessionScanner::new();
+        let discovered = DiscoveredSession {
+            source: CLAUDE_PEER_ID,
+            source_path: log_path.to_string_lossy().into_owned(),
+            session_dir: tmp.path().to_path_buf(),
+            file_path: log_path,
+            workspace_fallback: "/repo".to_owned(),
+            id_fallback: "cl-tr-1".to_owned(),
+            mtime: 1,
+            size: 1,
+            payload: DiscoveredPayload::File(PathBuf::new()),
+        };
+        let limits = ParseLimits {
+            max_entry_chars: 500,
+            tool_call_chars: 26,
+        };
+        let parsed = scanner.parse(&discovered, &limits).unwrap();
+        let trs: Vec<_> = parsed
+            .entries
+            .iter()
+            .filter(|e| e.kind == "tool_result")
+            .collect();
+        assert_eq!(trs.len(), 1);
+        assert_eq!(trs[0].turn, Some(1));
+        assert_eq!(trs[0].text, "[Bash error] error[E0308]:");
+        assert!(trs[0].clipped);
+        assert!(parsed.entries.iter().any(|e| e.kind == "tool"));
+        assert!(parsed.entries.iter().any(|e| e.kind == "assistant"));
+    }
+}

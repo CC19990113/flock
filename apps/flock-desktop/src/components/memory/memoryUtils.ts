@@ -1,0 +1,384 @@
+import type {
+  SessionGraphRawEvent,
+  SessionGraphRecallCard,
+  SessionGraphSessionResponse,
+  SessionGraphSource,
+  SessionGraphTraceNode,
+} from "../../types";
+
+export type SearchMode = "recall" | "search" | "touched";
+export type TimeRangeKey = "all" | "24h" | "7d" | "30d";
+export type InspectorTab = "context" | "files" | "lineage";
+
+export const RECENT_SEARCHES_KEY = "flock.globalMemory.recentSearches";
+export const MAX_RECENT_SEARCHES = 6;
+export const TIMELINE_PAGE_SIZE = 24;
+export const TOUCHED_PAGE_SIZE = 30;
+export const RECALL_PAGE_SIZE = 20;
+export const SEARCH_PAGE_SIZE = 40;
+export const WINDOW_TURN_OPTIONS = [2, 4, 8] as const;
+export const BUDGET_OPTIONS = [
+  { value: 8000, label: "8K" },
+  { value: 12000, label: "12K" },
+  { value: 24000, label: "24K" },
+  { value: 0, label: "0" },
+] as const;
+export const ROLE_KINDS = ["user", "assistant", "tool", "tool_result"] as const;
+
+export const TIME_RANGE_MS: Record<TimeRangeKey, number | null> = {
+  all: null,
+  "24h": 24 * 60 * 60 * 1000,
+  "7d": 7 * 24 * 60 * 60 * 1000,
+  "30d": 30 * 24 * 60 * 60 * 1000,
+};
+
+export interface ExpandedEventState {
+  open: boolean;
+  loading: boolean;
+  error: string | null;
+  event: SessionGraphRawEvent | null;
+}
+
+export interface SelectedTarget {
+  rowKey: string;
+  sessionId: string;
+  source: string;
+  title: string;
+  workspace: string;
+  aroundSeq: number | null;
+  anchorStartSeq: number;
+  anchorEndSeq: number;
+  node?: string;
+}
+
+export interface DigestSegment {
+  kind: "intent" | "answer" | "error" | "files" | "plain";
+  text: string;
+}
+
+export interface ShareMemoryPayload {
+  title: string;
+  source: string;
+  sessionId: string;
+  workspace?: string;
+  digestText: string;
+  markdownText?: string;
+  seqRange?: string;
+}
+
+export const ENTRY_KIND_TONE: Record<string, string> = {
+  user: "blue",
+  assistant: "green",
+  tool: "amber",
+  tool_result: "purple",
+  title: "slate",
+  session_link: "teal",
+};
+
+export const SOURCE_TONE: Record<string, string> = {
+  dsh: "accent",
+  antigravity: "green",
+  chatgpt: "blue",
+  codex: "blue",
+  claude: "amber",
+  claude_code: "amber",
+  grok: "teal",
+  grok_build: "teal",
+  cursor: "teal",
+  codebuddy: "teal",
+  codebuddy_cn: "teal",
+  zcode: "purple",
+  qoder: "green",
+  qodercli: "green",
+  kimi: "blue",
+  kimi_code: "blue",
+  flock_rooms: "slate",
+};
+
+export const SOURCE_COLOR_VAR: Record<string, string> = {
+  dsh: "var(--accent)",
+  antigravity: "var(--green)",
+  chatgpt: "var(--blue)",
+  codex: "var(--blue)",
+  claude: "var(--amber)",
+  claude_code: "var(--amber)",
+  grok: "var(--teal)",
+  grok_build: "var(--teal)",
+  cursor: "var(--teal)",
+  codebuddy: "var(--teal)",
+  codebuddy_cn: "var(--teal)",
+  zcode: "var(--purple)",
+  qoder: "var(--green)",
+  qodercli: "var(--green)",
+  kimi: "var(--blue)",
+  kimi_code: "var(--blue)",
+  flock_rooms: "var(--text-muted)",
+};
+
+export const SOURCES: SessionGraphSource[] = [
+  "dsh",
+  "antigravity",
+  "chatgpt",
+  "claude",
+  "grok",
+  "codebuddy",
+  "zcode",
+  "qoder",
+  "kimi",
+  "flock_rooms",
+];
+
+const VIRTUAL_DEVICE_PATHS = new Set([
+  "",
+  "null",
+  "undefined",
+  "nul",
+  "con",
+  "prn",
+  "aux",
+  "/dev/null",
+  "/dev/zero",
+  "/dev/full",
+  "/dev/stdin",
+  "/dev/stdout",
+  "/dev/stderr",
+  "/dev/random",
+  "/dev/urandom",
+  "//./nul",
+  "/./nul",
+  "//./con",
+  "/./con",
+  "com1",
+  "com2",
+  "com3",
+  "com4",
+  "com5",
+  "com6",
+  "com7",
+  "com8",
+  "com9",
+  "lpt1",
+  "lpt2",
+  "lpt3",
+  "lpt4",
+  "lpt5",
+  "lpt6",
+  "lpt7",
+  "lpt8",
+  "lpt9",
+]);
+
+/**
+ * Checks the normalized full path (not only basename) to filter out virtual
+ * devices and bogus placeholder entries such as `/dev/null`, `nul`, `null`,
+ * `undefined`, or empty strings.
+ */
+export function isRealFilePath(fp: string | null | undefined): boolean {
+  if (typeof fp !== "string") return false;
+  const norm = fp.trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  if (!norm) return false;
+  if (VIRTUAL_DEVICE_PATHS.has(norm)) return false;
+  if (
+    norm.endsWith("/dev/null") ||
+    norm.endsWith("/dev/zero") ||
+    norm.endsWith("/dev/full") ||
+    norm.endsWith("/dev/stdout") ||
+    norm.endsWith("/dev/stderr") ||
+    norm.endsWith("/dev/stdin") ||
+    norm.startsWith("/dev/fd/")
+  ) {
+    return false;
+  }
+  if (/^\/\/\.\//.test(norm)) return false;
+  return true;
+}
+
+export function shortBaseName(path: string): string {
+  const cleaned = path.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  if (!cleaned) return path;
+  const parts = cleaned.split("/");
+  return parts[parts.length - 1] || cleaned;
+}
+
+export function loadRecentSearches(): string[] {
+  try {
+    const raw = window.localStorage.getItem(RECENT_SEARCHES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+      .slice(0, MAX_RECENT_SEARCHES);
+  } catch {
+    return [];
+  }
+}
+
+export function saveRecentSearches(items: string[]): void {
+  try {
+    window.localStorage.setItem(RECENT_SEARCHES_KEY, JSON.stringify(items));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function resolveTargetNode(
+  item: { nodeId?: string; peerPrefix?: string },
+  nodeFilter: string
+): string | undefined {
+  if (item.nodeId && item.nodeId.trim()) return item.nodeId.trim();
+  if (item.peerPrefix && item.peerPrefix.trim()) return item.peerPrefix.trim();
+  const trimmed = nodeFilter.trim();
+  if (trimmed && trimmed !== "all" && trimmed !== "local") return trimmed;
+  return undefined;
+}
+
+export function formatRawEventPayload(ev: SessionGraphRawEvent): string {
+  const payload =
+    ev.data !== undefined ? ev.data : ev.record !== undefined ? ev.record : ev;
+  if (typeof payload === "string") return payload;
+  try {
+    return JSON.stringify(payload, null, 2);
+  } catch {
+    return String(payload);
+  }
+}
+
+export function parseDigestSegments(digest: string): DigestSegment[] {
+  const raw = (digest || "").trim();
+  if (!raw) return [];
+  const parts = raw
+    .split(/\s+\|\s+/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  const segments: DigestSegment[] = [];
+  for (const part of parts) {
+    if (/^Q:\s*/i.test(part)) {
+      segments.push({ kind: "intent", text: part.replace(/^Q:\s*/i, "") });
+    } else if (/^A:\s*/i.test(part)) {
+      segments.push({ kind: "answer", text: part.replace(/^A:\s*/i, "") });
+    } else if (/^E:\s*/i.test(part)) {
+      segments.push({ kind: "error", text: part.replace(/^E:\s*/i, "") });
+    } else if (/^F:\s*/i.test(part)) {
+      segments.push({ kind: "files", text: part.replace(/^F:\s*/i, "") });
+    } else {
+      segments.push({ kind: "plain", text: part });
+    }
+  }
+  return segments;
+}
+
+export function computeSince(range: TimeRangeKey): number | undefined {
+  const delta = TIME_RANGE_MS[range];
+  return delta === null ? undefined : Date.now() - delta;
+}
+
+export function countTraceDescendants(
+  nodes: SessionGraphTraceNode[] | undefined
+): number {
+  if (!nodes || nodes.length === 0) return 0;
+  let total = 0;
+  for (const n of nodes) {
+    total += 1 + countTraceDescendants(n.descendants);
+  }
+  return total;
+}
+
+/**
+ * Only send `end_seq` during downward L3 pagination when the window came from
+ * an explicit `around_seq` request AND reports a bounded upper seq that is
+ * >= `nextSeq`. Never send `end_seq < nextSeq` (prevents the v5 pagination deadlock).
+ */
+export function computeLoadMoreEndSeq(
+  selected: SelectedTarget,
+  data: SessionGraphSessionResponse,
+  nextSeq: number
+): number | undefined {
+  const bounded = data.window?.boundedEndSeq;
+  if (selected.aroundSeq !== null && bounded != null && bounded >= nextSeq) {
+    return bounded;
+  }
+  return undefined;
+}
+
+export function buildSessionCacheKey(sessionId: string, node?: string): string {
+  return `${node?.trim() || "local"}::${sessionId}`;
+}
+
+export function buildContextMarkdown(
+  target: SelectedTarget,
+  data: SessionGraphSessionResponse
+): string {
+  const lines: string[] = [
+    `# ${target.title}`,
+    `- source: \`${target.source}\``,
+    `- session_id: \`${target.sessionId}\``,
+  ];
+  if (target.workspace) lines.push(`- workspace: \`${target.workspace}\``);
+  lines.push(
+    `- window: \`seq ${data.window.startSeq ?? 0}..${data.window.endSeq ?? 0}\` (${data.usedChars} chars)`
+  );
+  lines.push("");
+  for (const entry of data.entries) {
+    const turnTag = typeof entry.turn === "number" ? ` T${entry.turn}` : "";
+    lines.push(`### ${entry.kind} (#${entry.seq}${turnTag})`);
+    if (entry.folded) {
+      lines.push(`> ${entry.text}`);
+    } else {
+      lines.push(entry.text);
+    }
+    lines.push("");
+  }
+  return lines.join("\n").trim();
+}
+
+export function buildCardDigestMarkdown(card: SessionGraphRecallCard): string {
+  const lines: string[] = [
+    `**${card.title || "Untitled session"}**`,
+    `- source: \`${card.source}\` · seq \`${card.startSeq}..${card.endSeq}\` · session \`${card.sessionId}\``,
+  ];
+  if (card.workspace) lines.push(`- workspace: \`${card.workspace}\``);
+  const segs = parseDigestSegments(card.digest);
+  if (segs.length > 0) {
+    lines.push("");
+    for (const seg of segs) {
+      if (seg.kind === "intent") lines.push(`- **Intent:** ${seg.text}`);
+      else if (seg.kind === "answer") lines.push(`- **Conclusion:** ${seg.text}`);
+      else if (seg.kind === "error") lines.push(`- **Error:** ${seg.text}`);
+      else if (seg.kind === "files") {
+        const real = seg.text
+          .split(/,\s*/)
+          .filter((f) => isRealFilePath(f));
+        if (real.length > 0) lines.push(`- **Files:** ${real.join(", ")}`);
+      } else {
+        lines.push(seg.text);
+      }
+    }
+  } else if (card.digest.trim()) {
+    lines.push("", card.digest.trim());
+  }
+  return lines.join("\n").trim();
+}
+
+export function extractHighlightTerms(rawQuery: string): string[] {
+  const clean = rawQuery.trim();
+  if (!clean) return [];
+  const terms = clean
+    .split(/[\s,;|/]+/)
+    .map((t) => t.trim())
+    .filter((t) => t.length >= 2)
+    .slice(0, 8);
+  return Array.from(new Set(terms));
+}
+
+export function dedupeByKey<T>(items: T[], getKey: (item: T) => string): T[] {
+  const seen = new Set<string>();
+  const out: T[] = [];
+  for (const item of items) {
+    const key = getKey(item);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(item);
+  }
+  return out;
+}

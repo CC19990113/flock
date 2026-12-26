@@ -7,11 +7,13 @@
 
 use crate::layout::CLAUDE_PEER_ID;
 use chrono::DateTime;
+use flock_sessiongraph::parse::format_tool_result_text;
 use flock_sessiongraph::{
     ParseLimits, ParsedEntry, ParsedSession, WorkRecordRequest, WorkRecordResult, WorkRecordStep,
     WorkStepKind,
 };
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
@@ -72,9 +74,20 @@ impl ClaudeParsedTurn {
 /// Raw parsed event emitted during the single-pass Claude JSONL parse.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClaudeLogEntryKind {
-    User { text: String },
-    Assistant { text: String },
-    Tool { text: String },
+    User {
+        text: String,
+    },
+    Assistant {
+        text: String,
+    },
+    Tool {
+        text: String,
+    },
+    ToolResult {
+        tool_name: Option<String>,
+        output: String,
+        is_error: Option<bool>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,6 +132,7 @@ pub fn parse_claude_jsonl(text: &str) -> ParsedClaudeLog {
     let mut last_assistant_text: Option<String> = None;
     let mut entries: Vec<ClaudeLogEntry> = Vec::new();
     let mut turns: Vec<ClaudeParsedTurn> = Vec::new();
+    let mut tool_names: HashMap<String, String> = HashMap::new();
 
     for (idx, raw_line) in text.split('\n').enumerate() {
         let line = raw_line.trim();
@@ -205,6 +219,13 @@ pub fn parse_claude_jsonl(text: &str) -> ParsedClaudeLog {
                             turn.touch_time(event_time);
                             let call_id =
                                 string_field(block, "tool_use_id").map(str::to_owned);
+                            let tool_name = string_field(block, "name")
+                                .map(str::to_owned)
+                                .or_else(|| {
+                                    call_id
+                                        .as_ref()
+                                        .and_then(|cid| tool_names.get(cid).cloned())
+                                });
                             let output = argument_text(block.get("content"));
                             let is_err = block.get("is_error").and_then(Value::as_bool);
                             if !output.trim().is_empty() || is_err == Some(true) {
@@ -214,10 +235,22 @@ pub fn parse_claude_jsonl(text: &str) -> ParsedClaudeLog {
                                     kind: WorkStepKind::ToolResult,
                                     text: None,
                                     call_id,
-                                    tool_name: None,
+                                    tool_name: tool_name.clone(),
                                     tool_input: None,
-                                    tool_output: Some(output),
+                                    tool_output: Some(output.clone()),
                                     is_error: is_err,
+                                });
+                            }
+                            if !output.trim().is_empty() {
+                                entries.push(ClaudeLogEntry {
+                                    seq,
+                                    time: event_time,
+                                    turn: turn.turn_index,
+                                    kind: ClaudeLogEntryKind::ToolResult {
+                                        tool_name,
+                                        output,
+                                        is_error: is_err,
+                                    },
                                 });
                             }
                         }
@@ -304,6 +337,9 @@ pub fn parse_claude_jsonl(text: &str) -> ParsedClaudeLog {
                         "tool_use" => {
                             let name = string_field(block, "name").unwrap_or("tool").to_owned();
                             let call_id = string_field(block, "id").map(str::to_owned);
+                            if let Some(ref cid) = call_id {
+                                tool_names.insert(cid.clone(), name.clone());
+                            }
                             let input_val = block.get("input");
                             let args = argument_text(input_val);
                             if name.contains("flock_send")
@@ -405,22 +441,64 @@ pub fn to_parsed_session(
 
     let mut entries = Vec::with_capacity(parsed.entries.len() + 1);
     for e in &parsed.entries {
-        let (kind, text, max_units) = match &e.kind {
-            ClaudeLogEntryKind::User { text } => ("user", text.as_str(), limits.max_entry_chars),
-            ClaudeLogEntryKind::Assistant { text } => {
-                ("assistant", text.as_str(), limits.max_entry_chars)
+        match &e.kind {
+            ClaudeLogEntryKind::User { text } => {
+                push_entry(
+                    &mut entries,
+                    "user",
+                    text,
+                    e.seq,
+                    e.time,
+                    Some(e.turn),
+                    limits.max_entry_chars,
+                );
             }
-            ClaudeLogEntryKind::Tool { text } => ("tool", text.as_str(), limits.tool_call_chars),
-        };
-        push_entry(
-            &mut entries,
-            kind,
-            text,
-            e.seq,
-            e.time,
-            Some(e.turn),
-            max_units,
-        );
+            ClaudeLogEntryKind::Assistant { text } => {
+                push_entry(
+                    &mut entries,
+                    "assistant",
+                    text,
+                    e.seq,
+                    e.time,
+                    Some(e.turn),
+                    limits.max_entry_chars,
+                );
+            }
+            ClaudeLogEntryKind::Tool { text } => {
+                push_entry(
+                    &mut entries,
+                    "tool",
+                    text,
+                    e.seq,
+                    e.time,
+                    Some(e.turn),
+                    limits.tool_call_chars,
+                );
+            }
+            ClaudeLogEntryKind::ToolResult {
+                tool_name,
+                output,
+                is_error,
+            } => {
+                let text = format_tool_result_text(
+                    tool_name.as_deref(),
+                    None,
+                    *is_error,
+                    output,
+                );
+                if !text.is_empty() {
+                    push_entry(
+                        &mut entries,
+                        "tool_result",
+                        &text,
+                        e.seq,
+                        e.time,
+                        Some(e.turn),
+                        limits.tool_call_chars,
+                    );
+                }
+            }
+        }
     }
 
     if let Some(ref t) = title
