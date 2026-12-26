@@ -1,0 +1,51 @@
+import type { ProjectionStatus } from "../../../../types";
+import type { ResolvedLocale } from "../../../../preferences";
+
+export const storageMessages = {
+  en: {
+    offline: "Offline. Stored details may be out of date. Reconnect to make changes.",
+    locations: "Storage locations", copy: "Copy {path}", copyFailed: "Could not copy the path.",
+    policy: "Projection policy", enabled: "Enabled", disabled: "Disabled", unsaved: "Unsaved",
+    discard: "Discard changes", save: "Save policy", saveTitle: "Update projection policy?",
+    saveImpact: "Change projection permissions and limits on {node}. Existing files stay in place.",
+    saved: "Projection policy saved.", noConfig: "Projection settings are unavailable.",
+    invalid: "Enter a positive whole number.", unavailable: "Refresh to check the current state.",
+    origin: "Origin", worker: "Worker", exists: "Path exists", missing: "Path missing",
+    expires: "Expires {time}", expiredAt: "Expired {time}", noExpiry: "No expiry set",
+    conflict: "Conflicts block applying changes.", retry: "Retry", close: "Close",
+    badData: "The workspace response was incomplete. Refresh before making changes.",
+    pending: "Checking the workspace…", changed: "The projection has changed. Review the latest diff.",
+    applyImpact: "Applying this revision updates the local workspace below. Changed files are backed up first.",
+    noFiles: "No file changes.", noText: "No text preview for this file.", eol: "Line endings only",
+    added: "Added", modified: "Modified", deleted: "Deleted",
+    over: "Over quota", projections: "Projections", revision: "Revision", lastError: "Last error",
+    statuses: {
+      preparing: "Preparing", syncing: "Syncing", ready: "Ready", running: "Running",
+      diff_pending: "Review changes", applied: "Applied", conflict: "Conflict",
+      expired: "Expired", cancelled: "Cancelled", failed: "Failed",
+    },
+  },
+  "zh-CN": {
+    offline: "已离线。当前信息可能已过期，重新连接后才能更改。",
+    locations: "存储位置", copy: "复制 {path}", copyFailed: "无法复制路径。",
+    policy: "投影策略", enabled: "已启用", disabled: "已停用", unsaved: "未保存",
+    discard: "放弃更改", save: "保存策略", saveTitle: "更新投影策略？",
+    saveImpact: "将更改节点 {node} 的投影权限和限额，保留现有文件。",
+    saved: "投影策略已保存。", noConfig: "暂时无法读取投影设置。",
+    invalid: "请输入正整数。", unavailable: "请刷新以确认当前状态。",
+    origin: "源端", worker: "执行端", exists: "路径存在", missing: "路径不存在",
+    expires: "{time} 到期", expiredAt: "已于 {time} 到期", noExpiry: "未设到期时间",
+    conflict: "存在冲突，无法应用更改。", retry: "重试", close: "关闭",
+    badData: "工作区返回的数据不完整，请刷新后再操作。",
+    pending: "正在核对工作区…", changed: "投影已变化，请重新查看最新差异。",
+    applyImpact: "应用此版本将更新下方本地工作区，变更前会先备份受影响的文件。",
+    noFiles: "没有文件变化。", noText: "此文件没有可显示的文本差异。", eol: "仅换行符变化",
+    added: "新增", modified: "修改", deleted: "删除",
+    over: "超出配额", projections: "投影", revision: "版本", lastError: "最近错误",
+    statuses: {
+      preparing: "准备中", syncing: "同步中", ready: "就绪", running: "运行中",
+      diff_pending: "待审阅", applied: "已应用", conflict: "冲突",
+      expired: "已到期", cancelled: "已取消", failed: "失败",
+    },
+  },
+} satisfies Record<ResolvedLocale, Record<string, string | Record<ProjectionStatus, string>>>;

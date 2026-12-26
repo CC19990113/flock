@@ -1,0 +1,14 @@
+{
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "types": ["node", "vite/client"]
+  },
+  "include": [
+    "../../vitest.config.ts",
+    "../../playwright.config.ts",
+    "../../tests/ui/08",
+    "../../tests/ui/shared",
+    "../../e2e/shared",
+    "../../e2e/08"
+  ]
+}

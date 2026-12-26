@@ -1,0 +1,66 @@
+:root {
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  --font-mono: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --font-size-base: 13px;
+
+  --text-xs: calc(var(--font-size-base) - 1.5px);
+  --text-sm: calc(var(--font-size-base) - 1px);
+  --text-base: var(--font-size-base);
+  --text-md: calc(var(--font-size-base) + 1px);
+  --text-lg: calc(var(--font-size-base) + 2px);
+
+  /* Unitless so each line box follows the element's selected font size. */
+  --line-height-xs: 1.5;
+  --line-height-sm: 1.5;
+  --line-height-base: 1.45;
+  --line-height-md: 1.4;
+  --line-height-lg: 1.35;
+
+  --space-4: 4px;
+  --space-8: 8px;
+  --space-12: 12px;
+  --space-16: 16px;
+  --space-24: 24px;
+  --control-height-compact: 32px;
+  --control-height-comfortable: 36px;
+  --control-min-height: var(--control-height-comfortable);
+
+  --titlebar-height: 48px;
+  --sidebar-width: 208px;
+  --sidebar-rail-width: 56px;
+  --titlebar-safe-start: env(safe-area-inset-left, 0px);
+  --titlebar-safe-end: env(safe-area-inset-right, 0px);
+  --macos-traffic-lights: 78px;
+
+  --focus-width: 2px;
+  --focus-offset: 2px;
+  --z-menu: 100;
+  --z-modal: 1000;
+  --z-modal-menu: 2000;
+  --z-tooltip: 3000;
+
+  --ease-out-expo: cubic-bezier(0.22, 1, 0.36, 1);
+  --duration-fast: 120ms;
+  --duration-normal: 180ms;
+  --duration-reduced: 0ms;
+}
+
+:root[data-density="compact"] {
+  --control-min-height: var(--control-height-compact);
+}
+
+.tauri-overlay {
+  --titlebar-safe-start: max(var(--macos-traffic-lights), env(safe-area-inset-left, 0px));
+}
+
+:root[data-motion="reduce"] {
+  --duration-fast: var(--duration-reduced);
+  --duration-normal: var(--duration-reduced);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --duration-fast: var(--duration-reduced);
+    --duration-normal: var(--duration-reduced);
+  }
+}

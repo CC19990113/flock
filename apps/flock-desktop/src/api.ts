@@ -1,3 +1,6 @@
+import { decodeFederation, decodeList, decodeStatus, rows } from "./runtime/decode";
+import { trackCommandLogRead } from "./runtime/commandLogs";
+import { getScopeId, observeProcess, resetScope } from "./runtime/scope";
 import type {
   AddAssetSourceRequest,
   AdoptMcpRequest,
@@ -104,11 +107,19 @@ if (
   baseWsUrl = `${wsProto}//${window.location.host}/ws/ui`;
 }
 
+function setConnection(token: string | null, admin: boolean, http = baseHttpUrl, ws = baseWsUrl) {
+  if (authToken === token && adminTokenReady === admin && baseHttpUrl === http && baseWsUrl === ws) return;
+  authToken = token;
+  adminTokenReady = admin;
+  baseHttpUrl = http;
+  baseWsUrl = ws;
+  resetScope();
+}
+
 export function setWebSessionToken(token: string, isAdmin = true): void {
   const trimmed = token.trim();
   if (!trimmed) return;
-  authToken = trimmed;
-  adminTokenReady = isAdmin;
+  setConnection(trimmed, isAdmin);
   try {
     window.sessionStorage.setItem(WEB_SESSION_TOKEN_KEY, trimmed);
   } catch {
@@ -117,8 +128,7 @@ export function setWebSessionToken(token: string, isAdmin = true): void {
 }
 
 export function clearWebSessionToken(): void {
-  authToken = null;
-  adminTokenReady = false;
+  setConnection(null, false);
   try {
     window.sessionStorage.removeItem(WEB_SESSION_TOKEN_KEY);
   } catch {
@@ -126,12 +136,15 @@ export function clearWebSessionToken(): void {
   }
 }
 
-export async function initDaemonUrls(): Promise<{
-  httpUrl: string;
-  wsUrl: string;
-  authToken: string | null;
-  isAdminToken: boolean;
-}> {
+let initializing: ReturnType<typeof resolveDaemonUrls> | undefined;
+
+export function initDaemonUrls() {
+  // StrictMode and concurrent 401s must share the one-shot Web exchange / native lookup.
+  return initializing ??= resolveDaemonUrls().finally(() => { initializing = undefined; });
+}
+
+async function resolveDaemonUrls() {
+  const scopeId = getScopeId();
   if (isTauriEnv()) {
     try {
       const { invoke } = await import("@tauri-apps/api/core");
@@ -141,14 +154,14 @@ export async function initDaemonUrls(): Promise<{
         authToken?: string | null;
         isAdminToken?: boolean;
       }>("get_daemon_urls");
-      if (res?.httpUrl) baseHttpUrl = res.httpUrl;
-      if (res?.wsUrl) baseWsUrl = res.wsUrl;
-      if (typeof res?.authToken === "string" && res.authToken.trim().length > 0) {
-        authToken = res.authToken.trim();
-      } else {
-        authToken = null;
+      if (scopeId === getScopeId()) {
+        setConnection(
+          typeof res?.authToken === "string" ? res.authToken.trim() || null : null,
+          Boolean(res?.isAdminToken),
+          res?.httpUrl || baseHttpUrl,
+          res?.wsUrl || baseWsUrl
+        );
       }
-      adminTokenReady = Boolean(res?.isAdminToken);
     } catch {
       // Fallback to defaults
     }
@@ -169,7 +182,7 @@ export async function initDaemonUrls(): Promise<{
         });
         if (resp.ok) {
           const data = (await resp.json()) as { token?: string; is_admin?: boolean };
-          if (data?.token && data.token.trim().length > 0) {
+          if (scopeId === getScopeId() && data?.token && data.token.trim().length > 0) {
             setWebSessionToken(data.token, Boolean(data.is_admin));
           }
         }
@@ -180,8 +193,7 @@ export async function initDaemonUrls(): Promise<{
       try {
         const saved = window.sessionStorage.getItem(WEB_SESSION_TOKEN_KEY);
         if (saved && saved.trim().length > 0) {
-          authToken = saved.trim();
-          adminTokenReady = true;
+          setConnection(saved.trim(), true);
         }
       } catch {
         // ignore storage errors
@@ -210,6 +222,11 @@ export function hasAdminToken(): boolean {
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const origin = baseHttpUrl;
+  let scopeId = getScopeId();
+  function ensureCurrent() {
+    if (scopeId !== getScopeId()) throw new Error("Desktop connection changed");
+  }
   const buildHeaders = () => {
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
@@ -230,12 +247,14 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     ...init,
     headers: buildHeaders(),
   });
+  ensureCurrent();
 
   if ((resp.status === 401 || resp.status === 403) && isTauriEnv()) {
     const prevToken = authToken;
     const wasAdmin = adminTokenReady;
     await initDaemonUrls();
-    if (authToken && (authToken !== prevToken || (!wasAdmin && adminTokenReady))) {
+    if (origin === baseHttpUrl && authToken && (authToken !== prevToken || (!wasAdmin && adminTokenReady))) {
+      scopeId = getScopeId();
       resp = await fetch(`${baseHttpUrl}${path}`, {
         ...init,
         headers: buildHeaders(),
@@ -243,37 +262,36 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     }
   }
 
+  ensureCurrent();
   if (!resp.ok) {
     const body = await resp.text().catch(() => "");
+    ensureCurrent();
     throw new ApiError(resp.status, body, resp.statusText);
   }
   if (resp.status === 204) {
     return undefined as T;
   }
   const text = await resp.text();
+  ensureCurrent();
   if (!text) return undefined as T;
   return JSON.parse(text) as T;
 }
 
-function unwrapList<T>(data: unknown, key: string): T[] {
-  if (Array.isArray(data)) return data as T[];
-  if (data && typeof data === "object" && key in data) {
-    const val = (data as Record<string, unknown>)[key];
-    if (Array.isArray(val)) return val as T[];
-  }
-  return [];
-}
-
 export const api = {
-  healthz: () => request<HealthResponse>("/healthz"),
+  healthz: async () => {
+    const health = await request<HealthResponse>("/healthz");
+    if (!Number.isInteger(health?.pid) || health.ok !== true) throw new Error("Invalid health response");
+    observeProcess(health.pid);
+    return health;
+  },
   status: (opts?: { passive?: boolean }) =>
     request<StatusResponse>(
       opts?.passive ? "/api/v1/status?passive=1" : "/api/v1/status",
       opts?.passive ? { headers: { "x-flock-passive": "1" } } : undefined
-    ),
+    ).then(decodeStatus),
 
   listPeers: async (): Promise<PeerStatusSummary[]> =>
-    unwrapList<PeerStatusSummary>(await request<unknown>("/api/v1/peers"), "peers"),
+    decodeList<PeerStatusSummary>(await request<unknown>("/api/v1/peers"), "peers", rows.peer),
   updatePeer: (id: string, profile: PeerProfile) =>
     request<PeerProfile>(`/api/v1/peers/${encodeURIComponent(id)}`, {
       method: "PUT",
@@ -301,16 +319,16 @@ export const api = {
       params.set("offset", String(Math.floor(filter.offset)));
     }
     const qs = params.toString();
-    return unwrapList<SessionRef>(
+    return decodeList<SessionRef>(
       await request<unknown>(
         `/api/v1/peers/${encodeURIComponent(id)}/sessions${qs ? `?${qs}` : ""}`
       ),
-      "sessions"
+      "sessions", rows.session
     );
   },
 
   listRooms: async (): Promise<Room[]> =>
-    unwrapList<Room>(await request<unknown>("/api/v1/rooms"), "rooms"),
+    decodeList<Room>(await request<unknown>("/api/v1/rooms"), "rooms", rows.room),
   updateRoom: (id: string, body: UpdateRoomRequest) =>
     request<Room>(`/api/v1/rooms/${encodeURIComponent(id)}`, {
       method: "PATCH",
@@ -323,11 +341,19 @@ export const api = {
         method: "DELETE",
       }
     ),
-  listRoomMessages: async (roomId: string): Promise<ChatMessage[]> =>
-    unwrapList<ChatMessage>(
-      await request<unknown>(`/api/v1/rooms/${encodeURIComponent(roomId)}/messages`),
-      "messages"
-    ),
+  listRoomMessages: async (roomId: string, limit?: number): Promise<ChatMessage[]> => {
+    const query = limit !== undefined && Number.isFinite(limit)
+      ? `?limit=${Math.max(1, Math.min(500, Math.floor(limit)))}`
+      : "";
+    const data = await request<unknown>(`/api/v1/rooms/${encodeURIComponent(roomId)}/messages${query}`);
+    const messages = decodeList<ChatMessage>(data, "messages", rows.message);
+    const owner = (data as { room?: { id?: unknown } }).room;
+    if ((owner !== undefined && owner?.id !== roomId) ||
+        messages.some((message) => message.room_id !== roomId)) {
+      throw new Error("Room messages belong to a different room");
+    }
+    return messages;
+  },
   getMessageWorkRecord: (roomId: string, messageId: string) =>
     request<MessageWorkRecordResponse>(
       `/api/v1/rooms/${encodeURIComponent(roomId)}/messages/${encodeURIComponent(messageId)}/work-record`
@@ -343,9 +369,9 @@ export const api = {
     if (typeof limit === "number" && limit > 0) {
       params.set("limit", String(Math.floor(limit)));
     }
-    return unwrapList<MessageSearchHit>(
+    return decodeList<MessageSearchHit>(
       await request<unknown>(`/api/v1/messages/search?${params.toString()}`),
-      "hits"
+      "hits", rows.hit
     );
   },
   sendRoomMessage: (roomId: string, body: SendMessageRequest) =>
@@ -358,9 +384,9 @@ export const api = {
     ),
 
   listDeliveries: async (): Promise<DeliveryRecord[]> =>
-    unwrapList<DeliveryRecord>(
+    decodeList<DeliveryRecord>(
       await request<unknown>("/api/v1/deliveries"),
-      "deliveries"
+      "deliveries", rows.delivery
     ),
   cancelDelivery: (id: string) =>
     request<DeliveryRecord>(
@@ -387,9 +413,9 @@ export const api = {
   sessionGraphSetup: () =>
     request<SessionGraphSetupResponse>("/api/v1/sessiongraph/setup"),
   discoverSessionGraph: async (): Promise<SessionGraphSourceDiscovery[]> =>
-    unwrapList<SessionGraphSourceDiscovery>(
+    decodeList<SessionGraphSourceDiscovery>(
       await request<unknown>("/api/v1/sessiongraph/discover"),
-      "sources"
+      "sources", rows.source
     ),
   startSessionGraphSync: (req: SessionGraphSyncRequest) =>
     request<{ run_id: string; started: boolean }>("/api/v1/sessiongraph/sync", {
@@ -421,7 +447,7 @@ export const api = {
     }),
 
   listHarnesses: async (): Promise<HarnessDetection[]> =>
-    unwrapList<HarnessDetection>(
+    decodeList<HarnessDetection>(
       await request<unknown>("/api/v1/harnesses"),
       "harnesses"
     ),
@@ -527,7 +553,7 @@ export const api = {
     }),
 
   listAssetSources: async (): Promise<ExternalSourceInfo[]> =>
-    unwrapList<ExternalSourceInfo>(
+    decodeList<ExternalSourceInfo>(
       await request<unknown>("/api/v1/assets/sources"),
       "sources"
     ),
@@ -542,9 +568,9 @@ export const api = {
       { method: "DELETE" }
     ),
 
-  listGoals: (status?: GoalStatus) => {
+  listGoals: async (status?: GoalStatus) => {
     const qs = status ? `?status=${encodeURIComponent(status)}` : "";
-    return request<GoalDetail[]>(`/api/v1/goals${qs}`);
+    return decodeList<GoalDetail>(await request<unknown>(`/api/v1/goals${qs}`), "goals", rows.goal);
   },
   getGoal: (id: string) =>
     request<GoalDetail>(`/api/v1/goals/${encodeURIComponent(id)}`),
@@ -587,7 +613,8 @@ export const api = {
     if (params?.source) sp.set("source", params.source);
     if (params?.ok !== undefined) sp.set("ok", String(params.ok));
     const qs = sp.toString();
-    return request<CommandLogsResponse>(`/api/v1/logs/commands${qs ? `?${qs}` : ""}`);
+    const read = request<CommandLogsResponse>(`/api/v1/logs/commands${qs ? `?${qs}` : ""}`);
+    return trackCommandLogRead(read);
   },
   clearCommandLogs: () =>
     request<{ cleared: boolean }>("/api/v1/logs/commands", { method: "DELETE" }),
@@ -602,7 +629,7 @@ export const api = {
   getFederationStatus: (opts?: { checkUpdate?: boolean }) =>
     request<FederationStatusResponse>(
       `/api/v1/federation/status${opts?.checkUpdate ? "?check_update=1" : ""}`
-    ),
+    ).then(decodeFederation),
   updateFederationConfig: (body: UpdateFederationConfigRequest) =>
     request<FederationConfigView>("/api/v1/federation/config", {
       method: "PUT",
@@ -658,8 +685,8 @@ export const api = {
       method: "POST",
       body: JSON.stringify({}),
     }),
-  listRemoteHubs: () =>
-    request<RemoteHubSummary[]>("/api/v1/federation/hubs"),
+  listRemoteHubs: async () =>
+    decodeList<RemoteHubSummary>(await request<unknown>("/api/v1/federation/hubs"), "hubs"),
   createRemoteHub: (body: CreateRemoteHubRequest) =>
     request<RemoteHubSummary>("/api/v1/federation/hubs", {
       method: "POST",
@@ -685,8 +712,8 @@ export const api = {
       `/api/v1/federation/hubs/${encodeURIComponent(id)}/sync`,
       { method: "POST" }
     ),
-  listFederationInvites: () =>
-    request<FederationInviteSummary[]>("/api/v1/federation/invites"),
+  listFederationInvites: async () =>
+    decodeList<FederationInviteSummary>(await request<unknown>("/api/v1/federation/invites"), "invites", rows.invite),
   createFederationInvite: (body?: { label?: string; ttl_secs?: number }) =>
     request<CreateFederationInviteResponse>("/api/v1/federation/invites", {
       method: "POST",
@@ -702,8 +729,8 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
-  listLanNodes: () =>
-    request<DiscoveredLanNode[]>("/api/v1/federation/lan-nodes"),
+  listLanNodes: async () =>
+    decodeList<DiscoveredLanNode>(await request<unknown>("/api/v1/federation/lan-nodes"), "nodes", rows.node),
   initiatePairing: (body: { target_url: string; peer_prefix?: string }) =>
     request<OutboundPairTracker>("/api/v1/federation/pair/initiate", {
       method: "POST",

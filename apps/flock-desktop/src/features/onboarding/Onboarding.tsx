@@ -1,0 +1,164 @@
+import { useId, useLayoutEffect, useRef } from "react";
+import { ArrowLeft, ArrowRight, ArrowUpRight, Check, Compass, Globe, History, MessageSquare, Plug } from "lucide-react";
+import { Badge, Button, ModalDialog, Tabs, type DialogProps } from "../../components/ui";
+import { fmt } from "../../i18n";
+import { usePreferences } from "../../PreferencesContext";
+import { useDesktop, useViewState, type LegacyOverlayProps, type RouteTarget } from "../../runtime";
+import { onboardingMessages } from "./messages";
+import styles from "./Onboarding.module.css";
+
+export type OnboardingProps = Omit<LegacyOverlayProps["onboarding"], "onFinish"> & {
+  /** Zero-based step supplied by the host when there is no in-memory progress. */
+  resumeStep?: number;
+  onDismiss: (step: number) => void;
+  onComplete: () => void;
+  returnFocusRef?: DialogProps["returnFocusRef"];
+};
+
+const icons = [Compass, Plug, MessageSquare, History, Globe];
+
+export function Onboarding({
+  open, onlinePeersCount, totalPeersCount, integratedHarnessesCount,
+  resumeStep = 0, onDismiss, onSkip, onComplete, returnFocusRef,
+}: OnboardingProps) {
+  const { t, resolvedLocale } = usePreferences();
+  const { navigate } = useDesktop();
+  const ob = t.onboarding;
+  const copy = onboardingMessages[resolvedLocale];
+  const total = ob.steps.length;
+  // The guide can be reopened from any route. Keep one cursor per desktop scope.
+  const [saved, setStep] = useViewState<number | null>("settings", "onboarding.step", null);
+  const step = saved ?? (Number.isInteger(resumeStep) && resumeStep >= 0 && resumeStep < total ? resumeStep : 0);
+  const last = step === total - 1;
+  const exiting = useRef(false);
+  const exitHintId = useId();
+  const start = useRef<HTMLDivElement>(null);
+  const forward = useRef<HTMLButtonElement>(null);
+
+  useLayoutEffect(() => {
+    if (open) exiting.current = false;
+  }, [open]);
+
+  function select(index: number) {
+    if (!open || exiting.current || index < 0 || index >= total) return;
+    start.current?.scrollIntoView({ block: "start" });
+    setStep(index);
+  }
+
+  // Only an explicit finish completes the tour. Visiting a page is a resumable exit.
+  function leave(reason: "dismiss" | "skip" | "complete", target?: RouteTarget) {
+    if (!open || exiting.current) return;
+    exiting.current = true;
+    if (reason === "dismiss") {
+      setStep(step);
+      onDismiss(step);
+      if (target) navigate(target);
+    } else {
+      setStep(0);
+      if (reason === "skip") onSkip();
+      else onComplete();
+    }
+  }
+
+  function jump(label: string, target: RouteTarget) {
+    return (
+      <Button onClick={() => leave("dismiss", target)}>
+        {label}<ArrowUpRight size={15} aria-hidden />
+      </Button>
+    );
+  }
+
+  const actions = [
+    <span className={styles.hint}>{copy.replay}</span>,
+    <>
+      <Badge>{fmt(ob.liveHarnessesHint, { installed: integratedHarnessesCount })}</Badge>
+      <Badge>{fmt(ob.livePeersHint, { online: onlinePeersCount, total: totalPeersCount })}</Badge>
+      {jump(ob.steps[1].actionLabel, { tab: "harnesses" })}
+    </>,
+    jump(ob.steps[2].actionLabel, { tab: "rooms" }),
+    jump(ob.steps[3].actionLabel, { tab: "sessiongraph" }),
+    <>
+      {jump(ob.steps[4].quickJumpHarnesses, { tab: "harnesses" })}
+      {jump(ob.steps[4].quickJumpFederation, { tab: "federation" })}
+    </>,
+  ];
+
+  return (
+    <ModalDialog
+      open={open}
+      onOpenChange={next => { if (!next) leave("dismiss"); }}
+      closeLabel={copy.close}
+      returnFocusRef={returnFocusRef}
+      panelClassName={styles.panel}
+      title={
+        <>
+          <span>{ob.dialogAria}</span>
+          <Badge aria-live="polite" aria-atomic="true">
+            {fmt(ob.stepCounter, { current: step + 1, total })}
+          </Badge>
+        </>
+      }
+      footer={
+        <div className={styles.footer}>
+          <Button variant="ghost" aria-describedby={exitHintId} onClick={() => leave("skip")}>
+            {ob.skipBtn}
+          </Button>
+          <span id={exitHintId} className={styles.hint}>{copy.exitHint}</span>
+          <div className={styles.controls}>
+            {step > 0 && (
+              <Button onClick={() => {
+                // Previous disappears on the welcome page.
+                if (step === 1) forward.current?.focus();
+                select(step - 1);
+              }}>
+                <ArrowLeft size={15} aria-hidden />{ob.prevBtn}
+              </Button>
+            )}
+            <Button
+              variant="primary" ref={forward}
+              onClick={() => last ? leave("complete") : select(step + 1)}
+            >
+              {last ? ob.finishBtn : ob.nextBtn}
+              {last ? <Check size={15} aria-hidden /> : <ArrowRight size={15} aria-hidden />}
+            </Button>
+          </div>
+        </div>
+      }
+    >
+      <div ref={start} className={styles.guide}>
+        <Tabs
+          aria-label={ob.dialogAria}
+          value={String(step)}
+          onValueChange={value => select(Number(value))}
+          items={copy.steps.map((topic, index) => {
+            const Icon = icons[index];
+            return {
+              value: String(index),
+              label: ob.steps[index].navLabel,
+              panel: (
+                <div className={styles.topic}>
+                  <div className={styles.intro}>
+                    <span className={styles.icon}><Icon size={22} aria-hidden /></span>
+                    <div>
+                      <h2>{topic.title}</h2>
+                      <p>{topic.summary}</p>
+                    </div>
+                  </div>
+                  <dl className={styles.points}>
+                    {topic.points.map(([label, detail]) => (
+                      <div key={label}>
+                        <dt>{label}</dt>
+                        <dd>{detail}</dd>
+                      </div>
+                    ))}
+                  </dl>
+                  <div className={styles.actions}>{actions[index]}</div>
+                </div>
+              ),
+            };
+          })}
+        />
+      </div>
+    </ModalDialog>
+  );
+}

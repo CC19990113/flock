@@ -1,0 +1,124 @@
+.panel {
+  width: min(100%, 760px);
+  max-height: 100%;
+  border-radius: var(--radius-card);
+}
+
+.guide {
+  flex: none;
+  min-width: 0;
+  scroll-margin-block-start: var(--space-16);
+  overflow-wrap: anywhere;
+}
+
+.guide [role="tab"] {
+  flex: 1 0 auto;
+  min-width: 0;
+}
+
+.topic {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-16);
+  padding-block-start: var(--space-24);
+}
+
+.intro {
+  display: flex;
+  align-items: center;
+  gap: var(--space-12);
+}
+
+.icon {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-radius: var(--radius-card);
+}
+
+.intro h2 {
+  margin: 0;
+  font-size: calc(var(--text-lg) + 3px);
+  line-height: var(--line-height-lg);
+}
+
+.intro p {
+  margin: var(--space-4) 0 0;
+  color: var(--text-secondary);
+}
+
+.points {
+  margin: 0;
+  padding-inline: var(--space-16);
+  border-radius: var(--radius-card);
+  background: var(--bg-subtle);
+}
+
+.points > div {
+  display: grid;
+  grid-template-columns: minmax(9em, 25%) minmax(0, 1fr);
+  gap: var(--space-16);
+  padding-block: var(--space-12);
+}
+
+.points > div + div {
+  border-block-start: 1px solid var(--border-subtle);
+}
+
+.points dt {
+  font-weight: 600;
+}
+
+.points dd {
+  margin: 0;
+  color: var(--text-secondary);
+}
+
+.footer,
+.controls,
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-8);
+  align-items: center;
+  min-width: 0;
+}
+
+.actions {
+  min-height: var(--control-min-height);
+}
+
+.footer {
+  width: 100%;
+}
+
+.hint {
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  line-height: var(--line-height-sm);
+}
+
+.footer .hint {
+  flex: 1 1 13em;
+}
+
+.controls {
+  margin-inline-start: auto;
+  justify-content: flex-end;
+}
+
+@media (max-width: 580px) {
+  .points > div {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-4);
+  }
+
+  .topic {
+    padding-block-start: var(--space-12);
+    gap: var(--space-12);
+  }
+}

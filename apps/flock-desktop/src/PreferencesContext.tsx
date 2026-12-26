@@ -3,20 +3,25 @@ import React, {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
+  useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import { getMessages, type Messages } from "./i18n";
 import {
   applyPreferencesToDocument,
   DEFAULT_PREFERENCES,
-  getSystemTheme,
   loadPreferences,
+  resolveLocale,
+  resolveTheme,
   savePreferences,
   syncNativePreferences,
   type AppPreferences,
   type ResolvedLocale,
   type ResolvedTheme,
+  type ThemeMode,
 } from "./preferences";
 
 interface PreferencesContextValue {
@@ -24,6 +29,7 @@ interface PreferencesContextValue {
   resolvedTheme: ResolvedTheme;
   resolvedLocale: ResolvedLocale;
   systemTheme: ResolvedTheme;
+  reducedMotion: boolean;
   t: Messages;
   updatePreferences: (patch: Partial<AppPreferences>) => void;
   resetPreferences: () => void;
@@ -31,38 +37,55 @@ interface PreferencesContextValue {
 
 const PreferencesContext = createContext<PreferencesContextValue | null>(null);
 
+function useMediaQuery(query: string): boolean {
+  const media = useMemo(
+    () => typeof window !== "undefined" ? window.matchMedia?.(query) : undefined,
+    [query]
+  );
+  const subscribe = useCallback((notify: () => void) => {
+    media?.addEventListener("change", notify);
+    return () => media?.removeEventListener("change", notify);
+  }, [media]);
+  return useSyncExternalStore(subscribe, () => media?.matches ?? false, () => false);
+}
+
+function subscribeLanguage(notify: () => void) {
+  window.addEventListener("languagechange", notify);
+  return () => window.removeEventListener("languagechange", notify);
+}
+
 export const PreferencesProvider: React.FC<{ children: React.ReactNode }> = ({
   children,
 }) => {
   const [preferences, setPreferences] = useState<AppPreferences>(() =>
     loadPreferences()
   );
-  const [systemTheme, setSystemTheme] = useState<ResolvedTheme>(() =>
-    getSystemTheme()
+  const systemTheme = useMediaQuery("(prefers-color-scheme: dark)") ? "dark" : "light";
+  const systemReducedMotion = useMediaQuery("(prefers-reduced-motion: reduce)");
+  const reducedMotion = preferences.motion === "reduce" || systemReducedMotion;
+  const resolvedTheme = resolveTheme(preferences.theme, systemTheme);
+  const resolvedLocale = useSyncExternalStore(
+    subscribeLanguage,
+    () => resolveLocale(preferences.locale),
+    () => resolveLocale(preferences.locale)
   );
 
-  useEffect(() => {
-    if (typeof window === "undefined" || !window.matchMedia) return;
-    const media = window.matchMedia("(prefers-color-scheme: dark)");
-    const onChange = (ev: MediaQueryListEvent) => {
-      setSystemTheme(ev.matches ? "dark" : "light");
-    };
-    setSystemTheme(media.matches ? "dark" : "light");
-    media.addEventListener("change", onChange);
-    return () => {
-      media.removeEventListener("change", onChange);
-    };
-  }, []);
-
-  const { resolvedTheme, resolvedLocale } = useMemo(
-    () => applyPreferencesToDocument(preferences, systemTheme),
-    [preferences, systemTheme]
-  );
+  useLayoutEffect(() => {
+    applyPreferencesToDocument(preferences, systemTheme);
+  }, [preferences, systemTheme, resolvedLocale]);
 
   useEffect(() => {
     savePreferences(preferences);
+  }, [preferences]);
+
+  // StrictMode may replay the mount effect with the same native payload.
+  const lastSync = useRef<{ theme: ThemeMode; locale: ResolvedLocale } | null>(null);
+  useEffect(() => {
+    const last = lastSync.current;
+    if (last?.theme === preferences.theme && last.locale === resolvedLocale) return;
+    lastSync.current = { theme: preferences.theme, locale: resolvedLocale };
     void syncNativePreferences(preferences.theme, resolvedLocale);
-  }, [preferences, resolvedLocale]);
+  }, [preferences.theme, resolvedLocale]);
 
   const updatePreferences = useCallback((patch: Partial<AppPreferences>) => {
     setPreferences((prev) => ({ ...prev, ...patch }));
@@ -80,6 +103,7 @@ export const PreferencesProvider: React.FC<{ children: React.ReactNode }> = ({
       resolvedTheme,
       resolvedLocale,
       systemTheme,
+      reducedMotion,
       t,
       updatePreferences,
       resetPreferences,
@@ -89,6 +113,7 @@ export const PreferencesProvider: React.FC<{ children: React.ReactNode }> = ({
       resolvedTheme,
       resolvedLocale,
       systemTheme,
+      reducedMotion,
       t,
       updatePreferences,
       resetPreferences,

@@ -1,4 +1,6 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import type React from "react";
+import { useFeed } from "../features/sessiongraph/sync/view/useFeed";
+import { useOrbitVisibility, useSyncWizard } from "../features/sessiongraph/sync/view/useSyncWizard";
 import {
   CheckCircle2,
   FolderGit2,
@@ -10,7 +12,7 @@ import {
   Sparkles,
   Terminal,
 } from "lucide-react";
-import { api, formatBytes } from "../api";
+import { formatBytes } from "../api";
 import { usePreferences } from "../PreferencesContext";
 import { fmt } from "../i18n";
 import { ModalDialog } from "./ui/Dialog";
@@ -18,7 +20,6 @@ import { SessionGraphRingParticles } from "./SessionGraphRingParticles";
 import type {
   SessionGraphProgressPayload,
   SessionGraphSetupResponse,
-  SessionGraphSourceDiscovery,
   SessionGraphSourceProgress,
 } from "../types";
 
@@ -31,8 +32,6 @@ interface SessionGraphWizardProps {
   onOpenSearch: () => void;
   onSyncStarted: (runId: string) => void;
 }
-
-type WizardStage = "discovering" | "select" | "syncing" | "done";
 
 const SOURCE_COLOR: Record<string, string> = {
   dsh: "var(--accent)",
@@ -90,32 +89,6 @@ function computeOrbitCoords(count: number): Array<{ x: number; y: number }> {
   });
 }
 
-interface FeedEntry {
-  seq: number;
-  text: string;
-}
-
-function extractNewItems(seenTail: string[], incoming: string[]): string[] {
-  if (incoming.length === 0) return [];
-  const maxOverlap = Math.min(seenTail.length, incoming.length);
-  let overlap = 0;
-  for (let len = maxOverlap; len >= 1; len--) {
-    let matches = true;
-    const offset = seenTail.length - len;
-    for (let i = 0; i < len; i++) {
-      if (seenTail[offset + i] !== incoming[i]) {
-        matches = false;
-        break;
-      }
-    }
-    if (matches) {
-      overlap = len;
-      break;
-    }
-  }
-  return incoming.slice(overlap);
-}
-
 function getFeedTagColor(tag: string): string {
   if (tag === "sqlite") return "var(--green)";
   if (tag === "scan") return "var(--blue)";
@@ -128,294 +101,24 @@ function splitFeedLine(line: string): { tag: string | null; rest: string } {
   return { tag: match[1], rest: match[2] };
 }
 
-function computeProgressPct(progress: SessionGraphProgressPayload | null): number {
-  if (!progress) return 0;
-  if (progress.phase === "done") return 100;
-  if (progress.phase === "writing") {
-    if (typeof progress.phase_progress === "number") {
-      const clamped = Math.max(0, Math.min(100, progress.phase_progress));
-      return 92 + Math.round((clamped / 100) * 7);
-    }
-    return 95;
-  }
-  if (progress.total_sessions <= 0) {
-    return progress.phase === "discovering" ? 12 : 20;
-  }
-  const ratio = progress.processed_sessions / progress.total_sessions;
-  return Math.max(8, Math.min(91, Math.round(ratio * 83) + 8));
-}
+export const SessionGraphWizard: React.FC<SessionGraphWizardProps> = (props) =>
+  props.isOpen ? <LegacyWizard {...props} /> : null;
 
-export const SessionGraphWizard: React.FC<SessionGraphWizardProps> = ({
-  isOpen,
-  initialSetup,
-  syncing,
-  progress,
-  onClose,
-  onOpenSearch,
-  onSyncStarted,
-}) => {
+function LegacyWizard(props: SessionGraphWizardProps) {
+  const { isOpen, onClose, onOpenSearch } = props;
   const { t } = usePreferences();
-
-  const [stage, setStage] = useState<WizardStage>("discovering");
-  const [discovered, setDiscovered] = useState<SessionGraphSourceDiscovery[]>([]);
-  const [selectedSources, setSelectedSources] = useState<string[]>([]);
-  const [discoverError, setDiscoverError] = useState<string | null>(null);
-  const [starting, setStarting] = useState(false);
-  const [startError, setStartError] = useState<string | null>(null);
-  const [feedEntries, setFeedEntries] = useState<FeedEntry[]>([]);
-  const feedBodyRef = useRef<HTMLDivElement | null>(null);
-  const pinnedToBottomRef = useRef(true);
-  const programmaticScrollRef = useRef(false);
-  const seenTailRef = useRef<string[]>([]);
-  const pendingQueueRef = useRef<string[]>([]);
-  const scrollRafRef = useRef<number>(0);
-  const lastRunIdRef = useRef<string | null>(null);
-  const seqRef = useRef(0);
-  const isDoneProgress = stage === "done" || progress?.phase === "done";
-
-  const runDiscovery = async () => {
-    setStage("discovering");
-    setDiscoverError(null);
-    const startedAt = Date.now();
-    try {
-      const list = await api.discoverSessionGraph();
-      const elapsed = Date.now() - startedAt;
-      if (elapsed < 450) {
-        await new Promise((r) => setTimeout(r, 450 - elapsed));
-      }
-      setDiscovered(list);
-      if (initialSetup?.initialized && initialSetup.enabled_sources.length > 0) {
-        const availableSet = new Set(
-          list.filter((s) => s.available).map((s) => s.source)
-        );
-        setSelectedSources(
-          initialSetup.enabled_sources.filter((id) => availableSet.has(id))
-        );
-      } else {
-        setSelectedSources(
-          list
-            .filter(
-              (s) =>
-                s.available &&
-                (s.session_count > 0 || s.source === "flock_rooms")
-            )
-            .map((s) => s.source)
-        );
-      }
-      setStage("select");
-    } catch (err) {
-      setDiscoverError(err instanceof Error ? err.message : String(err));
-      setStage("select");
-    }
-  };
-
-  useEffect(() => {
-    if (!isOpen) return;
-    if (syncing) {
-      setStage("syncing");
-      return;
-    }
-    void runDiscovery();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isOpen]);
-
-  useEffect(() => {
-    if (!isOpen) return;
-    if (progress?.phase === "done" && stage === "syncing") {
-      setStage("done");
-    }
-  }, [isOpen, progress?.phase, stage]);
-
-  useEffect(() => {
-    if (!progress) return;
-    const runChanged =
-      Boolean(progress.run_id) && lastRunIdRef.current !== progress.run_id;
-    if (runChanged) {
-      lastRunIdRef.current = progress.run_id;
-      seenTailRef.current = [];
-      pendingQueueRef.current = [];
-      pinnedToBottomRef.current = true;
-      setFeedEntries([]);
-    }
-    const incoming = progress.recent_items ?? [];
-    const added = extractNewItems(
-      runChanged ? [] : seenTailRef.current,
-      incoming
-    );
-    seenTailRef.current = incoming.slice(-32);
-    if (added.length === 0) return;
-
-    const reducedMotion =
-      window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ?? false;
-    if (reducedMotion) {
-      setFeedEntries((prev) =>
-        [
-          ...(runChanged ? [] : prev),
-          ...added.map((text) => ({ seq: ++seqRef.current, text })),
-        ].slice(-60)
-      );
-      return;
-    }
-
-    pendingQueueRef.current.push(...added);
-    if (pendingQueueRef.current.length > 48) {
-      pendingQueueRef.current = pendingQueueRef.current.slice(-48);
-    }
-  }, [progress?.run_id, progress?.recent_items]);
-
-  useEffect(() => {
-    if (!isOpen || (stage !== "syncing" && stage !== "done")) return;
-    let timerId = 0;
-    let cancelled = false;
-
-    const scheduleNext = () => {
-      if (cancelled) return;
-      if (pendingQueueRef.current.length > 0) {
-        const nextLine = pendingQueueRef.current.shift()!;
-        setFeedEntries((prev) =>
-          [...prev, { seq: ++seqRef.current, text: nextLine }].slice(-60)
-        );
-      }
-      const rem = pendingQueueRef.current.length;
-      if (isDoneProgress && rem === 0) {
-        return;
-      }
-      const delay = isDoneProgress
-        ? 18
-        : rem > 16
-          ? 24
-          : rem > 6
-            ? 42
-            : rem > 2
-              ? 62
-              : rem > 0
-                ? 85
-                : 50;
-      timerId = window.setTimeout(scheduleNext, delay);
-    };
-
-    timerId = window.setTimeout(scheduleNext, 16);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timerId);
-    };
-  }, [isOpen, stage, isDoneProgress]);
-
-  useEffect(() => {
-    if (!isOpen || !pinnedToBottomRef.current) return;
-    const el = feedBodyRef.current;
-    if (!el) return;
-
-    if (scrollRafRef.current) {
-      window.cancelAnimationFrame(scrollRafRef.current);
-      scrollRafRef.current = 0;
-    }
-
-    const reducedMotion =
-      window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ?? false;
-    if (reducedMotion) {
-      programmaticScrollRef.current = true;
-      el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
-      const clearRaf = window.requestAnimationFrame(() => {
-        programmaticScrollRef.current = false;
-      });
-      return () => {
-        window.cancelAnimationFrame(clearRaf);
-        programmaticScrollRef.current = false;
-      };
-    }
-
-    let lastTs = performance.now();
-    let clearRaf = 0;
-    const step = (now: number) => {
-      const dt = Math.min(0.05, Math.max(0.004, (now - lastTs) / 1000));
-      lastTs = now;
-      const target = Math.max(0, el.scrollHeight - el.clientHeight);
-      const diff = target - el.scrollTop;
-      programmaticScrollRef.current = true;
-      if (Math.abs(diff) <= 0.6) {
-        el.scrollTop = target;
-        scrollRafRef.current = 0;
-        clearRaf = window.requestAnimationFrame(() => {
-          programmaticScrollRef.current = false;
-        });
-        return;
-      }
-      el.scrollTop += diff * (1 - Math.exp(-16 * dt));
-      scrollRafRef.current = window.requestAnimationFrame(step);
-    };
-
-    scrollRafRef.current = window.requestAnimationFrame(step);
-    return () => {
-      if (scrollRafRef.current) {
-        window.cancelAnimationFrame(scrollRafRef.current);
-        scrollRafRef.current = 0;
-      }
-      if (clearRaf) {
-        window.cancelAnimationFrame(clearRaf);
-      }
-      programmaticScrollRef.current = false;
-    };
-  }, [isOpen, feedEntries, progress?.phase]);
-
-  const handleFeedScroll = () => {
-    if (programmaticScrollRef.current) return;
-    const el = feedBodyRef.current;
-    if (!el) return;
-    pinnedToBottomRef.current =
-      el.scrollHeight - el.scrollTop - el.clientHeight <= 24;
-  };
-
-  const selectedSummary = useMemo(() => {
-    const set = new Set(selectedSources);
-    let sessions = 0;
-    let bytes = 0;
-    for (const item of discovered) {
-      if (set.has(item.source)) {
-        sessions += item.session_count;
-        bytes += item.total_bytes;
-      }
-    }
-    return { count: selectedSources.length, sessions, bytes };
-  }, [discovered, selectedSources]);
-
-  const toggleSource = (src: string) => {
-    const item = discovered.find((s) => s.source === src);
-    if (!item?.available) return;
-    setSelectedSources((prev) =>
-      prev.includes(src) ? prev.filter((s) => s !== src) : [...prev, src]
-    );
-  };
-
-  const handleStartSync = async () => {
-    if (selectedSources.length === 0 || starting) return;
-    setStarting(true);
-    setStartError(null);
-    try {
-      const res = await api.startSessionGraphSync({
-        sources: selectedSources,
-        force: Boolean(initialSetup?.initialized),
-        save_setup: true,
-      });
-      seenTailRef.current = [];
-      pendingQueueRef.current = [];
-      setFeedEntries([]);
-      lastRunIdRef.current = res.run_id;
-      pinnedToBottomRef.current = true;
-      setStage("syncing");
-      onSyncStarted(res.run_id);
-    } catch (err) {
-      setStartError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setStarting(false);
-    }
-  };
-
-  if (!isOpen) return null;
-
-  const pct = computeProgressPct(progress);
-  const isDone = stage === "done" || progress?.phase === "done";
-  const hasSyncError = progress?.phase === "error" || Boolean(progress?.error);
+  const {
+    stage, status, progress, selectedSources, discovered, setSelectedSources,
+    toggleSource, selectedSummary, starting, canStart, handleStartSync,
+    discoverError, startError, runDiscovery, messages, online,
+  } = useSyncWizard(props);
+  const { body: feedBodyRef, entries: feedEntries, onScroll: handleFeedScroll } =
+    useFeed(stage === "syncing" || stage === "done" ? progress : null);
+  const { value: pct, animate } = status;
+  const { ref: orbitRef, moving } = useOrbitVisibility(animate);
+  const isDone = stage === "done";
+  const hasSyncError = !status.running && !isDone;
+  const pctLabel = pct === null ? "—" : pct + "%";
   const activePerSource: SessionGraphSourceProgress[] =
     progress?.per_source && progress.per_source.length > 0
       ? progress.per_source
@@ -440,12 +143,12 @@ export const SessionGraphWizard: React.FC<SessionGraphWizardProps> = ({
   const doneWorkspaces = report?.workspaces ?? 0;
   const doneElapsed = `${(((report?.elapsedMs ?? progress?.elapsed_ms ?? 0) as number) / 1000).toFixed(1)}s`;
 
-  const phaseKey = progress?.phase ?? "discovering";
+  const phaseKey = status.phase ?? messages.waiting;
   const phaseLabel = t.wizard.phaseLabels[phaseKey] ?? phaseKey;
 
   const ringRadius = 40;
   const ringCircumference = 2 * Math.PI * ringRadius;
-  const ringOffset = ringCircumference * (1 - pct / 100);
+  const ringOffset = ringCircumference * (1 - (pct ?? 0) / 100);
   const orbitCoords = computeOrbitCoords(activePerSource.length);
   const compactOrbit = activePerSource.length > 8;
 
@@ -453,9 +156,10 @@ export const SessionGraphWizard: React.FC<SessionGraphWizardProps> = ({
     <ModalDialog
       open={isOpen}
       onOpenChange={(open) => {
-        if (!open && !syncing) onClose();
+        if (!open && !starting) onClose();
       }}
-      disableClose={syncing}
+      busy={starting}
+      disableClose={status.running}
       ariaLabel={t.wizard.title}
       closeLabel={t.wizard.skipBtn}
       panelClassName="sg-wizard-panel"
@@ -488,13 +192,13 @@ export const SessionGraphWizard: React.FC<SessionGraphWizardProps> = ({
                 })}
               </span>
               <div style={{ display: "flex", gap: 8 }}>
-                <button type="button" className="btn" onClick={onClose}>
+                <button type="button" className="btn" disabled={starting} onClick={onClose}>
                   {t.wizard.skipBtn}
                 </button>
                 <button
                   type="button"
                   className="btn btn-primary sg-glow-btn"
-                  disabled={selectedSources.length === 0 || starting}
+                  disabled={!canStart}
                   onClick={() => void handleStartSync()}
                 >
                   <Play size={13} />
@@ -526,8 +230,8 @@ export const SessionGraphWizard: React.FC<SessionGraphWizardProps> = ({
                     {t.wizard.retrySyncBtn}
                   </button>
                 )}
-                <button type="button" className="btn btn-primary" onClick={onClose}>
-                  {t.wizard.runInBgBtn}
+                <button type="button" className="btn btn-primary" disabled={starting} onClick={onClose}>
+                  {hasSyncError ? t.wizard.enterConsoleBtn : t.wizard.runInBgBtn}
                 </button>
               </div>
             </>
@@ -544,12 +248,13 @@ export const SessionGraphWizard: React.FC<SessionGraphWizardProps> = ({
                 {t.wizard.resyncBtn}
               </button>
               <div style={{ display: "flex", gap: 8 }}>
-                <button type="button" className="btn" onClick={onClose}>
+                <button type="button" className="btn" disabled={starting} onClick={onClose}>
                   {t.wizard.enterConsoleBtn}
                 </button>
                 <button
                   type="button"
                   className="btn btn-primary sg-glow-btn"
+                  disabled={starting}
                   onClick={onOpenSearch}
                 >
                   <Search size={13} />
@@ -601,7 +306,7 @@ export const SessionGraphWizard: React.FC<SessionGraphWizardProps> = ({
                   <button
                     type="button"
                     className="btn btn-sm"
-                    disabled={!discovered.some((s) => s.available)}
+                    disabled={starting || !discovered.some((s) => s.available)}
                     onClick={() =>
                       setSelectedSources(
                         discovered.filter((s) => s.available).map((s) => s.source)
@@ -613,6 +318,7 @@ export const SessionGraphWizard: React.FC<SessionGraphWizardProps> = ({
                   <button
                     type="button"
                     className="btn btn-sm"
+                    disabled={starting}
                     onClick={() => setSelectedSources([])}
                   >
                     {t.wizard.clearAll}
@@ -620,15 +326,18 @@ export const SessionGraphWizard: React.FC<SessionGraphWizardProps> = ({
                 </div>
               </div>
 
-              {(discoverError || startError) && (
+              {(!online || discoverError || startError) && (
                 <div style={{ color: "var(--red)", fontSize: "var(--text-sm)" }}>
-                  {discoverError || startError}
+                  {!online ? messages.offline : discoverError || startError}
+                  {online && discoverError && (
+                    <button type="button" className="btn" onClick={runDiscovery}>{messages.rescan}</button>
+                  )}
                 </div>
               )}
 
               <div className="sg-source-grid">
                 {discovered.map((src) => {
-                  const disabled = !src.available;
+                  const disabled = !src.available || starting;
                   const checked =
                     src.available && selectedSources.includes(src.source);
                   const accentColor = SOURCE_COLOR[src.source] ?? "var(--accent)";
@@ -686,7 +395,7 @@ export const SessionGraphWizard: React.FC<SessionGraphWizardProps> = ({
                         <span className="mono">{formatBytes(src.total_bytes)}</span>
                       </div>
 
-                      {src.workspaces_sample.length > 0 && (
+                      {!!src.workspaces_sample?.length && (
                         <div className="sg-workspace-pills">
                           {src.workspaces_sample.slice(0, 3).map((ws) => {
                             const label = ws.split(/[/\\]/).filter(Boolean).pop() || ws;
@@ -726,11 +435,11 @@ export const SessionGraphWizard: React.FC<SessionGraphWizardProps> = ({
                   {isDone ? (
                     <CheckCircle2 size={18} style={{ color: "var(--green)" }} />
                   ) : (
-                    <RefreshCw size={16} className="spin" style={{ color: "var(--accent)" }} />
+                    <RefreshCw size={16} className={animate ? "spin" : undefined} style={{ color: "var(--accent)" }} />
                   )}
                   <div>
                     <div style={{ fontWeight: 650 }}>
-                      {isDone ? t.wizard.doneTitle : t.wizard.syncingTitle}
+                      {isDone ? t.wizard.doneTitle : hasSyncError ? messages.failed : t.wizard.syncingTitle}
                     </div>
                     <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
                       {fmt(t.wizard.syncingSubtitle, { phase: phaseLabel })}
@@ -739,19 +448,19 @@ export const SessionGraphWizard: React.FC<SessionGraphWizardProps> = ({
                   </div>
                 </div>
                 <span className={`pill ${isDone ? "green" : hasSyncError ? "red" : "accent"}`}>
-                  {pct}%
+                  {pctLabel}
                 </span>
               </div>
 
               {hasSyncError && (
                 <div style={{ color: "var(--red)", fontSize: "var(--text-sm)" }}>
-                  {progress?.error}
+                  {status.error || (status.phase === "error" ? messages.failed : messages.stopped)}
                 </div>
               )}
 
               {/* Animated Orbital Constellation SVG Graph + Ring Particles */}
               <div className="sg-orbit-wrap">
-                <div className="sg-orbit-stage">
+                <div className="sg-orbit-stage" ref={orbitRef}>
                   <svg
                     viewBox="0 0 520 240"
                     className="sg-orbit-svg"
@@ -809,9 +518,9 @@ export const SessionGraphWizard: React.FC<SessionGraphWizardProps> = ({
                             strokeWidth={isSourceActive || isSourceDone ? 2.2 : 1.3}
                             strokeOpacity={isSourceActive || isSourceDone ? 0.85 : 0.45}
                             strokeDasharray={isSourceActive ? "6 6" : isSourceDone ? undefined : "3 5"}
-                            className={isSourceActive ? "sg-conduit-active" : undefined}
+                            className={moving && isSourceActive ? "sg-conduit-active" : undefined}
                           />
-                          {isSourceActive && (
+                          {moving && isSourceActive && (
                             <circle r="3.6" fill={color}>
                               <animateMotion
                                 dur="1.3s"
@@ -833,7 +542,7 @@ export const SessionGraphWizard: React.FC<SessionGraphWizardProps> = ({
                         strokeOpacity="0.28"
                         strokeWidth="1.2"
                         strokeDasharray="3 6"
-                        className="sg-ring-orbit-halo"
+                        className={moving ? "sg-ring-orbit-halo" : undefined}
                       />
                       <circle
                         r={ringRadius}
@@ -861,7 +570,7 @@ export const SessionGraphWizard: React.FC<SessionGraphWizardProps> = ({
                         fontWeight="700"
                         className="mono"
                       >
-                        {pct}%
+                        {pctLabel}
                       </text>
                       <text
                         textAnchor="middle"
@@ -932,10 +641,10 @@ export const SessionGraphWizard: React.FC<SessionGraphWizardProps> = ({
                     })}
                   </svg>
                   <SessionGraphRingParticles
-                    pct={pct}
+                    pct={pct ?? 0}
                     isDone={isDone}
                     isError={hasSyncError}
-                    active={isOpen && (stage === "syncing" || stage === "done")}
+                    active={moving}
                   />
                 </div>
               </div>
@@ -945,7 +654,7 @@ export const SessionGraphWizard: React.FC<SessionGraphWizardProps> = ({
                 <div className="sg-telemetry-card">
                   <span className="sg-telemetry-label">{t.wizard.metricProcessed}</span>
                   <span className="sg-telemetry-val mono">
-                    {progress?.processed_sessions ?? 0} / {progress?.total_sessions ?? 0}
+                    {progress?.processed_sessions ?? "—"} / {progress?.total_sessions || "—"}
                   </span>
                 </div>
                 <div className="sg-telemetry-card">
@@ -1017,9 +726,9 @@ export const SessionGraphWizard: React.FC<SessionGraphWizardProps> = ({
                 <div className="sg-live-feed-head">
                   <Terminal size={12} />
                   <span>{t.wizard.liveFeedTitle}</span>
-                  {!isDone && !hasSyncError && (
+                  {status.running && (
                     <span className="sg-live-pill">
-                      <span className="sg-live-dot" />
+                      {animate && <span className="sg-live-dot" />}
                       {t.wizard.liveFeedLive}
                     </span>
                   )}
@@ -1031,16 +740,6 @@ export const SessionGraphWizard: React.FC<SessionGraphWizardProps> = ({
                   ref={feedBodyRef}
                   className="sg-live-feed-body mono"
                   onScroll={handleFeedScroll}
-                  onWheel={(e) => {
-                    if (e.deltaY < 0) {
-                      pinnedToBottomRef.current = false;
-                      if (scrollRafRef.current) {
-                        window.cancelAnimationFrame(scrollRafRef.current);
-                        scrollRafRef.current = 0;
-                      }
-                      programmaticScrollRef.current = false;
-                    }
-                  }}
                 >
                   {feedEntries.length > 0 ? (
                     feedEntries.map((entry) => {
@@ -1070,7 +769,7 @@ export const SessionGraphWizard: React.FC<SessionGraphWizardProps> = ({
                   )}
                   {!isDone && !hasSyncError && (
                     <div className="sg-feed-active-line">
-                      <span className="sg-feed-cursor" aria-hidden="true" />
+                      {animate && <span className="sg-feed-cursor" aria-hidden="true" />}
                       <span className="sg-feed-text">
                         {phaseKey === "writing" ? t.wizard.liveFeedWritingHint : phaseLabel}
                       </span>
@@ -1096,4 +795,4 @@ export const SessionGraphWizard: React.FC<SessionGraphWizardProps> = ({
           )}
     </ModalDialog>
   );
-};
+}

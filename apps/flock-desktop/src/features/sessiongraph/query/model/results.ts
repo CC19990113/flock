@@ -1,0 +1,173 @@
+import type {
+  SessionGraphHit, SessionGraphQueryRequest, SessionGraphRecallCard,
+  SessionGraphRemoteError, SessionGraphTimelineSession,
+} from "../../../../types";
+
+export interface QuerySnapshot {
+  readonly scopeId: number;
+  readonly mode: "recall" | "search";
+  readonly query: string;
+  readonly node: string;
+  readonly source?: string;
+  readonly workspace?: string;
+}
+
+type TaggedSession = SessionGraphTimelineSession & Pick<SessionGraphHit, "nodeId" | "nodeName" | "peerPrefix">;
+type ResultItem = SessionGraphRecallCard | SessionGraphHit | TaggedSession;
+
+export interface ResultRow {
+  readonly key: string;
+  /** Null means the caller must re-query a single node before opening L3. */
+  readonly node: string | null;
+  readonly item: ResultItem;
+  readonly startSeq: number;
+  readonly endSeq: number;
+}
+
+export interface QueryResults {
+  readonly rows: readonly ResultRow[];
+  readonly total: number | null;
+  readonly truncated: boolean;
+  readonly nextOffset: number | null;
+  readonly pageOffset: number;
+  readonly pageCount: number;
+  readonly degraded: boolean;
+  readonly remoteErrors: readonly SessionGraphRemoteError[];
+  /** Server estimates apply only to this page, including any overlap. */
+  readonly pageBudget: { totalChars: number; estimatedTokens: number } | null;
+}
+
+export function capture(input: QuerySnapshot): QuerySnapshot {
+  return Object.freeze({
+    scopeId: input.scopeId,
+    mode: input.mode,
+    query: input.query.trim(),
+    node: input.node.trim() || "local",
+    source: input.source?.trim() || undefined,
+    workspace: input.workspace?.trim() || undefined,
+  });
+}
+
+export function listRequest(snapshot: QuerySnapshot, offset: number): SessionGraphQueryRequest {
+  const { mode, query, source, node, workspace } = snapshot;
+  const operation = query ? mode : "timeline";
+  return {
+    operation, node, source, workspace, offset, limit: operation === "recall" ? 20 : 40,
+    ...(query && { query }),
+    ...(operation === "search" && { dedupe_by_session: true }),
+  };
+}
+
+export function record(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+export function integer(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value);
+}
+
+function count(value: unknown): value is number {
+  return integer(value) && value >= 0;
+}
+
+function text(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function isRemoteError(value: unknown): value is SessionGraphRemoteError {
+  return record(value) && text(value.hubId) && typeof value.displayName === "string"
+    && typeof value.error === "string";
+}
+
+function isItem(item: unknown, operation: SessionGraphQueryRequest["operation"]): item is ResultItem {
+  if (!record(item) || !text(item.source) || !text(item.sessionId)
+    || typeof item.workspace !== "string" || (item.title != null && typeof item.title !== "string")
+    || (item.nodeName != null && typeof item.nodeName !== "string")
+    || (item.nodeId != null && typeof item.nodeId !== "string")
+    || (item.peerPrefix != null && typeof item.peerPrefix !== "string")) return false;
+
+  switch (operation) {
+    case "recall":
+      return integer(item.startSeq) && integer(item.endSeq) && item.startSeq <= item.endSeq
+        && count(item.chunkIdx) && typeof item.digest === "string" && integer(item.time)
+        && (item.startTurn == null || integer(item.startTurn)) && (item.endTurn == null || integer(item.endTurn))
+        && Number.isFinite(item.score) && Array.isArray(item.files)
+        && item.files.every(file => typeof file === "string")
+        && record(item.matchSignals)
+        && (item.matchSignals.bm25Rank === null || count(item.matchSignals.bm25Rank))
+        && (item.matchSignals.vecScore === null || Number.isFinite(item.matchSignals.vecScore));
+    case "search":
+      return integer(item.seq) && integer(item.time) && text(item.kind)
+        && typeof item.snippet === "string" && count(item.length);
+    case "timeline":
+      return integer(item.lastAt) && integer(item.createdAt) && count(item.entries) && count(item.turns);
+    default:
+      return false;
+  }
+}
+
+function makeRow(item: ResultItem, requestedNode: string): ResultRow | null {
+  // Federation tags timeline rows too. The envelope's nodeId identifies the
+  // responding hub, not the owner of every row in a fan-out response.
+  const fanout = requestedNode.toLowerCase() === "all";
+  const tags = [item.nodeId, item.peerPrefix].map(value => value?.trim())
+    .filter((tag): tag is string => !!tag && tag.toLowerCase() !== "all");
+  if (!fanout && tags.length && !tags.some(tag => tag.toLowerCase() === requestedNode.toLowerCase())) {
+    return null;
+  }
+  const node = tags[0] ?? (fanout ? null : requestedNode);
+  const startSeq = "startSeq" in item ? item.startSeq : "seq" in item ? item.seq : 0;
+  const endSeq = "endSeq" in item ? item.endSeq : startSeq;
+  const identity = "chunkIdx" in item ? ["recall", item.chunkIdx, startSeq, endSeq]
+    : "seq" in item ? ["search", item.seq, item.kind] : ["timeline"];
+  // Single-node pages may mix legacy untagged items with tagged ones.
+  const key = JSON.stringify([fanout ? node : requestedNode, item.source, item.sessionId, ...identity]);
+  return { key, node, item, startSeq, endSeq };
+}
+
+export function readPage(
+  request: Readonly<SessionGraphQueryRequest>, response: unknown, previous: QueryResults | null,
+): QueryResults | null {
+  const { operation, offset = 0, node } = request;
+  if (!node || !record(response) || response.operation !== operation
+    || typeof response.truncated !== "boolean") return null;
+  const items = operation === "recall" ? response.cards
+    : operation === "search" ? response.hits : response.sessions;
+  const total = operation === "timeline" ? null : response.total;
+  const errors = response.remoteErrors === undefined ? [] : response.remoteErrors;
+  if (!Array.isArray(items) || (operation !== "timeline" && !count(total))
+    || !Array.isArray(errors) || !errors.every(isRemoteError)) return null;
+
+  let pageBudget = null;
+  if (operation === "recall") {
+    if (!count(response.totalChars) || !count(response.estimatedTokens)
+      || (response.degraded !== undefined && typeof response.degraded !== "boolean")) return null;
+    pageBudget = { totalChars: response.totalChars, estimatedTokens: response.estimatedTokens };
+  }
+  const prior = offset > 0 ? previous : null;
+  const rows = [...(prior?.rows ?? [])];
+  const seen = new Set(rows.map(row => row.key));
+  for (const item of items) {
+    if (!isItem(item, operation) || (request.source && item.source !== request.source)) return null;
+    const row = makeRow(item, node);
+    if (!row) return null;
+    if (seen.has(row.key)) continue;
+    seen.add(row.key);
+    rows.push(row);
+  }
+  const warnings = new Map((prior?.remoteErrors ?? []).map(error => [error.hubId, error]));
+  for (const error of errors) warnings.set(error.hubId, error);
+
+  // A clipped search snippet also sets truncated. Count wire rows before
+  // de-duplication so a repeated boundary cannot move the offset backwards.
+  const next = offset + items.length;
+  const available = count(total) ? total : null;
+  return {
+    rows, total: available, truncated: response.truncated, pageBudget, pageOffset: offset,
+    pageCount: items.length,
+    nextOffset: response.truncated && items.length > 0 && (available === null || next < available)
+      ? next : null,
+    degraded: Boolean(prior?.degraded || (operation === "recall" && response.degraded)),
+    remoteErrors: [...warnings.values()],
+  };
+}

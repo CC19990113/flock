@@ -1,160 +1,44 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
-import {
-  AlertTriangle,
-  Check,
-  Eye,
-  FileCode2,
-  FolderInput,
-  FolderSearch,
-  Link2,
-  Lock,
-  Plus,
-  RefreshCw,
-  RotateCcw,
-  Search,
-  Sparkles,
-  Trash2,
-} from "lucide-react";
-import { toast } from "sonner";
-import { api, formatDateTime } from "../api";
+import React, { useMemo, useState } from "react";
+import { AlertTriangle, FileCode2, FolderSearch, Link2, Lock, RotateCcw, Search, Sparkles, Trash2 } from "lucide-react";
+import { formatDateTime } from "../api";
 import { getHarnessMeta } from "../harnesses";
 import { fmt } from "../i18n";
 import { usePreferences } from "../PreferencesContext";
+import type { ManagedSkill } from "../types";
 import {
-  ASSET_PEERS,
-  type AssetMutationResult,
-  type DiscoveredSkillGroup,
-  type ManagedSkill,
-} from "../types";
-import {
-  AssetMutationPreviewBody,
-  ExternalSourcesModal,
-  formatSourceHarnessLabel,
-  inferPeersFromHarnesses,
-  isExternalSourceHarness,
-  PeerToggleMatrix,
-  togglePeerInList,
-} from "./AssetMatrixShared";
-import { PeerAvatar } from "./PeerAvatar";
-import { ConfirmDialog } from "./ui/AlertDialog";
-import { ModalDialog } from "./ui/Dialog";
-import { UiTooltip } from "./ui/Tooltip";
+  formatSourceHarnessLabel, isExternalSourceHarness, PeerToggleMatrix, selectAssetRows,
+} from "../features/assets/catalog/view";
+import { SkillsWorkspace, type SkillCatalogProps } from "../features/skills/SkillsWorkspace";
+import { adoptSkill, editSkill, switchPeer } from "../features/skills/model/changes";
+import { PeerAvatar, UiTooltip } from "./ui";
 
 interface SkillsViewProps {
   online: boolean;
   peerAvatars?: Record<string, string>;
 }
 
-const DEFAULT_SKILL_MD = `---
-name: my-skill
-description: Describe when agents should apply this skill
----
-
-# Instructions
-
-- Step 1: ...
-`;
-
 function shortHash(hash: string): string {
   if (!hash) return "—";
   return hash.length > 10 ? hash.slice(0, 10) : hash;
 }
 
-export const SkillsView: React.FC<SkillsViewProps> = ({
-  online,
-  peerAvatars,
-}) => {
+// Keep the original card and ledger renderers available until operations retires.
+// Reads, editor drafts and guarded writes are shared with the new page.
+export const SkillsView: React.FC<SkillsViewProps> = props => (
+  <SkillsWorkspace {...props} className="page-scroll" Catalog={LegacyLibrary} />
+);
+
+function LegacyLibrary({ overview, disabled, open, peerAvatars }: SkillCatalogProps) {
   const { preferences, resolvedLocale: locale, t } = usePreferences();
   const uiStyle = preferences.uiStyle;
-
-  const [managed, setManaged] = useState<ManagedSkill[]>([]);
-  const [discovered, setDiscovered] = useState<DiscoveredSkillGroup[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const { managed, discovered } = overview;
   const [query, setQuery] = useState("");
   const [filterMode, setFilterMode] = useState<"all" | "managed" | "unmanaged">("all");
-
-  // New / Edit SKILL.md Modal
-  const [editorOpen, setEditorOpen] = useState(false);
-  const [editorIsEdit, setEditorIsEdit] = useState(false);
-  const [editorId, setEditorId] = useState("");
-  const [editorContent, setEditorContent] = useState(DEFAULT_SKILL_MD);
-  const [editorPeers, setEditorPeers] = useState<string[]>([...ASSET_PEERS]);
-  const [editorLoading, setEditorLoading] = useState(false);
-  const [editorError, setEditorError] = useState<string | null>(null);
-
-  // Import Folder / .zip Modal
-  const [importOpen, setImportOpen] = useState(false);
-  const [importPath, setImportPath] = useState("");
-  const [importId, setImportId] = useState("");
-  const [importPeers, setImportPeers] = useState<string[]>([...ASSET_PEERS]);
-  const [importError, setImportError] = useState<string | null>(null);
-
-  // Adopt & Take Over Modal
-  const [adoptGroup, setAdoptGroup] = useState<DiscoveredSkillGroup | null>(null);
-  const [adoptSourceHarness, setAdoptSourceHarness] = useState("");
-  const [adoptPeers, setAdoptPeers] = useState<string[]>([]);
-  const [adoptTakeOverHarnesses, setAdoptTakeOverHarnesses] = useState<string[]>([]);
-  const [adoptPreview, setAdoptPreview] = useState<AssetMutationResult | null>(null);
-
-  // Rollback Dry-Run Modal
-  const [rollbackTarget, setRollbackTarget] = useState<{
-    skillId: string | null;
-    result: AssetMutationResult;
-  } | null>(null);
-
-  // Delete Confirm Modal
-  const [deleteTargetId, setDeleteTargetId] = useState<string | null>(null);
-  const [sourcesOpen, setSourcesOpen] = useState(false);
-
-  const loadOverview = useCallback(async () => {
-    setLoading(true);
-    try {
-      const ov = await api.getSkillsOverview();
-      setManaged(ov.managed);
-      setDiscovered(ov.discovered);
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    if (online) {
-      void loadOverview();
-    }
-  }, [online, loadOverview]);
-
-  const queryNorm = query.trim().toLowerCase();
-
-  const filteredManaged = useMemo(() => {
-    if (!queryNorm) return managed;
-    return managed.filter((sk) => {
-      const hay = [sk.id, sk.name, sk.description, sk.source_origin ?? ""]
-        .join(" ")
-        .toLowerCase();
-      return hay.includes(queryNorm);
-    });
-  }, [managed, queryNorm]);
-
-  const filteredDiscovered = useMemo(() => {
-    if (!queryNorm) return discovered;
-    return discovered.filter((g) => {
-      const hay = [
-        g.id,
-        ...g.instances.map((i) => `${i.harness} ${i.description} ${i.path}`),
-      ]
-        .join(" ")
-        .toLowerCase();
-      return hay.includes(queryNorm);
-    });
-  }, [discovered, queryNorm]);
-
-  const showManagedSection =
-    uiStyle !== "graphite" || filterMode === "all" || filterMode === "managed";
-  const showDiscoveredSection =
-    uiStyle !== "graphite" || filterMode === "all" || filterMode === "unmanaged";
+  const rows = selectAssetRows({ kind: "skill", overview }, { query, status: filterMode });
+  const filteredManaged = rows.flatMap(row => row.kind === "skill" && row.managed ? [row.data] : []);
+  const filteredDiscovered = rows.flatMap(row => row.kind === "skill" && !row.managed ? [row.data] : []);
+  const showManagedSection = filterMode !== "unmanaged";
+  const showDiscoveredSection = filterMode !== "managed";
 
   const totalDistributedLinks = useMemo(
     () => managed.reduce((sum, sk) => sum + sk.enabled_peers.length, 0),
@@ -165,230 +49,6 @@ export const SkillsView: React.FC<SkillsViewProps> = ({
     () => discovered.filter((g) => g.has_conflict).length,
     [discovered]
   );
-
-  const hasAnyStashed = useMemo(
-    () => managed.some((sk) => sk.stashed_harnesses.length > 0),
-    [managed]
-  );
-
-  // New / Edit SKILL.md
-  const openNewSkillModal = () => {
-    setEditorIsEdit(false);
-    setEditorId("");
-    setEditorContent(DEFAULT_SKILL_MD);
-    setEditorPeers([...ASSET_PEERS]);
-    setEditorError(null);
-    setEditorLoading(false);
-    setEditorOpen(true);
-  };
-
-  const openEditSkillModal = async (skill: ManagedSkill) => {
-    setEditorIsEdit(true);
-    setEditorId(skill.id);
-    setEditorContent("");
-    setEditorPeers([...skill.enabled_peers]);
-    setEditorError(null);
-    setEditorLoading(true);
-    setEditorOpen(true);
-    try {
-      const res = await api.getSkillContent(skill.id);
-      setEditorContent(res.content);
-    } catch (err) {
-      setEditorError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setEditorLoading(false);
-    }
-  };
-
-  const handleSaveSkill = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setEditorError(null);
-    if (!editorId.trim()) {
-      setEditorError(t.skills.validationIdRequired);
-      return;
-    }
-    if (!editorContent.trim()) {
-      setEditorError(t.skills.validationContentRequired);
-      return;
-    }
-    setBusyKey("save-skill");
-    try {
-      const saved = await api.upsertSkill({
-        id: editorId.trim(),
-        content: editorContent,
-        enabled_peers: editorPeers,
-      });
-      toast.success(fmt(t.skills.savedToast, { id: saved.id }));
-      setEditorOpen(false);
-      await loadOverview();
-    } catch (err) {
-      setEditorError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyKey(null);
-    }
-  };
-
-  // Import Folder / .zip
-  const openImportModal = () => {
-    setImportPath("");
-    setImportId("");
-    setImportPeers([...ASSET_PEERS]);
-    setImportError(null);
-    setImportOpen(true);
-  };
-
-  const handleImportSkill = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setImportError(null);
-    if (!importPath.trim()) {
-      setImportError(t.skills.validationPathRequired);
-      return;
-    }
-    setBusyKey("import-skill");
-    try {
-      const saved = await api.importSkill({
-        source_path: importPath.trim(),
-        id: importId.trim() ? importId.trim() : null,
-        enabled_peers: importPeers,
-      });
-      toast.success(fmt(t.skills.importedToast, { id: saved.id }));
-      setImportOpen(false);
-      await loadOverview();
-    } catch (err) {
-      setImportError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyKey(null);
-    }
-  };
-
-  const handleTogglePeer = async (
-    skillId: string,
-    currentPeers: string[],
-    peerId: string
-  ) => {
-    const nextPeers = togglePeerInList(currentPeers, peerId);
-    setBusyKey(`peer:${skillId}`);
-    try {
-      const saved = await api.setSkillPeers(skillId, nextPeers);
-      setManaged((prev) =>
-        prev.map((sk) => (sk.id === skillId ? saved : sk))
-      );
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyKey(null);
-    }
-  };
-
-  const handleDeleteSkill = async () => {
-    if (!deleteTargetId) return;
-    const id = deleteTargetId;
-    setBusyKey(`delete:${id}`);
-    try {
-      await api.deleteSkill(id);
-      toast.success(fmt(t.skills.deletedToast, { id }));
-      setDeleteTargetId(null);
-      await loadOverview();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyKey(null);
-    }
-  };
-
-  // Adopt & Take Over
-  const openAdoptModal = (group: DiscoveredSkillGroup) => {
-    const preferredSource =
-      group.instances.find((i) => i.takeover_supported && !i.locked)?.harness ??
-      group.instances[0]?.harness ??
-      "";
-    const takeOverDefaults = group.instances
-      .filter((i) => i.takeover_supported && !i.locked)
-      .map((i) => i.harness);
-    const inferredPeers = inferPeersFromHarnesses(
-      group.instances.map((i) => i.harness)
-    );
-    setAdoptGroup(group);
-    setAdoptSourceHarness(preferredSource);
-    setAdoptPeers(inferredPeers.length > 0 ? inferredPeers : [...ASSET_PEERS]);
-    setAdoptTakeOverHarnesses(takeOverDefaults);
-    setAdoptPreview(null);
-  };
-
-  const handleAdoptDryRun = async () => {
-    if (!adoptGroup || !adoptSourceHarness) return;
-    setBusyKey(`adopt:dry:${adoptGroup.id}`);
-    try {
-      const res = await api.adoptSkill({
-        skill_id: adoptGroup.id,
-        source_harness: adoptSourceHarness,
-        enabled_peers: adoptPeers,
-        take_over_harnesses: adoptTakeOverHarnesses,
-        dry_run: true,
-      });
-      setAdoptPreview(res);
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyKey(null);
-    }
-  };
-
-  const handleAdoptConfirm = async () => {
-    if (!adoptGroup || !adoptSourceHarness) return;
-    setBusyKey(`adopt:exec:${adoptGroup.id}`);
-    try {
-      const res = await api.adoptSkill({
-        skill_id: adoptGroup.id,
-        source_harness: adoptSourceHarness,
-        enabled_peers: adoptPeers,
-        take_over_harnesses: adoptTakeOverHarnesses,
-        dry_run: false,
-      });
-      toast.success(res.message);
-      setAdoptGroup(null);
-      setAdoptPreview(null);
-      await loadOverview();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyKey(null);
-    }
-  };
-
-  // Rollback (Dry-Run -> Confirm)
-  const handleRollbackDryRun = async (skillId: string | null) => {
-    setBusyKey(`rollback:dry:${skillId ?? "all"}`);
-    try {
-      const result = await api.rollbackSkill({
-        skill_id: skillId,
-        dry_run: true,
-      });
-      setRollbackTarget({ skillId, result });
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyKey(null);
-    }
-  };
-
-  const handleRollbackConfirm = async () => {
-    if (!rollbackTarget) return;
-    setBusyKey(`rollback:exec:${rollbackTarget.skillId ?? "all"}`);
-    try {
-      const result = await api.rollbackSkill({
-        skill_id: rollbackTarget.skillId,
-        dry_run: false,
-      });
-      toast.success(result.message);
-      setRollbackTarget(null);
-      await loadOverview();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyKey(null);
-    }
-  };
 
   const renderManagedBadges = (sk: ManagedSkill) => {
     const fileLabel =
@@ -412,8 +72,8 @@ export const SkillsView: React.FC<SkillsViewProps> = ({
       <button
         type="button"
         className="btn btn-sm"
-        disabled={!online || busyKey !== null}
-        onClick={() => void openEditSkillModal(sk)}
+        disabled={disabled}
+        onClick={() => open(editSkill(sk))}
       >
         <FileCode2 size={12} />
         {t.skills.editSkillMd}
@@ -422,8 +82,8 @@ export const SkillsView: React.FC<SkillsViewProps> = ({
         <button
           type="button"
           className="btn btn-sm"
-          disabled={!online || busyKey !== null}
-          onClick={() => void handleRollbackDryRun(sk.id)}
+          disabled={disabled}
+          onClick={() => open({ kind: "rollback", id: sk.id })}
         >
           <RotateCcw size={12} />
           {t.skills.rollback}
@@ -432,8 +92,8 @@ export const SkillsView: React.FC<SkillsViewProps> = ({
       <button
         type="button"
         className="btn btn-danger btn-sm"
-        disabled={!online || busyKey !== null}
-        onClick={() => setDeleteTargetId(sk.id)}
+        disabled={disabled}
+        onClick={() => open({ kind: "delete", id: sk.id })}
       >
         <Trash2 size={12} />
         {t.skills.deleteBtn}
@@ -442,7 +102,7 @@ export const SkillsView: React.FC<SkillsViewProps> = ({
   );
 
   return (
-    <div className="page-scroll">
+    <>
       {/* Ledger KPI Strip */}
       {uiStyle === "ledger" && (
         <div className="ledger-kpi-strip">
@@ -467,104 +127,21 @@ export const SkillsView: React.FC<SkillsViewProps> = ({
         </div>
       )}
 
-      {/* Header Toolbar */}
-      <div className="card asset-header-bar">
-        <div style={{ minWidth: 0 }}>
-          <div style={{ fontSize: "var(--text-lg)", fontWeight: 650 }}>
-            {t.skills.headerTitle}
-          </div>
-          <div style={{ color: "var(--text-muted)", fontSize: "var(--text-sm)" }}>
-            {t.skills.headerDesc}
-          </div>
+      <div className="harness-toolbar-actions">
+        <div className="harness-segmented" role="group" aria-label={t.skills.headerTitle}>
+          {(["all", "managed", "unmanaged"] as const).map(status => (
+            <button key={status} type="button" className={`harness-seg-btn ${filterMode === status ? "active" : ""}`}
+              aria-pressed={filterMode === status} onClick={() => setFilterMode(status)}>
+              {status === "all" ? fmt(t.skills.filterAll, { count: managed.length + discovered.length })
+                : status === "managed" ? fmt(t.skills.filterManaged, { count: managed.length })
+                : fmt(t.skills.filterUnmanaged, { count: discovered.length })}
+            </button>
+          ))}
         </div>
-
-        <div className="harness-toolbar-actions">
-          {uiStyle === "graphite" && (
-            <div className="harness-segmented" role="group">
-              <button
-                type="button"
-                className={`harness-seg-btn ${filterMode === "all" ? "active" : ""}`}
-                onClick={() => setFilterMode("all")}
-              >
-                {fmt(t.skills.filterAll, { count: managed.length + discovered.length })}
-              </button>
-              <button
-                type="button"
-                className={`harness-seg-btn ${filterMode === "managed" ? "active" : ""}`}
-                onClick={() => setFilterMode("managed")}
-              >
-                {fmt(t.skills.filterManaged, { count: managed.length })}
-              </button>
-              <button
-                type="button"
-                className={`harness-seg-btn ${filterMode === "unmanaged" ? "active" : ""}`}
-                onClick={() => setFilterMode("unmanaged")}
-              >
-                {fmt(t.skills.filterUnmanaged, { count: discovered.length })}
-              </button>
-            </div>
-          )}
-
-          <div className="asset-search-wrap">
-            <Search size={13} className="asset-search-icon" />
-            <input
-              type="text"
-              className="input asset-search-input"
-              placeholder={t.skills.searchPlaceholder}
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-            />
-          </div>
-
-          <button
-            type="button"
-            className="btn btn-sm"
-            disabled={!online || loading}
-            onClick={() => void loadOverview()}
-          >
-            <RefreshCw size={13} className={loading ? "spin" : ""} />
-            {t.skills.refreshScan}
-          </button>
-
-          <button
-            type="button"
-            className="btn btn-sm"
-            disabled={!online}
-            onClick={() => setSourcesOpen(true)}
-          >
-            <FolderSearch size={13} />
-            {t.skills.externalSourcesBtn}
-          </button>
-
-          <button
-            type="button"
-            className="btn btn-primary btn-sm"
-            disabled={!online || busyKey !== null}
-            onClick={openNewSkillModal}
-          >
-            <Plus size={13} />
-            {t.skills.newSkill}
-          </button>
-
-          <button
-            type="button"
-            className="btn btn-sm"
-            disabled={!online || busyKey !== null}
-            onClick={openImportModal}
-          >
-            <FolderInput size={13} />
-            {t.skills.importSkill}
-          </button>
-
-          <button
-            type="button"
-            className="btn btn-danger btn-sm"
-            disabled={!online || busyKey !== null || !hasAnyStashed}
-            onClick={() => void handleRollbackDryRun(null)}
-          >
-            <RotateCcw size={13} />
-            {t.skills.globalRollback}
-          </button>
+        <div className="asset-search-wrap">
+          <Search size={13} className="asset-search-icon" aria-hidden />
+          <input type="search" className="input asset-search-input" aria-label={t.skills.searchPlaceholder}
+            placeholder={t.skills.searchPlaceholder} value={query} onChange={event => setQuery(event.target.value)} />
         </div>
       </div>
 
@@ -576,7 +153,7 @@ export const SkillsView: React.FC<SkillsViewProps> = ({
             <span>{fmt(t.skills.managedHeading, { count: filteredManaged.length })}</span>
           </div>
 
-          {!loading && filteredManaged.length === 0 ? (
+          {filteredManaged.length === 0 ? (
             <div className="card empty-state" style={{ padding: "28px 20px" }}>
               <div style={{ fontWeight: 650, fontSize: "var(--text-md)", color: "var(--text-primary)" }}>
                 {t.skills.managedEmptyTitle}
@@ -624,9 +201,9 @@ export const SkillsView: React.FC<SkillsViewProps> = ({
                       compact
                       enabledPeers={sk.enabled_peers}
                       peerAvatars={peerAvatars}
-                      disabled={!online || busyKey !== null}
+                      disabled={disabled}
                       onToggle={(peerId) =>
-                        void handleTogglePeer(sk.id, sk.enabled_peers, peerId)
+                        open(switchPeer(sk, peerId))
                       }
                     />
                   </div>
@@ -666,9 +243,9 @@ export const SkillsView: React.FC<SkillsViewProps> = ({
                         compact
                         enabledPeers={sk.enabled_peers}
                         peerAvatars={peerAvatars}
-                        disabled={!online || busyKey !== null}
+                        disabled={disabled}
                         onToggle={(peerId) =>
-                          void handleTogglePeer(sk.id, sk.enabled_peers, peerId)
+                          open(switchPeer(sk, peerId))
                         }
                       />
                     </div>
@@ -716,9 +293,9 @@ export const SkillsView: React.FC<SkillsViewProps> = ({
                       t={t}
                       enabledPeers={sk.enabled_peers}
                       peerAvatars={peerAvatars}
-                      disabled={!online || busyKey !== null}
+                      disabled={disabled}
                       onToggle={(peerId) =>
-                        void handleTogglePeer(sk.id, sk.enabled_peers, peerId)
+                        open(switchPeer(sk, peerId))
                       }
                     />
                   </div>
@@ -741,7 +318,7 @@ export const SkillsView: React.FC<SkillsViewProps> = ({
             </span>
           </div>
 
-          {!loading && filteredDiscovered.length === 0 ? (
+          {filteredDiscovered.length === 0 ? (
             <div className="card empty-state" style={{ padding: "24px 20px" }}>
               <div style={{ fontWeight: 650, fontSize: "var(--text-md)", color: "var(--text-primary)" }}>
                 {t.skills.discoveredEmptyTitle}
@@ -900,8 +477,8 @@ export const SkillsView: React.FC<SkillsViewProps> = ({
                     <button
                       type="button"
                       className="btn btn-primary btn-sm"
-                      disabled={!online || busyKey !== null || group.locked}
-                      onClick={() => openAdoptModal(group)}
+                      disabled={disabled || group.locked || !group.instances.length}
+                      onClick={() => open(adoptSkill(group))}
                     >
                       <Sparkles size={12} />
                       {t.skills.adoptBtn}
@@ -913,462 +490,6 @@ export const SkillsView: React.FC<SkillsViewProps> = ({
           )}
         </section>
       )}
-
-      {/* New / Edit SKILL.md Modal */}
-      <ModalDialog
-        open={editorOpen}
-        onOpenChange={(open) => {
-          if (!open && busyKey !== "save-skill") setEditorOpen(false);
-        }}
-        closeLabel={t.skills.close}
-        title={
-          editorIsEdit
-            ? fmt(t.skills.editorEditTitle, { id: editorId })
-            : t.skills.editorNewTitle
-        }
-        footer={
-          <>
-            <button
-              type="button"
-              className="btn"
-              disabled={busyKey === "save-skill"}
-              onClick={() => setEditorOpen(false)}
-            >
-              {t.skills.cancel}
-            </button>
-            <button
-              type="submit"
-              form="skill-editor-form"
-              className="btn btn-primary"
-              disabled={busyKey === "save-skill" || editorLoading}
-            >
-              {busyKey === "save-skill" ? t.skills.savingBtn : t.skills.saveSkillBtn}
-            </button>
-          </>
-        }
-      >
-        {editorError && <div className="asset-form-error">{editorError}</div>}
-        <form
-          id="skill-editor-form"
-          onSubmit={(e) => void handleSaveSkill(e)}
-          style={{ display: "flex", flexDirection: "column", gap: 12 }}
-        >
-          <div className="field">
-            <label className="field-label" htmlFor="skill-id-input">
-              {t.skills.skillIdLabel}
-            </label>
-            <input
-              id="skill-id-input"
-              type="text"
-              className="input mono"
-              disabled={editorIsEdit}
-              placeholder={t.skills.skillIdPlaceholder}
-              value={editorId}
-              onChange={(e) => setEditorId(e.target.value)}
-            />
-          </div>
-
-          <div className="field">
-            <label className="field-label" htmlFor="skill-md-input">
-              {t.skills.skillMdLabel}
-            </label>
-            {editorLoading ? (
-              <div className="empty-state" style={{ padding: 20 }}>
-                {t.skills.loadingContent}
-              </div>
-            ) : (
-              <textarea
-                id="skill-md-input"
-                className="input mono asset-textarea"
-                rows={13}
-                placeholder={t.skills.skillMdPlaceholder}
-                value={editorContent}
-                onChange={(e) => setEditorContent(e.target.value)}
-              />
-            )}
-          </div>
-
-          <div className="field">
-            <span className="field-label">{t.skills.peerAccessLabel}</span>
-            <PeerToggleMatrix
-              t={t}
-              enabledPeers={editorPeers}
-              peerAvatars={peerAvatars}
-              onToggle={(peerId) =>
-                setEditorPeers((prev) => togglePeerInList(prev, peerId))
-              }
-            />
-          </div>
-        </form>
-      </ModalDialog>
-
-      {/* Import Local Folder / .zip Modal */}
-      <ModalDialog
-        open={importOpen}
-        onOpenChange={(open) => {
-          if (!open && busyKey !== "import-skill") setImportOpen(false);
-        }}
-        closeLabel={t.skills.close}
-        title={t.skills.importModalTitle}
-        footer={
-          <>
-            <button
-              type="button"
-              className="btn"
-              disabled={busyKey === "import-skill"}
-              onClick={() => setImportOpen(false)}
-            >
-              {t.skills.cancel}
-            </button>
-            <button
-              type="submit"
-              form="skill-import-form"
-              className="btn btn-primary"
-              disabled={busyKey === "import-skill"}
-            >
-              <FolderInput size={13} />
-              {t.skills.importConfirmBtn}
-            </button>
-          </>
-        }
-      >
-        {importError && <div className="asset-form-error">{importError}</div>}
-        <form
-          id="skill-import-form"
-          onSubmit={(e) => void handleImportSkill(e)}
-          style={{ display: "flex", flexDirection: "column", gap: 12 }}
-        >
-          <div className="field">
-            <label className="field-label" htmlFor="skill-import-path">
-              {t.skills.importPathLabel}
-            </label>
-            <input
-              id="skill-import-path"
-              type="text"
-              className="input mono"
-              placeholder={t.skills.importPathPlaceholder}
-              value={importPath}
-              onChange={(e) => setImportPath(e.target.value)}
-            />
-            <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-              {t.skills.importPathHint}
-            </div>
-          </div>
-
-          <div className="field">
-            <label className="field-label" htmlFor="skill-import-id">
-              {t.skills.importOverrideIdLabel}
-            </label>
-            <input
-              id="skill-import-id"
-              type="text"
-              className="input mono"
-              placeholder={t.skills.importOverrideIdPlaceholder}
-              value={importId}
-              onChange={(e) => setImportId(e.target.value)}
-            />
-          </div>
-
-          <div className="field">
-            <span className="field-label">{t.skills.peerAccessLabel}</span>
-            <PeerToggleMatrix
-              t={t}
-              enabledPeers={importPeers}
-              peerAvatars={peerAvatars}
-              onToggle={(peerId) =>
-                setImportPeers((prev) => togglePeerInList(prev, peerId))
-              }
-            />
-          </div>
-        </form>
-      </ModalDialog>
-
-      {/* Adopt & Take Over Skill Modal */}
-      <ModalDialog
-        open={adoptGroup !== null}
-        onOpenChange={(open) => {
-          if (!open) {
-            setAdoptGroup(null);
-            setAdoptPreview(null);
-          }
-        }}
-        closeLabel={t.skills.close}
-        title={adoptGroup ? fmt(t.skills.adoptTitle, { id: adoptGroup.id }) : ""}
-        footer={
-          adoptGroup ? (
-            adoptPreview ? (
-              <>
-                <button
-                  type="button"
-                  className="btn"
-                  disabled={busyKey !== null}
-                  onClick={() => setAdoptPreview(null)}
-                >
-                  {t.skills.back}
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  disabled={busyKey !== null}
-                  onClick={() => void handleAdoptConfirm()}
-                >
-                  <Check size={13} />
-                  {t.skills.adoptConfirmBtn}
-                </button>
-              </>
-            ) : (
-              <>
-                <button
-                  type="button"
-                  className="btn"
-                  disabled={busyKey !== null}
-                  onClick={() => setAdoptGroup(null)}
-                >
-                  {t.skills.cancel}
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  disabled={busyKey !== null || !adoptSourceHarness}
-                  onClick={() => void handleAdoptDryRun()}
-                >
-                  <Eye size={13} />
-                  {t.skills.adoptPreviewBtn}
-                </button>
-              </>
-            )
-          ) : null
-        }
-      >
-        {adoptGroup &&
-          (adoptPreview ? (
-            <AssetMutationPreviewBody
-              result={adoptPreview}
-              actionsHeading={fmt(t.skills.mutationPreviewActions, {
-                count: adoptPreview.actions.length,
-              })}
-              emptyMessage={t.skills.discoveredEmptyDesc}
-              t={t}
-            />
-          ) : (
-            <>
-              {(adoptGroup.has_conflict || adoptGroup.diff_summary.length > 0) && (
-                <div className="asset-diff-callout conflict">
-                  <div style={{ fontWeight: 650, display: "flex", alignItems: "center", gap: 6, marginBottom: 4 }}>
-                    <AlertTriangle size={13} />
-                    {t.skills.adoptConflictTitle}
-                  </div>
-                  {adoptGroup.diff_summary.map((line, i) => (
-                    <div key={i} className="mono">
-                      {line}
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              <div className="field">
-                <span className="field-label">{t.skills.adoptSourceLabel}</span>
-                <div className="asset-radio-list">
-                  {adoptGroup.instances.map((inst) => {
-                    const selected = adoptSourceHarness === inst.harness;
-                    const meta = getHarnessMeta(inst.harness);
-                    const fileLabel =
-                      inst.file_count === 1
-                        ? fmt(t.skills.fileCountSingular, { count: inst.file_count })
-                        : fmt(t.skills.fileCount, { count: inst.file_count });
-                    return (
-                      <label
-                        key={`${inst.harness}-${inst.path}`}
-                        className={`asset-radio-card ${selected ? "selected" : ""}`}
-                      >
-                        <input
-                          type="radio"
-                          name="skill-adopt-source"
-                          checked={selected}
-                          onChange={() => setAdoptSourceHarness(inst.harness)}
-                        />
-                        <div style={{ flex: 1, minWidth: 0 }}>
-                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                            {isExternalSourceHarness(inst.harness) ? (
-                              <FolderSearch size={15} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
-                            ) : (
-                              <PeerAvatar
-                                peerId={inst.harness}
-                                harnessKind={meta.kind}
-                                avatarUrl={peerAvatars?.[meta.defaultPeerId]}
-                                size={16}
-                              />
-                            )}
-                            <span style={{ fontWeight: 600 }}>
-                              {formatSourceHarnessLabel(t, inst.harness)}
-                            </span>
-                            <span className="pill blue">{fileLabel}</span>
-                            <span className="pill slate mono">
-                              {fmt(t.skills.hashLabel, {
-                                hash: shortHash(inst.content_hash),
-                              })}
-                            </span>
-                            {inst.is_symlink && inst.symlink_target && (
-                              <span className="pill teal mono asset-symlink-pill">
-                                <Link2 size={10} />
-                                <span className="asset-symlink-text">
-                                  {fmt(t.skills.symlinkBadge, {
-                                    target: inst.symlink_target,
-                                  })}
-                                </span>
-                              </span>
-                            )}
-                            {!inst.takeover_supported && (
-                              <span className="pill slate">{t.skills.readOnlyBadge}</span>
-                            )}
-                          </div>
-                          <div className="mono" style={{ color: "var(--text-muted)", marginTop: 2, overflowWrap: "anywhere" }}>
-                            {inst.path}
-                          </div>
-                        </div>
-                      </label>
-                    );
-                  })}
-                </div>
-              </div>
-
-              <div className="field">
-                <span className="field-label">{t.skills.adoptPeersLabel}</span>
-                <PeerToggleMatrix
-                  t={t}
-                  enabledPeers={adoptPeers}
-                  peerAvatars={peerAvatars}
-                  onToggle={(peerId) =>
-                    setAdoptPeers((prev) => togglePeerInList(prev, peerId))
-                  }
-                />
-              </div>
-
-              <div className="field">
-                <span className="field-label">{t.skills.adoptTakeOverLabel}</span>
-                <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                  {t.skills.adoptTakeOverHint}
-                </div>
-                <div className="asset-checkbox-grid">
-                  {adoptGroup.instances.map((inst) => {
-                    const supported = inst.takeover_supported && !inst.locked;
-                    const checked = adoptTakeOverHarnesses.includes(inst.harness);
-                    return (
-                      <label
-                        key={`takeover-${inst.harness}-${inst.path}`}
-                        className="toggle-row"
-                        style={{ opacity: supported ? 1 : 0.6 }}
-                      >
-                        <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-                          <input
-                            type="checkbox"
-                            disabled={!supported}
-                            checked={checked}
-                            onChange={(e) => {
-                              const on = e.target.checked;
-                              setAdoptTakeOverHarnesses((prev) =>
-                                on
-                                  ? Array.from(new Set([...prev, inst.harness]))
-                                  : prev.filter((h) => h !== inst.harness)
-                              );
-                            }}
-                          />
-                          <span style={{ fontWeight: 600 }}>
-                            {formatSourceHarnessLabel(t, inst.harness)}
-                          </span>
-                        </div>
-                        {!inst.takeover_supported && (
-                          <span className="pill slate">{t.skills.readOnlyBadge}</span>
-                        )}
-                      </label>
-                    );
-                  })}
-                </div>
-              </div>
-            </>
-          ))}
-      </ModalDialog>
-
-      {/* Rollback Dry-Run Preview Modal */}
-      <ModalDialog
-        open={rollbackTarget !== null}
-        onOpenChange={(open) => {
-          if (!open && busyKey === null) setRollbackTarget(null);
-        }}
-        closeLabel={t.skills.close}
-        title={
-          rollbackTarget
-            ? rollbackTarget.skillId
-              ? fmt(t.skills.rollbackSingleTitle, { id: rollbackTarget.skillId })
-              : t.skills.rollbackGlobalTitle
-            : t.skills.rollbackGlobalTitle
-        }
-        footer={
-          rollbackTarget ? (
-            <>
-              <button
-                type="button"
-                className="btn"
-                disabled={busyKey !== null}
-                onClick={() => setRollbackTarget(null)}
-              >
-                {rollbackTarget.result.actions.length > 0
-                  ? t.skills.cancel
-                  : t.skills.close}
-              </button>
-              {rollbackTarget.result.actions.length > 0 && (
-                <button
-                  type="button"
-                  className="btn btn-danger"
-                  disabled={busyKey !== null}
-                  onClick={() => void handleRollbackConfirm()}
-                >
-                  <RotateCcw size={13} />
-                  {t.skills.rollbackConfirmBtn}
-                </button>
-              )}
-            </>
-          ) : null
-        }
-      >
-        {rollbackTarget && (
-          <AssetMutationPreviewBody
-            result={rollbackTarget.result}
-            actionsHeading={fmt(t.skills.mutationPreviewActions, {
-              count: rollbackTarget.result.actions.length,
-            })}
-            emptyMessage={t.skills.rollbackNoActions}
-            t={t}
-          />
-        )}
-      </ModalDialog>
-
-      {/* Delete Confirmation */}
-      <ConfirmDialog
-        open={deleteTargetId !== null}
-        onOpenChange={(open) => {
-          if (!open) setDeleteTargetId(null);
-        }}
-        title={t.skills.deleteTitle}
-        description={
-          deleteTargetId
-            ? fmt(t.skills.deleteConfirm, { id: deleteTargetId })
-            : ""
-        }
-        confirmLabel={t.skills.deleteBtn}
-        cancelLabel={t.skills.cancel}
-        destructive
-        busy={deleteTargetId !== null && busyKey === `delete:${deleteTargetId}`}
-        onConfirm={handleDeleteSkill}
-      />
-
-      <ExternalSourcesModal
-        open={sourcesOpen}
-        onOpenChange={setSourcesOpen}
-        kind="skill"
-        t={t}
-        onChanged={loadOverview}
-      />
-    </div>
+    </>
   );
-};
+}

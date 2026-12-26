@@ -1,0 +1,167 @@
+.page {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  color: var(--text-primary);
+  background: var(--bg-canvas);
+}
+
+.panes {
+  display: grid;
+  flex: 1;
+  min-height: 0;
+  grid-template-rows: minmax(0, 1fr);
+  grid-template-columns: clamp(254px, 28%, 318px) minmax(0, 1fr);
+}
+
+.panes[data-inline="true"] {
+  grid-template-columns: clamp(254px, 22%, 300px) minmax(0, 1fr) minmax(360px, 37%);
+}
+
+.panes[data-layout="single"] {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.controls, .results, .detail {
+  padding: var(--space-16);
+  min-width: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scroll-padding: var(--space-16);
+}
+
+.controls, .detail {
+  background: var(--bg-surface);
+}
+
+.controls {
+  border-inline-end: 1px solid var(--border-subtle);
+}
+
+.controls > section {
+  border-block-start: 1px solid var(--border-subtle);
+  margin-top: var(--space-16);
+  padding-top: var(--space-16);
+}
+
+.results > .controls {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-card);
+  margin-bottom: var(--space-16);
+  padding: var(--space-8) var(--space-12);
+  overflow: visible;
+}
+
+.results .filters {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(154px, 100%), 1fr));
+}
+
+.detail {
+  border-inline-start: 1px solid var(--border-subtle);
+}
+
+.stack, .inspector, .filters, .rows, .result, .entry, .empty {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12);
+  min-width: 0;
+  overflow-wrap: anywhere;
+  line-height: var(--line-height-base);
+}
+
+.stack, .inspector {
+  color: var(--text-primary);
+  flex: none;
+}
+
+.line, .between, .toggle {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-8);
+  min-width: 0;
+}
+
+.between { justify-content: space-between; }
+.line > *, .between > *, .stack > *, .inspector > * { min-width: 0; }
+.stack > .line:first-child > div:first-child { flex: 1; }
+.controls form > .line:first-child { align-items: end; flex-wrap: nowrap; }
+.controls input { width: 100%; min-width: 0; }
+.controls form > button { width: 100%; }
+.toggle { min-height: var(--control-min-height); cursor: pointer; }
+.toggle input { accent-color: var(--accent); }
+
+.stack :is(h2, h3, p), .inspector :is(h2, h3, p) { margin: 0; }
+.stack h2, .inspector h2 { font-size: var(--text-lg); line-height: var(--line-height-lg); }
+.stack h3 { font-size: var(--text-md); line-height: var(--line-height-md); }
+.result p, .entry p { white-space: pre-wrap; line-height: 1.6; }
+.result mark {
+  color: var(--status-warning-fg);
+  background: var(--status-warning-bg);
+  font-weight: 650;
+}
+
+.meta, .mono {
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+  line-height: var(--line-height-sm);
+}
+
+.mono { font-family: var(--font-mono); overflow-wrap: anywhere; }
+
+.empty {
+  align-items: center;
+  text-align: center;
+  padding: clamp(24px, 10vh, 96px) var(--space-16);
+  color: var(--text-secondary);
+}
+
+.empty h3 { color: var(--text-primary); }
+
+.result, .entry {
+  gap: var(--space-8);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-card);
+  padding: var(--space-12);
+  background: var(--bg-surface);
+}
+
+.result[data-selected="true"], .entry[data-match="true"] {
+  border-color: var(--status-info-fg);
+  box-shadow: inset 3px 0 var(--status-info-fg);
+  background: var(--status-info-bg);
+  color: var(--status-info-fg);
+}
+
+:is(.result[data-selected="true"], .entry[data-match="true"]) :is(.meta, .mono) {
+  color: inherit;
+}
+
+.disclosure {
+  border-top: 1px solid var(--border-subtle);
+  font-size: var(--text-sm);
+}
+
+.disclosure summary, .controls summary {
+  cursor: pointer;
+  font-weight: 600;
+  line-height: var(--control-min-height);
+  overflow-wrap: anywhere;
+}
+
+.disclosure[open] > summary, .controls[open] > summary { margin-bottom: var(--space-8); }
+
+.problem {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-8);
+  background: var(--status-danger-bg);
+  color: var(--status-danger-fg);
+  padding: var(--space-8) var(--space-12);
+  border-radius: var(--radius-btn);
+  overflow-wrap: anywhere;
+}

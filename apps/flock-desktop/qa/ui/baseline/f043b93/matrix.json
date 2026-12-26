@@ -1,0 +1,718 @@
+{
+  "totals": {
+    "checked": 240,
+    "affected": 128,
+    "critical": 24,
+    "serious": 513,
+    "layout": 0
+  },
+  "pages": {
+    "rooms": {
+      "affected": 24,
+      "findings": {
+        "critical:button-name:.ui-dropdown-trigger": [
+          "zh-CN-graphite-light-900",
+          "zh-CN-graphite-light-1180",
+          "zh-CN-graphite-dark-900",
+          "zh-CN-graphite-dark-1180",
+          "zh-CN-instrument-light-900",
+          "zh-CN-instrument-light-1180",
+          "zh-CN-instrument-dark-900",
+          "zh-CN-instrument-dark-1180",
+          "zh-CN-ledger-light-900",
+          "zh-CN-ledger-light-1180",
+          "zh-CN-ledger-dark-900",
+          "zh-CN-ledger-dark-1180",
+          "en-graphite-light-900",
+          "en-graphite-light-1180",
+          "en-graphite-dark-900",
+          "en-graphite-dark-1180",
+          "en-instrument-light-900",
+          "en-instrument-light-1180",
+          "en-instrument-dark-900",
+          "en-instrument-dark-1180",
+          "en-ledger-light-900",
+          "en-ledger-light-1180",
+          "en-ledger-dark-900",
+          "en-ledger-dark-1180"
+        ],
+        "serious:color-contrast:.btn-danger": [
+          "zh-CN-graphite-light-900",
+          "zh-CN-graphite-light-1180",
+          "zh-CN-instrument-light-900",
+          "zh-CN-instrument-light-1180",
+          "en-graphite-light-900",
+          "en-graphite-light-1180",
+          "en-instrument-light-900",
+          "en-instrument-light-1180"
+        ],
+        "serious:color-contrast:.list-row-sub > span:nth-child(2)": [
+          "zh-CN-ledger-dark-900",
+          "zh-CN-ledger-dark-1180",
+          "en-ledger-dark-900",
+          "en-ledger-dark-1180"
+        ],
+        "serious:color-contrast:.peer-avatar": [
+          "zh-CN-graphite-light-900",
+          "zh-CN-graphite-light-1180",
+          "zh-CN-instrument-light-900",
+          "zh-CN-instrument-light-1180",
+          "zh-CN-ledger-light-900",
+          "zh-CN-ledger-light-1180",
+          "en-graphite-light-900",
+          "en-graphite-light-1180",
+          "en-instrument-light-900",
+          "en-instrument-light-1180",
+          "en-ledger-light-900",
+          "en-ledger-light-1180"
+        ],
+        "serious:color-contrast:.pill": [
+          "zh-CN-graphite-light-900",
+          "zh-CN-graphite-light-1180",
+          "zh-CN-instrument-light-900",
+          "zh-CN-instrument-light-1180",
+          "zh-CN-ledger-light-900",
+          "zh-CN-ledger-light-1180",
+          "en-graphite-light-900",
+          "en-graphite-light-1180",
+          "en-instrument-light-900",
+          "en-instrument-light-1180",
+          "en-ledger-light-900",
+          "en-ledger-light-1180"
+        ],
+        "serious:color-contrast:.room-id-copy-label": [
+          "zh-CN-graphite-light-900",
+          "zh-CN-graphite-light-1180",
+          "zh-CN-graphite-dark-900",
+          "zh-CN-graphite-dark-1180",
+          "zh-CN-instrument-light-900",
+          "zh-CN-instrument-light-1180",
+          "zh-CN-ledger-light-900",
+          "zh-CN-ledger-light-1180",
+          "zh-CN-ledger-dark-900",
+          "zh-CN-ledger-dark-1180",
+          "en-graphite-light-900",
+          "en-graphite-light-1180",
+          "en-graphite-dark-900",
+          "en-graphite-dark-1180",
+          "en-instrument-light-900",
+          "en-instrument-light-1180",
+          "en-ledger-light-900",
+          "en-ledger-light-1180",
+          "en-ledger-dark-900",
+          "en-ledger-dark-1180"
+        ],
+        "serious:color-contrast:span[title=\"room-a\"]": [
+          "zh-CN-ledger-dark-900",
+          "zh-CN-ledger-dark-1180",
+          "en-ledger-dark-900",
+          "en-ledger-dark-1180"
+        ],
+        "serious:nested-interactive:.list-row": [
+          "zh-CN-graphite-light-900",
+          "zh-CN-graphite-light-1180",
+          "zh-CN-graphite-dark-900",
+          "zh-CN-graphite-dark-1180",
+          "zh-CN-instrument-light-900",
+          "zh-CN-instrument-light-1180",
+          "zh-CN-instrument-dark-900",
+          "zh-CN-instrument-dark-1180",
+          "zh-CN-ledger-light-900",
+          "zh-CN-ledger-light-1180",
+          "zh-CN-ledger-dark-900",
+          "zh-CN-ledger-dark-1180",
+          "en-graphite-light-900",
+          "en-graphite-light-1180",
+          "en-graphite-dark-900",
+          "en-graphite-dark-1180",
+          "en-instrument-light-900",
+          "en-instrument-light-1180",
+          "en-instrument-dark-900",
+          "en-instrument-dark-1180",
+          "en-ledger-light-900",
+          "en-ledger-light-1180",
+          "en-ledger-dark-900",
+          "en-ledger-dark-1180"
+        ]
+      }
+    },
+    "goals": {
+      "affected": 24,
+      "findings": {
+        "serious:color-contrast:.btn-danger": [
+          "zh-CN-graphite-light-900",
+          "zh-CN-graphite-light-1180",
+          "zh-CN-instrument-light-900",
+          "zh-CN-instrument-light-1180",
+          "en-graphite-light-900",
+          "en-graphite-light-1180",
+          "en-instrument-light-900",
+          "en-instrument-light-1180"
+        ],
+        "serious:color-contrast:.btn-primary": [
+          "zh-CN-instrument-light-900",
+          "zh-CN-instrument-light-1180",
+          "en-instrument-light-900",
+          "en-instrument-light-1180"
+        ],
+        "serious:color-contrast:.peer-avatar": [
+          "zh-CN-graphite-light-900",
+          "zh-CN-graphite-light-1180",
+          "zh-CN-graphite-dark-900",
+          "zh-CN-graphite-dark-1180",
+          "zh-CN-instrument-light-900",
+          "zh-CN-instrument-light-1180",
+          "zh-CN-instrument-dark-900",
+          "zh-CN-instrument-dark-1180",
+          "zh-CN-ledger-light-900",
+          "zh-CN-ledger-light-1180",
+          "zh-CN-ledger-dark-900",
+          "zh-CN-ledger-dark-1180",
+          "en-graphite-light-900",
+          "en-graphite-light-1180",
+          "en-graphite-dark-900",
+          "en-graphite-dark-1180",
+          "en-instrument-light-900",
+          "en-instrument-light-1180",
+          "en-instrument-dark-900",
+          "en-instrument-dark-1180",
+          "en-ledger-light-900",
+          "en-ledger-light-1180",
+          "en-ledger-dark-900",
+          "en-ledger-dark-1180"
+        ],
+        "serious:color-contrast:button > div:nth-child(1) > .pill.blue": [
+          "zh-CN-graphite-light-900",
+          "zh-CN-graphite-light-1180",
+          "zh-CN-graphite-dark-900",
+          "zh-CN-graphite-dark-1180",
+          "zh-CN-instrument-light-900",
+          "zh-CN-instrument-light-1180",
+          "zh-CN-instrument-dark-900",
+          "zh-CN-instrument-dark-1180",
+          "zh-CN-ledger-light-900",
+          "zh-CN-ledger-light-1180",
+          "zh-CN-ledger-dark-900",
+          "zh-CN-ledger-dark-1180",
+          "en-graphite-light-900",
+          "en-graphite-light-1180",
+          "en-graphite-dark-900",
+          "en-graphite-dark-1180",
+          "en-instrument-light-900",
+          "en-instrument-light-1180",
+          "en-instrument-dark-900",
+          "en-instrument-dark-1180",
+          "en-ledger-light-900",
+          "en-ledger-light-1180",
+          "en-ledger-dark-900",
+          "en-ledger-dark-1180"
+        ],
+        "serious:color-contrast:div:nth-child(1) > div:nth-child(1) > .pill.blue": [
+          "zh-CN-graphite-light-900",
+          "zh-CN-graphite-light-1180",
+          "zh-CN-instrument-light-900",
+          "zh-CN-instrument-light-1180",
+          "zh-CN-ledger-light-900",
+          "zh-CN-ledger-light-1180",
+          "en-graphite-light-900",
+          "en-graphite-light-1180",
+          "en-instrument-light-900",
+          "en-instrument-light-1180",
+          "en-ledger-light-900",
+          "en-ledger-light-1180"
+        ],
+        "serious:color-contrast:div:nth-child(2) > span:nth-child(2)": [
+          "zh-CN-graphite-dark-900",
+          "zh-CN-graphite-dark-1180",
+          "zh-CN-ledger-dark-900",
+          "zh-CN-ledger-dark-1180",
+          "en-graphite-dark-900",
+          "en-graphite-dark-1180",
+          "en-ledger-dark-900",
+          "en-ledger-dark-1180"
+        ],
+        "serious:color-contrast:span:nth-child(1) > span:nth-child(2)": [
+          "zh-CN-graphite-dark-900",
+          "zh-CN-graphite-dark-1180",
+          "zh-CN-ledger-dark-900",
+          "zh-CN-ledger-dark-1180",
+          "en-graphite-dark-900",
+          "en-graphite-dark-1180",
+          "en-ledger-dark-900",
+          "en-ledger-dark-1180"
+        ]
+      }
+    },
+    "sessiongraph": {
+      "affected": 4,
+      "findings": {
+        "serious:color-contrast:.btn-primary": [
+          "zh-CN-instrument-light-900",
+          "zh-CN-instrument-light-1180",
+          "en-instrument-light-900",
+          "en-instrument-light-1180"
+        ],
+        "serious:color-contrast:.sg-mode-btn.active[type=\"button\"] > span": [
+          "en-instrument-light-900",
+          "en-instrument-light-1180"
+        ],
+        "serious:color-contrast:button[title=\"BM25 + 本地向量混合召回，返回紧凑锚点卡片\"] > span": [
+          "zh-CN-instrument-light-900",
+          "zh-CN-instrument-light-1180"
+        ]
+      }
+    },
+    "roster": {
+      "affected": 24,
+      "findings": {
+        "serious:color-contrast:.btn-danger": [
+          "zh-CN-graphite-light-900",
+          "zh-CN-graphite-light-1180",
+          "zh-CN-instrument-light-900",
+          "zh-CN-instrument-light-1180",
+          "en-graphite-light-900",
+          "en-graphite-light-1180",
+          "en-instrument-light-900",
+          "en-instrument-light-1180"
+        ],
+        "serious:color-contrast:.btn-primary": [
+          "zh-CN-instrument-light-900",
+          "zh-CN-instrument-light-1180",
+          "en-instrument-light-900",
+          "en-instrument-light-1180"
+        ],
+        "serious:color-contrast:.list-row-sub > .mono": [
+          "zh-CN-ledger-dark-900",
+          "zh-CN-ledger-dark-1180",
+          "en-ledger-dark-900",
+          "en-ledger-dark-1180"
+        ],
+        "serious:color-contrast:.list-row-sub > span:nth-child(2)": [
+          "zh-CN-ledger-dark-900",
+          "zh-CN-ledger-dark-1180",
+          "en-ledger-dark-900",
+          "en-ledger-dark-1180"
+        ],
+        "serious:color-contrast:.list-row-top > div > .pill.blue": [
+          "zh-CN-graphite-light-900",
+          "zh-CN-graphite-light-1180",
+          "zh-CN-graphite-dark-900",
+          "zh-CN-graphite-dark-1180",
+          "zh-CN-instrument-light-900",
+          "zh-CN-instrument-light-1180",
+          "zh-CN-instrument-dark-900",
+          "zh-CN-instrument-dark-1180",
+          "zh-CN-ledger-light-900",
+          "zh-CN-ledger-light-1180",
+          "zh-CN-ledger-dark-900",
+          "zh-CN-ledger-dark-1180",
+          "en-graphite-light-900",
+          "en-graphite-light-1180",
+          "en-graphite-dark-900",
+          "en-graphite-dark-1180",
+          "en-instrument-light-900",
+          "en-instrument-light-1180",
+          "en-instrument-dark-900",
+          "en-instrument-dark-1180",
+          "en-ledger-light-900",
+          "en-ledger-light-1180",
+          "en-ledger-dark-900",
+          "en-ledger-dark-1180"
+        ],
+        "serious:color-contrast:.roster-tab-btn.active[role=\"tab\"] > span:nth-child(1)": [
+          "zh-CN-instrument-light-900",
+          "zh-CN-instrument-light-1180",
+          "en-instrument-light-900",
+          "en-instrument-light-1180"
+        ],
+        "serious:color-contrast:div:nth-child(1) > .pill.blue": [
+          "zh-CN-graphite-light-900",
+          "zh-CN-graphite-light-1180",
+          "zh-CN-instrument-light-900",
+          "zh-CN-instrument-light-1180",
+          "zh-CN-ledger-light-900",
+          "zh-CN-ledger-light-1180",
+          "en-graphite-light-900",
+          "en-graphite-light-1180",
+          "en-instrument-light-900",
+          "en-instrument-light-1180",
+          "en-ledger-light-900",
+          "en-ledger-light-1180"
+        ]
+      }
+    },
+    "federation": {
+      "affected": 12,
+      "findings": {
+        "serious:color-contrast:.active.fed-subtab-btn[role=\"tab\"] > span": [
+          "zh-CN-instrument-light-900",
+          "zh-CN-instrument-light-1180",
+          "en-instrument-light-900",
+          "en-instrument-light-1180"
+        ],
+        "serious:color-contrast:.blue": [
+          "zh-CN-graphite-light-900",
+          "zh-CN-graphite-light-1180",
+          "zh-CN-instrument-light-900",
+          "zh-CN-instrument-light-1180",
+          "zh-CN-ledger-light-900",
+          "zh-CN-ledger-light-1180",
+          "en-graphite-light-900",
+          "en-graphite-light-1180",
+          "en-instrument-light-900",
+          "en-instrument-light-1180",
+          "en-ledger-light-900",
+          "en-ledger-light-1180"
+        ],
+        "serious:color-contrast:div:nth-child(1) > .amber.pill": [
+          "zh-CN-graphite-light-900",
+          "zh-CN-graphite-light-1180",
+          "zh-CN-instrument-light-900",
+          "zh-CN-instrument-light-1180",
+          "zh-CN-ledger-light-900",
+          "zh-CN-ledger-light-1180",
+          "en-graphite-light-900",
+          "en-graphite-light-1180",
+          "en-instrument-light-900",
+          "en-instrument-light-1180",
+          "en-ledger-light-900",
+          "en-ledger-light-1180"
+        ],
+        "serious:color-contrast:div:nth-child(1) > div:nth-child(2) > .btn-primary.btn.btn-sm": [
+          "zh-CN-instrument-light-900",
+          "zh-CN-instrument-light-1180",
+          "en-instrument-light-900",
+          "en-instrument-light-1180"
+        ],
+        "serious:color-contrast:div:nth-child(2) > .amber.pill": [
+          "zh-CN-graphite-light-900",
+          "zh-CN-graphite-light-1180",
+          "zh-CN-instrument-light-900",
+          "zh-CN-instrument-light-1180",
+          "zh-CN-ledger-light-900",
+          "zh-CN-ledger-light-1180",
+          "en-graphite-light-900",
+          "en-graphite-light-1180",
+          "en-instrument-light-900",
+          "en-instrument-light-1180",
+          "en-ledger-light-900",
+          "en-ledger-light-1180"
+        ]
+      }
+    },
+    "harnesses": {
+      "affected": 12,
+      "findings": {
+        "serious:color-contrast:.blue": [
+          "zh-CN-graphite-light-900",
+          "zh-CN-graphite-light-1180",
+          "zh-CN-instrument-light-900",
+          "zh-CN-instrument-light-1180",
+          "zh-CN-ledger-light-900",
+          "zh-CN-ledger-light-1180",
+          "en-graphite-light-900",
+          "en-graphite-light-1180",
+          "en-instrument-light-900",
+          "en-instrument-light-1180",
+          "en-ledger-light-900",
+          "en-ledger-light-1180"
+        ],
+        "serious:color-contrast:.harness-action-row > .btn-danger.btn.btn-sm": [
+          "zh-CN-graphite-light-900",
+          "zh-CN-graphite-light-1180",
+          "zh-CN-instrument-light-900",
+          "zh-CN-instrument-light-1180",
+          "en-graphite-light-900",
+          "en-graphite-light-1180",
+          "en-instrument-light-900",
+          "en-instrument-light-1180"
+        ],
+        "serious:color-contrast:.harness-toolbar-actions > div > .btn-danger.btn.btn-sm": [
+          "zh-CN-instrument-light-900",
+          "zh-CN-instrument-light-1180",
+          "en-instrument-light-900",
+          "en-instrument-light-1180"
+        ],
+        "serious:color-contrast:.peer-avatar": [
+          "zh-CN-graphite-light-900",
+          "zh-CN-graphite-light-1180",
+          "zh-CN-instrument-light-900",
+          "zh-CN-instrument-light-1180",
+          "zh-CN-ledger-light-900",
+          "zh-CN-ledger-light-1180",
+          "en-graphite-light-900",
+          "en-graphite-light-1180",
+          "en-instrument-light-900",
+          "en-instrument-light-1180",
+          "en-ledger-light-900",
+          "en-ledger-light-1180"
+        ],
+        "serious:color-contrast:.pill.green": [
+          "zh-CN-graphite-light-900",
+          "zh-CN-graphite-light-1180",
+          "zh-CN-instrument-light-900",
+          "zh-CN-instrument-light-1180",
+          "en-graphite-light-900",
+          "en-graphite-light-1180",
+          "en-instrument-light-900",
+          "en-instrument-light-1180"
+        ],
+        "serious:color-contrast:div:nth-child(2) > .btn-danger.btn.btn-sm": [
+          "zh-CN-graphite-light-900",
+          "zh-CN-graphite-light-1180",
+          "en-graphite-light-900",
+          "en-graphite-light-1180"
+        ]
+      }
+    },
+    "mcp": {
+      "affected": 8,
+      "findings": {
+        "serious:color-contrast:.accent": [
+          "zh-CN-instrument-light-900",
+          "zh-CN-instrument-light-1180",
+          "en-instrument-light-900",
+          "en-instrument-light-1180"
+        ],
+        "serious:color-contrast:.btn-primary": [
+          "zh-CN-instrument-light-900",
+          "zh-CN-instrument-light-1180",
+          "en-instrument-light-900",
+          "en-instrument-light-1180"
+        ],
+        "serious:color-contrast:.green.pill": [
+          "zh-CN-graphite-light-900",
+          "zh-CN-graphite-light-1180",
+          "zh-CN-instrument-light-900",
+          "zh-CN-instrument-light-1180",
+          "en-graphite-light-900",
+          "en-graphite-light-1180",
+          "en-instrument-light-900",
+          "en-instrument-light-1180"
+        ]
+      }
+    },
+    "skills": {
+      "affected": 4,
+      "findings": {
+        "serious:color-contrast:.btn-primary": [
+          "zh-CN-instrument-light-900",
+          "zh-CN-instrument-light-1180",
+          "en-instrument-light-900",
+          "en-instrument-light-1180"
+        ]
+      }
+    },
+    "logs": {
+      "affected": 12,
+      "findings": {
+        "serious:color-contrast:.active.logs-row > .logs-row-top > .green.pill": [
+          "zh-CN-graphite-light-900",
+          "zh-CN-graphite-light-1180",
+          "zh-CN-instrument-light-900",
+          "zh-CN-instrument-light-1180",
+          "zh-CN-ledger-light-900",
+          "zh-CN-ledger-light-1180",
+          "en-graphite-light-900",
+          "en-graphite-light-1180",
+          "en-instrument-light-900",
+          "en-instrument-light-1180",
+          "en-ledger-light-900",
+          "en-ledger-light-1180"
+        ],
+        "serious:color-contrast:.active.logs-row > .logs-row-top > .source-cli.pill": [
+          "zh-CN-graphite-light-900",
+          "zh-CN-graphite-light-1180",
+          "zh-CN-instrument-light-900",
+          "zh-CN-instrument-light-1180",
+          "zh-CN-ledger-light-900",
+          "zh-CN-ledger-light-1180",
+          "en-graphite-light-900",
+          "en-graphite-light-1180",
+          "en-instrument-light-900",
+          "en-instrument-light-1180",
+          "en-ledger-light-900",
+          "en-ledger-light-1180"
+        ],
+        "serious:color-contrast:.logs-retention-meta > .green.pill": [
+          "zh-CN-graphite-light-900",
+          "zh-CN-graphite-light-1180",
+          "zh-CN-instrument-light-900",
+          "zh-CN-instrument-light-1180",
+          "zh-CN-ledger-light-900",
+          "zh-CN-ledger-light-1180",
+          "en-graphite-light-900",
+          "en-graphite-light-1180",
+          "en-instrument-light-900",
+          "en-instrument-light-1180",
+          "en-ledger-light-900",
+          "en-ledger-light-1180"
+        ],
+        "serious:color-contrast:.logs-row:nth-child(2) > .logs-row-top > .green.pill": [
+          "zh-CN-graphite-light-900",
+          "zh-CN-graphite-light-1180",
+          "zh-CN-instrument-light-900",
+          "zh-CN-instrument-light-1180",
+          "en-graphite-light-900",
+          "en-graphite-light-1180",
+          "en-instrument-light-900",
+          "en-instrument-light-1180"
+        ],
+        "serious:color-contrast:.logs-row:nth-child(2) > .logs-row-top > .source-cli.pill": [
+          "zh-CN-graphite-light-900",
+          "zh-CN-graphite-light-1180",
+          "zh-CN-instrument-light-900",
+          "zh-CN-instrument-light-1180",
+          "zh-CN-ledger-light-900",
+          "zh-CN-ledger-light-1180",
+          "en-graphite-light-900",
+          "en-graphite-light-1180",
+          "en-instrument-light-900",
+          "en-instrument-light-1180",
+          "en-ledger-light-900",
+          "en-ledger-light-1180"
+        ],
+        "serious:color-contrast:.logs-row:nth-child(3) > .logs-row-top > .green.pill": [
+          "zh-CN-graphite-light-900",
+          "zh-CN-graphite-light-1180",
+          "zh-CN-instrument-light-900",
+          "zh-CN-instrument-light-1180",
+          "en-graphite-light-900",
+          "en-graphite-light-1180",
+          "en-instrument-light-900",
+          "en-instrument-light-1180"
+        ],
+        "serious:color-contrast:.logs-row:nth-child(3) > .logs-row-top > .source-cli.pill": [
+          "zh-CN-graphite-light-900",
+          "zh-CN-graphite-light-1180",
+          "zh-CN-instrument-light-900",
+          "zh-CN-instrument-light-1180",
+          "zh-CN-ledger-light-900",
+          "zh-CN-ledger-light-1180",
+          "en-graphite-light-900",
+          "en-graphite-light-1180",
+          "en-instrument-light-900",
+          "en-instrument-light-1180",
+          "en-ledger-light-900",
+          "en-ledger-light-1180"
+        ],
+        "serious:color-contrast:.logs-row:nth-child(4) > .logs-row-top > .green.pill": [
+          "zh-CN-graphite-light-900",
+          "zh-CN-graphite-light-1180",
+          "zh-CN-instrument-light-900",
+          "zh-CN-instrument-light-1180",
+          "en-graphite-light-900",
+          "en-graphite-light-1180",
+          "en-instrument-light-900",
+          "en-instrument-light-1180"
+        ],
+        "serious:color-contrast:.logs-row:nth-child(4) > .logs-row-top > .source-cli.pill": [
+          "zh-CN-graphite-light-900",
+          "zh-CN-graphite-light-1180",
+          "zh-CN-instrument-light-900",
+          "zh-CN-instrument-light-1180",
+          "zh-CN-ledger-light-900",
+          "zh-CN-ledger-light-1180",
+          "en-graphite-light-900",
+          "en-graphite-light-1180",
+          "en-instrument-light-900",
+          "en-instrument-light-1180",
+          "en-ledger-light-900",
+          "en-ledger-light-1180"
+        ],
+        "serious:color-contrast:.logs-row:nth-child(5) > .logs-row-top > .green.pill": [
+          "zh-CN-graphite-light-900",
+          "zh-CN-graphite-light-1180",
+          "zh-CN-instrument-light-900",
+          "zh-CN-instrument-light-1180",
+          "en-graphite-light-900",
+          "en-graphite-light-1180",
+          "en-instrument-light-900",
+          "en-instrument-light-1180"
+        ],
+        "serious:color-contrast:.logs-row:nth-child(5) > .logs-row-top > .source-cli.pill": [
+          "zh-CN-graphite-light-900",
+          "zh-CN-graphite-light-1180",
+          "zh-CN-instrument-light-900",
+          "zh-CN-instrument-light-1180",
+          "zh-CN-ledger-light-900",
+          "zh-CN-ledger-light-1180",
+          "en-graphite-light-900",
+          "en-graphite-light-1180",
+          "en-instrument-light-900",
+          "en-instrument-light-1180",
+          "en-ledger-light-900",
+          "en-ledger-light-1180"
+        ],
+        "serious:color-contrast:.logs-row:nth-child(6) > .logs-row-top > .green.pill": [
+          "zh-CN-graphite-light-900",
+          "zh-CN-graphite-light-1180",
+          "zh-CN-instrument-light-900",
+          "zh-CN-instrument-light-1180",
+          "en-graphite-light-1180",
+          "en-instrument-light-1180"
+        ],
+        "serious:color-contrast:.logs-row:nth-child(6) > .logs-row-top > .source-cli.pill": [
+          "zh-CN-graphite-light-900",
+          "zh-CN-graphite-light-1180",
+          "zh-CN-instrument-light-900",
+          "zh-CN-instrument-light-1180",
+          "zh-CN-ledger-light-900",
+          "zh-CN-ledger-light-1180",
+          "en-graphite-light-1180",
+          "en-instrument-light-1180",
+          "en-ledger-light-1180"
+        ],
+        "serious:color-contrast:.logs-row:nth-child(7) > .logs-row-top > .green.pill": [
+          "zh-CN-graphite-light-1180",
+          "zh-CN-instrument-light-1180",
+          "en-graphite-light-1180",
+          "en-instrument-light-1180"
+        ],
+        "serious:color-contrast:.logs-row:nth-child(7) > .logs-row-top > .source-cli.pill": [
+          "zh-CN-graphite-light-1180",
+          "zh-CN-instrument-light-1180",
+          "zh-CN-ledger-light-1180",
+          "en-graphite-light-1180",
+          "en-instrument-light-1180",
+          "en-ledger-light-1180"
+        ],
+        "serious:color-contrast:.logs-row:nth-child(8) > .logs-row-top > .green.pill": [
+          "zh-CN-graphite-light-1180",
+          "zh-CN-instrument-light-1180",
+          "en-graphite-light-1180",
+          "en-instrument-light-1180"
+        ],
+        "serious:color-contrast:.logs-row:nth-child(8) > .logs-row-top > .source-cli.pill": [
+          "zh-CN-graphite-light-1180",
+          "zh-CN-instrument-light-1180",
+          "zh-CN-ledger-light-1180",
+          "en-graphite-light-1180",
+          "en-instrument-light-1180",
+          "en-ledger-light-1180"
+        ],
+        "serious:color-contrast:.logs-subtab-btn.active[role=\"tab\"]": [
+          "zh-CN-instrument-light-900",
+          "zh-CN-instrument-light-1180",
+          "en-instrument-light-900",
+          "en-instrument-light-1180"
+        ]
+      }
+    },
+    "settings": {
+      "affected": 4,
+      "findings": {
+        "serious:color-contrast:.settings-subsection:nth-child(2) > .theme-grid > .theme-card.active > .theme-card-meta > div > .theme-card-desc": [
+          "zh-CN-ledger-dark-900",
+          "zh-CN-ledger-dark-1180",
+          "en-ledger-dark-900",
+          "en-ledger-dark-1180"
+        ],
+        "serious:color-contrast:.settings-subsection:nth-child(3) > .theme-grid > .theme-card.active > .theme-card-meta > div > .theme-card-desc": [
+          "zh-CN-ledger-dark-1180",
+          "en-ledger-dark-1180"
+        ]
+      }
+    }
+  }
+}
