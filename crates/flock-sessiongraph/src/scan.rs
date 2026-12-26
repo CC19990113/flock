@@ -101,6 +101,14 @@ pub trait SessionSourceScanner: Send + Sync {
     ) -> SessionGraphResult<Option<WorkRecordResult>> {
         Ok(None)
     }
+
+    fn read_raw_event(
+        &self,
+        _source_path: &Path,
+        _seq: i64,
+    ) -> SessionGraphResult<Option<serde_json::Value>> {
+        Ok(None)
+    }
 }
 
 /// Return the default built-in scanners: `dsh`, `antigravity`, `flock_rooms`.
