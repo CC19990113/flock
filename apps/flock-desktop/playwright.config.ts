@@ -32,6 +32,7 @@ export default defineConfig({
     {
       name: "e2e",
       testIgnore: [
+        "**/live/**",
         "**/*.matrix.spec.ts",
         ...(roomsPage ? [] : ["**/03/R2/**", "**/03/R3/**"]),
       ],
