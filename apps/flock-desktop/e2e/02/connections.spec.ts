@@ -6,7 +6,7 @@ import { visit } from "../shared/navigation";
 
 const t = getMessages("en");
 const enabled = (process.env.VITE_FLOCK_UI_SHELL ?? "1") === "1" &&
-  (process.env.VITE_FLOCK_UI_CONNECTIONS ?? "1") === "1";
+  process.env.VITE_FLOCK_UI_CONNECTIONS === "1";
 
 test("02c connections routes one pairing notification and preserves the Hub and member IDs", async ({
   desktop, page,

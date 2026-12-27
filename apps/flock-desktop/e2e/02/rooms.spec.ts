@@ -60,7 +60,7 @@ test("02c rooms reconciles a missed final from history without dropping a parall
   const shell = process.env.VITE_FLOCK_UI_SHELL;
   const rooms = process.env.VITE_FLOCK_UI_ROOMS;
   const workspace = shell === undefined || shell === "1";
-  const enabled = workspace && (rooms === undefined || rooms === "1");
+  const enabled = workspace && rooms === "1";
   await expect(page.locator("aside[data-rail]")).toHaveCount(workspace ? 1 : 0);
   await expect(page.locator("[data-rooms-page]")).toHaveCount(enabled ? 1 : 0);
   await expect(page.locator("main .split-view")).toHaveCount(enabled ? 0 : 1);

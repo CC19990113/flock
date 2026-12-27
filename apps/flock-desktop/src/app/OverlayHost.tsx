@@ -10,7 +10,7 @@ import type { ShellProps } from "./routes";
 export function OverlayHost({ model }: ShellProps) {
   const { resolvedTheme } = usePreferences();
   const { onboardingOpen, wizardOpen, finishOnboarding } = model;
-  const SessionGraphOverlay = features.shell && features.sessiongraph ? SyncWizard : SessionGraphWizard;
+  const SessionGraphOverlay = features.shell && features.syncWizard ? SyncWizard : SessionGraphWizard;
   return (
     <>
       {operationsEnabled ? (
