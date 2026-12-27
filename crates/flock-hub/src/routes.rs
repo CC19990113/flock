@@ -1,7 +1,7 @@
 use crate::auth::AuthRole;
 use crate::error::HubHttpError;
 use crate::goal::CallerIdentity;
-use crate::queue::validate_and_enqueue;
+use crate::queue::{validate_and_enqueue, validate_session_id_field};
 use crate::state::{sessiongraph_source_for_harness, HubState};
 use axum::{
     extract::{Extension, Path, Query, State},
@@ -360,6 +360,9 @@ pub async fn wait_room_messages(
     Query(query): Query<RoomWaitQuery>,
     State(state): State<Arc<HubState>>,
 ) -> ApiResult<Value> {
+    if let Some(ref session_id) = query.session_id {
+        validate_session_id_field("session_id", session_id)?;
+    }
     let timeout_secs = query
         .timeout_secs
         .unwrap_or(crate::inbox::DEFAULT_PULL_INBOX_WAIT_SECS)
@@ -423,6 +426,9 @@ pub async fn wait_goal_events(
     Query(query): Query<GoalWaitQuery>,
     State(state): State<Arc<HubState>>,
 ) -> ApiResult<Value> {
+    if let Some(ref session_id) = query.session_id {
+        validate_session_id_field("session_id", session_id)?;
+    }
     struct ActiveWaiterGuard(Arc<std::sync::atomic::AtomicUsize>);
     impl Drop for ActiveWaiterGuard {
         fn drop(&mut self) {

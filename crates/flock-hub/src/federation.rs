@@ -1,6 +1,9 @@
 use crate::federation_relay;
 use crate::goal::{self, CallerIdentity};
-use crate::queue::{dispatch_runtime_adapter_with_timeout_or_busy, RuntimeDispatchResult};
+use crate::queue::{
+    dispatch_runtime_adapter_with_timeout_or_busy, validate_session_id_field,
+    RuntimeDispatchResult,
+};
 use crate::state::HubState;
 use axum::{
     extract::{
@@ -6220,6 +6223,9 @@ async fn handle_inbound_goal_answer(
     caller: FederationCallerContext<'_>,
     req: FederationGoalAnswerRequest,
 ) -> Result<Value> {
+    if let Some(ref sid) = req.worker_session_id {
+        validate_session_id_field("worker_session_id", sid)?;
+    }
     struct ClaimedAnswerGuard<'a> {
         federation: &'a FederationManager,
         task_id: &'a str,
@@ -6312,6 +6318,9 @@ async fn handle_inbound_goal_cancel(
     caller: FederationCallerContext<'_>,
     req: FederationGoalCancelRequest,
 ) -> Result<Value> {
+    if let Some(ref sid) = req.worker_session_id {
+        validate_session_id_field("worker_session_id", sid)?;
+    }
     if let Ok(Some(inbound)) = state.store.get_federation_inbound_task(&req.task_id) {
         if let Some(verified) = caller.verified_node_id {
             if inbound.origin_node_id != verified {
@@ -6676,6 +6685,19 @@ fn spawn_inbound_goal_worker(
                             session_id,
                             channel,
                         }) => {
+                            res = Ok((session_id, channel));
+                            break;
+                        }
+                        Ok(RuntimeDispatchResult::OutcomeUncertain {
+                            session_id,
+                            channel,
+                            reason,
+                        }) => {
+                            // Never replay an already-claimed sidecar command.
+                            tracing::warn!(
+                                reason = %reason,
+                                "federated Antigravity sidecar dispatch outcome uncertain; accepting claimed session without replay"
+                            );
                             res = Ok((session_id, channel));
                             break;
                         }
@@ -7479,7 +7501,7 @@ pub async fn handle_federation_push_event(
                 output_text.as_deref(),
                 error_text.as_deref(),
             )
-            .await;
+            .await?;
         }
     }
     Ok(())
@@ -9671,6 +9693,46 @@ pub async fn federation_work_record_route(
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
+
+    #[tokio::test]
+    async fn inbound_goal_requests_reject_unsafe_worker_session_ids() {
+        let state = Arc::new(HubState::new(
+            flock_store::FlockStore::open_in_memory().unwrap(),
+        ));
+        let caller = FederationCallerContext {
+            token_id: None,
+            verified_node_id: None,
+            scopes: None,
+        };
+
+        let answer_err = handle_inbound_goal_answer(
+            &state,
+            caller,
+            FederationGoalAnswerRequest {
+                task_id: "missing-task".to_string(),
+                target_peer_id: "antigravity".to_string(),
+                answer_text: "hello".to_string(),
+                worker_session_id: Some("conv&calc".to_string()),
+            },
+        )
+        .await
+        .expect_err("inbound goal answer must reject unsafe worker_session_id");
+        assert!(answer_err.to_string().contains("invalid worker_session_id"));
+
+        let cancel_err = handle_inbound_goal_cancel(
+            &state,
+            caller,
+            FederationGoalCancelRequest {
+                task_id: "missing-task".to_string(),
+                target_peer_id: "antigravity".to_string(),
+                worker_session_id: Some("conv%PATH%".to_string()),
+                reason: Some("cancel".to_string()),
+            },
+        )
+        .await
+        .expect_err("inbound goal cancel must reject unsafe worker_session_id");
+        assert!(cancel_err.to_string().contains("invalid worker_session_id"));
+    }
 
     #[test]
     fn lan_ip_filter_excludes_tun_fake_ip_and_prioritizes_rfc1918() {

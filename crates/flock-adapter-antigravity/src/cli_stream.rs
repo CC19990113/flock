@@ -532,6 +532,16 @@ pub async fn run_agy_cli(
     skip_permissions: bool,
 ) -> Result<AgyCliRunOutcome> {
     let args = build_agy_args(mode, prompt, skip_permissions);
+    #[cfg(windows)]
+    let args = if agy_bin
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+    {
+        normalize_windows_batch_args(args)
+    } else {
+        args
+    };
     let mut cmd = Command::new(agy_bin);
     cmd.args(&args)
         .stdin(Stdio::null())
@@ -655,6 +665,18 @@ pub async fn run_agy_cli(
     })
 }
 
+/// Rust rejects CR/LF in arguments passed to Windows `.cmd`/`.bat` shims because batch
+/// arguments cannot be escaped safely across newlines. Collapse them to spaces before spawn.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn normalize_windows_batch_args(args: Vec<String>) -> Vec<String> {
+    args.into_iter()
+        .map(|arg| {
+            arg.replace("\r\n", "  ")
+                .replace(['\r', '\n'], "  ")
+        })
+        .collect()
+}
+
 fn extract_conversation_id(val: &Value) -> Option<String> {
     val.get("conversation_id")
         .or_else(|| val.get("conversationId"))
@@ -674,4 +696,19 @@ fn json_to_opt_string(v: &Value) -> Option<String> {
         return (!s.is_empty()).then(|| s.to_string());
     }
     serde_json::to_string(v).ok()
+}
+
+#[cfg(test)]
+mod batch_arg_tests {
+    use super::*;
+
+    #[test]
+    fn normalize_windows_batch_args_flattens_newlines_without_dropping_content() {
+        let args = normalize_windows_batch_args(vec![
+            "-p=line1\r\nline2\nline3\rline4".to_string(),
+            "--output-format".to_string(),
+        ]);
+        assert_eq!(args[0], "-p=line1  line2  line3  line4");
+        assert_eq!(args[1], "--output-format");
+    }
 }

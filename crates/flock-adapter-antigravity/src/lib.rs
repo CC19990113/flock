@@ -43,7 +43,7 @@ pub use routes::{
 pub use runtime::{
     AntigravityEnvEntry, AntigravityInbox, AntigravityRegistry, AntigravityRuntimeAdapter,
     AntigravitySidecarBridge, AntigravityTailManager, AntigravityTurnReply, HookSessionState,
-    create_conversation, get_conversation, list_conversations,
+    SidecarSendError, create_conversation, get_conversation, list_conversations,
 };
 pub use sessiongraph::AntigravitySessionScanner;
 pub use summaries_db::{

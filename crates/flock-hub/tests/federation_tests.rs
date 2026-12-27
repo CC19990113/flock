@@ -1866,7 +1866,8 @@ async fn remote_cli_turn_finished_executes_verify_cmd_on_worker_not_origin() {
         Some("Unverified turn finish"),
         None,
     )
-    .await;
+    .await
+    .unwrap();
 
     let g2_detail: Value = http
         .get(format!("{}/api/v1/goals/{}", node_mac.base_url, g2_id))

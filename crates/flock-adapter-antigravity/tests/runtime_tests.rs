@@ -3,7 +3,8 @@ use axum::{Json, Router};
 use flock_adapter_antigravity::{
     AgyCliMode, AgyStreamParser, AntigravityHookLsEnv, AntigravityHookPayload,
     AntigravityHookRequest, AntigravityHookResponse, AntigravityLayout, AntigravityRuntimeAdapter,
-    RegisterAntigravityEnvRequest, WaitInboxResponse, build_agy_args, router,
+    AntigravitySidecarBridge, RegisterAntigravityEnvRequest, SidecarCommandResultRequest,
+    SidecarSendError, WaitInboxResponse, build_agy_args, router,
 };
 use flock_core::{
     AdapterDispatchRequest, AdapterRoutingContext, ChatMessage, DispatchPreference, HarnessKind,
@@ -1977,6 +1978,7 @@ async fn sidecar_connected_wakes_idle_app_only_existing_session() {
                 .report_sidecar_result(flock_adapter_antigravity::SidecarCommandResultRequest {
                     command_id: cmd.command_id.clone(),
                     ok: true,
+                    outcome_uncertain: Some(false),
                     error: None,
                     stdout: Some("sent".to_string()),
                     stderr: None,
@@ -2064,8 +2066,11 @@ async fn sidecar_error_respects_fallback_to_new_flag() {
         let _ = axum::serve(listener, ls_app).await;
     });
 
+    let (ui_tx, _ui_rx) = broadcast::channel(32);
     let adapter = Arc::new(
-        AntigravityRuntimeAdapter::with_layout(layout).without_system_agy_probe(),
+        AntigravityRuntimeAdapter::with_layout(layout)
+            .without_system_agy_probe()
+            .with_ui_tx(ui_tx),
     );
     adapter
         .register_env(RegisterAntigravityEnvRequest {
@@ -2087,6 +2092,7 @@ async fn sidecar_error_respects_fallback_to_new_flag() {
                 .report_sidecar_result(flock_adapter_antigravity::SidecarCommandResultRequest {
                     command_id: cmd.command_id,
                     ok: false,
+                    outcome_uncertain: Some(false),
                     error: Some("cross-project denied".to_string()),
                     stdout: None,
                     stderr: None,
@@ -2124,6 +2130,10 @@ async fn sidecar_error_respects_fallback_to_new_flag() {
             .as_deref()
             .unwrap_or("")
             .contains("cross-project denied")
+    );
+    assert!(
+        !adapter.tailer().is_tailing("conv-sc-err").await,
+        "a definite sidecar failure before turn start must stop the transcript tailer"
     );
     assert_eq!(created_count.load(std::sync::atomic::Ordering::SeqCst), 0);
 
@@ -2200,4 +2210,283 @@ async fn pre_invocation_zero_drains_staged_inbox_into_inject_steps() {
     assert!(text.contains("hello on turn start"));
     assert!(text.contains("room=room-pre"));
     assert_eq!(adapter.inbox().pending_count("conv-pre-inv").await, 0);
+}
+
+#[tokio::test]
+async fn invalid_conversation_ids_are_rejected_by_runtime_and_http_routes() {
+    let adapter = Arc::new(AntigravityRuntimeAdapter::new());
+    let long_bad = "a".repeat(129);
+    let bad_ids = [
+        "abc&calc",
+        "a\" & echo pwn",
+        "abc def",
+        "conv%PATH%",
+        "a|whoami",
+        "a/b",
+        "a.b..c",
+        long_bad.as_str(),
+    ];
+
+    for bad in bad_ids {
+        let reg_err = adapter
+            .register_env(RegisterAntigravityEnvRequest {
+                conversation_id: bad.to_string(),
+                ls_address: "127.0.0.1:1".to_string(),
+                csrf_token: "tok".to_string(),
+                project_id: None,
+            })
+            .await
+            .expect_err("register_env must reject unsafe conversation_id");
+        assert!(reg_err.to_string().contains("invalid conversation_id"));
+
+        let wait_err = adapter
+            .wait_inbox(bad, 1)
+            .await
+            .expect_err("wait_inbox must reject unsafe session_id");
+        assert!(wait_err.to_string().contains("invalid session_id"));
+
+        let hook_err = adapter
+            .handle_hook(
+                "SessionStart",
+                &AntigravityHookPayload {
+                    conversation_id: Some(bad.to_string()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .expect_err("hook must reject unsafe conversation_id");
+        assert!(hook_err.to_string().contains("invalid conversation_id"));
+
+        let dispatch_err = adapter
+            .dispatch(AdapterDispatchRequest {
+                peer: make_peer(DispatchPreference::AppOnly),
+                room_id: "room-bad-id".to_string(),
+                session_key: bad.to_string(),
+                strategy: SessionStrategy::Existing {
+                    session_id: bad.to_string(),
+                    fallback_to_new: false,
+                },
+                messages: vec![make_msg("m-bad", "room-bad-id", "dsh", "no shell")],
+                caller_workspace: None,
+                is_new_session: false,
+                timeout_secs: None,
+            })
+            .await
+            .expect_err("dispatch must reject unsafe session key");
+        assert!(dispatch_err.to_string().contains("invalid"));
+    }
+
+    let app = router(Arc::clone(&adapter));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    let reg_resp = client
+        .post(format!("{base}/register-env"))
+        .json(&json!({
+            "conversation_id": "abc&calc",
+            "ls_address": "127.0.0.1:1",
+            "csrf_token": "tok"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let wait_resp = client
+        .get(format!("{base}/wait-inbox?session=abc%26calc&timeout_secs=1"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wait_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let hook_resp = client
+        .post(format!("{base}/hook"))
+        .json(&json!({
+            "event": "SessionStart",
+            "payload": { "hookEventName": "SessionStart", "conversationId": "a\" & echo pwn" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(hook_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    server.abort();
+}
+
+#[tokio::test]
+async fn sidecar_bridge_unclaimed_timeout_is_definite_and_removes_queued_command() {
+    let bridge = AntigravitySidecarBridge::default();
+    let err = bridge
+        .send_message("conv-safe", "hello", Duration::from_millis(25))
+        .await
+        .expect_err("unclaimed command must time out");
+    assert!(matches!(err, SidecarSendError::DefiniteNotStarted(_)), "{err:?}");
+    assert!(err.to_string().contains("before any poller claimed"));
+
+    let next = bridge.poll_next_command(1, || {}).await;
+    assert!(next.timed_out);
+    assert!(next.command.is_none(), "timed-out unclaimed command must be removed from the queue");
+}
+
+#[tokio::test]
+async fn sidecar_bridge_claimed_timeout_is_uncertain_and_not_replayable() {
+    let bridge = Arc::new(AntigravitySidecarBridge::default());
+    let send_bridge = Arc::clone(&bridge);
+    let poll_bridge = Arc::clone(&bridge);
+
+    let sender = async move {
+        send_bridge
+            .send_message("conv-claimed", "hello", Duration::from_millis(80))
+            .await
+    };
+    let poller = async move { poll_bridge.poll_next_command(5, || {}).await };
+    let (send_res, poll_res) = tokio::join!(sender, poller);
+
+    let cmd = poll_res.command.expect("sidecar must claim queued command");
+    assert_eq!(cmd.conversation_id, "conv-claimed");
+    let err = send_res.expect_err("claimed command without result must time out");
+    assert!(
+        matches!(err, SidecarSendError::OutcomeUncertain(_)),
+        "unexpected error: {err:?}"
+    );
+    assert!(err.to_string().contains("may have started"));
+
+    let late = bridge
+        .report_result(SidecarCommandResultRequest {
+            command_id: cmd.command_id,
+            ok: true,
+            outcome_uncertain: Some(false),
+            error: None,
+            stdout: Some("late".to_string()),
+            stderr: None,
+        })
+        .await;
+    assert!(!late, "late result after uncertain timeout must not match a replayable command");
+}
+
+#[tokio::test]
+async fn sidecar_bridge_explicit_timeout_kill_result_is_classified_uncertain() {
+    let bridge = Arc::new(AntigravitySidecarBridge::default());
+    let send_bridge = Arc::clone(&bridge);
+    let poll_bridge = Arc::clone(&bridge);
+    let report_bridge = Arc::clone(&bridge);
+
+    let sender = async move {
+        send_bridge
+            .send_message("conv-agent-timeout", "hello", Duration::from_secs(2))
+            .await
+    };
+    let poller = async move {
+        let next = poll_bridge.poll_next_command(5, || {}).await;
+        let cmd = next.command.expect("sidecar must claim queued command");
+        let reported = report_bridge
+            .report_result(SidecarCommandResultRequest {
+                command_id: cmd.command_id.clone(),
+                ok: false,
+                outcome_uncertain: Some(true),
+                error: Some("agentapi send-message killed after timeout".to_string()),
+                stdout: None,
+                stderr: None,
+            })
+            .await;
+        (cmd, reported)
+    };
+    let (send_res, poll_res) = tokio::join!(sender, poller);
+    let (_cmd, reported) = poll_res;
+    assert!(reported);
+    let err = send_res.expect_err("timed-out/killed agentapi must not be reported delivered");
+    assert!(
+        matches!(err, SidecarSendError::OutcomeUncertain(_)),
+        "unexpected error: {err:?}"
+    );
+    assert!(err.to_string().contains("killed after timeout"));
+}
+
+#[tokio::test]
+async fn sidecar_uncertain_timeout_preserves_tail_and_does_not_fallback() {
+    let dir = TempDir::new().unwrap();
+    let gemini = dir.path().join(".gemini");
+    let layout = AntigravityLayout {
+        home_dir: dir.path().to_path_buf(),
+        gemini_home: gemini,
+    };
+    let (ui_tx, _ui_rx) = broadcast::channel(32);
+    let adapter = Arc::new(
+        AntigravityRuntimeAdapter::with_layout(layout)
+            .without_system_agy_probe()
+            .with_ui_tx(ui_tx)
+            .with_sidecar_dispatch_timeout(Duration::from_millis(80)),
+    );
+    adapter
+        .register_env(RegisterAntigravityEnvRequest {
+            conversation_id: "conv-sidecar-uncertain".to_string(),
+            ls_address: "127.0.0.1:1".to_string(),
+            csrf_token: "tok".to_string(),
+            project_id: None,
+        })
+        .await
+        .unwrap();
+
+    let adapter_poll = Arc::clone(&adapter);
+    let poller = tokio::spawn(async move {
+        let next = adapter_poll.poll_sidecar_command(5, true).await;
+        assert!(!next.timed_out);
+        next.command.expect("must claim send_message command")
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !adapter.sidecar().is_connected() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(adapter.sidecar().is_connected());
+
+    let out = adapter
+        .dispatch(AdapterDispatchRequest {
+            peer: make_peer(DispatchPreference::AppOnly),
+            room_id: "room-sidecar-uncertain".to_string(),
+            session_key: "conv-sidecar-uncertain".to_string(),
+            strategy: SessionStrategy::Existing {
+                session_id: "conv-sidecar-uncertain".to_string(),
+                fallback_to_new: true,
+            },
+            messages: vec![make_msg(
+                "m-uncertain",
+                "room-sidecar-uncertain",
+                "dsh",
+                "Do not execute twice",
+            )],
+            caller_workspace: None,
+            is_new_session: false,
+            timeout_secs: None,
+        })
+        .await
+        .unwrap();
+    let _cmd = poller.await.unwrap();
+
+    assert!(!out.delivered);
+    assert_eq!(out.channel, "app_sidecar_uncertain");
+    assert!(
+        out.defer_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("dispatch_outcome_uncertain")
+    );
+    assert!(
+        adapter
+            .tailer()
+            .is_tailing("conv-sidecar-uncertain")
+            .await,
+        "uncertain sidecar outcome must retain transcript fallback"
+    );
+    assert!(
+        adapter
+            .registry()
+            .is_active_hook_turn("conv-sidecar-uncertain")
+            .await,
+        "optimistic Busy state must not be rolled back when the turn may have started"
+    );
 }

@@ -43,7 +43,7 @@ use std::fmt;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Notify, RwLock, broadcast, mpsc, watch};
 use tokio::task::JoinSet;
@@ -58,7 +58,10 @@ const DAEMON_PROBE_DISPATCH_TIMEOUT: Duration = Duration::from_millis(800);
 const DAEMON_PROBE_STATUS_TIMEOUT: Duration = Duration::from_millis(500);
 const DAEMON_PROBE_HOOK_TIMEOUT: Duration = Duration::from_millis(400);
 const SIDECAR_RECONNECT_GRACE_MS: i64 = 10_000;
-const SIDECAR_DISPATCH_TIMEOUT: Duration = Duration::from_secs(20);
+// Worst-case single send on the Node sidecar:
+//   agentapi 15s + 3 result POST attempts * 10s timeout + 250ms/500ms retry backoff
+// = 45.75s. Keep a >14s safety margin for IPC / process scheduling / HTTP handoff.
+const SIDECAR_DISPATCH_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Purely in-memory Language Server registration entry (never persisted or logged).
 #[derive(Clone)]
@@ -106,6 +109,9 @@ pub struct AntigravityRegistry {
 
 impl AntigravityRegistry {
     pub async fn register_ls(&self, req: RegisterAntigravityEnvRequest) {
+        if !validate_session_id(&req.conversation_id) {
+            return;
+        }
         let entry = AntigravityEnvEntry {
             conversation_id: req.conversation_id.clone(),
             ls_address: req.ls_address,
@@ -484,19 +490,67 @@ impl Drop for SidecarPollerGuard {
     }
 }
 
-/// Long-poll command bridge between `flockd` and the Antigravity `flock-wake` plugin sidecar,
-/// allowing Flock to wake idle existing Desktop conversations via `agentapi send-message`.
+/// Failure class returned by AntigravitySidecarBridge::send_message.
+///
+/// DefiniteNotStarted is safe to retry or fall back because no sidecar poller ever claimed
+/// the command. OutcomeUncertain means the sidecar claimed the command but no result arrived
+/// (timeout/disconnect), so retrying could execute the turn twice and callers must retain the
+/// transcript fallback instead of blindly rerunning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SidecarSendError {
+    DefiniteNotStarted(String),
+    OutcomeUncertain(String),
+}
+
+impl fmt::Display for SidecarSendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DefiniteNotStarted(msg) | Self::OutcomeUncertain(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for SidecarSendError {}
+
+struct PendingSidecarCommand {
+    command: SidecarCommand,
+    claimed: Arc<AtomicU8>,
+}
+
+const SIDECAR_COMMAND_QUEUED: u8 = 0;
+const SIDECAR_COMMAND_CLAIMED: u8 = 1;
+const SIDECAR_COMMAND_CANCELLED: u8 = 2;
+
+fn claim_pending_sidecar_command(pending: PendingSidecarCommand) -> Option<SidecarCommand> {
+    pending
+        .claimed
+        .compare_exchange(
+            SIDECAR_COMMAND_QUEUED,
+            SIDECAR_COMMAND_CLAIMED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .ok()
+        .map(|_| pending.command)
+}
+
+struct InflightSidecarCommand {
+    tx: tokio::sync::oneshot::Sender<SidecarCommandResultRequest>,
+}
+
+/// Long-poll command bridge between flockd and the Antigravity flock-wake plugin sidecar,
+/// allowing Flock to wake idle existing Desktop conversations via agentapi send-message.
 #[derive(Default)]
 pub struct AntigravitySidecarBridge {
-    pending: Mutex<VecDeque<SidecarCommand>>,
+    pending: Mutex<VecDeque<PendingSidecarCommand>>,
     notify: Arc<Notify>,
-    inflight: Mutex<HashMap<String, tokio::sync::oneshot::Sender<SidecarCommandResultRequest>>>,
+    inflight: Mutex<HashMap<String, InflightSidecarCommand>>,
     active_pollers: Arc<std::sync::Mutex<usize>>,
     last_seen_ms: Arc<AtomicI64>,
 }
 
 impl AntigravitySidecarBridge {
-    /// Returns `true` when the sidecar has an active long-poll connection or disconnected
+    /// Returns true when the sidecar has an active long-poll connection or disconnected
     /// within the reconnect grace window.
     pub fn is_connected(&self) -> bool {
         let active = *self
@@ -546,44 +600,65 @@ impl AntigravitySidecarBridge {
                 hook();
             }
 
-            if let Some(cmd) = self.pending.lock().await.pop_front() {
-                return SidecarNextCommandResponse {
-                    command: Some(cmd),
-                    timed_out: false,
-                };
+            if let Some(pending) = self.pending.lock().await.pop_front() {
+                if let Some(command) = claim_pending_sidecar_command(pending) {
+                    return SidecarNextCommandResponse {
+                        command: Some(command),
+                        timed_out: false,
+                    };
+                }
+                // The sender timed out and atomically cancelled this queued entry.
+                continue;
             }
 
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                let cmd = self.pending.lock().await.pop_front();
-                let timed_out = cmd.is_none();
+                if let Some(pending) = self.pending.lock().await.pop_front() {
+                    if let Some(command) = claim_pending_sidecar_command(pending) {
+                        return SidecarNextCommandResponse {
+                            command: Some(command),
+                            timed_out: false,
+                        };
+                    }
+                    continue;
+                }
                 return SidecarNextCommandResponse {
-                    command: cmd,
-                    timed_out,
+                    command: None,
+                    timed_out: true,
                 };
             }
         }
     }
 
-    /// Enqueues a `send_message` command for the sidecar and waits up to `timeout` for its result.
+    /// Enqueues a send_message command for the sidecar and waits up to timeout for its result.
     pub async fn send_message(
         &self,
         conversation_id: &str,
         prompt: &str,
         timeout: Duration,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), SidecarSendError> {
+        if !validate_session_id(conversation_id) {
+            return Err(SidecarSendError::DefiniteNotStarted(format!(
+                "invalid conversation_id '{conversation_id}': expected 1..=128 ASCII characters from [A-Za-z0-9._:-]"
+            )));
+        }
+
         let command_id = format!("scmd-{}", uuid::Uuid::new_v4());
+        let claimed = Arc::new(AtomicU8::new(SIDECAR_COMMAND_QUEUED));
         let (tx, rx) = tokio::sync::oneshot::channel();
         {
             let mut inflight = self.inflight.lock().await;
-            inflight.insert(command_id.clone(), tx);
+            inflight.insert(command_id.clone(), InflightSidecarCommand { tx });
         }
         {
             let mut pending = self.pending.lock().await;
-            pending.push_back(SidecarCommand {
-                command_id: command_id.clone(),
-                kind: "send_message".to_string(),
-                conversation_id: conversation_id.to_string(),
-                prompt: prompt.to_string(),
+            pending.push_back(PendingSidecarCommand {
+                command: SidecarCommand {
+                    command_id: command_id.clone(),
+                    kind: "send_message".to_string(),
+                    conversation_id: conversation_id.to_string(),
+                    prompt: prompt.to_string(),
+                },
+                claimed: Arc::clone(&claimed),
             });
         }
         self.notify.notify_one();
@@ -591,6 +666,7 @@ impl AntigravitySidecarBridge {
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(res)) if res.ok => Ok(()),
             Ok(Ok(res)) => {
+                let uncertain = res.outcome_uncertain.unwrap_or(false);
                 let detail = res
                     .error
                     .as_deref()
@@ -603,27 +679,56 @@ impl AntigravitySidecarBridge {
                             .filter(|s| !s.is_empty())
                     })
                     .unwrap_or("agentapi send-message failed");
-                Err(FlockError::Internal(detail.to_string()))
+                if uncertain {
+                    Err(SidecarSendError::OutcomeUncertain(detail.to_string()))
+                } else {
+                    Err(SidecarSendError::DefiniteNotStarted(detail.to_string()))
+                }
             }
-            Ok(Err(_)) => Err(FlockError::Internal(
-                "sidecar result channel closed".to_string(),
-            )),
+            Ok(Err(_)) => {
+                let message = "sidecar result channel closed before completion".to_string();
+                if claimed.load(Ordering::Acquire) == SIDECAR_COMMAND_CLAIMED {
+                    Err(SidecarSendError::OutcomeUncertain(message))
+                } else {
+                    Err(SidecarSendError::DefiniteNotStarted(message))
+                }
+            }
             Err(_) => {
                 self.inflight.lock().await.remove(&command_id);
+                let cancelled = claimed
+                    .compare_exchange(
+                        SIDECAR_COMMAND_QUEUED,
+                        SIDECAR_COMMAND_CANCELLED,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok();
+                if !cancelled {
+                    return Err(SidecarSendError::OutcomeUncertain(
+                        "Antigravity sidecar claimed the command but did not report a result before timeout; delivery may have started and will not be replayed"
+                            .to_string(),
+                    ));
+                }
                 self.pending
                     .lock()
                     .await
-                    .retain(|c| c.command_id != command_id);
-                Err(FlockError::Internal(
-                    "Antigravity sidecar send-message timed out".to_string(),
+                    .retain(|p| p.command.command_id != command_id);
+                Err(SidecarSendError::DefiniteNotStarted(
+                    "Antigravity sidecar command timed out before any poller claimed it; safe to retry"
+                        .to_string(),
                 ))
             }
         }
     }
 
-    /// Delivers a sidecar command result back to the awaiting `send_message` caller.
+    /// Delivers a sidecar command result back to the awaiting send_message caller.
     pub async fn report_result(&self, res: SidecarCommandResultRequest) -> bool {
-        let tx = self.inflight.lock().await.remove(&res.command_id);
+        let tx = self
+            .inflight
+            .lock()
+            .await
+            .remove(&res.command_id)
+            .map(|entry| entry.tx);
         match tx {
             Some(sender) => sender.send(res).is_ok(),
             None => false,
@@ -879,6 +984,7 @@ pub struct AntigravityRuntimeAdapter {
     registry: AntigravityRegistry,
     inbox: AntigravityInbox,
     sidecar: AntigravitySidecarBridge,
+    sidecar_dispatch_timeout: Duration,
     tailer: AntigravityTailManager,
     store: Option<FlockStore>,
     ui_tx: Option<broadcast::Sender<WsUiEvent>>,
@@ -919,6 +1025,7 @@ impl AntigravityRuntimeAdapter {
             registry: AntigravityRegistry::default(),
             inbox: AntigravityInbox::default(),
             sidecar: AntigravitySidecarBridge::default(),
+            sidecar_dispatch_timeout: SIDECAR_DISPATCH_TIMEOUT,
             tailer: AntigravityTailManager::default(),
             store: None,
             ui_tx: None,
@@ -994,6 +1101,12 @@ impl AntigravityRuntimeAdapter {
         &self.sidecar
     }
 
+    /// Overrides the per-command sidecar result timeout (intended for bounded tests/embedding).
+    pub fn with_sidecar_dispatch_timeout(mut self, timeout: Duration) -> Self {
+        self.sidecar_dispatch_timeout = timeout;
+        self
+    }
+
     /// Long-polls for the next command destined for the `flock-wake` plugin sidecar.
     pub async fn poll_sidecar_command(
         &self,
@@ -1037,12 +1150,15 @@ impl AntigravityRuntimeAdapter {
 
     /// Registers an Antigravity Language Server endpoint in memory (never written to disk).
     pub async fn register_env(&self, req: RegisterAntigravityEnvRequest) -> Result<()> {
-        if req.conversation_id.trim().is_empty()
-            || req.ls_address.trim().is_empty()
-            || req.csrf_token.trim().is_empty()
-        {
+        if !validate_session_id(&req.conversation_id) {
             return Err(FlockError::InvalidRequest(
-                "conversation_id, ls_address, and csrf_token are required".to_string(),
+                "invalid conversation_id: expected 1..=128 ASCII characters from [A-Za-z0-9._:-]"
+                    .to_string(),
+            ));
+        }
+        if req.ls_address.trim().is_empty() || req.csrf_token.trim().is_empty() {
+            return Err(FlockError::InvalidRequest(
+                "ls_address and csrf_token are required".to_string(),
             ));
         }
 
@@ -1074,12 +1190,13 @@ impl AntigravityRuntimeAdapter {
         session_id: &str,
         timeout_secs: u64,
     ) -> Result<WaitInboxResponse> {
-        let sid = session_id.trim();
-        if sid.is_empty() {
+        if !validate_session_id(session_id) {
             return Err(FlockError::InvalidRequest(
-                "session_id is required".to_string(),
+                "invalid session_id: expected 1..=128 ASCII characters from [A-Za-z0-9._:-]"
+                    .to_string(),
             ));
         }
+        let sid = session_id;
 
         // Ensure session is recorded as Idle in both live hook registry and store while waiting.
         let existing_store = self
@@ -1227,15 +1344,16 @@ impl AntigravityRuntimeAdapter {
         payload: &AntigravityHookPayload,
         ls_env: Option<AntigravityHookLsEnv>,
     ) -> Result<AntigravityHookResponse> {
-        let conv_id = payload
-            .conversation_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-
-        let Some(conv_id) = conv_id else {
+        let Some(raw_conv_id) = payload.conversation_id.as_deref() else {
             return Ok(AntigravityHookResponse::empty());
         };
+        if !validate_session_id(raw_conv_id) {
+            return Err(FlockError::InvalidRequest(
+                "invalid conversation_id: expected 1..=128 ASCII characters from [A-Za-z0-9._:-]"
+                    .to_string(),
+            ));
+        }
+        let conv_id = raw_conv_id;
 
         // Opportunistic in-memory LS registration if hook inherited ANTIGRAVITY_LS_ADDRESS/CSRF.
         let mut registered_from_hook = false;
@@ -2338,6 +2456,20 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
     }
 
     async fn dispatch(&self, req: AdapterDispatchRequest) -> Result<AdapterDispatchOutcome> {
+        if !validate_session_id(&req.session_key) {
+            return Err(FlockError::InvalidRequest(
+                "invalid dispatch session_key: expected 1..=128 ASCII characters from [A-Za-z0-9._:-]"
+                    .to_string(),
+            ));
+        }
+        if let SessionStrategy::Existing { session_id, .. } = &req.strategy
+            && !validate_session_id(session_id)
+        {
+            return Err(FlockError::InvalidRequest(
+                "invalid Existing.session_id: expected 1..=128 ASCII characters from [A-Za-z0-9._:-]"
+                    .to_string(),
+            ));
+        }
         let prompt = format_dispatch_prompt(&req);
         let pref = req.peer.permissions.dispatch_preference;
 
@@ -2409,7 +2541,7 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
 
             // 2b-sidecar. Active `flock-wake` plugin sidecar -> wake idle Desktop conversation
             // directly via official `agentapi send-message <conversation_id> <prompt>`.
-            if self.sidecar.is_connected() && validate_session_id(&req.session_key) {
+            if self.sidecar.is_connected() {
                 let transcript_override = self
                     .registry
                     .get_live_session(&req.session_key)
@@ -2455,7 +2587,7 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
 
                 match self
                     .sidecar
-                    .send_message(&req.session_key, &prompt, SIDECAR_DISPATCH_TIMEOUT)
+                    .send_message(&req.session_key, &prompt, self.sidecar_dispatch_timeout)
                     .await
                 {
                     Ok(()) => {
@@ -2467,7 +2599,26 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
                             direct_reply: None,
                         });
                     }
-                    Err(err) => {
+                    Err(SidecarSendError::OutcomeUncertain(detail)) => {
+                        // The sidecar claimed the command, so a turn may already be running.
+                        // Keep the optimistic Busy state and transcript tailer alive; replaying
+                        // via a new session/CLI here could execute the same message twice.
+                        tracing::warn!(
+                            session_id = %req.session_key,
+                            error = %detail,
+                            "Antigravity sidecar dispatch outcome is uncertain; retaining transcript fallback without replay"
+                        );
+                        return Ok(AdapterDispatchOutcome {
+                            actual_session_id: req.session_key,
+                            channel: "app_sidecar_uncertain".to_string(),
+                            delivered: false,
+                            defer_reason: Some(format!(
+                                "dispatch_outcome_uncertain: {detail}; transcript fallback retained"
+                            )),
+                            direct_reply: None,
+                        });
+                    }
+                    Err(SidecarSendError::DefiniteNotStarted(err)) => {
                         self.tailer.stop_tail(&req.session_key).await;
                         // Roll back optimistic Busy only if no hook updated the session meanwhile.
                         if self
@@ -3154,5 +3305,15 @@ mod prompt_tests {
         assert!(reason.contains("message_id=msg-77"));
         assert!(reason.contains(r#"reply_to="msg-77""#));
         assert!(reason.contains(r#"targets=[{"peer_id": "human"}]"#));
+    }
+
+    #[test]
+    fn sidecar_dispatch_timeout_exceeds_sidecar_worst_case_with_safety_margin() {
+        let worst_case_ms = 15_000u64 + (3 * 10_000u64) + 250 + 500;
+        assert!(
+            SIDECAR_DISPATCH_TIMEOUT > Duration::from_millis(worst_case_ms + 10_000),
+            "hub timeout {:?} must exceed sidecar worst case {worst_case_ms}ms plus safety margin",
+            SIDECAR_DISPATCH_TIMEOUT
+        );
     }
 }

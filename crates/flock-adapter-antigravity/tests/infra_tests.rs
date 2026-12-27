@@ -178,6 +178,28 @@ fn layout_paths_and_security_policies() {
     assert!(!validate_session_id("foo/bar"));
     assert!(!validate_session_id(r"foo\bar"));
     assert!(!validate_session_id("abc\0def"));
+    assert!(validate_session_id("a".repeat(128).as_str()));
+    assert!(!validate_session_id("a".repeat(129).as_str()));
+    for malicious in [
+        "abc&calc",
+        "a\" & echo pwn",
+        "a' & echo pwn",
+        "abc def",
+        "abc\ndef",
+        "abc\rdef",
+        "conv%PATH%",
+        "a|whoami",
+        "a>b",
+        "a<b",
+        "a/b",
+        r"a\b",
+        "会话-1",
+    ] {
+        assert!(
+            !validate_session_id(malicious),
+            "session id must be rejected: {malicious:?}"
+        );
+    }
     assert!(layout.locate_transcript("../secret").is_none());
 }
 

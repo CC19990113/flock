@@ -20,13 +20,15 @@ pub mod ws;
 use axum::{
     body::{to_bytes, Body},
     extract::{Request, State},
-    http::{header::ACCEPT, HeaderValue, Method},
+    http::{header::ACCEPT, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
-    response::Response,
+    response::{IntoResponse, Response},
     routing::{get, patch, post, put},
-    Router,
+    Json, Router,
 };
-use flock_adapter_antigravity::{AntigravityHookRequest, AntigravityHookResponse};
+use flock_adapter_antigravity::{
+    AntigravityHookPayload, AntigravityHookRequest, AntigravityHookResponse,
+};
 use flock_core::{
     now_unix_ms, truncate_utf8_bytes, CommandLogEntry, DeliveryRecord, DeliveryStatus,
     DispatchPreference, HarnessKind, SessionStrategy, WsUiEvent, COMMAND_LOG_MAX_OUTPUT_BYTES,
@@ -44,6 +46,15 @@ pub use state::{
     default_installer_registry, new_sessiongraph_engine, sessiongraph_source_for_harness,
     AdapterHandle, HarnessManager, HubState, LiveHarnessManager, RpcResult, WsAdapterBus,
 };
+
+fn validate_hook_payload_conversation_id(payload: &AntigravityHookPayload) -> Result<(), &'static str> {
+    match payload.conversation_id.as_deref() {
+        Some(raw) if !flock_adapter_antigravity::validate_session_id(raw) => Err(
+            "invalid conversation_id: expected 1..=128 ASCII characters from [A-Za-z0-9._:-]",
+        ),
+        _ => Ok(()),
+    }
+}
 
 /// Ensures simple HTTP MCP clients (e.g. curl without `Accept: application/json, text/event-stream`)
 /// still satisfy rmcp StreamableHttpService's strict Accept check on POST.
@@ -97,6 +108,15 @@ async fn antigravity_adapter_hook_bridge(
     };
 
     let parsed_req = serde_json::from_slice::<AntigravityHookRequest>(&body_bytes).ok();
+    if let Some(ref hook_req) = parsed_req
+        && let Err(error) = validate_hook_payload_conversation_id(&hook_req.payload)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": error })),
+        )
+            .into_response();
+    }
     let mut staged_deliveries: Vec<(DeliveryRecord, String)> = Vec::new();
     let mut staged_for_pre_invocation = false;
 
@@ -758,7 +778,7 @@ async fn activity_and_wake_middleware(
     next.run(req).await
 }
 
-/// Logs native harness tool calls (e.g. from `dsh-plugin-flock`) that tag requests with
+// Logs native harness tool calls (e.g. from `dsh-plugin-flock`) that tag requests with
 /// `x-flock-tool: <tool_name>` and `x-flock-peer: <peer_id>`. Untagged HTTP traffic (UI polling,
 /// health checks, etc.) incurs a single header lookup with zero body buffering.
 async fn log_tagged_tool_requests(
@@ -1242,4 +1262,27 @@ pub fn spawn_command_log_watcher(state: Arc<HubState>) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod hook_payload_id_tests {
+    use super::*;
+
+    #[test]
+    fn hook_bridge_rejects_unsafe_conversation_id_before_staging() {
+        let unsafe_payload = AntigravityHookPayload {
+            conversation_id: Some("abc&calc".to_string()),
+            ..Default::default()
+        };
+        assert!(validate_hook_payload_conversation_id(&unsafe_payload).is_err());
+
+        let valid_payload = AntigravityHookPayload {
+            conversation_id: Some("conv-safe_1:ok".to_string()),
+            ..Default::default()
+        };
+        assert!(validate_hook_payload_conversation_id(&valid_payload).is_ok());
+
+        let absent_payload = AntigravityHookPayload::default();
+        assert!(validate_hook_payload_conversation_id(&absent_payload).is_ok());
+    }
 }
