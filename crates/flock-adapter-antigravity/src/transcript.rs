@@ -18,7 +18,7 @@ const INJECTED_USER_BLOCKS: [(&str, &str); 3] = [
 
 const MAX_WORK_STEP_CHARS: usize = 8_000;
 const DEFAULT_MAX_WORK_STEPS: usize = 100;
-const TIME_MATCH_WINDOW_MS: i64 = 10 * 60 * 1_000;
+const TIME_MATCH_WINDOW_MS: u64 = 10 * 60 * 1_000;
 
 /// One tool call recorded inside a `PLANNER_RESPONSE` transcript line.
 #[derive(Debug, Clone, PartialEq)]
@@ -655,6 +655,11 @@ pub(crate) fn complete_utf8_lines(
             let line = part
                 .strip_suffix(b"\n")
                 .or_else(|| include_tail.then_some(part))?;
+            let line = if idx == 0 {
+                line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(line)
+            } else {
+                line
+            };
             let text = std::str::from_utf8(line).ok()?;
             Some((idx + 1, text.strip_suffix('\r').unwrap_or(text)))
         })
@@ -700,7 +705,7 @@ fn select_matching_turn<'a>(
     }
 
     if let Some(target) = target_ms {
-        let mut best: Option<(&TranscriptTurn, i64)> = None;
+        let mut best: Option<(&TranscriptTurn, u64)> = None;
         for t in turns.iter().filter(|t| !t.steps.is_empty()) {
             let dist = turn_distance_ms(t, target);
             if dist <= TIME_MATCH_WINDOW_MS
@@ -717,16 +722,16 @@ fn select_matching_turn<'a>(
     turns.iter().rev().find(|t| !t.steps.is_empty())
 }
 
-fn turn_distance_ms(turn: &TranscriptTurn, target_ms: i64) -> i64 {
+fn turn_distance_ms(turn: &TranscriptTurn, target_ms: i64) -> u64 {
     if turn.start_time == 0 && turn.end_time == 0 {
-        return i64::MAX / 2;
+        return u64::MAX / 2;
     }
     if target_ms >= turn.start_time && target_ms <= turn.end_time {
         return 0;
     }
-    (target_ms - turn.end_time)
-        .abs()
-        .min((target_ms - turn.start_time).abs())
+    target_ms
+        .abs_diff(turn.end_time)
+        .min(target_ms.abs_diff(turn.start_time))
 }
 
 fn normalize_for_match(s: &str) -> String {

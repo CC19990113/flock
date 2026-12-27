@@ -8,6 +8,7 @@ pub(crate) const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) struct LineBuffer {
     bytes: Vec<u8>,
     oversized: bool,
+    started: bool,
 }
 
 impl LineBuffer {
@@ -29,14 +30,22 @@ impl LineBuffer {
     }
 
     // Return an empty line for bad records so callers can count physical lines.
-    fn finish(&self, eof: bool) -> Option<&str> {
+    fn finish(&mut self, eof: bool) -> Option<&str> {
+        let first = !std::mem::replace(&mut self.started, true);
         if self.oversized {
             return Some("");
         }
         if eof && self.bytes.is_empty() {
             return None;
         }
-        let line = std::str::from_utf8(&self.bytes).unwrap_or_default();
+        let bytes = if first {
+            self.bytes
+                .strip_prefix(b"\xef\xbb\xbf")
+                .unwrap_or(&self.bytes)
+        } else {
+            &self.bytes
+        };
+        let line = std::str::from_utf8(bytes).unwrap_or_default();
         Some(line.strip_suffix('\r').unwrap_or(line))
     }
 

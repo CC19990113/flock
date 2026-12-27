@@ -20,12 +20,16 @@ use flock_sessiongraph::{
     DiscoveredPayload, DiscoveredSession, DiscoveredWorkspace, ParseLimits, ParsedSession,
     SessionGraphConfig, SessionSourceScanner, WorkRecordRequest, WorkRecordResult,
 };
-use rusqlite::{Connection, OpenFlags};
+#[cfg(test)]
+use rusqlite::Connection;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
+
+#[path = "../../flock-adapter-codebuddy/src/sqlite_snapshot.rs"]
+mod sqlite_snapshot;
 
 /// First-class OpenAI Codex scanner for Flock SessionGraph.
 #[derive(Debug, Default)]
@@ -342,8 +346,7 @@ pub fn scan_codex_registered_workspaces(codex_home: &Path) -> Vec<DiscoveredWork
     let db_path = codex_home.join(".codex-global-state.sqlite");
     if db_path.is_file() {
         let fallback_mtime = fs::metadata(&db_path).map(|m| mtime_millis(&m)).unwrap_or(0);
-        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        if let Ok(conn) = Connection::open_with_flags(&db_path, flags) {
+        if let Some(conn) = sqlite_snapshot::open(&db_path) {
             let _ = conn.busy_timeout(std::time::Duration::from_millis(250));
             if let Ok(mut stmt) = conn.prepare(
                 "SELECT key, value FROM settings

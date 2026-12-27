@@ -14,7 +14,7 @@ use flock_sessiongraph::{
     ParseLimits, ParsedEntry, ParsedSession, WorkRecordRequest, WorkRecordResult, WorkRecordStep,
     WorkStepKind,
 };
-use rusqlite::{Connection, OpenFlags, types::ValueRef};
+use rusqlite::{Connection, types::ValueRef};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
@@ -22,6 +22,9 @@ use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
+
+#[path = "../../flock-adapter-codebuddy/src/sqlite_snapshot.rs"]
+mod sqlite_snapshot;
 
 const MAX_WORK_STEP_CHARS: usize = 8_000;
 const DEFAULT_MAX_WORK_STEPS: usize = 100;
@@ -447,7 +450,14 @@ impl<R: BufRead> BoundedJsonlLines<R> {
         } else if !terminated && self.remaining == 0 && !self.reader.fill_buf()?.is_empty() {
             None
         } else {
-            std::str::from_utf8(&self.buffer).ok()
+            let bytes = if self.seq == 1 {
+                self.buffer
+                    .strip_prefix(b"\xef\xbb\xbf")
+                    .unwrap_or(&self.buffer)
+            } else {
+                &self.buffer
+            };
+            std::str::from_utf8(bytes).ok()
         };
         Ok(Some(JsonlLine {
             seq: self.seq,
@@ -970,14 +980,7 @@ pub struct WorkspaceComposerMeta {
 /// Opens a SQLite DB strictly read-only (`SQLITE_OPEN_READ_ONLY`), returning `None` if
 /// missing, locked, encrypted, or corrupt.
 pub fn open_sqlite_read_only(db_path: &Path) -> Option<Connection> {
-    if !db_path.is_file() {
-        return None;
-    }
-    let conn = Connection::open_with_flags(
-        db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .ok()?;
+    let conn = sqlite_snapshot::open(db_path)?;
     let _ = conn.busy_timeout(Duration::from_millis(50));
     // Probe schema readability so encrypted/corrupt DBs fail fast and get skipped.
     let ok = conn
