@@ -3,6 +3,12 @@
     "resources": {
       "win-resources/flock.exe": "flock.exe",
       "win-resources/adapters": "adapters"
+    },
+    "windows": {
+      "nsis": {
+        "template": "nsis/installer.nsi",
+        "installerHooks": "nsis/installer-hooks.nsh"
+      }
     }
   }
 }

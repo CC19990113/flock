@@ -1,9 +1,28 @@
-# Called by the desktop tests in a fresh Windows PowerShell 5.1 process.
+# Run directly with either PowerShell, or from the desktop tests.
 # Execute the embedded scripts unmodified. Fake process control, installation
 # and signatures, but exercise real file locks, hashes, logging and native I/O.
 param([string]$WorkerCase)
 
 $ErrorActionPreference = 'Stop'
+if (-not $env:FLOCK_TEST_ROOT) {
+    # Standalone runs exercise the same concat! fragments that Rust embeds.
+    $src = Join-Path $PSScriptRoot '..\src'
+    $rust = [IO.File]::ReadAllText((Join-Path $src 'updater.rs'))
+    $pattern = '(?s)fn windows_silent_update_ps_script\(\).*?concat!\(\s*r#"(.*?)"#,\s*include_str!\("verify-windows-update.ps1"\),\s*r#"(.*?)"#\s*\)'
+    $parts = [regex]::Match($rust, $pattern)
+    if (-not $parts.Success) { throw 'Cannot extract the Windows update worker' }
+    $verify = [IO.File]::ReadAllText((Join-Path $src 'verify-windows-update.ps1'))
+    $env:FLOCK_TEST_SCRIPT = $parts.Groups[1].Value + $verify + $parts.Groups[2].Value
+    $env:FLOCK_TEST_STOP_DAEMON = [IO.File]::ReadAllText((Join-Path $src 'stop-windows-daemon.ps1'))
+    $env:FLOCK_UPDATE_RESULT = $null
+    $fixture = Join-Path ([IO.Path]::GetTempPath()) ('update-' + [guid]::NewGuid())
+    $env:FLOCK_TEST_ROOT = [IO.Directory]::CreateDirectory($fixture).FullName
+    try { & $PSCommandPath } finally {
+        Remove-Item -LiteralPath $fixture -Recurse -Force
+        $env:FLOCK_TEST_ROOT = $null
+    }
+    return
+}
 $root = (Get-Item -LiteralPath $env:FLOCK_TEST_ROOT).FullName
 if ($WorkerCase) {
     $pending = [IO.File]::ReadAllText((Join-Path $root 'windows-update.pending'))
@@ -20,7 +39,7 @@ $env:FLOCK_CLI_HINT = Join-Path $root 'unrelated\flock.exe'
 $env:LOCALAPPDATA = $root
 $cli = Join-Path $resources 'flock.exe'
 Set-Content -LiteralPath $env:FLOCK_APP_EXE -Value 'desktop fixture'
-Add-Type -OutputAssembly $cli -OutputType ConsoleApplication -TypeDefinition @'
+$source = @'
 using System;
 public class TestCli {
     public static int Main(string[] args) {
@@ -31,21 +50,54 @@ public class TestCli {
     }
 }
 '@
+# Windows PowerShell produces a .NET Framework executable usable by both hosts.
+if ($PSVersionTable.PSVersion.Major -eq 5) {
+    Add-Type -OutputAssembly $cli -OutputType ConsoleApplication -TypeDefinition $source
+} else {
+    $env:FLOCK_TEST_SOURCE = $source
+    $env:FLOCK_TEST_OUTPUT = $cli
+    & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command 'Add-Type -OutputAssembly $env:FLOCK_TEST_OUTPUT -OutputType ConsoleApplication -TypeDefinition $env:FLOCK_TEST_SOURCE -ErrorAction Stop'
+    if ($LASTEXITCODE -ne 0) { throw 'Failed to compile CLI fixture with Windows PowerShell' }
+}
 
 function Get-AuthenticodeSignature {
     param([string]$LiteralPath)
     $publisher = 'CN=Flock Test'
+    $original = $LiteralPath -eq $env:FLOCK_APP_EXE -and -not $script:installed
+    if ($original -and $case -eq 'unreadable-app') { throw 'Signature query failed' }
+    if ($case -eq 'unsigned-to-unsigned' -or ($original -and $case -like 'unsigned-*') -or
+        ($case -eq 'unsigned-tampered-cli' -and $LiteralPath -ne $cli) -or
+        ($case -eq 'signed-to-unsigned' -and $LiteralPath -eq $env:FLOCK_INSTALLER) -or
+        ($case -eq 'signed-to-unsigned-cli' -and $LiteralPath -eq $cli)) {
+        return [pscustomobject]@{ Status = 'NotSigned' }
+    }
+    if (($case -eq 'invalid-app' -and $original) -or
+        ($case -eq 'unsigned-tampered-installer' -and $LiteralPath -eq $env:FLOCK_INSTALLER) -or
+        ($case -eq 'unsigned-tampered-cli' -and $LiteralPath -eq $cli) -or
+        ($case -eq 'unsigned-tampered-app' -and $script:installed -and $LiteralPath -eq $env:FLOCK_APP_EXE)) {
+        return [pscustomobject]@{ Status = 'HashMismatch' }
+    }
     if (($case -eq 'foreign-installer' -and $LiteralPath -eq $env:FLOCK_INSTALLER) -or
         ($case -eq 'foreign-cli' -and $LiteralPath -eq $cli) -or
         ($case -eq 'foreign-app' -and $script:installed -and $LiteralPath -eq $env:FLOCK_APP_EXE)) {
         $publisher = 'CN=Other'
     }
-    [pscustomobject]@{
+    $signature = [pscustomobject]@{
         Status = 'Valid'
         SignatureType = 'Authenticode'
         SignerCertificate = [pscustomobject]@{ Subject = $publisher }
         TimeStamperCertificate = 'timestamp'
     }
+    if ($LiteralPath -eq $env:FLOCK_INSTALLER) {
+        switch ($case) {
+            'other-case' { $signature.SignerCertificate.Subject = $publisher.ToLowerInvariant() }
+            'no-timestamp' { $signature.TimeStamperCertificate = $null }
+            'no-signer' { $signature.SignerCertificate = $null }
+            'blank-subject' { $signature.SignerCertificate.Subject = '  ' }
+            'catalog' { $signature.SignatureType = 'Catalog' }
+        }
+    }
+    return $signature
 }
 function Start-Sleep { param($Milliseconds) }
 function Get-Process {
@@ -101,9 +153,13 @@ function Start-Process {
     [pscustomobject]@{ ExitCode = $status }
 }
 
-$cases = @('success', 'exited', 'already-running', 'wrong-hash', 'foreign-installer',
-        'denied', 'install-failed', 'foreign-cli', 'foreign-app', 'apply-failed',
-        'dir-blocked', 'file-locked')
+$precheckFailures = @('wrong-hash', 'foreign-installer', 'other-case', 'signed-to-unsigned', 'unreadable-app',
+        'unsigned-tampered-installer', 'invalid-app', 'no-timestamp', 'no-signer', 'blank-subject', 'catalog')
+$installedFailures = @('foreign-cli', 'foreign-app', 'unsigned-tampered-cli',
+        'unsigned-tampered-app', 'signed-to-unsigned-cli')
+$applyCases = @('success', 'exited', 'already-running', 'apply-failed', 'dir-blocked',
+        'unsigned-to-unsigned', 'unsigned-to-signed')
+$cases = $precheckFailures + $installedFailures + $applyCases + @('denied', 'install-failed', 'file-locked')
 if ($WorkerCase) { $cases = @($WorkerCase) }
 foreach ($case in $cases) {
     $script:stops = 0
@@ -145,12 +201,20 @@ foreach ($case in $cases) {
         if ($case -eq 'late-failure') { exit 23 }
         exit 0
     }
+    $report = Join-Path $root "report-$case"
+    $env:FLOCK_UPDATE_RESULT = $report
     $failure = $null
     try { & $update } catch { $failure = $_.Exception.Message } finally {
         if ($lock) { $lock.Dispose() }
     }
-    $precheckFailed = $case -in @('wrong-hash', 'foreign-installer')
-    $apply = $case -in @('success', 'exited', 'already-running', 'apply-failed', 'dir-blocked')
+    $phase = (Get-Content -LiteralPath $report -Raw | ConvertFrom-Json).phase
+    $precheckFailed = $case -in $precheckFailures
+    if (($precheckFailed -and $case -ne 'wrong-hash' -and $phase -ne 'publisher') -or
+        ($case -in $installedFailures -and $phase -ne 'installed_publisher') -or
+        ($case -in @('invalid-app', 'unreadable-app') -and $failure -notlike 'Invalid Authenticode state for installed app*')) {
+        throw "$case failed at unexpected phase $phase with error $failure"
+    }
+    $apply = $case -in $applyCases
     $expectError = -not $apply -or $case -in @('apply-failed', 'dir-blocked')
     if ([bool]$failure -ne $expectError -or $script:stops -ne [int](-not $precheckFailed) -or
         $script:installed -ne (-not $precheckFailed -and $case -ne 'denied') -or
@@ -188,4 +252,4 @@ if (-not $rejected -or $script:stops -ne 0) { throw 'Unrelated health PID accept
 $script:target.Path = $cli.ToUpperInvariant()
 & $stopDaemon
 if ($script:stops -ne 1) { throw 'Matching daemon was not stopped' }
-Write-Host 'Windows update and daemon checks passed'
+Write-Host "Windows update and daemon checks passed ($($cases.Count) update cases, 2 daemon cases)"

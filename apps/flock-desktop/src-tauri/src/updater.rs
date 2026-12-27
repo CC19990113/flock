@@ -839,6 +839,43 @@ pub(crate) fn is_newer_version(current: &str, latest: &str) -> bool {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpdateChannel {
+    Stable,
+    All,
+}
+
+impl UpdateChannel {
+    // Existing clients omit the channel. Beta builds follow all releases,
+    // while stable builds require an explicit opt-in to prereleases.
+    fn for_version(current: &str, requested: Option<&str>) -> Self {
+        match requested
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("all" | "beta" | "prerelease") => Self::All,
+            None | Some("" | "auto") if is_prerelease_version(current) => Self::All,
+            _ => Self::Stable,
+        }
+    }
+
+    fn configured(channel: Option<String>) -> Self {
+        let requested = channel.or_else(|| std::env::var("FLOCK_UPDATE_CHANNEL").ok());
+        Self::for_version(CURRENT_VERSION, requested.as_deref())
+    }
+
+    fn allows(self, tag: &str) -> bool {
+        self == Self::All || !is_prerelease_version(tag)
+    }
+
+    fn allows_release(self, release: &GithubRelease) -> bool {
+        !release.draft
+            && (self == Self::All || !release.prerelease)
+            && self.allows(&release.tag_name)
+    }
+}
+
 pub(crate) fn expected_asset_name(version: &str, os: &str, arch: &str) -> Option<String> {
     let ver = strip_v_prefix(version);
     if ver.is_empty() {
@@ -920,6 +957,7 @@ fn release_redirect_policy() -> reqwest::redirect::Policy {
 
 fn validate_release_download(
     current: &str,
+    channel: UpdateChannel,
     os: &str,
     arch: &str,
     download_url: &str,
@@ -935,7 +973,7 @@ fn validate_release_download(
     let version = decode_plus(tag);
     if !is_safe_asset_name(&version)
         || !is_newer_version(current, &version)
-        || (!is_prerelease_version(current) && is_prerelease_version(&version))
+        || !channel.allows(&version)
     {
         return Err("Update is not a newer release for this channel".into());
     }
@@ -982,17 +1020,13 @@ fn emit_progress(
     );
 }
 
-fn select_best_release<'a>(
-    current_version: &str,
-    releases: &'a [GithubRelease],
-) -> Option<&'a GithubRelease> {
-    let include_prereleases = is_prerelease_version(current_version);
-    let mut best: Option<(ParsedSemVer<'a>, &'a GithubRelease)> = None;
+fn select_best_release(
+    channel: UpdateChannel,
+    releases: &[GithubRelease],
+) -> Option<&GithubRelease> {
+    let mut best: Option<(ParsedSemVer<'_>, &GithubRelease)> = None;
     for release in releases {
-        if release.draft
-            || (!include_prereleases
-                && (release.prerelease || is_prerelease_version(&release.tag_name)))
-        {
+        if !channel.allows_release(release) {
             continue;
         }
         let Some(ver) = parse_semver(&release.tag_name) else {
@@ -1011,6 +1045,7 @@ fn select_best_release<'a>(
 
 fn build_update_check_result(
     current_version: &str,
+    channel: UpdateChannel,
     release: &GithubRelease,
     os: &str,
     arch: &str,
@@ -1034,6 +1069,7 @@ fn build_update_check_result(
             .is_some_and(|(asset, sums)| {
                 validate_release_download(
                     current_version,
+                    channel,
                     os,
                     arch,
                     &asset.browser_download_url,
@@ -1081,11 +1117,11 @@ fn extract_tag_from_release_redirect(location: &str) -> Option<String> {
 async fn fetch_release_from_api(
     client: &reqwest::Client,
     current_version: &str,
+    channel: UpdateChannel,
 ) -> Result<GithubRelease, String> {
     let user_agent = format!("Flock-Desktop/{current_version}");
-    let include_prereleases = is_prerelease_version(current_version);
 
-    if include_prereleases {
+    if channel == UpdateChannel::All {
         if let Ok(resp) = client
             .get(GITHUB_RELEASES_LIST_URL)
             .header("User-Agent", &user_agent)
@@ -1095,7 +1131,7 @@ async fn fetch_release_from_api(
         {
             if resp.status().is_success() {
                 if let Ok(releases) = resp.json::<Vec<GithubRelease>>().await {
-                    if let Some(selected) = select_best_release(current_version, &releases) {
+                    if let Some(selected) = select_best_release(channel, &releases) {
                         return Ok(selected.clone());
                     }
                 }
@@ -1123,10 +1159,7 @@ async fn fetch_release_from_api(
         .await
         .map_err(|e| format!("Failed to parse release metadata: {e}"))?;
 
-    if release.draft
-        || (!include_prereleases
-            && (release.prerelease || is_prerelease_version(&release.tag_name)))
-    {
+    if !channel.allows_release(&release) {
         return Err("Latest GitHub release is not eligible for this update channel".to_string());
     }
 
@@ -1136,6 +1169,7 @@ async fn fetch_release_from_api(
 async fn check_update_via_web_fallback(
     follow_client: &reqwest::Client,
     current_version: &str,
+    channel: UpdateChannel,
     latest_url: &str,
     repo_web_base_url: &str,
     os: &str,
@@ -1186,7 +1220,7 @@ async fn check_update_via_web_fallback(
     let tag = extract_tag_from_release_redirect(&loc).ok_or_else(|| {
         "Fallback redirect did not contain a valid SemVer release tag".to_string()
     })?;
-    if !is_prerelease_version(current_version) && is_prerelease_version(&tag) {
+    if !channel.allows(&tag) {
         return Err("Fallback release is not eligible for the stable channel".into());
     }
 
@@ -1240,16 +1274,18 @@ async fn check_update_via_web_fallback(
 }
 
 #[tauri::command]
-pub async fn check_app_update() -> Result<UpdateCheckResult, String> {
+pub async fn check_app_update(channel: Option<String>) -> Result<UpdateCheckResult, String> {
+    let channel = UpdateChannel::configured(channel);
     let client = reqwest::Client::builder()
         .redirect(release_redirect_policy())
         .timeout(Duration::from_secs(12))
         .build()
         .map_err(|e| format!("Failed to initialize HTTP client: {e}"))?;
 
-    match fetch_release_from_api(&client, CURRENT_VERSION).await {
+    match fetch_release_from_api(&client, CURRENT_VERSION, channel).await {
         Ok(release) => Ok(build_update_check_result(
             CURRENT_VERSION,
+            channel,
             &release,
             std::env::consts::OS,
             std::env::consts::ARCH,
@@ -1257,6 +1293,7 @@ pub async fn check_app_update() -> Result<UpdateCheckResult, String> {
         Err(api_err) => check_update_via_web_fallback(
             &client,
             CURRENT_VERSION,
+            channel,
             GITHUB_WEB_LATEST_RELEASE_URL,
             GITHUB_REPO_WEB_BASE_URL,
             std::env::consts::OS,
@@ -1273,6 +1310,7 @@ pub async fn download_and_install_update(
     download_url: String,
     asset_name: String,
     sha256_url: Option<String>,
+    channel: Option<String>,
 ) -> Result<InstallUpdateResult, String> {
     let sum_url = sha256_url
         .as_deref()
@@ -1283,6 +1321,7 @@ pub async fn download_and_install_update(
         })?;
     validate_release_download(
         CURRENT_VERSION,
+        UpdateChannel::configured(channel),
         std::env::consts::OS,
         std::env::consts::ARCH,
         &download_url,
@@ -1733,6 +1772,7 @@ fn windows_silent_update_ps_script() -> &'static str {
     // spawns `flock.exe daemon`), and always cleans up the temp staging dir.
     concat!(
         r#"
+try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch {}
 $resultPath = $env:FLOCK_UPDATE_RESULT
 $env:FLOCK_UPDATE_RESULT = $null
 $result = @{ phase = 'initialization'; installer = $null; cli = $null }
@@ -1740,8 +1780,6 @@ try {
   $ErrorActionPreference = 'Stop'
   $installerLock = $null
   $logStatus = @{ Failure = $null }
-  # The redirected diagnostic file must preserve non-ASCII paths on PowerShell 5.1.
-  [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 
   function Write-UpdateLog([string]$Message) {
     $line = "[$([DateTime]::UtcNow.ToString('o'))] [windows-update] $Message"
@@ -1874,8 +1912,13 @@ try {
   $result.phase = 'installed_publisher'
   # Desktop also starts the bundled CLI. Verify both before running either.
   foreach ($installed in @($flockApp, $flockExe)) {
-    if ((Get-FlockPublisher $installed) -cne $publisher) {
-      throw "Unexpected publisher on installed executable: $installed"
+    $installedSig = Get-FlockAuthenticodeState $installed
+    if ($null -ne $publisher) {
+      if ($installedSig.State -ne 'Valid' -or $installedSig.Publisher -cne $publisher) {
+        throw "Unexpected publisher on installed executable: $installed"
+      }
+    } elseif ($installedSig.State -eq 'Invalid') {
+      throw "Invalid Authenticode state on installed executable: $installed"
     }
   }
 
@@ -1959,6 +2002,7 @@ if ($logStatus.Failure) { throw $logStatus.Failure }
 // to its finally block. Deny readers until both parts of the report are ready.
 #[cfg(windows)]
 const WINDOWS_UPDATE_SUPERVISOR: &str = r#"
+try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch {}
 $ErrorActionPreference = 'Stop'
 $file = [IO.File]::Open($env:FLOCK_UPDATE_RESULT, 'Open', 'Write', 'Write')
 $worker = [Diagnostics.Process]::new()
@@ -2432,6 +2476,9 @@ mod tests {
 
     #[test]
     fn select_best_release_respects_prerelease_channel_and_skips_drafts() {
+        let stable = UpdateChannel::for_version("0.3.0", None);
+        let beta = UpdateChannel::for_version("0.3.1-beta.1", None);
+        assert!(!stable.allows_release(&make_release("v0.3.1", false, true)));
         let only_beta_and_draft = vec![
             make_release("v0.4.0", true, false),
             make_release("v0.3.1-beta.1", false, false),
@@ -2440,12 +2487,12 @@ mod tests {
         ];
         // Stable ignores drafts and prereleases
         assert_eq!(
-            select_best_release("0.3.0", &only_beta_and_draft).map(|r| r.tag_name.as_str()),
+            select_best_release(stable, &only_beta_and_draft).map(|r| r.tag_name.as_str()),
             Some("v0.3.0")
         );
         // Prerelease picks newer beta over older stable, still skipping drafts
         assert_eq!(
-            select_best_release("0.3.1-beta.1", &only_beta_and_draft).map(|r| r.tag_name.as_str()),
+            select_best_release(beta, &only_beta_and_draft).map(|r| r.tag_name.as_str()),
             Some("v0.3.1-beta.2")
         );
 
@@ -2455,13 +2502,50 @@ mod tests {
             make_release("v0.3.2", true, false),
         ];
         assert_eq!(
-            select_best_release("0.3.1-beta.1", &with_stable).map(|r| r.tag_name.as_str()),
+            select_best_release(beta, &with_stable).map(|r| r.tag_name.as_str()),
             Some("v0.3.1")
         );
         assert_eq!(
-            select_best_release("0.3.0", &with_stable).map(|r| r.tag_name.as_str()),
+            select_best_release(stable, &with_stable).map(|r| r.tag_name.as_str()),
             Some("v0.3.1")
         );
+    }
+
+    #[test]
+    fn explicit_prerelease_channel_detects_and_accepts_the_same_beta_installer() {
+        let current = "0.3.0";
+        let tag = "v0.4.0-beta.10";
+        let mut latest = make_release(tag, false, true);
+        for name in ["Flock_0.4.0-beta.10_x64-setup.exe", "SHA256SUMS.txt"] {
+            latest.assets.push(GithubAsset {
+                name: name.to_string(),
+                size: 100,
+                browser_download_url: format!(
+                    "{GITHUB_REPO_WEB_BASE_URL}/releases/download/{tag}/{name}"
+                ),
+            });
+        }
+        let releases = [
+            make_release("v0.5.0", true, false),
+            make_release("v0.4.0-beta.2", false, false),
+            latest,
+        ];
+        for requested in ["all", "beta", "prerelease"] {
+            let channel = UpdateChannel::for_version(current, Some(requested));
+            let selected = select_best_release(channel, &releases).unwrap();
+            let result = build_update_check_result(current, channel, selected, "windows", "x86_64");
+            assert_eq!(result.latest_version, "0.4.0-beta.10");
+            assert!(result.has_update && result.can_install_in_app);
+        }
+        let beta = UpdateChannel::for_version("0.4.0-beta.2", None);
+        assert_eq!(select_best_release(beta, &releases).unwrap().tag_name, tag);
+        for channel in [
+            UpdateChannel::for_version(current, None),
+            UpdateChannel::for_version(current, Some("unknown")),
+            UpdateChannel::for_version("0.4.0-beta.2", Some("stable")),
+        ] {
+            assert!(select_best_release(channel, &releases).is_none());
+        }
     }
 
     #[test]
@@ -2514,7 +2598,6 @@ mod tests {
                 let Ok((mut socket, _)) = listener.accept().await else {
                     break;
                 };
-                let sums = sums_body.to_string();
                 tokio::spawn(async move {
                     let mut buf = [0u8; 2048];
                     let n = socket.read(&mut buf).await.unwrap_or(0);
@@ -2524,9 +2607,20 @@ mod tests {
                     let method = parts.next().unwrap_or("");
                     let path = parts.next().unwrap_or("");
 
-                    let resp = if path.ends_with("/releases/latest") {
-                        "HTTP/1.1 302 Found\r\nLocation: /CC19990113/flock/releases/tag/v0.3.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
-                    } else if path.ends_with("/releases/download/v0.3.1/SHA256SUMS.txt") {
+                    let version =
+                        if path.ends_with("/beta/latest") || path.contains("/v0.3.2-beta.1/") {
+                            "0.3.2-beta.1"
+                        } else {
+                            "0.3.1"
+                        };
+                    let resp = if path.ends_with("/releases/latest")
+                        || path.ends_with("/beta/latest")
+                    {
+                        format!("HTTP/1.1 302 Found\r\nLocation: /CC19990113/flock/releases/tag/v{version}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    } else if path
+                        .ends_with(&format!("/releases/download/v{version}/SHA256SUMS.txt"))
+                    {
+                        let sums = sums_body.replace("0.3.1", version);
                         let body = if method == "HEAD" { "" } else { sums.as_str() };
                         format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -2547,6 +2641,7 @@ mod tests {
         let win_res = check_update_via_web_fallback(
             &client,
             "0.3.1-beta.1",
+            UpdateChannel::All,
             &latest_url,
             &base_url,
             "windows",
@@ -2574,6 +2669,7 @@ mod tests {
         let mac_res = check_update_via_web_fallback(
             &client,
             "0.3.1-beta.1",
+            UpdateChannel::All,
             &latest_url,
             &base_url,
             "macos",
@@ -2585,6 +2681,20 @@ mod tests {
         assert_eq!(mac_res.latest_version, "0.3.1");
         assert!(!mac_res.can_install_in_app);
         assert_eq!(mac_res.asset_name, None);
+
+        let beta_url = format!("{base_url}/beta/latest");
+        let check_beta = |channel| {
+            check_update_via_web_fallback(
+                &client, "0.3.1", channel, &beta_url, &base_url, "windows", "x86_64",
+            )
+        };
+        assert!(check_beta(UpdateChannel::Stable)
+            .await
+            .unwrap_err()
+            .contains("stable channel"));
+        let beta = check_beta(UpdateChannel::All).await.unwrap();
+        assert_eq!(beta.latest_version, "0.3.2-beta.1");
+        assert!(beta.has_update && beta.can_install_in_app);
 
         server.abort();
     }
@@ -2679,7 +2789,15 @@ notavalidhash  Flock_0.2.6_x64-setup.exe
         let download = format!("{base}/v1.2.3/{name}");
         let sums = format!("{base}/v1.2.3/SHA256SUMS.txt");
         let check = |current: &str, url: &str, asset: &str, manifest: &str| {
-            validate_release_download(current, "windows", "x86_64", url, asset, manifest)
+            validate_release_download(
+                current,
+                UpdateChannel::for_version(current, None),
+                "windows",
+                "x86_64",
+                url,
+                asset,
+                manifest,
+            )
         };
         assert!(check("1.2.2", &download, name, &sums).is_ok());
         assert!(check("1.2.3-beta.2", &download, name, &sums).is_ok());
@@ -2696,9 +2814,16 @@ notavalidhash  Flock_0.2.6_x64-setup.exe
             &sums
         )
         .is_err());
-        assert!(
-            validate_release_download("1.2.2", "macos", "aarch64", &download, name, &sums).is_err()
-        );
+        assert!(validate_release_download(
+            "1.2.2",
+            UpdateChannel::Stable,
+            "macos",
+            "aarch64",
+            &download,
+            name,
+            &sums
+        )
+        .is_err());
         let tagged = |current: &str, version: &str| {
             check(
                 current,
@@ -2849,12 +2974,101 @@ notavalidhash  Flock_0.2.6_x64-setup.exe
     }
 
     #[test]
+    fn windows_verification_is_utf8_and_reused_before_and_after_install() {
+        let verify = include_str!("verify-windows-update.ps1");
+        let worker = windows_silent_update_ps_script();
+        let utf8 = "try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch {}";
+        assert!(verify.starts_with(utf8));
+        assert!(worker.trim_start().starts_with(utf8));
+        assert!(worker.contains(verify));
+        for required in [
+            "function Get-FlockAuthenticodeState([string]$Path)",
+            "$sig.Status -eq 'Valid'",
+            "$sig.SignatureType -eq 'Authenticode'",
+            "$null -ne $sig.TimeStamperCertificate",
+            "$null -ne $sig.SignerCertificate",
+            "IsNullOrWhiteSpace($sig.SignerCertificate.Subject)",
+            "$sig.Status -eq 'NotSigned'",
+            "State = 'Invalid'",
+            "$installerSig.Publisher -ceq $publisher",
+        ] {
+            assert!(verify.contains(required), "missing {required}");
+        }
+        let installed = worker
+            .split_once("$result.phase = 'installed_publisher'")
+            .unwrap()
+            .1;
+        let checks = installed.split_once("$result.phase = 'cli'").unwrap().0;
+        assert!(checks.contains("foreach ($installed in @($flockApp, $flockExe))"));
+        assert!(checks.contains("$installedSig.Publisher -cne $publisher"));
+        assert!(checks.contains("$installedSig.State -eq 'Invalid'"));
+    }
+
+    #[test]
+    fn windows_nsis_overwrite_checks_running_app_before_hooks() {
+        let mut config: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.windows.bundle.conf.json")).unwrap();
+        let bundle: tauri::utils::config::BundleConfig =
+            serde_json::from_value(config["bundle"].take()).unwrap();
+        let nsis = bundle.windows.nsis.unwrap();
+        assert_eq!(
+            nsis.template.as_deref(),
+            Some(Path::new("nsis/installer.nsi"))
+        );
+        assert_eq!(
+            nsis.installer_hooks.as_deref(),
+            Some(Path::new("nsis/installer-hooks.nsh"))
+        );
+        let template = include_str!("../nsis/installer.nsi").replace("\r\n", "\n");
+        let hooks = include_str!("../nsis/installer-hooks.nsh");
+        assert!(template.contains(r#"!include "{{installer_hooks}}""#));
+        assert!(!template.contains("PageReinstall") && !template.contains("reinstall.nsh"));
+        for (section, mode) in [("Install", "PreInstall"), ("Uninstall", "PreUninstall")] {
+            let body = template
+                .split_once(&format!("Section {section}\n"))
+                .unwrap()
+                .1;
+            let body = body.split_once("SectionEnd").unwrap().0;
+            let running = body.find("!insertmacro CheckIfAppIsRunning").unwrap();
+            let prepare = body
+                .find(&format!("!insertmacro NSIS_HOOK_{}", mode.to_uppercase()))
+                .unwrap();
+            assert!(running < prepare);
+            if section == "Install" {
+                let copy = body.find(r#"File "${MAINBINARYSRCPATH}""#).unwrap();
+                let post = body.find("!insertmacro NSIS_HOOK_POSTINSTALL").unwrap();
+                assert!(prepare < copy && copy < post);
+            }
+        }
+        assert!(hooks.contains("stop-flock-installed-cli.ps1"));
+        assert!(hooks.contains("-Mode ${MODE}"));
+        for mode in ["PreInstall", "PreUninstall", "PostInstall"] {
+            let name = format!("!macro NSIS_HOOK_{}", mode.to_uppercase());
+            let body = hooks
+                .split_once(&name)
+                .unwrap()
+                .1
+                .split_once("!macroend")
+                .unwrap()
+                .0;
+            assert!(body.contains(&format!("!insertmacro FlockRunHook {mode}")));
+        }
+        let stop = include_str!("../nsis/stop-flock-installed-cli.ps1");
+        assert!(
+            stop.find("[IO.File]::Move($target, $backup)").unwrap()
+                < stop.find("Stop-Process -InputObject $process").unwrap()
+        );
+        assert!(!stop.contains("Stop-Process -Name") && !stop.contains("Stop-Process -Id"));
+        assert!(stop.contains("MoveFileExW(path, null, 4)"));
+    }
+
+    #[test]
     fn windows_update_ps_script_avoids_macos_service_commands_and_keeps_update_steps() {
         let script = windows_silent_update_ps_script();
 
         let wait = script.find("Start-Sleep -Milliseconds 250").unwrap();
         let verify = script
-            .find("Get-FlockPublisher $env:FLOCK_INSTALLER")
+            .find("Get-FlockAuthenticodeState $env:FLOCK_INSTALLER")
             .unwrap();
         assert!(script.find("try {").unwrap() < wait && wait < verify);
         let stop = script
@@ -2902,7 +3116,12 @@ notavalidhash  Flock_0.2.6_x64-setup.exe
         assert!(!script.contains("FLOCK_CLI_HINT"));
         assert!(script.find("$_.Handle").unwrap() < stop);
         assert!(script.find("ComputeHash($installerLock)").unwrap() < verify);
-        assert!(script.find("Get-FlockPublisher $installed").unwrap() < apply_continue);
+        assert!(
+            script
+                .find("Get-FlockAuthenticodeState $installed")
+                .unwrap()
+                < apply_continue
+        );
         assert!(script.contains("PathType Leaf"));
         assert!(!script.contains("Get-Command flock.exe"));
         assert!(script.contains("'/S'"));
