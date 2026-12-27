@@ -529,6 +529,10 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         )
         .route("/api/v1/sessiongraph/sync", post(routes::sessiongraph_sync))
         .route(
+            "/api/v1/sessiongraph/sync/cancel",
+            post(routes::sessiongraph_cancel),
+        )
+        .route(
             "/api/v1/sessiongraph/sync-status",
             get(routes::sessiongraph_sync_status),
         )
@@ -895,6 +899,11 @@ async fn init_and_spawn_workers(state: &Arc<HubState>) {
         Arc::clone(&state.sleep_wake_notify),
     );
     federation::spawn_federation_workers(Arc::clone(state));
+    // The CLI can already have queued the initial scan. Both paths debounce
+    // through the same five-second timer, including embedded Hub servers.
+    if state.sessiongraph_snapshot().run_seq == 0 {
+        state.spawn_background_index();
+    }
     state.spawn_sessiongraph_freshness_loop();
     spawn_idle_sleep_monitor(Arc::clone(state));
 }
