@@ -45,6 +45,7 @@ import {
   type DagBlocker,
   type GoalDag,
 } from "../goalDag";
+import { formatCounts } from "../formatCounts";
 import { fmt } from "../i18n";
 import { usePreferences } from "../PreferencesContext";
 import type { GoalStatus } from "../types";
@@ -403,8 +404,8 @@ function GoalDagPanel({ ref, goalTitle, goalStatus, graph, selectedId, onSelect,
             }
           }} />
         <span className="goal-dag-search-count" aria-live="polite">
-          {searchNeedle ? fmt(labels.searchCount, { matches: matches.length, total: nodes.length })
-            : fmt(labels.searchAll, { total: nodes.length })}
+          {searchNeedle ? formatCounts(labels.searchCount, { matches: matches.length, total: nodes.length })
+            : formatCounts(labels.searchAll, { total: nodes.length })}
         </span>
         <span className="goal-dag-search-result" role="status">
           {selected && currentMatch >= 0 && `${currentMatch + 1}/${matches.length} · [${selected.key}] ${selected.task.title}`}

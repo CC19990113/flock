@@ -14,7 +14,7 @@ import {
   X,
 } from "lucide-react";
 import { formatBytes } from "../../api";
-import { fmt } from "../../i18n";
+import { countValue, formatCounts } from "../../formatCounts";
 import { usePreferences } from "../../PreferencesContext";
 import { SelectDropdown, type DropdownOption } from "../Dropdown";
 import { composing } from "../ui/keyboard";
@@ -146,7 +146,7 @@ export const MemoryCommandDeck: React.FC<MemoryCommandDeckProps> = ({
               disabled={!online}
               className="gm-search-clear"
               onClick={() => { onClearQuery(); searchInputRef.current?.focus(); }}
-              aria-label="Clear query"
+              aria-label={resolvedLocale === "zh-CN" ? "清空查询" : "Clear query"}
             >
               <X size={13} />
             </button>
@@ -342,18 +342,18 @@ export const MemoryCommandDeck: React.FC<MemoryCommandDeckProps> = ({
           {status?.indexed ? (
             <>
               <span className="gm-telemetry-text mono">
-                {fmt(t.sessiongraph.statsIndexed, {
+                {formatCounts(t.sessiongraph.statsIndexed, {
                   sessions: status.sessions,
                   entries: status.entries,
                   workspaces: status.workspaces,
                   size: formatBytes(status.bytes),
                 })}
               </span>
-              {typeof status.digests === "number" && (
+              {countValue(status.digests) != null && (
                 <span className="gm-digest-chip mono">
                   {resolvedLocale === "zh-CN"
                     ? `${status.digests} 卡`
-                    : `${status.digests} cards`}
+                    : `${status.digests} ${status.digests === 1 ? "card" : "cards"}`}
                 </span>
               )}
               {Number.isInteger(status.schemaVersion) && (status.schemaVersion ?? 0) > 0 && (
@@ -364,7 +364,7 @@ export const MemoryCommandDeck: React.FC<MemoryCommandDeckProps> = ({
             </>
           ) : (
             <span className="gm-telemetry-text">
-              {!online ? "Offline" : status || statusError ? t.sessiongraph.statsNotIndexed : "—"}
+              {!online ? (resolvedLocale === "zh-CN" ? "离线" : "Offline") : status || statusError ? t.sessiongraph.statsNotIndexed : "—"}
             </span>
           )}
         </div>

@@ -7,6 +7,7 @@ import { usePreferences } from "../../../../PreferencesContext";
 import type { SessionGraphSourceProgress } from "../../../../types";
 import { sourceProgress, type SyncProgress } from "../model";
 import { computeOrbitLayout } from "../model/orbit";
+import { syncMetrics } from "./metrics";
 import { SyncReport, syncFailures } from "./SyncReport";
 import { useFeed } from "./useFeed";
 import { useOrbitVisibility, type Wizard } from "./useSyncWizard";
@@ -134,12 +135,7 @@ export function ProgressPanel({ wizard }: ProgressProps) {
   const stopped = !running && !done && !failed;
   const failures = done ? syncFailures(progress?.report).length : 0;
   const phaseName = phase ? t.phaseLabels[phase] ?? phase : messages.waiting;
-  const report = progress?.report;
-  const elapsed = report?.elapsedMs ?? progress?.elapsed_ms;
-  const duration = elapsed == null ? "—" : `${(elapsed / 1000).toFixed(1)}s`;
-  const throughput = progress && elapsed && elapsed > 200
-    ? fmt(t.unitSessPerSec, { rate: (progress.processed_sessions * 1000 / elapsed).toFixed(1) })
-    : "—";
+  const { duration, processed, total, entries, rate } = syncMetrics(progress);
   const detail = [progress?.current_source, progress?.current_workspace].filter(Boolean).join(" · ");
   const count = progress?.per_source?.length ?? 0;
 
@@ -149,7 +145,7 @@ export function ProgressPanel({ wizard }: ProgressProps) {
         <div className={styles.phase} role="status" aria-live="polite" style={failures ? { color: "var(--amber)" } : undefined}>
           {failures ? <TriangleAlert size={18} aria-hidden /> : failed ? <CircleAlert size={18} aria-hidden />
             : done ? <CheckCircle2 size={18} aria-hidden /> : null}
-          {failures ? fmt(messages.partial, { count: failures }) : done ? t.doneTitle :
+          {failures === 1 ? messages.partialOne : failures ? fmt(messages.partial, { count: failures }) : done ? t.doneTitle :
             failed ? messages.failed : stopped ? messages.stopped : fmt(t.syncingSubtitle, { phase: phaseName })}
         </div>
         {value !== null && <strong className={styles.percent} style={failures ? { color: "var(--amber)" } : undefined}>{value}%</strong>}
@@ -165,9 +161,9 @@ export function ProgressPanel({ wizard }: ProgressProps) {
       {done && progress && <SyncReport progress={progress} />}
       {progress && (
         <dl className={styles.metrics}>
-          <div><dt>{t.metricProcessed}</dt><dd>{progress.processed_sessions ?? "—"} / {progress.total_sessions || "—"}</dd></div>
-          <div><dt>{t.metricEntries}</dt><dd>{progress.entries_indexed?.toLocaleString(resolvedLocale) ?? "—"}</dd></div>
-          <div><dt>{t.metricThroughput}</dt><dd>{throughput}</dd></div>
+          <div><dt>{t.metricProcessed}</dt><dd>{processed} / {total}</dd></div>
+          <div><dt>{t.metricEntries}</dt><dd>{entries?.toLocaleString(resolvedLocale) ?? "—"}</dd></div>
+          <div><dt>{t.metricThroughput}</dt><dd>{rate == null ? "—" : fmt(t.unitSessPerSec, { rate })}</dd></div>
           <div><dt>{t.metricElapsed}</dt><dd>{duration}</dd></div>
         </dl>
       )}

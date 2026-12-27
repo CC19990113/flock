@@ -4,6 +4,7 @@ import { Check, Copy } from "lucide-react";
 interface MarkdownLiteProps {
   text: string;
   highlightTerms?: string[];
+  plainTextLabel?: string;
   copyLabel?: string;
   copiedLabel?: string;
   copyDisabled?: boolean;
@@ -74,7 +75,7 @@ function CodeBlock({ lang, content, copyLabel, copiedLabel, copyDisabled }: {
   return (
     <div className="gm-md-codeblock">
       <div className="gm-md-code-head">
-        <span className="gm-md-code-lang mono">{lang || "text"}</span>
+        <span className="gm-md-code-lang mono">{lang}</span>
         <button
           type="button"
           className={`gm-md-code-copy ${copied ? "copied" : ""}`}
@@ -175,7 +176,7 @@ function inlineRenderer(pattern: RegExp | null, spend: (count: number) => void) 
 
 // Build the React tree directly. The only fallback is a single verbatim text run.
 export function parseMarkdownLite({
-  text, highlightTerms, copyLabel = "Copy", copiedLabel = "Copied", copyDisabled, className,
+  text, highlightTerms, plainTextLabel = "text", copyLabel = "Copy", copiedLabel = "Copied", copyDisabled, className,
 }: MarkdownLiteProps) {
   const style = `gm-md ${className ?? ""}`;
   const plain = () => <div className={style}><p className="gm-md-p">{text}</p></div>;
@@ -228,7 +229,7 @@ export function parseMarkdownLite({
       if (fence) {
         if (trimmed === "```") {
           spend(16); // CodeBlock includes the toolbar, copy icon and text nodes.
-          add(<CodeBlock key={blocks.length} lang={fence.lang} content={input.slice(fence.body, start - 1)}
+          add(<CodeBlock key={blocks.length} lang={fence.lang || plainTextLabel} content={input.slice(fence.body, start - 1)}
             copyLabel={copyLabel} copiedLabel={copiedLabel} copyDisabled={copyDisabled} />);
           fence = undefined;
         }
@@ -281,10 +282,10 @@ export function parseMarkdownLite({
 }
 
 export const MarkdownLite: React.FC<MarkdownLiteProps> = ({
-  text, highlightTerms, copyLabel, copiedLabel, copyDisabled, className,
+  text, highlightTerms, plainTextLabel, copyLabel, copiedLabel, copyDisabled, className,
 }) => useMemo(
-  () => parseMarkdownLite({ text, highlightTerms, copyLabel, copiedLabel, copyDisabled, className }),
-  [text, highlightTerms, copyLabel, copiedLabel, copyDisabled, className],
+  () => parseMarkdownLite({ text, highlightTerms, plainTextLabel, copyLabel, copiedLabel, copyDisabled, className }),
+  [text, highlightTerms, plainTextLabel, copyLabel, copiedLabel, copyDisabled, className],
 );
 
 export const HighlightedSnippet: React.FC<{ text: string }> = ({ text }) => {

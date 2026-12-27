@@ -2,6 +2,7 @@ import type React from "react";
 import { sourceProgress, type SyncRunState } from "../features/sessiongraph/sync/model";
 import { computeOrbitLayout } from "../features/sessiongraph/sync/model/orbit";
 import { SyncAlerts } from "../features/sessiongraph/sync/view/SyncAlerts";
+import { syncMetrics } from "../features/sessiongraph/sync/view/metrics";
 import { SyncReport, syncFailures } from "../features/sessiongraph/sync/view/SyncReport";
 import { useFeed } from "../features/sessiongraph/sync/view/useFeed";
 import { useOrbitVisibility, useSyncWizard } from "../features/sessiongraph/sync/view/useSyncWizard";
@@ -19,6 +20,7 @@ import {
 } from "lucide-react";
 import { formatBytes } from "../api";
 import { usePreferences } from "../PreferencesContext";
+import { formatCounts } from "../formatCounts";
 import { fmt } from "../i18n";
 import { ModalDialog } from "./ui/Dialog";
 import { SessionGraphRingParticles } from "./SessionGraphRingParticles";
@@ -100,7 +102,7 @@ export const SessionGraphWizard: React.FC<SessionGraphWizardProps> = (props) =>
 
 function LegacyWizard(props: SessionGraphWizardProps) {
   const { isOpen, onClose, onOpenSearch } = props;
-  const { t } = usePreferences();
+  const { t, resolvedLocale } = usePreferences();
   const {
     stage, status, progress, selectedSources, discovered, setSelectedSources,
     toggleSource, selectedSummary, starting, canStart, handleStartSync,
@@ -128,11 +130,7 @@ function LegacyWizard(props: SessionGraphWizardProps) {
           status: "pending",
         }));
 
-  const elapsedSecs = ((progress?.elapsed_ms ?? 0) / 1000).toFixed(1);
-  const rate =
-    progress && progress.elapsed_ms > 200
-      ? (progress.processed_sessions / (progress.elapsed_ms / 1000)).toFixed(1)
-      : "0.0";
+  const { processed, total, entries, duration, rate } = syncMetrics(progress);
 
   const phaseKey = status.phase ?? messages.waiting;
   const phaseLabel = t.wizard.phaseLabels[phaseKey] ?? phaseKey;
@@ -176,7 +174,7 @@ function LegacyWizard(props: SessionGraphWizardProps) {
           {stage === "select" && (
             <>
               <span role="status" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                {fmt(t.wizard.summarySelected, {
+                {formatCounts(t.wizard.summarySelected, {
                   sources: selectedSummary.count,
                   sessions: selectedSummary.sessions,
                   size: formatBytes(selectedSummary.bytes),
@@ -352,7 +350,9 @@ function LegacyWizard(props: SessionGraphWizardProps) {
                             className="sg-source-dot"
                             style={{ background: accentColor }}
                           />
-                          <span style={{ fontWeight: 650 }}>{src.display_name}</span>
+                          <span className="sg-source-name" title={src.display_name || src.source}>
+                            {src.display_name || src.source}
+                          </span>
                         </div>
                         <span className={`pill ${src.available ? "green" : "slate"}`}>
                           {src.available
@@ -363,6 +363,7 @@ function LegacyWizard(props: SessionGraphWizardProps) {
 
                       <div
                         className="mono"
+                        title={src.root_path}
                         style={{
                           color: "var(--text-muted)",
                           overflow: "hidden",
@@ -383,7 +384,7 @@ function LegacyWizard(props: SessionGraphWizardProps) {
                         }}
                       >
                         <span>
-                          {fmt(t.wizard.sessionsCount, { count: src.session_count })}
+                          {formatCounts(t.wizard.sessionsCount, { count: src.session_count })}
                         </span>
                         <span className="mono">{formatBytes(src.total_bytes)}</span>
                       </div>
@@ -432,9 +433,9 @@ function LegacyWizard(props: SessionGraphWizardProps) {
                   ) : (
                     <RefreshCw size={16} className={animate ? "spin" : undefined} style={{ color: "var(--accent)" }} />
                   )}
-                  <div role="status" aria-live="polite">
+                  <div role="status" aria-live="polite" style={{ overflowWrap: "anywhere" }}>
                     <div style={{ fontWeight: 650, color: failures ? doneColor : undefined }}>
-                      {failures ? fmt(messages.partial, { count: failures }) : isDone ? t.wizard.doneTitle :
+                      {failures === 1 ? messages.partialOne : failures ? fmt(messages.partial, { count: failures }) : isDone ? t.wizard.doneTitle :
                         hasSyncError ? messages.failed : stopped ? messages.stopped : t.wizard.syncingTitle}
                     </div>
                     <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
@@ -649,24 +650,24 @@ function LegacyWizard(props: SessionGraphWizardProps) {
                 <div className="sg-telemetry-card">
                   <span className="sg-telemetry-label">{t.wizard.metricProcessed}</span>
                   <span className="sg-telemetry-val mono">
-                    {progress?.processed_sessions ?? "—"} / {progress?.total_sessions || "—"}
+                    {processed} / {total}
                   </span>
                 </div>
                 <div className="sg-telemetry-card">
                   <span className="sg-telemetry-label">{t.wizard.metricEntries}</span>
                   <span className="sg-telemetry-val mono">
-                    {(progress?.entries_indexed ?? 0).toLocaleString()}
+                    {entries?.toLocaleString(resolvedLocale) ?? "—"}
                   </span>
                 </div>
                 <div className="sg-telemetry-card">
                   <span className="sg-telemetry-label">{t.wizard.metricThroughput}</span>
                   <span className="sg-telemetry-val mono">
-                    {fmt(t.wizard.unitSessPerSec, { rate })}
+                    {rate == null ? "—" : fmt(t.wizard.unitSessPerSec, { rate })}
                   </span>
                 </div>
                 <div className="sg-telemetry-card">
                   <span className="sg-telemetry-label">{t.wizard.metricElapsed}</span>
-                  <span className="sg-telemetry-val mono">{elapsedSecs}s</span>
+                  <span className="sg-telemetry-val mono">{duration}</span>
                 </div>
               </div>
 
@@ -675,7 +676,7 @@ function LegacyWizard(props: SessionGraphWizardProps) {
                 {activePerSource.map((sp) => {
                   const { done, value: ratio, status: sourceStatus } = sourceProgress(sp, isDone);
                   const statusLabel = t.wizard.sourceStatus[sourceStatus] ?? sourceStatus;
-                  const counts = `${sp.processed}/${sp.discovered} · ${sp.entries?.toLocaleString() ?? "—"}`;
+                  const counts = `${sp.processed}/${sp.discovered} · ${sp.entries?.toLocaleString(resolvedLocale) ?? "—"}`;
                   return (
                     <div key={sp.source} className="sg-per-source-row">
                       <div className="sg-per-source-top">

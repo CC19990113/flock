@@ -153,6 +153,10 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
   const id = useId();
   const lastFocus = useRef<HTMLElement | null>(null);
   const list = useRef<HTMLElement>(null);
+  const showError = (error: unknown, description?: string) => {
+    const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+    toast.error(message || (resolvedLocale === "zh-CN" ? "目标请求失败" : "Goal request failed"), { description });
+  };
   const [filter, setFilter] = useState<"all" | "active" | "attention">("all");
   const [answerDrafts, setAnswerDrafts] = useState<Record<string, string>>({});
   const [busyGoals, setBusyGoals] = useState(() => new Set<string>());
@@ -345,7 +349,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
       setExtraEventsByGoal((prev) => prev[goalId]?.request === request
         ? { ...prev, [goalId]: { page: prev[goalId].page } }
         : prev);
-      toast.error(err instanceof Error ? err.message : String(err));
+      showError(err);
     }
   };
 
@@ -375,11 +379,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
         }
       }
     } catch (err) {
-      if (mounted.current) {
-        toast.error(err instanceof Error ? err.message : String(err), {
-          description: goals.find((row) => row.goal.id === goalId)?.goal.title,
-        });
-      }
+      if (mounted.current) showError(err, goals.find((row) => row.goal.id === goalId)?.goal.title);
     }
   });
 
@@ -996,9 +996,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                             toast.info(t.goals.deletedGoalToast);
                           } catch (err) {
                             if (mounted.current) {
-                              toast.error(err instanceof Error ? err.message : String(err), {
-                                description: selectedDetail.goal.title,
-                              });
+                              showError(err, selectedDetail.goal.title);
                             }
                           }
                         });
@@ -1162,7 +1160,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                           </span>
                         )}
                         {task.verify_cmd && (
-                          <span className="mono">verify: `{task.verify_cmd}`</span>
+                          <span className="mono">{resolvedLocale === "zh-CN" ? "验证命令" : "verify"}: `{task.verify_cmd}`</span>
                         )}
                         {task.attempt > 0 && (
                           <span>{t.goals.attemptLabel}: {task.attempt}</span>
@@ -1170,7 +1168,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                         {task.retry_count > 0 && (
                           <span>{t.goals.retryLabel}: {task.retry_count}</span>
                         )}
-                        {task.lease_expires_at && task.status === "running" && (
+                        {!!task.lease_expires_at && task.status === "running" && (
                           <span>{t.goals.leaseLabel}: {formatDateTime(task.lease_expires_at, resolvedLocale)}</span>
                         )}
                       </div>

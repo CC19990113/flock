@@ -2769,6 +2769,17 @@ tr:last-child td {
   gap: 8px;
 }
 
+.sg-source-card-head > :first-child {
+  min-width: 0;
+}
+
+.sg-source-name {
+  font-weight: 650;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
 .sg-source-dot {
   width: 8px;
   height: 8px;

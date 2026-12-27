@@ -937,10 +937,17 @@ export const api = {
     ),
 };
 
+function dateFromTimestamp(ts: number): Date | null {
+  if (!Number.isFinite(ts) || ts <= 0) return null;
+  // Legacy Unix seconds have at most ten digits. Milliseconds before
+  // September 2001 can have fewer than thirteen digits.
+  const date = new Date(ts < 10_000_000_000 ? ts * 1000 : ts);
+  return Number.isFinite(date.getTime()) ? date : null;
+}
+
 export function formatTimestamp(ts: number, locale?: string): string {
-  if (!ts) return "—";
-  const ms = ts > 1_000_000_000_000 ? ts : ts * 1000;
-  const d = new Date(ms);
+  const d = dateFromTimestamp(ts);
+  if (!d) return "—";
   return d.toLocaleTimeString(locale || undefined, {
     hour: "2-digit",
     minute: "2-digit",
@@ -949,9 +956,8 @@ export function formatTimestamp(ts: number, locale?: string): string {
 }
 
 export function formatDateTime(ts: number, locale?: string): string {
-  if (!ts) return "—";
-  const ms = ts > 1_000_000_000_000 ? ts : ts * 1000;
-  const d = new Date(ms);
+  const d = dateFromTimestamp(ts);
+  if (!d) return "—";
   return d.toLocaleString(locale || undefined, {
     month: "short",
     day: "numeric",
@@ -969,9 +975,13 @@ export function formatUptime(secs: number): string {
 }
 
 export function formatBytes(bytes: number): string {
-  if (!bytes || bytes <= 0) return "0 B";
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
   if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  let value = bytes / 1024;
+  for (const unit of ["KB", "MB"]) {
+    const rounded = value.toFixed(1);
+    if (Number(rounded) < 1024) return rounded + " " + unit;
+    value /= 1024;
+  }
+  return value.toFixed(2) + " GB";
 }

@@ -1,7 +1,7 @@
 import { Database, Play, RefreshCw, Search, ShieldCheck } from "lucide-react";
 import { formatBytes } from "../../../../api";
 import { Badge, Button, Dialog } from "../../../../components/ui";
-import { fmt } from "../../../../i18n";
+import { formatCounts } from "../../../../formatCounts";
 import { usePreferences } from "../../../../PreferencesContext";
 import { useDesktop, type LegacyOverlayProps } from "../../../../runtime";
 import { SyncAlerts } from "./SyncAlerts";
@@ -61,7 +61,7 @@ function Sources({ wizard }: { wizard: Wizard }) {
                 </span>
                 {row.available ? (
                   <span className={styles.count}>
-                    {fmt(t.sessionsCount, { count: row.session_count })}
+                    {formatCounts(t.sessionsCount, { count: row.session_count })}
                     <span className={styles.secondary}>{formatBytes(row.total_bytes)}</span>
                   </span>
                 ) : <Badge>{t.unavailableBadge}</Badge>}
@@ -87,7 +87,7 @@ function WizardFooter({ wizard, onClose, onOpenSearch }: {
       <>
         {stage === "select" && (
           <span className={styles.summary} role="status">
-            {fmt(t.summarySelected, {
+            {formatCounts(t.summarySelected, {
               sources: selectedSummary.count, sessions: selectedSummary.sessions,
               size: formatBytes(selectedSummary.bytes),
             })}
