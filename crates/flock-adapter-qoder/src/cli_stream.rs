@@ -9,6 +9,7 @@
 //! - Only emits `--dangerously-skip-permissions` when `skip_permissions == true`.
 
 use crate::layout::{QoderCliCommand, is_windows_batch_file, unwrap_windows_cmd_shim};
+use crate::session_log::{tool_call_id, tool_result_is_error, tool_result_payload};
 use flock_core::{FlockError, Result, StreamDeltaKind, StreamDeltaPayload, WsUiEvent};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -195,19 +196,20 @@ impl QoderStreamParser {
 
         let mut deltas = Vec::new();
 
-        if val.get("is_error").and_then(Value::as_bool) == Some(true)
-            || val
-                .get("subtype")
-                .and_then(Value::as_str)
-                .is_some_and(|st| st.starts_with("error"))
+        let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
+        // A tool can fail and still be followed by a successful final result.
+        if ev_type != "tool_result"
+            && (val.get("is_error").and_then(Value::as_bool) == Some(true)
+                || val
+                    .get("subtype")
+                    .and_then(Value::as_str)
+                    .is_some_and(|st| st.starts_with("error")))
         {
             self.is_error = true;
             if let Some(err) = extract_error_text(&val) {
                 self.error_message = Some(err);
             }
         }
-
-        let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
 
         match ev_type {
             "error" => {
@@ -303,11 +305,7 @@ impl QoderStreamParser {
                 if let Some(cb) = ev.get("content_block")
                     && cb.get("type").and_then(Value::as_str) == Some("tool_use")
                 {
-                    let call_id = cb
-                        .get("id")
-                        .or_else(|| cb.get("tool_use_id"))
-                        .and_then(Value::as_str)
-                        .map(str::to_string);
+                    let call_id = tool_call_id(cb);
                     let name = cb
                         .get("name")
                         .or_else(|| cb.get("tool_name"))
@@ -456,12 +454,7 @@ impl QoderStreamParser {
     }
 
     fn handle_tool_use_object(&mut self, obj: &Value, deltas: &mut Vec<StreamDeltaPayload>) {
-        let call_id = obj
-            .get("id")
-            .or_else(|| obj.get("tool_use_id"))
-            .or_else(|| obj.get("call_id"))
-            .and_then(Value::as_str)
-            .map(str::to_string);
+        let call_id = tool_call_id(obj);
         let name = obj
             .get("name")
             .or_else(|| obj.get("tool_name"))
@@ -502,12 +495,7 @@ impl QoderStreamParser {
     }
 
     fn handle_tool_result_object(&mut self, obj: &Value, deltas: &mut Vec<StreamDeltaPayload>) {
-        let call_id = obj
-            .get("tool_use_id")
-            .or_else(|| obj.get("call_id"))
-            .or_else(|| obj.get("id"))
-            .and_then(Value::as_str)
-            .map(str::to_string);
+        let call_id = tool_call_id(obj);
         let resolved_name = obj
             .get("name")
             .or_else(|| obj.get("tool_name"))
@@ -518,13 +506,10 @@ impl QoderStreamParser {
                     .as_ref()
                     .and_then(|cid| self.tool_names.get(cid).cloned())
             });
-        let output = obj
-            .get("content")
-            .or_else(|| obj.get("result"))
-            .or_else(|| obj.get("output"))
+        let output = tool_result_payload(obj)
             .map(extract_any_text)
             .unwrap_or_default();
-        let is_error = obj.get("is_error").and_then(Value::as_bool);
+        let is_error = tool_result_is_error(obj);
 
         if is_error != Some(true)
             && resolved_name
