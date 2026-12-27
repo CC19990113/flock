@@ -130,6 +130,9 @@ pub struct ActiveGoalDispatch {
     pub done_rx: tokio::sync::watch::Receiver<bool>,
 }
 
+type SessionGraphDbStamp = (Option<(SystemTime, u64)>, Option<(SystemTime, u64)>);
+type SessionListSender = broadcast::Sender<std::result::Result<Vec<SessionRef>, String>>;
+
 pub struct HubState {
     pub store: FlockStore,
     pub started_at: Instant,
@@ -167,15 +170,11 @@ pub struct HubState {
     pub federation: Arc<FederationManager>,
     pub web_ui_sessions: Arc<crate::web_ui::WebUiSessionStore>,
     /// Cached `sessiongraph.db` timeline rows per source keyed by `(db, wal)` stamp.
-    sg_timeline_cache: std::sync::Mutex<
-        HashMap<String, ((Option<(SystemTime, u64)>, Option<(SystemTime, u64)>), Vec<SessionRef>)>,
-    >,
+    sg_timeline_cache: std::sync::Mutex<HashMap<String, (SessionGraphDbStamp, Vec<SessionRef>)>>,
     /// Short-TTL cache for remote federation `list_sessions` responses keyed by canonical `peer_id`.
     remote_sessions_cache: RwLock<HashMap<String, (Instant, Vec<SessionRef>)>>,
     /// Single-flight map coalescing concurrent `list_sessions` calls for the same `peer_id`.
-    sessions_inflight: tokio::sync::Mutex<
-        HashMap<String, tokio::sync::broadcast::Sender<std::result::Result<Vec<SessionRef>, String>>>,
-    >,
+    sessions_inflight: tokio::sync::Mutex<HashMap<String, SessionListSender>>,
     /// Deep-sleep state flags & coordination.
     pub sleeping: Arc<AtomicBool>,
     pub last_activity_ms: AtomicI64,
@@ -1649,12 +1648,14 @@ impl HubState {
             .active_room_peer_sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if map.len() > 512 && !map.contains_key(&(rid.to_string(), pid.to_string())) {
-            if let Some(first_key) = map.keys().next().cloned() {
-                map.remove(&first_key);
-            }
+        let key = (rid.to_string(), pid.to_string());
+        if map.len() > 512
+            && !map.contains_key(&key)
+            && let Some(first_key) = map.keys().next().cloned()
+        {
+            map.remove(&first_key);
         }
-        map.insert((rid.to_string(), pid.to_string()), sid.to_string());
+        map.insert(key, sid.to_string());
     }
 
     pub fn latest_active_room_peer_session(&self, room_id: &str, peer_id: &str) -> Option<String> {
@@ -2106,7 +2107,7 @@ impl HubState {
         fetch_res.map(|rows| apply_session_filter(rows, filter))
     }
 
-    fn sessiongraph_db_stamp(&self) -> (Option<(SystemTime, u64)>, Option<(SystemTime, u64)>) {
+    fn sessiongraph_db_stamp(&self) -> SessionGraphDbStamp {
         let db = self.sessiongraph.index_path();
         let wal = PathBuf::from(format!("{}-wal", db.display()));
         let meta = |p: &std::path::Path| {
@@ -2327,15 +2328,14 @@ impl HubState {
         peer_id: &str,
         session_id: &str,
     ) -> Option<String> {
-        if let Ok(Some(stored)) = self.store.get_session(peer_id, session_id) {
-            if let Some(wp) = stored
+        if let Ok(Some(stored)) = self.store.get_session(peer_id, session_id)
+            && let Some(wp) = stored
                 .workspace_path
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-            {
-                return Some(wp.to_string());
-            }
+        {
+            return Some(wp.to_string());
         }
 
         let sg = Arc::clone(&self.sessiongraph);
@@ -2387,10 +2387,8 @@ fn apply_session_filter(sessions: Vec<SessionRef>, filter: &SessionFilter) -> Ve
     sessions
         .into_iter()
         .filter(|s| {
-            if let Some(rs) = filter.run_state {
-                if s.run_state != rs {
-                    return false;
-                }
+            if filter.run_state.is_some_and(|rs| s.run_state != rs) {
+                return false;
             }
             if let Some(ref wp) = wp_needle {
                 let matches_wp = s.workspace_path.as_deref().is_some_and(|w| {

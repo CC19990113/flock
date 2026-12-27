@@ -217,13 +217,12 @@ async fn validate_and_enqueue_inner(
     }
 
     if existed {
-        if let Some(ref new_title) = explicit_title {
-            if room.title == room.id || room.title.starts_with("Room ") {
-                if let Some(updated) = state.store.update_room(&room.id, Some(new_title), None)? {
-                    room = updated;
-                    state.broadcast_ui(WsUiEvent::RoomUpdated(room.clone()));
-                }
-            }
+        if let Some(ref new_title) = explicit_title
+            && (room.title == room.id || room.title.starts_with("Room "))
+            && let Some(updated) = state.store.update_room(&room.id, Some(new_title), None)?
+        {
+            room = updated;
+            state.broadcast_ui(WsUiEvent::RoomUpdated(room.clone()));
         }
     } else {
         state.broadcast_ui(WsUiEvent::RoomUpdated(room.clone()));
@@ -322,22 +321,22 @@ async fn validate_and_enqueue_inner(
             )));
         }
 
-        if !is_human {
-            if let Some(ref allowed) = target_peer.permissions.allowed_callers {
-                let caller_allowed = allowed.iter().any(|c| {
-                    c == &from_peer
-                        || state
-                            .store
-                            .resolve_peer(c)
-                            .ok()
-                            .flatten()
-                            .is_some_and(|p| p.id == from_peer)
-                });
-                if !caller_allowed {
-                    return Err(FlockError::PermissionDenied(format!(
-                        "peer '{from_peer}' is not in allowed_callers of '{canonical_target_id}'"
-                    )));
-                }
+        if !is_human
+            && let Some(ref allowed) = target_peer.permissions.allowed_callers
+        {
+            let caller_allowed = allowed.iter().any(|c| {
+                c == &from_peer
+                    || state
+                        .store
+                        .resolve_peer(c)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|p| p.id == from_peer)
+            });
+            if !caller_allowed {
+                return Err(FlockError::PermissionDenied(format!(
+                    "peer '{from_peer}' is not in allowed_callers of '{canonical_target_id}'"
+                )));
             }
         }
 
@@ -436,10 +435,10 @@ async fn validate_and_enqueue_inner(
         created_at: now_ms,
     };
     state.store.insert_message(&message)?;
-    if let Some(ref caller) = caller_profile {
-        if let Some(adapter) = state.runtime_adapter(caller.harness_kind) {
-            adapter.on_outbound_message(&from_peer, &message).await;
-        }
+    if let Some(ref caller) = caller_profile
+        && let Some(adapter) = state.runtime_adapter(caller.harness_kind)
+    {
+        adapter.on_outbound_message(&from_peer, &message).await;
     }
     state.broadcast_ui(WsUiEvent::MessageCreated(message.clone()));
 
@@ -567,7 +566,7 @@ async fn validate_and_enqueue_inner(
     }
     state.schedule_background_index();
 
-    let hints = build_send_workspace_hints(&state, &deliveries).await;
+    let hints = build_send_workspace_hints(state, &deliveries).await;
 
     Ok(SendMessageResponse {
         message_id: message.id,
@@ -727,13 +726,12 @@ fn is_session_owned_by_other_peer(
     {
         return false;
     }
-    if let Ok(all_sessions) = state.store.list_sessions(None) {
-        if all_sessions
+    if let Ok(all_sessions) = state.store.list_sessions(None)
+        && all_sessions
             .iter()
             .any(|s| s.session_id == trimmed && s.peer_id != peer_id)
-        {
-            return true;
-        }
+    {
+        return true;
     }
     if recent_msgs
         .iter()
@@ -885,38 +883,35 @@ async fn resolve_initial_session(
             let mut fallback_room_workspace: Option<String> = None;
 
             // 1. Reply-to affinity: if replying to a specific message from `peer`, route back to its `from_session`
-            if let Some(parent_id) = reply_to {
-                if let Some(parent) = state.store.get_message(parent_id)? {
-                    if parent.from_peer == peer.id {
-                        if let Some(sid) = parent.from_session.filter(|s| !s.trim().is_empty()) {
-                            if !is_session_owned_by_other_peer(
-                                state,
-                                &peer.id,
-                                &sid,
-                                room_id,
-                                &room_msgs,
-                                &recent_deliveries,
-                            ) {
-                                let can_resume = if peer.permissions.allow_new_session
-                                    && let Some(adapter) = state.runtime_adapter(peer.harness_kind)
-                                {
-                                    adapter.can_resume_session(peer, &sid).await
-                                } else {
-                                    true
-                                };
-                                if can_resume {
-                                    return Ok(Some(sid));
-                                }
-                                if fallback_room_workspace.is_none()
-                                    && let Some(ws) =
-                                        state.resolve_session_workspace(&peer.id, &sid).await
-                                    && !is_scratch_or_sentinel_workspace(&ws)
-                                {
-                                    fallback_room_workspace = Some(ws);
-                                }
-                            }
-                        }
-                    }
+            if let Some(parent_id) = reply_to
+                && let Some(parent) = state.store.get_message(parent_id)?
+                && parent.from_peer == peer.id
+                && let Some(sid) = parent.from_session.filter(|s| !s.trim().is_empty())
+                && !is_session_owned_by_other_peer(
+                    state,
+                    &peer.id,
+                    &sid,
+                    room_id,
+                    &room_msgs,
+                    &recent_deliveries,
+                )
+            {
+                let can_resume = if peer.permissions.allow_new_session
+                    && let Some(adapter) = state.runtime_adapter(peer.harness_kind)
+                {
+                    adapter.can_resume_session(peer, &sid).await
+                } else {
+                    true
+                };
+                if can_resume {
+                    return Ok(Some(sid));
+                }
+                if fallback_room_workspace.is_none()
+                    && let Some(ws) =
+                        state.resolve_session_workspace(&peer.id, &sid).await
+                    && !is_scratch_or_sentinel_workspace(&ws)
+                {
+                    fallback_room_workspace = Some(ws);
                 }
             }
 
@@ -1258,12 +1253,12 @@ pub async fn run_queue_tick(state: &Arc<HubState>) -> Result<Option<Instant>> {
             if delivery_targets_cloud_pull(state, &d) {
                 continue;
             }
-            if d.status == DeliveryStatus::Debouncing
+            let needs_update = d.status == DeliveryStatus::Debouncing
                 || d.status == DeliveryStatus::Queued
                 || (d.status == DeliveryStatus::WaitingIdle
-                    && d.wait_reason.as_deref() != Some(paused_reason))
-            {
-                if let Some(updated) = state.store.update_delivery(
+                    && d.wait_reason.as_deref() != Some(paused_reason));
+            if needs_update
+                && let Some(updated) = state.store.update_delivery(
                     &d.id,
                     DeliveryStatus::WaitingIdle,
                     None,
@@ -1271,14 +1266,14 @@ pub async fn run_queue_tick(state: &Arc<HubState>) -> Result<Option<Instant>> {
                     None,
                     Some(None),
                     None,
-                )? {
-                    let updated = state
-                        .store
-                        .set_delivery_wait_reason(&updated.id, Some(paused_reason))?
-                        .unwrap_or(updated);
-                    state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated.clone()));
-                    notify_origin_delivery_status(state, &updated);
-                }
+                )?
+            {
+                let updated = state
+                    .store
+                    .set_delivery_wait_reason(&updated.id, Some(paused_reason))?
+                    .unwrap_or(updated);
+                state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated.clone()));
+                notify_origin_delivery_status(state, &updated);
             }
         }
         return Ok(None);
@@ -1297,46 +1292,47 @@ pub async fn run_queue_tick(state: &Arc<HubState>) -> Result<Option<Instant>> {
         if delivery_targets_cloud_pull(state, &d) {
             continue;
         }
-        if let Some(retry_at) = d.next_retry_at {
-            if retry_at > now_ms {
-                earliest_deadline_ms =
-                    Some(earliest_deadline_ms.map_or(retry_at, |m| m.min(retry_at)));
-                continue;
-            }
+        if let Some(retry_at) = d.next_retry_at
+            && retry_at > now_ms
+        {
+            earliest_deadline_ms =
+                Some(earliest_deadline_ms.map_or(retry_at, |m| m.min(retry_at)));
+            continue;
         }
-        if d.target_session.is_none() && matches!(d.session_strategy, SessionStrategy::Auto) {
-            if let Ok(Some(peer)) = state.store.get_peer(&d.target_peer) {
-                let msg = state.store.get_message(&d.message_id).ok().flatten();
-                let reply_to = msg.as_ref().and_then(|m| m.reply_to.as_deref());
-                let from_peer = msg
-                    .as_ref()
-                    .map(|m| m.from_peer.as_str())
-                    .unwrap_or(d.from_peer.as_str());
-                let from_session = msg.as_ref().and_then(|m| m.from_session.as_deref());
-                if let Ok(Some(resolved)) = resolve_initial_session(
-                    state,
-                    &peer,
-                    &d.session_strategy,
-                    &d.room_id,
-                    reply_to,
-                    from_peer,
-                    from_session,
-                )
-                .await
-                {
-                    if let Ok(Some(updated)) = state.store.update_delivery(
-                        &d.id,
-                        d.status,
-                        Some(&resolved),
-                        None,
-                        None,
-                        None,
-                        None,
-                    ) {
-                        d = updated;
-                    } else {
-                        d.target_session = Some(resolved);
-                    }
+        if d.target_session.is_none()
+            && matches!(d.session_strategy, SessionStrategy::Auto)
+            && let Ok(Some(peer)) = state.store.get_peer(&d.target_peer)
+        {
+            let msg = state.store.get_message(&d.message_id).ok().flatten();
+            let reply_to = msg.as_ref().and_then(|m| m.reply_to.as_deref());
+            let from_peer = msg
+                .as_ref()
+                .map(|m| m.from_peer.as_str())
+                .unwrap_or(d.from_peer.as_str());
+            let from_session = msg.as_ref().and_then(|m| m.from_session.as_deref());
+            if let Ok(Some(resolved)) = resolve_initial_session(
+                state,
+                &peer,
+                &d.session_strategy,
+                &d.room_id,
+                reply_to,
+                from_peer,
+                from_session,
+            )
+            .await
+            {
+                if let Ok(Some(updated)) = state.store.update_delivery(
+                    &d.id,
+                    d.status,
+                    Some(&resolved),
+                    None,
+                    None,
+                    None,
+                    None,
+                ) {
+                    d = updated;
+                } else {
+                    d.target_session = Some(resolved);
                 }
             }
         }
@@ -1398,8 +1394,8 @@ pub async fn run_queue_tick(state: &Arc<HubState>) -> Result<Option<Instant>> {
                 let needs_update = d.status != DeliveryStatus::WaitingIdle
                     || d.debounce_until.is_some()
                     || d.wait_reason.as_deref() != Some(reason.as_str());
-                if needs_update {
-                    if let Some(updated) = state.store.update_delivery(
+                if needs_update
+                    && let Some(updated) = state.store.update_delivery(
                         &d.id,
                         DeliveryStatus::WaitingIdle,
                         None,
@@ -1407,14 +1403,14 @@ pub async fn run_queue_tick(state: &Arc<HubState>) -> Result<Option<Instant>> {
                         None,
                         Some(None),
                         None,
-                    )? {
-                        let updated = state
-                            .store
-                            .set_delivery_wait_reason(&updated.id, Some(&reason))?
-                            .unwrap_or(updated);
-                        state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated.clone()));
-                        notify_origin_delivery_status(state, &updated);
-                    }
+                    )?
+                {
+                    let updated = state
+                        .store
+                        .set_delivery_wait_reason(&updated.id, Some(&reason))?
+                        .unwrap_or(updated);
+                    state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated.clone()));
+                    notify_origin_delivery_status(state, &updated);
                 }
             }
             continue;
@@ -1923,29 +1919,28 @@ pub(crate) async fn dispatch_runtime_adapter_with_timeout_or_busy(
         .await?;
     }
 
-    if outcome.channel == "cli" {
-        if let Some(ref sid) = delivered_session {
-            let existing = state.store.get_session(&peer.id, sid).ok().flatten();
-            let idle_session = SessionRef {
-                peer_id: peer.id.clone(),
-                session_id: sid.clone(),
-                title: existing.as_ref().and_then(|s| s.title.clone()),
-                workspace_path: existing.as_ref().and_then(|s| s.workspace_path.clone()),
-                run_state: RunState::Idle,
-                updated_at: now_unix_secs(),
-                summary: outcome
-                    .direct_reply
-                    .as_deref()
-                    .and_then(|r| summarize_cli_reply(r.trim()))
-                    .or_else(|| existing.and_then(|s| s.summary)),
-            
-                    stalled: false,
-                    busy_since: None,
-                };
-            let _ = state.store.upsert_session(&idle_session);
-            state.broadcast_ui(WsUiEvent::SessionUpdated(idle_session));
-            state.queue_notify.notify_one();
-        }
+    if outcome.channel == "cli"
+        && let Some(ref sid) = delivered_session
+    {
+        let existing = state.store.get_session(&peer.id, sid).ok().flatten();
+        let idle_session = SessionRef {
+            peer_id: peer.id.clone(),
+            session_id: sid.clone(),
+            title: existing.as_ref().and_then(|s| s.title.clone()),
+            workspace_path: existing.as_ref().and_then(|s| s.workspace_path.clone()),
+            run_state: RunState::Idle,
+            updated_at: now_unix_secs(),
+            summary: outcome
+                .direct_reply
+                .as_deref()
+                .and_then(|r| summarize_cli_reply(r.trim()))
+                .or_else(|| existing.and_then(|s| s.summary)),
+            stalled: false,
+            busy_since: None,
+        };
+        let _ = state.store.upsert_session(&idle_session);
+        state.broadcast_ui(WsUiEvent::SessionUpdated(idle_session));
+        state.queue_notify.notify_one();
     }
 
     Ok(RuntimeDispatchResult::Delivered {
@@ -2258,10 +2253,10 @@ fn compute_autonomous_hop_count(
     if is_human {
         return 0;
     }
-    if let Some(latest) = latest_room_msg {
-        if now_ms.saturating_sub(latest.created_at) >= HOP_ROOM_COOLDOWN_MS {
-            return 1;
-        }
+    if let Some(latest) = latest_room_msg
+        && now_ms.saturating_sub(latest.created_at) >= HOP_ROOM_COOLDOWN_MS
+    {
+        return 1;
     }
     if let Some(parent) = parent_msg {
         return parent.hop_count.saturating_add(1);

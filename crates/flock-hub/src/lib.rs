@@ -124,68 +124,64 @@ async fn antigravity_adapter_hook_bridge(
 
         if ((is_stop && !continuation_active) || is_pre_invocation_first)
             && !state.store.is_paused().unwrap_or(false)
+            && let Some(conv_id) = conv_id
+            // Staging while a waiter is listening could reset its deliveries to WaitingIdle
+            // and cause duplicate delivery.
+            && !state.antigravity_adapter().inbox().has_waiter(conv_id).await
+            && let Ok(pending) = state.store.list_pending_deliveries()
         {
-            if let Some(conv_id) = conv_id {
-                // If an active wait-inbox / flock_wait_inbox waiter is listening on `conv_id`,
-                // skip staging in the hook bridge to avoid waking the waiter and then resetting
-                // deliveries to WaitingIdle (which would cause duplicate delivery).
-                if !state.antigravity_adapter().inbox().has_waiter(conv_id).await {
-                    if let Ok(pending) = state.store.list_pending_deliveries() {
-                        let mut staged_msgs = Vec::new();
-                        for d in pending {
-                            let Some(peer) = state
-                                .store
-                                .get_peer(&d.target_peer)
-                                .ok()
-                                .flatten()
-                                .filter(|p| {
-                                    p.harness_kind == HarnessKind::Antigravity
-                                        && p.permissions.dispatch_preference
-                                            != DispatchPreference::CliOnly
-                                })
-                            else {
-                                continue;
-                            };
-                            let matches_session = match d.target_session.as_deref() {
-                                Some(sid) => sid == conv_id,
-                                None => {
-                                    // On PreInvocation only drain deliveries explicitly pinned to
-                                    // this conversation so Auto deliveries are never hijacked.
-                                    !is_pre_invocation_first
-                                        && matches!(d.session_strategy, SessionStrategy::Auto)
-                                        && peer.permissions.allow_reuse_session
-                                }
-                            };
-                            if !matches_session {
-                                continue;
-                            }
-                            let Ok(Some(msg)) = state.store.get_message(&d.message_id) else {
-                                continue;
-                            };
-                            if let Ok(Some(dispatched)) = state.store.update_delivery(
-                                &d.id,
-                                DeliveryStatus::Dispatched,
-                                Some(conv_id),
-                                Some(d.attempts + 1),
-                                None,
-                                Some(None),
-                                None,
-                            ) {
-                                state.broadcast_ui(WsUiEvent::DeliveryUpdated(dispatched.clone()));
-                                staged_deliveries.push((dispatched, conv_id.to_string()));
-                                staged_msgs.push(msg);
-                            }
-                        }
-                        if !staged_msgs.is_empty() {
-                            staged_for_pre_invocation = is_pre_invocation_first;
-                            state
-                                .antigravity_adapter()
-                                .inbox()
-                                .push_messages(conv_id, staged_msgs)
-                                .await;
-                        }
+            let mut staged_msgs = Vec::new();
+            for d in pending {
+                let Some(peer) = state
+                    .store
+                    .get_peer(&d.target_peer)
+                    .ok()
+                    .flatten()
+                    .filter(|p| {
+                        p.harness_kind == HarnessKind::Antigravity
+                            && p.permissions.dispatch_preference
+                                != DispatchPreference::CliOnly
+                    })
+                else {
+                    continue;
+                };
+                let matches_session = match d.target_session.as_deref() {
+                    Some(sid) => sid == conv_id,
+                    None => {
+                        // On PreInvocation only drain deliveries explicitly pinned to
+                        // this conversation so Auto deliveries are never hijacked.
+                        !is_pre_invocation_first
+                            && matches!(d.session_strategy, SessionStrategy::Auto)
+                            && peer.permissions.allow_reuse_session
                     }
+                };
+                if !matches_session {
+                    continue;
                 }
+                let Ok(Some(msg)) = state.store.get_message(&d.message_id) else {
+                    continue;
+                };
+                if let Ok(Some(dispatched)) = state.store.update_delivery(
+                    &d.id,
+                    DeliveryStatus::Dispatched,
+                    Some(conv_id),
+                    Some(d.attempts + 1),
+                    None,
+                    Some(None),
+                    None,
+                ) {
+                    state.broadcast_ui(WsUiEvent::DeliveryUpdated(dispatched.clone()));
+                    staged_deliveries.push((dispatched, conv_id.to_string()));
+                    staged_msgs.push(msg);
+                }
+            }
+            if !staged_msgs.is_empty() {
+                staged_for_pre_invocation = is_pre_invocation_first;
+                state
+                    .antigravity_adapter()
+                    .inbox()
+                    .push_messages(conv_id, staged_msgs)
+                    .await;
             }
         }
     }

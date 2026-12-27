@@ -19,11 +19,13 @@ use tokio::sync::{Mutex, RwLock, oneshot};
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
+type PendingRequests = Arc<Mutex<HashMap<i64, oneshot::Sender<std::result::Result<Value, String>>>>>;
+
 enum ClientBackend {
     Stdio {
         stdin: ChildStdin,
-        child: Child,
-        pending: Arc<Mutex<HashMap<i64, oneshot::Sender<std::result::Result<Value, String>>>>>,
+        child: Box<Child>,
+        pending: PendingRequests,
         stderr_tail: Arc<Mutex<VecDeque<String>>>,
         _reader_task: tokio::task::JoinHandle<()>,
         _stderr_task: tokio::task::JoinHandle<()>,
@@ -38,7 +40,7 @@ enum ClientBackend {
         post_url: String,
         headers: HeaderMap,
         http: reqwest::Client,
-        pending: Arc<Mutex<HashMap<i64, oneshot::Sender<std::result::Result<Value, String>>>>>,
+        pending: PendingRequests,
         _sse_task: tokio::task::JoinHandle<()>,
     },
 }
@@ -208,13 +210,12 @@ impl LiveMcpConnection {
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                if ctype.contains("application/json") {
-                    if let Ok(val) = resp.json::<Value>().await {
-                        if val.get("id").is_some() {
-                            pending.lock().await.remove(&id);
-                            return extract_jsonrpc_result(val);
-                        }
-                    }
+                if ctype.contains("application/json")
+                    && let Ok(val) = resp.json::<Value>().await
+                    && val.get("id").is_some()
+                {
+                    pending.lock().await.remove(&id);
+                    return extract_jsonrpc_result(val);
                 }
                 let rpc_val = match tokio::time::timeout(timeout, rx).await {
                     Ok(Ok(Ok(val))) => val,
@@ -398,9 +399,7 @@ async fn connect_and_initialize(
                 FlockError::Internal("MCP child missing piped stderr".to_string())
             })?;
 
-            let pending: Arc<
-                Mutex<HashMap<i64, oneshot::Sender<std::result::Result<Value, String>>>>,
-            > = Arc::new(Mutex::new(HashMap::new()));
+            let pending: PendingRequests = Arc::new(Mutex::new(HashMap::new()));
             let stderr_tail = Arc::new(Mutex::new(VecDeque::with_capacity(20)));
 
             let pending_reader = Arc::clone(&pending);
@@ -411,12 +410,11 @@ async fn connect_and_initialize(
                     if trimmed.is_empty() {
                         continue;
                     }
-                    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-                        if let Some(id) = val.get("id").and_then(Value::as_i64) {
-                            if let Some(tx) = pending_reader.lock().await.remove(&id) {
-                                let _ = tx.send(Ok(val));
-                            }
-                        }
+                    if let Ok(val) = serde_json::from_str::<Value>(trimmed)
+                        && let Some(id) = val.get("id").and_then(Value::as_i64)
+                        && let Some(tx) = pending_reader.lock().await.remove(&id)
+                    {
+                        let _ = tx.send(Ok(val));
                     }
                 }
                 let mut map = pending_reader.lock().await;
@@ -439,7 +437,7 @@ async fn connect_and_initialize(
 
             ClientBackend::Stdio {
                 stdin,
-                child,
+                child: Box::new(child),
                 pending,
                 stderr_tail,
                 _reader_task: reader_task,
@@ -474,9 +472,7 @@ async fn connect_and_initialize(
                 FlockError::InvalidRequest(format!("invalid MCP SSE url `{url}`: {e}"))
             })?;
             let (ep_tx, ep_rx) = oneshot::channel::<std::result::Result<String, String>>();
-            let pending: Arc<
-                Mutex<HashMap<i64, oneshot::Sender<std::result::Result<Value, String>>>>,
-            > = Arc::new(Mutex::new(HashMap::new()));
+            let pending: PendingRequests = Arc::new(Mutex::new(HashMap::new()));
             let pending_clone = Arc::clone(&pending);
 
             let sse_task = tokio::spawn(async move {
@@ -506,12 +502,11 @@ async fn connect_and_initialize(
                                         .unwrap_or_else(|_| data.to_string());
                                     let _ = tx.send(Ok(resolved));
                                 }
-                            } else if let Ok(val) = serde_json::from_str::<Value>(data) {
-                                if let Some(id) = val.get("id").and_then(Value::as_i64) {
-                                    if let Some(tx) = pending_clone.lock().await.remove(&id) {
-                                        let _ = tx.send(Ok(val));
-                                    }
-                                }
+                            } else if let Ok(val) = serde_json::from_str::<Value>(data)
+                                && let Some(id) = val.get("id").and_then(Value::as_i64)
+                                && let Some(tx) = pending_clone.lock().await.remove(&id)
+                            {
+                                let _ = tx.send(Ok(val));
                             }
                         }
                     }
@@ -638,10 +633,11 @@ impl McpHubRuntime {
 
         let mut expired = Vec::new();
         for (id, conn_arc) in candidates {
-            if let Ok(conn) = conn_arc.try_lock() {
-                if !conn.keep_alive && conn.last_used.elapsed() >= conn.idle_timeout {
-                    expired.push(id);
-                }
+            if let Ok(conn) = conn_arc.try_lock()
+                && !conn.keep_alive
+                && conn.last_used.elapsed() >= conn.idle_timeout
+            {
+                expired.push(id);
             }
         }
 
@@ -875,10 +871,8 @@ impl McpHubRuntime {
             if !Self::server_allowed_for_peer(srv, peer_id) {
                 continue;
             }
-            if let Some(target) = filter_srv {
-                if id != target {
-                    continue;
-                }
+            if filter_srv.is_some_and(|target| id != target) {
+                continue;
             }
 
             let cached = cache.servers.get(id);
