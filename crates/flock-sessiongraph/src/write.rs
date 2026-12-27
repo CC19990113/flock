@@ -1,30 +1,50 @@
 //! Atomic SQLite index writer (force rebuild via `.tmp` + rename, or incremental transaction).
 
-use std::collections::HashMap;
-use std::fs;
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params, params_from_iter};
 use serde_json::json;
 
 use crate::digest::{
-    build_entry_fts_text, build_fts_source_text, extract_digests_from_entries_with_workspace,
-    extract_session_digests_with_workspace, extract_touched_paths, is_virtual_device_path,
-    DigestInputEntry, SessionDigestChunk,
+    DigestInputEntry, SessionDigestChunk, build_entry_fts_text, build_fts_source_text,
+    extract_digests_from_entries_with_workspace, extract_session_digests_with_workspace,
+    extract_touched_paths, is_virtual_device_path,
 };
-use crate::embed::{quantize_i8, HashedCharNgramEmbedder, LocalEmbedder};
+use crate::embed::{HashedCharNgramEmbedder, LocalEmbedder, quantize_i8};
 use crate::parse::{ParsedEntry, ParsedSession};
 use crate::redact;
 use crate::scan::DiscoveredWorkspace;
 use crate::tokenize;
 
 /// Current on-disk schema version.
-pub const SCHEMA_VERSION: i64 = 6;
-/// Oldest schema version supported for read-only queries and in-place migration.
+pub const SCHEMA_VERSION: i64 = 7;
+/// Oldest schema version supported for read-only queries. All writes require v7.
 pub const MIN_READABLE_SCHEMA_VERSION: i64 = 4;
 
 pub(crate) fn is_supported_schema_version(version: i64) -> bool {
     matches!(version, MIN_READABLE_SCHEMA_VERSION..=SCHEMA_VERSION)
+}
+
+/// Result of inspecting an index. Only absence or a known older version permits
+/// an automatic rebuild. A busy, unrecognized or newer database is left alone.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum IndexState {
+    #[error("SESSIONGRAPH_NOT_FOUND: no session index")]
+    NotFound,
+    #[error("valid session index")]
+    Valid,
+    #[error("SESSIONGRAPH_UNSUPPORTED_NEWER: schema {found} exceeds supported version {supported}")]
+    UnsupportedNewer { found: i64, supported: i64 },
+    #[error("SESSIONGRAPH_CORRUPT: {0}")]
+    Corrupt(String),
+    #[error("SESSIONGRAPH_BUSY: {0}")]
+    Busy(String),
+    #[error("{0}")]
+    Io(String),
 }
 
 /// Prefix of synthetic live session markers (preserved across file scans).
@@ -49,8 +69,9 @@ pub const SCHEMA_STATEMENTS: &[&str] = &[
      value TEXT NOT NULL
    )",
     "CREATE TABLE IF NOT EXISTS session (
-     id TEXT PRIMARY KEY,
+     id TEXT PRIMARY KEY NOT NULL,
      source TEXT NOT NULL,
+     source_key TEXT NOT NULL UNIQUE DEFAULT '',
      workspace TEXT NOT NULL,
      title TEXT,
      created_at INTEGER NOT NULL,
@@ -75,9 +96,27 @@ pub const SCHEMA_STATEMENTS: &[&str] = &[
      clipped INTEGER NOT NULL DEFAULT 0,
      raw_seq INTEGER
    )",
-    "CREATE INDEX IF NOT EXISTS idx_entry_session ON entry (session_id, seq)",
-    "CREATE INDEX IF NOT EXISTS idx_session_last ON session (last_at DESC)",
-    "CREATE INDEX IF NOT EXISTS idx_session_workspace ON session (workspace, last_at DESC)",
+    // Older SQL clients omit source_key. Keep their display path and derive a
+    // non-empty key for ordinary paths. The Rust writer always supplies the key.
+    "CREATE TRIGGER IF NOT EXISTS session_source_key_ai AFTER INSERT ON session
+       WHEN new.source_key = '' BEGIN
+         UPDATE session SET source_key = (
+           WITH raw(p) AS (SELECT replace(new.source_path, char(92), '/')),
+           path(p) AS (SELECT CASE
+             WHEN substr(p,1,8) = '//?/UNC/' THEN '//' || substr(p,9)
+             WHEN substr(p,1,4) = '//?/' THEN substr(p,5)
+             ELSE p END FROM raw)
+           SELECT CASE WHEN p GLOB '[A-Za-z]:/*'
+             THEN lower(substr(p,1,1)) || ':/' || rtrim(substr(p,4), '/')
+             WHEN p = '/' THEN p ELSE rtrim(p, '/') END FROM path
+         ) WHERE rowid = new.rowid;
+       END",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_entry_session ON entry (session_id, seq)",
+    "CREATE INDEX IF NOT EXISTS idx_session_parent ON session (parent_session, created_at, id)",
+    "CREATE INDEX IF NOT EXISTS idx_session_timeline ON session (last_at DESC, id)",
+    "CREATE INDEX IF NOT EXISTS idx_session_workspace ON session (workspace, last_at DESC, id)",
+    "CREATE INDEX IF NOT EXISTS idx_session_workspaces ON session (workspace, source, entries, created_at, last_at)",
+    "CREATE INDEX IF NOT EXISTS idx_session_status ON session (source, last_at DESC, id, entries)",
     "CREATE TABLE IF NOT EXISTS session_file (
      path TEXT NOT NULL,
      session_id TEXT NOT NULL,
@@ -130,31 +169,135 @@ pub const SCHEMA_STATEMENTS: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS idx_digest_session ON session_digest (session_id, chunk_idx)",
     "CREATE INDEX IF NOT EXISTS idx_digest_source_ws ON session_digest (source, workspace, end_time DESC)",
     "CREATE INDEX IF NOT EXISTS idx_digest_end_time ON session_digest (end_time DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_vec_cache ON session_digest (end_time DESC, chunk_idx, id)
+       WHERE length(vec_blob) > 0 AND vec_norm > 0.0",
     "CREATE VIRTUAL TABLE IF NOT EXISTS digest_fts USING fts5(
      tokens,
      content = '',
      contentless_delete = 1,
      tokenize = 'unicode61 remove_diacritics 0'
    )",
+    "CREATE TABLE IF NOT EXISTS observations (
+     id TEXT PRIMARY KEY NOT NULL,
+     session_id TEXT NOT NULL,
+     source TEXT NOT NULL,
+     workspace TEXT NOT NULL,
+     obs_type TEXT NOT NULL CHECK (obs_type IN ('decision','bugfix','feature','refactor','discovery','change')),
+     title TEXT NOT NULL DEFAULT '',
+     subtitle TEXT NOT NULL DEFAULT '',
+     narrative TEXT NOT NULL DEFAULT '',
+     facts_json TEXT NOT NULL DEFAULT '[]',
+     concepts_json TEXT NOT NULL DEFAULT '[]',
+     files_read_json TEXT NOT NULL DEFAULT '[]',
+     files_modified_json TEXT NOT NULL DEFAULT '[]',
+     evidence_seq_start INTEGER,
+     evidence_seq_end INTEGER,
+     embedder_model_id TEXT,
+     embedding_dim INTEGER NOT NULL DEFAULT 0,
+     embedding_i8 BLOB,
+     created_at_ms INTEGER NOT NULL
+   )",
+    "CREATE INDEX IF NOT EXISTS idx_observations_session ON observations (session_id, created_at_ms DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_observations_created ON observations (created_at_ms)",
+    "CREATE INDEX IF NOT EXISTS idx_observations_workspace ON observations (workspace, created_at_ms DESC)",
+    "CREATE VIRTUAL TABLE IF NOT EXISTS observations_fts USING fts5(
+     id UNINDEXED,
+     session_id UNINDEXED,
+     source,
+     workspace,
+     obs_type,
+     title,
+     subtitle,
+     narrative,
+     facts_json,
+     concepts_json,
+     files_read_json,
+     files_modified_json,
+     content = '',
+     contentless_delete = 1,
+     tokenize = 'unicode61 remove_diacritics 0'
+   )",
+    "CREATE TRIGGER IF NOT EXISTS observations_ai AFTER INSERT ON observations BEGIN
+       INSERT INTO observations_fts(rowid, id, session_id, source, workspace, obs_type, title, subtitle, narrative,
+         facts_json, concepts_json, files_read_json, files_modified_json)
+       VALUES (new.rowid, new.id, new.session_id, new.source, new.workspace, new.obs_type, new.title, new.subtitle,
+         new.narrative, new.facts_json, new.concepts_json, new.files_read_json, new.files_modified_json);
+     END",
+    "CREATE TRIGGER IF NOT EXISTS observations_au AFTER UPDATE ON observations BEGIN
+       DELETE FROM observations_fts WHERE rowid = old.rowid;
+       INSERT INTO observations_fts(rowid, id, session_id, source, workspace, obs_type, title, subtitle, narrative,
+         facts_json, concepts_json, files_read_json, files_modified_json)
+       VALUES (new.rowid, new.id, new.session_id, new.source, new.workspace, new.obs_type, new.title, new.subtitle,
+         new.narrative, new.facts_json, new.concepts_json, new.files_read_json, new.files_modified_json);
+     END",
+    "CREATE TRIGGER IF NOT EXISTS observations_ad AFTER DELETE ON observations BEGIN
+       DELETE FROM observations_fts WHERE rowid = old.rowid;
+     END",
+    "CREATE TABLE IF NOT EXISTS memory_notes (
+     id TEXT PRIMARY KEY NOT NULL,
+     scope TEXT NOT NULL CHECK (scope IN ('global','workspace','agent','shared')),
+     scope_key TEXT NOT NULL,
+     note_type TEXT NOT NULL CHECK (note_type IN ('user','feedback','project','reference')),
+     name TEXT NOT NULL DEFAULT '',
+     description TEXT NOT NULL DEFAULT '',
+     body TEXT NOT NULL DEFAULT '',
+     source_sessions_json TEXT NOT NULL DEFAULT '[]',
+     rel_path TEXT,
+     etag_sha256 TEXT,
+     updated_at_ms INTEGER NOT NULL,
+     archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0,1))
+   )",
+    "CREATE INDEX IF NOT EXISTS idx_memory_notes_scope ON memory_notes (scope, scope_key, archived, updated_at_ms DESC)",
+    "CREATE VIRTUAL TABLE IF NOT EXISTS memory_notes_fts USING fts5(
+     id UNINDEXED,
+     scope UNINDEXED,
+     scope_key UNINDEXED,
+     note_type,
+     name,
+     description,
+     body,
+     source_sessions_json,
+     rel_path,
+     content = '',
+     contentless_delete = 1,
+     tokenize = 'unicode61 remove_diacritics 0'
+   )",
+    "CREATE TRIGGER IF NOT EXISTS memory_notes_ai AFTER INSERT ON memory_notes BEGIN
+       INSERT INTO memory_notes_fts(rowid, id, scope, scope_key, note_type, name, description, body,
+         source_sessions_json, rel_path)
+       VALUES (new.rowid, new.id, new.scope, new.scope_key, new.note_type, new.name, new.description, new.body,
+         new.source_sessions_json, new.rel_path);
+     END",
+    "CREATE TRIGGER IF NOT EXISTS memory_notes_au AFTER UPDATE ON memory_notes BEGIN
+       DELETE FROM memory_notes_fts WHERE rowid = old.rowid;
+       INSERT INTO memory_notes_fts(rowid, id, scope, scope_key, note_type, name, description, body,
+         source_sessions_json, rel_path)
+       VALUES (new.rowid, new.id, new.scope, new.scope_key, new.note_type, new.name, new.description, new.body,
+         new.source_sessions_json, new.rel_path);
+     END",
+    "CREATE TRIGGER IF NOT EXISTS memory_notes_ad AFTER DELETE ON memory_notes BEGIN
+       DELETE FROM memory_notes_fts WHERE rowid = old.rowid;
+     END",
 ];
 
-/// What a previous index already holds for one source path.
+/// Metadata for one source, keyed by its normalized identity.
 #[derive(Debug, Clone)]
 pub struct ExistingSession {
     pub id: String,
     pub source: String,
     pub workspace: String,
+    pub source_key: String,
     pub source_path: String,
     pub mtime: i64,
     pub size: i64,
 }
 
-/// Previous index rows keyed by `source_path`.
+/// Previous index rows keyed by normalized source identity.
 pub type ExistingIndex = HashMap<String, ExistingSession>;
 
 /// Snapshot of an existing index's schema version and indexed sessions.
 #[derive(Debug, Clone)]
-pub struct IndexState {
+pub struct IndexSnapshot {
     pub schema_version: i64,
     pub sessions: ExistingIndex,
 }
@@ -192,54 +335,233 @@ pub struct WriteSummary {
     pub bytes: i64,
 }
 
-/// Optional callback invoked during v4 -> v5 in-place migration with pre-existing
-/// session IDs that need digest backfill.
+/// Optional callback for current-schema sessions that need digest backfill.
 pub type DigestBackfillHook<'a> = &'a mut dyn FnMut(&Connection, &[String]) -> Result<(), String>;
 
-pub(crate) fn read_schema_version(connection: &Connection) -> Option<i64> {
+/// Prefer lexical identity so ordinary paths survive file removal and rescans.
+/// Preserve scanner URI schemes, including live session markers.
+pub fn normalize_source_key(raw: &str) -> String {
+    let path = raw.replace('\\', "/");
+    if let Some((scheme, _)) = path.split_once("://")
+        && scheme.len() > 1
+        && !scheme.contains('/')
+    {
+        return path.trim_end_matches('/').to_owned();
+    }
+    // Only paths containing parent traversal require filesystem resolution.
+    let path = if path.split('/').any(|part| part == "..")
+        && let Ok(resolved) = fs::canonicalize(&path)
+    {
+        resolved.to_string_lossy().replace('\\', "/")
+    } else {
+        path
+    };
+    let path = if let Some(unc) = path.strip_prefix("//?/UNC/") {
+        format!("//{unc}")
+    } else {
+        path.strip_prefix("//?/").unwrap_or(&path).to_owned()
+    };
+    let mut key = String::with_capacity(path.len());
+    if path.starts_with("//") {
+        key.push_str("//");
+    } else if path.starts_with('/') {
+        key.push('/');
+    }
+    for part in path.split('/').filter(|p| !p.is_empty() && *p != ".") {
+        if !key.is_empty() && !key.ends_with('/') {
+            key.push('/');
+        }
+        key.push_str(part);
+    }
+    if key.as_bytes().get(1) == Some(&b':') && key.as_bytes()[0].is_ascii_alphabetic() {
+        key[..1].make_ascii_lowercase();
+        if key.len() == 2 && path.contains('/') {
+            key.push('/');
+        }
+    }
+    key
+}
+
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn sqlite_state(error: rusqlite::Error) -> IndexState {
+    use rusqlite::ErrorCode::*;
+    match error.sqlite_error_code() {
+        Some(DatabaseBusy | DatabaseLocked) => IndexState::Busy(error.to_string()),
+        Some(CannotOpen | SystemIoFailure | ReadOnly | DiskFull | PermissionDenied) => {
+            IndexState::Io(error.to_string())
+        }
+        _ => IndexState::Corrupt(error.to_string()),
+    }
+}
+
+// All index connections install the busy handler before the first pragma or read.
+fn open_connection(path: &Path, flags: OpenFlags) -> Result<Connection, IndexState> {
+    let connection = Connection::open_with_flags(path, flags).map_err(sqlite_state)?;
+    connection
+        .busy_timeout(BUSY_TIMEOUT)
+        .map_err(sqlite_state)?;
+    Ok(connection)
+}
+
+fn checked_version(connection: &Connection) -> Result<i64, IndexState> {
     let version: Option<String> = connection
         .query_row(
-            "SELECT value FROM meta WHERE key = ?1",
-            params![META_SCHEMA_VERSION],
+            "SELECT CAST(value AS TEXT) FROM meta WHERE key = ?1",
+            [META_SCHEMA_VERSION],
             |row| row.get(0),
         )
         .optional()
-        .ok()?;
-    version.and_then(|value| value.parse::<i64>().ok())
+        .map_err(sqlite_state)?;
+    let found = version
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .ok_or_else(|| IndexState::Corrupt("missing or invalid schema version".to_owned()))?;
+    if found > SCHEMA_VERSION {
+        return Err(IndexState::UnsupportedNewer {
+            found,
+            supported: SCHEMA_VERSION,
+        });
+    }
+    Ok(found)
 }
 
-/// Read existing state from `index_path` if readable and at a supported schema version (v4 or v5).
-pub fn read_index_state(index_path: &Path) -> Option<IndexState> {
-    let connection = Connection::open_with_flags(index_path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
-    let schema_version = read_schema_version(&connection)?;
-    if !is_supported_schema_version(schema_version) {
-        return None;
-    }
+pub(crate) fn read_schema_version(connection: &Connection) -> Option<i64> {
+    checked_version(connection).ok()
+}
 
-    let mut statement = connection
-        .prepare("SELECT id, source, workspace, source_path, source_mtime, source_size FROM session")
-        .ok()?;
+pub(crate) fn open_existing(path: &Path) -> Result<(Connection, i64), IndexState> {
+    crate::ensure_safe_index_path(path, None).map_err(|e| IndexState::Io(e.to_string()))?;
+    match fs::metadata(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Err(IndexState::NotFound),
+        Err(e) => return Err(IndexState::Io(e.to_string())),
+        Ok(_) => {}
+    }
+    let connection = open_connection(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let version = checked_version(&connection)?;
+    Ok((connection, version))
+}
+
+fn load_snapshot(
+    connection: &Connection,
+    schema_version: i64,
+) -> Result<IndexSnapshot, IndexState> {
+    if !is_supported_schema_version(schema_version) {
+        return Err(IndexState::Corrupt(format!(
+            "unsupported schema version {schema_version}"
+        )));
+    }
+    let key_column = if schema_version == SCHEMA_VERSION {
+        "source_key"
+    } else {
+        "source_path"
+    };
+    let mut statement = connection.prepare(&format!(
+        "SELECT id, source, workspace, {key_column}, source_path, source_mtime, source_size FROM session"
+    )).map_err(sqlite_state)?;
     let rows = statement
         .query_map([], |row| {
             Ok(ExistingSession {
                 id: row.get(0)?,
                 source: row.get(1)?,
                 workspace: row.get(2)?,
-                source_path: row.get(3)?,
-                mtime: row.get(4)?,
-                size: row.get(5)?,
+                source_key: normalize_source_key(&row.get::<_, String>(3)?),
+                source_path: row.get(4)?,
+                mtime: row.get(5)?,
+                size: row.get(6)?,
             })
         })
-        .ok()?;
+        .map_err(sqlite_state)?;
     let mut sessions = ExistingIndex::new();
     for row in rows {
-        let row = row.ok()?;
-        sessions.insert(row.source_path.clone(), row);
+        let row = row.map_err(sqlite_state)?;
+        sessions.insert(row.source_key.clone(), row);
     }
-    Some(IndexState {
+    Ok(IndexSnapshot {
         schema_version,
         sessions,
     })
+}
+
+fn lock_error(error: TryLockError) -> IndexState {
+    match error {
+        TryLockError::WouldBlock => IndexState::Busy("index lock in use".to_owned()),
+        TryLockError::Error(e) => IndexState::Io(e.to_string()),
+    }
+}
+
+/// Readers never create a file in a legacy or read-only index directory.
+pub(crate) fn reader_lock(path: &Path) -> Result<Option<File>, IndexState> {
+    match File::open(with_suffix(path, ".lock")) {
+        Ok(file) => {
+            file.try_lock_shared().map_err(lock_error)?;
+            Ok(Some(file))
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(IndexState::Io(e.to_string())),
+    }
+}
+
+/// Read the snapshot without collapsing a lock or version failure into absence.
+pub fn read_index_state_result(index_path: &Path) -> Result<IndexSnapshot, IndexState> {
+    let _reader = reader_lock(index_path)?;
+    let (connection, version) = open_existing(index_path)?;
+    load_snapshot(&connection, version)
+}
+
+/// Inspect a readable snapshot without exposing any session contents.
+pub fn index_state(index_path: &Path) -> IndexState {
+    match read_index_state_result(index_path) {
+        Ok(_) => IndexState::Valid,
+        Err(state) => state,
+    }
+}
+
+/// Compatibility helper for read-only callers. Never use absence here to decide to rebuild.
+pub fn read_index_state(index_path: &Path) -> Option<IndexSnapshot> {
+    read_index_state_result(index_path).ok()
+}
+
+/// Hold this guard from planning through publication. The lock file stays in
+/// place so competing processes always lock the same file, even after rename.
+pub(crate) struct WriterLock<'a> {
+    path: &'a Path,
+    _file: File,
+    version: Option<i64>,
+}
+
+impl<'a> WriterLock<'a> {
+    pub(crate) fn acquire(path: &'a Path) -> Result<Self, IndexState> {
+        crate::ensure_safe_index_path(path, None).map_err(|e| IndexState::Io(e.to_string()))?;
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent).map_err(|e| IndexState::Io(e.to_string()))?;
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(with_suffix(path, ".lock"))
+            .map_err(|e| IndexState::Io(e.to_string()))?;
+        file.try_lock().map_err(lock_error)?;
+        let version = match open_existing(path) {
+            Ok((_, version)) => Some(version),
+            Err(IndexState::NotFound) => None,
+            Err(error) => return Err(error),
+        };
+        Ok(Self {
+            path,
+            _file: file,
+            version,
+        })
+    }
+
+    pub(crate) fn previous(&self) -> Result<Option<IndexSnapshot>, IndexState> {
+        if self.version != Some(SCHEMA_VERSION) {
+            return Ok(None);
+        }
+        let (connection, version) = open_existing(self.path)?;
+        load_snapshot(&connection, version).map(Some)
+    }
 }
 
 /// Query IDs of indexed sessions that do not yet have any rows in `session_digest`.
@@ -297,7 +619,7 @@ where
     write_index_with_embedder(plan, &embedder, None, on_progress)
 }
 
-/// Execute `write_index` with an optional v4 -> v5 backfill hook and per-session progress callbacks.
+/// Execute `write_index` with an optional digest backfill hook and per-session progress callbacks.
 pub fn write_index_with_hooks<F>(
     plan: &WritePlan<'_>,
     backfill_hook: Option<DigestBackfillHook<'_>>,
@@ -310,89 +632,130 @@ where
     write_index_with_embedder(plan, &embedder, backfill_hook, on_progress)
 }
 
-/// Execute `write_index` with an explicit [`LocalEmbedder`], optional v4 -> v5 backfill hook,
+/// Execute `write_index` with an explicit [`LocalEmbedder`], optional digest backfill hook,
 /// and per-session progress callbacks.
 pub fn write_index_with_embedder<F>(
     plan: &WritePlan<'_>,
     embedder: &dyn LocalEmbedder,
     backfill_hook: Option<DigestBackfillHook<'_>>,
-    mut on_progress: F,
+    on_progress: F,
 ) -> Result<WriteSummary, String>
 where
     F: FnMut(usize, usize, usize, &IndexedSession),
 {
-    crate::ensure_safe_index_path(plan.index_path, None).map_err(|error| error.to_string())?;
-
-    if let Some(parent) = plan.index_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("create {}: {error}", parent.display()))?;
-    }
-
-    let target = if plan.force {
-        temporary_path(plan.index_path)
-    } else {
-        plan.index_path.to_path_buf()
-    };
-    if plan.force {
-        remove_database_files(&target);
-    }
-    let preserve = plan.force && plan.preserve_existing && plan.index_path.exists();
-
-    let connection = open_writer(&target)?;
-    let pre_existing_version = if !plan.force && target.exists() {
-        read_schema_version(&connection)
-    } else {
-        None
-    };
-    let written = write_all(
-        &connection,
-        plan,
-        embedder,
-        preserve,
-        pre_existing_version,
-        backfill_hook,
-        &mut on_progress,
-    );
-    if let Err(error) = written {
-        let _ = connection.execute_batch("PRAGMA shrink_memory;");
-        drop(connection);
-        if plan.force {
-            remove_database_files(&target);
-        }
-        return Err(error);
-    }
-
-    checkpoint(&connection)?;
-    let summary = summarize(&connection, &target)?;
-    shrink_memory(&connection)?;
-    drop(connection);
-
-    if plan.force {
-        for suffix in ["-wal", "-shm"] {
-            let _ = fs::remove_file(with_suffix(&target, suffix));
-        }
-        fs::rename(&target, plan.index_path).map_err(|error| {
-            format!(
-                "rename {} -> {}: {error}",
-                target.display(),
-                plan.index_path.display()
-            )
-        })?;
-    }
-
-    write_status_file(plan.index_path, plan.indexed_at, &summary)?;
-    Ok(summary)
+    let lock = WriterLock::acquire(plan.index_path).map_err(|e| e.to_string())?;
+    lock.write(plan, embedder, backfill_hook, on_progress)
 }
 
-fn open_writer(path: &Path) -> Result<Connection, String> {
+impl WriterLock<'_> {
+    pub(crate) fn write<F>(
+        &self,
+        plan: &WritePlan<'_>,
+        embedder: &dyn LocalEmbedder,
+        backfill_hook: Option<DigestBackfillHook<'_>>,
+        mut on_progress: F,
+    ) -> Result<WriteSummary, String>
+    where
+        F: FnMut(usize, usize, usize, &IndexedSession),
+    {
+        if self.path != plan.index_path {
+            return Err("write plan does not match the locked index".to_owned());
+        }
+        let rebuild = plan.force || self.version != Some(SCHEMA_VERSION);
+        let preserve = rebuild && plan.preserve_existing && self.version == Some(SCHEMA_VERSION);
+        let staged = if rebuild {
+            Some(StagedIndex::new(self.path)?)
+        } else {
+            None
+        };
+        let target = staged.as_ref().map_or(self.path, |tmp| tmp.0.as_path());
+        let connection = open_writer(target, rebuild)?;
+        write_all(
+            &connection,
+            plan,
+            embedder,
+            preserve,
+            backfill_hook,
+            &mut on_progress,
+        )?;
+        checkpoint(&connection)?;
+        let summary = summarize(&connection, target)?;
+        shrink_memory(&connection)?;
+        connection.close().map_err(|(_, e)| database_error(e))?;
+
+        if let Some(staged) = staged {
+            remove_sidecars(&staged.0)?;
+            self.prepare_destination()?;
+            fs::rename(&staged.0, self.path)
+                .map_err(|e| format!("publish {}: {e}", self.path.display()))?;
+        }
+        write_status_file(self.path, plan.indexed_at, &summary)?;
+        Ok(summary)
+    }
+
+    fn prepare_destination(&self) -> Result<(), String> {
+        if let Some(version) = self.version {
+            // Do not create or switch an unverified target into WAL mode.
+            let old = open_connection(self.path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+                .map_err(|e| e.to_string())?;
+            old.execute_batch("PRAGMA locking_mode=EXCLUSIVE;")
+                .map_err(database_error)?;
+            if checked_version(&old).map_err(|e| e.to_string())? != version {
+                return Err("SESSIONGRAPH_BUSY: index changed during rebuild".to_owned());
+            }
+            checkpoint(&old)?;
+            // Leaving WAL requires SQLite's exclusive database lock, including
+            // against readers that do not participate in the advisory lock.
+            let mode: String = old
+                .query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))
+                .map_err(database_error)?;
+            if !mode.eq_ignore_ascii_case("delete") {
+                return Err(format!(
+                    "SESSIONGRAPH_BUSY: cannot leave journal mode {mode}"
+                ));
+            }
+            old.execute_batch("BEGIN EXCLUSIVE; COMMIT;")
+                .map_err(database_error)?;
+            old.close().map_err(|(_, e)| database_error(e))?;
+        } else if self.path.try_exists().map_err(|e| e.to_string())? {
+            return Err("SESSIONGRAPH_BUSY: index appeared during rebuild".to_owned());
+        }
+        remove_sidecars(self.path)?;
+        // The advisory lock serializes cooperating writers. Fail closed if an
+        // external connection has already recreated a sidecar after close.
+        for suffix in SIDECARS {
+            if with_suffix(self.path, suffix)
+                .try_exists()
+                .map_err(|e| e.to_string())?
+            {
+                return Err(format!(
+                    "SESSIONGRAPH_BUSY: {suffix} reappeared before publish"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn open_writer(path: &Path, create: bool) -> Result<Connection, String> {
     crate::ensure_safe_index_path(path, None).map_err(|error| error.to_string())?;
-    let connection =
-        Connection::open(path).map_err(|error| format!("open {}: {error}", path.display()))?;
+    let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE;
+    if create {
+        flags |= OpenFlags::SQLITE_OPEN_CREATE;
+    }
+    let connection = open_connection(path, flags).map_err(|e| e.to_string())?;
+    if !create && checked_version(&connection).map_err(|e| e.to_string())? != SCHEMA_VERSION {
+        return Err("index requires a rebuild before maintenance".to_owned());
+    }
+    let mode: String = connection
+        .query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))
+        .map_err(database_error)?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        return Err(format!("cannot enable WAL (journal mode {mode})"));
+    }
     connection
-        .execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;")
-        .map_err(|error| format!("pragma on {}: {error}", path.display()))?;
+        .execute_batch("PRAGMA synchronous=NORMAL;")
+        .map_err(database_error)?;
     Ok(connection)
 }
 
@@ -423,31 +786,6 @@ pub(crate) fn has_table_column(connection: &Connection, table: &str, column: &st
     false
 }
 
-fn ensure_entry_raw_seq_column(connection: &Connection) -> Result<(), String> {
-    if !has_table_column(connection, "entry", "raw_seq") {
-        connection
-            .execute_batch("ALTER TABLE entry ADD COLUMN raw_seq INTEGER;")
-            .map_err(|error| format!("alter entry add raw_seq: {error}"))?;
-    }
-    Ok(())
-}
-
-fn existing_has_column(connection: &Connection, table: &str, column: &str) -> bool {
-    let sql = format!("PRAGMA existing.table_info({table})");
-    let Ok(mut stmt) = connection.prepare(&sql) else {
-        return false;
-    };
-    let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(1)) else {
-        return false;
-    };
-    for row in rows.flatten() {
-        if row == column {
-            return true;
-        }
-    }
-    false
-}
-
 fn read_existing_meta_value(connection: &Connection, key: &str) -> Option<String> {
     connection
         .query_row(
@@ -463,16 +801,117 @@ fn create_schema(connection: &Connection) -> Result<(), String> {
     for statement in SCHEMA_STATEMENTS {
         connection
             .execute_batch(statement)
-            .map_err(|error| format!("schema: {error}"))?;
+            .map_err(database_error)?;
     }
-    ensure_entry_raw_seq_column(connection)?;
     Ok(())
 }
 
 fn checkpoint(connection: &Connection) -> Result<(), String> {
+    // The pragma can succeed as a SQL statement while reporting SQLITE_BUSY
+    // in its first result column. Never discard that row.
+    let (busy, frames, copied): (i64, i64, i64) = connection
+        .query_row("PRAGMA main.wal_checkpoint(TRUNCATE)", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .map_err(database_error)?;
+    if busy != 0 || frames != copied {
+        return Err(format!(
+            "SESSIONGRAPH_BUSY: WAL checkpoint ({copied}/{frames} frames)"
+        ));
+    }
+    Ok(())
+}
+
+/// SQLite quick-check diagnostics. A healthy index returns just "ok".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuickCheckResult {
+    pub ok: bool,
+    pub messages: Vec<String>,
+}
+
+pub fn db_quick_check(index_path: &Path) -> Result<QuickCheckResult, String> {
+    let _reader = reader_lock(index_path).map_err(|e| e.to_string())?;
+    // Check the version read-only before opening a non-creating handle. SQLite
+    // 3.46 skips CHECK constraints on read-only handles. query_only prevents
+    // writes while still letting the checker inspect those constraints.
+    let _probe = open_existing(index_path).map_err(|e| e.to_string())?;
+    let connection = open_connection(index_path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .map_err(|e| e.to_string())?;
+    if connection
+        .is_readonly(rusqlite::DatabaseName::Main)
+        .map_err(database_error)?
+    {
+        return Err("full quick_check requires write access to the index".to_owned());
+    }
     connection
-        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
-        .map_err(|error| format!("checkpoint: {error}"))
+        .execute_batch("PRAGMA query_only=ON")
+        .map_err(database_error)?;
+    let mut stmt = connection
+        .prepare("PRAGMA quick_check")
+        .map_err(database_error)?;
+    let messages = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(database_error)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(database_error)?;
+    Ok(QuickCheckResult {
+        ok: messages == ["ok"],
+        messages,
+    })
+}
+
+fn compact(connection: &Connection) -> Result<(), String> {
+    checkpoint(connection)?;
+    connection.execute_batch("VACUUM").map_err(database_error)?;
+    checkpoint(connection)
+}
+
+/// Compact an existing v7 index. A busy checkpoint is always an error.
+pub fn vacuum_and_checkpoint(index_path: &Path) -> Result<(), String> {
+    let _lock = WriterLock::acquire(index_path).map_err(|e| e.to_string())?;
+    let connection = open_writer(index_path, false)?;
+    compact(&connection)
+}
+
+/// Remove sessions last active strictly before cutoff_ms, their dependent rows,
+/// and independently expired observations. Keep notes and registered workspaces.
+/// Deletions commit before VACUUM, which SQLite requires outside a transaction.
+pub fn prune_older_than(index_path: &Path, cutoff_ms: i64) -> Result<PruneStats, String> {
+    let _lock = WriterLock::acquire(index_path).map_err(|e| e.to_string())?;
+    let mut connection = open_writer(index_path, false)?;
+    checkpoint(&connection)?;
+    let tx = connection
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(database_error)?;
+    let ids = tx
+        .prepare("SELECT id FROM session WHERE last_at < ?1")
+        .map_err(database_error)?
+        .query_map([cutoff_ms], |row| row.get::<_, String>(0))
+        .map_err(database_error)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(database_error)?;
+    let mut stats = delete_sessions(&tx, &ids)?;
+    stats.observations += tx
+        .execute(
+            "DELETE FROM observations WHERE created_at_ms < ?1",
+            [cutoff_ms],
+        )
+        .map_err(database_error)?;
+    // Cache keys include indexed_at, even for engines in other processes.
+    let previous = read_meta_value(&tx, META_INDEXED_AT)
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0);
+    let indexed_at = crate::now_millis().max(previous.saturating_add(1));
+    tx.execute(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
+        params![META_INDEXED_AT, indexed_at.to_string()],
+    )
+    .map_err(database_error)?;
+    tx.commit().map_err(database_error)?;
+    compact(&connection).map_err(|e| format!("{e} (prune committed before compaction)"))?;
+    let summary = summarize(&connection, index_path)?;
+    write_status_file(index_path, indexed_at, &summary)?;
+    Ok(stats)
 }
 
 /// Release SQLite's page/lookaside caches to keep steady-state RSS low.
@@ -487,7 +926,6 @@ fn write_all<F>(
     plan: &WritePlan<'_>,
     embedder: &dyn LocalEmbedder,
     preserve: bool,
-    pre_existing_version: Option<i64>,
     backfill_hook: Option<DigestBackfillHook<'_>>,
     on_progress: &mut F,
 ) -> Result<(), String>
@@ -498,7 +936,7 @@ where
         let existing = plan.index_path.to_string_lossy().into_owned();
         connection
             .execute("ATTACH DATABASE ?1 AS existing", params![existing])
-            .map_err(|error| format!("attach previous index: {error}"))?;
+            .map_err(database_error)?;
     }
 
     let outcome = apply_plan(
@@ -506,7 +944,6 @@ where
         plan,
         embedder,
         preserve,
-        pre_existing_version,
         backfill_hook,
         on_progress,
     );
@@ -514,123 +951,57 @@ where
         let _ = connection.execute_batch("ROLLBACK;");
     }
     if preserve {
-        let _ = connection.execute_batch("DETACH DATABASE existing;");
+        let detached = connection
+            .execute_batch("DETACH DATABASE existing;")
+            .map_err(database_error);
+        return outcome.and(detached);
     }
     outcome
 }
 
-fn migrate_to_v6_in_place(
-    connection: &Connection,
-    pre_existing_version: Option<i64>,
-    backfill_hook: Option<DigestBackfillHook<'_>>,
-) -> Result<(), String> {
-    ensure_entry_raw_seq_column(connection)?;
-    if pre_existing_version == Some(4) {
-        let pending_ids = sessions_missing_digests(connection)?;
-        if let Some(callback) = backfill_hook
-            && !pending_ids.is_empty()
-        {
-            callback(connection, &pending_ids)?;
-        }
-    }
-    Ok(())
+/// Counts for the rows removed by a retention pass, excluding mirrored FTS rows.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PruneStats {
+    pub sessions: usize,
+    pub entries: usize,
+    pub digests: usize,
+    pub session_files: usize,
+    pub observations: usize,
 }
 
-fn backfill_session_files(connection: &Connection) -> Result<(), String> {
-    let has_rows: bool = connection
-        .query_row("SELECT 1 FROM session_file LIMIT 1", [], |_| Ok(true))
-        .optional()
-        .map_err(database_error)?
-        .unwrap_or(false);
-    if has_rows {
-        return Ok(());
-    }
+const DELETE_BATCH_SIZE: usize = 256;
 
-    let mut stmt = connection
-        .prepare(
-            "SELECT e.session_id, s.source, s.workspace, e.time, e.text
-               FROM entry e
-               JOIN session s ON s.id = e.session_id
-              WHERE e.kind = 'tool'",
-        )
-        .map_err(database_error)?;
-    let rows = stmt
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, i64>(3)?,
-                row.get::<_, String>(4)?,
-            ))
-        })
-        .map_err(database_error)?;
-
-    struct SessionFileKey {
-        path: String,
-        session_id: String,
-        tool_name: String,
-    }
-    struct SessionFileVal {
-        source: String,
-        workspace: String,
-        count: i64,
-        last_at: i64,
-    }
-    let mut agg: HashMap<(String, String, String), SessionFileVal> = HashMap::new();
-    for row in rows {
-        let (session_id, source, workspace, time, text) = row.map_err(database_error)?;
-        let (tool_name, paths) = extract_touched_paths(&text);
-        let tool_key = tool_name.trim().to_owned();
-        for raw_path in paths {
-            if is_virtual_device_path(&raw_path) {
-                continue;
-            }
-            let key = SessionFileKey {
-                path: raw_path,
-                session_id: session_id.clone(),
-                tool_name: tool_key.clone(),
-            };
-            agg.entry((key.path, key.session_id, key.tool_name))
-                .and_modify(|val| {
-                    val.count += 1;
-                    if time > val.last_at {
-                        val.last_at = time;
-                    }
-                })
-                .or_insert(SessionFileVal {
-                    source: source.clone(),
-                    workspace: workspace.clone(),
-                    count: 1,
-                    last_at: time,
-                });
+fn delete_sessions(connection: &Connection, ids: &[String]) -> Result<PruneStats, String> {
+    let mut stats = PruneStats::default();
+    for batch in ids.chunks(DELETE_BATCH_SIZE) {
+        let args = std::iter::repeat_n("?", batch.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let delete = |sql: String| {
+            connection
+                .execute(&sql, params_from_iter(batch))
+                .map_err(database_error)
+        };
+        // The FTS rowids are the integer primary keys of the content tables.
+        for (fts, table) in [("entry_fts", "entry"), ("digest_fts", "session_digest")] {
+            delete(format!(
+                "DELETE FROM {fts} WHERE rowid IN
+                (SELECT id FROM {table} WHERE session_id IN ({args}))"
+            ))?;
         }
+        stats.entries += delete(format!("DELETE FROM entry WHERE session_id IN ({args})"))?;
+        stats.digests += delete(format!(
+            "DELETE FROM session_digest WHERE session_id IN ({args})"
+        ))?;
+        stats.session_files += delete(format!(
+            "DELETE FROM session_file WHERE session_id IN ({args})"
+        ))?;
+        stats.observations += delete(format!(
+            "DELETE FROM observations WHERE session_id IN ({args})"
+        ))?;
+        stats.sessions += delete(format!("DELETE FROM session WHERE id IN ({args})"))?;
     }
-    drop(stmt);
-
-    let mut insert = connection
-        .prepare(
-            "INSERT INTO session_file (path, session_id, source, workspace, tool_name, count, last_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(path, session_id, tool_name) DO UPDATE SET
-               count = session_file.count + excluded.count,
-               last_at = MAX(session_file.last_at, excluded.last_at)",
-        )
-        .map_err(database_error)?;
-    for ((path, session_id, tool_name), val) in agg {
-        insert
-            .execute(params![
-                path,
-                session_id,
-                val.source,
-                val.workspace,
-                tool_name,
-                val.count,
-                val.last_at
-            ])
-            .map_err(database_error)?;
-    }
-    Ok(())
+    Ok(stats)
 }
 
 fn apply_plan<F>(
@@ -638,7 +1009,6 @@ fn apply_plan<F>(
     plan: &WritePlan<'_>,
     embedder: &dyn LocalEmbedder,
     preserve: bool,
-    pre_existing_version: Option<i64>,
     backfill_hook: Option<DigestBackfillHook<'_>>,
     on_progress: &mut F,
 ) -> Result<(), String>
@@ -647,7 +1017,7 @@ where
 {
     connection
         .execute_batch("BEGIN IMMEDIATE;")
-        .map_err(|error| format!("begin: {error}"))?;
+        .map_err(database_error)?;
 
     let stored_model_id = if preserve {
         read_existing_meta_value(connection, META_EMBEDDER_MODEL_ID)
@@ -660,94 +1030,49 @@ where
         read_existing_meta_value(connection, META_EMBEDDER_DIM)
             .and_then(|s| s.parse::<usize>().ok())
     } else if !plan.force {
-        read_meta_value(connection, META_EMBEDDER_DIM)
-            .and_then(|s| s.parse::<usize>().ok())
+        read_meta_value(connection, META_EMBEDDER_DIM).and_then(|s| s.parse::<usize>().ok())
     } else {
         None
     };
 
     create_schema(connection)?;
 
-    if !plan.force && pre_existing_version.is_some_and(|v| v < SCHEMA_VERSION) {
-        migrate_to_v6_in_place(connection, pre_existing_version, backfill_hook)?;
-    }
-
     if preserve {
         copy_existing(connection)?;
     }
 
-    if (!plan.force && pre_existing_version.is_some_and(|v| v < SCHEMA_VERSION)) || preserve {
-        backfill_session_files(connection)?;
+    // Resolve both identities before deleting anything. This also handles a
+    // rename and a change of session id in the same batch without order effects.
+    let source_keys: Vec<_> = plan
+        .sessions
+        .iter()
+        .map(|item| normalize_source_key(&item.source_path))
+        .collect();
+    let mut ids: HashSet<String> = plan.removed.iter().cloned().collect();
+    {
+        let mut lookup = connection
+            .prepare("SELECT id FROM session WHERE id = ?1 OR source_key = ?2")
+            .map_err(database_error)?;
+        for (item, key) in plan.sessions.iter().zip(&source_keys) {
+            if key.is_empty() {
+                return Err("session source path is empty".to_owned());
+            }
+            let rows = lookup
+                .query_map(params![item.session.id, key], |row| row.get::<_, String>(0))
+                .map_err(database_error)?;
+            for row in rows {
+                ids.insert(row.map_err(database_error)?);
+            }
+        }
     }
+    delete_sessions(connection, &ids.into_iter().collect::<Vec<_>>())?;
 
-    let mut remove_digest_fts = connection
-        .prepare(
-            "DELETE FROM digest_fts WHERE rowid IN (SELECT id FROM session_digest WHERE session_id = ?1)",
-        )
-        .map_err(database_error)?;
-    let mut remove_digests = connection
-        .prepare("DELETE FROM session_digest WHERE session_id = ?1")
-        .map_err(database_error)?;
-    let mut remove_session_files = connection
-        .prepare("DELETE FROM session_file WHERE session_id = ?1")
-        .map_err(database_error)?;
-    let mut remove_fts = connection
-        .prepare("DELETE FROM entry_fts WHERE rowid IN (SELECT id FROM entry WHERE session_id = ?1)")
-        .map_err(database_error)?;
-    let mut remove_entries = connection
-        .prepare("DELETE FROM entry WHERE session_id = ?1")
-        .map_err(database_error)?;
-    let mut remove_session = connection
-        .prepare("DELETE FROM session WHERE id = ?1")
-        .map_err(database_error)?;
-    for id in plan.removed {
-        remove_digest_fts.execute(params![id]).map_err(database_error)?;
-        remove_digests.execute(params![id]).map_err(database_error)?;
-        remove_session_files.execute(params![id]).map_err(database_error)?;
-        remove_fts.execute(params![id]).map_err(database_error)?;
-        remove_entries.execute(params![id]).map_err(database_error)?;
-        remove_session.execute(params![id]).map_err(database_error)?;
-    }
-
-    let mut remove_digest_fts_for_source = connection
-        .prepare(
-            "DELETE FROM digest_fts WHERE rowid IN (SELECT id FROM session_digest
-              WHERE session_id IN (SELECT id FROM session WHERE id = ?1 OR source_path = ?2))",
-        )
-        .map_err(database_error)?;
-    let mut remove_digests_for_source = connection
-        .prepare(
-            "DELETE FROM session_digest
-              WHERE session_id IN (SELECT id FROM session WHERE id = ?1 OR source_path = ?2)",
-        )
-        .map_err(database_error)?;
-    let mut remove_session_files_for_source = connection
-        .prepare(
-            "DELETE FROM session_file
-              WHERE session_id IN (SELECT id FROM session WHERE id = ?1 OR source_path = ?2)",
-        )
-        .map_err(database_error)?;
-    let mut remove_fts_for_source = connection
-        .prepare(
-            "DELETE FROM entry_fts WHERE rowid IN (SELECT id FROM entry
-              WHERE session_id IN (SELECT id FROM session WHERE id = ?1 OR source_path = ?2))",
-        )
-        .map_err(database_error)?;
-    let mut remove_entries_for_source = connection
-        .prepare(
-            "DELETE FROM entry
-              WHERE session_id IN (SELECT id FROM session WHERE id = ?1 OR source_path = ?2)",
-        )
-        .map_err(database_error)?;
-    let mut remove_session_for_source = connection
-        .prepare("DELETE FROM session WHERE id = ?1 OR source_path = ?2")
-        .map_err(database_error)?;
     let mut insert_session = connection
         .prepare(
             "INSERT INTO session
               (id, source, workspace, title, created_at, last_at, parent_session, origin, agent_preset,
-               turns, entries, source_path, source_mtime, source_size)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+               turns, entries, source_path, source_mtime, source_size, source_key)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
         )
         .map_err(database_error)?;
     let mut insert_entry = connection
@@ -784,26 +1109,6 @@ where
     let total_sessions = plan.sessions.len();
     let mut entries_written = 0usize;
     for (idx, item) in plan.sessions.iter().enumerate() {
-        let source_path = &item.source_path;
-        remove_digest_fts_for_source
-            .execute(params![item.session.id, source_path])
-            .map_err(database_error)?;
-        remove_digests_for_source
-            .execute(params![item.session.id, source_path])
-            .map_err(database_error)?;
-        remove_session_files_for_source
-            .execute(params![item.session.id, source_path])
-            .map_err(database_error)?;
-        remove_fts_for_source
-            .execute(params![item.session.id, source_path])
-            .map_err(database_error)?;
-        remove_entries_for_source
-            .execute(params![item.session.id, source_path])
-            .map_err(database_error)?;
-        remove_session_for_source
-            .execute(params![item.session.id, source_path])
-            .map_err(database_error)?;
-
         let redacted_title = item.session.title.as_deref().map(redact::redact_owned);
         insert_session
             .execute(params![
@@ -818,9 +1123,10 @@ where
                 item.session.agent_preset,
                 item.session.turns,
                 item.session.entries.len() as i64,
-                source_path,
+                item.source_path,
                 item.mtime,
                 item.size,
+                source_keys[idx],
             ])
             .map_err(database_error)?;
 
@@ -934,14 +1240,17 @@ where
 
     let pending_backfill = sessions_missing_digests_with_entries(connection)?;
     if !pending_backfill.is_empty() {
+        if let Some(hook) = backfill_hook {
+            hook(connection, &pending_backfill)?;
+        }
         backfill_missing_digests(connection, embedder, &pending_backfill)?;
     }
 
     // Detect embedder model_id / dim drift and batch re-embed all digests to avoid mixed vectors.
     let active_model_id = embedder.model_id();
     let active_dim = embedder.dim();
-    let need_full_reembed = stored_model_id.as_deref() != Some(active_model_id)
-        || stored_dim != Some(active_dim);
+    let need_full_reembed =
+        stored_model_id.as_deref() != Some(active_model_id) || stored_dim != Some(active_dim);
     if need_full_reembed && (!plan.force || preserve) {
         reembed_all_digest_vectors(connection, embedder)?;
     } else {
@@ -996,37 +1305,23 @@ where
             .map_err(database_error)?;
     }
 
-    connection
-        .execute_batch("COMMIT;")
-        .map_err(|error| format!("commit: {error}"))
-}
-
-fn existing_has_table(connection: &Connection, table_name: &str) -> bool {
-    connection
-        .query_row(
-            "SELECT 1 FROM existing.sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
-            params![table_name],
-            |_| Ok(true),
-        )
-        .optional()
-        .unwrap_or(None)
-        .unwrap_or(false)
+    connection.execute_batch("COMMIT;").map_err(database_error)
 }
 
 fn copy_existing(connection: &Connection) -> Result<(), String> {
-    let has_raw_seq = existing_has_column(connection, "entry", "raw_seq");
-    let copy_sql = if has_raw_seq {
-        "INSERT INTO session SELECT * FROM existing.session;
-         INSERT INTO entry (id, session_id, seq, time, turn, kind, text, clipped, raw_seq)
-         SELECT id, session_id, seq, time, turn, kind, text, clipped, raw_seq FROM existing.entry;"
-    } else {
-        "INSERT INTO session SELECT * FROM existing.session;
-         INSERT INTO entry (id, session_id, seq, time, turn, kind, text, clipped, raw_seq)
-         SELECT id, session_id, seq, time, turn, kind, text, clipped, seq FROM existing.entry;"
-    };
+    // Only a scoped force rebuild of another v7 database reaches here.
+    // The triggers recreate observation and note FTS rows with their new rowids.
     connection
-        .execute_batch(copy_sql)
-        .map_err(|error| format!("copy previous index: {error}"))?;
+        .execute_batch(
+            "INSERT INTO session SELECT * FROM existing.session;
+         INSERT INTO entry SELECT * FROM existing.entry;
+         INSERT INTO session_file SELECT * FROM existing.session_file;
+         INSERT INTO workspace_registry SELECT * FROM existing.workspace_registry;
+         INSERT INTO session_digest SELECT * FROM existing.session_digest;
+         INSERT INTO observations SELECT * FROM existing.observations;
+         INSERT INTO memory_notes SELECT * FROM existing.memory_notes;",
+        )
+        .map_err(database_error)?;
     {
         // SQLite FTS5 contentless tables (`content = ''`) return NULL for `tokens`,
         // so rebuild `entry_fts` from `entry` rather than selecting from `existing.entry_fts`.
@@ -1053,72 +1348,44 @@ fn copy_existing(connection: &Connection) -> Result<(), String> {
                 .map_err(database_error)?;
         }
     }
-    if existing_has_table(connection, "session_file") {
-        let _ = connection.execute_batch(
-            "INSERT OR REPLACE INTO session_file (path, session_id, source, workspace, tool_name, count, last_at)
-             SELECT path, session_id, source, workspace, tool_name, count, last_at FROM existing.session_file;",
-        );
-    }
-    if existing_has_table(connection, "workspace_registry") {
-        let _ = connection.execute_batch(
-            "INSERT OR REPLACE INTO workspace_registry (source, workspace, name, updated_at)
-             SELECT source, workspace, name, updated_at FROM existing.workspace_registry;",
-        );
-    }
-    if existing_has_table(connection, "session_digest") {
-        connection
-            .execute_batch(
-                "INSERT INTO session_digest (
-                     id, source, session_id, chunk_idx, workspace, title,
-                     start_seq, end_seq, start_turn, end_turn, start_time, end_time,
-                     intent, conclusion, errors, files_json, digest_text, vec_blob, vec_norm
-                 )
-                 SELECT
-                     id, source, session_id, chunk_idx, workspace, title,
-                     start_seq, end_seq, start_turn, end_turn, start_time, end_time,
-                     intent, conclusion, errors, files_json, digest_text, vec_blob, vec_norm
-                 FROM existing.session_digest;",
-            )
-            .map_err(|error| format!("copy previous session_digest: {error}"))?;
-        if existing_has_table(connection, "digest_fts") {
-            let mut stmt = connection
-                .prepare(
-                    "SELECT id, title, intent, conclusion, errors, files_json, digest_text
+    {
+        let mut stmt = connection
+            .prepare(
+                "SELECT id, title, intent, conclusion, errors, files_json, digest_text
                        FROM session_digest",
-                )
+            )
+            .map_err(database_error)?;
+        let mut insert_digest_fts = connection
+            .prepare("INSERT INTO digest_fts (rowid, tokens) VALUES (?1, ?2)")
+            .map_err(database_error)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                ))
+            })
+            .map_err(database_error)?;
+        for row in rows {
+            let (id, title, intent, conclusion, errors, files_json, digest_text) =
+                row.map_err(database_error)?;
+            let files: Vec<String> = serde_json::from_str(&files_json).unwrap_or_default();
+            let fts_source = build_fts_source_text(
+                title.as_deref(),
+                &intent,
+                &conclusion,
+                &errors,
+                &files,
+                &digest_text,
+            );
+            insert_digest_fts
+                .execute(params![id, tokenize::joined(&fts_source)])
                 .map_err(database_error)?;
-            let mut insert_digest_fts = connection
-                .prepare("INSERT INTO digest_fts (rowid, tokens) VALUES (?1, ?2)")
-                .map_err(database_error)?;
-            let rows = stmt
-                .query_map([], |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, Option<String>>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, String>(5)?,
-                        row.get::<_, String>(6)?,
-                    ))
-                })
-                .map_err(database_error)?;
-            for row in rows {
-                let (id, title, intent, conclusion, errors, files_json, digest_text) =
-                    row.map_err(database_error)?;
-                let files: Vec<String> = serde_json::from_str(&files_json).unwrap_or_default();
-                let fts_source = build_fts_source_text(
-                    title.as_deref(),
-                    &intent,
-                    &conclusion,
-                    &errors,
-                    &files,
-                    &digest_text,
-                );
-                insert_digest_fts
-                    .execute(params![id, tokenize::joined(&fts_source)])
-                    .map_err(database_error)?;
-            }
         }
     }
     Ok(())
@@ -1458,10 +1725,7 @@ fn flush_backfill_session(
     if rows.is_empty() {
         return Ok(());
     }
-    let redacted_texts: Vec<String> = rows
-        .iter()
-        .map(|r| redact::redact_owned(&r.text))
-        .collect();
+    let redacted_texts: Vec<String> = rows.iter().map(|r| redact::redact_owned(&r.text)).collect();
     let redacted_title = meta.title.as_deref().map(redact::redact_owned);
     let inputs: Vec<DigestInputEntry<'_>> = rows
         .iter()
@@ -1540,7 +1804,8 @@ fn write_status_file(
         "workspaces": summary.workspaces,
         "bytes": summary.bytes,
     });
-    let mut body = serde_json::to_string(&document).map_err(|error| format!("status json: {error}"))?;
+    let mut body =
+        serde_json::to_string(&document).map_err(|error| format!("status json: {error}"))?;
     body.push('\n');
     fs::write(&temporary_path, body)
         .map_err(|error| format!("write {}: {error}", temporary_path.display()))?;
@@ -1548,8 +1813,22 @@ fn write_status_file(
         .map_err(|error| format!("rename {}: {error}", status_path.display()))
 }
 
-fn temporary_path(index_path: &Path) -> PathBuf {
-    with_suffix(index_path, ".tmp")
+struct StagedIndex(PathBuf);
+
+impl StagedIndex {
+    fn new(path: &Path) -> Result<Self, String> {
+        let temp = with_suffix(path, ".tmp");
+        remove_sidecars(&temp)?;
+        remove_if_present(&temp)?;
+        Ok(Self(temp))
+    }
+}
+
+impl Drop for StagedIndex {
+    fn drop(&mut self) {
+        let _ = remove_sidecars(&self.0);
+        let _ = remove_if_present(&self.0);
+    }
 }
 
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -1558,12 +1837,622 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(owned)
 }
 
-fn remove_database_files(path: &Path) {
-    for suffix in ["", "-journal", "-wal", "-shm"] {
-        let _ = fs::remove_file(with_suffix(path, suffix));
+fn remove_if_present(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("remove {}: {e}", path.display())),
     }
 }
 
+const SIDECARS: [&str; 3] = ["-wal", "-shm", "-journal"];
+
+fn remove_sidecars(path: &Path) -> Result<(), String> {
+    for suffix in SIDECARS {
+        remove_if_present(&with_suffix(path, suffix))?;
+    }
+    Ok(())
+}
+
 fn database_error(error: rusqlite::Error) -> String {
-    error.to_string()
+    if matches!(
+        error.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    ) {
+        IndexState::Busy(error.to_string()).to_string()
+    } else {
+        error.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{IndexRequest, SessionGraphConfig, SessionGraphEngine, SessionGraphQuery};
+    use rusqlite::config::DbConfig;
+    use tempfile::TempDir;
+
+    fn plan(path: &Path) -> WritePlan<'_> {
+        WritePlan {
+            index_path: path,
+            force: false,
+            preserve_existing: false,
+            sessions: &[],
+            removed: &[],
+            workspaces: &[],
+            workspace_sources: &[],
+            discovered: 0,
+            failed: 0,
+            indexed_at: 100,
+        }
+    }
+
+    fn new_index(dir: &TempDir) -> PathBuf {
+        let path = dir.path().join("index.db");
+        assert_eq!(index_state(&path), IndexState::NotFound);
+        write_index(&plan(&path)).unwrap();
+        assert_eq!(index_state(&path), IndexState::Valid);
+        path
+    }
+
+    fn hits(db: &Connection, table: &str, term: &str) -> i64 {
+        db.query_row(
+            &format!("SELECT count(*) FROM {table} WHERE {table} MATCH ?1"),
+            [term],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn v7_triggers_sync_both_full_text_indexes_and_validate_types() {
+        let tmp = TempDir::new().unwrap();
+        let path = new_index(&tmp);
+        let db = open_writer(&path, false).unwrap();
+        assert_eq!(read_schema_version(&db), Some(7));
+        db.execute_batch(
+            "INSERT INTO observations(id, session_id, source, workspace, obs_type, title, created_at_ms)
+               VALUES ('o', 's', 'dsh', '/ws', 'decision', 'original', 1);
+             INSERT INTO memory_notes(id, scope, scope_key, note_type, body, updated_at_ms)
+               VALUES ('n', 'workspace', '/ws', 'project', 'original', 1);"
+        ).unwrap();
+        for table in ["observations_fts", "memory_notes_fts"] {
+            assert_eq!(hits(&db, table, "original"), 1);
+        }
+        for sql in [
+            "UPDATE observations SET obs_type='unknown'",
+            "UPDATE memory_notes SET scope='unknown'",
+            "UPDATE memory_notes SET note_type='unknown'",
+            "UPDATE memory_notes SET archived=2",
+        ] {
+            assert!(db.execute(sql, []).is_err());
+        }
+        db.execute_batch(
+            "UPDATE observations SET title='revised';
+             UPDATE memory_notes SET body='revised';",
+        )
+        .unwrap();
+        for table in ["observations_fts", "memory_notes_fts"] {
+            assert_eq!(hits(&db, table, "original"), 0);
+            assert_eq!(hits(&db, table, "revised"), 1);
+        }
+        db.execute_batch("DELETE FROM observations; DELETE FROM memory_notes;")
+            .unwrap();
+        for table in ["observations_fts", "memory_notes_fts"] {
+            assert_eq!(hits(&db, table, "revised"), 0);
+        }
+    }
+
+    #[test]
+    fn normalized_keys_and_entry_sequences_are_unique_and_lookups_use_indexes() {
+        assert_eq!(
+            normalize_source_key("ws/s1/"),
+            normalize_source_key(r"ws\s1")
+        );
+        assert_eq!(normalize_source_key(r"\\?\C:\ws//s1\"), "c:/ws/s1");
+        assert_eq!(
+            normalize_source_key(r"\\?\UNC\host\share\a"),
+            "//host/share/a"
+        );
+        assert_eq!(normalize_source_key("live://s1"), "live://s1");
+        assert_eq!(normalize_source_key("C:/"), "c:/");
+        let tmp = TempDir::new().unwrap();
+        let path = new_index(&tmp);
+        let db = open_writer(&path, false).unwrap();
+        db.execute_batch(
+            "INSERT INTO session(id, source, workspace, created_at, last_at, source_path, source_mtime, source_size)
+               VALUES ('a','dsh','/ws',1,2,'C:\\ws\\s1',1,1);
+             INSERT INTO entry(session_id, seq, time, kind, text) VALUES ('a',1,1,'user','first');"
+        ).unwrap();
+        assert!(db.execute(
+            "INSERT INTO session(id, source, workspace, created_at, last_at, source_path, source_mtime, source_size, source_key)
+               VALUES ('b','dsh','/ws',1,2,'c:/ws/s1',1,1,'c:/ws/s1')", []
+        ).is_err());
+        assert!(db.execute(
+            "INSERT INTO entry(session_id, seq, time, kind, text) VALUES ('a',1,2,'user','again')", []
+        ).is_err());
+        let mut explain = db
+            .prepare("EXPLAIN QUERY PLAN SELECT id FROM session WHERE id = ?1 OR source_key = ?2")
+            .unwrap();
+        let details = explain
+            .query_map(["a", "c:/ws/s1"], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            details
+                .iter()
+                .filter(|s| s.contains("SEARCH session"))
+                .count(),
+            2,
+            "{details:?}"
+        );
+        assert_eq!(count(&db, "SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN (
+            'idx_session_parent','idx_session_timeline','idx_session_workspaces','idx_session_status','idx_vec_cache'
+        )").unwrap(), 5);
+    }
+
+    #[test]
+    fn writer_and_reader_set_busy_timeout_and_writer_uses_wal() {
+        let tmp = TempDir::new().unwrap();
+        let path = new_index(&tmp);
+        for db in [
+            open_writer(&path, false).unwrap(),
+            open_existing(&path).unwrap().0,
+        ] {
+            assert_eq!(count(&db, "PRAGMA busy_timeout").unwrap(), 5000);
+            let mode: String = db
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(mode, "wal");
+        }
+    }
+
+    fn leave_wal(path: &Path, statements: &str) {
+        let db = open_writer(path, false).unwrap();
+        db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+            .unwrap();
+        db.execute_batch("PRAGMA wal_autocheckpoint=0;").unwrap();
+        checkpoint(&db).unwrap();
+        let before = fs::read(path).unwrap();
+        db.execute_batch(statements).unwrap();
+        db.close().unwrap();
+        assert_eq!(fs::read(path).unwrap(), before, "main database changed");
+        assert!(fs::metadata(with_suffix(path, "-wal")).unwrap().len() > 32);
+        assert!(with_suffix(path, "-shm").exists());
+    }
+
+    #[test]
+    fn force_rebuild_discards_real_uncheckpointed_wal_before_publish() {
+        let tmp = TempDir::new().unwrap();
+        let path = new_index(&tmp);
+        leave_wal(
+            &path,
+            "CREATE TABLE old_only(value TEXT);
+            INSERT INTO old_only VALUES ('old');
+            UPDATE meta SET value='6' WHERE key='schema_version';",
+        );
+        assert_eq!(open_existing(&path).unwrap().1, 6);
+        let mut rebuild = plan(&path);
+        rebuild.force = true;
+        write_index(&rebuild).unwrap();
+        for suffix in ["-wal", "-shm", "-journal", ".tmp", ".tmp-wal", ".tmp-shm"] {
+            assert!(!with_suffix(&path, suffix).exists(), "stale {suffix}");
+        }
+        let (db, version) = open_existing(&path).unwrap();
+        assert_eq!(version, 7);
+        assert_eq!(
+            count(
+                &db,
+                "SELECT count(*) FROM sqlite_master WHERE name='old_only'"
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(count(&db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN
+            ('meta','session','entry','entry_fts','session_file','workspace_registry','session_digest',
+             'digest_fts','observations','observations_fts','memory_notes','memory_notes_fts')").unwrap(), 12);
+        assert!(db_quick_check(&path).unwrap().ok);
+    }
+
+    #[test]
+    fn future_version_in_wal_rejects_all_writes_and_queries_without_downgrade() {
+        let tmp = TempDir::new().unwrap();
+        let path = new_index(&tmp);
+        leave_wal(
+            &path,
+            "UPDATE meta SET value='8' WHERE key='schema_version';",
+        );
+        let before = fs::read(&path).unwrap();
+        let wal = with_suffix(&path, "-wal");
+        let before_wal = fs::read(&wal).unwrap();
+        assert_eq!(
+            index_state(&path),
+            IndexState::UnsupportedNewer {
+                found: 8,
+                supported: 7
+            }
+        );
+        let engine = SessionGraphEngine::new(SessionGraphConfig::isolated(&path));
+        let code = "SESSIONGRAPH_UNSUPPORTED_NEWER";
+        for force in [false, true] {
+            let err = engine
+                .index(IndexRequest {
+                    force,
+                    ..Default::default()
+                })
+                .unwrap_err();
+            assert_eq!(err.code(), code);
+            assert!(err.to_string().starts_with(code));
+            assert!(
+                write_index(&WritePlan {
+                    force,
+                    ..plan(&path)
+                })
+                .unwrap_err()
+                .contains(code)
+            );
+        }
+        let req = SessionGraphQuery {
+            operation: Some("status".to_owned()),
+            ..Default::default()
+        };
+        assert_eq!(engine.query(req.clone()).unwrap_err().code(), code);
+        assert_eq!(engine.hybrid_search(&req).unwrap_err().code(), code);
+        assert!(prune_older_than(&path, 100).unwrap_err().contains(code));
+        assert!(vacuum_and_checkpoint(&path).unwrap_err().contains(code));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(fs::read(&wal).unwrap(), before_wal);
+        assert!(!with_suffix(&path, ".tmp").exists());
+    }
+
+    #[test]
+    fn advisory_lock_blocks_competing_plans_and_releases_on_drop() {
+        let tmp = TempDir::new().unwrap();
+        let path = new_index(&tmp);
+        let lock = WriterLock::acquire(&path).unwrap();
+        assert!(matches!(index_state(&path), IndexState::Busy(_)));
+        let engine = SessionGraphEngine::new(SessionGraphConfig::isolated(&path));
+        let err = engine
+            .index(IndexRequest {
+                force: true,
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert_eq!(err.code(), "SESSIONGRAPH_BUSY");
+        assert!(
+            prune_older_than(&path, 10)
+                .unwrap_err()
+                .starts_with("SESSIONGRAPH_BUSY")
+        );
+        assert!(!with_suffix(&path, ".tmp").exists());
+        drop(lock);
+        assert_eq!(index_state(&path), IndexState::Valid);
+        let _reader = reader_lock(&path).unwrap();
+        assert!(matches!(
+            WriterLock::acquire(&path),
+            Err(IndexState::Busy(_))
+        ));
+    }
+
+    #[test]
+    fn pinned_wal_reader_prevents_compaction_and_force_publish() {
+        let tmp = TempDir::new().unwrap();
+        let path = new_index(&tmp);
+        let writer = open_writer(&path, false).unwrap();
+        writer
+            .execute_batch("CREATE TABLE pinned(x INTEGER); INSERT INTO pinned VALUES (1)")
+            .unwrap();
+        let reader = open_existing(&path).unwrap().0;
+        reader.execute_batch("BEGIN").unwrap();
+        assert_eq!(count(&reader, "SELECT count(*) FROM pinned").unwrap(), 1);
+        writer
+            .execute_batch("INSERT INTO pinned VALUES (2)")
+            .unwrap();
+        writer.busy_timeout(Duration::ZERO).unwrap();
+        assert!(
+            compact(&writer)
+                .unwrap_err()
+                .starts_with("SESSIONGRAPH_BUSY")
+        );
+        let mut rebuild = plan(&path);
+        rebuild.force = true;
+        let error = write_index(&rebuild).unwrap_err();
+        assert!(error.starts_with("SESSIONGRAPH_BUSY"), "{error}");
+        assert!(!with_suffix(&path, ".tmp").exists());
+        assert_eq!(count(&reader, "SELECT count(*) FROM pinned").unwrap(), 1);
+        assert_eq!(count(&writer, "SELECT count(*) FROM pinned").unwrap(), 2);
+        drop(reader);
+        drop(writer);
+        vacuum_and_checkpoint(&path).unwrap();
+        assert!(db_quick_check(&path).unwrap().ok);
+        write_index(&rebuild).unwrap();
+    }
+
+    #[test]
+    fn sqlite_exclusive_lock_is_busy_not_absent_or_corrupt() {
+        let tmp = TempDir::new().unwrap();
+        let path = new_index(&tmp);
+        let db = open_writer(&path, false).unwrap();
+        db.execute_batch("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE;")
+            .unwrap();
+        assert!(matches!(
+            read_index_state_result(&path),
+            Err(IndexState::Busy(_))
+        ));
+        db.execute_batch("ROLLBACK").unwrap();
+        drop(db);
+        assert_eq!(index_state(&path), IndexState::Valid);
+    }
+
+    fn session(id: &str, source_path: &str, last_at: i64) -> IndexedSession {
+        IndexedSession {
+            session: ParsedSession {
+                id: id.to_owned(),
+                cwd: "/ws".to_owned(),
+                created_at: 1,
+                last_at,
+                title: None,
+                parent_session: None,
+                origin: None,
+                agent_preset: None,
+                turns: 1,
+                entries: vec![ParsedEntry {
+                    seq: 1,
+                    time: last_at,
+                    turn: Some(1),
+                    kind: "user",
+                    text: "stored conversation".to_owned(),
+                    clipped: false,
+                }],
+            },
+            source: "dsh",
+            source_path: source_path.to_owned(),
+            mtime: last_at,
+            size: 1,
+        }
+    }
+
+    #[test]
+    fn old_versions_rebuild_atomically_even_for_direct_incremental_plans() {
+        let tmp = TempDir::new().unwrap();
+        for version in [3, 4, 5, 6] {
+            let path = tmp.path().join(format!("old{version}.db"));
+            let db = open_connection(
+                &path,
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+            )
+            .unwrap();
+            db.execute_batch(
+                "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
+                CREATE TABLE legacy(x INTEGER);",
+            )
+            .unwrap();
+            db.execute("INSERT INTO meta VALUES ('schema_version', ?1)", [version])
+                .unwrap();
+            drop(db);
+            let before = fs::read(&path).unwrap();
+            let duplicates = [session("a", "ws/s1", 1), session("b", r"ws\s1", 2)];
+            let invalid = WritePlan {
+                sessions: &duplicates,
+                ..plan(&path)
+            };
+            assert!(write_index(&invalid).is_err());
+            assert_eq!(fs::read(&path).unwrap(), before);
+            assert!(!with_suffix(&path, ".tmp").exists());
+            let valid = WritePlan {
+                sessions: &duplicates[..1],
+                ..plan(&path)
+            };
+            write_index(&valid).unwrap();
+            let (db, actual) = open_existing(&path).unwrap();
+            assert_eq!(actual, SCHEMA_VERSION);
+            assert_eq!(
+                count(
+                    &db,
+                    "SELECT count(*) FROM sqlite_master WHERE name='legacy'"
+                )
+                .unwrap(),
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn replace_by_key_removes_previous_id_and_its_fts_only() {
+        let tmp = TempDir::new().unwrap();
+        let path = new_index(&tmp);
+        let items = [session("before", "ws/s1", 1), session("other", "ws/s2", 2)];
+        write_index(&WritePlan {
+            sessions: &items,
+            ..plan(&path)
+        })
+        .unwrap();
+        let update = [session("after", r"ws\s1", 3)];
+        write_index(&WritePlan {
+            sessions: &update,
+            ..plan(&path)
+        })
+        .unwrap();
+        let db = open_existing(&path).unwrap().0;
+        assert_eq!(
+            count(
+                &db,
+                "SELECT count(*) FROM session WHERE id IN ('after','other')"
+            )
+            .unwrap(),
+            2
+        );
+        for table in ["entry", "session_digest"] {
+            assert_eq!(
+                count(
+                    &db,
+                    &format!("SELECT count(*) FROM {table} WHERE session_id='before'")
+                )
+                .unwrap(),
+                0
+            );
+        }
+        for table in ["entry_fts", "digest_fts"] {
+            assert_eq!(hits(&db, table, "stored"), 2);
+        }
+    }
+
+    #[test]
+    fn prune_multiple_batches_cleans_dependencies_refreshes_status_and_keeps_boundary() {
+        let tmp = TempDir::new().unwrap();
+        let path = new_index(&tmp);
+        let expired = DELETE_BATCH_SIZE + 1;
+        let mut items: Vec<_> = (0..expired)
+            .map(|i| session(&format!("s{i}"), &format!("ws/s{i}"), 9))
+            .collect();
+        items.push(session("retained", "ws/retained", 10));
+        write_index(&WritePlan {
+            sessions: &items,
+            ..plan(&path)
+        })
+        .unwrap();
+        {
+            let db = open_writer(&path, false).unwrap();
+            db.execute_batch(
+                "INSERT INTO session_file(path, session_id, source, workspace, tool_name)
+                    SELECT 'a.rs', id, source, workspace, 'read' FROM session;
+                 INSERT INTO observations(id, session_id, source, workspace, obs_type, title, created_at_ms)
+                    VALUES ('a','s0','dsh','/ws','feature','expired',11),
+                           ('b','retained','dsh','/ws','change','expired',9),
+                           ('c','retained','dsh','/ws','discovery','current',10);
+                 INSERT INTO memory_notes(id, scope, scope_key, note_type, body, updated_at_ms)
+                    VALUES ('n', 'global', '', 'reference', 'retained', 5);"
+            ).unwrap();
+        }
+        let stats = prune_older_than(&path, 10).unwrap();
+        assert_eq!(
+            stats,
+            PruneStats {
+                sessions: expired,
+                entries: expired,
+                digests: expired,
+                session_files: expired,
+                observations: 2,
+            }
+        );
+        assert_eq!(prune_older_than(&path, 10).unwrap(), PruneStats::default());
+        vacuum_and_checkpoint(&path).unwrap();
+        let health = db_quick_check(&path).unwrap();
+        assert!(health.ok);
+        assert_eq!(health.messages, ["ok"]);
+        let db = open_existing(&path).unwrap().0;
+        for table in [
+            "session",
+            "entry",
+            "session_digest",
+            "session_file",
+            "observations",
+            "memory_notes",
+        ] {
+            assert_eq!(
+                count(&db, &format!("SELECT count(*) FROM {table}")).unwrap(),
+                1,
+                "{table}"
+            );
+        }
+        for table in ["entry_fts", "digest_fts"] {
+            assert_eq!(hits(&db, table, "stored"), 1);
+        }
+        assert_eq!(hits(&db, "observations_fts", "expired"), 0);
+        assert_eq!(hits(&db, "observations_fts", "current"), 1);
+        assert_eq!(hits(&db, "memory_notes_fts", "retained"), 1);
+        assert_eq!(
+            count(
+                &db,
+                "SELECT count(*) FROM observations o JOIN observations_fts f
+            ON o.rowid=f.rowid WHERE observations_fts MATCH 'current'"
+            )
+            .unwrap(),
+            1
+        );
+        let status: serde_json::Value =
+            serde_json::from_slice(&fs::read(with_suffix(&path, ".status.json")).unwrap()).unwrap();
+        assert_eq!(status["sessions"], 1);
+        assert_ne!(status["indexedAt"], 100);
+    }
+
+    #[test]
+    fn unreadable_metadata_and_blocked_sidecar_cleanup_never_publish() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("index.db");
+        let journal = with_suffix(&path, "-journal");
+        fs::create_dir(&journal).unwrap();
+        let rebuild = WritePlan {
+            force: true,
+            ..plan(&path)
+        };
+        assert!(write_index(&rebuild).unwrap_err().contains("-journal"));
+        assert!(!path.exists());
+        assert!(!with_suffix(&path, ".tmp").exists());
+        fs::remove_dir(&journal).unwrap();
+        fs::write(&path, b"unreadable database").unwrap();
+        assert!(matches!(index_state(&path), IndexState::Corrupt(_)));
+        assert!(
+            write_index(&rebuild)
+                .unwrap_err()
+                .starts_with("SESSIONGRAPH_CORRUPT")
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"unreadable database");
+    }
+
+    #[test]
+    fn quick_check_returns_diagnostics_for_constraint_violations() {
+        let tmp = TempDir::new().unwrap();
+        let path = new_index(&tmp);
+        let db = open_writer(&path, false).unwrap();
+        db.execute_batch(
+            "PRAGMA ignore_check_constraints=ON;
+             INSERT INTO memory_notes(id, scope, scope_key, note_type, updated_at_ms)
+               VALUES ('n', 'unknown', '', 'user', 1);
+             PRAGMA ignore_check_constraints=OFF;",
+        )
+        .unwrap();
+        drop(db);
+        let health = db_quick_check(&path).unwrap();
+        assert!(!health.ok, "{health:?}");
+        assert!(
+            health
+                .messages
+                .iter()
+                .any(|msg| msg.contains("memory_notes"))
+        );
+    }
+
+    #[test]
+    fn publish_rechecks_version_after_staging() {
+        let tmp = TempDir::new().unwrap();
+        let path = new_index(&tmp);
+        let items = [session("s1", "ws/s1", 1)];
+        let rebuild = WritePlan {
+            force: true,
+            sessions: &items,
+            ..plan(&path)
+        };
+        let error = write_index_with_progress(&rebuild, |_, _, _, _| {
+            // Simulate a client that does not use the advisory lock.
+            let other = open_writer(&path, false).unwrap();
+            other
+                .execute("UPDATE meta SET value='8' WHERE key='schema_version'", [])
+                .unwrap();
+        })
+        .unwrap_err();
+        assert!(
+            error.starts_with("SESSIONGRAPH_UNSUPPORTED_NEWER"),
+            "{error}"
+        );
+        assert_eq!(
+            index_state(&path),
+            IndexState::UnsupportedNewer {
+                found: 8,
+                supported: 7
+            }
+        );
+        assert!(!with_suffix(&path, ".tmp").exists());
+    }
 }
