@@ -1,11 +1,12 @@
-// Rebuild with VITE_FLOCK_UI_ROOMS=0 to roll back rooms, or VITE_FLOCK_UI_SHELL=0 for the legacy shell.
+// Keep the grouped shell and global memory workbench. Other redesigned views are opt-in.
 export const features = Object.freeze({
   shell: (import.meta.env.VITE_FLOCK_UI_SHELL ?? "1") === "1",
-  rooms: (import.meta.env.VITE_FLOCK_UI_ROOMS ?? "1") === "1",
+  rooms: import.meta.env.VITE_FLOCK_UI_ROOMS === "1",
   goals: import.meta.env.VITE_FLOCK_UI_GOALS === "1",
-  connections: (import.meta.env.VITE_FLOCK_UI_CONNECTIONS ?? "1") === "1",
+  connections: import.meta.env.VITE_FLOCK_UI_CONNECTIONS === "1",
   sessiongraph: (import.meta.env.VITE_FLOCK_UI_SESSIONGRAPH ?? "1") === "1",
-  operations: (import.meta.env.VITE_FLOCK_UI_OPERATIONS ?? "1") === "1",
+  syncWizard: import.meta.env.VITE_FLOCK_UI_SYNC_WIZARD === "1",
+  operations: import.meta.env.VITE_FLOCK_UI_OPERATIONS === "1",
 });
 
 // Operations is a shell-level bundle. Every operations page and its overlay

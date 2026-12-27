@@ -16,7 +16,7 @@ afterEach(() => {
 });
 
 it.each([
-  { shell: undefined, connections: undefined, enabled: true },
+  { shell: undefined, connections: undefined, enabled: false },
   { shell: undefined, connections: "1", enabled: true },
   { shell: "1", connections: "1", enabled: true },
   { shell: undefined, connections: "0", enabled: false },
@@ -53,7 +53,7 @@ it.each([
     <PreferencesProvider><Screen target={target} /></PreferencesProvider>
   );
 
-  expect(features.connections).toBe(connections === undefined ? true : connections === "1");
+  expect(features.connections).toBe(connections === "1");
   const directory = render({ tab: "roster", peerId: remote.id });
   expect(directory.includes("roster-split-view")).toBe(!enabled);
   expect(directory.includes('class="ui-split"')).toBe(enabled);

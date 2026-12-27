@@ -2,8 +2,9 @@ import type { SessionGraphProgressPayload } from "../../src/types";
 import { expect, test, type Desktop } from "../shared/desktop";
 import { settle, visit } from "../shared/navigation";
 
-const workspace = (process.env.VITE_FLOCK_UI_SHELL ?? "1") === "1" &&
-  (process.env.VITE_FLOCK_UI_SESSIONGRAPH ?? "1") === "1";
+const shell = (process.env.VITE_FLOCK_UI_SHELL ?? "1") === "1";
+const pageWorkspace = shell && (process.env.VITE_FLOCK_UI_SESSIONGRAPH ?? "1") !== "1";
+const wizardWorkspace = shell && process.env.VITE_FLOCK_UI_SYNC_WIZARD === "1";
 
 const parsing: SessionGraphProgressPayload = {
   run_id: "qa-progress", phase: "parsing", total_sessions: 4, processed_sessions: 2,
@@ -18,23 +19,25 @@ async function openSync(desktop: Desktop, progress: SessionGraphProgressPayload)
   await desktop.open();
   await visit(page, "sessiongraph");
   const main = page.locator("main");
-  await expect(main.locator("[data-query-layout]")).toHaveCount(workspace ? 1 : 0);
-  await expect(main.locator(".sg-mode-toggle")).toHaveCount(workspace ? 0 : 1);
+  await expect(main.locator("[data-query-layout]")).toHaveCount(pageWorkspace ? 1 : 0);
+  await expect(main.locator(".gm-workbench")).toHaveCount(pageWorkspace ? 0 : 1);
   const pill = page.locator("header .sync-pill");
   const index = main.locator('[role="progressbar"]');
   await expect(pill).toBeVisible();
-  await expect(index).toBeVisible();
+  if (pageWorkspace) await expect(index).toBeVisible();
+  else await expect(index).toHaveCount(0);
   const dialog = page.getByRole("dialog");
-  const wizard = dialog.locator(workspace ? '[data-sync-wizard="syncing"] [role="progressbar"]'
+  const wizard = dialog.locator(wizardWorkspace ? '[data-sync-wizard="syncing"] [role="progressbar"]'
     : '.sg-orbit-stage svg[role="img"]');
   async function openWizard() {
     await expect(dialog).toHaveCount(0);
     await pill.click();
     await expect(dialog).toHaveCount(1);
     await expect(wizard).toBeVisible();
-    await expect(dialog.locator(workspace ? ".sg-orbit-stage" : "[data-sync-wizard]")).toHaveCount(0);
-    test.info().annotations.push({ type: "sessiongraph", description: workspace ?
-      "SessionGraphPage + SyncWizard" : "SessionGraphView + SessionGraphWizard" });
+    await expect(dialog.locator(wizardWorkspace ? ".sg-orbit-stage" : "[data-sync-wizard]")).toHaveCount(0);
+    test.info().annotations.push({ type: "sessiongraph", description:
+      [pageWorkspace ? "SessionGraphPage" : "SessionGraphView",
+        wizardWorkspace ? "SyncWizard" : "SessionGraphWizard"].join(" + ") });
   }
   return { pill, index, wizard, openWizard };
 }
@@ -57,8 +60,8 @@ test("08 sessiongraph shares measured progress and ignores an older poll after a
     const { pill, index, wizard, openWizard } = await openSync(desktop, parsing);
     const check = async (value: string) => {
       await expect(pill).toContainText(value + "%");
-      if (workspace) {
-        await expect(index).toHaveAttribute("aria-valuenow", value);
+      if (pageWorkspace) await expect(index).toHaveAttribute("aria-valuenow", value);
+      if (wizardWorkspace) {
         await expect(wizard).toHaveAttribute("aria-valuenow", value);
       } else {
         await expect(wizard).toContainText(value + "%");
@@ -89,20 +92,22 @@ test("08 sessiongraph keeps an unknown total indeterminate on the page, wizard a
   const progress = { ...parsing, phase: "discovering", total_sessions: 0, processed_sessions: 0, entries_indexed: 0 };
   desktop.http.set("GET /api/v1/sessiongraph/sync-status", () => ({ json: { syncing: true, progress } }));
   const { pill, index, wizard, openWizard } = await openSync(desktop, progress);
-  await expect(index).toHaveAttribute("data-state", "indeterminate");
-  expect(await index.getAttribute("aria-valuenow")).toBeNull();
+  if (pageWorkspace) {
+    await expect(index).toHaveAttribute("data-state", "indeterminate");
+    expect(await index.getAttribute("aria-valuenow")).toBeNull();
+  }
   const title = await pill.innerText();
   await page.screenshot({ path: info.outputPath("discovery.png") });
   await openWizard();
-  if (workspace) {
+  if (wizardWorkspace) {
     await expect(wizard).toHaveAttribute("data-state", "indeterminate");
     expect(await wizard.getAttribute("aria-valuenow")).toBeNull();
   } else {
     await expect(wizard).toContainText("—");
   }
   await info.attach("discovery", { contentType: "application/json", body: JSON.stringify({
-    progress, title, index: await index.getAttribute("data-state"),
-    wizard: workspace ? await wizard.getAttribute("data-state") : await wizard.textContent(),
+    progress, title, index: pageWorkspace ? await index.getAttribute("data-state") : null,
+    wizard: wizardWorkspace ? await wizard.getAttribute("data-state") : await wizard.textContent(),
   }) });
   expect(title, "Unknown total must not imply a measured percentage").not.toMatch(/\d+\s*%/);
 });

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useState, useSyncExternalStore, type ComponentType } from "react";
-import { MessageSquare, Target, History, Users, Globe, Plug, Server, Sparkles, Terminal, Settings, type LucideIcon } from "lucide-react";
+import { MessageSquare, Target, Brain, Users, Globe, Plug, Server, Sparkles, Terminal, Settings, type LucideIcon } from "lucide-react";
 import { api } from "../api";
 import { NAV_TABS, type NavTab } from "../contracts/desktop";
 import { waitForCommandLogPage, type CommandLogFrame } from "../runtime/commandLogs";
@@ -36,7 +36,8 @@ interface Destination {
 }
 
 const connectionsEnabled = features.shell && features.connections;
-const sessionGraphEnabled = features.shell && features.sessiongraph;
+// The global memory workbench is the default, including in the classic shell.
+const queryPageEnabled = features.shell && !features.sessiongraph;
 
 const operationsLogsDataSource: LogsDataSource = {
   getCommandLogs: (params) => api.getCommandLogs(params),
@@ -50,7 +51,7 @@ export const routes: Record<NavTab, Destination> = {
     badge: (c) => c.activeRoomsCount,
   },
   goals: { group: "work", icon: Target, Page: LegacyGoals, badge: (c) => c.goalsAttentionCount },
-  sessiongraph: { group: "work", icon: History, Page: sessionGraphEnabled ? SessionGraph : LegacySessiongraph },
+  sessiongraph: { group: "work", icon: Brain, Page: queryPageEnabled ? SessionGraphQuery : SessionGraph },
   roster: {
     group: "connections", icon: Users,
     Page: connectionsEnabled ? ConnectionsRoster : LegacyRoster,
@@ -132,7 +133,7 @@ function LegacyGoals({ model }: ShellProps) {
   );
 }
 
-function LegacySessiongraph({ model }: ShellProps) {
+function SessionGraph({ model }: ShellProps) {
   const {
     online, sgSyncing, handleOpenWizard, federationStatus,
   } = model;
@@ -159,7 +160,7 @@ function sessionGraphProps(model: Controller): SessionGraphPageProps {
   };
 }
 
-function SessionGraph({ model }: ShellProps) {
+function SessionGraphQuery({ model }: ShellProps) {
   return <SessionGraphPage {...sessionGraphProps(model)} />;
 }
 

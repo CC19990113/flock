@@ -19,7 +19,7 @@ test("08c rooms isolates off-page streams and keeps ambiguous replies intact thr
   test.info().annotations.push({ type: "rooms", description: workspace ? "RoomsPage" : "RoomsView" });
   await expect(main.locator("[data-rooms-page], .split-view")).toHaveCount(1);
   const shell = process.env.VITE_FLOCK_UI_SHELL ?? "1";
-  const rooms = process.env.VITE_FLOCK_UI_ROOMS ?? "1";
+  const rooms = process.env.VITE_FLOCK_UI_ROOMS;
   expect(workspace).toBe(shell === "1" && rooms === "1");
   await visit(page, "settings");
   const stream = { peer_id: message.from_peer, session_id: "shared", message_id: "q1" };

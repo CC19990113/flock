@@ -22,9 +22,9 @@ const operationsPages = [
 ] as const;
 
 it.each([
-  { shell: undefined, operations: undefined, enabled: true },
+  { shell: undefined, operations: undefined, enabled: false },
   { shell: undefined, operations: "1", enabled: true },
-  { shell: "1", operations: undefined, enabled: true },
+  { shell: "1", operations: undefined, enabled: false },
   { shell: "1", operations: "1", enabled: true },
   { shell: undefined, operations: "0", enabled: false },
   { shell: undefined, operations: "invalid", enabled: false },
@@ -50,14 +50,14 @@ it.each([
   const { PreferencesProvider } = await import("../../../src/PreferencesContext");
 
   const workspace = shell === undefined || shell === "1";
-  expect(features.operations).toBe(operations === undefined || operations === "1");
+  expect(features.operations).toBe(operations === "1");
   expect(operationsEnabled).toBe(enabled);
   expect(features.goals).toBe(false);
   expect(routes.goals.Page.name).toBe("LegacyGoals");
-  expect(routes.rooms.Page.name).toBe(workspace ? "WorkspaceRooms" : "LegacyRooms");
-  expect(routes.roster.Page.name).toBe(workspace ? "ConnectionsRoster" : "LegacyRoster");
-  expect(routes.federation.Page.name).toBe(workspace ? "ConnectionsFederation" : "LegacyFederation");
-  expect(routes.sessiongraph.Page.name).toBe(workspace ? "SessionGraph" : "LegacySessiongraph");
+  expect(routes.rooms.Page.name).toBe("LegacyRooms");
+  expect(routes.roster.Page.name).toBe("LegacyRoster");
+  expect(routes.federation.Page.name).toBe("LegacyFederation");
+  expect(routes.sessiongraph.Page.name).toBe("SessionGraph");
   for (const [tab, operationPage, legacyPage] of operationsPages) {
     expect(routes[tab].Page.name).toBe(enabled ? operationPage : legacyPage);
   }
@@ -68,7 +68,8 @@ it.each([
   }
   const markup = renderToStaticMarkup(<PreferencesProvider><Screen /></PreferencesProvider>);
   expect(/<aside\b[^>]*\bdata-rail=/.test(markup)).toBe(workspace);
-  expect(markup.includes("data-rooms-page")).toBe(workspace);
+  expect(markup).not.toContain("data-rooms-page");
+  expect(markup).toContain('class="split-view"');
   expect(markup.match(/data-onboarding="[^"]+"/g)).toEqual([
     enabled ? 'data-onboarding="operations"' : 'data-onboarding="legacy"',
   ]);

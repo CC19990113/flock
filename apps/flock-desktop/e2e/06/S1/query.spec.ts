@@ -25,7 +25,8 @@ async function openQuery(desktop: Desktop, read: (request: SessionGraphQueryRequ
 }
 
 test.describe("SessionGraph query workspace", () => {
-  test.skip(process.env.VITE_FLOCK_UI_SESSIONGRAPH !== "1", "Requires the 02c SessionGraph candidate build");
+  test.skip((process.env.VITE_FLOCK_UI_SHELL ?? "1") !== "1" ||
+    (process.env.VITE_FLOCK_UI_SESSIONGRAPH ?? "1") === "1", "Requires the grouped shell and query page");
 
   test("keyboard signals, node-bound preview, collapse during read and return focus", async ({ desktop, page }) => {
     await page.setViewportSize({ width: 900, height: 620 });

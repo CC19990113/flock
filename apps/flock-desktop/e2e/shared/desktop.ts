@@ -75,7 +75,11 @@ export class Desktop {
   constructor(readonly page: Page) {
     this.http.set("GET /api/v1/logs/commands", url => ({ json: commandPage(url.searchParams) }));
     this.http.set("POST /api/v1/sessiongraph/query", (_, body) => {
-      if (JSON.parse(body ?? "{}").operation !== "workspaces") {
+      const { operation } = JSON.parse(body ?? "{}");
+      if (operation === "timeline") {
+        return { json: { operation, sessions: [], truncated: false } };
+      }
+      if (operation !== "workspaces") {
         throw new Error("Unmocked SessionGraph query");
       }
       return { json: {

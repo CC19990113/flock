@@ -190,7 +190,7 @@ it.each([undefined, "0", "1"])("delivers batched socket frames to the logs route
       push(63);
       stale.resolve(empty());
     });
-    if (operations === "0") expect(delivered).toEqual([]);
+    if (operations !== "1") expect(delivered).toEqual([]);
     await act(async () => fresh.resolve(empty()));
     expect(delivered).toEqual([61, 62, 63]);
 

@@ -18,23 +18,23 @@ afterEach(() => {
 });
 
 it.each([
-  { shellFlag: undefined, roomsFlag: undefined, shell: true, rooms: true },
-  { shellFlag: "1", roomsFlag: undefined, shell: true, rooms: true },
-  { shellFlag: "0", roomsFlag: undefined, shell: false, rooms: true },
-  { shellFlag: "invalid", roomsFlag: undefined, shell: false, rooms: true },
+  { shellFlag: undefined, roomsFlag: undefined, shell: true, rooms: false },
+  { shellFlag: "1", roomsFlag: undefined, shell: true, rooms: false },
+  { shellFlag: "0", roomsFlag: undefined, shell: false, rooms: false },
+  { shellFlag: "invalid", roomsFlag: undefined, shell: false, rooms: false },
   { shellFlag: undefined, roomsFlag: "1", shell: true, rooms: true },
   { shellFlag: undefined, roomsFlag: "0", shell: true, rooms: false },
   { shellFlag: undefined, roomsFlag: "invalid", shell: true, rooms: false },
-])("defaults only goals off for SHELL=$shellFlag ROOMS=$roomsFlag", async ({ shellFlag, roomsFlag, shell, rooms }) => {
+])("defaults to the grouped shell and global memory for SHELL=$shellFlag ROOMS=$roomsFlag", async ({ shellFlag, roomsFlag, shell, rooms }) => {
   vi.resetModules();
   vi.stubEnv("VITE_FLOCK_UI_SHELL", shellFlag);
   vi.stubEnv("VITE_FLOCK_UI_ROOMS", roomsFlag);
-  for (const domain of ["GOALS", "CONNECTIONS", "SESSIONGRAPH", "OPERATIONS"]) {
+  for (const domain of ["GOALS", "CONNECTIONS", "SESSIONGRAPH", "SYNC_WIZARD", "OPERATIONS"]) {
     vi.stubEnv(`VITE_FLOCK_UI_${domain}`, undefined);
   }
   const { features } = await import("../../../src/app/features");
   expect(features).toEqual({
-    shell, rooms, goals: false, connections: true, sessiongraph: true, operations: true,
+    shell, rooms, goals: false, connections: false, sessiongraph: true, syncWizard: false, operations: false,
   });
 });
 
