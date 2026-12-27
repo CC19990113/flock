@@ -19,6 +19,7 @@ import {
 import { formatDateTime } from "../../api";
 import { fmt } from "../../i18n";
 import { usePreferences } from "../../PreferencesContext";
+import { ignoreKey } from "../ui/keyboard";
 import { UiTooltip } from "../ui/Tooltip";
 import type {
   SessionGraphSessionResponse,
@@ -72,6 +73,7 @@ interface MemoryInspectorProps {
   inspectorLoadingMore: boolean;
   inspectorLoadingEarlier: boolean;
   inspectorError: string | null;
+  tabError?: string | null;
   inspectorData: SessionGraphSessionResponse | null;
   expandedEvents: Record<string, ExpandedEventState>;
   sessionFiles: SessionGraphTouchedFile[] | null;
@@ -181,6 +183,7 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
   inspectorLoadingMore,
   inspectorLoadingEarlier,
   inspectorError,
+  tabError,
   inspectorData: response,
   reducedMotion,
   expandedEvents,
@@ -250,7 +253,7 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
   };
 
   const handleEscape = (event: React.KeyboardEvent) => {
-    if (event.key !== "Escape" || event.defaultPrevented || event.nativeEvent.isComposing) return;
+    if (event.key !== "Escape" || event.repeat || ignoreKey(event)) return;
     event.preventDefault();
     event.stopPropagation();
     onClose();
@@ -263,6 +266,7 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
     tabIndex: inspectorTab === tab ? 0 : -1,
     onClick: () => onTabChange(tab),
     onKeyDown: (event: React.KeyboardEvent<HTMLButtonElement>) => {
+      if (ignoreKey(event) || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
       const index = tabs.indexOf(tab);
       let next: InspectorTab;
       switch (event.key) {
@@ -407,7 +411,7 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
               className="gm-mini-action gm-send-header-btn"
               aria-label={t.sessiongraph.sendToCollabBtn}
               disabled={blocked}
-              onClick={handleShareInspector}
+              onClick={event => { event.currentTarget.focus({ preventScroll: true }); handleShareInspector(); }}
             >
               <Send size={12} />
               <span className="gm-hide-narrow">{t.sessiongraph.sendToCollabBtn}</span>
@@ -609,7 +613,9 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
                 )}
                 {inspectorData && inspectorData.budgetChars > 0 && (
                   <div className="gm-budget-meter" title={t.sessiongraph.budgetLabel}>
-                    <div className="gm-budget-track">
+                    <div className="gm-budget-track" role="meter" aria-label={t.sessiongraph.budgetLabel}
+                      aria-valuemin={0} aria-valuemax={inspectorData.budgetChars}
+                      aria-valuenow={Math.max(0, Math.min(inspectorData.usedChars, inspectorData.budgetChars))}>
                       <div
                         className={`gm-budget-fill ${budgetTone}`}
                         style={{ width: `${Math.round(budgetRatio * 100)}%` }}
@@ -667,7 +673,15 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
         aria-labelledby={`${id}-tab-${inspectorTab}`}
         onKeyDown={handleEscape}
       >
-        {inspectorTab === "files" ? (
+        {tabError ? (
+          <div className="gm-inspector-error" role="alert">
+            <span>{tabError}</span>
+            <button type="button" className="btn btn-sm" onClick={() => {
+              document.getElementById(id + "-tab-" + inspectorTab)?.focus();
+              onTabChange(inspectorTab);
+            }}>{t.app.retry}</button>
+          </div>
+        ) : inspectorTab === "files" ? (
           sessionFilesLoading ? (
             <div className="gm-feed-loading" role="status" aria-live="polite">
               <RefreshCw size={14} className="spin" />
@@ -903,6 +917,7 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
                             <button
                               type="button"
                               className="btn btn-sm gm-expand-btn"
+                          aria-expanded={!!evState?.open}
                               disabled={!online || blocked || Boolean(evState?.loading)}
                               onClick={() => onToggleRawEvent(entryKey, eventSeq)}
                             >

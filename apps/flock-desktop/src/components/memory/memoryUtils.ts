@@ -237,19 +237,22 @@ export function resolveTargetNode(
 export function memoryShortcut(event: KeyboardEvent): "focus" | "escape" | "previous" | "next" | null {
   if (event.defaultPrevented || event.repeat || event.isComposing || event.keyCode === 229 ||
       event.altKey || event.shiftKey) return null;
+  const target = typeof Element !== "undefined" && event.target instanceof Element ? event.target : null;
+  if (target?.closest("dialog,[role=dialog],[role=alertdialog],[role=listbox],[role=menu],[role=option]")) return null;
+  if (event.key === "Escape" && !event.ctrlKey && !event.metaKey) {
+    return target?.closest('[aria-expanded=true][role=combobox]') ? null : "escape";
+  }
+  if (target?.closest([
+    "input", "textarea", "select", "option", "[contenteditable]:not([contenteditable=false])",
+    "[role=textbox]", "[role=searchbox]", "[role=combobox]", "[role=spinbutton]",
+  ].join(","))) return null;
   if (event.ctrlKey || event.metaKey) {
     return event.ctrlKey !== event.metaKey && event.key.toLowerCase() === "k" ? "focus" : null;
   }
-  if (event.key === "Escape") return "escape";
   if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return null;
-  const target = event.target;
-  if (typeof Element !== "undefined" && target instanceof Element
-    && target.closest("[data-memory-row]") !== target && target.closest([
-    "input", "textarea", "select", "option", "button", "summary", "dialog", "menu",
-    "[contenteditable]:not([contenteditable=false])", "[aria-expanded]", "[aria-haspopup]",
-    "[role=button]", "[role=textbox]", "[role=searchbox]", "[role=combobox]", "[role=listbox]",
-    "[role=option]", "[role=menu]", "[role^=menuitem]", "[role=dialog]", "[role=alertdialog]",
-    "[role=tablist]", "[role=slider]", "[role=spinbutton]",
+  if (target && target.closest("[data-memory-row]") !== target && target.closest([
+    "button", "summary", "[aria-expanded]", "[aria-haspopup]", "[role=button]",
+    "[role^=menuitem]", "[role=tablist]", "[role=slider]", "[role=tabpanel]",
   ].join(","))) return null;
   return event.key === "ArrowDown" ? "next" : "previous";
 }

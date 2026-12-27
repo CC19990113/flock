@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ArrowRight, CheckCircle2, X } from "lucide-react";
 import { api } from "../api";
 import { fmt } from "../i18n";
@@ -33,6 +33,7 @@ import { earlierBoundary, mergeWindow } from "../features/sessiongraph/query/mod
 import { MemoryCommandDeck } from "./memory/MemoryCommandDeck";
 import { MemoryDashboard } from "./memory/MemoryDashboard";
 import { MemoryFeed } from "./memory/MemoryFeed";
+import { listIndex } from "./ui/keyboard";
 import { UiTooltipProvider } from "./ui/Tooltip";
 import { MemoryInspector } from "./memory/MemoryInspector";
 import { MemoryVaultPanel } from "./memory/MemoryVaultPanel";
@@ -175,6 +176,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
   const feedRequestGenRef = useRef(0);
   const selectedRef = useRef<SelectedTarget | null>(null);
   const workbenchRef = useRef<HTMLDivElement | null>(null);
+  const returnRowRef = useRef<string | null>(null);
   const focusTargetRef = useRef<string | null>(null);
   selectedRef.current = selected;
 
@@ -573,16 +575,25 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
     setSessionTrace(null);
     setSessionFilesLoading(false);
     setSessionTraceLoading(false);
-    const key = focusTargetRef.current;
+    returnRowRef.current = focusTargetRef.current;
     focusTargetRef.current = null;
-    if (key) {
-      window.requestAnimationFrame(() => {
-        if (selectedRef.current) return;
-        const cards = workbenchRef.current?.querySelectorAll<HTMLElement>("[data-memory-row]");
-        Array.from(cards ?? []).find(card => card.dataset.memoryRow === key)?.focus();
-      });
-    }
   }, []);
+
+  useLayoutEffect(() => {
+    const workbench = workbenchRef.current;
+    if (!workbench || workbench.hidden || sharePayload) return;
+    if (selected) {
+      // On narrow screens the feed is hidden. Dashboard rows also unmount.
+      if (window.innerWidth <= 1020 || focusTargetRef.current?.startsWith("dashboard:")) {
+        workbench.querySelector<HTMLElement>(".gm-icon-close")?.focus({ preventScroll: true });
+      }
+    } else if (returnRowRef.current) {
+      const rows = workbench.querySelectorAll<HTMLElement>("[data-memory-row]");
+      const row = Array.from(rows).find(item => item.dataset.memoryRow === returnRowRef.current);
+      (row ?? searchInputRef.current)?.focus();
+      returnRowRef.current = null;
+    }
+  }, [selected?.rowKey]);
 
   const handleSelectRecallCard = useCallback(
     (card: SessionGraphRecallCard, rowKey: string) => {
@@ -766,7 +777,26 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
   // Keyboard shortcuts: Cmd/Ctrl+K focus, Up/Down navigate cards, Esc close/clear
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (sharePayload || vaultOpen) return;
+      if (sharePayload || vaultOpen || document.querySelector('dialog[open], [aria-modal="true"]')) return;
+      const row = e.target instanceof HTMLElement && e.target.hasAttribute("data-memory-row") ? e.target : null;
+      if (row && !e.defaultPrevented && !e.isComposing && e.keyCode !== 229 && !e.repeat &&
+          !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
+        const list = row.closest(".gm-card-list, .gm-err-list");
+        const buttons = Array.from(list?.querySelectorAll<HTMLButtonElement>("[data-memory-row]") ?? []);
+        const current = buttons.findIndex(button => button === row);
+        if (current >= 0) {
+          const next = listIndex(e.key, current, buttons.length);
+          if (next !== undefined) {
+            e.preventDefault();
+            const card = row.classList.contains("gm-card-title");
+            // The first arrow opens the focused timeline row before cycling.
+            const button = card && !selected && e.key.startsWith("Arrow") ? row : buttons[next];
+            button.focus();
+            if (card) button.click();
+            return;
+          }
+        }
+      }
       const action = memoryShortcut(e);
       if (!action) return;
       if (action === "focus") {
@@ -1225,22 +1255,9 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
               onSelectErrorCard={card => handleSelectRecallCard(card, `dashboard:${feedKey(card)}`)}
               sourceLabel={sourceLabel}
             />
-          ) : tabError ? (
-            <div className="gm-inspector-error" role="alert">
-              <strong>{inspectorTab === "files" ? t.sessiongraph.inspectorTabFiles : t.sessiongraph.inspectorTabLineage}</strong>
-              <span>{tabError}</span>
-              <button type="button" className="btn btn-sm" onClick={() => handleInspectorTabChange(inspectorTab)}>
-                Retry
-              </button>
-              <button type="button" className="btn btn-sm" onClick={() => handleInspectorTabChange("context")}>
-                {t.sessiongraph.inspectorTabContext}
-              </button>
-              <button type="button" className="btn btn-sm" onClick={handleCloseInspector}>
-                {t.sessiongraph.inspectorCloseBtn}
-              </button>
-            </div>
           ) : (
             <MemoryInspector
+              tabError={tabError}
               online={online}
               selected={selected}
               activeQuery={activeQuery}

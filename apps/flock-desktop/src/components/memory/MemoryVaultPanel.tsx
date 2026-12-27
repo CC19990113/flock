@@ -1,4 +1,5 @@
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { composing, guardButtonActivation, ignoreKey, listIndex } from "../ui/keyboard";
 import { BookOpen, Plus, RefreshCw, Sparkles } from "lucide-react";
 import { api, ApiError, createVaultApi } from "../../api";
 import type {
@@ -140,11 +141,13 @@ function FilterTabs<T extends Filter>({ choices, label, prefix, panel, lang, val
             className={`gm-time-pill${choice === value ? " active" : ""}`}
             onClick={() => change(choice)}
             onKeyDown={event => {
+              if (ignoreKey(event) || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
               const last = choices.length - 1;
               const next = { ArrowLeft: i ? i - 1 : last, ArrowRight: i === last ? 0 : i + 1,
                 Home: 0, End: last }[event.key];
               if (next == null) return;
               event.preventDefault();
+              event.stopPropagation();
               document.getElementById(prefix + choices[next])?.focus();
               change(choices[next]);
             }}>
@@ -185,16 +188,21 @@ function upsertBody(draft: Draft): MemoryVaultSaveRequest {
   };
 }
 
-function Editor({ draft, update, submit, cancel, lang, busy, blocked }: {
+function Editor({ draft, update, submit, cancel, lang, busy, blocked, errorId }: {
   draft: Draft; update: (draft: Draft) => void; submit: () => void; cancel: () => void;
-  lang: Lang; busy: boolean; blocked: boolean;
+  lang: Lang; busy: boolean; blocked: boolean; errorId?: string;
 }) {
   const id = useId();
   const zh = lang === "zh";
   const name = draft.scope === "workspace" || draft.scope === "agent" ? draft.scope : null;
+  const invalidName = !!name && !!draft[name] && !draft[name].trim();
+  const invalidBody = !!draft.body && !draft.body.trim();
   const valid = !!draft.body.trim() && (!name || !!draft[name].trim());
   return (
-    <form className="gm-card-list" onSubmit={event => {
+    <form className="gm-card-list" aria-describedby={errorId} onKeyDown={event => {
+      if (event.key === "Enter" && (event.repeat || composing(event.nativeEvent)) &&
+          (event.target as HTMLElement).tagName === "INPUT") event.preventDefault();
+    }} onSubmit={event => {
       event.preventDefault();
       if (valid && !blocked && !busy) submit();
     }}>
@@ -219,13 +227,18 @@ function Editor({ draft, update, submit, cancel, lang, busy, blocked }: {
             {labels[lang][name]}{zh ? "名称" : " name"}
           </label>
           <input className="input" id={id + name} required disabled={busy} value={draft[name]}
+            aria-invalid={invalidName} aria-describedby={invalidName ? id + "blank" : undefined}
             onChange={e => update({ ...draft, [name]: e.target.value })} />
         </>
       )}
       <label className="field-label" htmlFor={id + "body"}>{zh ? "Markdown 正文" : "Markdown body"}</label>
       <textarea id={id + "body"} className="input mono" rows={10} style={{ height: "auto", resize: "vertical" }}
+        aria-invalid={invalidBody} aria-describedby={invalidBody ? id + "blank" : undefined}
         required value={draft.body} disabled={busy} onChange={e => update({ ...draft, body: e.target.value })} />
       <div className="gm-quick-row">
+        {(invalidBody || invalidName) && (
+          <span role="alert" id={id + "blank"}>{zh ? "必填项不能只包含空格" : "Required fields cannot contain only whitespace."}</span>
+        )}
         <button className="btn btn-primary" type="submit" disabled={busy || blocked || !valid}>
           {busy ? (zh ? "保存中…" : "Saving…") : (zh ? "保存" : "Save")}
         </button>
@@ -300,6 +313,7 @@ export function MemoryVaultPanel({ client, online = true, lang = "en", fallbackC
   const [deleteTarget, setDeleteTarget] = useState<MemoryVaultNote>();
   const [dryRun, setDryRun] = useState(true);
   const [pending, setPending] = useState<Action>();
+  const restoreAction = useRef<"new" | "edit" | "delete" | "list" | null>(null);
   const writing = useRef<AbortController | null>(null);
 
   useEffect(() => {
@@ -349,6 +363,23 @@ export function MemoryVaultPanel({ client, online = true, lang = "en", fallbackC
   const conflict = error?.status === 409 || error?.status === 412;
   const offline = error && [0, 404, 503, 504].includes(error.status);
   const cards = fallbackCards ?? recallCards ?? [];
+
+  useLayoutEffect(() => {
+    if (!restoreAction.current || draft || confirm || pending || loading) return;
+    const action = restoreAction.current;
+    restoreAction.current = null;
+    // A refreshed list may now show a different note. Never focus its edit/delete action.
+    const missing = action === "edit" && selection != null && selected && noteId(selected) !== selection;
+    const target = action === "list" || missing ? (selected ? "note0" : "new") : action;
+    const trigger = document.getElementById(id + target);
+    const fallback = document.getElementById(id) ?? document.getElementById(id + "vault");
+    (trigger && !trigger.matches(":disabled") ? trigger : fallback)?.focus();
+  }, [id, draft, confirm, pending, loading, selected, selection]);
+
+  function cancelDelete() {
+    restoreAction.current = "delete";
+    setDeleteTarget(undefined);
+  }
 
   function reload() {
     setCompare(!!draft?.original);
@@ -419,6 +450,7 @@ export function MemoryVaultPanel({ client, online = true, lang = "en", fallbackC
           if (!targetId) return;
           await vault.vaultDelete(targetId, undefined, { ifMatch, signal });
           if (signal.aborted) return;
+          restoreAction.current = "list";
           setSelection(undefined);
           setDeleteTarget(undefined);
           setResult({ action });
@@ -432,6 +464,7 @@ export function MemoryVaultPanel({ client, online = true, lang = "en", fallbackC
           const note = "note" in saved ? saved.note : saved;
           const savedId = validNote(note) && noteId(note);
           if (!savedId || (targetId && savedId !== targetId)) throw new VaultError(502, "");
+          restoreAction.current = draft.original ? "edit" : "new";
           setSelection(savedId);
           setResult({ action, warnings: "note" in saved ? saved.warnings : undefined });
           if (scope !== "all") setScope(draft.scope);
@@ -439,6 +472,7 @@ export function MemoryVaultPanel({ client, online = true, lang = "en", fallbackC
           setDraft(undefined);
         }
       }
+      setLoading(true);
       setRevision(n => n + 1);
     } catch (reason) {
       if (!signal.aborted) {
@@ -456,7 +490,8 @@ export function MemoryVaultPanel({ client, online = true, lang = "en", fallbackC
   const heading = zh ? "Markdown 记忆库" : "Markdown Memory Vault";
   const locked = !!draft || !!pending;
   return (
-    <section className="gm-dashboard gm-vault" aria-label={heading} lang={lang} style={{ overflowWrap: "anywhere" }}>
+    <section className="gm-dashboard gm-vault" id={id + "vault"} tabIndex={-1}
+      onKeyDownCapture={guardButtonActivation} aria-label={heading} lang={lang} style={{ overflowWrap: "anywhere" }}>
       <header className="gm-card-foot">
         <div className="gm-dash-hero">
           <BookOpen size={20} aria-hidden="true" />
@@ -464,7 +499,7 @@ export function MemoryVaultPanel({ client, online = true, lang = "en", fallbackC
         </div>
         {snapshot && !offline && (
           <button type="button" className="btn btn-primary btn-sm" disabled={busy || !!draft || conflict}
-            onClick={() => edit()}>
+            id={id + "new"} onClick={() => edit()}>
             <Plus size={14} aria-hidden="true" />{zh ? "新建笔记" : "New note"}
           </button>
         )}
@@ -502,7 +537,7 @@ export function MemoryVaultPanel({ client, online = true, lang = "en", fallbackC
             prefix={id + "kind"} panel={id} lang={lang} disabled={locked}
             change={value => { setKind(value); setSelection(undefined); setDeleteTarget(undefined); }} />
           {error && (
-            <div role="alert" className="gm-notice-bar error" style={{ flexWrap: "wrap" }}>
+            <div id={id + "error"} role="alert" className="gm-notice-bar error" style={{ flexWrap: "wrap" }}>
               <span>
                 {conflict ? (zh ? "版本冲突，请重新加载最新版本" : "Version conflict. Reload before retrying.")
                   : error.status === 400 || error.status === 422 ? (zh ? "拒绝写入" : "Write rejected")
@@ -518,7 +553,7 @@ export function MemoryVaultPanel({ client, online = true, lang = "en", fallbackC
             </div>
           )}
           {loading && <div role="status">{zh ? "正在加载记忆库…" : "Loading vault…"}</div>}
-          <div role="tabpanel" id={id} aria-labelledby={id + "scope" + scope + " " + id + "kind" + kind}
+          <div role="tabpanel" tabIndex={0} id={id} aria-labelledby={id + "scope" + scope + " " + id + "kind" + kind}
             aria-busy={busy} className="gm-recent-section">
             {snapshot && (
               <>
@@ -540,7 +575,7 @@ export function MemoryVaultPanel({ client, online = true, lang = "en", fallbackC
                 <Warnings items={snapshot.warnings} />
 
                 <div className="gm-card-foot">
-                  <span className="gm-section-label">
+                  <span className="gm-section-label" aria-live="polite">
                     {zh ? "笔记" : "Notes"} · {notes.length} / {snapshot.total}
                   </span>
                   <button type="button" className="btn btn-sm" disabled={busy || !!draft} onClick={reload}>
@@ -555,7 +590,19 @@ export function MemoryVaultPanel({ client, online = true, lang = "en", fallbackC
                     {notes.map((note, i) => {
                       const type = noteKind(note);
                       return (
-                        <button type="button" key={rowKey(note, i)} aria-pressed={note === selected && !draft}
+                        <button type="button" key={rowKey(note, i)} id={id + "note" + i}
+                          tabIndex={note === selected ? 0 : -1}
+                          onKeyDown={event => {
+                            if (ignoreKey(event) || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+                            const next = listIndex(event.key, i, notes.length);
+                            if (next === undefined) return;
+                            event.preventDefault();
+                            event.stopPropagation();
+                            document.getElementById(id + "note" + next)?.focus();
+                            setSelection(rowKey(notes[next], next));
+                            setDeleteTarget(undefined);
+                          }}
+                          aria-pressed={note === selected && !draft}
                           className={`gm-card${note === selected && !draft ? " selected" : ""}`}
                           style={{ textAlign: "start", flexShrink: 0 }} disabled={locked}
                           onClick={() => { setSelection(rowKey(note, i)); setDeleteTarget(undefined); }}>
@@ -596,7 +643,9 @@ export function MemoryVaultPanel({ client, online = true, lang = "en", fallbackC
                           </div>
                         )}
                         <Editor draft={draft} update={setDraft} submit={() => write("save")}
+                          errorId={error ? id + "error" : undefined}
                           lang={lang} busy={busy} blocked={compare || conflict} cancel={() => {
+                            restoreAction.current = draft.original ? "edit" : "new";
                             setDraft(undefined); setCompare(false); setError(null);
                           }} />
                       </>
@@ -609,12 +658,18 @@ export function MemoryVaultPanel({ client, online = true, lang = "en", fallbackC
                           {noteBody(selected) ?? selected.summary}
                         </pre>
                         {confirm ? (
-                          <div role="group" className="gm-quick-row" aria-label={zh ? "确认删除" : "Confirm deletion"}>
+                          <div role="group" className="gm-quick-row" aria-label={zh ? "确认删除" : "Confirm deletion"}
+                            onKeyDown={event => {
+                              if (event.key !== "Escape" || ignoreKey(event) || event.repeat || busy) return;
+                              event.preventDefault();
+                              event.stopPropagation();
+                              cancelDelete();
+                            }}>
                             <span>{zh ? "仅删除这条笔记，其他笔记和会话不受影响。"
                               : "Delete only this note? Other notes and sessions will be kept."}</span>
                             <button type="button" className="btn btn-sm btn-danger" disabled={busy || conflict}
                               onClick={() => write("delete")}>{zh ? "确认删除" : "Confirm delete"}</button>
-                            <button type="button" className="btn btn-sm" disabled={busy} onClick={() => setDeleteTarget(undefined)}>
+                            <button type="button" className="btn btn-sm" autoFocus disabled={busy} onClick={cancelDelete}>
                               {zh ? "取消" : "Cancel"}
                             </button>
                           </div>
@@ -623,10 +678,10 @@ export function MemoryVaultPanel({ client, online = true, lang = "en", fallbackC
                             <button type="button" className="btn btn-sm"
                               disabled={busy || conflict || !noteId(selected) || !noteKind(selected)
                                 || noteBody(selected) == null}
-                              onClick={() => edit(selected)}>{zh ? "编辑" : "Edit"}</button>
+                              id={id + "edit"} onClick={() => edit(selected)}>{zh ? "编辑" : "Edit"}</button>
                             <button type="button" className="btn btn-sm btn-danger"
                               disabled={busy || conflict || !noteId(selected)}
-                              onClick={() => setDeleteTarget(selected)}>{zh ? "删除" : "Delete"}</button>
+                              id={id + "delete"} onClick={() => setDeleteTarget(selected)}>{zh ? "删除" : "Delete"}</button>
                           </div>
                         )}
                       </>

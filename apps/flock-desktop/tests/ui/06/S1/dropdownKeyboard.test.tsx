@@ -75,6 +75,21 @@ it("consumes navigation and confirms the active option without leaking global sh
   expect(onChange).toHaveBeenCalledTimes(4);
 });
 
+it("does not open, commit or dismiss a layer for consumed or composing keys", async () => {
+  const onChange = await setup();
+  for (const flags of [{ defaultPrevented: true }, { keyCode: 229 }, { isComposing: true }]) {
+    const event = (key: string) => ({ ...keyboard(key), ...flags, nativeEvent: flags });
+    await act(() => trigger(event("Enter")));
+    expect(expanded).toBe(false);
+    await press("End");
+    await act(() => trigger(event("Enter")));
+    await act(() => escapeLayer(event("Escape")));
+    expect(onChange).not.toHaveBeenCalled();
+    expect(expanded).toBe(true);
+    await press("Escape", true, escapeLayer);
+  }
+});
+
 it("owns Escape while open on both the trigger and the Radix layer, leaves Tab native", async () => {
   const onChange = await setup();
   await press("Enter");

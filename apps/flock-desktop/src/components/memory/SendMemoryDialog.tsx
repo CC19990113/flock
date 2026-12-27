@@ -70,6 +70,7 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
   const labels = t.sessiongraph.sendMemory;
   const initialPayload = useRef<ShareMemoryPayload | null>(null);
   const id = useId();
+  const cancelButton = useRef<HTMLButtonElement>(null);
   const controllerRef = useRef<AbortController | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const sessionLoadRef = useRef<AbortController | null>(null);
@@ -289,6 +290,7 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
     }
     if (strategyKind === "existing" && !existingSessionId.trim()) {
       setErrorMsg(labels.requireSession);
+      document.getElementById(sessionId)?.focus();
       return;
     }
 
@@ -309,6 +311,8 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
       timedOut = true;
       controller.abort();
     }, 30_000);
+    // Keep keyboard focus inside the dialog when the submit button becomes disabled.
+    cancelButton.current?.focus({ preventScroll: true });
     setSending(true);
 
     try {
@@ -368,6 +372,14 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
   const sessionId = `${id}-session-id`;
   const formatGroupId = `${id}-format`;
   const noteId = `${id}-note`;
+  const invalidSession = strategyKind === "existing" && !existingSessionId.trim();
+  const sessionHintId = id + "-session-hint";
+  const errorId = id + "-error";
+  const limitId = id + "-limit";
+  const chooseSession = (value: string) => {
+    setExistingSessionId(value);
+    if (errorMsg === labels.requireSession) setErrorMsg(null);
+  };
   const previewId = `${id}-preview`;
 
   return (
@@ -387,12 +399,13 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
       panelClassName="gm-send-modal"
       footer={
         <>
-          <button type="button" className="btn" disabled={false} onClick={cancelAndClose}>
+          <button ref={cancelButton} type="button" className="btn" onClick={cancelAndClose}>
             {t.sessiongraph.cancelBtn}
           </button>
           <button
             type="button"
             className="btn btn-primary"
+            aria-busy={sending}
             disabled={sending || !payload || overLimit || unavailable}
             onClick={() => void handleSubmit()}
           >
@@ -440,7 +453,7 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
 
           {destMode === "room" && (
             <div className="gm-send-field">
-              <label className="gm-send-label" htmlFor={roomId}>{t.sessiongraph.sendSelectRoomLabel}</label>
+              <label className="gm-send-label" htmlFor={activeRooms.length ? roomId : undefined}>{t.sessiongraph.sendSelectRoomLabel}</label>
               {activeRooms.length > 0 ? (
                 <SelectDropdown
                   id={roomId}
@@ -471,11 +484,11 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
           )}
 
           <div className="gm-send-field">
-            <label className="gm-send-label" htmlFor={peerGroupId}>{t.sessiongraph.sendSelectPeersLabel}</label>
+            <span className="gm-send-label" id={peerGroupId + "-label"}>{t.sessiongraph.sendSelectPeersLabel}</span>
             {sortedPeers.length === 0 ? (
               <div id={peerGroupId} className="gm-send-hint">{t.sessiongraph.sendNoPeersHint}</div>
             ) : (
-              <div id={peerGroupId} className="gm-send-peer-list" role="group">
+              <div id={peerGroupId} className="gm-send-peer-list" role="group" aria-labelledby={peerGroupId + "-label"}>
                 {sortedPeers.map((peer) => {
                   const active = selectedPeerIds.includes(peer.id);
                   return (
@@ -504,15 +517,15 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
           </div>
 
           <div className="gm-send-field">
-            <label className="gm-send-label" htmlFor={strategyGroupId}>{labels.strategyLabel}</label>
-            <div id={strategyGroupId} className="gm-time-pills" role="group">
+            <span className="gm-send-label" id={strategyGroupId + "-label"}>{labels.strategyLabel}</span>
+            <div id={strategyGroupId} className="gm-time-pills" role="group" aria-labelledby={strategyGroupId + "-label"}>
               {(["auto", "new", "existing"] as const).map((kind) => (
                 <button
                   key={kind}
                   type="button"
                   className={`gm-time-pill ${strategyKind === kind ? "active" : ""}`}
                   aria-pressed={strategyKind === kind}
-                  onClick={() => setStrategyKind(kind)}
+                  onClick={() => { setErrorMsg(null); setStrategyKind(kind); }}
                 >
                   {labels.strategy[kind]}
                 </button>
@@ -537,13 +550,13 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
             <div className="gm-send-field">
               <label className="gm-send-label" htmlFor={sessionId}>{labels.sessionId}</label>
               {selectedPeerIds.length !== 1 ? (
-                <div className="gm-send-hint" role="alert">{labels.onePeer}</div>
+                <div id={sessionHintId} className="gm-send-hint" role="alert">{labels.onePeer}</div>
               ) : sessionLoading ? (
                 <div className="gm-send-hint" role="status" aria-live="polite">
                   {labels.loadingSessions} <button type="button" className="btn" onClick={cancelSessionLoad}>{labels.cancel}</button>
                 </div>
               ) : sessionError ? (
-                <div className="gm-send-hint" role="alert">
+                <div id={sessionHintId} className="gm-send-hint" role="alert">
                   {labels.sessionError} · {sessionError}{" "}
                   <button type="button" className="btn" onClick={() => setSessionLoadAttempt((attempt) => attempt + 1)}>{labels.retry}</button>
                 </div>
@@ -555,9 +568,11 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
                 type="text"
                 className="gm-send-input"
                 value={existingSessionId}
-                onChange={(event) => setExistingSessionId(event.target.value)}
+                onChange={(event) => chooseSession(event.target.value)}
                 placeholder={labels.sessionId}
-                aria-invalid={strategyKind === "existing" && !existingSessionId.trim()}
+                required aria-invalid={invalidSession}
+                aria-describedby={errorMsg === labels.requireSession ? errorId
+                  : selectedPeerIds.length !== 1 || sessionError ? sessionHintId : undefined}
               />
               {sessions.length > 0 && (
                 <SelectDropdown
@@ -568,7 +583,7 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
                     label: session.title || session.session_id,
                     description: session.workspace_path || undefined,
                   }))}
-                  onChange={setExistingSessionId}
+                  onChange={chooseSession}
                   ariaLabel={labels.sessionPicker}
                   minWidth={260}
                 />
@@ -578,8 +593,8 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
 
           {hasMarkdown && (
             <div className="gm-send-field">
-              <label className="gm-send-label" htmlFor={formatGroupId}>{t.sessiongraph.sendContentFormatLabel}</label>
-              <div id={formatGroupId} className="gm-time-pills" role="group">
+              <span className="gm-send-label" id={formatGroupId + "-label"}>{t.sessiongraph.sendContentFormatLabel}</span>
+              <div id={formatGroupId} className="gm-time-pills" role="group" aria-labelledby={formatGroupId + "-label"}>
                 <button type="button" className={`gm-time-pill ${contentFormat === "digest" ? "active" : ""}`} aria-pressed={contentFormat === "digest"} onClick={() => setContentFormat("digest")}>
                   {t.sessiongraph.sendFormatDigest}
                 </button>
@@ -592,19 +607,21 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
 
           <div className="gm-send-field">
             <label className="gm-send-label" htmlFor={noteId}>{t.sessiongraph.sendNoteLabel}</label>
-            <textarea id={noteId} className="gm-send-textarea" rows={2} value={note} onChange={(event) => setNote(event.target.value)} placeholder={t.sessiongraph.sendNotePlaceholder} />
+            <textarea id={noteId} className="gm-send-textarea" rows={2}
+              aria-invalid={overLimit} aria-describedby={overLimit ? limitId : undefined}
+              value={note} onChange={(event) => setNote(event.target.value)} placeholder={t.sessiongraph.sendNotePlaceholder} />
           </div>
 
           <div className="gm-send-field">
-            <label className="gm-send-label" htmlFor={previewId}>{t.sessiongraph.sendPreviewLabel}</label>
-            <pre id={previewId} className="gm-send-preview mono">{composedContent}</pre>
+            <span className="gm-send-label" id={previewId + "-label"}>{t.sessiongraph.sendPreviewLabel}</span>
+            <pre id={previewId} role="region" aria-labelledby={previewId + "-label"} tabIndex={0} className="gm-send-preview mono">{composedContent}</pre>
             <div className="gm-send-hint" role="status" aria-live="polite">
               {fmt(labels.characters, { chars: metrics.chars })} · {fmt(labels.bytes, { bytes: metrics.bytes })}
             </div>
-            {overLimit && <div className="gm-notice-bar error" role="alert">{labels.overLimit}</div>}
+            {overLimit && <div id={limitId} className="gm-notice-bar error" role="alert">{labels.overLimit}</div>}
           </div>
 
-          {errorMsg && <div className="gm-notice-bar error" role="alert">{errorMsg}</div>}
+          {errorMsg && <div id={errorId} className="gm-notice-bar error" role="alert">{errorMsg}</div>}
         </div>
       )}
     </ModalDialog>

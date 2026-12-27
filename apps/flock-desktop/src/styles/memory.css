@@ -566,7 +566,8 @@
   opacity: 1;
 }
 
-.gm-card:focus-visible {
+.gm-card:focus-visible,
+.gm-card:has(button.gm-card-title:focus-visible) {
   outline: none;
   border-color: var(--accent);
   box-shadow: 0 0 0 2px var(--accent-soft);
@@ -597,6 +598,14 @@
   gap: 7px;
   min-width: 0;
   flex: 1;
+}
+
+button.gm-card-title {
+  font-family: inherit;
+  background: none;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
 }
 
 .gm-card-title {

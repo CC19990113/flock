@@ -7,7 +7,7 @@ const two = { 0: { ids: ["shared", "second"], truncated: false } };
 test("Ctrl+K selects the complete draft and Escape clears it without submitting", async ({ desktop, page }) => {
   const scenario = await openMemory(desktop);
   await input(page).fill("old draft");
-  await rows(page, "timeline").focus();
+  await rows(page, "timeline").locator("[data-memory-row]").focus();
   await page.keyboard.press("Control+k");
   await expect(input(page)).toBeFocused();
   await page.keyboard.type("build");
@@ -24,7 +24,7 @@ for (const mode of ["recall", "search", "timeline"] as const) {
     if (mode !== "timeline") await submit(page, "build", mode);
     const cards = rows(page, mode);
     await expect(cards).toHaveCount(2);
-    await cards.first().focus();
+    await cards.first().locator("[data-memory-row]").focus();
     if (mode === "timeline") await page.keyboard.press("ArrowDown");
     const title = pane(page).locator(".gm-inspector-title");
     await expect(title).toHaveText("Local record");
@@ -63,7 +63,7 @@ for (const mode of ["recall", "search", "timeline"] as const) {
     test(key + " opens the focused " + mode + " card in a narrow layout", async ({ desktop, page }) => {
       const scenario = await openMemory(desktop, { offsetPlan: { [mode]: two } }, 760);
       if (mode !== "timeline") await submit(page, "build", mode);
-      const second = rows(page, mode).nth(1);
+      const second = rows(page, mode).nth(1).locator("[data-memory-row]");
       await second.focus();
       await expect(second).toBeFocused();
       expect(scenario.requests("session")).toHaveLength(0);
@@ -79,7 +79,7 @@ for (const action of ["Escape", "Back"] as const) {
   test(action + " returns focus to the invoking card", async ({ desktop, page }) => {
     await openMemory(desktop, { offsetPlan: { recall: two } }, 760);
     await submit(page);
-    const second = rows(page).nth(1);
+    const second = rows(page).nth(1).locator("[data-memory-row]");
     await second.press("Enter");
     const back = button(pane(page), sg.inspectorBackBtn);
     await back.focus();

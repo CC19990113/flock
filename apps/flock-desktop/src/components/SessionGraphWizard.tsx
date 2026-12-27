@@ -175,7 +175,7 @@ function LegacyWizard(props: SessionGraphWizardProps) {
         <>
           {stage === "select" && (
             <>
-              <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+              <span role="status" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
                 {fmt(t.wizard.summarySelected, {
                   sources: selectedSummary.count,
                   sessions: selectedSummary.sessions,
@@ -328,7 +328,7 @@ function LegacyWizard(props: SessionGraphWizardProps) {
                 </div>
               )}
 
-              <div className="sg-source-grid">
+              <div className="sg-source-grid" role="group" aria-label={t.wizard.selectTitle}>
                 {discovered.map((src) => {
                   const disabled = !src.available || starting;
                   const checked =
@@ -735,6 +735,7 @@ function LegacyWizard(props: SessionGraphWizardProps) {
                 <div
                   ref={feedBodyRef}
                   className="sg-live-feed-body mono"
+                  role="region" aria-label={t.wizard.liveFeedTitle} tabIndex={0}
                   onScroll={handleFeedScroll}
                 >
                   {feedEntries.length > 0 ? (

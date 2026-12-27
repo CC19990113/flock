@@ -489,7 +489,7 @@ describe("workbench keyboard shortcuts", () => {
     expect(key({ key: "Escape", altKey: true })).toBeNull();
   });
 
-  it("keeps Escape and focus available from interactive descendants", () => {
+  it("reserves editing shortcuts for fields and Escape for the active layer", () => {
     class Control {
       constructor(readonly selector: string) {}
       closest(selectors: string) { return selectors.split(",").includes(this.selector) ? this : null; }
@@ -501,9 +501,11 @@ describe("workbench keyboard shortcuts", () => {
     ]) {
       const target = new Control(selector) as unknown as EventTarget;
       expect(key({ target })).toBeNull();
-      expect(key({ target, key: "Escape" })).toBe("escape");
-      expect(key({ target, key: "k", ctrlKey: true })).toBe("focus");
-      expect(key({ target, key: "K", metaKey: true })).toBe("focus");
+      const layer = ["[role=menu]", "[role=listbox]", "[role=dialog]"].includes(selector);
+      const field = ["input", "textarea", "select", "[role=combobox]"].includes(selector);
+      expect(key({ target, key: "Escape" })).toBe(layer ? null : "escape");
+      expect(key({ target, key: "k", ctrlKey: true })).toBe(layer || field ? null : "focus");
+      expect(key({ target, key: "K", metaKey: true })).toBe(layer || field ? null : "focus");
     }
     expect(key({})).toBe("next");
     expect(key({ key: "ArrowUp" })).toBe("previous");

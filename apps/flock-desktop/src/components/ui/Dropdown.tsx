@@ -1,5 +1,6 @@
 import { useId, useLayoutEffect, useRef, useState, type AriaAttributes, type KeyboardEvent, type ReactNode } from "react";
 import { Check, ChevronDown, X } from "lucide-react";
+import { composing, guardActivation, ignoreKey } from "./keyboard";
 import { Popover } from "radix-ui";
 import { useUiMessages } from "./messages";
 
@@ -97,7 +98,8 @@ function Dropdown(props: SelectDropdownProps | MultiSelectDropdownProps) {
   // Keep DOM focus on the combobox. Tab (including Shift+Tab) is native,
   // Escape belongs to the top Radix layer, arrows only move the active option.
   function onKeyDown(event: KeyboardEvent<HTMLButtonElement>) {
-    if (event.nativeEvent.isComposing || event.metaKey || event.ctrlKey || event.altKey) return;
+    guardActivation(event);
+    if (ignoreKey(event) || event.metaKey || event.ctrlKey || event.altKey) return;
     const { key } = event;
     if (key === "Tab") {
       if (open) changeOpen(false);
@@ -233,9 +235,10 @@ function Dropdown(props: SelectDropdownProps | MultiSelectDropdownProps) {
           }}
           onCloseAutoFocus={event => event.preventDefault()}
           onEscapeKeyDown={event => {
+            if (event.defaultPrevented) return;
             event.preventDefault();
             event.stopPropagation();
-            if (!event.repeat) {
+            if (!event.repeat && !composing(event)) {
               changeOpen(false);
               trigger.current?.focus({ preventScroll: true });
             }
