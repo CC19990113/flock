@@ -14,7 +14,7 @@ import {
   X,
 } from "lucide-react";
 import { formatBytes } from "../../api";
-import { formatCounts } from "../../formatCounts";
+import { countValue, formatCounts } from "../../formatCounts";
 import { usePreferences } from "../../PreferencesContext";
 import { SelectDropdown, type DropdownOption } from "../Dropdown";
 import { UiTooltip } from "../ui/Tooltip";
@@ -337,7 +337,7 @@ export const MemoryCommandDeck: React.FC<MemoryCommandDeckProps> = ({
                   size: formatBytes(status.bytes),
                 })}
               </span>
-              {typeof status.digests === "number" && (
+              {countValue(status.digests) != null && (
                 <span className="gm-digest-chip mono">
                   {resolvedLocale === "zh-CN"
                     ? `${status.digests} 卡`

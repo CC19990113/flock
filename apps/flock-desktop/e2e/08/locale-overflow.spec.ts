@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { expect, test } from "@playwright/test";
 
 // Bundle just the component harness in memory. Never replace the desktop dist,
@@ -8,10 +9,14 @@ let styles: string;
 test.beforeAll(async () => {
   const { build } = await import("vite");
   const result = await build({
-    configFile: false, publicDir: false, logLevel: "error", esbuild: { jsx: "automatic" },
+    root: fileURLToPath(new URL("../../", import.meta.url)),
+    configFile: false, envFile: false, publicDir: false, logLevel: "error", esbuild: { jsx: "automatic" },
     build: {
       outDir: "qa/ui/output/post-08-build", write: false, minify: false, target: "esnext",
-      rollupOptions: { input: "e2e/08/locale-fixture.tsx", output: { inlineDynamicImports: true } },
+      rollupOptions: {
+        input: fileURLToPath(new URL("./locale-fixture.tsx", import.meta.url)),
+        output: { inlineDynamicImports: true },
+      },
     },
   });
   if (!("output" in result)) throw new Error("Expected a single browser bundle");
@@ -48,6 +53,24 @@ for (const locale of ["en", "zh-CN"]) for (const width of [760, 1280]) {
     }
     await open("memory", ".gm-recent-card");
     await check(".page-scroll,.gm-shell,.gm-command-deck,.gm-workbench,.gm-feed-pane,.gm-source-chip,.gm-remote-warn,.gm-card,.gm-card-head,.gm-dashboard,.gm-dist-row");
+    // Ellipsis must stay on the long label, leaving short names and controls intact.
+    const short = page.locator(".gm-source-chip").filter({ hasText: /Claude/i });
+    await expect(short).toBeVisible();
+    await expect(page.locator(".gm-recent-card").last()).toContainText("sample-note");
+    await check(".gm-source-chip:last-child [title],.gm-recent-card:last-child .pill,.gm-recent-card:last-child .gm-card-title");
+    await short.focus();
+    await expect(short).toBeFocused();
+    await expect(short).not.toHaveCSS("overflow-x", "hidden");
+    const dropdown = page.getByRole("combobox").first();
+    await dropdown.focus();
+    await page.keyboard.press("Tab");
+    await page.keyboard.press("Shift+Tab");
+    await expect(dropdown).toBeFocused();
+    await expect(dropdown).not.toHaveCSS("box-shadow", "none");
+    await page.keyboard.press("Enter");
+    await expect(page.getByRole("listbox")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(dropdown).toBeFocused();
     await page.locator(".gm-recent-card").first().click();
     await expect(page.locator(".gm-msg").first()).toBeVisible();
     await check(".gm-shell,.gm-inspector-pane,.gm-inspector-head,.gm-inspector-title-row,.gm-inspector-scroll,.gm-msg,.gm-transcript");
@@ -87,6 +110,11 @@ for (const locale of ["en", "zh-CN"]) for (const width of [760, 1280]) {
     for (const style of ["classic", "modern"]) {
       await open(style + "-select", style === "classic" ? ".sg-source-card" : 'input[type="checkbox"]');
       await check(".modal-panel,.modal-body,.modal-footer,.sg-source-grid,.sg-source-card,.sg-source-card-head,[data-sync-wizard],label");
+      if (style === "classic") {
+        const label = page.locator('.sg-source-name[title="Codex"]');
+        await expect(label).toBeVisible();
+        await check('.sg-source-name[title="Codex"]');
+      }
       await open(style, '[role="progressbar"]');
       if (style === "modern") {
         await page.locator('[data-sync-phase] button[aria-expanded="false"]').first().click();

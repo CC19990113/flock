@@ -1,6 +1,7 @@
 import React from "react";
 import { AlertTriangle, Brain, Info, RefreshCw } from "lucide-react";
 import { formatBytes, formatDateTime } from "../../api";
+import { countValue } from "../../formatCounts";
 import { fmt } from "../../i18n";
 import { usePreferences } from "../../PreferencesContext";
 import { UiTooltip } from "../ui/Tooltip";
@@ -122,19 +123,19 @@ export const MemoryDashboard: React.FC<MemoryDashboardProps> = ({
             <div className="gm-kpi-card">
               <span className="gm-kpi-label">{t.sessiongraph.metricSessions}</span>
               <span className="gm-kpi-val mono">
-                {status.sessions.toLocaleString(resolvedLocale)}
+                {countValue(status.sessions)?.toLocaleString(resolvedLocale) ?? "—"}
               </span>
             </div>
             <div className="gm-kpi-card accent">
               <span className="gm-kpi-label">{t.sessiongraph.metricDigests}</span>
               <span className="gm-kpi-val mono">
-                {(status.digests ?? 0).toLocaleString(resolvedLocale)}
+                {countValue(status.digests ?? 0)?.toLocaleString(resolvedLocale) ?? "—"}
               </span>
             </div>
             <div className="gm-kpi-card">
               <span className="gm-kpi-label">{t.sessiongraph.metricWorkspaces}</span>
               <span className="gm-kpi-val mono">
-                {status.workspaces.toLocaleString(resolvedLocale)}
+                {countValue(status.workspaces)?.toLocaleString(resolvedLocale) ?? "—"}
               </span>
             </div>
             <div className="gm-kpi-card">

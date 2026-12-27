@@ -41,7 +41,7 @@ vi.mock("../../../src/components/ui/Tooltip", () => ({
 const bareKey = /\b(?:app|nav|sg|sessiongraph|memory|vault|inspector|wizard|sync|goals?|common|errors?|settings?|rooms?|connections?)\.(?!db\b|sqlite\b|md\b|com\b|org\b|net\b)[a-z][\w.-]{2,}/;
 const broken = /\b(?:undefined|null|NaN|Infinity|Invalid Date)\b|\[object Object\]|\{\{[^}]*\}\}|\{[a-zA-Z_]\w*\}/;
 const singular = /\b1 (?:notes|items|files|days|failures|sessions|entries|workspaces|cards|turns|sources|tasks|results|matches|tokens|characters|chars|bytes)\b/i;
-const technical = /\b(?:BM25|RRF|RAG|v7|ETag|SHA-256|MEMORY\.md|UTF-8|JSON|HTTP|API|WS|URL|ID|SQLite|CLI|MCP|DAG|ASCII|UTC|KB|MB|KiB|MD|Markdown|Auto-Dream|Codex|Claude|Ctrl|Esc|Tab|Shift|Enter|Hub|SessionGraph|CG|seq)\b/gi;
+const technical = /\b(?:BM25|RRF|RAG|v7|ETag|SHA-256|MEMORY\.md|UTF-8|JSON|HTTP|API|WS|URL|ID|SQLite|CLI|MCP|DAG|ASCII|UTC|KB|MB|GB|KiB|MD|Markdown|Auto-Dream|Codex|Claude|Ctrl|Esc|Tab|Shift|Enter|Hub|SessionGraph|CG|seq)\b/gi;
 const fixture = /\b(?:sample-check|sample-note|sample-error|example-goal|example-room|hub-e|shared|human|created|tool|step-\d+|running|build|east|timeout|South|demo|other)\b/g;
 
 const rawPreview = "x".repeat(RAW_PREVIEW_CHARS);
@@ -127,13 +127,18 @@ describe.each(["en", "zh-CN"] as const)("%s rendered surfaces", lang => {
       files: [{ path, count: 1, lastAt: 1, tools: [], sessionIds: ["shared"] }] }} />);
   });
 
-  it.each([[0, "0 B"], [512, "512 B"], [1024, "1.0 KB"], [25000, "24.4 KB"],
-    [1572864, "1.5 MB"], [Infinity, "0 B"], [NaN, "0 B"]] as const)("formats %s bytes", (bytes, label) => {
-    const { text } = show(<MemoryDashboard {...dashboard} status={{ ...status, bytes }} />);
-    expect(text).toContain(label);
+  it.each([
+    [-1, "0 B"], [-0, "0 B"], [0, "0 B"], [NaN, "0 B"], [Infinity, "0 B"],
+    [1.5, "1.5 B"], [512, "512 B"], [1023, "1023 B"], [1024, "1.0 KB"], [1025, "1.0 KB"],
+    [25000, "24.4 KB"], [1048524, "1023.9 KB"], [1048525, "1.0 MB"],
+    [1048575, "1.0 MB"], [1048576, "1.0 MB"], [1572864, "1.5 MB"],
+    [1073741823, "1.00 GB"], [1073741824, "1.00 GB"], [Number.MAX_SAFE_INTEGER, "8388608.00 GB"],
+  ] as const)("formats %s bytes and carries rounded units", (bytes, label) => {
+    const { html } = show(<MemoryDashboard {...dashboard} status={{ ...status, bytes }} />);
+    expect(html.includes(">" + label + "</span>"), label).toBe(true);
   });
 
-  it.each([0, 1, 2, 1000])("formats %i indexed records and digests", count => {
+  it.each([-0, 0, 1, 1.5, 2, 1000, Number.MAX_SAFE_INTEGER])("formats %s indexed records and digests", count => {
     const { text } = show(<MemoryCommandDeck {...deck} status={{ ...status, sessions: count, entries: count,
       digests: count, workspaces: count }} />);
     expect(text).toContain(zh ? count + " 个会话" : count + (count === 1 ? " session" : " sessions"));
@@ -141,7 +146,26 @@ describe.each(["en", "zh-CN"] as const)("%s rendered surfaces", lang => {
   });
 
 
+  it.each([-1, NaN, Infinity])("does not interpolate invalid index counts (%s)", count => {
+    const invalid = { ...status, sessions: count, entries: count, digests: count, workspaces: count };
+    const { text } = show(<MemoryCommandDeck {...deck} status={invalid} />);
+    expect(text).toContain(zh ? "— 个会话" : "— sessions");
+    expect(text).not.toContain("-1");
+    const { html } = show(<MemoryDashboard {...dashboard} status={invalid} />);
+    expect(html.match(/class="gm-kpi-val mono">—</g)).toHaveLength(3);
+  });
+
   const vaultLang = zh ? "zh" : "en";
+  it.each([-1, 0, 1, 2])("keeps the selected note's review threshold local (%i)", async days => {
+    const ui = await mount(<MemoryVaultPanel lang={vaultLang} client={async () => Response.json({
+      ...vault, total: 1, notes: [{ ...note, staleness_days: days }],
+    })} />);
+    const selected = ui.nodes().find(node => node.attrs?.get("aria-pressed") === "true")!;
+    const text = ui.content(selected);
+    if (days < 0) expect(text).not.toMatch(/Review after|过期阈值|-1/);
+    else expect(text).toContain(zh ? "过期阈值 " + days + " 天" : "Review after " + days + (days === 1 ? " day" : " days"));
+    ui.audit();
+  });
   it("intersects all four scopes and kinds and shows localized capacity and stale thresholds", async () => {
     const scopes = ["global", "workspace", "agent", "shared"];
     const kinds = ["user", "feedback", "project", "reference"];
@@ -339,6 +363,21 @@ describe.each(["en", "zh-CN"] as const)("%s rendered surfaces", lang => {
       wizard({ ...frame, phase: "done" });
     });
 
+    it.each([
+      [3, 2000, "2.0s", "1.5"], [1, 1000, "1.0s", "1.0"], [-0, 1000, "1.0s", "0.0"],
+      [1, 200, "0.2s", "—"], [1, 1.5, "0.0s", "—"], [1, -1, "—", "—"],
+      [1, Infinity, "—", "—"], [NaN, 1000, "1.0s", "—"],
+      [Number.MAX_VALUE, 300, "0.3s", "—"],
+      [Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER, "9007199254741.0s", "1000.0"],
+    ] as const)("bounds throughput for %s sessions over %s ms", (count, elapsed, duration, rate) => {
+      const { html } = wizard({ ...progress, processed_sessions: count, entries_indexed: count, elapsed_ms: elapsed });
+      const values = Array.from(html.matchAll(/(?:<dd>|<span class="sg-telemetry-val mono">)([^<]*)</g), match => match[1]);
+      expect(values).toHaveLength(4);
+      expect(values[3]).toBe(duration);
+      expect(values[2].split(" ")[0]).toBe(rate);
+      expect(values[1]).not.toBe("-0");
+    });
+
     it.each([0, 1, 2, 1000])("checks completed totals and partial failures for %i sessions", count => {
       const report = {
         indexPath: path, sessions: count, entries: count, workspaces: count, elapsedMs: 1500, bytes: 1024,
@@ -351,7 +390,9 @@ describe.each(["en", "zh-CN"] as const)("%s rendered surfaces", lang => {
       const failed = Array.from({ length: count === 1 ? 1 : 2 }, () => ({ path, reason: "sample-error" }));
       const partial = wizard({ ...progress, phase: "done", report: { ...report, failed } });
       expect(partial.text).toContain(zh ? count + " 个会话" : count + " " + noun);
-      if (count === 1 && !zh) expect(partial.text).toContain("1 failure");
+      expect(partial.text).toContain(zh ? "同步部分失败（" + failed.length + " 个会话）"
+        : failed.length === 1 ? "Sync completed with 1 failure" : "Sync completed with failures (2)");
+      expect(partial.html.match(/<li>/g)).toHaveLength(failed.length);
       expect(partial.html).toContain("<summary>" + (zh ? failed.length + " 个会话未能建立索引" :
         failed.length + " " + (failed.length === 1 ? "session" : "sessions") + " could not be indexed"));
     });
@@ -382,15 +423,22 @@ describe.each(["en", "zh-CN"] as const)("%s rendered surfaces", lang => {
     expect(text).toContain(getMessages(lang).goals.approveGoalBtn);
   });
 
-  it.each([0, 1, 1000000000000, 1700000000, 1700000000000, 4102444800, 1e18])("formats event time %s safely", time => {
+  // Keep the expected instant independent of the production unit heuristic.
+  it.each([
+    [-1, null], [-0, null], [0, null], [NaN, null], [Infinity, null], [1e18, null],
+    [1, 1000], [946684800, Date.UTC(2000, 0, 1)], [946684800000, Date.UTC(2000, 0, 1)],
+    [999999999999, 999999999999], [1000000000000, 1000000000000],
+    [1700000000, 1700000000000], [1700000000000, 1700000000000],
+    [4102444800, Date.UTC(2100, 0, 1)], [9_999_999_999, 9_999_999_999_000], [10_000_000_000, 10_000_000_000],
+  ] as const)("formats event time %s safely", (time, expectedMs) => {
     const detail = goalDetail("active", [], time);
     const { text } = show(<GoalsView goals={[detail]} selectedGoalId={detail.goal.id} peers={[]}
       onSelectGoal={noop} onOpenRoom={noop} onControlGoal={vi.fn()} onDeleteGoal={vi.fn()} />);
-    const date = new Date(time >= 1e12 ? time : time * 1000);
-    const formatted = time && Number.isFinite(date.getTime()) ? date.toLocaleString(lang, {
+    const formatted = expectedMs == null ? "—" : new Date(expectedMs).toLocaleString(lang, {
       month: "short", day: "numeric", hour: "2-digit", minute: "2-digit",
-    }) : "—";
-    expect(text.includes(formatted), formatted).toBe(true);
+    });
+    expect(text.includes("[created] " + path + " " + formatted.replace(/\s+/g, " ")), formatted).toBe(true);
+    if (expectedMs == null) expect(text).not.toMatch(/1970|Invalid Date/);
   });
 });
 

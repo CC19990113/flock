@@ -13,9 +13,10 @@ import "../../src/styles.css";
 
 const noop = () => {};
 const row = { ...session, source: hub, title, workspace: path, nodeName: hub, nodeId: "hub-e" };
+const shortRow = { ...session, sessionId: "sample-session", title: "sample-note" };
 const responses = {
   workspaces: { operation: "workspaces", workspaces: [{ workspace: path, sessions: 1, lastAt: 1 }] },
-  timeline: { operation: "timeline", sessions: [row], truncated: false,
+  timeline: { operation: "timeline", sessions: [row, shortRow], truncated: false,
     remoteErrors: [{ hubId: hub, displayName: hub, error: "sample-error" }] },
   session: { ...windowPage, session: row, window: { ...windowPage.window, aroundSeq: null },
     entries: [{ ...windowPage.entries[0], text: "**" + title + "**\n\n" + path }] },
@@ -23,10 +24,15 @@ const responses = {
   recall: { operation: "recall", cards: [], total: 0, truncated: false },
 };
 Object.assign(api, {
-  sessionGraphStatus: async () => status,
+  sessionGraphStatus: async () => ({
+    ...status, sessions: 2,
+    bySource: [...status.bySource!, { source: shortRow.source, sessions: 1, entries: 1, digests: 1 }],
+  }),
   querySessionGraph: async ({ operation }: { operation: keyof typeof responses }) => responses[operation],
   vaultList: async () => vault,
-  discoverSessionGraph: async () => sources,
+  discoverSessionGraph: async () => [
+    { ...sources[0], source: "codex", display_name: "Codex" }, ...sources.slice(1),
+  ],
 });
 
 function Surface() {
