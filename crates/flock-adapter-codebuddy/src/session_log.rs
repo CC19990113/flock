@@ -15,13 +15,16 @@ use flock_sessiongraph::{
     ParseLimits, ParsedEntry, ParsedSession, WorkRecordRequest, WorkRecordResult, WorkRecordStep,
     WorkStepKind,
 };
-use rusqlite::{Connection, OpenFlags, types::ValueRef};
+use rusqlite::{Connection, types::ValueRef};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
 use std::time::Duration;
+
+#[path = "sqlite_snapshot.rs"]
+mod sqlite_snapshot;
 
 const MAX_WORK_STEP_CHARS: usize = 8_000;
 const DEFAULT_MAX_WORK_STEPS: usize = 100;
@@ -297,6 +300,11 @@ impl<R: BufRead> BoundedJsonlLines<R> {
         let record = if bytes.len() > self.limit || bytes.trim_ascii().is_empty() {
             None
         } else {
+            let bytes = if self.line_number == 1 {
+                bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)
+            } else {
+                bytes
+            };
             let parsed = std::str::from_utf8(bytes)
                 .ok()
                 .and_then(|line| serde_json::from_str::<Value>(line.trim()).ok())
@@ -1310,14 +1318,7 @@ pub struct CodeBuddyDbSnapshot {
 /// Opens a SQLite DB strictly read-only (`SQLITE_OPEN_READ_ONLY`), returning `None` if
 /// missing, locked, encrypted, or corrupt.
 pub fn open_sqlite_read_only(db_path: &Path) -> Option<Connection> {
-    if !db_path.is_file() {
-        return None;
-    }
-    let conn = Connection::open_with_flags(
-        db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .ok()?;
+    let conn = sqlite_snapshot::open(db_path)?;
     let _ = conn.busy_timeout(Duration::from_millis(50));
     let ok = conn
         .query_row(

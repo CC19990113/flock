@@ -34,7 +34,7 @@ pub(crate) const DEFAULT_PARSE_LIMITS: ParseLimits = ParseLimits {
 
 const MAX_WORK_STEP_CHARS: usize = 8_000;
 const DEFAULT_MAX_WORK_STEPS: usize = 100;
-const TIME_MATCH_WINDOW_MS: i64 = 10 * 60 * 1_000;
+const TIME_MATCH_WINDOW_MS: u64 = 10 * 60 * 1_000;
 
 /// Entry parsed from `<kimi_home>/session_index.jsonl`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1177,7 +1177,7 @@ fn select_matching_turn<'a>(
         .filter(|s| !s.is_empty())
         .map(normalize_match_text);
 
-    let mut best: Option<(&KimiParsedTurn, i64, i64)> = None;
+    let mut best: Option<(&KimiParsedTurn, i64, u64)> = None;
     for turn in turns {
         if turn.steps.is_empty() {
             continue;
@@ -1202,13 +1202,13 @@ fn select_matching_turn<'a>(
         let time_distance = match target_ms {
             Some(target) => {
                 if turn.start_time <= 0 && turn.end_time <= 0 {
-                    i64::MAX / 4
+                    u64::MAX / 4
                 } else if target >= turn.start_time && target <= turn.end_time {
                     0
                 } else {
-                    (target - turn.start_time)
-                        .abs()
-                        .min((target - turn.end_time).abs())
+                    target
+                        .abs_diff(turn.start_time)
+                        .min(target.abs_diff(turn.end_time))
                 }
             }
             None => 0,

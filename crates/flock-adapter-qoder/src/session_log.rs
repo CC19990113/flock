@@ -22,7 +22,7 @@ use std::path::Path;
 const MAX_LOG_LINE_BYTES: usize = 1024 * 1024;
 const MAX_WORK_STEP_CHARS: usize = 8_000;
 const DEFAULT_MAX_WORK_STEPS: usize = 100;
-const TIME_MATCH_WINDOW_MS: i64 = 10 * 60 * 1_000;
+const TIME_MATCH_WINDOW_MS: u64 = 10 * 60 * 1_000;
 
 /// Derives a fallback session ID from a Qoder JSONL filename (`<session_id>.jsonl` -> `<session_id>`).
 pub fn qoder_fallback_id(file_path: &Path) -> String {
@@ -160,6 +160,11 @@ fn parse_qoder_reader(mut reader: impl BufRead) -> io::Result<ParsedQoderLog> {
         }
         let Ok(raw_line) = std::str::from_utf8(&buf) else {
             continue;
+        };
+        let raw_line = if seq == 1 {
+            raw_line.strip_prefix('\u{feff}').unwrap_or(raw_line)
+        } else {
+            raw_line
         };
         let line = raw_line.trim();
         if line.is_empty() {
@@ -839,7 +844,7 @@ fn select_matching_turn<'a>(
         .filter(|s| !s.is_empty())
         .map(normalize_match_text);
 
-    let mut best: Option<(&QoderParsedTurn, i64, i64)> = None;
+    let mut best: Option<(&QoderParsedTurn, i64, u64)> = None;
     for turn in turns {
         if turn.steps.is_empty() {
             continue;
@@ -864,13 +869,13 @@ fn select_matching_turn<'a>(
         let time_distance = match target_ms {
             Some(target) => {
                 if turn.start_time <= 0 && turn.end_time <= 0 {
-                    i64::MAX / 4
+                    u64::MAX / 4
                 } else if target >= turn.start_time && target <= turn.end_time {
                     0
                 } else {
-                    (target - turn.start_time)
-                        .abs()
-                        .min((target - turn.end_time).abs())
+                    target
+                        .abs_diff(turn.start_time)
+                        .min(target.abs_diff(turn.end_time))
                 }
             }
             None => 0,

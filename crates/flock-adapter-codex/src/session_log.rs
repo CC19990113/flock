@@ -321,10 +321,12 @@ fn visit_zstd(
 
 fn visit_file(path: &Path, visit: impl FnMut(i64, &str) -> bool) -> io::Result<()> {
     let mut reader = BufReader::new(fs::File::open(path)?);
+    let header = reader.fill_buf()?;
     if matches!(
         path.extension().and_then(|e| e.to_str()),
         Some("zst" | "zstd")
-    ) || reader.fill_buf()?.starts_with(&ZSTD_MAGIC)
+    ) || header.starts_with(&ZSTD_MAGIC)
+        || matches!(header, [0x50..=0x5f, 0x2a, 0x4d, 0x18, ..])
     {
         visit_zstd(reader, MAX_DECOMPRESSED_BYTES, visit)
     } else {

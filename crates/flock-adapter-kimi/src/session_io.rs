@@ -67,7 +67,14 @@ impl<R: Read> JsonlReader<R> {
                 self.line.pop();
             }
             if self.line.len() <= self.line_limit {
-                return Ok(Some((self.seq, String::from_utf8_lossy(&self.line))));
+                let bytes = if self.seq == 1 {
+                    self.line
+                        .strip_prefix(b"\xef\xbb\xbf")
+                        .unwrap_or(&self.line)
+                } else {
+                    &self.line
+                };
+                return Ok(Some((self.seq, String::from_utf8_lossy(bytes))));
             }
         }
     }

@@ -262,16 +262,20 @@ pub fn decompress_dsh_zstd_bytes_with_limit(
 
 fn read_file_with_limit(path: &Path, max_input_bytes: usize) -> Result<Vec<u8>, String> {
     let metadata = fs::metadata(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    if metadata.len() > max_input_bytes as u64 {
+    read_after_stat(path, metadata.len(), max_input_bytes)
+}
+
+fn read_after_stat(path: &Path, initial_len: u64, max_input_bytes: usize) -> Result<Vec<u8>, String> {
+    if initial_len > max_input_bytes as u64 {
         return Err(format!(
-            "DSH log input exceeds limit ({} > {} bytes)",
-            metadata.len(),
-            max_input_bytes
+            "DSH log input exceeds limit ({initial_len} > {max_input_bytes} bytes)"
         ));
     }
-    let mut file = fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
-    let mut buffer = Vec::with_capacity(metadata.len().min(max_input_bytes as u64) as usize);
-    file.read_to_end(&mut buffer)
+    let file = fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    // Metadata is only a hint. A writer can append between stat and read.
+    let mut buffer = Vec::with_capacity(initial_len.min(64 * 1024) as usize);
+    file.take((max_input_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buffer)
         .map_err(|e| format!("read {}: {e}", path.display()))?;
     if buffer.len() > max_input_bytes {
         return Err(format!(
@@ -412,7 +416,8 @@ fn frame_content_size(frame: &[u8]) -> Result<Option<usize>, String> {
     for (shift, byte) in field.iter().enumerate() {
         value |= u64::from(*byte) << (shift * 8);
     }
-    if width == 2 && content_size_flag == 1 && !single_segment {
+    // The two-byte field encodes size minus 256 for both frame layouts.
+    if width == 2 {
         value = value.saturating_add(256);
     }
     usize::try_from(value)
@@ -524,6 +529,11 @@ pub fn parse_dsh_jsonl_bytes(bytes: &[u8]) -> ParsedDshLog {
 
     for (line_no, raw_line) in bytes.split(|byte| *byte == b'\n').enumerate() {
         let raw_line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        let raw_line = if line_no == 0 {
+            raw_line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(raw_line)
+        } else {
+            raw_line
+        };
         let line = String::from_utf8_lossy(raw_line);
         let line = line.trim();
         if line.is_empty() {
@@ -1270,6 +1280,23 @@ mod tests {
         frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         frame.extend_from_slice(payload);
         frame
+    }
+
+    #[test]
+    fn growth_after_stat_stops_at_the_first_excess_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample-entry.jsonl");
+        fs::write(&path, b"he").unwrap();
+        let initial = fs::metadata(&path).unwrap().len();
+        fs::write(&path, b"hello").unwrap();
+        assert_eq!(read_after_stat(&path, initial, 5).unwrap(), b"hello");
+        for len in [6, 7, 1024 * 1024] {
+            fs::write(&path, vec![b'x'; len]).unwrap();
+            assert_eq!(
+                read_after_stat(&path, initial, 5).unwrap_err(),
+                "DSH log input exceeds limit (6 > 5 bytes)"
+            );
+        }
     }
 
     #[test]
