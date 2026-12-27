@@ -5,6 +5,8 @@ interface SessionGraphRingParticlesProps {
   isDone: boolean;
   isError: boolean;
   active?: boolean;
+  viewWidth?: number;
+  viewHeight?: number;
   className?: string;
 }
 
@@ -88,6 +90,8 @@ export const SessionGraphRingParticles: React.FC<SessionGraphRingParticlesProps>
   isDone,
   isError,
   active = true,
+  viewWidth = 520,
+  viewHeight = 240,
   className = "sg-orbit-canvas",
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -107,23 +111,31 @@ export const SessionGraphRingParticles: React.FC<SessionGraphRingParticlesProps>
 
     let width = 0;
     let height = 0;
-    let dpr = Math.min(window.devicePixelRatio || 1, 2);
+    let stopped = false;
+    let dpr = 0;
+    let resolution: MediaQueryList | undefined;
 
     const resize = () => {
+      if (stopped) return;
+      const nextDpr = window.devicePixelRatio || 1;
+      if (dpr !== nextDpr) {
+        resolution?.removeEventListener("change", resize);
+        dpr = nextDpr;
+        resolution = window.matchMedia?.(`(resolution: ${dpr}dppx)`);
+        resolution?.addEventListener("change", resize);
+      }
       const rect = canvas.getBoundingClientRect();
-      if (rect.width <= 0 || rect.height <= 0) return;
       width = rect.width;
       height = rect.height;
-      dpr = Math.min(window.devicePixelRatio || 1, 2);
+      if (width <= 0 || height <= 0) return;
       const nextW = Math.round(width * dpr);
       const nextH = Math.round(height * dpr);
-      if (canvas.width !== nextW || canvas.height !== nextH) {
-        canvas.width = nextW;
-        canvas.height = nextH;
-      }
+      if (canvas.width !== nextW) canvas.width = nextW;
+      if (canvas.height !== nextH) canvas.height = nextH;
     };
 
     resize();
+    window.addEventListener("resize", resize);
     const ro = new ResizeObserver(resize);
     ro.observe(canvas);
 
@@ -168,7 +180,6 @@ export const SessionGraphRingParticles: React.FC<SessionGraphRingParticlesProps>
     let dustSpawnAccum = 0;
     let lastTime = performance.now();
     let rafId = 0;
-    let stopped = false;
 
     const tick = (now: number) => {
       if (stopped) return;
@@ -179,9 +190,9 @@ export const SessionGraphRingParticles: React.FC<SessionGraphRingParticlesProps>
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
         ctx.clearRect(0, 0, width, height);
 
-        const scale = Math.min(width / 520, height / 240);
+        const scale = Math.min(width / viewWidth, height / viewHeight);
         const cx = width * 0.5;
-        const cy = height * 0.5 + 4 * scale;
+        const cy = height * 0.5;
         const ringR = 40 * scale;
         const minSafeR = 37 * scale;
 
@@ -351,10 +362,12 @@ export const SessionGraphRingParticles: React.FC<SessionGraphRingParticlesProps>
     return () => {
       stopped = true;
       window.cancelAnimationFrame(rafId);
+      window.removeEventListener("resize", resize);
+      resolution?.removeEventListener("change", resize);
       ro.disconnect();
       themeObserver.disconnect();
     };
-  }, [running]);
+  }, [running, viewWidth, viewHeight]);
 
   return running ? <canvas ref={canvasRef} className={className} aria-hidden="true" /> : null;
 };
