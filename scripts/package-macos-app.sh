@@ -143,6 +143,13 @@ chmod +x "${RESOURCES_ADAPTERS}/antigravity-flock/scripts/flock-hook.mjs"
 chmod +x "${RESOURCES_ADAPTERS}/antigravity-flock/scripts/flock-mcp-bridge.mjs"
 cp -R "${REPO_ROOT}/adapters/antigravity-flock/skills" "${RESOURCES_ADAPTERS}/antigravity-flock/"
 
+SIDECARS_SRC="${REPO_ROOT}/adapters/antigravity-flock/sidecars"
+if [[ -d "${SIDECARS_SRC}" ]]; then
+  mkdir -p "${RESOURCES_ADAPTERS}/antigravity-flock/sidecars"
+  cp -R "${SIDECARS_SRC}/." "${RESOURCES_ADAPTERS}/antigravity-flock/sidecars/"
+  find "${RESOURCES_ADAPTERS}/antigravity-flock/sidecars" -type f -name '*.test.mjs' -exec rm -f {} +
+fi
+
 cp "${REPO_ROOT}/adapters/dsh-plugin-flock/package.json" "${RESOURCES_ADAPTERS}/dsh-plugin-flock/"
 cp "${REPO_ROOT}/adapters/dsh-plugin-flock/cordis.patch.yml" "${RESOURCES_ADAPTERS}/dsh-plugin-flock/"
 cp -R "${REPO_ROOT}/adapters/dsh-plugin-flock/lib" "${RESOURCES_ADAPTERS}/dsh-plugin-flock/"
