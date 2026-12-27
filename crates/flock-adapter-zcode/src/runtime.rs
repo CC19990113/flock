@@ -14,7 +14,10 @@
 //!   `on_outbound_message`, and `FlockStore` room history).
 
 use crate::cli_stream::{DEFAULT_ZCODE_CLI_TIMEOUT, ZCodeCliMode, run_zcode_cli};
-use crate::layout::{ZCODE_PEER_ID, ZCodeCliCommand, ZCodeLayout, is_executable_file};
+use crate::layout::{
+    ZCODE_PEER_ID, ZCodeCliCommand, ZCodeLayout, is_bundled_electron_executable,
+    is_executable_file, resolve_bundle_resources_from_root,
+};
 use crate::session_log::{
     load_zcode_session_summaries, read_zcode_db_snapshot, read_zcode_session_data,
 };
@@ -194,7 +197,20 @@ impl ZCodeRuntimeAdapter {
     /// `ZCode` + `zcode.cjs`).
     pub fn resolve_zcode_cli(&self) -> Option<ZCodeCliCommand> {
         if let Some(ref bin) = self.binary_override {
-            return is_executable_file(bin).then(|| ZCodeCliCommand::Standalone {
+            if !is_executable_file(bin) {
+                return None;
+            }
+            if is_bundled_electron_executable(bin)
+                && let Some((executable, zcode_cjs, bundled_builtin_config)) =
+                    resolve_bundle_resources_from_root(bin)
+            {
+                return Some(ZCodeCliCommand::BundledElectron {
+                    executable,
+                    zcode_cjs,
+                    bundled_builtin_config,
+                });
+            }
+            return Some(ZCodeCliCommand::Standalone {
                 executable: bin.clone(),
             });
         }

@@ -219,22 +219,6 @@ impl ZCodeLayout {
             dirs.push(PathBuf::from("/usr/bin"));
         }
 
-        #[cfg(windows)]
-        {
-            if let Ok(local_app) = std::env::var("LOCALAPPDATA")
-                && !local_app.trim().is_empty()
-            {
-                let la = PathBuf::from(local_app);
-                dirs.push(la.join("Programs").join("ZCode"));
-                dirs.push(la.join("ZCode"));
-            }
-            if let Ok(pf) = std::env::var("ProgramFiles")
-                && !pf.trim().is_empty()
-            {
-                dirs.push(PathBuf::from(pf).join("ZCode"));
-            }
-        }
-
         dirs.extend(extra_cli_bin_dirs(&self.home_dir));
         dirs
     }
@@ -273,12 +257,19 @@ impl ZCodeLayout {
             search_dirs.extend(self.cli_bin_search_dirs());
         }
 
-        if let Some(executable) = find_binary_in_dirs(&search_dirs, ZCODE_CLI_BINARY_ALIASES) {
+        let mut bundled_fallback: Option<(PathBuf, PathBuf, Option<PathBuf>)> = None;
+        for executable in collect_binaries_in_dirs(&search_dirs, ZCODE_CLI_BINARY_ALIASES) {
+            if is_bundled_electron_executable(&executable) {
+                if bundled_fallback.is_none() {
+                    bundled_fallback = resolve_bundle_resources_from_root(&executable);
+                }
+                continue;
+            }
             return Some(ZCodeCliCommand::Standalone { executable });
         }
 
         if let Some((executable, zcode_cjs, bundled_builtin_config)) =
-            self.find_app_bundle_resources()
+            self.find_app_bundle_resources().or(bundled_fallback)
         {
             return Some(ZCodeCliCommand::BundledElectron {
                 executable,
@@ -398,10 +389,15 @@ pub fn resolve_bundle_resources_from_root(
     } else {
         root
     };
+    let canonical_win_exe = base_dir.join("ZCode.exe");
     let win_exe = if root.is_file() {
-        root.to_path_buf()
+        if is_executable_file(&canonical_win_exe) {
+            canonical_win_exe
+        } else {
+            root.to_path_buf()
+        }
     } else {
-        base_dir.join("ZCode.exe")
+        canonical_win_exe
     };
     let win_cjs = base_dir.join("resources").join("glm").join("zcode.cjs");
     if is_executable_file(&win_exe) && win_cjs.is_file() {
@@ -434,6 +430,7 @@ fn find_existing_zcode_builtin_json(dir: &Path, max_depth: usize) -> Option<Path
         }
     }
     subdirs.sort();
+    subdirs.reverse();
     for sub in subdirs {
         if let Some(found) = find_existing_zcode_builtin_json(&sub, max_depth - 1) {
             return Some(found);
@@ -496,8 +493,55 @@ pub fn is_windows_batch_file(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
 }
 
-/// Searches `dirs` for the first matching executable binary from `names` (Windows extension priority).
-pub fn find_binary_in_dirs(dirs: &[PathBuf], names: &[&str]) -> Option<PathBuf> {
+/// Returns `true` when `path` is the Electron desktop app binary (`ZCode.exe` or
+/// `ZCode.app/.../ZCode`) inside a bundle containing `glm/zcode.cjs`, rather than a
+/// standalone CLI executable or `.cmd`/`.bat` wrapper.
+pub fn is_bundled_electron_executable(path: &Path) -> bool {
+    if is_windows_batch_file(path) || !is_executable_file(path) {
+        return false;
+    }
+
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+
+    // Windows / flat desktop bundle: `<dir>/ZCode.exe` + `<dir>/resources/glm/zcode.cjs`.
+    let win_cjs = parent.join("resources").join("glm").join("zcode.cjs");
+    if win_cjs.is_file() {
+        let stem_is_zcode = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("zcode"));
+        let ext_is_exe_or_none = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_none_or(|e| e.eq_ignore_ascii_case("exe"));
+        if stem_is_zcode && ext_is_exe_or_none {
+            return true;
+        }
+    }
+
+    // macOS `.app` bundle: `Contents/MacOS/ZCode` or `Contents/Frameworks/ZCode Helper.app/...`
+    if parent.file_name().and_then(|n| n.to_str()) == Some("MacOS")
+        && let Some(contents) = parent.parent()
+    {
+        if contents.join("Resources").join("glm").join("zcode.cjs").is_file() {
+            return true;
+        }
+        if let Some(frameworks) = contents.parent().and_then(|p| p.parent())
+            && frameworks.file_name().and_then(|n| n.to_str()) == Some("Frameworks")
+            && let Some(app_contents) = frameworks.parent()
+            && app_contents.join("Resources").join("glm").join("zcode.cjs").is_file()
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn collect_binaries_in_dirs(dirs: &[PathBuf], names: &[&str]) -> Vec<PathBuf> {
+    let mut found = Vec::new();
     let mut seen = HashSet::new();
     for dir in dirs {
         if dir.as_os_str().is_empty() || !seen.insert(dir.clone()) {
@@ -511,18 +555,23 @@ pub fn find_binary_in_dirs(dirs: &[PathBuf], names: &[&str]) -> Option<PathBuf> 
                     for ext in ["exe", "cmd", "bat", "com"] {
                         let cand = dir.join(format!("{name}.{ext}"));
                         if is_executable_file(&cand) {
-                            return Some(cand);
+                            found.push(cand);
                         }
                     }
                 }
             }
             let cand = dir.join(name);
             if is_executable_file(&cand) {
-                return Some(cand);
+                found.push(cand);
             }
         }
     }
-    None
+    found
+}
+
+/// Searches `dirs` for the first matching executable binary from `names` (Windows extension priority).
+pub fn find_binary_in_dirs(dirs: &[PathBuf], names: &[&str]) -> Option<PathBuf> {
+    collect_binaries_in_dirs(dirs, names).into_iter().next()
 }
 
 /// Validates a ZCode session ID to prevent path/SQL injection or invalid control chars.

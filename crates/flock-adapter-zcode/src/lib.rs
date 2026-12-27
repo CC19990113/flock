@@ -23,8 +23,8 @@ pub use layout::{
     ZCODE_CLI_BINARY, ZCODE_CLI_BINARY_ALIASES, ZCODE_DISPLAY_NAME, ZCODE_HARNESS_ID,
     ZCODE_MACOS_BUNDLE_ID, ZCODE_PEER_ID, ZCODE_SESSIONGRAPH_DISPLAY_NAME,
     ZCODE_SESSIONGRAPH_SOURCE_ID, ZCodeCliCommand, ZCodeLayout, expand_tilde_with_home,
-    find_binary_in_dirs, is_executable_file, is_forbidden_path, is_windows_batch_file,
-    resolve_bundle_resources_from_root, validate_session_id,
+    find_binary_in_dirs, is_bundled_electron_executable, is_executable_file, is_forbidden_path,
+    is_windows_batch_file, resolve_bundle_resources_from_root, validate_session_id,
 };
 pub use runtime::{BusySessionGuard, ZCodeRuntimeAdapter};
 pub use session_log::{
