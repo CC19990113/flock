@@ -2,8 +2,8 @@ use flock_adapter_zcode::{
     ZCODE_HARNESS_ID, ZCODE_MCP_KEY_PATH, ZCODE_PEER_ID, ZCODE_SESSIONGRAPH_SOURCE_ID,
     ZCodeAssetProvider, ZCodeCliCommand, ZCodeCliMode, ZCodeInstallerAdapter, ZCodeLayout,
     ZCodeRuntimeAdapter, ZCodeSessionScanner, ZCodeStreamParser, build_zcode_args,
-    classify_zcode_processes, read_zcode_db_snapshot, read_zcode_session_data,
-    resolve_bundle_resources_from_root,
+    classify_zcode_processes, is_bundled_electron_executable, read_zcode_db_snapshot,
+    read_zcode_session_data, resolve_bundle_resources_from_root, run_zcode_cli,
 };
 use flock_assets::{AssetPaths, HarnessAssetProvider, McpTransport};
 use flock_core::{
@@ -598,7 +598,13 @@ echo '{"sessionId":"sess_fake_100","type":"turn.completed","payload":{"response"
     };
 
     #[cfg(windows)]
-    let fake_cli = sb._tmp.path().join("bin/zcode.cmd");
+    let fake_cli = {
+        let p = sb._tmp.path().join("bin/zcode.cmd");
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let script = "@echo off\r\necho {\"sessionId\":\"sess_fake_100\",\"type\":\"session.titleUpdated\",\"payload\":{\"title\":\"Test\"},\"timestamp\":1}\r\necho {\"sessionId\":\"sess_fake_100\",\"type\":\"model.streaming\",\"payload\":{\"kind\":\"text_delta\",\"delta\":\"Hello \"},\"timestamp\":2}\r\necho {\"sessionId\":\"sess_fake_100\",\"type\":\"model.streaming\",\"payload\":{\"kind\":\"text_delta\",\"delta\":\"World\"},\"timestamp\":3}\r\necho {\"sessionId\":\"sess_fake_100\",\"type\":\"turn.completed\",\"payload\":{\"response\":\"Hello World\",\"tokenCount\":5,\"toolCallCount\":0,\"duration\":5},\"timestamp\":4}\r\n";
+        fs::write(&p, script).unwrap();
+        p
+    };
 
     let mut peer = PeerProfile {
         id: ZCODE_PEER_ID.to_string(),
@@ -703,7 +709,6 @@ echo '{"sessionId":"sess_fake_100","type":"turn.completed","payload":{"response"
     assert!(!app_only_outcome.delivered);
     assert!(app_only_outcome.defer_reason.is_some());
 
-    #[cfg(unix)]
     {
         peer.permissions.dispatch_preference = DispatchPreference::AppFirst;
         let out = adapter
@@ -718,7 +723,7 @@ echo '{"sessionId":"sess_fake_100","type":"turn.completed","payload":{"response"
                 caller_workspace: None,
                 messages: vec![],
                 is_new_session: true,
-            timeout_secs: None,
+                timeout_secs: None,
             })
             .await
             .unwrap();
@@ -728,6 +733,7 @@ echo '{"sessionId":"sess_fake_100","type":"turn.completed","payload":{"response"
         assert!(!adapter.is_session_busy("zcode", "sess_fake_100"));
 
         // Verify anti-echo: when CLI executes mcp__flock__flock_send tool result, direct_reply is suppressed
+        #[cfg(unix)]
         let anti_echo_cli = {
             let p = sb._tmp.path().join("bin/zcode-anticho");
             let script = r#"#!/bin/sh
@@ -739,6 +745,13 @@ echo '{"sessionId":"sess_fake_200","type":"turn.completed","payload":{"response"
             let mut perms = fs::metadata(&p).unwrap().permissions();
             perms.set_mode(0o755);
             fs::set_permissions(&p, perms).unwrap();
+            p
+        };
+        #[cfg(windows)]
+        let anti_echo_cli = {
+            let p = sb._tmp.path().join("bin/zcode-anticho.cmd");
+            let script = "@echo off\r\necho {\"sessionId\":\"sess_fake_200\",\"type\":\"tool.updated\",\"payload\":{\"kind\":\"scheduled\",\"toolCallId\":\"tc_fs\",\"toolName\":\"mcp__flock__flock_send\",\"input\":{\"content\":\"sent\"}},\"timestamp\":1}\r\necho {\"sessionId\":\"sess_fake_200\",\"type\":\"tool.updated\",\"payload\":{\"kind\":\"result\",\"toolCallId\":\"tc_fs\",\"result\":{\"ok\":true}},\"timestamp\":2}\r\necho {\"sessionId\":\"sess_fake_200\",\"type\":\"turn.completed\",\"payload\":{\"response\":\"duplicate stdout reply\",\"tokenCount\":5,\"toolCallCount\":1,\"duration\":5},\"timestamp\":3}\r\n";
+            fs::write(&p, script).unwrap();
             p
         };
         let anti_echo_adapter = ZCodeRuntimeAdapter::new()
@@ -757,7 +770,7 @@ echo '{"sessionId":"sess_fake_200","type":"turn.completed","payload":{"response"
                 caller_workspace: None,
                 messages: vec![],
                 is_new_session: true,
-            timeout_secs: None,
+                timeout_secs: None,
             })
             .await
             .unwrap();
@@ -771,4 +784,171 @@ echo '{"sessionId":"sess_fake_200","type":"turn.completed","payload":{"response"
 
     // Verify unused imports / public helpers stay clean
     let _ = (ZCODE_MCP_KEY_PATH, ZCodeCliCommand::Standalone { executable: fake_cli }, classify_zcode_processes(&[]), HashMap::<String, String>::new());
+}
+
+#[test]
+fn windows_bundled_zcode_exe_is_not_misclassified_as_standalone() {
+    let sb = Sandbox::new();
+    let bundle_dir = sb._tmp.path().join("Programs/ZCode");
+    let exe = bundle_dir.join("ZCode.exe");
+    let cjs = bundle_dir.join("resources/glm/zcode.cjs");
+    let builtin = bundle_dir.join("resources/config/provider/zcode-builtin.json");
+    fs::create_dir_all(cjs.parent().unwrap()).unwrap();
+    fs::create_dir_all(builtin.parent().unwrap()).unwrap();
+    fs::write(&exe, b"MZ-fake").unwrap();
+    fs::write(&cjs, b"// zcode.cjs").unwrap();
+    fs::write(&builtin, br#"{"providers":[]}"#).unwrap();
+
+    // Even when the desktop app directory is in PATH / extra_bin_dirs, ZCode.exe
+    // must resolve as BundledElectron (never Standalone).
+    assert!(is_bundled_electron_executable(&exe));
+    let mut layout = sb.layout.clone();
+    layout.app_bundle_dir = Some(bundle_dir.clone());
+    let path_os = std::env::join_paths([bundle_dir.clone()]).unwrap();
+    let resolved = layout
+        .find_zcode_cli(Some(&path_os), std::slice::from_ref(&bundle_dir), false)
+        .expect("should resolve BundledElectron");
+    match resolved {
+        ZCodeCliCommand::BundledElectron {
+            executable,
+            zcode_cjs,
+            bundled_builtin_config,
+        } => {
+            assert_eq!(executable, exe);
+            assert_eq!(zcode_cjs, cjs);
+            assert_eq!(bundled_builtin_config, Some(builtin));
+        }
+        other => panic!("expected BundledElectron, got {other:?}"),
+    }
+
+    // Even without app_bundle_dir set, discovering ZCode.exe on PATH promotes it to BundledElectron.
+    let layout_no_bundle = sb.layout.clone();
+    let resolved_from_path = layout_no_bundle
+        .find_zcode_cli(Some(&path_os), &[], false)
+        .expect("should promote bundled ZCode.exe on PATH to BundledElectron");
+    assert!(matches!(
+        resolved_from_path,
+        ZCodeCliCommand::BundledElectron { .. }
+    ));
+
+    // binary_override pointing to a bundled ZCode.exe must also resolve as BundledElectron.
+    let adapter_override = ZCodeRuntimeAdapter::new()
+        .with_layout(layout.clone())
+        .with_binary_override(Some(exe.clone()), false);
+    assert!(matches!(
+        adapter_override.resolve_zcode_cli(),
+        Some(ZCodeCliCommand::BundledElectron { .. })
+    ));
+
+    // A genuine standalone wrapper (e.g. zcode.cmd / zcode) in another dir still takes precedence.
+    let standalone_dir = sb._tmp.path().join("local-bin");
+    fs::create_dir_all(&standalone_dir).unwrap();
+    #[cfg(windows)]
+    let standalone_bin = standalone_dir.join("zcode.cmd");
+    #[cfg(not(windows))]
+    let standalone_bin = standalone_dir.join("zcode");
+    fs::write(&standalone_bin, b"@echo off\n").unwrap();
+    #[cfg(unix)]
+    {
+        fs::set_permissions(&standalone_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    assert!(!is_bundled_electron_executable(&standalone_bin));
+    let both_paths = std::env::join_paths([bundle_dir, standalone_dir]).unwrap();
+    assert_eq!(
+        layout.find_zcode_cli(Some(&both_paths), &[], false),
+        Some(ZCodeCliCommand::Standalone {
+            executable: standalone_bin
+        })
+    );
+
+    // Multiple runtime provider versions prefer the newest version directory.
+    let v_old = sb
+        .layout
+        .runtime_provider_dir()
+        .join("windows-x86_64/3.14.0/endpoint-a/zcode-builtin.json");
+    let v_new = sb
+        .layout
+        .runtime_provider_dir()
+        .join("windows-x86_64/4.2.1/endpoint-a/zcode-builtin.json");
+    fs::create_dir_all(v_old.parent().unwrap()).unwrap();
+    fs::create_dir_all(v_new.parent().unwrap()).unwrap();
+    fs::write(&v_old, br#"{"ver":"3.14.0"}"#).unwrap();
+    fs::write(&v_new, br#"{"ver":"4.2.1"}"#).unwrap();
+    let picked = sb
+        .layout
+        .resolve_writable_builtin_provider_config(
+            &sb._tmp.path().join("Programs/ZCode/resources/config/provider/zcode-builtin.json"),
+        )
+        .unwrap();
+    assert_eq!(picked, v_new);
+}
+
+#[test]
+fn stream_parser_accepts_top_level_result_fallback() {
+    let mut parser = ZCodeStreamParser::new("zcode", "pending-1", None, None);
+    let deltas = parser.parse_line(
+        r#"{"type":"result","sessionId":"sess_res_1","response":"OK"}"#,
+    );
+    assert_eq!(deltas.len(), 1);
+    assert_eq!(deltas[0].kind, StreamDeltaKind::Text);
+    assert_eq!(deltas[0].delta, "OK");
+    let summary = parser.finish();
+    assert_eq!(summary.session_id.as_deref(), Some("sess_res_1"));
+    assert_eq!(summary.final_response.as_deref(), Some("OK"));
+}
+
+#[tokio::test]
+async fn run_zcode_cli_rejects_non_json_startup_logs_even_on_exit_zero() {
+    let sb = Sandbox::new();
+    #[cfg(windows)]
+    let fake_cli = {
+        let p = sb._tmp.path().join("bin/fake-electron-log.cmd");
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(
+            &p,
+            "@echo off\r\necho [2026-12-27 09:59:10.916] [pid:29348] [main] [crash-capture] configured\r\necho [2026-12-27 09:59:11.035] [pid:29348] [main] [arms] electron initialized env=prod version=4.2.1\r\n",
+        )
+        .unwrap();
+        p
+    };
+    #[cfg(not(windows))]
+    let fake_cli = {
+        let p = sb._tmp.path().join("bin/fake-electron-log");
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(
+            &p,
+            "#!/bin/sh\necho '[2026-12-27 09:59:10.916] [pid:29348] [main] [crash-capture] configured'\necho '[2026-12-27 09:59:11.035] [pid:29348] [main] [arms] electron initialized env=prod version=4.2.1'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    };
+
+    let cmd = ZCodeCliCommand::Standalone {
+        executable: fake_cli,
+    };
+    let err = run_zcode_cli(
+        &cmd,
+        &sb.layout,
+        &ZCodeCliMode::New {
+            cwd: Some(sb._tmp.path().to_string_lossy().into_owned()),
+        },
+        "只回复 OK",
+        "zcode",
+        "pending-1",
+        None,
+        None,
+        None,
+        None,
+        std::time::Duration::from_secs(15),
+        true,
+    )
+    .await
+    .expect_err("non-JSON startup logs must not be returned as assistant reply");
+
+    let msg = err.to_string();
+    assert!(
+        msg.contains("without valid stream-json output") && msg.contains("[crash-capture]"),
+        "unexpected error: {msg}"
+    );
 }
