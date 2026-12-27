@@ -51,11 +51,12 @@ pub use installer::{CodexAdapterStash, CodexInstallerAdapter, classify_codex_pro
 pub use layout::{
     CHATGPT_CLI_BINARY, CHATGPT_HARNESS_ID, CHATGPT_PEER_ID, CODEX_CLI_BINARY, CODEX_HARNESS_ID,
     CODEX_PEER_ID, CodexLayout, collect_msix_package_sub_dirs, expand_tilde_with_home,
-    find_binary_in_dirs, is_executable_file, is_forbidden_path, is_windows_batch_file,
-    msix_package_version_key, parse_reg_query_msix_packages, parse_wsl_list_output,
-    resolve_home_dir_from_env, running_wsl_codex_homes, should_probe_wsl, unwrap_windows_cmd_shim,
-    validate_session_id,
+    find_binary_in_dirs, is_absolute_workspace, is_executable_file, is_forbidden_path,
+    is_windows_batch_file, msix_package_version_key, normalize_workspace_key,
+    parse_reg_query_msix_packages, parse_wsl_list_output, resolve_home_dir_from_env,
+    running_wsl_codex_homes, should_probe_wsl, unwrap_windows_cmd_shim, validate_session_id,
 };
+
 pub use runtime::{
     BusySessionGuard, CodexRuntimeAdapter, CodexTransportMode, ElicitationHandlerFactory,
 };

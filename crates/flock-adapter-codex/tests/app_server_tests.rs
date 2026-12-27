@@ -3,21 +3,31 @@
 #[path = "support/fake_codex.rs"]
 mod fake_codex;
 
-use fake_codex::{FakeCodex, assert_zero_interference, find_forbidden_key, pid_alive};
+use fake_codex::find_forbidden_key;
+#[cfg(unix)]
+use fake_codex::{FakeCodex, assert_zero_interference, pid_alive};
 use flock_adapter_codex::{
-    AppServerEventMapper, CodexAppServerError, CodexAppServerRequest, CodexCliMode,
-    CodexCliRunOutcome, DefaultElicitationHandler, ElicitationHandler, ElicitationRequestContext,
-    ElicitationResolution, build_app_server_args, build_initialize_params, build_thread_request,
-    build_turn_start_params, elicitation_accept_session_result, elicitation_connector_id,
-    elicitation_decline_result, is_computer_use_elicitation, resolve_server_request,
-    run_codex_app_server,
+    AppServerEventMapper, CodexCliMode, DefaultElicitationHandler, ElicitationHandler,
+    ElicitationRequestContext, ElicitationResolution, build_app_server_args,
+    build_initialize_params, build_thread_request, build_turn_start_params,
+    elicitation_accept_session_result, elicitation_connector_id, elicitation_decline_result,
+    is_computer_use_elicitation, resolve_server_request,
+};
+#[cfg(unix)]
+use flock_adapter_codex::{
+    CodexAppServerError, CodexAppServerRequest, CodexCliRunOutcome, run_codex_app_server,
 };
 use flock_core::{StreamDeltaKind, WsUiEvent};
 use serde_json::{Value, json};
+#[cfg(unix)]
 use std::path::Path;
+#[cfg(unix)]
 use std::sync::{Arc, Mutex};
+#[cfg(unix)]
 use std::time::{Duration, Instant};
+#[cfg(unix)]
 use tempfile::TempDir;
+#[cfg(unix)]
 use tokio::sync::broadcast;
 
 fn ctx() -> ElicitationRequestContext {
@@ -50,6 +60,7 @@ fn cua_params() -> Value {
     })
 }
 
+#[cfg(unix)]
 fn drain(rx: &mut broadcast::Receiver<WsUiEvent>) -> Vec<WsUiEvent> {
     let mut out = Vec::new();
     while let Ok(ev) = rx.try_recv() {
@@ -58,6 +69,7 @@ fn drain(rx: &mut broadcast::Receiver<WsUiEvent>) -> Vec<WsUiEvent> {
     out
 }
 
+#[cfg(unix)]
 fn deltas_of(events: &[WsUiEvent], kind: StreamDeltaKind) -> Vec<flock_core::StreamDeltaPayload> {
     events
         .iter()
@@ -416,6 +428,7 @@ fn event_mapper_streams_deduplicated_text_thinking_and_tools() {
 // Integration tests against a fake `codex app-server` (Python 3)
 // ============================================================================
 
+#[cfg(unix)]
 struct RunResult {
     result: Result<CodexCliRunOutcome, CodexAppServerError>,
     events: Vec<WsUiEvent>,
@@ -423,6 +436,7 @@ struct RunResult {
     elapsed: Duration,
 }
 
+#[cfg(unix)]
 async fn run_fake(
     fake: &FakeCodex,
     mode: CodexCliMode,
@@ -462,6 +476,7 @@ async fn run_fake(
     }
 }
 
+#[cfg(unix)]
 fn assert_all_dead(fake: &FakeCodex) {
     let pids = fake.pids();
     assert!(!pids.is_empty(), "fake codex never started");
@@ -470,13 +485,16 @@ fn assert_all_dead(fake: &FakeCodex) {
     }
 }
 
+#[cfg(unix)]
 fn new_mode(dir: &Path) -> CodexCliMode {
     CodexCliMode::New {
         cwd: Some(dir.display().to_string()),
     }
 }
 
+#[cfg(unix)]
 const T: Duration = Duration::from_secs(30);
+#[cfg(unix)]
 const HS: Duration = Duration::from_secs(10);
 
 #[cfg(unix)]

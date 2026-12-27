@@ -206,24 +206,23 @@ impl CodexLayout {
                 );
                 dirs.push(local.join("Programs").join("ChatGPT"));
             }
-            let chatgpt_pkgs = windows_msix_packages_from_reg("OpenAI.ChatGPT");
+            let msix_pkgs = windows_msix_packages_from_reg();
             dirs.extend(collect_msix_package_sub_dirs(
-                &chatgpt_pkgs,
+                &msix_pkgs,
                 "OpenAI.ChatGPT",
                 &["app", "resources", "codex-cli", "bin"],
             ));
             dirs.extend(collect_msix_package_sub_dirs(
-                &chatgpt_pkgs,
+                &msix_pkgs,
                 "OpenAI.ChatGPT",
                 &["app", "resources"],
             ));
             dirs.extend(collect_msix_package_sub_dirs(
-                &chatgpt_pkgs,
+                &msix_pkgs,
                 "OpenAI.ChatGPT",
                 &["app"],
             ));
 
-            let msix_pkgs = windows_msix_packages_from_reg("OpenAI.Codex_");
             dirs.extend(collect_msix_package_sub_dirs(
                 &msix_pkgs,
                 "OpenAI.Codex_",
@@ -273,8 +272,8 @@ impl CodexLayout {
         }
         #[cfg(target_os = "windows")]
         {
-            let chatgpt_pkgs = windows_msix_packages_from_reg("OpenAI.ChatGPT");
-            for app_dir in collect_msix_package_sub_dirs(&chatgpt_pkgs, "OpenAI.ChatGPT", &["app"]) {
+            let msix_pkgs = windows_msix_packages_from_reg();
+            for app_dir in collect_msix_package_sub_dirs(&msix_pkgs, "OpenAI.ChatGPT", &["app"]) {
                 out.push(app_dir.join("ChatGPT.exe"));
             }
             if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
@@ -282,7 +281,6 @@ impl CodexLayout {
                 out.push(local.join("Programs").join("ChatGPT").join("ChatGPT.exe"));
                 out.push(local.join("Microsoft").join("WindowsApps").join("codex.exe"));
             }
-            let msix_pkgs = windows_msix_packages_from_reg("OpenAI.Codex_");
             for app_dir in collect_msix_package_sub_dirs(&msix_pkgs, "OpenAI.Codex_", &["app"]) {
                 out.push(app_dir.join("Codex.exe"));
             }
@@ -474,6 +472,60 @@ pub fn validate_session_id(id: &str) -> bool {
         && !trimmed.contains("..")
 }
 
+/// Returns whether `path` is an absolute filesystem workspace path.
+///
+/// This accepts POSIX paths, drive-letter paths, standard UNC paths, and the
+/// Windows verbatim forms (`\\?\C:\...` and `\\?\UNC\server\share\...`).
+pub fn is_absolute_workspace(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.starts_with('\\') && !trimmed.starts_with(r"\\") {
+        return false;
+    }
+    let normalized = workspace_slashes(trimmed);
+    if let Some(unc) = normalized.strip_prefix("//") {
+        return unc.split_once('/').is_some_and(|(host, rest)| {
+            !matches!(host, "" | "." | ".." | "?")
+                && !matches!(rest.split('/').next(), Some("" | "." | ".."))
+        });
+    }
+    normalized.starts_with('/')
+        || matches!(
+            normalized.as_bytes(),
+            [b'a'..=b'z' | b'A'..=b'Z', b':', b'/', ..]
+        )
+}
+
+fn workspace_slashes(path: &str) -> String {
+    let mut normalized = path.trim().replace('\\', "/");
+    if normalized
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("//?/unc/"))
+    {
+        normalized.replace_range(..8, "//");
+    } else if normalized.starts_with("//?/") {
+        normalized.replace_range(..4, "");
+    }
+    normalized
+}
+
+/// Comparison key shared by discovery and runtime routing. Keep the leading
+/// double slash of UNC paths and distinguish drive roots from relative drives.
+pub fn normalize_workspace_key(path: &str) -> String {
+    let mut normalized = workspace_slashes(path);
+    let root = if normalized.as_bytes().get(1..3) == Some(b":/") {
+        3
+    } else {
+        1
+    };
+    while normalized.len() > root && normalized.ends_with('/') {
+        normalized.pop();
+    }
+    if cfg!(windows) {
+        normalized = normalized.to_lowercase();
+    }
+    normalized
+}
+
 /// Searches `dirs` in order for `binary_name`.
 ///
 /// When `windows_mode` is true, probes `.exe`, `.cmd`, `.bat`, `.com` (intentionally skipping
@@ -510,17 +562,14 @@ pub fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
-    if !meta.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
     }
     #[cfg(not(unix))]
     {
-        true
+        meta.is_file()
     }
 }
 
@@ -708,28 +757,78 @@ pub fn parse_reg_query_msix_packages(output: &str, prefix: &str) -> Vec<(String,
 }
 
 #[cfg(windows)]
-fn windows_msix_packages_from_reg(prefix: &str) -> Vec<(String, PathBuf)> {
+fn windows_msix_packages_from_reg() -> Vec<(String, PathBuf)> {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const REG_PATH: &str =
-        r"HKCU\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages";
+    query_msix_packages(|args| {
+        let output = Command::new("reg")
+            .args(args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()?;
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    })
+}
 
-    let Ok(output) = Command::new("reg")
-        .args(["query", REG_PATH, "/s", "/v", "PackageRootFolder"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-    else {
+// One shallow listing for both products, followed by a value lookup only
+// for matching package keys. Recursing into all installed apps is very slow.
+#[cfg(any(windows, test))]
+fn query_msix_packages(mut query: impl FnMut(&[&str]) -> Option<String>) -> Vec<(String, PathBuf)> {
+    const REG_PATH: &str = r"HKCU\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages";
+    let Some(listing) = query(&["query", REG_PATH]) else {
         return Vec::new();
     };
-    if !output.status.success() {
-        return Vec::new();
+    let mut packages = Vec::new();
+    for key in listing
+        .lines()
+        .map(str::trim)
+        .filter(|s| s.starts_with("HKEY_"))
+    {
+        let Some((_, name)) = key.rsplit_once('\\') else {
+            continue;
+        };
+        if (name.starts_with("OpenAI.ChatGPT") || name.starts_with("OpenAI.Codex_"))
+            && let Some(value) = query(&["query", key, "/v", "PackageRootFolder"])
+        {
+            packages.extend(parse_reg_query_msix_packages(&value, name));
+        }
     }
-    parse_reg_query_msix_packages(&String::from_utf8_lossy(&output.stdout), prefix)
+    packages
+}
+
+#[test]
+fn msix_queries_only_matching_package_roots_without_recursion() {
+    let mut calls = 0;
+    let packages = query_msix_packages(|args| {
+        calls += 1;
+        match args {
+            ["query", root] if root.ends_with(r"\Repository\Packages") => Some(
+                "HKEY_CURRENT_USER\\Other\nHKEY_CURRENT_USER\\OpenAI.CodexPrimaryRuntime.v1\n\
+                 HKEY_CURRENT_USER\\OpenAI.Codex_2\nHKEY_CURRENT_USER\\OpenAI.ChatGPT_3"
+                    .into(),
+            ),
+            ["query", key, "/v", "PackageRootFolder"] if key.ends_with("Codex_2") => None,
+            ["query", key, "/v", "PackageRootFolder"] if key.ends_with("ChatGPT_3") => Some(
+                format!("{key}\n  PackageRootFolder REG_SZ C:\\Program Files\\Example"),
+            ),
+            _ => panic!("unexpected registry query"),
+        }
+    });
+    assert_eq!(calls, 3);
+    assert_eq!(
+        packages,
+        [(
+            "OpenAI.ChatGPT_3".into(),
+            PathBuf::from(r"C:\Program Files\Example")
+        )]
+    );
 }
 
 // ============================================================================
@@ -741,8 +840,11 @@ fn windows_msix_packages_from_reg(prefix: &str) -> Vec<(String, PathBuf)> {
 pub fn parse_wsl_list_output(raw: &[u8]) -> Vec<String> {
     let text = if raw.starts_with(&[0xFF, 0xFE]) {
         let u16s: Vec<u16> = raw[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
             .collect();
         String::from_utf16_lossy(&u16s)
     } else if raw.len() >= 2
@@ -750,8 +852,11 @@ pub fn parse_wsl_list_output(raw: &[u8]) -> Vec<String> {
         && raw.iter().skip(1).step_by(2).any(|&b| b == 0)
     {
         let u16s: Vec<u16> = raw
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
             .collect();
         String::from_utf16_lossy(&u16s)
     } else {
@@ -775,7 +880,7 @@ pub fn should_probe_wsl(configured_root: &Path) -> bool {
     if home == Path::new(".") {
         return false;
     }
-    configured_root.starts_with(&home)
+    configured_root.starts_with(&home) && !configured_root.starts_with(std::env::temp_dir())
 }
 
 /// Discovers `<wsl_home>/.codex` directories inside already-running WSL distributions without
