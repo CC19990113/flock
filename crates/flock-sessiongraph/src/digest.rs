@@ -1405,21 +1405,30 @@ pub fn scan_source_paths(text: &str) -> Vec<String> {
     let mut seen = HashSet::new();
 
     let mut add = |raw: &str| {
+        if !has_path_marker(raw) {
+            return false;
+        }
         let normalized = normalize_candidate_path(
             raw.trim()
                 .trim_matches([':', '!', '?'])
                 .trim_end_matches('.'),
         );
+        // A duplicate is still a successful match for a quoted path.
+        if seen.contains(&normalized) {
+            return true;
+        }
         if !is_plausible_source_path(&normalized) {
             return false;
         }
-        if seen.insert(normalized.clone()) {
-            out.push(normalized);
-        }
+        seen.insert(normalized.clone());
+        out.push(normalized);
         true
     };
 
     for line in text.lines() {
+        if !has_path_marker(line) {
+            continue;
+        }
         if let Some(path) = patch_header_path(line) {
             add(path);
             continue;
@@ -1444,6 +1453,12 @@ pub fn scan_source_paths(text: &str) -> Vec<String> {
         scan_unquoted_paths(rest, &mut add);
     }
     out
+}
+
+// Normalization only removes text. Every accepted candidate needs either a
+// directory separator or a dot for a known standalone filename extension.
+fn has_path_marker(text: &str) -> bool {
+    text.bytes().any(|b| matches!(b, b'.' | b'/' | b'\\'))
 }
 
 fn scan_unquoted_paths(text: &str, add: &mut impl FnMut(&str) -> bool) {
@@ -2196,6 +2211,46 @@ mod tests {
         ] {
             assert!(scan_source_paths(prose).is_empty(), "{prose}");
         }
+    }
+
+    #[test]
+    fn path_scan_skips_prose_and_preserves_quoted_duplicate_boundaries() {
+        assert_eq!(
+            scan_source_paths(
+                "普通文字 编译成功 🧭\n\
+                 check 'my folder/guide.md' then 'my folder/guide.md'\n\
+                 read README.md:42 src/bin and tools\\src\\bin\n\
+                 *** Update File: src/模块/无后缀"
+            ),
+            [
+                "my folder/guide.md",
+                "README.md",
+                "src/bin",
+                "tools\\src\\bin",
+                "src/模块/无后缀"
+            ]
+        );
+    }
+
+    #[test]
+    fn path_prefilter_keeps_distinct_spellings_and_deduplicates_only_exact_paths() {
+        let text = r#"普通文字，忽略这一行
+"docs/开发 说明.md#L10-L20" `docs/开发 说明.md:12:3`
+C:\Users\张三\项目\文件.rs:12:3
+crates/a/b/c
+src/Edit.rs#L10-L20 src/edit.rs src\Edit.rs src/Edit.rs:12:3
+https://example.com/src/edit.rs application/vnd.api.json 123/456/789"#;
+        assert_eq!(
+            scan_source_paths(text),
+            [
+                "docs/开发 说明.md",
+                r"C:\Users\张三\项目\文件.rs",
+                "crates/a/b/c",
+                "src/Edit.rs",
+                "src/edit.rs",
+                r"src\Edit.rs"
+            ]
+        );
     }
 
     #[test]
