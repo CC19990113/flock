@@ -7,6 +7,8 @@ import test from 'node:test';
 import {
   FlockSidecarWorker,
   resolveAgentApiBinary,
+  runAgentApiSendMessage,
+  sanitizeCmdBatchArg,
 } from './flock-sidecar.mjs';
 
 function createTempDir() {
@@ -192,3 +194,51 @@ process.exit(2);
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('sanitizeCmdBatchArg collapses newlines, replaces quotes and %, and truncates long text', () => {
+  const raw = 'Line1\r\nLine2\n"quoted" & | > < %PATH%';
+  const out = sanitizeCmdBatchArg(raw);
+  assert.ok(!/[\r\n]/.test(out), 'must not contain newlines');
+  assert.ok(!out.includes('"'), 'must not contain double quotes');
+  assert.ok(!out.includes('%'), 'must not contain ASCII percent');
+  assert.equal(out, "Line1  Line2  'quoted' & | > < ％PATH％");
+
+  const longText = 'a'.repeat(50);
+  const truncated = sanitizeCmdBatchArg(longText, 20);
+  assert.ok(truncated.startsWith('a'.repeat(20)));
+  assert.match(truncated, /truncated for Windows \.cmd limit/);
+});
+
+test(
+  'runAgentApiSendMessage preserves multiline prompt through Windows .cmd shim',
+  { skip: process.platform !== 'win32' },
+  async () => {
+    const dir = createTempDir();
+    try {
+      const capturedFile = join(dir, 'captured-cmd.json');
+      const helperScript = join(dir, 'capture.mjs');
+      const shimPath = join(dir, 'agentapi.cmd');
+      writeFileSync(
+        helperScript,
+        `import { writeFileSync } from 'node:fs';
+writeFileSync(${JSON.stringify(capturedFile)}, JSON.stringify(process.argv.slice(2)));
+`,
+      );
+      writeFileSync(shimPath, `@echo off\r\n"${process.execPath}" "${helperScript}" %*\r\n`);
+
+      const prompt = 'Line1: header\nLine2: {"k":"v"} & | > < %PATH%\nLine3: end';
+      const outcome = await runAgentApiSendMessage(shimPath, 'conv-cmd-1', prompt, 10_000);
+      assert.equal(outcome.ok, true, outcome.error || outcome.stderr);
+
+      const captured = JSON.parse(readFileSync(capturedFile, 'utf8'));
+      assert.equal(captured[0], 'send-message');
+      assert.equal(captured[1], 'conv-cmd-1');
+      assert.match(captured[2], /Line1: header/);
+      assert.match(captured[2], /Line2:/);
+      assert.match(captured[2], /Line3: end/);
+      assert.ok(!captured[2].includes(process.env.SystemRoot || 'C:\\Windows'), '%PATH% must not expand');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);

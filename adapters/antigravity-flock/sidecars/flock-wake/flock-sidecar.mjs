@@ -21,6 +21,7 @@ const FETCH_TIMEOUT_SLACK_MS = 10_000;
 const RESULT_TIMEOUT_MS = 10_000;
 const AGENTAPI_TIMEOUT_MS = 15_000;
 const MAX_OUTPUT_CHARS = 2048;
+const MAX_CMD_ARG_CHARS = 6000;
 const NO_AGENTAPI_RETRY_MS = 60_000;
 const BACKOFF_SCHEDULE_MS = [1_000, 2_000, 4_000, 8_000, 15_000];
 const IS_WIN = process.platform === 'win32';
@@ -84,6 +85,22 @@ export function resolveAgentApiBinary(env = process.env) {
   return null;
 }
 
+/**
+ * Sanitizes a prompt passed through a Windows `.cmd`/`.bat` shim via `cmd.exe /d /c`.
+ * Prevents newline truncation, quote breakout (`&`, `|`, `>`, `<`, `(`, `)`), and
+ * `%VAR%` environment expansion. Non-batch binaries receive the prompt unmodified.
+ */
+export function sanitizeCmdBatchArg(text, maxChars = MAX_CMD_ARG_CHARS) {
+  let sanitized = String(text ?? '')
+    .replace(/(?:\r\n|\r|\n)+/g, '  ')
+    .replace(/"/g, "'")
+    .replace(/%/g, '％');
+  if (sanitized.length > maxChars) {
+    sanitized = `${sanitized.slice(0, maxChars)} ... (truncated for Windows .cmd limit; call flock_room_history to read full message)`;
+  }
+  return sanitized;
+}
+
 export function runAgentApiSendMessage(
   binPath,
   conversationId,
@@ -101,7 +118,7 @@ export function runAgentApiSendMessage(
       args = [binPath, 'send-message', conversationId, prompt];
     } else if (IS_WIN && (ext === '.cmd' || ext === '.bat')) {
       command = process.env.ComSpec || 'cmd.exe';
-      args = ['/d', '/c', binPath, 'send-message', conversationId, prompt];
+      args = ['/d', '/c', binPath, 'send-message', conversationId, sanitizeCmdBatchArg(prompt)];
       useShell = false;
     }
 
