@@ -79,16 +79,22 @@ export type MemoryVaultKind = "user" | "feedback" | "project" | "reference";
 
 export interface MemoryVaultNote {
   id: string;
-  scope: MemoryVaultScope | string;
-  kind: MemoryVaultKind | string;
+  scope: MemoryVaultScope;
+  kind: MemoryVaultKind;
   title: string;
   content: string;
+  key?: string;
+  slug?: string;
+  path?: string;
+  type?: MemoryVaultKind;
+  body?: string;
+  summary?: string;
   workspace?: string | null;
   agent?: string | null;
   tags?: string[];
   etag?: string;
-  updated_at?: number;
-  created_at?: number;
+  updated_at?: number | string;
+  created_at?: number | string;
   stale?: boolean;
   staleness_days?: number;
   draft?: boolean;
@@ -138,11 +144,14 @@ export interface MemoryVaultConsolidateRequest {
 
 export interface MemoryVaultConsolidateResponse {
   dry_run?: boolean;
+  summary?: string;
   scanned?: number;
   duplicates?: number;
   merged?: number;
   removed?: number;
   stale_removed?: number;
+  index_lines?: number;
+  index_bytes?: number;
   indexLines?: number;
   indexBytes?: number;
   warnings?: string[];
@@ -161,6 +170,10 @@ export interface MemoryMaintenanceResponse {
   status?: string;
   details?: string;
   warnings?: string[];
+  action?: MemoryMaintenanceRequest["action"];
+  dry_run?: boolean;
+  days?: number;
+  max_mb?: number;
   [key: string]: unknown;
 }
 
@@ -382,7 +395,13 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   ensureNotAborted();
   ensureCurrent();
   if (!resp.ok) {
-    const body = await resp.text().catch(() => "");
+    let body = "";
+    try {
+      body = await resp.text();
+    } catch {
+      ensureNotAborted();
+    }
+    ensureNotAborted();
     ensureCurrent();
     throw new ApiError(resp.status, body, resp.statusText);
   }

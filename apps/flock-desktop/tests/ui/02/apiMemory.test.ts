@@ -58,6 +58,23 @@ describe("SessionGraph request options", () => {
     await expect(pending).rejects.toMatchObject({ name: "AbortError" });
   });
 
+  it("does not turn an abort during error-body parsing into ApiError", async () => {
+    const controller = new AbortController();
+    const response = {
+      ok: false,
+      status: 404,
+      statusText: "Not Found",
+      text: () => new Promise<string>((_resolve, reject) => {
+        controller.signal.addEventListener("abort", () => reject(controller.signal.reason));
+      }),
+    } as unknown as Response;
+    const fetchMock = vi.fn().mockResolvedValue(response);
+    vi.stubGlobal("fetch", fetchMock);
+    const pending = api.vaultList(undefined, { signal: controller.signal });
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+  });
+
   it("passes a signal to peer session listing", async () => {
     const controller = new AbortController();
     const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ sessions: [] }));

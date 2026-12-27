@@ -309,9 +309,12 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
         setErrorMsg(error instanceof Error ? error.message : String(error));
       }
     } finally {
-      if (controllerRef.current === controller) controllerRef.current = null;
-      clearSubmitTimer();
-      setSending(false);
+      const isCurrentSubmission = controllerRef.current === controller;
+      if (isCurrentSubmission) {
+        controllerRef.current = null;
+        clearSubmitTimer();
+        setSending(false);
+      }
     }
   };
 
