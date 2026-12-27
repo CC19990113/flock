@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useState, useSyncExternalStore, type ComponentType } from "react";
-import { MessageSquare, Target, History, Users, Globe, Plug, Server, Sparkles, Terminal, Settings, type LucideIcon } from "lucide-react";
+import { MessageSquare, Target, Brain, Users, Globe, Plug, Server, Sparkles, Terminal, Settings, type LucideIcon } from "lucide-react";
 import { api } from "../api";
 import { NAV_TABS, type NavTab } from "../contracts/desktop";
 import { waitForCommandLogPage, type CommandLogFrame } from "../runtime/commandLogs";
@@ -49,7 +49,7 @@ export const routes: Record<NavTab, Destination> = {
     badge: (c) => c.activeRoomsCount,
   },
   goals: { group: "work", icon: Target, Page: LegacyGoals, badge: (c) => c.goalsAttentionCount },
-  sessiongraph: { group: "work", icon: History, Page: sessionGraphEnabled ? SessionGraph : LegacySessiongraph },
+  sessiongraph: { group: "work", icon: Brain, Page: sessionGraphEnabled ? SessionGraph : LegacySessiongraph },
   roster: {
     group: "connections", icon: Users,
     Page: connectionsEnabled ? ConnectionsRoster : LegacyRoster,
